@@ -11,6 +11,28 @@ class DCPGroup(Protocol):
     def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor: ...
 
 
+def _to_device(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    if tensor.device == device:
+        return tensor
+    return tensor.pin_memory().to(device, non_blocking=True)
+
+
+@dataclass(frozen=True)
+class _PagePlan:
+    """Shared logical coordinates. Physical page IDs belong to one cache group only."""
+
+    indices: torch.Tensor
+    block_table: torch.Tensor
+
+    @staticmethod
+    def positions(active, source):
+        rows, cols = active.nonzero(as_tuple=True)
+        return _to_device(rows * source.size(1) + cols, source.device)
+
+    def select(self, source):
+        return source.reshape(-1).index_select(0, self.indices).long()
+
+
 @dataclass(frozen=True)
 class DCPReadLayout:
     """A request's sharded physical pages and its dense global attention page table.
@@ -24,23 +46,28 @@ class DCPReadLayout:
     block_table: torch.Tensor
 
     @classmethod
-    def build(cls, local_block_table, seq_lens, max_seq_len: int, block_size: int, world_size: int):
-        """Pack active rows on each rank. All ranks use the same global sequence lengths."""
+    def build(cls, local_block_table, seq_lens, max_seq_len: int, block_size: int, world_size: int, *, plans=None):
+        """Each batch owns its plans. All ranks use the original global sequence lengths."""
         stripe = block_size * world_size
         width = (max_seq_len + stripe - 1) // stripe
         if width > local_block_table.size(1):
             raise ValueError("DCP block table does not cover the global sequence length")
-        counts = (seq_lens.to(torch.long) + stripe - 1) // stripe
-        columns = torch.arange(width, device=local_block_table.device)
-        active = columns < counts[:, None]
-        physical = local_block_table[:, :width][active].long()
-        # all_gather concatenates rank buffers. Express stripe order in the
-        # page table so kernels can consume the gathered allocation directly.
-        offsets = counts.cumsum(dim=0) - counts
-        logical = torch.arange(width * world_size, device=columns.device)
-        table = offsets[:, None] + logical // world_size + (logical % world_size) * physical.numel()
-        valid = logical * block_size < seq_lens[:, None]
-        return cls(physical, table.masked_fill(~valid, 0).int())
+        key = (cls, local_block_table.device, local_block_table.shape, width, block_size, world_size)
+        plan = plans.get(key) if plans is not None else None
+        if plan is None:
+            counts = (seq_lens.to(torch.long) + stripe - 1) // stripe
+            active = torch.arange(width, device=seq_lens.device) < counts[:, None]
+            # all_gather concatenates rank buffers in rank order.
+            offsets = counts.cumsum(dim=0) - counts
+            logical = torch.arange(width * world_size, device=seq_lens.device)
+            valid = logical * block_size < seq_lens[:, None]
+            indices = _PagePlan.positions(active, local_block_table)
+            table = offsets[:, None] + logical // world_size + (logical % world_size) * indices.numel()
+            device = local_block_table.device
+            plan = _PagePlan(indices, _to_device(table.masked_fill(~valid, 0).int(), device))
+            if plans is not None:
+                plans[key] = plan
+        return cls(plan.select(local_block_table), plan.block_table)
 
     def for_query_rows(self, rows: tuple[int, ...] | torch.Tensor, padded_rows: int) -> "DCPReadLayout":
         indices = torch.as_tensor(rows, device=self.block_table.device, dtype=torch.long)
@@ -58,3 +85,37 @@ class DCPReadLayout:
         if not local.size(0):
             return local
         return group.all_gather(local, dim=0)
+
+
+@dataclass(frozen=True)
+class PackedPageReadLayout:
+    """A5 read view in logical token order, independent of pool allocation and DCP rank."""
+
+    page_ids: torch.Tensor
+    block_table: torch.Tensor
+
+    @classmethod
+    def build(cls, table, seq_lens, query_start_loc, max_seq_len, block_size, window_size=None, *, plans=None):
+        width = min(table.shape[1], (max_seq_len + block_size - 1) // block_size)
+        key = (cls, table.device, table.shape, width, block_size, window_size)
+        plan = plans.get(key) if plans is not None else None
+        if plan is None:
+            columns = torch.arange(width, device=seq_lens.device)
+            qlens = query_start_loc[1:] - query_start_loc[:-1]
+            active = (columns * block_size < seq_lens[:, None]) & (qlens[:, None] > 0)
+            if window_size is not None:
+                # The first query also needs the preceding window across a chunk boundary.
+                first = (seq_lens - qlens - window_size + 1).clamp_min(0) // block_size
+                active &= columns >= first[:, None]
+            dense = active.flatten().cumsum(0, dtype=torch.int32).reshape_as(active) - 1
+            plan = _PagePlan(
+                _PagePlan.positions(active, table), _to_device(dense.masked_fill(~active, 0), table.device)
+            )
+            if plans is not None:
+                plans[key] = plan
+        return cls(plan.select(table), plan.block_table)
+
+    def gather(self, cache):
+        from vllm_ascend.ops.triton.gather_packed_pages import gather_packed_pages
+
+        return gather_packed_pages(cache, self.page_ids)
