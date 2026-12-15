@@ -17,10 +17,13 @@ def pair79_dictionary(device: torch.device) -> torch.Tensor:
     return lut.to(device)
 
 
-def validate_pair79_source(codes, scales, end: int = 0) -> None:
+def validate_pair79_source(codes, scales, end: int) -> None:
     """Check headers before registration and again on indexed checkpoint reload."""
     shape = codes.get_shape()
     if codes.get_dtype() not in ("I8", "INT8") or len(shape) != 2 or shape[1] != 256 or shape[0] < end:
-        raise ValueError("pair79 requires a complete INT8 Engram table of width 256")
+        raise ValueError(
+            f"pair79 requires a complete INT8 Engram table of width 256 with at least {end} rows, "
+            f"got {codes.get_dtype()} with shape {shape}"
+        )
     if scales.get_dtype() != "F8_E8M0" or tuple(scales.get_shape()) != (shape[0], 8):
         raise ValueError("pair79 requires eight E8M0 scales per row")

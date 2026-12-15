@@ -1604,19 +1604,32 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 # the allocation below is per-rank 24-51 GiB, and discovering a
                 # missing index/key during weight iteration would mean paying for
                 # it first.  `dummy` reads no checkpoint at all.
-                if vllm_config.load_config.load_format != "dummy":
+                # Use the same head ranges for preflight and allocation. The
+                # configured embedding count may include unused padding.
+                local_heads = {
+                    layer_id: tuple(size for order in self.engram_layout.primes[slot] for size in order)
+                    for slot, layer_id in enumerate(config.engram_layer_ids)
+                    if layer_id in self.local_engram_layer_ids
+                }
+                is_dummy_load = vllm_config.load_config.load_format == "dummy"
+                if not is_dummy_load:
+                    pair79_rows = (
+                        {layer: sum(heads) for layer, heads in local_heads.items()} if self.engram_pair79 else None
+                    )
                     preflight_engram_checkpoint(
                         self.engram_weight_root,
                         self.local_engram_layer_ids,
                         AscendParallelEngramEmbedding,
-                        pair79=self.engram_pair79,
+                        pair79_rows=pair79_rows,
                     )
                 native_mxfp8 = get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8)
-                is_dummy_load = vllm_config.load_config.load_format == "dummy"
                 storage_dtypes = {}
                 for layer_id in self.local_engram_layer_ids:
                     storage_dtype = torch.bfloat16 if vllm_config.quant_config is None else torch.int8
-                    if vllm_config.load_config.load_format != "dummy":
+                    if self.engram_pair79:
+                        # Preflight already checked every local INT8 header.
+                        storage_dtype = torch.int8
+                    elif not is_dummy_load:
                         storage_dtype = engram_storage_dtype(self.engram_weight_root, layer_id)
                         if storage_dtype == torch.float8_e4m3fn and not native_mxfp8:
                             storage_dtype = torch.int8
@@ -1635,15 +1648,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     )
                     self.engram_dp_shared_memory = True
                 for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
-                    if layer_id not in self.local_engram_layer_ids:
+                    if layer_id not in local_heads:
                         continue
-                    head_sizes = tuple(size for order in self.engram_layout.primes[slot] for size in order)
                     storage_dtype = storage_dtypes[layer_id]
                     try:
                         embed = AscendParallelEngramEmbedding(
                             rows,
                             config.engram_head_dim,
-                            head_sizes,
+                            local_heads[layer_id],
                             slot,
                             checkpoint_layer_id=layer_id,
                             storage_dtype=storage_dtype,

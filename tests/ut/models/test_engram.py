@@ -814,7 +814,7 @@ def test_embed_gathered_walks_strided_hashes_without_a_copy(monkeypatch, quantiz
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("problem", ["fp8", "scale_dtype", "scale_rows", "width", None])
+@pytest.mark.parametrize("problem", ["fp8", "scale_dtype", "scale_rows", "width", "short", None])
 def test_pair79_indexed_shard_and_source_checks(tmp_path, monkeypatch, problem):
     key, scale_key = "layers.1.engram.embed.weight", "layers.1.engram.embed.scale"
     width = 128 if problem == "width" else 256
@@ -830,10 +830,11 @@ def test_pair79_indexed_shard_and_source_checks(tmp_path, monkeypatch, problem):
     )
     if problem:
         with pytest.raises(ValueError, match="pair79"):
-            embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79=True)
+            # Both headers can agree but still miss the last required row.
+            embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79_rows={1: 9 if problem == "short" else 7})
         return
 
-    embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79=True)
+    embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79_rows={1: 7})
     table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
     torch.nn.Module.__init__(table)
     table._pair79 = True
@@ -864,35 +865,60 @@ def test_pair79_released_table_cannot_fall_back_to_plain_lookup():
         table.lookup(torch.zeros((1, 1), dtype=torch.long), torch.empty(1, 1, 256))
 
 
-@pytest.mark.parametrize("case", ["private", "follower", "failure"])
+@pytest.mark.parametrize("case", ["private", "follower", "failure", "disabled"])
 def test_pair79_host_registration_lifetime(monkeypatch, case):
     shared = case == "follower"
     group = SimpleNamespace(cpu_group=object(), rank_in_group=1, world_size=2) if shared else None
     monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: group)
     monkeypatch.setattr(embedding_mod, "get_engram_dp_size", lambda: 1)
     monkeypatch.setattr(embedding_mod, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
-    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_rank", lambda: 1)
     monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda group: [True, True])
-    holder = SimpleNamespace(tensor=torch.full((7, 224), 31, dtype=torch.uint8), close=Mock())
+    device = torch.device("cpu")
+    monkeypatch.setattr(torch, "device", lambda *_: device)
+    runtime = SimpleNamespace(
+        current_device=lambda: 0, get_device_properties=lambda _: SimpleNamespace(vector_core_num=48)
+    )
+    monkeypatch.setattr(torch, "npu", runtime, raising=False)
+    monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", lambda: case != "disabled")
+    holder = SimpleNamespace(ptrs=torch.zeros(1, dtype=torch.long), close=Mock())
 
-    def allocate(table):
-        table._codes_uva = holder
-        table.register_buffer("_codes_uva_ptrs", torch.zeros(1, dtype=torch.long), persistent=False)
-        table.register_buffer("_pair79_lut", torch.zeros(1), persistent=False)
-        return holder.tensor, None
+    def allocate(table, shape, dtype, device, name):
+        holder.tensor = torch.full(shape, 31, dtype=dtype, device=device)
+        table.register_buffer(f"{name}_ptrs", holder.ptrs, persistent=False)
+        return holder
+
+    def lookup(ptrs, lut, ids, out, start, end, first, heads, chunk_rows, cores):
+        assert ptrs is holder.ptrs
+        assert (start, end, first, heads, chunk_rows, cores) == (5, 12, 1, 1, npu.CHUNK_ROWS, 48)
+        assert lut.shape == (6248, 2) and lut.dtype == torch.float16
+        # Check the base-79 order at both ends and across the sign boundary.
+        assert lut[[0, 39 * 79 + 40, 6240]].tolist() == [[-120, -120], [0, 1], [120, 120]]
+        out.copy_(ids[:, first : first + heads, None] - start)
 
     cls = embedding_mod.AscendParallelEngramEmbedding
-    monkeypatch.setattr(cls, "_allocate_weights", allocate)
+    monkeypatch.setattr(cls, "_allocate_host_table", allocate)
+    monkeypatch.setattr(torch.ops._C_ascend, "engram_pair79_pack", Mock(), raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "engram_pair79_lookup", lookup, raising=False)
+    if case == "disabled":
+        with pytest.raises(RuntimeError, match="custom operators"):
+            cls(12, 256, (5, 7), 0, cpu_offload=True, pair79=True)
+        assert not hasattr(holder, "tensor")
+        return
     if case == "failure":
         monkeypatch.setattr(embedding_mod, "register_host_offload_storage", Mock(side_effect=TypeError("registration")))
         with pytest.raises(TypeError, match="registration"):
-            cls(7, 256, (7,), 0, cpu_offload=True, pair79=True)
+            cls(12, 256, (5, 7), 0, cpu_offload=True, pair79=True)
     else:
-        table = cls(7, 256, (7,), 0, cpu_offload=True, dp_shared_memory=shared, pair79=True)
+        table = cls(12, 256, (5, 7), 0, cpu_offload=True, dp_shared_memory=shared, pair79=True)
+        assert table.weight.shape == (7, 224) and table.weight.dtype == torch.uint8
         assert table.weight_scale_inv is None
         assert torch.all(table.weight == (31 if shared else 0))
         assert getattr(table.weight, embedding_mod.HOST_OFFLOAD_STORAGE_ATTR) is holder.tensor
+        out = torch.empty((2, 1, 256), dtype=torch.bfloat16)
+        table.lookup(torch.tensor([[0, 5], [2, 11]]), out)
+        assert not out[0].any() and (out[1] == 6).all()
         table.close_host_offload()
         table.close_host_offload()
         assert not table.weight.numel() and table._codes_uva is None

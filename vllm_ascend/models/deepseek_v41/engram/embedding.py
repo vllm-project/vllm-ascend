@@ -859,7 +859,7 @@ def engram_storage_dtype(root, layer_id: int) -> torch.dtype:
 
 
 def preflight_engram_checkpoint(
-    root, layer_ids, embed_cls=AscendParallelEngramEmbedding, *, pair79: bool = False
+    root, layer_ids, embed_cls=AscendParallelEngramEmbedding, *, pair79_rows: dict[int, int] | None = None
 ) -> None:
     """Check that this checkpoint can be served *before* any table is allocated.
 
@@ -881,7 +881,7 @@ def preflight_engram_checkpoint(
         with safe_open(shard, framework="pt", device="cpu") as file:
             codes = file.get_slice(key)
             source_dtype = codes.get_dtype()
-        if pair79 and source_dtype not in ("I8", "INT8"):
+        if pair79_rows is not None and source_dtype not in ("I8", "INT8"):
             raise ValueError(f"Engram layer {layer_id}: pair79 requires an INT8 checkpoint")
         if source_dtype not in ("I8", "INT8", "F8_E4M3", "F8_E4M3FN"):
             continue
@@ -902,8 +902,9 @@ def preflight_engram_checkpoint(
                 raise ValueError(
                     f"Engram layer {layer_id}: {scale_shard} does not contain the scale tensor {scale_key!r}."
                 )
-            if pair79:
-                validate_pair79_source(codes, file.get_slice(scale_key))
-            scale_dtype = file.get_slice(scale_key).get_dtype()
+            scales = file.get_slice(scale_key)
+            if pair79_rows is not None:
+                validate_pair79_source(codes, scales, pair79_rows[layer_id])
+            scale_dtype = scales.get_dtype()
             if source_dtype in ("F8_E4M3", "F8_E4M3FN") and scale_dtype != "F8_E8M0":
                 raise ValueError(f"Engram layer {layer_id}: MXFP8 table requires E8M0 scales, got {scale_dtype}.")
