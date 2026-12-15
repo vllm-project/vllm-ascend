@@ -1654,12 +1654,13 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
 | `use_scheduler_lookup`{: #use-scheduler-lookup } | bool | false | No | true / false | Scheduler-side KV lookup reduces worker preparation before the forward pass. Requires `backend=memcache`, `use_layerwise=true`, the `mp` executor, and synchronized clocks across hosts. |
-| `pcp_stagger_gva_reads` | bool | false | No | true / false | Stagger the starting block of Memcache layerwise GVA reads across PCP ranks, with or without scheduler lookup. Requires a single cache group, distinct destination blocks and at least one block per rank. Rank zero and layerwise offload keep the original order. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
 | `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
 
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
+
+With layerwise Memcache and prefill context parallelism (PCP), ranks automatically start reading shared KV blocks at different offsets to reduce contention. This applies to single-group GVA reads with distinct destination blocks and at least one block per rank. Rank zero and layerwise offload keep the original order. Both scheduler and worker lookup support this behavior.
 
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
 

@@ -2,8 +2,6 @@ pr: 26303
 entries:
   - category: performance
     text: >-
-      With layerwise Memcache and prefill context parallelism, set
-      `pcp_stagger_gva_reads` to `true` in `kv_connector_extra_config` to
-      start prefix reads at different blocks on each rank. This can reduce
-      read contention when ranks share a long prefix. The option is disabled
-      by default and works with scheduler or worker lookup.
+      Layerwise Memcache now automatically staggers shared prefix reads across
+      prefill context parallel ranks to reduce contention on long prefixes.
+      No configuration change is required.
