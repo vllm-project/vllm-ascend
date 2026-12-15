@@ -14,6 +14,7 @@
 
 """Ascend QSA owner for Qwen3.8-Flash-Next with unified C8 format dispatch."""
 
+import functools
 import importlib
 import math
 from collections.abc import Callable, Iterable, Iterator
@@ -90,6 +91,10 @@ except ModuleNotFoundError as exc:
         return False
 
 
+from vllm_ascend.ops.triton.qwen4_exp.build_qsa_metadata import (
+    build_qsa_metadata_ascend,
+    qsa_metadata_builder_context,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
@@ -1873,7 +1878,26 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+
+
+def _bind_qsa_builder_config(build: Callable) -> Callable:
+    if getattr(build, "_ascend_qsa_config_bound", False):
+        return build
+
+    @functools.wraps(build)
+    def _build(self: QSAIndexerMetadataBuilder, *args, **kwargs):
+        with qsa_metadata_builder_context(getattr(self, "vllm_config", None)):
+            return build(self, *args, **kwargs)
+
+    _build._ascend_qsa_config_bound = True  # type: ignore[attr-defined]
+    return _build
+
+
+QSAIndexerMetadataBuilder.build = _bind_qsa_builder_config(QSAIndexerMetadataBuilder.build)  # type: ignore[method-assign]
+qsa_indexer.build_qsa_metadata = functools.partial(
+    build_qsa_metadata_ascend,
+    fallback_fn=qsa_indexer._build_qsa_metadata_torch,
+)
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
