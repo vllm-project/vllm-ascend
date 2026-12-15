@@ -440,7 +440,7 @@ class KVCacheSendingThread(threading.Thread):
                     sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == EXPORT_KV_MSG:
                     try:
-                        request = msgspec.msgpack.decode(msg[1], type=ExportRequest)
+                        request: ExportRequest = msgspec.msgpack.decode(msg[1], type=ExportRequest)
                         self.export_kv(request)
                         response = (True, "")
                     except Exception as error:
@@ -1201,10 +1201,10 @@ class KVCacheRecvingThread(threading.Thread):
     def _export_kv_cache(self, req_meta):
         remote_host = req_meta["remote_host"]
         remote_port = req_meta["remote_handshake_port"]
-        remote = self.remote_export_metadata.get((req_meta["remote_engine_id"], remote_port))
+        remote = self.remote_export_metadata[(req_meta["remote_engine_id"], remote_port)]
         local = self.export_metadata
-        if remote is None or local is None:
-            raise ValueError("Final-prefill export metadata is not registered")
+        assert remote is not None
+        assert local is not None
         if remote.export_mode != local.export_mode:
             raise ValueError("P/D final-prefill export modes differ")
         layers = {}
@@ -1259,7 +1259,7 @@ class KVCacheRecvingThread(threading.Thread):
             ensure_zmq_send(
                 sock, self.encoder.encode((EXPORT_KV_MSG, self.encoder.encode(request))), f"{remote_host}:{remote_port}"
             )
-            success, error = msgspec.msgpack.decode(sock.recv())
+            success, error_msg = msgspec.msgpack.decode(sock.recv())
         except Exception as exc:
             sock.close()
             raise FinalPrefillTransferUncertain("Final-prefill export acknowledgment was lost") from exc
@@ -1267,7 +1267,7 @@ class KVCacheRecvingThread(threading.Thread):
             sock.setsockopt(_ZMQ_RCVTIMEO, int(self.timeout * 1000))
             self._return_remote_socket(sock, remote_host, remote_port)
         if not success:
-            raise RuntimeError(f"Final-prefill export failed: {error}")
+            raise RuntimeError(f"Final-prefill export failed: {error_msg}")
 
     def _stash_pending_reformat(
         self,

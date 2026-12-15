@@ -348,7 +348,9 @@ class FinalPrefillExporter:
     def _convert_and_write(self, name, local, remote, src_ids, dst_ids, session, indices_cache=None):
         if indices_cache is None:
             indices_cache = {}
-        assert self.staging is not None
+        staging = self.staging
+        if staging is None:
+            raise RuntimeError("Final-prefill staging buffer is not initialized")
         pages_per_chunk = self.chunk_tokens // local.logical_block_size
         layer_indices = self._source_indices(src_ids, local.block_size_scale, indices_cache)
         for start in range(0, len(src_ids), pages_per_chunk):
@@ -365,13 +367,13 @@ class FinalPrefillExporter:
                     packed = pack_bf16_c8(parts[0], parts[1])
                 else:
                     packed = pack_c8_kv(parts[0], self.quantizer)
-                self.staging[: packed.shape[0]].copy_(packed)
+                staging[: packed.shape[0]].copy_(packed)
             self.stream.synchronize()
             page_bytes = math.prod(remote.component_shapes[0])
             remote_ids = kernel_ids(destination, remote.block_size_scale[0])
             self._write(
                 session,
-                [self.staging.data_ptr() + i * page_bytes for i in range(len(remote_ids))],
+                [staging.data_ptr() + i * page_bytes for i in range(len(remote_ids))],
                 [remote.kv_caches_base_addr[0] + block * remote.block_stride[0] for block in remote_ids],
                 [page_bytes] * len(remote_ids),
             )
