@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import (
@@ -252,6 +253,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     c2_source_cos: torch.Tensor | None = None
     c2_source_sin: torch.Tensor | None = None
     c2_metadata_group_id: int | None = None
+    is_runtime_idle_dp: bool = False
     global_metadata: "AscendDSAV41Metadata | None" = None
 
 
@@ -928,11 +930,6 @@ class AscendDSAV41Impl:
         )
         return output
 
-    @staticmethod
-    def update_graph_params(*args, **kwargs):
-        """V4.1 owns stable metadata buffers; no backend pointer patch is needed."""
-        return None
-
     def forward(self, attn, positions, hidden_states, output: torch.Tensor | None = None):
         # The custom-op caller provides a graph-stable output buffer.  Write
         # O-projection results into it directly instead of materializing a
@@ -986,6 +983,8 @@ class AscendDSAV41Impl:
 
 
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
+    supports_idle_dp_metadata = True
+
     _packed_slot_pointer_record: (
         tuple[tuple[tuple[int, ...], ...], torch.Tensor, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] | None
     ) = None
@@ -1288,7 +1287,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self.common_v41_batch_metadata["batch"] = self._build_batch_metadata(
                 common, num_reqs, num_actual_reqs, num_input_tokens
             )
-        return self.build_req_metadata(common, num_actual_reqs, **kwargs)
+        is_runtime_idle_dp = kwargs.pop("is_runtime_idle_dp", False)
+        metadata = self.build_req_metadata(common, num_actual_reqs, **kwargs)
+        metadata.is_runtime_idle_dp = is_runtime_idle_dp
+        return metadata
 
     def build_req_metadata(
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
@@ -1342,7 +1344,6 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         req.storage_block_size,
                         req.compress_ratio if compressed else 1,
                     )
-                    skip_update = kwargs.get("skip_ring_state_update", False)
                     if packed_slot_groups is not None and req.causal and req.num_prefills == 0:
                         from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
                             PackedCacheSlotMapping,
@@ -1351,14 +1352,21 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
 
                         if launch is build_packed_cache_slot_mapping:
                             packed_slot_groups.append(
-                                (self, PackedCacheSlotMapping(*args, skip_update, prepared_slots, prepared_flat_slots))
+                                (
+                                    self,
+                                    PackedCacheSlotMapping(
+                                        *args,
+                                        skip_update=False,
+                                        coordinates=prepared_slots,
+                                        flat_slots=prepared_flat_slots,
+                                    ),
+                                )
                             )
                             self.common_v41_metadata[slot_key] = req.slot_mapping = prepared_slots
                             self.common_v41_metadata[flat_slot_key] = req.flat_slot_mapping = prepared_flat_slots
                             return
                     prepared_slots, prepared_flat_slots = launch(
                         *args,
-                        skip_update=skip_update,
                         coordinates_output=prepared_slots,
                         flat_output=prepared_flat_slots,
                     )
@@ -1368,13 +1376,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     # The common slot-mapping producer already marks padding as PAD.
                     valid = active_slots >= 0
                     if compressed and req.compress_ratio == 2:
-                        if kwargs.get("skip_ring_state_update", False):
-                            valid.zero_()
-                        else:
-                            valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
-                            valid &= torch.arange(req.num_input_tokens, device=active_slots.device) < valid_end
-                            if req.positions is not None:
-                                valid &= req.positions.remainder(2) == 1
+                        valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
+                        valid &= torch.arange(req.num_input_tokens, device=active_slots.device) < valid_end
+                        if req.positions is not None:
+                            valid &= req.positions.remainder(2) == 1
                     physical = active_slots.clamp_min(0)
                     self._slot_mapping_2d[: req.num_input_tokens, 0].copy_(
                         torch.where(
@@ -1581,7 +1586,6 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 full_source_cos, full_source_sin = self._c2_full_source_rope
             else:
                 full_source_cos = full_source_sin = None
-            skip_ring_update = bool(kwargs.get("skip_ring_state_update", False))
 
             def build_c2_metadata() -> None:
                 if self._uses_a5_packed_cache and full_source_cos is not None and full_source_sin is not None:
@@ -1596,7 +1600,6 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                         req.num_input_tokens,
                         req.num_actual_reqs,
                         req.num_actual_tokens,
-                        skip_update=skip_ring_update,
                         ring_metadata_output=ring_meta,
                         complete_mask_output=self._c2_complete_mask[: req.num_input_tokens],
                         source_positions_output=self._c2_source_positions[: req.num_input_tokens],
@@ -1607,21 +1610,26 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 starts = common.query_start_loc[: req.num_reqs].int()
                 ends = common.query_start_loc[1 : req.num_reqs + 1].int()
                 query_lens = ends - starts
-                live = torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs
+                first_blocks = common.block_table_tensor[: req.num_reqs, 0]
+                live = (torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs) & (first_blocks > 0)
                 used = (ends.clamp_max(req.num_actual_tokens) - starts).clamp_min(0)
                 used = torch.where(live, used, 0)
-                if skip_ring_update:
-                    used = torch.zeros_like(used)
                 ring_meta[0].copy_((req.seq_lens - query_lens).clamp_min(0))
                 ring_meta[1].copy_(used)
                 ring_meta[2].copy_(starts)
                 ring_meta[3].copy_(starts)
-                ring_meta[4].copy_(torch.where(used > 0, common.block_table_tensor[: req.num_reqs, 0], 0))
+                ring_meta[4].copy_(torch.where(used > 0, first_blocks, 0))
                 valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
-                valid = torch.arange(req.num_input_tokens, device=input_positions.device) < valid_end
-                complete = (input_positions.remainder(2) == 1) & valid
-                if skip_ring_update:
-                    complete = torch.zeros_like(complete)
+                token_indices = torch.arange(req.num_input_tokens, device=input_positions.device)
+                valid = token_indices < valid_end
+                token_has_ring = torch.zeros(req.num_input_tokens, dtype=torch.bool, device=input_positions.device)
+                if req.num_reqs > 0 and req.num_actual_tokens > 0:
+                    token_req_ids = torch.searchsorted(
+                        ends, token_indices[: req.num_actual_tokens].to(ends.dtype), right=True
+                    )
+                    token_req_ids = token_req_ids.clamp_max(req.num_reqs - 1)
+                    token_has_ring[: req.num_actual_tokens] = first_blocks[token_req_ids] > 0
+                complete = (input_positions.remainder(2) == 1) & valid & token_has_ring
                 self._c2_complete_mask[: req.num_input_tokens].copy_(complete)
                 self._c2_source_positions[: req.num_input_tokens].copy_(
                     torch.where(
@@ -2093,21 +2101,20 @@ class DeepseekV41CacheBackend(AttentionBackend):
         return num_blocks, block_size, num_kv_heads, head_size
 
     @classmethod
-    def get_runtime_shapes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: Any,
-        kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Expose NHD data/scale pages, including packed A5 byte widths."""
-        return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return AscendDSABackend.supported_kv_cache_layouts()
 
     @staticmethod
-    def wrap_kv_cache_views(
-        components: list[torch.Tensor],
-    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-        return components[0] if len(components) == 1 else tuple(components)
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Expose NHD data/scale pages, including packed A5 byte widths."""
+        return AscendDSABackend.get_runtime_shapes_and_dtypes(
+            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
+        )
 
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
@@ -2155,6 +2162,8 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
         """Bind a single cache view or a tuple of component views."""
+        if isinstance(kv_cache, tuple) and len(kv_cache) == 1:
+            kv_cache = kv_cache[0]
         self.kv_cache = kv_cache
 
     def get_kv_cache_spec(self, vllm_config):

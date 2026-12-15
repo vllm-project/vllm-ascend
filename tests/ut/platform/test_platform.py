@@ -582,6 +582,12 @@ def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode, pre
     assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
     assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
     assert compilation_config.splitting_ops.count("vllm::ascend_qwen_moe_eager") == expected_count * prefill_node
+    for op in (
+        "vllm::qwen_gdn_attention_core_norm_with_output",
+        "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+        "vllm::qwen_gdn_packed_attention_core_norm_with_output",
+    ):
+        assert compilation_config.splitting_ops.count(op) == expected_count
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 

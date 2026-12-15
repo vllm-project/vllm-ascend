@@ -202,7 +202,10 @@ def make_impl(query, *, num_kv_heads=1, window=None, layout="PA_BBND", sinks=Non
     impl = AscendFlashAttentionImpl.__new__(AscendFlashAttentionImpl)
     impl.num_heads, impl.num_kv_heads, impl.head_size = query.shape[1], num_kv_heads, query.shape[-1]
     impl.scale, impl.sliding_window = query.shape[-1] ** -0.5, window
-    impl.use_bnsd_kv_cache, impl.sinks = layout == "PA_BNBD", sinks
+    impl.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_layout="LBHNC" if layout == "PA_BNBD" else "LBNHC")
+    )
+    impl.sinks = sinks
     impl.key_cache = impl.value_cache = None
     return impl
 

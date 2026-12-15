@@ -22,6 +22,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -421,18 +422,19 @@ class AscendSFABackend(AttentionBackend):
     # blocks within its layer slice.
     uses_contiguous_cache_components: ClassVar[bool] = True
 
+    # Keep AttentionBackend.supported_kv_cache_layouts() as None so SFA does not
+    # strip block-outermost layouts required by HiSparse (BLHNC), heterogeneous
+    # DCP targets with replicated drafts (BLNHC/BLHNC), or GLM-5.3 KpoolTail
+    # (BLHNC); unified allocation still gates unsupported layouts separately.
     @staticmethod
-    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        return tuple(components)
-
-    @staticmethod
-    def get_runtime_shapes(
+    def get_runtime_shapes_and_dtypes(
         spec: AscendMLAAttentionSpec,
         num_blocks: int,
-        layout: Any,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Describe the main SFA cache as [kernel_blocks, heads, tokens, bytes]."""
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe the main SFA cache in physical [B, N, H, C] order."""
+        del layout
         tokens = kernel_block_size or spec.num_states
         blocks = num_blocks * (spec.num_states // tokens)
         if spec.uses_packed_sfa_main_cache:
@@ -446,9 +448,9 @@ class AscendSFABackend(AttentionBackend):
                 raise ValueError(
                     f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
                 )
-            widths = (nope_dim, rope_dim)
-        elem_size = get_dtype_size(spec.dtype)
-        return tuple((blocks, spec.num_kv_heads, tokens, width * elem_size) for width in widths)
+            widths = (nope_dim,) if rope_dim == 0 else (nope_dim, rope_dim)
+        shapes = tuple((blocks, tokens, spec.num_kv_heads, width) for width in widths)
+        return shapes, (spec.dtype,) * len(shapes)
 
     @staticmethod
     def get_name() -> str:
@@ -1125,18 +1127,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     @property
     def runtime_has_indexer(self) -> bool:
         return self.has_indexer and not getattr(self, "skip_indexer_pre_process", False)
-
-    @staticmethod
-    def update_graph_params(
-        update_stream,
-        forward_context,
-        num_tokens,
-        vllm_config=None,
-        speculative_config=None,
-        draft_attn_metadatas=None,
-    ):
-        # sfa does not need to update graph params
-        pass
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         # kv_b_proj is absorbed into W_UK/W_UV below and then disposed, so it never runs a

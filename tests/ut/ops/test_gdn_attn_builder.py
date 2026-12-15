@@ -1240,7 +1240,11 @@ def test_fla_prefill_supports_host_metadata(monkeypatch):
     assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
 
 
-def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, device_type):
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+    )
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1259,18 +1263,26 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
             lambda *args, _name=helper_name, **kwargs: pytest.fail(f"unexpected {_name} call"),
         )
     original_prepare_indices = ascend_gdn_attn_builder.prepare_chunk_indices
+    chunk_sizes = []
 
-    def prepare_indices_once(cu, chunk_size):
-        assert chunk_size == ascend_gdn_attn_builder._GDN_CHUNK_SIZE
+    def record_prepare_indices(cu, chunk_size):
+        chunk_sizes.append(chunk_size)
         return original_prepare_indices(cu, chunk_size)
 
-    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", prepare_indices_once)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", record_prepare_indices)
     chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
         builder,
         cu_seqlens,
         torch.device("cpu"),
         build_device_metadata=False,
     )
+
+    assert chunk_sizes == ([64, 32] if device_type == AscendDeviceType.A5 else [64])
+    if device_type == AscendDeviceType.A5:
+        expected_chunk32 = original_prepare_indices(cu_seqlens, 32)
+        assert chunk_meta.chunk_indices_chunk32_host == tuple(expected_chunk32.to(torch.int64).flatten().tolist())
+    else:
+        assert chunk_meta.chunk_indices_chunk32_host is None
 
     assert chunk_meta.chunk_indices_chunk64 is None
     assert chunk_meta.chunk_offsets_chunk64 is None
@@ -2951,9 +2963,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_packed_conv_weights", lambda _: torch.empty(4, 384))
     monkeypatch.setattr(ascend_gdn, "causal_conv1d_fn", lambda x, *args, **kwargs: x.clone())
     monkeypatch.setattr(ascend_gdn, "_split_head_first_conv_output", lambda *args: (q, q, q))
-    monkeypatch.setattr(
-        ascend_gdn.DeviceOperator, "fused_gdn_gating", lambda *args: (torch.zeros(1, 4, 1), torch.ones(1, 4, 1))
-    )
+    gating = Mock(return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)))
+    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fused_gdn_gating", gating)
     monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
     scatter = Mock()
     monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
@@ -2966,6 +2977,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
 
     AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
+    gating.assert_called_once()
+    assert gating.call_args.kwargs["output_raw_beta"] is False
     backend.assert_called_once()
     assert backend.call_args.args[6] is metadata.prefill_query_start_loc
     assert backend.call_args.kwargs["checkpoint_state_dtype"] == torch.bfloat16

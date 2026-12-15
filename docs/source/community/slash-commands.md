@@ -33,6 +33,8 @@ Tests are run against both the community vLLM version and the latest release.
 
 Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `.github/workflows/configs/nightly_config.yaml`.
 
+> **Merge blocking:** a PR-triggered `/nightly` run is a pre-merge validation. When the **newest** non-presmoke run of a triggered workflow concludes `failure`, `cancelled`, `timed_out`, or `startup_failure`, it sets the `nightly-failure` label, and `ci-gate` blocks merging until the latest run of every triggered workflow succeeds. A run superseded by a newer run of the same workflow, and a newest run cancelled by the scheduled drain, carry no verdict and do not set the label. `/nightly --presmoke` runs do not affect the label, and `/weekly` is not part of this gate. See [Merge Blocking](../developer_guide/contribution/nightly_ci_test.md#merge-blocking).
+
 **Usage:**
 
 | Syntax | Scope |
@@ -177,6 +179,8 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 | `/presmoke all` | Build every chip |
 | `/presmoke ... --branch <name>` | Choose the branch whose standard tag is built (default `main`) |
 | `/presmoke ... --publish` | Also publish into the standard nightly image repositories (maintain/admin only) |
+| `/presmoke ... --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
+| `/presmoke ... --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
 
 **Examples:**
 
@@ -191,11 +195,11 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 /presmoke all --publish
 ```
 
-Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (Ubuntu and openEuler on amd64 and arm64). Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
 
 By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires maintain/admin on top of the triage+ the command itself needs.
 
-To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images.
+To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images. Add `--module <name>` to both commands to build and test a module-suffixed image tag (for example `/presmoke a2 --module cann` followed by `/nightly test_custom_op --presmoke --module cann`); on `/nightly`, `--module` is only valid together with `--presmoke`.
 
 ### /weekly
 
