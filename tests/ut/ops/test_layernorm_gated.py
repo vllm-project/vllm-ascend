@@ -433,6 +433,7 @@ class _FakeTensor:
 
     def __init__(self, shape, dtype, device_type="npu", device_index=0, row_stride=None):
         self.shape = tuple(shape)
+        self.ndim = len(self.shape)
         self.dtype = dtype
         self.row_stride = row_stride
         self.device = types.SimpleNamespace(type=device_type, index=device_index)
@@ -492,7 +493,7 @@ def _load_layernorm_with_fakes(*, real_utils=False, device_properties=None):
     fake_vllm: Any = types.ModuleType("vllm")
     fake_vllm_triton: Any = types.ModuleType("vllm.triton_utils")
     # Python 3.12 evaluates the kernel's tl.constexpr annotations at import time.
-    fake_vllm_triton.tl = types.SimpleNamespace(float32="float32", constexpr=object)
+    fake_vllm_triton.tl = types.SimpleNamespace(float32="float32", int64=object, constexpr=object)
 
     class _Triton:
         @staticmethod
@@ -619,6 +620,38 @@ def _unload_layernorm_fakes(saved):
 
 
 class WrapperRouteTests(unittest.TestCase):
+    def test_packed_gate_retains_upstream_base_and_token_strides(self):
+        layer, _, launches, saved = _load_layernorm_with_fakes()
+        self.addCleanup(_unload_layernorm_fakes, saved)
+
+        class PackedGate(_FakeTensor):
+            def stride(self, dim):
+                return (8192, 128, 1)[dim]
+
+        for before in (False, True):
+            for tokens in (3, 13):
+                x = _FakeTensor((tokens * 24, 128), "bfloat16")
+                z = PackedGate((tokens, 24, 128), "bfloat16")
+                weight = _FakeTensor((128,), "bfloat16")
+                out = _FakeTensor(x.shape, x.dtype)
+                result = layer.layer_norm_fwd_npu(
+                    x,
+                    weight,
+                    None,
+                    1e-6,
+                    z=z,
+                    out=out,
+                    norm_before_gate=before,
+                    is_rms_norm=True,
+                )
+                name, grid, args, kw = launches[-1]
+                self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
+                self.assertEqual(grid, ((tokens * 24 + 63) // 64, 1))
+                self.assertEqual((kw["BLOCK_M"], kw["BLOCK_N"], kw["Z_HEADS"]), (64, 128, 24))
+                self.assertEqual(args[7:14], (128, 128, 128, 8192, tokens * 24, 128, 1e-6))
+                self.assertIs(args[4], z)
+                self.assertIs(result[0], out)
+
     def test_narrow_hoist_uses_actual_strides_and_preserves_caller_out(self):
         layer, state, launches, saved = _load_layernorm_with_fakes()
         self.addCleanup(_unload_layernorm_fakes, saved)
@@ -747,7 +780,10 @@ class WrapperRouteTests(unittest.TestCase):
                 self.assertEqual((kwargs["BLOCK_M"], kwargs["BLOCK_N"], kwargs["ACTIVATION"]), (block_m, block_n, 0))
                 tiles = (rows + block_m - 1) // block_m
                 self.assertEqual(grid, (min(40, tiles),) if "hoist" in kernel else (tiles, 1))
-                self.assertEqual(args[7:12], (width, width, width, rows, width))
+                self.assertEqual(
+                    args[7:12] if "hoist" in kernel else args[7:13],
+                    (width, width, width, rows, width) if "hoist" in kernel else (width, width, width, 0, rows, width),
+                )
                 self.assertIsNone(mean)
                 self.assertEqual(rstd.shape, (rows,))
         self.assertEqual(state["ub_getter_calls"], 13)
@@ -914,8 +950,8 @@ class WrapperRouteTests(unittest.TestCase):
                             name, grid, args, kwargs = launches[-1]
                             self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
                             self.assertEqual(grid, ((rows + 63) // 64, groups))
-                            self.assertEqual(len(args), 13)
-                            self.assertEqual(args[7:13], (columns, columns, columns, rows, width, 1e-6))
+                            self.assertEqual(len(args), 14)
+                            self.assertEqual(args[7:14], (columns, columns, columns, 0, rows, width, 1e-6))
                             self.assertEqual(
                                 (kwargs["BLOCK_M"], kwargs["BLOCK_N"]), (64, 1 << (width - 1).bit_length())
                             )
@@ -961,7 +997,7 @@ class GroupedWrapperTests(unittest.TestCase):
             self.assertEqual(name, "_layer_norm_fwd_1pass_kernel_npu")
             self.assertEqual(grid, ((rows + 15) // 16, 2))
             self.assertEqual((kw["BLOCK_M"], kw["BLOCK_N"]), (16, 256))
-            self.assertEqual(args[7:13], (400, 432, 416, rows, 192, 1e-6))
+            self.assertEqual(args[7:14], (400, 432, 416, 0, rows, 192, 1e-6))
             self.assertIs(result[0], out)
             self.assertEqual(result[2].shape, (2 * rows,))
             self.assertEqual(result[1] is None, rms)

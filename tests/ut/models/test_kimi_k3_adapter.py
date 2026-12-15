@@ -13,6 +13,7 @@ from vllm.config import CUDAGraphMode
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.models import quarot_utils
 from vllm_ascend.models.kimi_k3 import kimi_k3, kimi_k3_dspark
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiK3MultiModalProjector,
@@ -99,6 +100,16 @@ def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe)
         assert factory.call_args.kwargs["routed_input_transform"] is None
         assert factory.call_args.kwargs["routed_output_transform"] is None
         output_transform.assert_not_called()
+
+
+def test_kimi_routed_overlap_uses_the_quantization_scheme_hook():
+    activation = torch.empty(3, 8, dtype=torch.bfloat16)
+    prepared = object()
+    scheme = SimpleNamespace(prepare_input_for_overlap=MagicMock(return_value=prepared))
+    projection = SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme))
+
+    assert kimi_k3.AscendKimiK3RoutedLinear.prepare_moe_overlap_input(projection, activation) is prepared
+    scheme.prepare_input_for_overlap.assert_called_once_with(projection, activation)
 
 
 @pytest.mark.parametrize("runtime_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
@@ -329,6 +340,21 @@ def test_k3_dspark_context_writer_splits_fused_mla_cache(monkeypatch):
     torch.testing.assert_close(cache[1], fused_cache[..., 4:])
 
 
+def test_k3_dspark_profiles_context_projection_before_kv_allocation(monkeypatch):
+    projection = MagicMock(return_value=(torch.zeros(32, 8),))
+    attn = SimpleNamespace(
+        fused_qkv_a_proj=projection,
+        q_lora_rank=2,
+        impl=SimpleNamespace(kv_lora_rank=4, exec_kv_prefill=MagicMock()),
+    )
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)])
+    context = torch.ones(32, 4)
+    monkeypatch.setattr(kimi_k3_dspark, "get_cos_and_sin_mla", lambda positions: (None, None))
+    AscendK3DSparkModel.precompute_and_store_context_kv(model, context, torch.arange(32))
+    projection.assert_called_once_with(context)
+    attn.impl.exec_kv_prefill.assert_not_called()
+
+
 def _make_component_major_strided_cache() -> tuple[torch.Tensor, torch.Tensor]:
     backing = torch.empty(14, dtype=torch.float32)
     nope = torch.as_strided(backing, size=(2, 2, 1, 2), stride=(6, 2, 2, 1), storage_offset=0)
@@ -480,6 +506,7 @@ def test_kimi_mixed_kda_gate_weights_use_upstream_packed_loader(monkeypatch):
     model.config = SimpleNamespace(
         is_moe=False,
         is_linear_attn=True,
+        dsa_config=None,
         linear_attn_config={},
         q_lora_rank=None,
         num_hidden_layers=1,
@@ -667,6 +694,7 @@ def test_kimi_model_allocates_attention_residual_after_sp_shard(monkeypatch):
     model = AscendKimiLinearModel.__new__(AscendKimiLinearModel)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(attn_res_block_size=12)
+    model._can_defer_shared_add = False
     model.start_layer = 0
     model.end_layer = 1
     layer = RecordingLayer()
@@ -750,6 +778,7 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
     model = AscendKimiLinearModel.__new__(AscendKimiLinearModel)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(attn_res_block_size=1)
+    model._can_defer_shared_add = False
     model.start_layer = 0
     model.end_layer = 2
     model.layers = nn.ModuleList([RecordingLayer(0), RecordingLayer(1)])
@@ -800,7 +829,9 @@ def test_projector_applies_optional_modelslim_rotation():
         torch.testing.assert_close(projector(image_features), image_features)
 
 
-def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lmhead_tp", [False, True])
+def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_path, monkeypatch, lmhead_tp):
+    monkeypatch.setattr(quarot_utils, "lmhead_tp_enable", lambda: lmhead_tp)
     model = AscendK3DSparkForCausalLM.__new__(AscendK3DSparkForCausalLM)
     nn.Module.__init__(model)
     model._owns_embed_tokens = False
@@ -839,7 +870,10 @@ def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_pat
 
     torch.testing.assert_close(model.model.context_proj.weight, projection)
 
-    def vocab_layer(vocab_size, hidden_size, params_dtype):
+    prefixes = []
+
+    def vocab_layer(vocab_size, hidden_size, params_dtype, *, prefix):
+        prefixes.append(prefix)
         layer = nn.Linear(hidden_size, vocab_size, bias=False, dtype=params_dtype)
         layer.quant_method = SimpleNamespace(process_weights_after_loading=lambda layer: None)
         return layer
@@ -853,6 +887,7 @@ def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_pat
         ),
     )
     model.post_process(config)
+    assert prefixes == ["", "lm_head" if lmhead_tp else ""]
 
     torch.testing.assert_close(
         model.model.context_proj.weight,
@@ -963,12 +998,12 @@ def test_kimi_lm_initializes_specialized_decode(monkeypatch):
 
 
 def test_kimi_lm_uses_ascend_hybrid_model_state():
-    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+    from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
 
     model = kimi_k3.AscendKimiLinearForCausalLM.__new__(kimi_k3.AscendKimiLinearForCausalLM)
 
     # Upstream points at the ROCm state, whose attention metadata is invalid on NPU.
-    assert model.get_model_state_cls() is AscendMambaHybridModelState
+    assert model.get_model_state_cls() is AscendKimiModelState
 
 
 def test_kimi_model_forwards_specialized_decode_step(monkeypatch):

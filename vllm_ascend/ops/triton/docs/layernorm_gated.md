@@ -23,7 +23,7 @@
 | `weight` | Input | Per-channel scale `[N]` | fp16 / bf16 / fp32 | 1D ND |
 | `bias` | Optional input | Per-channel bias `[N]`, or `None` | fp16 / bf16 / fp32 | 1D ND |
 | `eps` | Attribute | Stability constant added before reciprocal square root | float | scalar |
-| `z` | Optional input | Gate activations `[M,N]`, or `None` | fp16 / bf16 / fp32 | 2D ND |
+| `z` | Optional input | Gate activations `[M,N]` or packed `[T,H,N]` with `T*H=M`, or `None` | fp16 / bf16 / fp32 | 2D / 3D ND |
 | `out` | Optional input/output | Caller-provided output, otherwise allocated by the wrapper | same as `x` | 2D ND |
 | `group_size` | Optional attribute | Per-group width `N_group`; `None` defaults to `N` | int | scalar |
 | `norm_before_gate` | Attribute | Gate after normalization when true, before when false; default true | bool | scalar |
@@ -33,9 +33,9 @@
 
 ## Constraints
 
-- Input `x` is `[M,N]` with positive `M` and `N_group`; `N` must be divisible by `group_size`. `group_size=None` normalizes the full row. Define `G=N/N_group`; `weight` and optional `bias` have shape `[N]`, and optional `z` and `out` match `x`. All tensors require unit last-dimension stride.
+- Input `x` is `[M,N]` with positive `M` and `N_group`; `N` must be divisible by `group_size`. `group_size=None` normalizes the full row. Define `G=N/N_group`; `weight` and optional `bias` have shape `[N]`, and optional `out` matches `x`. Gate `z` matches `x` or is `[T,H,N]` with `T*H=M`; packed 3D gates preserve separate token/head strides through upstream BASE/BM64. All tensors require unit last-dimension stride.
 - Optimized paths share fp16/bf16/fp32 activation qualification: `x`, optional `z` and `out` have the same dtype. Weight and bias each independently use that dtype or fp32. Device compatibility and non-overlapping output storage are caller preconditions; supplied `out` is overwritten and reused, while inputs and parameters remain unchanged.
-- Adaptive BASE supports one or more groups; HOIST requires one group. Both require a known positive vector-core count `P`, UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
+- Adaptive BASE supports one or more groups; HOIST requires one group. Adaptive gate inputs are 2D; packed 3D gates retain upstream BASE/BM64. Both require a known positive vector-core count `P`, UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
 - In the NPU branch, the wrapper calls the existing `init_device_properties_triton()` before the no-argument P/UB getters. The first standalone call queries device properties; initialized workers and repeated calls reuse the existing cache. UB uses the shared getter's existing detection/default behavior, including its 192 KiB compatibility default. This operator does not track UB provenance or add hardware-family validation. Invalid property/core queries retain the initializer's errors; there is no silent fallback from initialization failure. No explicit synchronization, tensor copies or global configuration changes are added by the wrapper.
 - Statistics are fp32 in group-major layout `group*M+row`; RMSNorm returns `mean=None`. Use finite floating inputs and positive finite `eps`. This module has no backward implementation.
 

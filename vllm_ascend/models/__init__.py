@@ -3,11 +3,19 @@ from vllm import ModelRegistry
 
 def register_model():
     ModelRegistry.register_model(
+        "Lfm2VlForConditionalGeneration",
+        "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
         "Qwen4ExpForCausalLM",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForCausalLM",
     )
     ModelRegistry.register_model(
         "Qwen4ExpForConditionalGeneration",
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Qwen4MoeForConditionalGeneration",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
     )
     ModelRegistry.register_model(
@@ -88,6 +96,10 @@ def register_model():
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
     )
+    ModelRegistry.register_model(
+        "DSpineDraftModel",
+        "vllm_ascend.models.qwen3_dspine:AscendDSpineQwen3ForCausalLM",
+    )
     ModelRegistry.register_model("DeepSeekMTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("DeepseekV32MTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("GlmMoeDsaForCausalLM", "vllm_ascend.models.deepseek_mtp:AscendGlmMoeDsaForCausalLM")
@@ -127,4 +139,19 @@ def register_model():
     )
     ModelRegistry.register_model(
         "LlamaForCausalLMEagle3", "vllm_ascend.models.llama_eagle3:AscendEagle3LlamaForCausalLM"
+    )
+    # Ascend Step5: MRV2 port reusing the vLLM 0.33 upstream skeleton (ring +
+    # summary CSA state, MoE, weight loading) with the NPU compute kernels
+    # proven in the MRV1 implementation; overwrites the upstream mappings.
+    ModelRegistry.register_model(
+        "Step5ForCausalLM",
+        "vllm_ascend.models.step5.model:AscendStep5ForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "Step5ForConditionalGeneration",
+        "vllm_ascend.models.step5.vl:AscendStep5ForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Step5MTP",
+        "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
