@@ -51,16 +51,16 @@ def test_bgmv_shrink():
 
 
 @pytest.mark.parametrize("segmented", [False, True], ids=["bgmv", "sgmv"])
-@pytest.mark.parametrize("local_rank", [1, 2, 4])
+@pytest.mark.parametrize("width", [1, 2, 4, 3, 9, 24, 65])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.inference_mode()
-def test_fully_sharded_shrink(segmented, local_rank, dtype):
-    # Rank 8 before TP8/TP4/TP2 sharding. Each FP32 output row is shorter than a DMA block.
+def test_sharded_or_classifier_shrink(segmented, width, dtype):
+    # TP-local ranks and full token classifier heads, including a second output tile.
     x = torch.zeros((4, 128), dtype=dtype)
     x[:, 0] = torch.tensor([1, 2, 3, 4], dtype=dtype)
-    a = torch.zeros((2, 1, local_rank, 128), dtype=dtype)
-    a[:, 0, :, 0] = torch.arange(1, 2 * local_rank + 1, dtype=dtype).view(2, local_rank)
-    storage = torch.full((6, local_rank), -7.0, dtype=torch.float32, device="npu")
+    a = torch.zeros((2, 1, width, 128), dtype=dtype)
+    a[:, 0, :, 0] = torch.arange(1, 2 * width + 1, dtype=dtype).view(2, width)
+    storage = torch.full((6, width), -7.0, dtype=torch.float32, device="npu")
     y = storage[1:-1]
     if segmented:
         ids = torch.tensor([0, -1, 1], device="npu")
@@ -71,7 +71,7 @@ def test_fully_sharded_shrink(segmented, local_rank, dtype):
         torch.ops._C_ascend.bgmv_shrink(x.npu(), a.npu(), ids, y, 0.5)
 
     # Check the two guard rows and the inactive token as well as every local column.
-    expected = torch.full((6, local_rank), -7.0, dtype=torch.float32)
+    expected = torch.full((6, width), -7.0, dtype=torch.float32)
     expected[1] = a[0, 0, :, 0].float() * 0.5
     expected[2] = a[0, 0, :, 0].float()
     expected[4] = a[1, 0, :, 0].float() * 2

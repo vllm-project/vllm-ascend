@@ -26,6 +26,8 @@ public:
     using Y_T = float;
 
     static constexpr uint64_t BUFFER_NUM = 1;
+    // Full token classifiers can have more rows than a LoRA adapter. Bound UB usage.
+    static constexpr uint32_t OUTPUT_TILE = 64;
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
     // 7680 keeps the total UB footprint (inQueueX + inQueueW + tmpBufferX +
     // tmpBufferW + ReduceSum work + out) at ~120 KB so it also fits Atlas
@@ -65,10 +67,8 @@ public:
         pipe_->InitBuffer(tmpBufferAcc_, 8 * sizeof(float));
 #endif
 
-        // A short TP-local row still occupies a whole DMA block.
-        const uint32_t outputSize = maxLoRARank_ < 8 ? 8 : maxLoRARank_;
-        pipe_->InitBuffer(outQueueY_, 1, outputSize * sizeof(Y_T));
-        pipe_->InitBuffer(outBufferY_, maxLoRARank_ * sizeof(float));
+        pipe_->InitBuffer(outQueueY_, 1, OUTPUT_TILE * sizeof(Y_T));
+        pipe_->InitBuffer(outBufferY_, OUTPUT_TILE * sizeof(float));
     }
 
     __aicore__ inline void Process()
@@ -92,9 +92,6 @@ public:
             } else {
                 ProcessImpl<false>(idx);
             }
-
-            ScaleOutput();
-            CopyOut(idx);
         }
     }
 
@@ -112,17 +109,23 @@ private:
             inQueueX_.FreeTensor(xLocal);
         }
 
-        for (int i = 0; i < maxLoRARank_; i++) {
-            float acc(0);
-            for (int32_t j = 0; j < inputHiddenDim_ / TILE_LENGTH; j++) {
-                if constexpr (INCREMENTAL_MODE) {
-                    CopyInX(idx, j);
+        for (uint32_t start = 0; start < maxLoRARank_; start += OUTPUT_TILE) {
+            const uint32_t remaining = maxLoRARank_ - start;
+            const uint32_t count = remaining < OUTPUT_TILE ? remaining : OUTPUT_TILE;
+            for (uint32_t i = 0; i < count; ++i) {
+                float acc(0);
+                for (int32_t j = 0; j < inputHiddenDim_ / TILE_LENGTH; j++) {
+                    if constexpr (INCREMENTAL_MODE) {
+                        CopyInX(idx, j);
+                    }
+                    CopyInW(start + i, j);
+                    Compute<INCREMENTAL_MODE>(acc);
                 }
-                CopyInW(i, j);
-                Compute<INCREMENTAL_MODE>(acc);
+                CopyAndComputeLastIteration<INCREMENTAL_MODE>(idx, start + i, acc);
+                yOutLocal.SetValue(i, acc);
             }
-            CopyAndComputeLastIteration<INCREMENTAL_MODE>(idx, i, acc);
-            yOutLocal.SetValue(i, acc);
+            ScaleOutput(count);
+            CopyOut(idx, start, count);
         }
     }
 
@@ -205,29 +208,29 @@ private:
         Compute<INCREMENTAL_MODE>(acc, remaining);
     }
 
-    __aicore__ inline void ScaleOutput()
+    __aicore__ inline void ScaleOutput(uint32_t count)
     {
         AscendC::LocalTensor<float> yLocal = outBufferY_.Get<float>();
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.AllocTensor<Y_T>();
 
         // outBufferY_ is filled by SetValue (scalar); order it before Muls.
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
-        Muls(yOutLocal, yLocal, scale_, maxLoRARank_);
+        Muls(yOutLocal, yLocal, scale_, count);
         AscendC::PipeBarrier<PIPE_V>();
 
         outQueueY_.EnQue<Y_T>(yOutLocal);
     }
 
-    __aicore__ inline void CopyOut(const int64_t idx)
+    __aicore__ inline void CopyOut(int64_t idx, uint32_t start, uint32_t count)
     {
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.DeQue<Y_T>();
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-        // TP-local ranks below eight use one padded FP32 block per token.
-        const uint32_t stride = maxLoRARank_ < 8 ? 8 : maxLoRARank_;
-        DataCopy(yOutGm_[stride * idx], yOutLocal, stride);
+        // Match the binding's block-padded FP32 row, including partial classifier tiles.
+        const uint32_t stride = (maxLoRARank_ + 7) / 8 * 8;
+        vllm_ascend::LoraCopyOut(yOutGm_[stride * idx + start], yOutLocal, count);
 #else
-        uint16_t blockLen = static_cast<uint16_t>(maxLoRARank_ * sizeof(Y_T));
-        DataCopyPad(yOutGm_[maxLoRARank_ * idx], yOutLocal, {1, blockLen, 0, 0});
+        uint16_t blockLen = static_cast<uint16_t>(count * sizeof(Y_T));
+        DataCopyPad(yOutGm_[maxLoRARank_ * idx + start], yOutLocal, {1, blockLen, 0, 0});
 #endif
         outQueueY_.FreeTensor(yOutLocal);
     }

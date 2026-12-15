@@ -582,10 +582,10 @@ static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tenso
 #endif
     }
     const int64_t r = shrink ? y.size(1) : x.size(1);
-    // Only shrink can write a TP-local rank before all-gather.
-    const bool full_rank = r == 8 || r == 16 || r == 32 || r == 64;
-    const bool local_rank = shrink && (r == 1 || r == 2 || r == 4);
-    TORCH_CHECK(full_rank || local_rank, "LoRA rank unsupported for ", shrink ? "shrink" : "expand", ": ", r);
+    // Token classification also uses shrink for a full head with one row per label.
+    // Only expand uses rank-specific reductions.
+    TORCH_CHECK(shrink ? (r > 0 && r <= INT32_MAX) : (r == 8 || r == 16 || r == 32 || r == 64),
+                "LoRA rank unsupported for ", shrink ? "shrink" : "expand", ": ", r);
     TORCH_CHECK(w.size(0) > 0 && (w.dim() == 3 || w.size(1) == 1) && w.size(-2) == (shrink ? r : width) &&
                 w.size(-1) == x.size(1), "LoRA weight dimensions");
 }
