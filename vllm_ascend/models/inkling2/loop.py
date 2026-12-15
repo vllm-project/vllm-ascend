@@ -51,7 +51,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         c, w, cfg = self.common, layer.weights, self.cfg
         local = layer.is_local
         dest = blocks[0][None].float() if i == 0 else block_mix(blocks, c[f"attn_res.attn_queries.{i - 1}"])
-        dest = dest.expand(3, -1, -1) if local else dest
+        dest = dest.expand(3, -1, -1) if dest.shape[0] == 1 else dest
         norm_keys = ["attn_norm"] * 3 if local else ["q_input_norm", "k_input_norm", "v_input_norm"]
         messages = None
         if bank is not None:
