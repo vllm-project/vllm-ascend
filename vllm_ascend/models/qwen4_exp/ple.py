@@ -23,7 +23,6 @@ from typing import Any, Literal
 import torch
 import torch.nn.functional as F
 import torch_npu
-from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.distributed import get_pcp_group
 from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
@@ -301,30 +300,20 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                         f"expect at least {state_capacity}."
                     )
                 conv_state = conv_state[:, -state_capacity:, :]
-            graph_inputs = getattr(layer_attn_metadata, "ple_310_graph_inputs", None)
-            if graph_inputs is not None:
-                from vllm_ascend._310p.models.qwen4_exp.ple import ple_graph_decode
+            if use_qwen4_compatibility_backend():
+                from vllm_ascend._310p.models.qwen4_exp.ple import prepare_ple_decode
 
-                ple_graph_decode(
+                if prepare_ple_decode(
+                    layer_attn_metadata,
                     inputs,
                     residual,
                     outer_residual,
                     conv_state,
                     conv_weights,
                     self.short_conv_dilation,
-                    graph_inputs,
-                )
-                return None
-            decode_offsets = getattr(layer_attn_metadata, "ple_310_decode_offsets", None)
-            if decode_offsets is not None:
-                from vllm_ascend._310p.models.qwen4_exp.ple import commit_decode_history
-
-                commit_decode_history(
-                    conv_state,
-                    layer_attn_metadata.state_indices_tensor_d,
-                    decode_offsets,
                     self.conv_state_len,
-                )
+                ):
+                    return None
             use_pcp = hasattr(layer_attn_metadata, "pcp_restore_idx")
             conv_inputs = inputs
             conv_residual = residual
@@ -370,62 +359,6 @@ class AscendPCPPLELayer(Qwen4ExpPLELayer):
         return AscendPCPPLEBackend
 
 
-class _PLEMetadataIndexFill310(TorchDispatchMode):
-    """Handle the INT64 request labels used by the upstream mixed builder."""
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func == torch.ops.aten.index_fill_.int_Scalar:
-            target, dim, index, value = args
-            if target.device.type == "npu" and target.dtype == torch.int64:
-                if index.numel():
-                    labels = target.cpu()
-                    labels.index_fill_(dim, index.cpu(), value)
-                    target.copy_(labels)
-                return target
-        return func(*args, **(kwargs or {}))
-
-
-class Ascend310PPLEMetadataBuilder(PleShortConvAttentionMetadataBuilder):
-    def build(self, *args, **kwargs):
-        # The INT64 label writes belong to the speculative metadata path.
-        if not self.use_spec_decode or kwargs.get("num_decode_draft_tokens_cpu") is None:
-            return super().build(*args, **kwargs)
-        with _PLEMetadataIndexFill310():
-            return super().build(*args, **kwargs)
-
-
-class Ascend310PPLEBackend(PleShortConvAttentionBackend):
-    @staticmethod
-    def get_builder_cls():
-        return Ascend310PPLEMetadataBuilder
-
-
-class Ascend310PPLELayer(Qwen4ExpPLELayer):
-    def get_attn_backend(self):
-        return Ascend310PPLEBackend
-
-
-_ple_npu_lib = None
-
-
-def _register_310p_ple_ops(upstream):
-    global _ple_npu_lib
-    if _ple_npu_lib is not None:
-        return
-    from vllm.forward_context import get_forward_context
-
-    from vllm_ascend._310p.models.qwen4_exp.ple import ple_gate
-
-    def ngram_ids(input_ids, query_start_loc, ngram_context, output, layer_name):
-        layer = get_forward_context().no_compile_layers[layer_name]
-        if not getattr(layer.ple_embedding.ngram_embedding, "use_310p_graph_rows", False):
-            upstream.qwen4_exp_amd_ple_ngram_ids(input_ids, query_start_loc, ngram_context, output, layer_name)
-
-    _ple_npu_lib = torch.library.Library("vllm", "IMPL", "PrivateUse1")
-    _ple_npu_lib.impl("qwen4_exp_ple_gate", ple_gate)
-    _ple_npu_lib.impl("qwen4_exp_amd_ple_ngram_ids", ngram_ids)
-
-
 def _patch_legacy_prefill(ple_layer_cls: type[Any]) -> None:
     """Install the bounded legacy prefill path when upstream still exposes it.
 
@@ -453,10 +386,10 @@ def patch_upstream_ple_short_conv() -> None:
     # The AMD PLE class binds this function at module import time.  Replace
     # only that model-local binding; other platforms keep the upstream kernel.
     if use_qwen4_compatibility_backend():
-        from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv
+        from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv, register_ple_ops
 
         upstream_ple_layer.ple_conv = ple_conv
-        _register_310p_ple_ops(upstream_ple_layer)
+        register_ple_ops(upstream_ple_layer)
     else:
         upstream_ple_layer.ple_conv = _ple_conv_ascend
 

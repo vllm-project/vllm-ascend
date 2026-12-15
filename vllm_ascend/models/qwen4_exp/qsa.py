@@ -56,7 +56,6 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend._310p.models.qwen4_exp.qsa import dense_paged_qsa, graph_paged_qsa
 from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
@@ -480,12 +479,9 @@ def apply_qsa_rope(
     safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
     cos_sin = cache[safe_positions]
     if use_qwen4_compatibility_backend() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
-        # Select the same axis for both halves without strided in-place writes.
-        half = cos_sin.shape[-1] // 2
-        from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks
+        from vllm_ascend._310p.models.qwen4_exp.rope import merge_interleaved_mrope
 
-        axis1, axis2 = axis_masks(half, sections, positions.device)
-        cos_sin = torch.where(axis2, cos_sin[2], torch.where(axis1, cos_sin[1], cos_sin[0]))
+        cos_sin = merge_interleaved_mrope(cos_sin, sections, positions.device)
         return _apply_qsa_rotary(rotary_emb, tensor, *cos_sin.chunk(2, dim=-1))
     cos, sin = cos_sin.chunk(2, dim=-1)
 
@@ -513,22 +509,12 @@ def apply_qsa_rope(
 
 def _apply_qsa_rotary(rotary_emb, tensor, cos, sin):
     rotary_dim = int(rotary_emb.rotary_dim)
-    if (
-        use_qwen4_compatibility_backend()
-        and rotary_dim == 64
-        and getattr(rotary_emb, "is_neox_style", False)
-        and tensor.ndim == 3
-        and 0 < tensor.shape[0] <= 128
-        and 0 < tensor.shape[1] <= 8
-        and tensor.shape[2] in (128, 256)
-        and tensor.device.type == "npu"
-        and tensor.dtype == cos.dtype == sin.dtype == torch.float16
-        and cos.shape == sin.shape == (tensor.shape[0], 32)
-        and torch.npu.is_current_stream_capturing()
-    ):
-        op = getattr(torch.ops._C_ascend, "qwen4_qsa_rope_310", None)
-        if op is not None:
-            return op(tensor.contiguous(), cos.contiguous(), sin.contiguous())
+    if use_qwen4_compatibility_backend():
+        from vllm_ascend._310p.models.qwen4_exp.rope import try_fused_qsa_rope
+
+        result = try_fused_qsa_rope(rotary_emb, tensor, cos, sin)
+        if result is not None:
+            return result
     cos = cos.unsqueeze(1)
     sin = sin.unsqueeze(1)
     rotary = tensor[..., :rotary_dim]
@@ -1846,51 +1832,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     ) -> None:
         self.fuse_indexer_projection = False
         if use_qwen4_compatibility_backend():
-            from vllm_ascend._310p.models.qwen4_exp.patch_metadata import install_qsa_metadata_patch
+            from vllm_ascend._310p.models.qwen4_exp.qsa import configure_paged_qsa
 
-            install_qsa_metadata_patch()
-
-            # Limit the shared gather path to single-sequence deployments.
-            self._qsa_share_request_kv = vllm_config.scheduler_config.max_num_seqs == 1
-            self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
-            speculative = vllm_config.speculative_config
-            self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
-            # The upstream projections validate TP, and vLLM sizes the KV cache
-            # for the requested context. The Torch path uses the local head counts.
-            if self._long_qsa_310 and (
-                vllm_config.model_config.dtype != torch.float16
-                or speculative is not None
-                or vllm_config.parallel_config.data_parallel_size != 1
-                or vllm_config.parallel_config.pipeline_parallel_size != 1
-            ):
-                raise ValueError("310P long QSA requires FP16, DP1, PP1, and MTP disabled.")
-            from vllm.config.compilation import CUDAGraphMode
-
-            compilation = vllm_config.compilation_config
-            graph_decode = (
-                compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-                and (speculative is None or vllm_config.scheduler_config.max_num_seqs <= 2)
-                and (speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1))
-                and vllm_config.parallel_config.data_parallel_size == 1
-                and vllm_config.parallel_config.pipeline_parallel_size == 1
-            )
-            supported_spec = speculative is None or (
-                speculative.method == "mtp" and speculative.num_speculative_tokens == 1
-            )
-            if (
-                vllm_config.cache_config.cache_dtype not in ("auto", "float16")
-                or vllm_config.parallel_config.prefill_context_parallel_size != 1
-                or vllm_config.parallel_config.decode_context_parallel_size != 1
-                or not supported_spec
-                or (not vllm_config.model_config.enforce_eager and not graph_decode)
-                or vllm_config.cache_config.enable_prefix_caching
-                or vllm_config.kv_transfer_config is not None
-            ):
-                raise ValueError(
-                    "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
-                    "Use FULL_DECODE_ONLY without MTP, "
-                    "or up to two requests with one MTP draft."
-                )
+            configure_paged_qsa(self, vllm_config)
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
         kv_format = resolve_qsa_kv_cache_format(
             quant_config,
@@ -2394,61 +2338,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 raise RuntimeError("Fused QSA preparation requires an output gate")
 
         if use_qwen4_compatibility_backend():
-            if query is None or key is None or value is None:
-                raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
-            long_inputs = getattr(main_metadata, "qsa_310_long_graph_inputs", None)
-            if long_inputs is not None:
-                from vllm_ascend._310p.models.qwen4_exp.qsa_long import graph_sparse_paged_qsa
+            from vllm_ascend._310p.models.qwen4_exp.qsa import run_paged_qsa
 
-                graph_sparse_paged_qsa(
-                    self.indexer,
-                    hidden_states,
-                    positions,
-                    query,
-                    key,
-                    value,
-                    self.kv_cache,
-                    output,
-                    long_inputs,
-                    self.impl.scale,
-                    self._dense_qsa_budget,
-                )
-                return
-            graph_inputs = getattr(main_metadata, "qsa_310_graph_inputs", None)
-            if graph_inputs is not None:
-                graph_paged_qsa(query, key, value, self.kv_cache, output, graph_inputs, self.impl.scale)
-                return
-            if self._long_qsa_310:
-                from vllm_ascend._310p.models.qwen4_exp.qsa_long import sparse_paged_qsa
-
-                compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
-                sparse_paged_qsa(
-                    self.indexer,
-                    hidden_states,
-                    positions,
-                    query,
-                    key,
-                    value,
-                    self.kv_cache,
-                    output,
-                    main_metadata,
-                    side_metadata,
-                    compressed_metadata,
-                    self.impl.scale,
-                    self._dense_qsa_budget,
-                )
-                return
-            dense_paged_qsa(
-                query,
-                key,
-                value,
-                self.kv_cache,
-                output,
-                main_metadata,
-                side_metadata,
-                self.impl.scale,
-                self._dense_qsa_budget,
-                share_request_kv=self._qsa_share_request_kv,
+            run_paged_qsa(
+                self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata
             )
             return
 

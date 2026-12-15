@@ -6,6 +6,12 @@
 import math
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
+from vllm.v1.attention.backends.short_conv_attn import (
+    PleShortConvAttentionBackend,
+    PleShortConvAttentionMetadataBuilder,
+)
 
 from vllm_ascend.models.qwen4_exp.ops import grouped_gemma_rmsnorm
 
@@ -209,3 +215,83 @@ def ple_graph_decode(inputs, residual, outer_residual, state, weights, dilation,
     if outer_residual is not None:
         activated = (residual + activated).to(residual.dtype) + outer_residual
     residual.copy_(activated)
+
+
+class _PLEMetadataIndexFill310(TorchDispatchMode):
+    """Handle the INT64 request labels used by the upstream mixed builder."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten.index_fill_.int_Scalar:
+            target, dim, index, value = args
+            if target.device.type == "npu" and target.dtype == torch.int64:
+                if index.numel():
+                    labels = target.cpu()
+                    labels.index_fill_(dim, index.cpu(), value)
+                    target.copy_(labels)
+                return target
+        return func(*args, **(kwargs or {}))
+
+
+class Ascend310PPLEMetadataBuilder(PleShortConvAttentionMetadataBuilder):
+    def build(self, *args, **kwargs):
+        # The INT64 label writes belong to the speculative metadata path.
+        if not self.use_spec_decode or kwargs.get("num_decode_draft_tokens_cpu") is None:
+            return super().build(*args, **kwargs)
+        with _PLEMetadataIndexFill310():
+            return super().build(*args, **kwargs)
+
+
+class Ascend310PPLEBackend(PleShortConvAttentionBackend):
+    @staticmethod
+    def get_builder_cls():
+        return Ascend310PPLEMetadataBuilder
+
+
+class Ascend310PPLELayer(Qwen4ExpPLELayer):
+    def get_attn_backend(self):
+        return Ascend310PPLEBackend
+
+
+_ple_npu_lib = None
+
+
+def register_ple_ops(upstream):
+    global _ple_npu_lib
+    if _ple_npu_lib is not None:
+        return
+    from vllm.forward_context import get_forward_context
+
+    def ngram_ids(input_ids, query_start_loc, ngram_context, output, layer_name):
+        layer = get_forward_context().no_compile_layers[layer_name]
+        if not getattr(layer.ple_embedding.ngram_embedding, "use_310p_graph_rows", False):
+            upstream.qwen4_exp_amd_ple_ngram_ids(input_ids, query_start_loc, ngram_context, output, layer_name)
+
+    _ple_npu_lib = torch.library.Library("vllm", "IMPL", "PrivateUse1")
+    _ple_npu_lib.impl("qwen4_exp_ple_gate", ple_gate)
+    _ple_npu_lib.impl("qwen4_exp_amd_ple_ngram_ids", ngram_ids)
+
+
+def prepare_ple_decode(
+    layer_attn_metadata, inputs, residual, outer_residual, conv_state, conv_weights, dilation, history_length
+) -> bool:
+    graph_inputs = getattr(layer_attn_metadata, "ple_310_graph_inputs", None)
+    if graph_inputs is not None:
+        ple_graph_decode(
+            inputs,
+            residual,
+            outer_residual,
+            conv_state,
+            conv_weights,
+            dilation,
+            graph_inputs,
+        )
+        return True
+    decode_offsets = getattr(layer_attn_metadata, "ple_310_decode_offsets", None)
+    if decode_offsets is not None:
+        commit_decode_history(
+            conv_state,
+            layer_attn_metadata.state_indices_tensor_d,
+            decode_offsets,
+            history_length,
+        )
+    return False

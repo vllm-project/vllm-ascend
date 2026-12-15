@@ -51,7 +51,9 @@ def test_checkpoint_supports_both_index_names(checkpoint, index_name):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_native_decode_ple_shard_views(checkpoint, dtype):
     root, _ = checkpoint
-    table = ple.PLECheckpoint(root)
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    table = PLECheckpoint310(root)
     for ids in ([4, 0, 3, 3, 2, -1, 5], [3, 0, 2, 1, 4]):
         for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
             expected = table.lookup_cpu(torch.tensor([ids]), start, end, dtype)
@@ -63,7 +65,9 @@ def test_native_decode_ple_shard_views(checkpoint, dtype):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_native_decode_ple_batched_shard_views(checkpoint, dtype):
     root, data = checkpoint
-    table = ple.PLECheckpoint(root)
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
+
+    table = PLECheckpoint310(root)
     ids = torch.tensor([[4, 0, 3, 3, 2, -1, 5], [3, 0, 2, 1, 4, 5, -1]])[:, ::2]
     for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
         owned = (ids >= start) & (ids < end) & (ids >= 0) & (ids < len(data))

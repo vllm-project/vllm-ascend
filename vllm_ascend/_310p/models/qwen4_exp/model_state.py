@@ -61,11 +61,11 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             layer for layer in self.qsa_prepared_input_adapter._layers if not layer.layer_name.startswith("mtp.")
         )
         self._graph_ple_layers = []
-        from vllm_ascend.models.qwen4_exp.ple_embedding import AscendPLEHostEmbedding
+        from .ple_embedding import Ascend310PPLEHostEmbedding
 
         for layer in model.modules():
             embedding = getattr(layer, "ngram_embedding", None)
-            if isinstance(embedding, AscendPLEHostEmbedding):
+            if isinstance(embedding, Ascend310PPLEHostEmbedding):
                 embedding.init_310p_graph_rows(capacity, layer.ngram_heads, device)
                 self._graph_ple_layers.append(layer)
         self._ple_hash_constants_cpu = {}

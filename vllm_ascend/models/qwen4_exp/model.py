@@ -52,7 +52,7 @@ from . import (
     ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
 )
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
-from .ple import Ascend310PPLELayer, AscendPCPPLELayer, patch_upstream_ple_short_conv
+from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
@@ -107,6 +107,9 @@ upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter
 upstream_model.sp_shard = sp_shard
 if use_qwen4_compatibility_backend():
     from vllm_ascend._310p.models.qwen4_exp import ple as ple_310
+    from vllm_ascend._310p.models.qwen4_exp import ple_embedding as ple_embedding_310
+
+    ple_embedding_310.register_310p_ple_embedding()
 
     upstream_ple.ple_ngram_ids = ple_310.ple_ngram_ids
     upstream_ple.ple_gate = ple_310.ple_gate
@@ -122,6 +125,8 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
     if use_qwen4_compatibility_backend():
+        from vllm_ascend._310p.models.qwen4_exp.ple import Ascend310PPLELayer
+
         return Ascend310PPLELayer(config, vllm_config=vllm_config, **kwargs)
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
