@@ -431,8 +431,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Block Verification
 
-Add this to `speculative_config` to verify draft tokens as a block while
-preserving the target sampling distribution.
+Add this to `speculative_config` to verify draft tokens as a block.
 
 ```json
 {
@@ -471,16 +470,17 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-Greedy requests retain greedy verification. Use Block Verification separately
-from Entropy Verify and synthetic rejection sampling.
+Greedy requests retain greedy verification. Block Verification preserves the
+target distribution when Entropy Verify is disabled. Synthetic rejection
+sampling uses a separate verification method.
 
 #### Entropy Verify
 
 Entropy Verify changes the acceptance threshold for
 non-greedy requests to improve throughput.
 
-Keep `rejection_sample_method` at its default, `"standard"`, and add this to
-`additional_config` (`--additional-config` for online serving).
+Set `rejection_sample_method` to `"standard"` (the default) or `"block"` and add
+the following to `additional_config` (`--additional-config` for online serving).
 
 ```json
 {
@@ -539,9 +539,14 @@ vllm serve Qwen/Qwen3-8B \
 The threshold per position is `min(exp(-entropy * posterior_alpha), posterior_threshold)`,
 using entropy computed after request sampling settings.
 
+To combine the two features, change `"rejection_sample_method": "standard"` to
+`"rejection_sample_method": "block"` in either example above. Each draft
+prefix uses the entropy at its last position. Rejected tokens still use
+block verification's recovery distribution.
+
 !!! warning
 
-    Changing the acceptance threshold can change generated tokens. Evaluate
+    Entropy Verify can change the sampling distribution in both modes. Evaluate
     output quality on your workload before using Entropy Verify in production.
 
 #### Synthetic Rejection Sampling
