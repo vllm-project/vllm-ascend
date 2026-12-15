@@ -32,6 +32,14 @@ def load_adapter():
     quant_type = NS(W4A8="W4A8")
     config = ModuleType("vllm_ascend.ascend_config")
     config.get_ascend_config = Mock()
+    config_path = path.parents[2] / "ascend_config.py"
+    role_node = next(
+        n
+        for n in ast.parse(config_path.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.FunctionDef) and n.name == "is_qwen_moe_prefill_node"
+    )
+    exec(compile(ast.Module(body=[role_node], type_ignores=[]), str(config_path), "exec"), config.__dict__)
+
     envs = NS(TASK_QUEUE_ENABLE="0")
     with patch.dict(
         sys.modules,
@@ -55,6 +63,7 @@ def make_config():
             enable_expert_parallel=False, enable_eplb=False, use_sequence_parallel_moe=False, enable_dbo=False
         ),
         model_config=NS(enforce_eager=True, hf_text_config=NS(model_type="qwen3_5_moe_text", num_hidden_layers=40)),
+        kv_transfer_config=NS(kv_role="kv_producer", is_kv_producer=True, is_kv_consumer=False),
         lora_config=None,
         compilation_config=NS(static_forward_context={}),
     )
@@ -134,7 +143,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
         config.lora_config = object()
         self.assertEqual(self.op.configuration_reason(config), "lora")
 
-    def test_piecewise_configuration_for_both_pd_roles(self):
+    def test_piecewise_configuration_only_changes_dedicated_p(self):
         root = Path(__file__).resolve().parents[4]
         path = root / "vllm_ascend/platform.py"
         node = next(
@@ -142,7 +151,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             for n in ast.parse(path.read_text(encoding="utf-8")).body
             if isinstance(n, ast.FunctionDef) and n.name == "_configure_qwen_moe_piecewise"
         )
-        symbols = {"logger": Mock()}
+        symbols = {"logger": Mock(), "is_qwen_moe_prefill_node": self.op.is_qwen_moe_prefill_node}
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), symbols)
         graph_modes = NS(NONE="NONE", PIECEWISE="PIECEWISE")
         compilation_modes = NS(VLLM_COMPILE=3)
@@ -153,25 +162,57 @@ class TestQwenMoEAdapter(unittest.TestCase):
                 "vllm.config.compilation": NS(CUDAGraphMode=graph_modes),
             },
         ):
-            for role in ("kv_producer", "kv_consumer"):
+            for role, producer, consumer in (
+                ("kv_producer", True, False),
+                ("kv_consumer", False, True),
+                ("kv_both", True, True),
+                (None, False, False),
+                ("MultiConnector", True, False),
+                ("MultiConnector", True, True),
+            ):
                 for mode in ("off", "auto", "required"):
                     for graph in ("NONE", "FULL_DECODE_ONLY", "PIECEWISE"):
                         for eager in (False, True):
                             with self.subTest(role=role, mode=mode, graph=graph, eager=eager):
                                 config = make_config()
-                                config.kv_transfer_config = NS(kv_role=role)
+                                config.kv_transfer_config = (
+                                    NS(kv_role=role, is_kv_producer=producer, is_kv_consumer=consumer)
+                                    if role is not None
+                                    else None
+                                )
                                 config.model_config.enforce_eager = eager
                                 config.compilation_config.cudagraph_mode = graph
                                 config.compilation_config.mode = 0
                                 ascend = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe=mode))
                                 symbols[node.name](config, ascend)
-                                enabled = mode != "off" and graph != "NONE" and not eager
+                                enabled = producer and not consumer and mode != "off" and graph != "NONE" and not eager
                                 self.assertEqual(
                                     config.compilation_config.cudagraph_mode, "PIECEWISE" if enabled else graph
                                 )
                                 self.assertEqual(config.compilation_config.mode, 3 if enabled else 0)
                                 if enabled:
                                     self.assertFalse(config.compilation_config.use_breakable_cudagraph)
+
+    def test_non_p_skips_weights_backend_and_adapters_even_when_required(self):
+        for producer, consumer in ((False, True), (True, True), (False, False)):
+            for mode in ("auto", "required"):
+                with self.subTest(producer=producer, consumer=consumer, mode=mode):
+                    config = make_config()
+                    config.kv_transfer_config = NS(is_kv_producer=producer, is_kv_consumer=consumer)
+                    # The D path must not be rejected by P-only parallel restrictions.
+                    config.parallel_config.data_parallel_size = 2
+                    self.op.get_ascend_config.return_value = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe=mode))
+                    model, layer = Mock(), NS()
+                    with patch.object(self.op, "load_backend") as backend:
+                        self.op.prepare_expert_carriers(layer, config)
+                        self.op.initialize_qwen_moe_adapters(model, config)
+                    self.assertEqual(self.op.configuration_reason(config), "not_prefill_node")
+                    self.assertFalse(hasattr(layer, "_qwen_moe_layouts"))
+                    self.assertEqual(config.compilation_config.static_forward_context, {})
+                    model.named_modules.assert_not_called()
+                    backend.assert_not_called()
+        config.kv_transfer_config = None
+        self.assertEqual(self.op.configuration_reason(config), "not_prefill_node")
 
     def test_eager_boundary_rechecks_fallback_and_propagates_failure(self):
         x, residual = torch.ones(4, 8), torch.full((4, 8), 2.0)

@@ -3,12 +3,15 @@ entries:
   - category: feature
     text: >-
       Added an optional A3 backend that fuses post-attention residual
-      normalization and W4A8 MoE for Qwen3.5/3.6 using shared expert-weight storage.
+      normalization and W4A8 MoE for Qwen3.5/3.6 on dedicated KV-producer P nodes
+      using shared expert-weight storage.
       Enable it with ascend_fusion_config.qwen_add_rms_norm_moe set to auto or
       required, the matching Ascend910C FlashInfer wheel, and TASK_QUEUE_ENABLE=0.
-      P and D use PIECEWISE when graphs are enabled: surrounding operations are
+      P uses PIECEWISE when graphs are enabled: surrounding operations are
       captured while the fused MoE executes eagerly outside capture. Explicit
       eager execution remains available; the FlashInfer package need not support
       direct capture of this operator.
+      D nodes, mixed-role engines and instances without KV transfer retain their
+      original MoE and graph settings, including when required is configured.
       It is off by default, and unsupported configurations retain the original
       execution path under auto mode.

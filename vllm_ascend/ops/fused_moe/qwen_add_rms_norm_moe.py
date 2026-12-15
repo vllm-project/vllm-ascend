@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional Qwen residual/norm/MoE adapter shared by P and D.
+"""Optional Qwen residual/norm/MoE adapter for dedicated prefill nodes.
 
 Fingerprint physical bytes while weights are logical ND; after normal NZ
 conversion expose verified, non-owning ND descriptors over the same allocation.
@@ -18,7 +18,7 @@ from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend import envs
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_qwen_moe_prefill_node
 from vllm_ascend.quantization.quant_type import QuantType
 
 MAX_TOKENS = 32768
@@ -46,7 +46,9 @@ class UnsupportedQwenMoE(ValueError):
 
 
 def configuration_reason(config) -> str | None:
-    """Static policy, independent of the prefill/decode role."""
+    """Static P-only policy, followed by the supported execution constraints."""
+    if not is_qwen_moe_prefill_node(config):
+        return "not_prefill_node"
     parallel = config.parallel_config
     for name in (
         "tensor_parallel_size",
@@ -267,7 +269,7 @@ class ExpertCarriers(torch.nn.Module):
 
 def prepare_expert_carriers(layer, config) -> None:
     """Called after logical weight processing, BEFORE the existing NZ cast."""
-    if config is None:
+    if config is None or not is_qwen_moe_prefill_node(config):
         return
     try:
         mode = get_ascend_config().ascend_fusion_config.qwen_add_rms_norm_moe
@@ -493,7 +495,11 @@ class QwenMoEAdapter(torch.nn.Module):
 def initialize_qwen_moe_adapters(model, config) -> None:
     """Prepare only target-model decoder layers, before memory profiling."""
     mode = get_ascend_config().ascend_fusion_config.qwen_add_rms_norm_moe
-    if mode == "off" or config.model_config.hf_text_config.model_type != "qwen3_5_moe_text":
+    if (
+        mode == "off"
+        or not is_qwen_moe_prefill_node(config)
+        or config.model_config.hf_text_config.model_type != "qwen3_5_moe_text"
+    ):
         return
     from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
 
