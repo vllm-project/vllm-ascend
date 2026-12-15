@@ -69,7 +69,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -2176,12 +2176,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             dp_tokens = _EXTRA_CTX.max_tokens_across_dp
             if dp_tokens is not None:
                 o_capacity = max(o_capacity, dp_tokens)
-        # Kimi's fused O-projection reduce-scatters over tokens, so the
+        # A token-sharded O-projection (declared by the model adapter via
+        # TOKEN_SHARDED_O_OUTPUT) reduce-scatters over tokens, so the
         # preallocated output is the TP shard of the full padded bucket.
         # The NoPE trim below must not shrink the projection input or the
         # destination, or short prefills misalign the shard (see #26094).
         token_sharded_o_capacity = None
-        if isinstance(getattr(self.o_proj, "custom_op", None), KimiOProjMMReduceScatterOp) and not self.pcp_enabled:
+        o_custom_op = getattr(self.o_proj, "custom_op", None)
+        if getattr(o_custom_op, "TOKEN_SHARDED_O_OUTPUT", False) and not self.pcp_enabled:
             token_sharded_o_capacity = hidden_states.shape[0]
         begin_gate = getattr(self, "begin_gate", None)
         # Gather before NoPE trims live rows so idle and active ranks send the same shape.
