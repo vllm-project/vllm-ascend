@@ -12,8 +12,33 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 
-from vllm_ascend.patch.worker import patch_model_runner  # noqa: F401
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize(("pool", "lookahead"), [(4, 0), (4, 5), (16, 3)])
+def test_legacy_block_table_keeps_private_kpool_ring(pool, lookahead):
+    ring = AscendIndexerKPoolTailSpec(
+        block_size=pool,
+        sliding_window=pool,
+        compress_ratio=pool,
+        ring_capacity=pool + lookahead,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float32,
+    )
+    window = SlidingWindowSpec(
+        block_size=pool,
+        sliding_window=pool,
+        extra_retained_tokens=lookahead,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert patch_model_runner._legacy_sliding_window_reach(ring) == 0
+    assert patch_model_runner._legacy_sliding_window_reach(window) == pool - 1 + lookahead
 
 
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():

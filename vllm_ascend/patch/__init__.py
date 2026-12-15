@@ -1190,6 +1190,8 @@
 #       first-tensor wrapper in patch_attn_utils.py.
 #       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
 #       block copies when the supported upstream exports that collector.
+#       On vLLM 0.34.0, exclude fixed ring pages from sliding-window masking.
+#       Newer versions obtain the window reach from the cache manager.
 #    Related PR (if no, explain why):
 #       No upstream PR linked; this adapts Ascend multi-tensor allocations.
 #    Future Plan:
