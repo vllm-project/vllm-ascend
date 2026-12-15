@@ -90,7 +90,9 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
         self.quant_config = vllm_config.quant_config
         self.model = self.model_cls(config, self.quant_config)
         self.lm_head = ParallelLMHead(config.padded_vocab_size, config.hidden_size, params_dtype=torch.float32)
-        self.logits_processor = LogitsProcessor(config.vocab_size, soft_cap=config.final_logit_softcapping)
+        self.logits_processor = LogitsProcessor(
+            config.padded_vocab_size, org_vocab_size=config.vocab_size, soft_cap=config.final_logit_softcapping
+        )
         root = Path(vllm_config.model_config.model)
         index = json.loads((root / "model.safetensors.index.json").read_bytes())["weight_map"]
         self.required_keys = {k for k in index if k.startswith("model.llm.")}
