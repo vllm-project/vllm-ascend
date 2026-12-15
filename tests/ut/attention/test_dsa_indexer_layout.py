@@ -125,14 +125,14 @@ class TestOperatorViews:
         query_scale = torch.zeros((2, 2, 4), dtype=torch.uint8)
         key_scale = torch.zeros((3, 1, 4), dtype=torch.uint8)
 
-        assert MXFP4_INDEXER_LAYOUT.query_scale_view(query_scale).shape == (2, 2, 2, 2)
-        assert MXFP4_INDEXER_LAYOUT.query_scale_view(query_scale).dtype == torch.float8_e8m0fnu
-        assert MXFP4_INDEXER_LAYOUT.key_scale_view(key_scale).shape == (3, 1, 2, 2)
+        assert MXFP4_INDEXER_LAYOUT.scale_view(query_scale).shape == (2, 2, 2, 2)
+        assert MXFP4_INDEXER_LAYOUT.scale_view(query_scale).dtype == torch.float8_e8m0fnu
+        assert MXFP4_INDEXER_LAYOUT.scale_view(key_scale).shape == (3, 1, 2, 2)
 
     def test_unpacked_layouts_pass_scales_through(self):
         scale = torch.zeros((2, 2, 1), dtype=torch.float32)
 
-        assert FP8_INDEXER_LAYOUT.query_scale_view(scale) is scale
+        assert FP8_INDEXER_LAYOUT.scale_view(scale) is scale
         assert FP8_INDEXER_LAYOUT.data_view(scale) is scale
 
     def test_data_view_packs_two_values_per_byte(self):

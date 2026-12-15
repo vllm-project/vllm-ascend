@@ -262,23 +262,13 @@ class AscendIndexerOps:
         metadata: typing.Any,
     ) -> torch.Tensor:
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
-        if self.layout.mxfp4:
-            # The packed-E2M1 contract (64-byte rows, uint8 K plane) is served by
-            # the packaged V2 operator: the in-tree wrapper validates a 128-wide
-            # q/key tensor that a packed FP4 tensor cannot express.
-            return self.device_operator.dsa_indexer_select_mxfp4(
-                query,
-                weights,
-                query_scale,
-                key_cache,
-                scale_cache,
-                metadata,
-                self.layout,
-                index_topk=self.index_topk,
-            )
-        topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        # One call site for both cache formats: the adaptor picks the operator and
+        # the K operand (FP8 keeps the in-tree wrapper and its dtype view; packed
+        # MXFP4 needs the packaged V2 operator and the raw uint8 page).
+        select_op = self.device_operator.dsa_indexer_select_op(self.layout)
+        topk_idxs, _ = select_op(
             query=self.layout.data_view(query),
-            key=self.layout.data_view(key_cache),
+            key=self.device_operator.dsa_indexer_select_key(self.layout, key_cache),
             weights=self.device_operator.prepare_dsa_indexer_weights(weights, self.layout),
             query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(query_scale, self.layout),
             key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache, self.layout),

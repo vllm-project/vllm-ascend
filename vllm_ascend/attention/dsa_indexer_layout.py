@@ -19,7 +19,6 @@ and silently disagree after a new format is added.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import cache
 
 import torch
 from vllm.config import VllmConfig
@@ -37,12 +36,6 @@ MX_E8M0_SCALE_PACK = 2
 QUANT_MODE_FP8 = 1
 QUANT_MODE_INT8 = 2
 QUANT_MODE_MXFP4 = 5
-
-
-@cache
-def _dtype_size(dtype: torch.dtype) -> int:
-    """Itemsize of a torch dtype without allocating a tensor."""
-    return dtype.itemsize
 
 
 @dataclass(frozen=True)
@@ -65,7 +58,7 @@ class DSAIndexerLayout:
 
     @property
     def row_bytes(self) -> int:
-        return self.data_head_size * _dtype_size(self.data_dtype) + self.scale_dim * _dtype_size(self.scale_dtype)
+        return self.data_head_size * self.data_dtype.itemsize + self.scale_dim * self.scale_dtype.itemsize
 
     @property
     def scale_op_dtype(self) -> torch.dtype:
@@ -83,25 +76,19 @@ class DSAIndexerLayout:
         # (one byte holds two 4-bit values, so the shape is unchanged).
         return tensor.view(torch.float4_e2m1fn_x2)
 
-    def query_scale_view(self, scale: torch.Tensor) -> torch.Tensor:
-        """Reshape one query scale row into the operator's (D/64, 2) pair."""
-        if not self.mxfp4:
-            return scale
-        if tuple(scale.shape[-2:]) != (MX_E8M0_SCALE_PACK, MX_E8M0_SCALE_PACK):
-            # The CANN MX quantizer already returns the (2, 2) pair layout;
-            # the Ascend C MX quantizer hands back the flat four bytes.
-            scale = scale.unflatten(-1, (MX_E8M0_SCALE_PACK, MX_E8M0_SCALE_PACK))
-        return scale.view(self.scale_op_dtype)
+    def scale_view(self, scale: torch.Tensor) -> torch.Tensor:
+        """Present one scale row as the operator's (D/64, 2) E8M0 pair.
 
-    def key_scale_view(self, scale: torch.Tensor) -> torch.Tensor:
-        """Reshape one key scale row into the operator's last two axes.
-
-        The A5 MXFP4 operator requires the E8M0 dtype for both scales even
-        though the cache stores them as raw bytes.
+        The Ascend C MX quantizer and the cache planes hand back the flat four
+        bytes, while the packaged quantizer may already return the pair, so the
+        reshape is skipped when the last axes are already packed. The A5 MXFP4
+        operator requires the E8M0 dtype even though the cache stores raw bytes.
         """
         if not self.mxfp4:
             return scale
-        return scale.unflatten(-1, (MX_E8M0_SCALE_PACK, MX_E8M0_SCALE_PACK)).view(self.scale_op_dtype)
+        if tuple(scale.shape[-2:]) != (MX_E8M0_SCALE_PACK, MX_E8M0_SCALE_PACK):
+            scale = scale.unflatten(-1, (MX_E8M0_SCALE_PACK, MX_E8M0_SCALE_PACK))
+        return scale.view(self.scale_op_dtype)
 
 
 FP8_INDEXER_LAYOUT = DSAIndexerLayout(
@@ -190,17 +177,15 @@ def layout_from_indexer_spec(spec: object) -> DSAIndexerLayout:
     scale_dtype = getattr(spec, "scale_dtype", None)
     scale_dim = getattr(spec, "scale_dim", 0)
     head_size = getattr(spec, "head_size", 0)
-    if dtype == MXFP4_INDEXER_LAYOUT.data_dtype and scale_dtype == MXFP4_INDEXER_LAYOUT.scale_dtype:
-        if scale_dim != MXFP4_INDEXER_LAYOUT.scale_dim or head_size != MXFP4_INDEXER_LAYOUT.data_head_size:
+    for layout in (MXFP4_INDEXER_LAYOUT, FP8_INDEXER_LAYOUT, INT8_INDEXER_LAYOUT):
+        if dtype != layout.data_dtype or scale_dtype != layout.scale_dtype:
+            continue
+        if scale_dim != layout.scale_dim or (layout.mxfp4 and head_size != layout.data_head_size):
             raise ValueError(
-                "MXFP4 indexer cache spec must have "
-                f"{MXFP4_INDEXER_LAYOUT.data_head_size} data bytes and {MXFP4_INDEXER_LAYOUT.scale_dim} "
-                f"scale bytes per row, got {head_size} and {scale_dim}"
+                f"{layout.name.upper()} indexer cache spec must have {layout.data_head_size} data bytes and "
+                f"{layout.scale_dim} scale bytes per row, got {head_size} and {scale_dim}"
             )
-        return MXFP4_INDEXER_LAYOUT
-    for layout in (FP8_INDEXER_LAYOUT, INT8_INDEXER_LAYOUT):
-        if dtype == layout.data_dtype and scale_dtype == layout.scale_dtype and scale_dim == layout.scale_dim:
-            return layout
+        return layout
     raise ValueError(
         "Unsupported DeepSeek V4 indexer cache spec for quantization: "
         f"dtype={dtype}, scale_dtype={scale_dtype}, scale_dim={scale_dim}"

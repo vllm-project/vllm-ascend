@@ -17,7 +17,6 @@
 #
 import os
 from functools import lru_cache
-from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -56,14 +55,20 @@ def _reject_mxfp4_on_older_devices(layout: "DSAIndexerLayout") -> None:
         raise NotImplementedError("The MXFP4 indexer cache is only implemented on Ascend 950 (A5)")
 
 
-def _packaged_indexer_cache_op():
-    """Return the packaged Ascend C indexer cache writer, or None when absent."""
+def _cann_transformer_ops():
+    """The packaged CANN operator namespace, or None when the package is absent."""
     try:
         from importlib import import_module
 
-        return import_module("cann_ops_transformer.ops").indexer_quant_cache
-    except (ImportError, AttributeError):
+        return import_module("cann_ops_transformer.ops")
+    except ImportError:
         return None
+
+
+def _packaged_indexer_cache_op():
+    """Return the packaged Ascend C indexer cache writer, or None when absent."""
+    ops = _cann_transformer_ops()
+    return getattr(ops, "indexer_quant_cache", None) if ops is not None else None
 
 
 def _write_mxfp4_index_key(key, slot_mapping, data_cache, scale_cache) -> None:
@@ -940,12 +945,24 @@ class BaseDeviceAdaptor:
         return indexer_scale_cache.squeeze(-2).to(torch.float16)
 
     @staticmethod
-    def dsa_indexer_select_mxfp4(
-        query, weights, query_scale, key_cache, scale_cache, metadata, layout: "DSAIndexerLayout", *, index_topk: int
-    ):
-        """MXFP4 index selection needs the A5 packed-E2M1 operator."""
+    def dsa_indexer_select_op(layout: "DSAIndexerLayout"):
+        """Lightning-indexer entry the indexer scores with for this cache layout.
+
+        Non-A5 devices always use the in-tree csrc wrapper; A5 swaps in the
+        packaged operator for the packed MXFP4 cache.
+        """
         _reject_mxfp4_on_older_devices(layout)
-        raise NotImplementedError("The MXFP4 indexer cache is only implemented on Ascend 950 (A5)")
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2
+
+    @staticmethod
+    def dsa_indexer_select_key(layout: "DSAIndexerLayout", key_cache):
+        """K operand handed to that entry.
+
+        FP8/INT8 caches are a plain dtype view; the packed MXFP4 operator takes
+        the raw uint8 page instead.
+        """
+        _reject_mxfp4_on_older_devices(layout)
+        return layout.data_view(key_cache)
 
     @staticmethod
     def get_packaged_indexer_metadata_op():
@@ -1294,7 +1311,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     @lru_cache(maxsize=1)
     def _load_cann_quant_lightning_indexer_ops():
-        ops = import_module("cann_ops_transformer.ops")
+        ops = _cann_transformer_ops()
+        if ops is None:
+            raise ImportError("cann_ops_transformer is required for the packaged QLI operator")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
@@ -1762,52 +1781,33 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def prepare_dsa_indexer_query_scale(q_scale, layout: "DSAIndexerLayout"):
         """A5: FP32 per-token scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
         if layout.mxfp4:
-            return layout.query_scale_view(q_scale)
+            return layout.scale_view(q_scale)
         return q_scale.float()
 
     @staticmethod
     def prepare_dsa_indexer_key_scale(indexer_scale_cache, layout: "DSAIndexerLayout"):
         """A5: FP32 per-token scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
         if layout.mxfp4:
-            return layout.key_scale_view(indexer_scale_cache)
+            return layout.scale_view(indexer_scale_cache)
         return indexer_scale_cache.squeeze(-2).float()
 
     @staticmethod
-    def dsa_indexer_select_mxfp4(
-        query, weights, query_scale, key_cache, scale_cache, metadata, layout: "DSAIndexerLayout", *, index_topk: int
-    ):
-        """Run the A5 MXFP4 lightning indexer on the packed E2M1 operands.
+    def dsa_indexer_select_op(layout: "DSAIndexerLayout"):
+        """Lightning-indexer entry for this cache layout on A5.
 
-        The query stays packed at D/2 bytes per head, the K plane is the uint8
-        cache itself, and both scales carry one E8M0 byte per 32 values. This is
-        the same operator contract the A5 C4 KPool indexer uses; the in-tree
-        ``npu_quant_lightning_indexer_v2`` wrapper cannot express it because it
-        validates a 128-wide query tensor.
+        FP8/INT8 keep the in-tree csrc wrapper (it also serves the DCP local
+        candidate path); the packed MXFP4 cache is only expressible with the
+        packaged V2 operator.
         """
         if not layout.mxfp4:
-            raise ValueError("dsa_indexer_select_mxfp4 requires an MXFP4 indexer layout")
+            return torch.ops._C_ascend.npu_quant_lightning_indexer_v2
         _, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-        topk_indices, _ = quant_li_op(
-            layout.data_view(query),
-            key_cache,
-            A5DeviceAdaptor.prepare_dsa_indexer_weights(weights, layout),
-            A5DeviceAdaptor.prepare_dsa_indexer_query_scale(query_scale, layout),
-            A5DeviceAdaptor.prepare_dsa_indexer_key_scale(scale_cache, layout),
-            topk=index_topk,
-            quant_mode=layout.quant_mode,
-            cu_seqlens_q=metadata.qli_cu_seqlens_q,
-            seqused_k=metadata.qli_seqused_k,
-            cmp_residual_k=metadata.qli_cmp_residual_k,
-            block_table=metadata.block_table,
-            metadata=metadata.qli_metadata,
-            max_seqlen_q=-1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=4,
-            return_value=0,
-        )
-        return topk_indices
+        return quant_li_op
+
+    @staticmethod
+    def dsa_indexer_select_key(layout: "DSAIndexerLayout", key_cache):
+        """K operand: an FP8/INT8 dtype view, or the raw uint8 page for MXFP4."""
+        return key_cache if layout.mxfp4 else layout.data_view(key_cache)
 
     @staticmethod
     def get_packaged_indexer_metadata_op():

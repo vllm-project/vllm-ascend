@@ -515,91 +515,48 @@ class TestIndexerOps:
         )
 
         with (
-            patch.object(DeviceOperator, "dsa_indexer_select_mxfp4", return_value=topk_indices) as select_mxfp4,
+            patch.object(DSAIndexerLayout, "data_view", lambda self, tensor: tensor),
+            patch.object(DeviceOperator, "dsa_indexer_select_key", side_effect=lambda layout, key: key),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_weights", side_effect=lambda value, layout: value),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_query_scale", side_effect=lambda value, layout: value),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_key_scale", side_effect=lambda value, layout: value),
+            patch.object(
+                DeviceOperator,
+                "dsa_indexer_select_op",
+                return_value=lambda **kwargs: (topk_indices, None),
+            ) as select_op,
             patch.object(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", create=True) as csrc_op,
         ):
             actual = indexer_ops.select_topk(query, weights, query_scale, key_cache, scale_cache, metadata)
 
         assert actual is topk_indices
-        select_mxfp4.assert_called_once_with(
-            query,
-            weights,
-            query_scale,
-            key_cache,
-            scale_cache,
-            metadata,
-            MXFP4_INDEXER_LAYOUT,
-            index_topk=5,
-        )
+        select_op.assert_called_once_with(MXFP4_INDEXER_LAYOUT)
         csrc_op.assert_not_called()
 
 
-class TestA5Mxfp4IndexerOp:
-    def test_packs_operands_for_the_cann_v2_operator(self):
+class TestA5IndexerSelectSeams:
+    def test_mxfp4_selects_the_packaged_operator_and_fp8_the_in_tree_one(self):
         from vllm_ascend.device.device_op import A5DeviceAdaptor
 
-        captured = {}
-
-        def fake_op(*args, **kwargs):
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            return torch.zeros((2, 1, 5), dtype=torch.int32), None
-
-        query = torch.zeros((2, 2, 64), dtype=torch.uint8)
-        key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
-        scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
-        query_scale = torch.zeros((2, 2, 4), dtype=torch.uint8)
-        weights = torch.ones((2, 2))
-        metadata = SimpleNamespace(
-            block_table=torch.tensor([[0]], dtype=torch.int32),
-            qli_metadata=torch.empty(0, dtype=torch.int32),
-            qli_cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32),
-            qli_seqused_k=torch.tensor([1], dtype=torch.int32),
-            qli_cmp_residual_k=torch.tensor([0], dtype=torch.int32),
-        )
-
+        fake_op = object()
+        csrc_op = object()
         with (
-            patch.object(DSAIndexerLayout, "data_view", lambda self, tensor: tensor),
             patch.object(
                 A5DeviceAdaptor,
                 "_load_cann_quant_lightning_indexer_ops",
                 lambda: (None, fake_op),
             ),
+            patch.object(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", csrc_op, create=True),
         ):
-            result = A5DeviceAdaptor.dsa_indexer_select_mxfp4(
-                query, weights, query_scale, key_cache, scale_cache, metadata, MXFP4_INDEXER_LAYOUT, index_topk=5
-            )
+            assert A5DeviceAdaptor.dsa_indexer_select_op(MXFP4_INDEXER_LAYOUT) is fake_op
+            assert A5DeviceAdaptor.dsa_indexer_select_op(FP8_INDEXER_LAYOUT) is csrc_op
 
-        assert result.shape == (2, 1, 5)
-        args = captured["args"]
-        assert args[0] is query
-        assert args[1] is key_cache
-        assert args[2] is weights
-        assert args[3].shape == (2, 2, 2, 2)
-        assert args[4].shape == (1, 1, 1, 2, 2)
-        kwargs = captured["kwargs"]
-        assert kwargs["quant_mode"] == 5
-        assert kwargs["topk"] == 5
-        assert kwargs["cmp_ratio"] == 4
-        assert kwargs["cmp_residual_k"] is metadata.qli_cmp_residual_k
-        assert kwargs["layout_q"] == "TND"
-        assert kwargs["layout_k"] == "PA_BBND"
-        assert kwargs["mask_mode"] == 3
-
-    def test_rejects_a_non_mxfp4_layout(self):
+    def test_select_key_keeps_the_raw_page_for_mxfp4_and_views_fp8(self):
         from vllm_ascend.device.device_op import A5DeviceAdaptor
 
-        with pytest.raises(ValueError, match="requires an MXFP4 indexer layout"):
-            A5DeviceAdaptor.dsa_indexer_select_mxfp4(
-                torch.zeros((1, 1, 64), dtype=torch.uint8),
-                torch.ones((1, 1)),
-                torch.zeros((1, 1, 4), dtype=torch.uint8),
-                torch.zeros((1, 1, 1, 64), dtype=torch.uint8),
-                torch.zeros((1, 1, 1, 4), dtype=torch.uint8),
-                SimpleNamespace(),
-                FP8_INDEXER_LAYOUT,
-                index_topk=5,
-            )
+        page = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
+        assert A5DeviceAdaptor.dsa_indexer_select_key(MXFP4_INDEXER_LAYOUT, page) is page
+        assert A5DeviceAdaptor.dsa_indexer_select_key(FP8_INDEXER_LAYOUT, page) is page
 
 
 def _make_vllm_config_for_k_dtype(indexer_kv_dtype: str) -> SimpleNamespace:
