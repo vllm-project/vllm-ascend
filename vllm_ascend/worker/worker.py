@@ -514,7 +514,6 @@ class NPUWorker(GPUWorker):
             # matching weights wake would reject FRACTAL_NZ.
             self._check_nz_disabled()
         if "kv_cache" in tags:
-            # The upstream discard hook unregisters KV before releasing the pool.
             self.synchronize_device()
         super().discard(tags)
         if "kv_cache" in tags:
