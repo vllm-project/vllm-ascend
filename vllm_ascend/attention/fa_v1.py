@@ -24,6 +24,17 @@ from vllm_ascend.attention.utils import KVCacheRuntimeShapes, uses_pcp_sharded_l
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
+def _flash_attn_buffer_view(buffer: torch.Tensor, length: int) -> torch.Tensor:
+    """Expose only the active prefix to CANN while keeping the graph capture address."""
+    # A regular tensor slice retains the full storage size. FlashAttnMetadata
+    # can then read unused query boundaries past the end of the current batch.
+    assert buffer.is_contiguous() and buffer.storage_offset() == 0 and 0 < length <= buffer.numel()
+    storage = buffer.untyped_storage()[: length * buffer.element_size()]
+    view = torch.empty(0, device=buffer.device, dtype=buffer.dtype).set_(storage, 0, (length,), (1,))
+    assert view.data_ptr() == buffer.data_ptr()
+    return view
+
+
 @dataclass
 class AscendFlashAttentionMetadata(AscendMetadata):
     flash_attn_mask: torch.Tensor | None = None
@@ -86,8 +97,8 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         lengths = metadata.seq_lens_gpu[:num_reqs].int().clamp(min=1)
         if self.plan_buffer is not None:
             # Replay also reads these two tensor arguments at their capture addresses.
-            boundaries = self.cu_seqlens_q[: num_reqs + 1].copy_(boundaries)
-            lengths = self.seqused_kv[:num_reqs].copy_(lengths)
+            boundaries = _flash_attn_buffer_view(self.cu_seqlens_q, num_reqs + 1).copy_(boundaries)
+            lengths = _flash_attn_buffer_view(self.seqused_kv, num_reqs).copy_(lengths)
         sliding_window = self.sliding_window
         window = sliding_window - 1 if sliding_window is not None else -1
         # Both CANN operators require the same lengths, mask and layout.
@@ -110,7 +121,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
     def _store_flash_attn_plan(self, plan: torch.Tensor) -> torch.Tensor:
         if self.plan_buffer is None:
             return plan
-        stored_plan = self.plan_buffer[: plan.numel()]
+        stored_plan = _flash_attn_buffer_view(self.plan_buffer, plan.numel())
         stored_plan.copy_(plan)
         return stored_plan
 

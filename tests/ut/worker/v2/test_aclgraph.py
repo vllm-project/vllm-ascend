@@ -226,6 +226,17 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
 
 
+def test_run_fullgraph_cann_flash_attn_replays_without_host_metadata():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.is_draft_model_prefill = False
+    manager.speculator = SimpleNamespace(attn_architecture="CANN_FLASH_ATTN", build_draft_attn_metadatas=MagicMock())
+    desc = SimpleNamespace(num_tokens=8, num_reqs=2)
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value="result") as replay:
+        assert manager.run_fullgraph(desc) == "result"
+    replay.assert_called_once_with(desc)
+    manager.speculator.build_draft_attn_metadatas.assert_not_called()
+
+
 @pytest.mark.parametrize("warmup", [False, True])
 @pytest.mark.parametrize("verification_width", [3, 0])
 def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, verification_width):

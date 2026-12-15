@@ -566,11 +566,13 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
         metadata.query_start_loc_gpu.copy_(torch.tensor(boundaries, dtype=torch.int32))
         metadata.seq_lens_gpu.copy_(torch.tensor(lengths, dtype=torch.int32))
         builder.update_draft_decode_metadata(metadata)
-        plan, _ = metadata.flash_attn_plan
+        plan, attrs = metadata.flash_attn_plan
         assert plan.shape == (16,)
-        assert metadata.flash_attn_plan[1]["cu_seqlens_q"].data_ptr() == builder.cu_seqlens_q.data_ptr()
-        assert metadata.flash_attn_plan[1]["seqused_kv"].data_ptr() == builder.seqused_kv.data_ptr()
+        assert attrs["cu_seqlens_q"].data_ptr() == builder.cu_seqlens_q.data_ptr()
+        assert attrs["seqused_kv"].data_ptr() == builder.seqused_kv.data_ptr()
         assert plan.data_ptr() == plan_address
+        for tensor in (attrs["cu_seqlens_q"], attrs["seqused_kv"], plan):
+            assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
         torch.testing.assert_close(plan, torch.full((16,), lengths[0], dtype=torch.int32))
     other_builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL)
     assert other_builder.plan_buffer.data_ptr() != plan_address
