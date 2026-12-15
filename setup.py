@@ -441,11 +441,16 @@ except LookupError:
 ext_modules = []
 if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))
+
+# Build the CPU detector independently of Ascend kernels. Minimal installs
+# without build isolation may lack pybind11 or a C++ toolchain.
+if envs.COMPILE_CUSTOM_KERNELS or importlib.util.find_spec("pybind11") is not None:
     ext_modules.append(
         Extension(
             "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native",
-            sources=["csrc/observability/token_repeat/pattern_native.cpp"],
+            sources=["csrc/observability/pattern_native.cpp"],
             language="c++",
+            optional=not envs.COMPILE_CUSTOM_KERNELS,
             # -fvisibility=hidden (pybind11 recommendation): smaller symbol
             # table; pybind module attrs are exported explicitly.
             extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-fvisibility=hidden"],
