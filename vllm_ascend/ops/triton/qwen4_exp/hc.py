@@ -940,4 +940,255 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
+    "gather_mtp_step0_rows",
+    "tp_gather_transpose_grouped_gemma_rmsnorm",
 ]
+
+
+@triton.jit
+def _tp_gather_transpose_grouped_gemma_rmsnorm_kernel(
+    gathered_ptr,
+    weight_ptr,
+    hidden_out_ptr,
+    norm_out_ptr,
+    stride_rank,
+    stride_row,
+    stride_group,
+    stride_hidden_row,
+    stride_norm_row,
+    LOCAL_DIM: tl.constexpr,
+    GROUP_DIM: tl.constexpr,
+    TP_SIZE: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    WEIGHT_SHARED: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    """Fuse TP dim=0 AllGather transpose [TP, N, C, D/TP] -> [N, C*D] with grouped Gemma RMSNorm."""
+    program = tl.program_id(0)
+    row = program // NUM_GROUPS
+    group = program % NUM_GROUPS
+    local_offsets = tl.arange(0, LOCAL_DIM)
+    sum_sq = 0.0
+    for r in tl.static_range(0, TP_SIZE):
+        src_ptr = gathered_ptr + r * stride_rank + row * stride_row + group * stride_group + local_offsets
+        vals = tl.load(src_ptr)
+        dst_off = group * GROUP_DIM + r * LOCAL_DIM + local_offsets
+        tl.store(hidden_out_ptr + row * stride_hidden_row + dst_off, vals)
+        vals_f32 = vals.to(tl.float32)
+        sum_sq += tl.sum(vals_f32 * vals_f32)
+    reciprocal_rms = tl.rsqrt(sum_sq / GROUP_DIM + EPS)
+    for r in tl.static_range(0, TP_SIZE):
+        src_ptr = gathered_ptr + r * stride_rank + row * stride_row + group * stride_group + local_offsets
+        dst_off = group * GROUP_DIM + r * LOCAL_DIM + local_offsets
+        vals_f32 = tl.load(src_ptr).to(tl.float32)
+        w_off = (r * LOCAL_DIM + local_offsets) if WEIGHT_SHARED else dst_off
+        weights = tl.load(weight_ptr + w_off).to(tl.float32)
+        normalized = vals_f32 * reciprocal_rms
+        normalized += normalized * weights
+        tl.store(norm_out_ptr + row * stride_norm_row + dst_off, normalized)
+
+
+def _tp_gather_transpose_grouped_gemma_rmsnorm(
+    gathered_tp: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_groups: int,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tp_size = int(tp_size)
+    num_groups = int(num_groups)
+    if gathered_tp.ndim != 3:
+        raise ValueError("TP gather transpose grouped Gemma RMSNorm expects a 3-D input [TP*N, C, D/TP]")
+    total_rows, hc_count, local_dim = gathered_tp.shape
+    if tp_size <= 0 or total_rows % tp_size != 0:
+        raise ValueError(f"gathered rows {total_rows} is not divisible by tp_size {tp_size}")
+    if hc_count != num_groups:
+        raise ValueError(f"expected {num_groups} HC groups, got {hc_count}")
+    if local_dim <= 0 or (local_dim & (local_dim - 1)) != 0:
+        raise ValueError(f"local_dim {local_dim} must be a positive power of two")
+    if not weight.is_contiguous():
+        raise ValueError("grouped Gemma RMSNorm weight must be contiguous")
+    rows = total_rows // tp_size
+    group_dim = local_dim * tp_size
+    hidden_dim = hc_count * group_dim
+    weight_numel = int(weight.numel())
+    if weight_numel not in (group_dim, hidden_dim):
+        raise ValueError(f"expected {group_dim} or {hidden_dim} norm weights, got {weight_numel}")
+    viewed = gathered_tp.view(tp_size, rows, hc_count, local_dim)
+    hidden_out = gathered_tp.new_empty((rows, hidden_dim))
+    norm_out = gathered_tp.new_empty((rows, hidden_dim))
+    if rows:
+        _tp_gather_transpose_grouped_gemma_rmsnorm_kernel[(rows * num_groups,)](
+            viewed,
+            weight,
+            hidden_out,
+            norm_out,
+            viewed.stride(0),
+            viewed.stride(1),
+            viewed.stride(2),
+            hidden_out.stride(0),
+            norm_out.stride(0),
+            LOCAL_DIM=local_dim,
+            GROUP_DIM=group_dim,
+            TP_SIZE=tp_size,
+            NUM_GROUPS=num_groups,
+            WEIGHT_SHARED=weight_numel == group_dim,
+            EPS=float(eps),
+        )
+    return hidden_out, norm_out
+
+
+def _tp_gather_transpose_grouped_gemma_rmsnorm_fake(
+    gathered_tp: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_groups: int,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del weight, eps, num_groups
+    total_rows, hc_count, local_dim = gathered_tp.shape
+    rows = total_rows // tp_size
+    hidden_dim = hc_count * local_dim * tp_size
+    return gathered_tp.new_empty((rows, hidden_dim)), gathered_tp.new_empty((rows, hidden_dim))
+
+
+direct_register_custom_op(
+    op_name="ascend_tp_gather_transpose_grouped_gemma_rmsnorm",
+    op_func=_tp_gather_transpose_grouped_gemma_rmsnorm,
+    fake_impl=_tp_gather_transpose_grouped_gemma_rmsnorm_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _fallback_tp_gather_transpose_grouped_gemma_rmsnorm(
+    gathered_tp: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_groups: int,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    total_rows, hc_count, local_dim = gathered_tp.shape
+    rows = total_rows // tp_size
+    hidden_out = (
+        gathered_tp.view(tp_size, rows, hc_count, local_dim)
+        .permute(1, 2, 0, 3)
+        .reshape(rows, hc_count * local_dim * tp_size)
+        .contiguous()
+    )
+    norm_out = _fallback_grouped_gemma_rmsnorm(hidden_out, weight, eps, num_groups)
+    return hidden_out, norm_out
+
+
+def tp_gather_transpose_grouped_gemma_rmsnorm(
+    gathered_tp: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_groups: int,
+    tp_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Transpose TP dim=0 gathered [TP*N, C, D/TP] into [N, C*D] and compute grouped Gemma RMSNorm."""
+    if gathered_tp.device.type != "npu":
+        return _fallback_tp_gather_transpose_grouped_gemma_rmsnorm(gathered_tp, weight, eps, num_groups, tp_size)
+    return torch.ops.vllm.ascend_tp_gather_transpose_grouped_gemma_rmsnorm(
+        gathered_tp, weight, float(eps), int(num_groups), int(tp_size)
+    )
+
+
+@triton.jit
+def _gather_mtp_step0_rows_kernel(
+    hidden_ptr,
+    attn_ptr,
+    inj_ptr,
+    indices_ptr,
+    out_hidden_ptr,
+    out_attn_ptr,
+    out_inj_ptr,
+    stride_h_row,
+    stride_a_row,
+    stride_i_row,
+    stride_oh_row,
+    stride_oa_row,
+    stride_oi_row,
+    HIDDEN_DIM: tl.constexpr,
+    ATTN_DIM: tl.constexpr,
+    INJ_DIM: tl.constexpr,
+    INJ_BLOCK: tl.constexpr,
+    HAS_INJ: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    """Gather (hidden_states, attn_out, injection) rows for MTP Step 0 post-attention early slice."""
+    out_row = tl.program_id(0)
+    src_row = tl.load(indices_ptr + out_row).to(tl.int64)
+    for start in tl.static_range(0, HIDDEN_DIM, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < HIDDEN_DIM
+        val = tl.load(hidden_ptr + src_row * stride_h_row + offs, mask=mask)
+        tl.store(out_hidden_ptr + out_row * stride_oh_row + offs, val, mask=mask)
+    for start in tl.static_range(0, ATTN_DIM, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < ATTN_DIM
+        val = tl.load(attn_ptr + src_row * stride_a_row + offs, mask=mask)
+        tl.store(out_attn_ptr + out_row * stride_oa_row + offs, val, mask=mask)
+    if HAS_INJ:
+        inj_offs = tl.arange(0, INJ_BLOCK)
+        inj_mask = inj_offs < INJ_DIM
+        ival = tl.load(inj_ptr + src_row * stride_i_row + inj_offs, mask=inj_mask)
+        tl.store(out_inj_ptr + out_row * stride_oi_row + inj_offs, ival, mask=inj_mask)
+
+
+def gather_mtp_step0_rows(
+    hidden_states: torch.Tensor,
+    attn_out: torch.Tensor,
+    injection: torch.Tensor | None,
+    indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Fused single-kernel gather of Step 0 post-attention tensors to num_reqs rows."""
+    if hidden_states.device.type != "npu":
+        idx = indices.to(torch.int64)
+        out_hidden = hidden_states.index_select(0, idx)
+        out_attn = attn_out.index_select(0, idx)
+        out_inj = injection.index_select(0, idx) if injection is not None else None
+        return out_hidden, out_attn, out_inj
+    out_rows = int(indices.shape[0])
+    out_hidden = hidden_states.new_empty((out_rows, hidden_states.shape[1]))
+    out_attn = attn_out.new_empty((out_rows, attn_out.shape[1]))
+    has_inj = injection is not None
+    if has_inj:
+        assert injection is not None
+        out_inj = injection.new_empty((out_rows, injection.shape[1]))
+        inj_tensor = injection
+        inj_dim = int(injection.shape[1])
+        inj_block = max(16, triton.next_power_of_2(inj_dim))
+        stride_i = injection.stride(0)
+        stride_oi = out_inj.stride(0)
+    else:
+        out_inj = out_attn
+        inj_tensor = attn_out
+        inj_dim = 1
+        inj_block = 16
+        stride_i = 0
+        stride_oi = 0
+    if out_rows > 0:
+        _gather_mtp_step0_rows_kernel[(out_rows,)](
+            hidden_states,
+            attn_out,
+            inj_tensor,
+            indices,
+            out_hidden,
+            out_attn,
+            out_inj,
+            hidden_states.stride(0),
+            attn_out.stride(0),
+            stride_i,
+            out_hidden.stride(0),
+            out_attn.stride(0),
+            stride_oi,
+            HIDDEN_DIM=int(hidden_states.shape[1]),
+            ATTN_DIM=int(attn_out.shape[1]),
+            INJ_DIM=inj_dim,
+            INJ_BLOCK=inj_block,
+            HAS_INJ=has_inj,
+            BLOCK=2048,
+        )
+    return out_hidden, out_attn, (out_inj if has_inj else None)

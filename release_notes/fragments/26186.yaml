@@ -1,0 +1,4 @@
+pr: 26186
+entries:
+  - category: performance
+    text: Qwen4Exp reduces MTP speculative decode overhead via the MTP bridge/argmax/entry/metadata optimizations (#24323) plus BF16 MTP QSA full-path fusion, Step 1/2 async LI/GBSA metadata overlap, Step 0 post-attention early slicing, and fused entry transpose+RMSNorm. Individual #24323 optimizations can be toggled under `qwen4_exp` in `--additional-config`.
