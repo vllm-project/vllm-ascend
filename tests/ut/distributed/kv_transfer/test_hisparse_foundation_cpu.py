@@ -59,6 +59,7 @@ from vllm_ascend.hisparse.c8 import (
     pack_c8_components,
 )
 from vllm_ascend.ops.triton import sfa_indexer_store
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(params=[False, True], ids=["standalone", "profiled"])
@@ -555,7 +556,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
         leader = NS(
             index_group=owner,
             max_swap_rows=max_rows,
-            **({"region_stride": hot_rows} if vllm_version_is("0.34.0") else {"hot_buffer_stride": hot_rows}),
+            **({"region_stride": hot_rows} if vllm_version_is("0.35.0") else {"hot_buffer_stride": hot_rows}),
             max_union_rows=union_rows,
             device=torch.device("cpu"),
             kv_dtype=torch.bfloat16,
@@ -1054,7 +1055,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
     impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(attention_capacity=0)))
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         impl.hisparse_cache.source_block_table = metadata.block_table
         impl.hisparse_cache.swap_in = Mock(return_value=None)
     else:
@@ -1148,7 +1149,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     runtime = NS(
         index_group=group,
         max_swap_rows=max_rows,
-        **({"region_stride": 128} if vllm_version_is("0.34.0") else {"hot_buffer_stride": 128}),
+        **({"region_stride": 128} if vllm_version_is("0.35.0") else {"hot_buffer_stride": 128}),
         max_union_rows=64,
         device=torch.device("cpu"),
         kv_dtype=dtype,

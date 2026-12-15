@@ -59,6 +59,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     TURBOQUANT_CACHE_DTYPE,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -191,15 +192,17 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     indexer = get_group_layer_layouts(pooled_indexer)["indexer"]
     assert indexer.block_size == 128
     assert (indexer.block_table_block_size or indexer.block_size) == 128
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        HiSparseHotManager,
-        HiSparseResidentManager,
-        HiSparseSourceManager,
-    )
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
+
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHostManager
 
     assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
-        HiSparseSourceManager,
-        HiSparseResidentManager,
+        HiSparseHostManager,
+        HiSparseDeviceManager,
         HiSparseHotManager,
     )
     assert all(group.kv_cache_specs == {group.layer_names[0]: state} for group in states)
@@ -383,7 +386,7 @@ def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
 
     assert _get_kv_cache_bytes_per_block(groups[1:], layout) == stride_kib * 1024
     assert len(pages) == 2 * len(expected_sizes)
-    device_suffix = "resident" if vllm_version_is("0.34.0") else "device"
+    device_suffix = "resident" if vllm_version_is("0.35.0") else "device"
     for suffix, role_groups in ((device_suffix, pages[: len(expected_sizes)]), ("hot", pages[len(expected_sizes) :])):
         assert [len(group.layer_names) for group in role_groups] == expected_sizes
         assert [name for group in role_groups for name in group.layer_names] == [

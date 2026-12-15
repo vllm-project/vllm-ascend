@@ -101,6 +101,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass
@@ -294,7 +295,10 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
     if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
         return groups
 
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,
@@ -302,7 +306,7 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
     )
 
     for i, group in enumerate(groups):
-        if group.manager_cls is HiSparseResidentManager:
+        if group.manager_cls is HiSparseDeviceManager:
             resident_specs = {
                 name: AscendStoreHiSparseResidentSpec(
                     **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}

@@ -686,7 +686,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         view = cache.view
         state_indices = cache.runtime.request_state_indices
         all_context_pages_on_device = (
-            cache.all_context_pages_resident if vllm_version_is("0.34.0") else cache.all_context_pages_on_device
+            cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
         )
         if (
             not all_context_pages_on_device
@@ -757,7 +757,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 resolve_residency = cache.swap_in
                 host_block_table = cache.source_block_table
             else:

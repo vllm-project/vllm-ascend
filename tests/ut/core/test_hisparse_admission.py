@@ -31,15 +31,16 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
+if vllm_version_is("0.35.0"):
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
 else:
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def _device_managers(coordinator):
-    return coordinator.resident_managers if vllm_version_is("0.34.0") else coordinator.device_managers
+    return coordinator.resident_managers if vllm_version_is("0.35.0") else coordinator.device_managers
 
 
 BLOCK_SIZE = 16
@@ -160,7 +161,7 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
-    assert resident.manager_cls is HiSparseResidentManager
+    assert resident.manager_cls is HiSparseDeviceManager
     assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 
 
@@ -177,19 +178,12 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
         assert type(manager) is AscendStoreHiSparseResidentManager
         group = cache.kv_cache_groups[manager.kv_cache_group_id]
         assert not group.enable_kv_transfer
-        if vllm_version_is("0.34.0"):
-            spec = manager.kv_cache_spec
-            assert manager.max_admission_blocks_per_request == spec.max_admission_blocks_per_request(
-                config.max_in_flight_tokens, config.model_config.max_model_len
-            )
-            assert spec.max_memory_usage_bytes(config) == sizing_pages * spec.page_size_bytes
-        else:
-            assert manager.max_admission_blocks_per_request == manager.max_admission_blocks(
-                group.manager_config, group.block_size, config.max_in_flight_tokens, config.model_config.max_model_len
-            )
-            assert group.max_allocated_blocks_per_request(config) * group.page_size_bytes == (
-                sizing_pages * group.page_size_bytes
-            )
+        assert manager.max_admission_blocks_per_request == manager.max_admission_blocks(
+            group.manager_config, group.block_size, config.max_in_flight_tokens, config.model_config.max_model_len
+        )
+        assert group.max_allocated_blocks_per_request(config) * group.page_size_bytes == (
+            sizing_pages * group.page_size_bytes
+        )
         assert manager.max_admission_blocks_per_request == min(window, 8)
 
 
@@ -327,7 +321,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
     (resident,) = _device_managers(coordinator)
     host = coordinator.host_manager
     assert host is not None
-    pending_imports = coordinator._pending_imports if vllm_version_is("0.34.0") else coordinator._pending_import_tokens
+    pending_imports = coordinator._pending_imports if vllm_version_is("0.35.0") else coordinator._pending_import_tokens
     device_free = manager.block_pool.get_num_free_blocks()
     host_free = host.block_pool.get_num_free_blocks()
     requests = [Request(req_id, list(range(4 * block)), SamplingParams(max_tokens=1), None) for req_id in ("a", "b")]

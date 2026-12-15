@@ -799,7 +799,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     ]
 
     # Default (unset env, no connector) keeps LBNHC first.
-    layout_inputs = tuple((specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)).values())
+    layout_inputs = tuple(make_layer_cache_configs(specs).values())
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
     default_runtime = _make_glm_runtime()
     assert resolve_kv_cache_layout(default_runtime, worker_layouts, layout_inputs) is KVCacheLayout.LBNHC
@@ -827,9 +827,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
             dcp_sharded=False,
         ),
     }
-    dcp_layout_inputs = tuple(
-        (dcp_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(dcp_specs)).values()
-    )
+    dcp_layout_inputs = tuple(make_layer_cache_configs(dcp_specs).values())
     dcp_worker_layouts = [
         [
             layout.name
