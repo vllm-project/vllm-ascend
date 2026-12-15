@@ -66,6 +66,7 @@ def _dcp_kv_transfer_config(
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_size,
+            pipeline_parallel_size=1,
             cp_kv_cache_interleave_size=1 if interleave is None else interleave,
             dcp_kv_cache_interleave_size=legacy_interleave,
             _allow_auto_resolve_cp_interleave_size=interleave is None,
@@ -442,6 +443,165 @@ def test_validate_target_dcp_config_accepts_supported_configs(use_mla, pcp_size,
     _validate_target_dcp_config(config)
 
 
+def _layerwise_pd_transfer_config(
+    *, pd=True, pool=True, layerwise=True, connector="MooncakeConnectorV2", role="kv_producer"
+):
+    connectors = []
+    if pd:
+        connectors.append(
+            {
+                "kv_connector": connector,
+                "kv_role": role,
+                "kv_connector_extra_config": {"use_layerwise": True},
+            }
+        )
+    if pool:
+        connectors.append(
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": role,
+                "kv_connector_extra_config": {"use_layerwise": layerwise},
+            }
+        )
+    if len(connectors) == 1:
+        return KVTransferConfig(**connectors[0])
+    return KVTransferConfig(
+        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": connectors}
+    )
+
+
+@pytest.mark.parametrize(
+    "pp,eager,speculation,valid",
+    [(1, True, False, True), (2, True, False, False), (1, False, False, True), (1, True, True, True)],
+)
+def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_config=SimpleNamespace(model_type="deepseek_v41"),
+            enforce_eager=eager,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=2,
+            pipeline_parallel_size=pp,
+        ),
+        kv_transfer_config=_layerwise_pd_transfer_config(),
+        attention_config=SimpleNamespace(backend=None),
+        speculative_config=(
+            SimpleNamespace(
+                method="dspark", enable_adaptive_verification=False, num_speculative_tokens_per_batch_size=None
+            )
+            if speculation
+            else None
+        ),
+    )
+    if valid:
+        _validate_target_dcp_config(config)
+        _validate_deepseek_v41_adaptive_config(config)
+        _validate_draft_decode_context_parallel_config(config)
+    else:
+        with pytest.raises(ValueError, match="V4.1 producer DCP requires PP=1"):
+            _validate_target_dcp_config(config)
+
+
+@pytest.mark.parametrize(
+    "pcp,dcp,transfer,dispatch",
+    [
+        (2, 2, _layerwise_pd_transfer_config(), True),
+        (2, 1, _layerwise_pd_transfer_config(), False),
+        (2, 1, _layerwise_pd_transfer_config(role="kv_consumer"), False),
+        (1, 2, _layerwise_pd_transfer_config(), False),
+        (1, 2, None, False),
+        (1, 2, _layerwise_pd_transfer_config(role="kv_consumer"), False),
+        (1, 2, _layerwise_pd_transfer_config(role="kv_both"), False),
+        (2, 2, None, False),
+        (2, 2, _layerwise_pd_transfer_config(role="kv_consumer"), False),
+        (2, 2, _layerwise_pd_transfer_config(role="kv_both"), False),
+        (2, 2, _layerwise_pd_transfer_config(pd=False), False),
+        (2, 2, _layerwise_pd_transfer_config(pool=False), False),
+        (2, 2, _layerwise_pd_transfer_config(layerwise=False), False),
+        (2, 2, _layerwise_pd_transfer_config(connector="MooncakeConnectorV1"), False),
+    ],
+)
+def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, transfer, dispatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    validate_model = Mock()
+    monkeypatch.setattr(cache_config, "validate_producer_dcp_cache_layout", validate_model)
+    config = SimpleNamespace(
+        # A registered model must pass producer validation even if legacy MLA validation would accept it.
+        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", use_mla=True),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp, pipeline_parallel_size=1
+        ),
+        kv_transfer_config=transfer,
+    )
+    if dcp > 1 and not dispatch:
+        with pytest.raises(ValueError, match="pure KV producer.*PCP > 1.*MooncakeConnectorV2.*layerwise"):
+            _validate_target_dcp_config(config)
+    else:
+        _validate_target_dcp_config(config)
+    if dispatch:
+        validate_model.assert_called_once_with(config)
+    else:
+        validate_model.assert_not_called()
+
+
+def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
+    with pytest.raises(ValueError, match="A5 packed"):
+        cache_config.validate_producer_dcp_cache_layout(_dcp_kv_transfer_config("MooncakeConnectorV2"))
+
+
+@pytest.mark.parametrize("interleave,valid", [(None, True), (1, False), (64, False), (128, True)])
+def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interleave, valid):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+    from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
+    from vllm_ascend.utils import refresh_block_size
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", interleave=interleave)
+    config.kv_transfer_config = _layerwise_pd_transfer_config()
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 2
+    config.model_config.architecture = "DeepseekV41ForCausalLM"
+    config.model_config.hf_config.model_type = "deepseek_v41"
+    config.attention_config.backend = None
+    config.scheduler_config.enable_chunked_prefill = True
+    config.speculative_config = None
+    assert config.cache_config.block_size == 64
+    _validate_target_dcp_config(config)
+    refresh_block_size(config)
+    assert config.cache_config.block_size == 128
+    if not valid:
+        with pytest.raises(ValueError, match="match the KV cache block size"):
+            _validate_initial_dcp_kv_interleave(config)
+        return
+    _validate_initial_dcp_kv_interleave(config)
+    layout = SimpleNamespace(block_size=128, prefix_cacheable=True)
+    groups = [SimpleNamespace(kv_cache_spec=layout)] if vllm_version_is("0.34.0") else [layout]
+    adjust_dcp_kv_cache_interleave_size(config, groups)
+    assert config.parallel_config.cp_kv_cache_interleave_size == 128
+    _validate_initial_dcp_kv_interleave(config)
+
+
+def test_v41_producer_dcp_rejects_explicit_flashmla(monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=128)
+    config.attention_config.backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+    with pytest.raises(ValueError, match="incompatible with the FlashMLA backend"):
+        cache_config.validate_producer_dcp_cache_layout(config)
+
+
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
     config = SimpleNamespace(
@@ -455,28 +615,30 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
         _validate_target_dcp_config(config)
 
 
-@pytest.mark.parametrize("dcp_size", [2, 16])
-def test_parallel_config_preserves_upstream_pcp_dcp_sizes(dcp_size):
+@pytest.mark.parametrize("pcp_size,dcp_size", [(1, 2), (2, 2), (2, 16)])
+def test_parallel_config_preserves_upstream_pcp_dcp_sizes(pcp_size, dcp_size):
     from vllm.config.parallel import ParallelConfig
 
     import vllm_ascend.patch.platform.patch_parallel_config  # noqa: F401
 
     config = ParallelConfig(
         tensor_parallel_size=8,
-        prefill_context_parallel_size=2,
+        prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=dcp_size,
     )
     assert config.decode_context_parallel_size == dcp_size
 
 
-@pytest.mark.parametrize("dcp_size", [4, 8])
-def test_parallel_config_rejects_partial_tp_pcp_groups(dcp_size):
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,error", [(1, 3, "divisible"), (2, 4, "valid DCP sizes"), (2, 8, "valid DCP sizes")]
+)
+def test_parallel_config_rejects_unsupported_dcp_groups(pcp_size, dcp_size, error):
     from vllm.config.parallel import ParallelConfig
 
-    with pytest.raises(ValueError, match="valid DCP sizes"):
+    with pytest.raises(ValueError, match=error):
         ParallelConfig(
             tensor_parallel_size=8,
-            prefill_context_parallel_size=2,
+            prefill_context_parallel_size=pcp_size,
             decode_context_parallel_size=dcp_size,
         )
 
@@ -579,6 +741,12 @@ def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
     expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
     assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
     assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
+    for op in (
+        "vllm::qwen_gdn_attention_core_norm_with_output",
+        "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+        "vllm::qwen_gdn_packed_attention_core_norm_with_output",
+    ):
+        assert compilation_config.splitting_ops.count(op) == expected_count
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 

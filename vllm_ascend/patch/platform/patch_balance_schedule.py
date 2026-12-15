@@ -301,8 +301,10 @@ class BalanceScheduler(Scheduler):
                         publication_inputs=publication_inputs,
                     )
 
-            # A partial prefill must leave enough known tokens for all draft modules.
-            num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
+            if vllm_version_is("0.34.0"):
+                num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
+            else:
+                num_new_tokens = self._clip_prefill_chunk_end(request, request.num_computed_tokens, num_new_tokens)
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -528,6 +530,10 @@ class BalanceScheduler(Scheduler):
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
+                    max_cache_hit_length = None
+                    if not vllm_version_is("0.34.0") and self.prefill_chunk_alignment > 1:
+                        # A one-token tail would run on the decode kernel.
+                        max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
                     # Get locally-cached tokens.
                     if (
                         self.connector is not None
@@ -539,7 +545,7 @@ class BalanceScheduler(Scheduler):
                     ):
                         computed, per_group_hits = self.kv_cache_manager.coordinator.find_longest_cache_hit_per_group(
                             request.block_hashes,
-                            request.num_tokens - 1,
+                            request.num_tokens - 1 if max_cache_hit_length is None else max_cache_hit_length,
                         )
                         new_computed_blocks = self.kv_cache_manager.create_kv_cache_blocks(computed)
                         # NOTE(ZhanqiuHu): For Mamba hybrid models,
@@ -560,7 +566,7 @@ class BalanceScheduler(Scheduler):
                             new_computed_blocks,
                             num_new_local_computed_tokens,
                             request.shared_prefix_boundary,
-                        ) = self.kv_cache_manager.get_computed_blocks(request)
+                        ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -705,7 +711,10 @@ class BalanceScheduler(Scheduler):
                                 publication_inputs=publication_inputs,
                             )
 
-                    num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    if vllm_version_is("0.34.0"):
+                        num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    else:
+                        num_new_tokens = self._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
                     if (
                         request.has_encoder_inputs
                         and not self.scheduler_config.enable_chunked_prefill
@@ -755,6 +764,11 @@ class BalanceScheduler(Scheduler):
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
+                    skip_zeroing_group_ids=(
+                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
+                        if load_kv_async and self.connector is not None and not vllm_version_is("0.34.0")
+                        else ()
+                    ),
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,

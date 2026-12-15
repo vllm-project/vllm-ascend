@@ -56,7 +56,7 @@ def _dcp_local_cpu(common):
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(max_model_len=128),
+        model_config=SimpleNamespace(max_model_len=128, dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8 if use_dcp else 1,
             cp_kv_cache_interleave_size=4,
@@ -65,6 +65,7 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     manager = DCPManager(config.parallel_config.decode_context_parallel_size, int(use_dcp), config)
     cls = {"dspark": AscendDSparkSpeculator, "dflash": AscendDFlashSpeculator, "mtp": AscendMTPSpeculator}[kind]
     spec = object.__new__(cls)
+    spec.dtype = config.model_config.dtype
     spec.replicated_pcp = False
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
@@ -489,6 +490,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))
     monkeypatch.setattr(spec, "_prepare_graph_replay", Mock())
     monkeypatch.setattr(spec, "_prepare_eplb_forward", Mock())
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
     monkeypatch.setattr(manager, "_updatable_graph_replay", replay)
     monkeypatch.setattr(dflash_graph.DFlashCudaGraphManager, "run_fullgraph", direct_replay)
 
