@@ -63,7 +63,10 @@ def iter_dataset_rows(source):
     else:
         files = sorted(source.glob("test-*.jsonl.gz"))
     if not files:
-        raise FileNotFoundError(f"{source}: expected test.jsonl, test.jsonl.gz, or test-*.jsonl.gz")
+        raise FileNotFoundError(
+            f"{source}: expected test.jsonl, test.jsonl.gz, or test-*.jsonl.gz. "
+            f"Stage the merged ModelScope dataset ares8364/{source.name} in this CI cache path before running Nightly."
+        )
 
     for file in files:
         open_file = gzip.open if file.suffix == ".gz" else open
@@ -120,6 +123,7 @@ def prepare_request_configs():
 
     # Keep the case-specific model importable from the editable AISBench checkout.
     model_path = configs.parents[2] / "models/api_models/kimi31_nightly_cold_chat.py"
+    model_path.parent.mkdir(parents=True, exist_ok=True)
     model_path.write_text(COLD_CHAT_SOURCE, encoding="utf-8")
     cold_config = (
         "from ais_bench.benchmark.models.api_models.kimi31_nightly_cold_chat import Kimi31NightlyColdChat\n"
@@ -160,6 +164,7 @@ def snapshot(name, phase):
     current = {"time": monotonic(), "nodes": nodes}
     checkpoint = WORK_ROOT / f"{name}_before.json"
     if phase == "before":
+        WORK_ROOT.mkdir(parents=True, exist_ok=True)
         checkpoint.write_text(json.dumps(current), encoding="utf-8")
         return
 
