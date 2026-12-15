@@ -92,6 +92,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
+        HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     },
     AscendDeviceType._310P: frozenset(

@@ -140,7 +140,9 @@ def test_hc_gate_mix_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch) ->
         (4096, True, 1),
     ),
 )
+@pytest.mark.parametrize("final_injection", [False, True])
 def test_hc_combine_norm_streams_per_program_dispatch(
+    final_injection: bool,
     rows: int,
     weight_shared: bool,
     expected_streams_per_program: int,
@@ -153,7 +155,8 @@ def test_hc_combine_norm_streams_per_program_dispatch(
     block_output = torch.empty((rows, 10), dtype=torch.bfloat16)
     injection = torch.empty((rows, 4), dtype=torch.bfloat16)
     norm_weight = torch.empty(10 if weight_shared else 40, dtype=torch.bfloat16)
-    combined, normalized = hc._hc_combine_norm(residual, block_output, injection, norm_weight, 1e-6, 4)
+    combine_norm = hc._hc_combine_final_norm if final_injection else hc._hc_combine_norm
+    combined, normalized = combine_norm(residual, block_output, injection, norm_weight, 1e-6, 4)
 
     assert combined.shape == residual.shape
     assert normalized.shape == residual.shape
@@ -163,6 +166,7 @@ def test_hc_combine_norm_streams_per_program_dispatch(
     assert grid == (rows * expected_stream_groups,)
     assert args[2] is injection
     assert kwargs["HAS_INJECTION"] is True
+    assert kwargs["FINAL_INJECTION"] is final_injection
     assert kwargs["WEIGHT_SHARED"] is weight_shared
     assert kwargs["STREAMS_PER_PROGRAM"] == expected_streams_per_program
     assert kwargs["WIDE_OFFSETS"] is False

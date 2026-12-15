@@ -40,6 +40,12 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
   NPUGraph capture/replay are supported. The public wrapper retains its
   PyTorch fallback for non-NPU tensors.
 
+The compiled A3 TextGR path passes final injection weights from the
+[merged projection](qwen4_exp_hc_down_silu_inject.md) through
+`_hc_combine_final_norm`. In that specialization the kernel multiplies by
+the supplied weights directly. The original logits entry point still
+applies the sigmoid and scaling above.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |

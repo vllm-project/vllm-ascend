@@ -151,6 +151,60 @@ def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
 
 
 @triton.jit
+def _hc_down_silu_inject_kernel(
+    down,
+    activated,
+    injection,
+    row_stride,
+    column_stride,
+    LOWRANK: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    column = tl.arange(0, BLOCK_SIZE)
+    values = (
+        tl.load(
+            down + row * row_stride + column * column_stride,
+            column < LOWRANK + HC_COUNT,
+            other=0,
+        ).to(tl.float32)
+        / HC_COUNT
+    )
+    sigmoid = tl.sigmoid(values)
+    tl.store(activated + row * LOWRANK + column, values * sigmoid, column < LOWRANK)
+    tl.store(
+        injection + row * HC_COUNT + column - LOWRANK,
+        2.0 * sigmoid,
+        (column >= LOWRANK) & (column < LOWRANK + HC_COUNT),
+    )
+
+
+def _hc_down_silu_inject(down: torch.Tensor, lowrank: int, hc_count: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Activate both outputs of TextGR's merged down projection."""
+    if down.device.type != "npu":
+        values = down.float() / hc_count
+        return F.silu(values[:, :lowrank]).to(down.dtype), (2.0 * values[:, lowrank : lowrank + hc_count].sigmoid()).to(
+            down.dtype
+        )
+    activated = down.new_empty((down.shape[0], lowrank))
+    injection = down.new_empty((down.shape[0], hc_count))
+    if down.shape[0]:
+        _hc_down_silu_inject_kernel[(down.shape[0],)](
+            down,
+            activated,
+            injection,
+            down.stride(0),
+            down.stride(1),
+            lowrank,
+            hc_count,
+            triton.next_power_of_2(lowrank + hc_count),
+            num_warps=1,
+        )
+    return activated, injection
+
+
+@triton.jit
 def _hc_gate_mix_kernel(
     x_ptr,
     gate_ptr,
@@ -593,6 +647,7 @@ def _hc_combine_norm_stream(
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
+    FINAL_INJECTION: tl.constexpr,
     WEIGHT_SHARED: tl.constexpr,
     EPS: tl.constexpr,
 ) -> None:
@@ -606,7 +661,10 @@ def _hc_combine_norm_stream(
     ).to(tl.float32)
     if HAS_INJECTION:
         injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-        block_output *= _HC_INJECTION_SIGMOID_SCALE * tl.sigmoid(injection / HC_COUNT)
+        if FINAL_INJECTION:
+            block_output *= injection
+        else:
+            block_output *= _HC_INJECTION_SIGMOID_SCALE * tl.sigmoid(injection / HC_COUNT)
 
     # Preserve the unfused combine -> BF16 materialization -> RMSNorm boundary.
     combined = (residual + block_output).to(combined_ptr.dtype.element_ty)
@@ -643,6 +701,7 @@ def _hc_combine_norm_kernel(
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
+    FINAL_INJECTION: tl.constexpr,
     WEIGHT_SHARED: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     EPS: tl.constexpr,
@@ -683,6 +742,7 @@ def _hc_combine_norm_kernel(
             GROUP_DIM,
             HC_COUNT,
             HAS_INJECTION,
+            FINAL_INJECTION,
             WEIGHT_SHARED,
             EPS,
         )
@@ -695,6 +755,33 @@ def _hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _hc_combine_norm_impl(
+        residual, block_output, injection_logits, norm_weight, eps, hc_count, final_injection=False
+    )
+
+
+def _hc_combine_final_norm(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Combine and normalize TextGR inputs with the model's already-activated injection weights."""
+    return _hc_combine_norm_impl(residual, block_output, injection, norm_weight, eps, hc_count, final_injection=True)
+
+
+def _hc_combine_norm_impl(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    *,
+    final_injection: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     hc_count = int(hc_count)
     eps = float(eps)
@@ -744,6 +831,7 @@ def _hc_combine_norm(
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection_logits is not None,
+            FINAL_INJECTION=final_injection,
             WEIGHT_SHARED=norm_weight_numel == group_dim,
             BLOCK_SIZE=block_size,
             EPS=eps,
