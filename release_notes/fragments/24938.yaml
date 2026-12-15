@@ -1,0 +1,11 @@
+pr: 24938
+entries:
+  - category: performance
+    text: >-
+      Added optional fusion of static W8A8 attention output projection
+      and tensor-parallel AllReduce on Ascend A3 (910C), reducing
+      end-to-end time per output token (TPOT) by approximately 0.4–2.0%
+      in GLM-5.2 benchmarks with TP=16 and batch sizes of 1, 4, 8, 16,
+      and 32. This optimization requires TileLang-Ascend and CANN-SHMEM
+      and is disabled by default. To enable it, use
+      `--additional-config '{"enable_o_proj_all_reduce_fusion": true}'`.

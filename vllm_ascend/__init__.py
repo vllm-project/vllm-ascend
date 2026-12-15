@@ -118,3 +118,27 @@ def register_model():
 
 
 import vllm_ascend.logger  # noqa: E402, F401
+
+
+def _preload_shmem_runtime() -> None:
+    """Load libshmem before memfabric's libmf_hybm_core when fusion is enabled.
+
+    Both libraries export the same ``hybm_*`` symbols and the first one loaded
+    owns them; the fused o_proj kernel needs libshmem's copy, otherwise
+    ``aclshmem_init`` fails with ACLSHMEM_INNER_ERROR (-4). The engine sets the
+    flag when ``additional_config.enable_o_proj_allreduce_fusion`` is enabled, and worker
+    processes inherit it, so the runtime is untouched otherwise.
+    """
+    from vllm_ascend import envs
+
+    if envs.VLLM_ASCEND_SHMEM_PRELOAD != "1":
+        return
+    try:
+        import shmem
+
+        shmem.aclshmem_info_get_version()
+    except Exception:  # noqa: BLE001 - the fusion path reports the real error
+        pass
+
+
+_preload_shmem_runtime()

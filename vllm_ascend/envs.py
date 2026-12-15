@@ -22,6 +22,10 @@ import os
 from collections.abc import Callable
 from typing import Any
 
+# Internal bootstrap flag for the fused o_proj path. Set by
+# AscendConfig.derive_and_validate; not user-facing.
+SHMEM_PRELOAD_ENV = "VLLM_ASCEND_SHMEM_PRELOAD"
+
 
 def _bool_env(name: str, default: bool) -> bool:
     """Parse a boolean environment variable as ``1`` or ``0``.
@@ -90,6 +94,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Internal bootstrap flag for the fused o_proj path: when "1", vllm_ascend
+    # loads libshmem before memfabric's libmf_hybm_core (both export hybm_*).
+    # Default: unset; additional_config.enable_o_proj_allreduce_fusion sets it to "1".
+    "VLLM_ASCEND_SHMEM_PRELOAD": lambda: os.getenv(SHMEM_PRELOAD_ENV, None),
 }
 
 # end-env-vars-definition

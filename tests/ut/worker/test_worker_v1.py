@@ -762,7 +762,8 @@ class TestNPUWorker(TestBase):
                 return_value=SimpleNamespace(
                     ascend_compilation_config=SimpleNamespace(
                         enable_static_kernel=False, enable_super_kernel=False, enable_npugraph_ex=False
-                    )
+                    ),
+                    enable_o_proj_allreduce_fusion=False,
                 ),
             ),
             patch("vllm_ascend.worker.worker.init_workspace_manager"),
@@ -1366,11 +1367,14 @@ class TestNPUWorker(TestBase):
             # In external_launcher mode, it doesn't enter middle processing logic, returns result directly
             self.assertEqual(result, mock_model_output)
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
-    def test_load_model_with_sleep_mode(self, _mock_shared_tp, mock_allocator_class):
+    def test_load_model_with_sleep_mode(self, _mock_shared_tp, mock_allocator_class, mock_get_ascend_config):
         """Test load_model method - with sleep mode enabled"""
         from vllm_ascend.worker.worker import NPUWorker
+
+        mock_get_ascend_config.return_value.enable_o_proj_allreduce_fusion = False
 
         # Create worker mock
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
@@ -1408,10 +1412,13 @@ class TestNPUWorker(TestBase):
                     weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
                 )
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
-    def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
+    def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp, mock_get_ascend_config):
         """Joining prewarm threads belongs to the shared model load, not the worker."""
         from vllm_ascend.worker.worker import NPUWorker
+
+        mock_get_ascend_config.return_value.enable_o_proj_allreduce_fusion = False
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
@@ -1793,6 +1800,19 @@ class TestNPUWorker(TestBase):
             self.assertTrue(target_impl.use_bnsd_kv_cache)
             self.assertTrue(draft_impl.use_bnsd_kv_cache)
 
+    def test_reload_weights_refreshes_o_proj_shmem(self):
+        """The prepacked fused o_proj weights must follow a disk reload."""
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.o_proj_shmem = MagicMock()
+
+            worker.reload_weights(weights_path="/tmp/weights")
+
+            worker.o_proj_shmem.refresh_weights.assert_called_once_with()
+
 
 class TestNPUWorkerWeightUpdate(TestBase):
     def _make_worker(self, engine=None):
@@ -1962,6 +1982,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
         mock_get_ascend_config.return_value.weight_nz_mode = 0
         engine = MagicMock()
         worker = self._make_worker(engine=engine)
+        worker.o_proj_shmem = MagicMock()
         worker.start_weight_update()
         refresh = self._model_refresh_hook(worker)
 
@@ -1975,7 +1996,17 @@ class TestNPUWorkerWeightUpdate(TestBase):
         engine.finish_weight_update.assert_called_once_with()
         engine.reset_weight_update_target.assert_called_once_with()
         refresh.assert_called_once_with()
+        worker.o_proj_shmem.refresh_weights.assert_called_once_with()
         self.assertFalse(worker._weight_update_active)
+
+        # A draft update leaves the target's fused o_proj weights untouched.
+        draft = self._make_worker(engine=MagicMock())
+        draft.o_proj_shmem = MagicMock()
+        draft._weight_update_active = True
+        draft._weight_update_is_draft = True
+        draft.get_draft_model = lambda: None
+        draft.finish_weight_update()
+        draft.o_proj_shmem.refresh_weights.assert_not_called()
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_failed_finish_can_recover(self, mock_get_ascend_config):
@@ -1987,6 +2018,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 engine = MagicMock()
                 engine.finish_weight_update.side_effect = [RuntimeError("finish failed"), None]
                 worker = self._make_worker(engine=engine)
+                worker.o_proj_shmem = MagicMock()
                 worker.start_weight_update()
                 refresh = self._model_refresh_hook(worker)
 
@@ -1994,6 +2026,8 @@ class TestNPUWorkerWeightUpdate(TestBase):
                     worker.finish_weight_update()
 
                 refresh.assert_not_called()
+                # A failed finish never reaches the o_proj repack.
+                worker.o_proj_shmem.refresh_weights.assert_not_called()
                 # vLLM #68041 ends a failed update session in either reload mode.
                 if not vllm_version_is("0.34.0") or (mode == "direct" and hasattr(gpu_worker, "direct_reload_enabled")):
                     self.assertFalse(worker._weight_update_active)
@@ -2004,6 +2038,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 worker.finish_weight_update()
                 self.assertFalse(worker._weight_update_active)
                 refresh.assert_called_once_with()
+                worker.o_proj_shmem.refresh_weights.assert_called_once_with()
 
     def test_finish_without_start_raises(self):
         engine = MagicMock()

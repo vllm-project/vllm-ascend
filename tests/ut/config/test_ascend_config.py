@@ -232,6 +232,18 @@ class TestQuantizedAllReduceConfig(TestBase):
                 config._validate_preconditions(vllm_config)
 
 
+class TestOProjAllReduceFusionConfig(TestBase):
+    def test_default_and_override(self):
+        default = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+        enabled = AscendConfig(  # type: ignore[arg-type]
+            sparse_kv_offload_config=SimpleNamespace(enabled=False),
+            enable_o_proj_allreduce_fusion="true",
+        )
+
+        self.assertFalse(default.enable_o_proj_allreduce_fusion)
+        self.assertTrue(enabled.enable_o_proj_allreduce_fusion)
+
+
 class TestAscendConfig(TestBase):
     @staticmethod
     def _clean_up_ascend_config(func):
