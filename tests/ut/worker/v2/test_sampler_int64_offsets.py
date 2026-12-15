@@ -17,12 +17,11 @@ If a conversion is removed, the matching assertion fails.
 
 import ast
 import inspect
-from pathlib import Path
 
 import pytest
 
 from vllm_ascend.ops.triton.sample import sampling_mask
-from vllm_ascend.worker.v2.sample import bad_words, min_p, penalties
+from vllm_ascend.worker.v2.sample import bad_words, gumbel, min_p, penalties
 
 # Each entry maps a kernel function to the names of the *first* program-id
 # derived index that feeds a logits-row offset. The assertion is that this
@@ -137,8 +136,6 @@ def test_reference_kernels_remain_widened() -> None:
     reference pattern this fix follows. If they regress, the sampling path
     loses its int64 guarantee too, so pin them alongside the fix.
     """
-    from vllm_ascend.worker.v2.sample import gumbel
-
     for name in ("_temperature_kernel", "_gumbel_sample_kernel"):
         func = _kernel_node(gumbel, name)
         values = _assign_values(func)
