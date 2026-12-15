@@ -4,7 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -516,6 +516,32 @@ def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, re
     np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [recompute, False, True])
     np.testing.assert_array_equal(gathered.is_prefilling_np, [True, True, True])
     assert not gathered.decode_graph_eligible
+
+
+def test_no_zeroer_before_cache_initialization():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
+    runner._zero_null_block()
+
+
+def test_capture_skips_memory_profile_and_cleans_each_recapture():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    events = Mock()
+    runner.kv_block_zeroer = events
+
+    def capture(self, *, profile_only):
+        events.capture(profile_only)
+        return 42
+
+    with (
+        patch.object(GPUModelRunner, "capture_model", capture),
+        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper"),
+        patch("vllm_ascend.worker.v2.model_runner.communicator_switch"),
+    ):
+        assert runner.capture_model(profile_only=True) == 42
+        assert runner.capture_model() == 42
+        assert runner.capture_model() == 42
+    assert events.mock_calls == [call.capture(True)] + [call.capture(False), call.zero_block_ids([0])] * 2
 
 
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
