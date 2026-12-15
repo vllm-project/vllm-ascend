@@ -74,12 +74,14 @@ class TestCumsumGroupList(unittest.TestCase):
         mock_tensor.numel.return_value = 256
         mock_tensor.dtype = torch.int64
 
-        with (
-            patch.object(moe_cumsum, "HAS_TRITON", True),
-            patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True, return_value="ok") as mock_op,
-        ):
-            self.assertEqual(moe_cumsum.triton_cumsum_1d(mock_tensor), "ok")
-            mock_op.assert_called_once_with(mock_tensor)
+        for n in (256, 1024):
+            mock_tensor.numel.return_value = n
+            with (
+                patch.object(moe_cumsum, "HAS_TRITON", True),
+                patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True, return_value="ok") as mock_op,
+            ):
+                self.assertEqual(moe_cumsum.triton_cumsum_1d(mock_tensor), "ok")
+                mock_op.assert_called_once_with(mock_tensor)
 
         x32 = torch.tensor([1, 3, 0, 5], dtype=torch.int32)
         with patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op:
@@ -88,16 +90,24 @@ class TestCumsumGroupList(unittest.TestCase):
         self.assertEqual(res32.dtype, torch.int64)
         self.assertTrue(torch.equal(res32, x32.cumsum(dim=0)))
 
-        for attr, val in [("numel", 1025), ("ndim", 2), ("dtype", torch.float32), ("dtype", torch.int32)]:
+        for attr, val, has_triton in [
+            ("numel", 0, True),
+            ("numel", 1025, True),
+            ("ndim", 2, True),
+            ("contiguous", False, True),
+            ("dtype", torch.float32, True),
+            ("dtype", torch.int32, True),
+            ("has_triton", False, False),
+        ]:
             bad = MagicMock(spec=torch.Tensor)
             bad.ndim = 2 if attr == "ndim" else 1
-            bad.is_contiguous.return_value = True
+            bad.is_contiguous.return_value = False if attr == "contiguous" else True
             bad.device = fake_npu
-            bad.numel.return_value = 1025 if attr == "numel" else 256
+            bad.numel.return_value = val if attr == "numel" else 256
             bad.dtype = val if attr == "dtype" else torch.int64
             bad.cumsum.return_value = "fallback"
             with (
-                patch.object(moe_cumsum, "HAS_TRITON", True),
+                patch.object(moe_cumsum, "HAS_TRITON", has_triton),
                 patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op,
             ):
                 self.assertEqual(moe_cumsum.triton_cumsum_1d(bad), "fallback")
