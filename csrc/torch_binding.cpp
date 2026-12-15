@@ -3308,7 +3308,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                                    int quant_scale_repo_mode=1,"
         "                                    int tile_size=128,"
         "                                    int rope_head_dim=64,"
-        "                                    bool return_softmax_lse=False)"
+        "                                    bool return_softmax_lse=False, Tensor? sinks=None)"
         " -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,

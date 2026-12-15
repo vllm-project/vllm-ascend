@@ -669,7 +669,40 @@ ge::graphStatus QSFAMlaTiling::DoOpTiling(QSFATilingInfo *qsfaInfo)
     GetWorkspaceSize();
     GenTilingKey();
     const auto &cfg = *qsfaInfo_;
-    if (cfg.isA5 && cfg.inputQType == ge::DT_BF16 && cfg.inputKvType == ge::DT_FLOAT8_E4M3FN &&
+    if (cfg.opParamInfo.sinks.tensor != nullptr) {
+        const bool supported = cfg.isA5 && cfg.inputQType == ge::DT_BF16 &&
+            cfg.inputKvType == ge::DT_FLOAT8_E4M3FN &&
+            cfg.qLayout == QSFALayout::BSND && cfg.kvLayout == QSFALayout::BSND &&
+            cfg.n1Size == 32 && cfg.n2Size == 1 && cfg.qHeadDim == 576 && cfg.kHeadDim == 656 &&
+            cfg.vHeadDim == 656 && cfg.sparseBlockCount == 2048 && cfg.sparseBlockSize == 1 &&
+            cfg.sparseMode == 0 && cfg.attentionMode == 2 && cfg.ropeHeadDim == 64 &&
+            cfg.keyQuantMode == 2 && cfg.valueQuantMode == 2 && cfg.quantScaleRepoMode == 1 &&
+            cfg.tileSize == 128 && !cfg.actualQSeqLenFlag && !cfg.returnSoftmaxLse &&
+            cfg.opParamInfo.sinks.desc != nullptr && cfg.opParamInfo.sinks.desc->GetDataType() == ge::DT_FLOAT &&
+            cfg.opParamInfo.sinks.tensor->GetShapeSize() == 32;
+        const bool prefill = cfg.bSize == 1 && cfg.s1Size >= 512 && cfg.s1Size <= 8192 &&
+            cfg.s2Size >= 2048 && cfg.s2Size <= INT32_MAX && !cfg.actualSeqLenFlag;
+        const bool decode = cfg.bSize > 0 && cfg.bSize <= 768 && cfg.s1Size == 1 &&
+            cfg.s2Size == 2048 && cfg.actualSeqLenFlag && cfg.actualLenDimsKV == cfg.bSize;
+        if (!supported || !(prefill || decode)) {
+            OP_LOGE(cfg.opName, "Unsupported HY4 sparse attention layout with learnable sinks.");
+            return ge::GRAPH_FAILED;
+        }
+        tilingKey_ = prefill
+            ? GET_TPL_TILING_KEY(0U, 0U, QSFA_LAYOUT_BSND, QSFA_LAYOUT_BSND, QSFA_BSND_SINK_PREFILL_TEMPLATE, 0U)
+            : GET_TPL_TILING_KEY(0U, 0U, QSFA_LAYOUT_BSND, QSFA_LAYOUT_BSND, QSFA_BSND_SINK_DECODE_TEMPLATE, 0U);
+        const uint32_t rows = prefill ? cfg.s1Size : cfg.bSize;
+        const uint32_t maximum = std::min<uint32_t>(aicNum_, std::min<uint32_t>(32, rows));
+        const uint32_t waves = (rows + maximum - 1) / maximum;
+        const uint32_t cores = (rows + waves - 1) / waves;
+        auto plat = platform_ascendc::PlatformAscendC(cfg.platformInfo);
+        blockDim_ = plat.CalcTschBlockDim(cores * 2, cores, cores * 2);
+        workspaceSize_ = libapiSize_ + static_cast<uint64_t>(rows) * 64;
+        if (qsfa_a5_bsnd::UseSharedDecodedKv(prefill, rows, cfg.s2Size)) {
+            workspaceSize_ += (1 + static_cast<uint64_t>(cfg.s2Size)) * 576 * sizeof(uint16_t);
+        }
+        OP_LOGI(cfg.opName, "HY4 QSFA with sinks, tiling key %lu, Q rows %u.", tilingKey_, rows);
+    } else if (cfg.isA5 && cfg.inputQType == ge::DT_BF16 && cfg.inputKvType == ge::DT_FLOAT8_E4M3FN &&
         cfg.qLayout == QSFALayout::BSND && cfg.kvLayout == QSFALayout::BSND &&
         cfg.n1Size == 32 && cfg.n2Size == 1 && cfg.qHeadDim == 576 && cfg.kHeadDim == 656 &&
         cfg.vHeadDim == 656 && cfg.sparseBlockCount == 2048 && cfg.sparseBlockSize == 1 &&
@@ -1753,6 +1786,8 @@ void QSFAInfoParser::GetOptionalInputParaInfo()
     opParamInfo_.actualSeqLengthsQ.desc = context_->GetOptionalInputDesc(ACT_SEQ_LEN_Q_INPUT_INDEX);
     opParamInfo_.actualSeqLengths.tensor = context_->GetOptionalInputTensor(ACT_SEQ_LEN_KV_INPUT_INDEX);
     opParamInfo_.actualSeqLengths.desc = context_->GetOptionalInputDesc(ACT_SEQ_LEN_KV_INPUT_INDEX);
+    opParamInfo_.sinks.tensor = context_->GetOptionalInputTensor(SINKS_INPUT_INDEX);
+    opParamInfo_.sinks.desc = context_->GetOptionalInputDesc(SINKS_INPUT_INDEX);
     opParamInfo_.keyDequantScale.tensor = context_->GetOptionalInputTensor(KEY_DEQUANT_SCALE_INPUT_INDEX);
     opParamInfo_.valueDequantScale.tensor = context_->GetOptionalInputTensor(VALUE_DEQUANT_SCALE_INPUT_INDEX);
 }

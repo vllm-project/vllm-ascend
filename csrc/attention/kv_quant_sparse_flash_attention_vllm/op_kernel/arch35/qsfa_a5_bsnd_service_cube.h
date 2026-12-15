@@ -21,7 +21,8 @@ struct Ub {
     static constexpr int Raw = Bias + TopK * 4;
     static constexpr int Pack = Raw + 2 * 64 * RawPitch;
     static constexpr int Stats = Pack + 2 * 17 * KeyDim * 2;
-    static constexpr int End = Stats + 1024;
+    static constexpr int Sink = Stats + 1024;
+    static constexpr int End = Sink + HalfHeads * sizeof(float);
 };
 static_assert(Ub::End <= 256 * 1024, "AIV UB capacity");
 constexpr int KvBytes = KTile * KeyDim * 2;

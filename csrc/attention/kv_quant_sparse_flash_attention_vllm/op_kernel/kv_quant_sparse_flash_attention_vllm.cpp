@@ -190,8 +190,8 @@ template<int FLASH_DECODE, int PAGE_ATTENTION, int LAYOUT_T, int KV_LAYOUT_T, in
 kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
                        __gm__ uint8_t *sparseIndices, __gm__ uint8_t* keyScale, __gm__ uint8_t* valueScale,
                        __gm__ uint8_t *blocktable, __gm__ uint8_t *actualSeqLengthsQuery,
-                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *attentionOut,
-                       __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
+                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *sinks,
+                       __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
                        __gm__ uint8_t *workspace, __gm__ uint8_t *tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -199,6 +199,19 @@ kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key,
     TPipe tPipe;
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
 #if (__CCE_AICORE__ == 310)
+    if constexpr (TEMPLATE_MODE == QSFA_BSND_SINK_PREFILL_TEMPLATE ||
+                  TEMPLATE_MODE == QSFA_BSND_SINK_DECODE_TEMPLATE) {
+        GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, data, tiling);
+        const auto &p = data.baseParams;
+        if constexpr (TEMPLATE_MODE == QSFA_BSND_SINK_DECODE_TEMPLATE) {
+            qsfa_a5_bsnd::Run<true, true, false, true>(query, key, sparseIndices, actualSeqLengthsKV, attentionOut, user,
+                                                      p.batchSize, 1, p.seqSize, p.scaleValue, sinks);
+        } else {
+            qsfa_a5_bsnd::Run<false, false, false, true>(query, key, sparseIndices, nullptr, attentionOut, user,
+                                                       1, p.qSeqSize, p.seqSize, p.scaleValue, sinks);
+        }
+        return;
+    }
     if constexpr (TEMPLATE_MODE == QSFA_BSND_DECODE_TEMPLATE) {
         GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, bsndTiling, tiling);
         const auto &p = bsndTiling.baseParams;

@@ -376,7 +376,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attenti
     int64_t quant_scale_repo_mode,
     int64_t tile_size,
     int64_t rope_head_dim,
-    bool return_softmax_lse)
+    bool return_softmax_lse,
+    const c10::optional<at::Tensor> &sinks)
 {
     constexpr int64_t DIM_0 = 0;
     constexpr int64_t DIM_1 = 1;

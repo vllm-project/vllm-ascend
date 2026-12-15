@@ -112,7 +112,8 @@ npu_kv_quant_sparse_flash_attention_vllm(
     int64_t quant_scale_repo_mode,
     int64_t tile_size,
     int64_t rope_head_dim,
-    bool return_softmax_lse)
+    bool return_softmax_lse,
+    const c10::optional<at::Tensor> &sinks)
 {
     TORCH_CHECK(query.numel() > 0, "Tensor query is empty.");
     TORCH_CHECK(key.numel() > 0, "Tensor key is empty.");
@@ -143,6 +144,7 @@ npu_kv_quant_sparse_flash_attention_vllm(
         block_table,
         actual_seq_lengths_query,
         actual_seq_lengths_kv,
+        sinks,
         scale_value,
         key_quant_mode,
         value_quant_mode,

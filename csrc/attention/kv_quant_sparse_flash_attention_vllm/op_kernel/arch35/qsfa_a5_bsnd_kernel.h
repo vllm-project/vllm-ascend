@@ -74,6 +74,7 @@ __aicore__ inline void PackToL1(int tile, int sub) {
     }
     Send<PIPE_MTE3>(KvSlot + tile % 3);
 }
+template <bool WithSink>
 __aicore__ inline void MakeProb(int tile, int sub, float scale) {
     const int bank = tile & 1;
     const int prob = Ub::Prob + bank * HalfHeads * KTile * 2;
@@ -85,9 +86,9 @@ __aicore__ inline void MakeProb(int tile, int sub, float scale) {
     auto *oldStats = UbPtr<float>(Ub::Stats) + (1 - bank) * 64;
     auto *newStats = UbPtr<float>(Ub::Stats) + bank * 64;
     if (tile == 0) {
-        Softmax<true>(scores, bias, probability, oldStats, newStats, scale);
+        Softmax<true, WithSink>(scores, bias, probability, oldStats, newStats, scale, UbPtr<float>(Ub::Sink));
     } else {
-        Softmax<false>(scores, bias, probability, oldStats, newStats, scale);
+        Softmax<false, WithSink>(scores, bias, probability, oldStats, newStats, scale, UbPtr<float>(Ub::Sink));
     }
     Send<PIPE_V>(ScoreSlot + bank);
     Release<PIPE_V>(12 + bank);
@@ -157,9 +158,9 @@ __aicore__ inline void Credits(bool start) {
     }
 }
 
-template <bool Trim, bool Decode = false, bool LongPacked = false>
+template <bool Trim, bool Decode = false, bool LongPacked = false, bool WithSink = false>
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_ADDR out, GM_ADDR scratch, int batch,
-                           int sq, int sk, float scale) {
+                           int sq, int sk, float scale, GM_ADDR sinks = nullptr) {
     int core = GetBlockIdx();
     if ASCEND_IS_AIV {
         core /= 2;
@@ -171,13 +172,18 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
     if ASCEND_IS_AIV {
         if (cacheKV)
             Predecode(k, scratch, sk);
+        if constexpr (WithSink) {
+            DataCopy(Local<float>(Ub::Sink, HalfHeads), Global<float>(sinks)[sub * HalfHeads], HalfHeads);
+            Fence<HardEvent::MTE2_V>(0);
+        }
     }
     Credits(true);
     for (int row = core; row < (LongPacked ? sq : batch * sq); row += GetBlockNum()) {
         int b = LongPacked ? 0 : row / sq;
         int used = !LongPacked && lens ? Global<int32_t>(lens).GetValue(b) : sk;
         used = used < 0 ? 0 : (used > sk ? sk : used);
-        int visible = used - (sq - 1 - (row - b * sq));
+        // HY4 supplies causal visibility in the explicit sparse indices (mode 0).
+        const int visible = WithSink ? used : used - (sq - 1 - (row - b * sq));
         const bool countTiles = Trim && (Decode || visible < TopK);
         int tiles = visible > 0 ? TopK / KTile : 0;
         if (visible > 0) {
@@ -241,7 +247,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 for (int t = 0; t < tiles; ++t) {
                     if (t + 1 < tiles)
                         StageCachedTile(cache, t + 1, tiles, sub, sk);
-                    MakeProb(t, sub, scale);
+                    MakeProb<WithSink>(t, sub, scale);
                     if (t > 0)
                         Consume(t - 1, tiles, sub, row, output);
                 }
@@ -260,7 +266,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                     for (int t = 0; t < tiles; ++t) {
                         Gather<true>(kv, t, sub);
                         PackToL1<true>(t, sub);
-                        MakeProb(t, sub, scale);
+                        MakeProb<WithSink>(t, sub, scale);
                         Consume(t, tiles, sub, row, output);
                     }
                 } else {
@@ -278,7 +284,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                                 Gather<true>(kv, t + 3, sub);
                             }
                         }
-                        MakeProb(t, sub, scale);
+                        MakeProb<WithSink>(t, sub, scale);
                         if (t > 0)
                             Consume(t - 1, tiles, sub, row, output);
                     }

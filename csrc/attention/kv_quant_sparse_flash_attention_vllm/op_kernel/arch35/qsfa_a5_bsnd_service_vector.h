@@ -135,9 +135,9 @@ __simd_vf__ inline void PackRecords(__ubuf__ uint8_t *raw, __ubuf__ BF *dst, __u
 }
 
 // Statistics occupy two alternating banks. Each AIV owns 16 query heads.
-template <bool First>
+template <bool First, bool WithSink>
 __simd_vf__ inline void Softmax(__ubuf__ float *scores, __ubuf__ float *bias, __ubuf__ BF *prob, __ubuf__ float *old,
-                                __ubuf__ float *next, float scale) {
+                                __ubuf__ float *next, float scale, __ubuf__ float *sinks) {
     auto all = R::CreateMask<float, R::MaskPattern::ALL>();
     auto b16 = R::CreateMask<BF, R::MaskPattern::ALL>();
     R::RegTensor<float> w0, w1, x, y, prevMax, prevSum, peak, peak0, decay, den, den0;
@@ -146,8 +146,13 @@ __simd_vf__ inline void Softmax(__ubuf__ float *scores, __ubuf__ float *bias, __
     R::LoadAlign(w1, bias + 64);
     for (uint16_t h = 0; h < HalfHeads; ++h) {
         if constexpr (First) {
-            R::Duplicate(prevMax, InitialMax);
-            R::Duplicate(prevSum, 0.F);
+            if constexpr (WithSink) {
+                R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevMax, sinks + h);
+                R::Duplicate(prevSum, 1.F);
+            } else {
+                R::Duplicate(prevMax, InitialMax);
+                R::Duplicate(prevSum, 0.F);
+            }
         } else {
             R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevMax, old + h);
             R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevSum, old + 16 + h);
