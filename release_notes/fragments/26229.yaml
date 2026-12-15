@@ -1,0 +1,5 @@
+pr: 26229
+entries:
+  - category: bugfix
+    text: Fixed EPLB worker startup occasionally aborting with an opaque HIXL engine initialization failure when all ranks race for listening ports and device resources; the engine now retries with a fresh endpoint before giving up.
+    hardware: [A5]
