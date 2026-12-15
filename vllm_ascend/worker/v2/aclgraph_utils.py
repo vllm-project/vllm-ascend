@@ -16,8 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-import gc
-from collections.abc import Callable, Hashable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -28,16 +27,11 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import logger
-from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.cudagraph_utils import (
-    BatchExecutionDescriptor,
-    CudaGraphManager,
-    ModelCudaGraphManager,
-)
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -46,7 +40,6 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -236,31 +229,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.aux_hidden_states: list[torch.Tensor] = []
         self.intermediate_tensors = None
         self.intermediate_tensor_rows.clear()
-
-    @staticmethod
-    def _collect_released_graphs() -> None:
-        """Collect released NPUGraph cycles even when GC heap freeze is enabled."""
-        was_frozen = gc.get_freeze_count() > 0
-        if was_frozen:
-            gc.unfreeze()
-        try:
-            gc.collect()
-        finally:
-            if was_frozen:
-                gc.freeze()
-
-    def reset_graph_pool(self, *, extra_managers: Iterable[CudaGraphManager] = ()) -> Any:
-        """Reset and rebind the global graph pool without moving weights or KV cache."""
-        current_platform.reset_global_graph_pool()
-        fresh_pool = current_platform.get_global_graph_pool()
-        self.pool = fresh_pool
-        for manager in extra_managers:
-            if manager.pool is not None or manager.cudagraph_mode != CUDAGraphMode.NONE:
-                manager.pool = fresh_pool
-        ACLGraphWrapper.rebind_global_graph_pool(fresh_pool)
-        for wrapper in list(BreakableACLGraphWrapper._all_instances):
-            wrapper.graph_pool = fresh_pool
-        return fresh_pool
 
 
 class ModelWithContext(nn.Module):

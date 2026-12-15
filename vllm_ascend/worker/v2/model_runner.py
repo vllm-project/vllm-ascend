@@ -134,11 +134,6 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
-from vllm_ascend.worker.v2.aclgraph_recapture import (
-    get_runner_aclgraph_state,
-    recapture_runner_aclgraphs,
-    release_runner_aclgraphs,
-)
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
@@ -795,41 +790,6 @@ class NPUModelRunner(GPUModelRunner):
         if not profile_only:
             self._zero_null_block()
         return size
-
-    def get_acl_graph_state(self) -> dict[str, Any]:
-        """Return a JSON-serializable snapshot of target and speculator ACLGraph state."""
-        return get_runner_aclgraph_state(self)
-
-    def release_aclgraphs(
-        self,
-        *,
-        reset_global_pool: bool = True,
-        include_target: bool = True,
-        include_speculator: bool = True,
-    ) -> dict[str, Any]:
-        """Synchronize device, drop target/speculator ACLGraphs, and refresh graph pool."""
-        return release_runner_aclgraphs(
-            self,
-            reset_global_pool=reset_global_pool,
-            include_target=include_target,
-            include_speculator=include_speculator,
-        )
-
-    @torch.inference_mode()
-    def recapture_aclgraphs(
-        self,
-        *,
-        reset_global_pool: bool = True,
-        include_target: bool = True,
-        include_speculator: bool = True,
-    ) -> dict[str, Any]:
-        """Release and recapture FULL_DECODE_ONLY target and/or speculator ACLGraphs."""
-        return recapture_runner_aclgraphs(
-            self,
-            reset_global_pool=reset_global_pool,
-            include_target=include_target,
-            include_speculator=include_speculator,
-        )
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
