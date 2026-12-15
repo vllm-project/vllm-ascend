@@ -1,8 +1,0 @@
-pr: 26090
-entries:
-  - category: performance
-    text: >-
-      DeepSeek V4.1 FlashMLA spends less time preparing attention indices for
-      large prefill batches on Ascend 950DT. In a single-device benchmark with
-      32,768 query rows and nine requests, median device time for this step
-      fell from 2.05 ms to 0.063 ms. No configuration changes are required.
