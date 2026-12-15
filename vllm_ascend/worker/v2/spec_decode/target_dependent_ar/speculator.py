@@ -419,10 +419,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     def capture(self) -> None:
         self._eplb_dummy_run = True
         logger.info("Capturing model for speculator...")
-        # Reset indices to zeros to prevent stale values from prior
-        # dummy runs to cause out-of-bounds indexing during capture.
+        # Keep dummy hidden-state indexing in bounds.
         self.last_token_indices.zero_()
-        self.idx_mapping.zero_()
+        # Dummy draft steps must not write KV through stale request block IDs.
+        self.idx_mapping.fill_(-1)
 
         # Capture the prefill routine (model forward + compute_logits +
         # sample).

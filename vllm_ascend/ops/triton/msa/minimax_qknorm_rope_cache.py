@@ -94,11 +94,11 @@ def _minimax_qknorm_rope_cache_kernel(
     CACHE_FP8: tl.constexpr,
     INDEX_FP8: tl.constexpr,
     QUERY_FP8: tl.constexpr,
+    MATERIALIZE_INDEX_KEY: tl.constexpr,
+    FP8_E4M3_MAX: tl.constexpr,
     INDEX_INT8: tl.constexpr,
     KV_INT8: tl.constexpr,
     KS_STRIDE: tl.constexpr,
-    MATERIALIZE_INDEX_KEY: tl.constexpr,
-    FP8_E4M3_MAX: tl.constexpr,
 ):
     program = tl.program_id(0).to(tl.int64)
     programs = tl.num_programs(0).to(tl.int64)
@@ -373,10 +373,10 @@ def minimax_qknorm_rope_cache(
         *index_cache.stride()[:2],
         key_cache.shape[1],
         index_cache.shape[1],
-        key_cache.dtype == torch.float8_e4m3fn,
-        index_cache.dtype == torch.float8_e4m3fn,
-        query_fp8,
-        materialize_index_key,
+        CACHE_FP8=key_cache.dtype == torch.float8_e4m3fn,
+        INDEX_FP8=index_cache.dtype == torch.float8_e4m3fn,
+        QUERY_FP8=query_fp8,
+        MATERIALIZE_INDEX_KEY=materialize_index_key,
         FP8_E4M3_MAX=FP8_E4M3_MAX,
         INDEX_INT8=index_scale is not None,
         KV_INT8=k_scale is not None and v_scale is not None,

@@ -31,7 +31,7 @@
 - Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Checkpoint inner dimensions are contiguous; page stride is a multiple of `D`, with signed int32 row addressing.
 - `W <= 8` bounds the 16-row projection tiles. Two persistent FP32 workspaces of shape `[2*cube_cores,2,16,D]` and the output buffer are reserved before profiling and reused across layers through the worker workspace manager.
 - ACL Graph uses warmed executors; capture misses and unsupported layouts use the existing verifier. Standalone `torch.compile`/FakeTensor registration: N/A (internal Kimi helper).
-- JIT keys cover batch, packed layout, index/gate strides and gate mode; checkpoint capacity and token count remain dynamic. Warmup registers batches `1..C`, index strides `1`/`W`, packed QKV and the production gate mode under the existing `enable_jit_warmup` setting.
+- JIT keys cover packed layout, index/gate strides and gate mode. Batch size, checkpoint capacity and token count are dynamic. With `enable_jit_warmup`, each layout and production gate mode registers two packed QKV variants (index strides `1` and `W`) shared by all batches from `1` to `C`.
 
 ## Origin and Differences
 

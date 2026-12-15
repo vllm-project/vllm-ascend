@@ -8,6 +8,7 @@ from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -159,6 +160,28 @@ def _ungrouped_qwen_specs() -> dict[str, KVCacheSpec]:
     specs["model.ple"] = ple
     assert len(specs) == 76
     return specs
+
+
+@pytest.fixture
+def bf16_alignment_groups() -> list[KVCacheGroupSpec]:
+    groups = _groups()
+    groups[1] = KVCacheGroupSpec(groups[1].layer_names, replace(groups[1].kv_cache_spec, head_size=36))
+    return groups
+
+
+@pytest.mark.parametrize("num_blocks", [4035, 4036])
+def test_bf16_qsa_slot_alignment(bf16_alignment_groups: list[KVCacheGroupSpec], num_blocks: int) -> None:
+    groups = bf16_alignment_groups
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=num_blocks)
+    assert layout is not None
+    end = layout.region("r5").end
+    assert end % 128 == (64 if num_blocks % 2 else 0)
+    assert layout.slot_backing_size == end + (-end % 128)
+    for name in groups[0].layer_names:
+        base, region = layout.owner_region(layout.owner(name))
+        assert (base + region.offset) % 128 == 0
+        assert region.block_stride == 65536
+    assert layout.backing_size == layout.slot_count * layout.slot_backing_size
 
 
 def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> None:
@@ -356,7 +379,7 @@ def _allocate_mrv2_kv_cache(
         caches = attn_utils_v2.allocate_kv_cache_main(
             config,
             torch.device("cpu"),
-            None,
+            KVCacheLayout.BLNHC,
             block_sizes,
         )
     else:
@@ -1244,7 +1267,7 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     assert compressed_group.backend is expected_compressed_backend
     block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
     assert block_sizes[0] == expected_group_block_size
-    caches = attn_utils_v2.allocate_kv_cache_main(config, device, None, block_sizes)
+    caches = attn_utils_v2.allocate_kv_cache_main(config, device, KVCacheLayout.BLNHC, block_sizes)
 
     for group in (main_group, compressed_group):
         _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, block_sizes[0])
