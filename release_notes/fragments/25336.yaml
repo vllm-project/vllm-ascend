@@ -1,0 +1,4 @@
+pr: 25336
+entries:
+  - category: bugfix
+    text: Kimi K3.1 single-slot BF16 LoRA preserves adapter updates in narrow KDA and shared expert down projections.
