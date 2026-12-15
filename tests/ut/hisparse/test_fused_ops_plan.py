@@ -13,7 +13,8 @@ page stride, unbound and padded rows, one width for the three tables), the
 pool rows and the valid-row count, on CPU, without the fused kernels.
 
 The kernel-call tests replace ``torch.ops.nanovllm_dsa`` with a recording
-stand-in and pin what the glue hands the delivered LIM / Copy-SFA kernels.
+stand-in and pin what the glue hands the delivered LIM / Copy-SFA kernels:
+LIM's miss plan, and Copy-SFA's zero-copy arguments after the host refill.
 """
 
 from types import SimpleNamespace
@@ -36,6 +37,12 @@ def _make_ops(max_num_reqs=8, max_rows=64):
     )
 
 
+class _HashableNamespace(SimpleNamespace):
+    """A namespace usable as a dict key, like the real runtime objects."""
+
+    __hash__ = object.__hash__
+
+
 def _make_handles(max_num_reqs=8, resident_pages=8, hot_width=6, page_stride=1):
     """A single-handle fake index group: the cache is its own leader.
 
@@ -45,7 +52,7 @@ def _make_handles(max_num_reqs=8, resident_pages=8, hot_width=6, page_stride=1):
     gather leaves behind for requests without a hot region.
     ``page_stride`` is the number of dense HMA pages per block.
     """
-    runtime = SimpleNamespace(
+    runtime = _HashableNamespace(
         _swap_step=0,
         max_swap_rows=64,
         request_state_indices=torch.full((max_num_reqs,), -1, dtype=torch.int32),
@@ -263,19 +270,40 @@ class _KernelStub:
 
     def __init__(self):
         self.lim = None
-        self.host_view = None
         self.copy_sfa = None
-        self.host_tensor = torch.empty(0, dtype=torch.int8)
 
     def fused_quant_lightning_indexer_manage(self, **kwargs):
         self.lim = kwargs
 
-    def hisparse_c8_host_view(self, host, address, device):
-        self.host_view = (host, address, device)
-        return self.host_tensor
-
     def hisparse_fused_copy_sfa_c8(self, **kwargs):
         self.copy_sfa = kwargs
+
+
+class _FakeStream:
+    """A stream that logs the synchronization queued on it."""
+
+    def __init__(self, log, name):
+        self.log, self.name = log, name
+
+    def wait_stream(self, other):
+        self.log.append(f"{self.name}.wait_stream({other.name})")
+
+    def wait_event(self, event):
+        self.log.append(f"{self.name}.wait_event({event.name})")
+
+    def __enter__(self):
+        self.log.append(f"{self.name}.enter")
+
+    def __exit__(self, *exc):
+        self.log.append(f"{self.name}.exit")
+
+
+class _FakeEvent:
+    def __init__(self, log, name):
+        self.log, self.name = log, name
+
+    def record(self, stream):
+        self.log.append(f"{self.name}.record({stream.name})")
 
 
 def _make_c8_indexer(heads, scale_dtype=torch.float16):
@@ -292,10 +320,32 @@ def _make_c8_indexer(heads, scale_dtype=torch.float16):
     )
 
 
-def _use_c8_caches(cache):
+def _use_c8_caches(cache, monkeypatch):
+    """C8 hot/host caches, a recording refill and logged streams.
+
+    The host mapping answers with an error: nothing on this path may ask for
+    the host pool's device address any more.
+    """
+    log, gathers = [], []
     cache.runtime.hot.attention_cache = torch.zeros(4, BLOCK, 656, dtype=torch.int8)
+    cache.runtime.hot.cache = torch.zeros(4, BLOCK, 656, dtype=torch.int8)
     cache.runtime.host_cache = torch.zeros(2 * BLOCK, 656, dtype=torch.int8)
-    cache.runtime.cache_ops = SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda view: view.data_ptr()))
+
+    def gather(host_cache, hot_cache, source, destination, counts):
+        log.append("gather")
+        gathers.append((host_cache, hot_cache, source, destination, counts))
+
+    def no_host_address(view):
+        raise AssertionError("the fused path must not map the host pool for a kernel")
+
+    cache.runtime.cache_ops = SimpleNamespace(
+        host_mapping=SimpleNamespace(address_of=no_host_address),
+        hisparse_gather_compact=gather,
+    )
+    compute, copy = _FakeStream(log, "compute"), _FakeStream(log, "copy")
+    cache.runtime.index_group = SimpleNamespace(copy_stream=copy)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute)
+    return log, gathers
 
 
 def _call_lim(ops, cache, leader, scale_dtype=torch.float16):
@@ -346,12 +396,13 @@ def test_lim_rejects_non_fp16_key_scales():
         _call_lim(ops, cache, leader, scale_dtype=torch.float32)
 
 
-def test_copy_sfa_call_passes_the_kernel_contract():
+def test_copy_sfa_call_passes_the_kernel_contract(monkeypatch):
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     stub = ops._native = _KernelStub()
-    _use_c8_caches(cache)
+    log, gathers = _use_c8_caches(cache, monkeypatch)
+    ops._stage_events[cache.runtime] = _FakeEvent(log, "refill")
     ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     out = ops.copy_sfa(
@@ -361,22 +412,68 @@ def test_copy_sfa_call_passes_the_kernel_contract():
         torch.zeros(1, 8, 64, dtype=torch.bfloat16),
         0.125,
     )
-    host, address, device = stub.host_view
-    assert host.shape == (2, BLOCK, 1, 656)
-    assert address == cache.runtime.host_cache.data_ptr()
-    assert device == out.device
+    # The refill is the resolver's own gather over this layer's host and hot
+    # caches and the planned rows. It is queued on the copy stream once the
+    # compute stream's earlier work (LIM) is done, and awaited by the attention.
+    host_cache, hot_cache, source, destination, counts = gathers[0]
+    assert host_cache is cache.runtime.host_cache
+    assert hot_cache is cache.runtime.hot.cache
+    assert source.data_ptr() == ops.stage_src.data_ptr()
+    assert destination.data_ptr() == ops.stage_dst.data_ptr()
+    assert counts.data_ptr() == ops.stage_counts.data_ptr()
+    assert log == [
+        "copy.wait_stream(compute)",
+        "copy.enter",
+        "gather",
+        "refill.record(copy)",
+        "copy.exit",
+        "compute.wait_event(refill)",
+    ]
     call = stub.copy_sfa
-    # Packed 656-byte C8 rows on both tiers; the host tier through its mapping.
+    # Packed 656-byte C8 rows in the hot cache, and a one-page device stand-in
+    # where the host pool used to be: the kernel never reads Host memory.
     assert call["hbm_kv_bytes"].shape == (4, BLOCK, 1, 656)
-    assert call["dram_kv_bytes"] is stub.host_tensor
+    assert call["dram_kv_bytes"] is ops.dram_stub
+    assert ops.dram_stub.shape == (1, BLOCK, 1, 656)
     assert call["query"].shape == (1, 8, 576)
     assert call["attention_out"] is out
     assert out.shape == (1, 8, 512)
+    # The kernel copies nothing: zero miss and copy counts over null lists.
+    assert call["topk_miss_counts"].data_ptr() == ops.no_miss.data_ptr()
     assert call["copy_src_ids"].shape == (1, 1, LIM_UNION_ROWS)
-    assert call["copy_src_ids"].data_ptr() == ops.miss_src.data_ptr()
+    assert call["copy_src_ids"].data_ptr() == call["copy_dst_slots"].data_ptr() == ops.no_copy.data_ptr()
+    assert call["copy_counts"].data_ptr() == ops.no_copy_counts.data_ptr()
+    assert not call["topk_miss_counts"].any()
+    assert not call["copy_counts"].any()
     assert call["scale_value"] == 0.125
     # The kernel takes the Resident null marker separately from LIM's.
     assert call["resident_block_null_value"] == RESIDENT_NULL_BLOCK
+
+
+def test_refill_plan_maps_lim_miss_list_to_rows():
+    ops = _make_ops()
+    cache, leader = _make_handles(page_stride=2)
+    cache.runtime.request_state_indices[0] = 0
+    _offload_page(cache, 0, 0)
+    cache.source_block_table[0, :4] = torch.tensor([0, 3, 4, 0], dtype=torch.int32)
+    ops._native = _KernelStub()
+    # LIM's request-level plan: two listed (source token, hot slot) pairs, a
+    # listed token whose source page is null, and a stale tail past the count.
+    ops.miss_src[0, 0, :4] = torch.tensor([130, 300, 5, 999_999], dtype=torch.int32)
+    ops.miss_dst[0, 0, :4] = torch.tensor([260, 3, 400, 7], dtype=torch.int32)
+    ops.miss_counts[0] = 3
+    _call_lim(ops, cache, leader)
+    # Token 130 is host page 3, row 2, and goes to hot page 102, offset 4: the
+    # plan's hot table carries the HMA page stride, the gather wants pages.
+    assert ops.stage_src[0, :3].tolist() == [3 * BLOCK + 2, 4 * BLOCK + 44, -1]
+    assert ops.stage_dst[0, :3].tolist() == [102 * BLOCK + 4, 100 * BLOCK + 3, -1]
+    assert ops.stage_counts[0] == 3
+    # A padded request keeps LIM's previous plan; it is not refilled.
+    cache.runtime.request_state_indices[1] = 1
+    ops.miss_counts[1] = 7
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 0], [256, 0], num_padded_tokens=1))
+    ops._plan_staging(plan, cache)
+    assert ops.stage_counts[1] == 0
 
 
 def test_kernel_package_is_imported_once(monkeypatch):
@@ -392,7 +489,7 @@ def test_kernel_package_is_imported_once(monkeypatch):
         ops._load_native()
 
     def registers(name):
-        for op_name in ("fused_quant_lightning_indexer_manage", "hisparse_fused_copy_sfa_c8", "hisparse_c8_host_view"):
+        for op_name in ("fused_quant_lightning_indexer_manage", "hisparse_fused_copy_sfa_c8"):
             setattr(namespace, op_name, lambda **kwargs: None)
 
     monkeypatch.setattr(fused_ops.importlib, "import_module", registers)
