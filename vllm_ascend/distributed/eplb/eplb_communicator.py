@@ -4,6 +4,7 @@
 """Ascend communicators for asynchronous EPLB."""
 
 import contextlib
+import json
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
 
@@ -44,19 +46,21 @@ class _HixlTransferTiming:
     transfer_bytes: int
 
 
-def _resolve_hixl_module() -> Any:
+def _resolve_hixl_module() -> tuple[Any, str]:
     """Prefer the official CANN hixl package; fall back to the ctypes binding.
 
     The fallback drives ``libcann_hixl.so`` directly so environments that ship
     the toolkit library without the Python package (for example CANN 9.1.0)
-    keep the default HIXL transfer path.
+    keep the default HIXL transfer path. Returns the module plus which binding
+    resolved (``official`` or ``ctypes``); the ctypes binding cannot carry
+    engine ``initialize`` options.
     """
     try:
         import hixl  # type: ignore[import-not-found]
     except ImportError:
         pass
     else:
-        return hixl
+        return hixl, "official"
 
     from vllm_ascend.distributed.eplb import hixl_compat
 
@@ -66,7 +70,36 @@ def _resolve_hixl_module() -> Any:
         raise RuntimeError(
             "HIXL EPLB requires the official hixl Python package or a CANN toolkit providing libcann_hixl.so"
         ) from error
-    return hixl_compat
+    return hixl_compat, "ctypes"
+
+
+def _derive_hixl_init_options(device: torch.device, binding: str) -> dict[str, str]:
+    """Auto-derive HIXL engine ``initialize`` options for this hardware.
+
+    CANN 9.3.0 flipped the HIXL default D2D link preference to ``PEER2NET``
+    (CLOS, through the switch plane). Single-node Ascend 950 systems may leave
+    that switch plane unprovisioned: the auto-generated CLOS edge still matches
+    at the config level, but its link never comes up, so every cross-device
+    ``connect`` hangs in CONNECTING and times out with error 103901 while
+    same-device HCCS links keep working. Preferring ``PEER2PEER`` (fullmesh
+    direct links) restores the pre-9.3.0 behaviour and stays safe on 950
+    multi-node superpods because the endpoint matcher falls back to CLOS edges
+    when no direct edge exists. See vllm-ascend PR #22496 for the same finding
+    on Atlas 850.
+
+    Options are only derived for the official binding: the ctypes binding
+    rejects non-empty options and serves old CANN releases without 950 support.
+    """
+    if binding != "official":
+        return {}
+    try:
+        if not is_950():
+            return {}
+    except Exception:
+        return {}
+    options = {"GlobalResourceConfig": json.dumps({"comm_resource_config.link_priority": "PEER2PEER"})}
+    logger.info("HIXL EPLB derived init options for Ascend 950 (device %s): %s", device, options)
+    return options
 
 
 def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
@@ -380,6 +413,7 @@ class _HixlSession:
         self._error: Exception | None = None
         self._engine: Any | None = None
         self._acl_context: Any = None
+        self._init_options: dict[str, str] = {}
         self._registered_handles: list[int] = []
         self._storage_refs: list[Any] = []
         self._requests: list[int] = []
@@ -392,7 +426,7 @@ class _HixlSession:
         local_meta: dict[str, _ExpertMetadata] = {}
 
         def preflight() -> None:
-            self._hixl = _resolve_hixl_module()
+            self._hixl, binding = _resolve_hixl_module()
             for key, communicator in communicators.items():
                 if communicator._cpu_group is not self._cpu_group:
                     raise ValueError("HIXL EPLB models must share one CPU group")
@@ -401,6 +435,7 @@ class _HixlSession:
             self._device = next(iter(communicators.values()))._device
             if any(c._device != self._device for c in communicators.values()):
                 raise ValueError("HIXL EPLB models must share one NPU device")
+            self._init_options = _derive_hixl_init_options(self._device, binding)
 
         def initialize_engine() -> None:
             import acl  # type: ignore[import-not-found, import-untyped]  # NPU worker runtime.
@@ -411,7 +446,7 @@ class _HixlSession:
             self._check_status(status, "get ACL context")
             self._engine = self._hixl.Hixl()
             local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, {}), "initialize")
+            self._check_status(self._engine.initialize(local_engine, self._init_options), "initialize")
 
         self._initializing = True
         for communicator in communicators.values():

@@ -149,6 +149,7 @@ def test_hixl_reads_registered_remote_expert(monkeypatch):
     )
     monkeypatch.setattr(eplb_communicator, "get_ip", lambda: "192.0.2.1")
     monkeypatch.setattr(eplb_communicator, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(eplb_communicator, "is_950", lambda: False)
 
     group = MagicMock()
     group.rank.return_value = 0
@@ -551,6 +552,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
     )
     monkeypatch.setattr(eplb_communicator, "get_ip", lambda: "192.0.2.1")
     monkeypatch.setattr(eplb_communicator, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(eplb_communicator, "is_950", lambda: False)
     device = communicator._device
     model_communicator = eplb_communicator.AscendHixlEplbCommunicator(
         communicator._cpu_group, [[_Tensor(1000, device)]], [_Tensor(2000, device)]
@@ -614,6 +616,7 @@ def _shared_models(monkeypatch, *, peer_metadata=None):
     monkeypatch.setattr(eplb_communicator, "is_weak_contiguous", lambda _tensor: True)
     monkeypatch.setattr(eplb_communicator, "get_ip", lambda: "192.0.2.1")
     monkeypatch.setattr(eplb_communicator, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(eplb_communicator, "is_950", lambda: False)
 
     def gather(gathered, state, **_kwargs):
         gathered[0] = state
