@@ -3,6 +3,7 @@
 
 import math
 from dataclasses import dataclass
+from functools import cache
 
 import torch
 from torch.nn import functional as F
@@ -51,7 +52,14 @@ def request_write_indices(mappings, start, end):
     counts = valid.sum(dim=1).tolist()
     active = rows.split(counts)
     targets = slots[groups, rows].split(counts)
-    return dict(zip(unique, zip(active, targets, strict=True), strict=True))
+    filtered = dict(zip(unique, zip(active, targets, strict=True), strict=True))
+
+    @cache
+    def indices(mapping, block_size):
+        active, slots = filtered[mapping]
+        return active, slots // block_size, slots % block_size
+
+    return indices
 
 
 class SplitVisitCache(dict):
@@ -67,8 +75,8 @@ class SplitVisitCache(dict):
             # Keep token-major views so reads and writes use the same slot arithmetic.
             self.attention = tuple(tensor.transpose(1, 2) for tensor in self.attention)
         key, value = self.attention
-        self.kv_indices = self._write_indices(indices[md.slot_mapping], key.shape[1])
-        self.conv_indices = self._write_indices(indices[conv_md.slot_mapping], state.cache_block_size)
+        self.kv_indices = indices(md.slot_mapping, key.shape[1])
+        self.conv_indices = indices(conv_md.slot_mapping, state.cache_block_size)
         if offset:
             window = owner.sliding_window
             first = max(0, offset - window + 1) if window is not None else 0
@@ -88,11 +96,6 @@ class SplitVisitCache(dict):
                 for name, (begin, width) in zip(STREAMS, state.stream_ranges, strict=True):
                     rows = previous[..., begin : begin + width].flatten(1)
                     self[name] = F.pad(rows, (0, 0, taps - count, 0))
-
-    @staticmethod
-    def _write_indices(indices, block_size):
-        active, slots = indices
-        return active, slots // block_size, slots % block_size
 
     def write_kv(self, k, v):
         if self.attention is not None:
