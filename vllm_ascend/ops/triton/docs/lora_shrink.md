@@ -24,7 +24,8 @@ The Python entry point is [try_lora_shrink](../lora_shrink.py). It returns wheth
 ## Constraints
 
 - All tensors reside on one NPU. Output must not alias any input. H exceeds R. Supported R values are 1, 2, 4, 8, 16, 32 and 64, including TP-local ranks. Empty input is a no-op.
-- The caller supplies slots below S, with negative IDs for disabled rows. Nonnegative lengths sum to T. Shapes and addresses stay fixed during replay. IDs and lengths may change in place. The dot kernel loops over additional tiles when a segment grows beyond the hint.
+- The caller supplies slots below S, with negative IDs for disabled rows. Nonnegative active lengths sum to T. Shapes and addresses stay fixed during replay. IDs and lengths may change in place. The dot kernel loops over additional tiles when a segment grows beyond the hint.
+- Punica can update fewer segments than it captured. Entries after the live prefix may still contain earlier lengths and start offsets. SGMV sums lengths in blocks of 128 to match native Expand, clips work at T and skips stale segments before matrix multiplication. A replay that needs more segments than the captured metadata capacity needs a different graph.
 - Launch dimensions are capped at 65535 programs. Vector BGMV uses a grid-stride loop. Unsupported layouts or grid sizes return false before launch and retain the native implementation. No host read of device routing data is required.
 - Hidden size, rank, tile dimensions and the small BGMV dot slot count specialize the kernels. A new combination can incur JIT compilation on first use. Token counts, strides and segment counts are runtime inputs or grid dimensions.
 
