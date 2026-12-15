@@ -857,6 +857,29 @@ def test_arch22_repeated_selection(delta):
             assert expected[1][3, -1].item() == 79 * 128
             torch.testing.assert_close(actual, expected)
 
+        # Replay with a fully resident wide table, then make its last page cold.
+        resident.zero_()
+        resident[0, :16] = torch.arange(1, 17, **kw)
+        source[0, -1] = 2048
+        resident[0, -1] = 79
+        logical.copy_(original)
+        logical[3, -1] = 2048 * 128 - 1
+        graph.replay()
+        expected_slots = logical + 128
+        expected_slots[3, -1] = hot - 1
+        torch.testing.assert_close(actual[0], expected_slots)
+        torch.testing.assert_close(actual[1], expected_slots)
+        assert not actual[3][:, :3].any()
+        assert (actual[4] == topk).all()
+        assert (actual[5] == -1).all()
+        torch.testing.assert_close(actual[6], initial_lru)
+
+        resident[0, -1] = 0
+        graph.replay()
+        expected = run(2 * topk)
+        assert expected[3][0, 2].item() == 1
+        torch.testing.assert_close(actual, expected)
+
         # Int32-aligned slices need not support paired 64-bit reads.
         resident.zero_()
         source = torch.zeros(2049, **kw)[1:].view(1, -1)

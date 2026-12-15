@@ -200,9 +200,16 @@ public:
         // the general union path retains the full ABI outside this fast path.
         const int32_t cols = d.geometry[8];
         if (!d.pointers[3] || !d.pointers[4] || request < 0 || request >= d.geometry[7] ||
-            state >= d.geometry[11] || cols <= 0 || cols > kMaxResidentColumns || cols != d.geometry[12] ||
+            state >= d.geometry[11] || cols <= 0 || cols > 2048 || cols != d.geometry[12] ||
             cols > hashSize || hot < 3072 || topk < kTile || topk > 2048 || topk % kTile ||
             d.geometry[10] != 128 || d.geometry[14] != 128 || d.geometry[16] != 128) return false;
+        // Only the resident-only check can use tags beyond kMaxResidentColumns.
+        // The mixed path stores the cold-page mask at that offset.
+        if (cols > kMaxResidentColumns) {
+            if (allowMixed) return false;
+            const int32_t page = Read<int32_t>(d.pointers[4], int64_t(state) * d.geometry[13]);
+            if (page < 0 || page == d.geometry[15]) return false;
+        }
         GlobalTensor<int32_t> source, resident, logical;
         source.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[3]));
         resident.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[4]));
