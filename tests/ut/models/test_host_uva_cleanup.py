@@ -6,7 +6,7 @@ import logging
 import weakref
 from multiprocessing import shared_memory
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, PropertyMock
 
 import pytest
 import torch
@@ -220,14 +220,29 @@ def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory):
     assert lib.aclrtHostUnregister.call_count == 2
 
 
+def test_failed_name_publication_releases_shared_uva_once(shared_buffer_factory, monkeypatch):
+    construct, lib, _, _ = shared_buffer_factory
+    shm = Mock()
+    monkeypatch.setattr(type(shm), "name", PropertyMock(side_effect=OSError("name unavailable")), raising=False)
+    monkeypatch.setattr(npu.shared_memory, "SharedMemory", Mock(return_value=shm))
+
+    with pytest.raises(RuntimeError, match="backing creation failed:.*name unavailable"):
+        construct()
+
+    shm.unlink.assert_called_once_with()
+    shm.close.assert_called_once_with()
+    lib.aclrtHostRegisterV2.assert_not_called()
+
+
 @pytest.mark.parametrize("collective", ["broadcast_object_list", "all_gather_object", "barrier"])
-def test_collective_failure_releases_shared_uva(shared_buffer_factory, monkeypatch, collective):
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_collective_failure_releases_shared_uva(shared_buffer_factory, monkeypatch, collective, error_type):
     construct, lib, names, real_shm = shared_buffer_factory
-    failure = RuntimeError(f"{collective} failed")
+    failure = error_type(f"{collective} failed")
     monkeypatch.setattr(npu.dist, collective, Mock(side_effect=failure))
     module = torch.nn.Module()
 
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(error_type) as caught:
         construct(module=module)
 
     assert caught.value is failure

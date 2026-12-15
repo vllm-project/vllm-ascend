@@ -325,13 +325,14 @@ class SharedUvaBuffer:
                 if self.shm is not None:
                     self.shm.unlink()
                     self.shm.close()
+                    self.shm = None
                 payload = [f"ERROR: {type(exc).__name__}: {exc}"]
         try:
             dist.broadcast_object_list(payload, src=leader, group=cpu_group)
             name = payload[0]
             if name is None or name.startswith("ERROR:"):
                 raise RuntimeError(f"Engram shared backing creation failed: {name}")
-        except Exception as initialization_error:
+        except BaseException as initialization_error:
             self._rollback_initialization(initialization_error)
             raise
 
@@ -396,7 +397,7 @@ class SharedUvaBuffer:
             dist.barrier(group=cpu_group)
             if failures:
                 raise RuntimeError(f"Engram shared-memory initialization failed: {failures}")
-        except Exception as initialization_error:
+        except BaseException as initialization_error:
             ptrs_name = f"{buffer_name}_ptrs"
             if self.ptrs is not None and getattr(module, ptrs_name, None) is self.ptrs:
                 delattr(module, ptrs_name)
@@ -405,7 +406,7 @@ class SharedUvaBuffer:
         if group.rank_in_group == 0:
             self._unlink()
 
-    def _rollback_initialization(self, initialization_error: Exception) -> None:
+    def _rollback_initialization(self, initialization_error: BaseException) -> None:
         # Unlink before close() clears the leader's handle. When a collective
         # fails, there is no working group to coordinate further cleanup.
         if self.group.rank_in_group == 0:
