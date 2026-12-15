@@ -49,8 +49,12 @@ through the actual caller on each affected path.
   obscures what its predicates protect. Identify each one separately, including
   nested branches and compound expressions in helpers, assignments, or return
   values. For each predicate, trace the owner, reachable input, and first
-  failure it prevents. Spreading the same decision across guards or moving it
-  into a helper leaves the finding open.
+  failure it prevents.
+  Reject attempts to split an oversized `if` into smaller `if` statements, early
+  returns, or helpers that still implement the same bundled decision. Trace the
+  predicates together even on the first review. Keep the finding open until the
+  bundled decision is removed. Preserve independent guards that prevent distinct
+  reachable failures at their owning boundaries.
 - `L2-speculative-decoding#configuration-specific-optimization` [Default: MUST-FIX]:
   Require removal of fast paths tailored to a single configuration value, input
   shape, or benchmark workload. Trace dispatch to its owner and check neighboring
