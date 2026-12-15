@@ -33,7 +33,9 @@
 
 - `T>0`; finite inputs, all on the same NPU. For 64-wide tables the second
   half repeats the first.
-- Unsupported shapes, layouts or dtypes return `None` for the existing fallback.
+- The caller supplies contiguous BF16 or FP32 SSMax vectors. The model computes
+  log positions in FP32. The wrapper checks query, scoring weight and RoPE
+  eligibility and returns `None` when the native fallback is needed.
 - No input is modified. Contiguous input weights are returned by alias;
   noncontiguous supported weights are copied to a fresh contiguous tensor.
 - Caller: `AscendMistralIndexerBackend._project_query_and_weights` in
@@ -69,7 +71,7 @@ The single-row stride-160 case remains logically contiguous and returns the
 input weights by alias. Graph replay verifies updated query and packed weights.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_decode_fusions.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_indexer_q.py
 ```
 
 ## Example

@@ -34,12 +34,12 @@
 - This operator handles the 64-content/64-RoPE layout. NoPE layers use the
   ordinary attention path and are not rotated.
 - The wrapper allocates both outputs and does not modify its inputs.
-- Inputs contain finite values. Callers provide floating-point SSMax inputs;
-  BF16 and FP32 are the tested scalar dtypes. Query/rotary layout, shape and
-  device checks select the existing fallback before launch.
-- Caller: `AscendSFAImpl._mistral_q_proj_and_k_up_proj` in
-  `attention/sfa_v1.py`. Eligible Mistral decode queries use this preparation
-  automatically; there is no separate fusion switch.
+- Inputs contain finite values. The caller supplies contiguous BF16 or FP32
+  SSMax vectors. The model computes log positions in FP32. The wrapper checks
+  query and rotary eligibility and returns `None` when the native fallback
+  is needed.
+- `AscendMistralMLAAttention._prepare_sfa_query` selects this preparation
+  automatically for eligible Mistral decode queries.
 - Cosine/sine row strides and the head count specialize the JIT kernel. Token
   count changes the launch grid. There is no autotuning or new warmup policy.
 - RoPE must precede SSMax for the target Attention query. The Indexer has a
@@ -69,7 +69,7 @@ These arithmetic cases apply both BF16 criteria: at least 99% of elements within
 Graph replay cases update query, key and log-position inputs between replays.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_decode_fusions.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_q.py
 ```
 
 Target query ordering, NoPE behavior, SSMax enabled and disabled, and

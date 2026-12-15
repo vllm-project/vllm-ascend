@@ -60,7 +60,7 @@ absolute error is at most 1. The retained original cases require exact equality.
 Graph replay checks updated query/key inputs at 1, 8, 12 and 16 tokens.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_decode_fusions.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_k_rope.py
 ```
 
 ## Example
