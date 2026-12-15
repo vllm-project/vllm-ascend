@@ -116,6 +116,14 @@ class AscendTextGatedResidual(GatedResidual):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        self._use_hc_sequence_parallel = False
+        try:
+            from vllm.config import get_current_vllm_config
+            from vllm.models.qwen4_exp.common.hyperconnection import is_hc_sequence_parallel_enabled
+
+            self._use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(get_current_vllm_config())
+        except Exception:
+            self._use_hc_sequence_parallel = False
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -133,6 +141,73 @@ class AscendTextGatedResidual(GatedResidual):
         self._textgr_gate = None
         self._textgr_nz_down = None
         self._textgr_nz_up = None
+
+    def _has_lora_projections(self) -> bool:
+        from vllm.lora.layers import BaseLayerWithLoRA
+
+        down_attr = (
+            "input_mix_weight_down_block_inject" if getattr(self, "use_combine", False) else "input_mix_weight_down"
+        )
+        down = getattr(self, down_attr, None)
+        up = getattr(self, "input_mix_weight_up", None)
+        return isinstance(down, BaseLayerWithLoRA) or isinstance(up, BaseLayerWithLoRA)
+
+    def _push_lora_sharded_state(self, num_tokens: int) -> list[tuple[object, int, bool]]:
+        if not getattr(self, "_use_hc_sequence_parallel", False):
+            return []
+        from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+
+        from vllm_ascend.lora.lora_ops import push_lora_sharded_state
+
+        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size <= 1:
+            return []
+        down_layer = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        return push_lora_sharded_state(
+            (down_layer, self.input_mix_weight_up),
+            get_tensor_model_parallel_rank() * num_tokens,
+        )
+
+    @staticmethod
+    def _pop_lora_sharded_state(saved: list[tuple[object, int, bool]]) -> None:
+        if saved:
+            from vllm_ascend.lora.lora_ops import pop_lora_sharded_state
+
+            pop_lora_sharded_state(saved)
+
+    def _mix_with_lora(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        normalized: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Run HC projections through LoRA-wrapped modules while keeping final-injection ABI."""
+        direct_npu = hidden_states.device.type == "npu" and not torch.compiler.is_compiling()
+        if normalized is None:
+            norm_fn = _grouped_gemma_rmsnorm if direct_npu else grouped_gemma_rmsnorm
+            gamma = self._textgr_gamma if self._textgr_gamma is not None else self.hc_norm.weight
+            normalized = norm_fn(hidden_states, gamma, self.config.rms_norm_eps, self.hc_count)
+        down_layer = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        saved = self._push_lora_sharded_state(hidden_states.shape[0])
+        try:
+            down_output = down_layer(normalized)
+            if isinstance(down_output, tuple):
+                down_output = down_output[0]
+            lowrank = self.config.hc_lowrank
+            silu_fn = _hc_silu if direct_npu else hc_silu
+            activated = silu_fn(down_output[:, :lowrank], self.hc_count)
+            gate = self.input_mix_weight_up(activated)
+            if isinstance(gate, tuple):
+                gate = gate[0]
+        finally:
+            self._pop_lora_sharded_state(saved)
+        mix_fn = _hc_gate_mix if direct_npu else hc_gate_mix
+        mixed = mix_fn(normalized, gate, self.hc_count)
+        injection = None
+        if self.use_combine:
+            logits = down_output[:, lowrank : lowrank + self.hc_count]
+            injection = (2.0 * torch.sigmoid(logits.float() / self.hc_count)).to(normalized.dtype)
+        return hidden_states, mixed, injection
 
     def prepare_textgr_weights(self) -> None:
         """Prepare immutable inference views after normal checkpoint loading."""
@@ -158,6 +233,11 @@ class AscendTextGatedResidual(GatedResidual):
 
         gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
         refill_derived(self, "_textgr_gamma", gamma)
+        if self._has_lora_projections():
+            self._textgr_down = None
+            self._textgr_gate = None
+            self._textgr_up = None
+            return
         if self.use_combine:
             merged = self.input_mix_weight_down_block_inject.weight.detach()
             self._textgr_down = merged[: self.config.hc_lowrank].contiguous()
@@ -174,7 +254,7 @@ class AscendTextGatedResidual(GatedResidual):
 
     def prepare_textgr_nz_weights(self) -> bool:
         """Build an immutable BF16 NZ pair for the A3 decomposed backend."""
-        if not self._textgr_enabled or self._textgr_up is None:
+        if not self._textgr_enabled or self._textgr_up is None or self._has_lora_projections():
             self._textgr_nz_down = self._textgr_nz_up = None
             return False
         down, up = self._merged_textgr_down(), self._textgr_up
@@ -239,6 +319,14 @@ class AscendTextGatedResidual(GatedResidual):
             or hidden_states.device != self._textgr_gamma.device
         ):
             return self.mix(hidden_states)
+        if self._has_lora_projections():
+            if normalized is not None and (
+                normalized.shape != hidden_states.shape
+                or normalized.dtype != hidden_states.dtype
+                or normalized.device != hidden_states.device
+            ):
+                raise ValueError("TextGR normalized input must match the residual shape, dtype, and device")
+            return self._mix_with_lora(hidden_states, normalized=normalized)
         if use_nz:
             down, up = self._textgr_nz_down, self._textgr_nz_up
             if down is None or up is None:
@@ -271,10 +359,18 @@ class AscendTextGatedResidual(GatedResidual):
 
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
+            if hasattr(self, "input_mix_weight_up") and self._has_lora_projections():
+                saved = self._push_lora_sharded_state(hidden_states.shape[0])
+                try:
+                    return super().mix(hidden_states)
+                finally:
+                    self._pop_lora_sharded_state(saved)
             return super().mix(hidden_states)
 
         if hidden_states.ndim != 2 or hidden_states.shape[-1] != self.hyper_hidden_size:
             raise ValueError("TextGatedResidual model input must be [tokens, C*H]")
+        if self._has_lora_projections():
+            return self._mix_with_lora(hidden_states)
         if self._textgr_gamma is None:
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
         if self._can_mix_textgr_nz(hidden_states):
@@ -303,7 +399,16 @@ class AscendTextGatedResidual(GatedResidual):
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
+            if hasattr(self, "input_mix_weight_up") and self._has_lora_projections():
+                saved = self._push_lora_sharded_state(hidden_states.shape[0])
+                try:
+                    return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
+                finally:
+                    self._pop_lora_sharded_state(saved)
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
+        if hasattr(self, "input_mix_weight_up") and self._has_lora_projections():
+            hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
+            return self.mix(hidden_states)
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.

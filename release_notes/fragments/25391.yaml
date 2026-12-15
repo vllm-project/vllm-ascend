@@ -1,0 +1,17 @@
+pr: 25391
+entries:
+  - category: feature
+    text: >-
+      Enabled by default when `--enable-lora` is set: added Ascend LoRA support
+      for variable-slice, small/unaligned, mixed-dtype, strided, and FP32-output
+      linear projections, chunked FP32 fallback on the PyTorch dense-linear
+      backend when direct `_C_ascend` LoRA ops are absent (e.g. Atlas A5),
+      Qwen4Exp HyperConnection LoRA routing, and rank-local token routing for
+      sequence-parallel HC and data/sequence-parallel MoE shared-expert
+      projections.
+  - category: bugfix
+    text: >-
+      Fixed FP16 intermediate shrink overflow, BF16 expand cancellation loss on
+      the chunked FP32 fallback and PyTorch dense-linear paths, inactive-row NaN
+      propagation, and stale retired-row / captured-segment LoRA metadata reads
+      when `--enable-lora` is active.

@@ -15,6 +15,8 @@
 
 import itertools
 import weakref
+from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -226,8 +228,8 @@ if _HAS_TRITON:
             adapter_mask_ptr + token_offsets,
             mask=token_mask,
             other=0.0,
-        ).to(tl.float32)
-        shrink = shrink * adapter_mask[:, None] * scale
+        )
+        shrink = tl.where(adapter_mask[:, None] != 0, shrink * scale, 0.0)
         output_offsets = block_n_id * BLOCK_N + tl.arange(0, BLOCK_N)
         output_mask = output_offsets < output_size
         if B_TRANSPOSED:
@@ -317,7 +319,7 @@ if _HAS_TRITON:
                 other=0.0,
             ).to(tl.float32)
         adapter_mask = tl.load(adapter_mask_ptr + token_offsets, mask=token_mask, other=0.0)
-        shrink = shrink * adapter_mask[:, None].to(tl.float32) * scale
+        shrink = tl.where(adapter_mask[:, None] != 0, shrink * scale, 0.0)
         output_offsets = output_start + (block_n_id - tile_start) * BLOCK_N + tl.arange(0, BLOCK_N)
         output_mask = output_offsets < output_end
         b = tl.load(
@@ -489,6 +491,8 @@ def lora_linear(
     packed_lora_a: torch.Tensor | None,
     packed_lora_b: torch.Tensor | None,
     add_inputs: bool,
+    token_offset: int = 0,
+    token_sharded: bool = False,
 ) -> None:
     wrapper = _LORA_WRAPPERS.get(wrapper_id)
     if wrapper is None:
@@ -498,41 +502,52 @@ def lora_linear(
         )
     if getattr(wrapper, "no_lora", False):
         return
-    packed = len(lora_a_stacked) == 1 or (packed_lora_a is not None and packed_lora_b is not None)
-    # The direct expand kernels require hidden_in (rank) <= hidden_out (slice
-    # size). Tensor parallelism can shard an output below max_lora_rank, so
-    # fall back to the matmul path when the shape is unsupported and the mask
-    # that path needs is available.
-    rank = lora_b_stacked[0].size(-1)
-    kernel_shape_supported = all(size >= rank for size in output_slices)
-    matmul_available = wrapper._single_lora_mask is not None
-    use_kernel = (not wrapper._single_lora_slot or not packed) and (kernel_shape_supported or not matmul_available)
-    if use_kernel:
-        wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices)
-    else:
-        if wrapper._single_lora_slot and _try_lora_linear_triton(
-            wrapper,
-            y,
-            x,
-            lora_a_stacked,
-            lora_b_stacked,
-            scale,
-            output_slices,
-            packed_lora_a,
-            packed_lora_b,
-        ):
-            return
-        wrapper._lora_linear_matmul(
-            y,
-            x,
-            lora_a_stacked,
-            lora_b_stacked,
-            scale,
-            output_slices,
-            packed_lora_a,
-            packed_lora_b,
-            add_inputs,
+    sharded_ctx = wrapper.sharded_token_context(token_offset) if (token_sharded or token_offset != 0) else nullcontext()
+    with sharded_ctx:
+        packed = len(lora_a_stacked) == 1 or (packed_lora_a is not None and packed_lora_b is not None)
+        # The direct expand kernels require hidden_in (rank) <= hidden_out (slice
+        # size). Tensor parallelism can shard an output below max_lora_rank, so
+        # fall back to the matmul path when the shape is unsupported and the mask
+        # that path needs is available.
+        rank = lora_b_stacked[0].size(-1)
+        kernel_shape_supported = all(size >= rank for size in output_slices)
+        matmul_available = wrapper._single_lora_mask is not None
+        use_kernel = getattr(wrapper, "_use_torch_ops", False) or (
+            (not wrapper._single_lora_slot or not packed) and (kernel_shape_supported or not matmul_available)
         )
+        if use_kernel:
+            wrapper._lora_linear_kernel(
+                y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, add_inputs=add_inputs
+            )
+        else:
+            if (
+                add_inputs
+                and wrapper._single_lora_slot
+                and getattr(wrapper, "_token_offset", 0) == 0
+                and _try_lora_linear_triton(
+                    wrapper,
+                    y,
+                    x,
+                    lora_a_stacked,
+                    lora_b_stacked,
+                    scale,
+                    output_slices,
+                    packed_lora_a,
+                    packed_lora_b,
+                )
+            ):
+                return
+            wrapper._lora_linear_matmul(
+                y,
+                x,
+                lora_a_stacked,
+                lora_b_stacked,
+                scale,
+                output_slices,
+                packed_lora_a,
+                packed_lora_b,
+                add_inputs,
+            )
 
 
 @lora_linear.register_fake
@@ -547,5 +562,147 @@ def _lora_linear_fake(
     packed_lora_a,
     packed_lora_b,
     add_inputs,
+    token_offset=0,
+    token_sharded=False,
+) -> None:
+    pass
+
+
+def slice_token_lora_indices(
+    token_lora_indices: torch.Tensor,
+    num_tokens: int,
+    token_offset: int = 0,
+) -> torch.Tensor:
+    buf_len = token_lora_indices.size(0)
+    if token_offset + num_tokens <= buf_len:
+        return torch.narrow(token_lora_indices, 0, token_offset, num_tokens)
+    out = token_lora_indices.new_full((num_tokens,), -1)
+    if token_offset < buf_len:
+        valid = buf_len - token_offset
+        out[:valid].copy_(token_lora_indices[token_offset:buf_len])
+    return out
+
+
+def push_lora_sharded_state(layers: Iterable[object], token_offset: int) -> list[tuple[object, int, bool]]:
+    saved: list[tuple[object, int, bool]] = []
+    seen_ids: set[int] = set()
+    for layer in layers:
+        punica = getattr(layer, "punica_wrapper", None)
+        if punica is not None and hasattr(punica, "_token_offset") and id(punica) not in seen_ids:
+            seen_ids.add(id(punica))
+            saved.append((punica, punica._token_offset, punica._token_sharded))
+            punica._token_offset = token_offset
+            punica._token_sharded = True
+    return saved
+
+
+def pop_lora_sharded_state(saved: list[tuple[object, int, bool]]) -> None:
+    for punica, prev_offset, prev_sharded in saved:
+        punica._token_offset = prev_offset  # type: ignore[attr-defined]
+        punica._token_sharded = prev_sharded  # type: ignore[attr-defined]
+
+
+@torch.library.custom_op("_vllm_ascend_lora::lora_shrink_fallback", mutates_args={"y"})
+def lora_shrink_fallback(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    w_t_all: torch.Tensor,
+    token_lora_indices: torch.Tensor,
+    token_offset: int,
+    scale: float,
+    max_weight_elems: int,
+) -> None:
+    num_tokens = x.shape[0]
+    if num_tokens == 0:
+        return
+    indices = slice_token_lora_indices(token_lora_indices, num_tokens, token_offset)
+    weights = w_t_all.squeeze(dim=1) if w_t_all.ndim == 4 else w_t_all
+    num_loras = weights.shape[0]
+    if num_loras == 0:
+        y.zero_()
+        return
+    per_token_elems = max(1, weights.shape[1] * weights.shape[2])
+    chunk_size = max(1, min(num_tokens, max_weight_elems // per_token_elems))
+    for start in range(0, num_tokens, chunk_size):
+        end = min(start + chunk_size, num_tokens)
+        chunk_indices = indices[start:end]
+        inactive_mask = ((chunk_indices < 0) | (chunk_indices >= num_loras)).unsqueeze(-1)
+        selected_loras = weights[chunk_indices.clamp(0, num_loras - 1)]
+        outputs = torch.bmm(
+            x[start:end].to(torch.float32).unsqueeze(1),
+            selected_loras.to(torch.float32).transpose(1, 2),
+        ).squeeze(1)
+        outputs.masked_fill_(inactive_mask, 0.0)
+        if scale != 1.0:
+            outputs.mul_(scale)
+        y[start:end].copy_(outputs.to(y.dtype))
+
+
+@lora_shrink_fallback.register_fake
+def _lora_shrink_fallback_fake(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    w_t_all: torch.Tensor,
+    token_lora_indices: torch.Tensor,
+    token_offset: int,
+    scale: float,
+    max_weight_elems: int,
+) -> None:
+    pass
+
+
+@torch.library.custom_op("_vllm_ascend_lora::lora_expand_slice_fallback", mutates_args={"y"})
+def lora_expand_slice_fallback(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    w_t_all: torch.Tensor,
+    token_lora_indices: torch.Tensor,
+    token_offset: int,
+    y_offset: int,
+    y_slice_size: int,
+    add_inputs: bool,
+    max_weight_elems: int,
+) -> None:
+    num_tokens = x.shape[0]
+    if num_tokens == 0:
+        return
+    indices = slice_token_lora_indices(token_lora_indices, num_tokens, token_offset)
+    weights = w_t_all.squeeze(dim=1) if w_t_all.ndim == 4 else w_t_all
+    num_loras = weights.shape[0]
+    if num_loras == 0:
+        return
+    weights = weights[:, :y_slice_size, :]
+    per_token_elems = max(1, weights.shape[1] * weights.shape[2])
+    chunk_size = max(1, min(num_tokens, max_weight_elems // per_token_elems))
+    y_slice_full = y[:, y_offset : y_offset + weights.shape[1]]
+    # Keep FP32 shrink activations in FP32 through the expand matmul and
+    # cast once to y.dtype so cancellation-sensitive residuals survive.
+    # Inactive rows stay untouched even when add_inputs is False.
+    for start in range(0, num_tokens, chunk_size):
+        end = min(start + chunk_size, num_tokens)
+        chunk_indices = indices[start:end]
+        no_lora_mask = ((chunk_indices < 0) | (chunk_indices >= num_loras)).unsqueeze(-1)
+        selected_loras = weights[chunk_indices.clamp(0, num_loras - 1)]
+        outputs = torch.bmm(
+            x[start:end].to(torch.float32).unsqueeze(1),
+            selected_loras.to(torch.float32).transpose(1, 2),
+        ).squeeze(1)
+        y_slice = y_slice_full[start:end]
+        if add_inputs:
+            outputs = y_slice.to(torch.float32) + outputs
+        y_slice.copy_(torch.where(no_lora_mask, y_slice, outputs.to(y.dtype)))
+
+
+@lora_expand_slice_fallback.register_fake
+def _lora_expand_slice_fallback_fake(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    w_t_all: torch.Tensor,
+    token_lora_indices: torch.Tensor,
+    token_offset: int,
+    y_offset: int,
+    y_slice_size: int,
+    add_inputs: bool,
+    max_weight_elems: int,
 ) -> None:
     pass

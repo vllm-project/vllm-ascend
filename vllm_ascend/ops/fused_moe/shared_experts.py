@@ -25,6 +25,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
 from vllm.logger import logger
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.activation import (
     SiluAndMul,
     SiluAndMulWithClamp,
@@ -786,6 +787,43 @@ class AscendSharedExperts:
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
 
+    def _has_lora(self) -> bool:
+        if has_lora(self.lora_context):
+            return True
+        return any(
+            isinstance(getattr(self.layer, name, None), BaseLayerWithLoRA)
+            for name in ("gate_up_proj", "down_proj", "expert_gate")
+        )
+
+    def _push_lora_sharded_state(
+        self,
+        mode: SharedExpertParallelMode,
+        local_num_tokens: int,
+    ) -> list[tuple[object, int, bool]]:
+        if mode not in (
+            SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY,
+            SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP,
+        ):
+            return []
+        tp_group = self.moe_config.tp_group
+        if tp_group.world_size <= 1:
+            return []
+        from vllm_ascend.lora.lora_ops import push_lora_sharded_state
+
+        layers = (
+            getattr(self.layer, "gate_up_proj", None),
+            getattr(self.layer, "down_proj", None),
+            getattr(self.layer, "expert_gate", None),
+        )
+        return push_lora_sharded_state(layers, tp_group.rank_in_group * local_num_tokens)
+
+    @staticmethod
+    def _pop_lora_sharded_state(saved: list[tuple[object, int, bool]]) -> None:
+        if saved:
+            from vllm_ascend.lora.lora_ops import pop_lora_sharded_state
+
+            pop_lora_sharded_state(saved)
+
     def validate_consistency(self):
         """Validate that split shared expert computation matches integrated computation."""
         test_input = (
@@ -1137,7 +1175,7 @@ class AscendSharedExperts:
         hidden_states: LinearInput,
     ) -> LinearInput:
         """Run scheme-owned Vector/AIV preparation before a stage barrier."""
-        if not self.multistream_overlap or has_lora(self.lora_context):
+        if not self.multistream_overlap or self._has_lora():
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
             # Activation may have already quantized the Down input and scale.
@@ -1168,26 +1206,36 @@ class AscendSharedExperts:
         gate_up_input_scale = None
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             self._wait_for_milestone(router_output_ready, "router_output_ready")
-            if path is SharedExpertMLPPath.A8_INT_FUSED:
-                # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
-                assert isinstance(prepared_execution.gate_up_input, tuple)
-                quantized_x, gate_up_input_scale = prepared_execution.gate_up_input
-                gate_up = torch_npu.npu_quant_matmul(
-                    quantized_x,
-                    self.layer.gate_up_proj.weight,
-                    self.layer.gate_up_proj.weight_scale,
-                    pertoken_scale=None,
-                    bias=None,
-                    output_dtype=torch.int32,
-                )
-            elif path is SharedExpertMLPPath.A8_MXFP_FUSED:
-                # W4A8MXFP only: MXFP8 activations with MXFP4 weights.
-                # W8A8MXFP remains on the registered linear-wrapper path.
-                assert isinstance(prepared_execution.gate_up_input, tuple)
-                quantized_x, pertoken_scale = prepared_execution.gate_up_input
-                gate_up = self.layer.gate_up_proj((quantized_x, pertoken_scale))[0]
-            else:
-                gate_up = self.part1(prepared_execution.gate_up_input)
+            push_lora = getattr(self, "_push_lora_sharded_state", None)
+            saved_lora = (
+                push_lora(self.parallel_mode(), prepared_execution.hidden_states.shape[0])
+                if push_lora is not None
+                else []
+            )
+            try:
+                if path is SharedExpertMLPPath.A8_INT_FUSED:
+                    # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
+                    assert isinstance(prepared_execution.gate_up_input, tuple)
+                    quantized_x, gate_up_input_scale = prepared_execution.gate_up_input
+                    gate_up = torch_npu.npu_quant_matmul(
+                        quantized_x,
+                        self.layer.gate_up_proj.weight,
+                        self.layer.gate_up_proj.weight_scale,
+                        pertoken_scale=None,
+                        bias=None,
+                        output_dtype=torch.int32,
+                    )
+                elif path is SharedExpertMLPPath.A8_MXFP_FUSED:
+                    # W4A8MXFP only: MXFP8 activations with MXFP4 weights.
+                    # W8A8MXFP remains on the registered linear-wrapper path.
+                    assert isinstance(prepared_execution.gate_up_input, tuple)
+                    quantized_x, pertoken_scale = prepared_execution.gate_up_input
+                    gate_up = self.layer.gate_up_proj((quantized_x, pertoken_scale))[0]
+                else:
+                    gate_up = self.part1(prepared_execution.gate_up_input)
+            finally:
+                if saved_lora:
+                    self._pop_lora_sharded_state(saved_lora)
 
         return SubmittedSharedExpertGateUp(
             hidden_states=prepared_execution.hidden_states,
@@ -1406,11 +1454,19 @@ class AscendSharedExperts:
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
     ) -> torch.Tensor:
-        if submitted_gate_up.path is SharedExpertMLPPath.A8_INT_FUSED:
-            return self._run_a8_int_mlp(submitted_gate_up, milestones)
-        if submitted_gate_up.path is SharedExpertMLPPath.A8_MXFP_FUSED:
-            return self._run_a8_mxfp_mlp(submitted_gate_up, milestones)
-        return self._finish_linear_wrapped_mlp(submitted_gate_up, milestones)
+        push_lora = getattr(self, "_push_lora_sharded_state", None)
+        saved_lora = (
+            push_lora(self.parallel_mode(), submitted_gate_up.hidden_states.shape[0]) if push_lora is not None else []
+        )
+        try:
+            if submitted_gate_up.path is SharedExpertMLPPath.A8_INT_FUSED:
+                return self._run_a8_int_mlp(submitted_gate_up, milestones)
+            if submitted_gate_up.path is SharedExpertMLPPath.A8_MXFP_FUSED:
+                return self._run_a8_mxfp_mlp(submitted_gate_up, milestones)
+            return self._finish_linear_wrapped_mlp(submitted_gate_up, milestones)
+        finally:
+            if saved_lora:
+                self._pop_lora_sharded_state(saved_lora)
 
     def _supports_a8_int_fused_activation(self) -> bool:
         if self._a8_int_fused_activation_supported is not None:
@@ -1462,8 +1518,10 @@ class AscendSharedExperts:
         other schemes use the generic wrapper path. Active LoRA always uses
         that generic path to preserve its adapters.
         """
+        has_lora_fn = getattr(self, "_has_lora", None)
+        has_active_lora = has_lora_fn() if has_lora_fn is not None else has_lora(self.lora_context)
         has_quantized_shared_without_lora = (
-            not has_lora(self.lora_context)
+            not has_active_lora
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
@@ -1496,7 +1554,7 @@ class AscendSharedExperts:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and quant_type == QuantType.W8A8MXFP:
+        if not has_active_lora and quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 
