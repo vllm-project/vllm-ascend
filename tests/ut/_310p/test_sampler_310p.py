@@ -432,6 +432,8 @@ def _make_sampler_batch(req_idx: int = 0) -> SimpleNamespace:
         cu_num_logits_np=np.array([0, 1], dtype=np.int32),
         num_reqs=1,
         seq_lens=torch.ones(1, dtype=torch.int32),
+        seq_lens_np=np.ones(1, dtype=np.int32),
+        prefill_len_np=np.ones(1, dtype=np.int32),
     )
 
 

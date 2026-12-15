@@ -255,6 +255,7 @@ def probabilistic_rejection_sample_cpu(
     temperature_np: np.ndarray,
     idx_mapping_np: np.ndarray,
     source_generators: dict[int, torch.Generator],
+    chunked_prefill_np: np.ndarray | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """MTP rejection with temperature (Leviathan, draft one-hot / IS_NGRAM).
 
@@ -284,6 +285,9 @@ def probabilistic_rejection_sample_cpu(
         req_state_idx = int(idx_mapping_np[batch_idx])
         is_greedy = float(temperature_np[req_state_idx]) < _SAMPLING_EPS
         gen = source_generators.get(req_state_idx)
+        # Protect request-owned RNG without changing the default RNG sequence.
+        if gen is not None and not is_greedy and chunked_prefill_np is not None and chunked_prefill_np[batch_idx]:
+            continue
 
         accepted = 0
         for logit_idx in range(start, end):
