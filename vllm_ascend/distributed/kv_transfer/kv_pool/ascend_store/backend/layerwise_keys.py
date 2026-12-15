@@ -33,9 +33,9 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
         layout = get_group_layout(group)
         specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
         mamba_sizes.update(spec.block_size for spec in specs if isinstance(spec, MambaSpec))
-    if mamba_sizes:
-        # Mixed spans have no single size. The ordered block_sizes below keeps them distinct.
-        cache.mamba_block_size = next(iter(mamba_sizes)) if len(mamba_sizes) == 1 else None
+    # Mixed spans or models without Mamba layers have no single size.
+    # Normalizing to None ensures process-local config differences do not cause a digest mismatch.
+    cache.mamba_block_size = next(iter(mamba_sizes)) if len(mamba_sizes) == 1 else None
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)
