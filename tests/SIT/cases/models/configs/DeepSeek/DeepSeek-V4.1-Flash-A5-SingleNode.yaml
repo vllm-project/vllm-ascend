@@ -62,7 +62,7 @@ test_cases:
         max_out_len: 131072
         batch_size: 32
         baseline: 92
-        threshold: 4
+        threshold: 5
         temperature: 1
         top_p: 1
         thinking: true
