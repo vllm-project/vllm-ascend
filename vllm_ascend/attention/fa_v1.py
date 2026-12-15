@@ -20,7 +20,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes, uses_pcp_sharded_layout
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
@@ -162,7 +162,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             model_runner_type=self.model_config.runner_type,
             flash_attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
         )
-        if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp):
+        if common_attn_metadata.pcp_partitioned:
             metadata.num_decodes, metadata.num_prefills, metadata.num_decode_tokens, _ = (
                 self._split_decodes_and_prefills(common_attn_metadata)
             )

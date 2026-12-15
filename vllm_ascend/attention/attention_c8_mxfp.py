@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
@@ -44,8 +44,6 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import (
-    is_dcp_enabled,
-    is_pcp_enabled,
     notify_kv_cache_written,
     wait_for_kv_layer_from_connector,
 )
@@ -368,15 +366,20 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     """
 
     @staticmethod
-    def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
-        if is_pcp_enabled() or is_dcp_enabled():
+    def _validate_parallel_config() -> None:
+        # C8-MXFP disallows physical PCP/DCP even for replicated drafts.
+        parallel = get_current_vllm_config().parallel_config
+        if parallel.prefill_context_parallel_size > 1 or parallel.decode_context_parallel_size > 1:
             raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
+
+    @classmethod
+    def get_impl_cls(cls) -> type["AscendC8MXFPAttentionBackendImpl"]:
+        cls._validate_parallel_config()
         return AscendC8MXFPAttentionBackendImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["AscendC8MXFPMetadataBuilder"]:
-        if is_pcp_enabled() or is_dcp_enabled():
-            raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
+    @classmethod
+    def get_builder_cls(cls) -> type["AscendC8MXFPMetadataBuilder"]:
+        cls._validate_parallel_config()
         return AscendC8MXFPMetadataBuilder
 
     @staticmethod

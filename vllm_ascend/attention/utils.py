@@ -373,9 +373,18 @@ def is_dcp_enabled():
     return parallel_config.decode_context_parallel_size > 1
 
 
-def is_pcp_enabled():
-    parallel_config = get_current_vllm_config().parallel_config
-    return parallel_config.prefill_context_parallel_size > 1
+def is_replicated_draft_model_tag() -> bool:
+    """DFlash and DSpark run the same draft queries on every PCP rank."""
+    from vllm.compilation import backends
+
+    return backends.model_tag in ("dflash_head", "dspark_head")
+
+
+def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    """Whether to enable PCP for this attention layer at construction."""
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config()
+    return vllm_config.parallel_config.prefill_context_parallel_size > 1 and not is_replicated_draft_model_tag()
 
 
 def uses_pcp_sharded_layout(common_attn_metadata: "AscendCommonAttentionMetadata", use_pcp: bool) -> bool:
@@ -472,6 +481,15 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
+
+    # TODO(vllm-project/vllm#65643): Remove this read-only property when
+    # CommonAttentionMetadata adds the writable pcp_partitioned field.
+    # Pass `input_batch.pcp is not None` through build_attn_metadata and
+    # preserve the flag in unpadded().
+    @property
+    def pcp_partitioned(self) -> bool:
+        """Whether this forward uses PCP-partitioned tokens and slots."""
+        return self.pcp_context is not None
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
