@@ -31,7 +31,6 @@ import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.distributed.ascend_store.lookup_helpers import complete_memcache_lookup
 
 # isort: split
 import torch
@@ -1407,14 +1406,8 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertFalse(worker.layer_save_tasks[6])  # PCP0 registers only layers 0 through 5.
 
                     if (stage, rank) == (0, 1):
-                        # Lookup threads create their clients lazily, after scheduler construction.
-                        client_patch = patch.object(
-                            worker.layerwise_backend, "create_scheduler_client", return_value=store
-                        )
-                        client_patch.start()
-                        self.addCleanup(client_patch.stop)
-                        scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
-                        self.addCleanup(scheduler.shutdown_async_lookup)
+                        with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
+                            scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
                         store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
                         hit_request = SimpleNamespace(
                             request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
@@ -1428,13 +1421,13 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertTrue(events[10].wait(timeout=5))
                         self.assertFalse(events[11].is_set())
                         store.batch_write_finish.assert_not_called()
-                        self.assertEqual(complete_memcache_lookup(scheduler, hit_request, 0), (0, False))
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (0, False))
 
                         worker.save_kv_layer(metadata)
                         self.assertTrue(events[11].wait(timeout=5))
                         self.assertFalse(events[41].is_set())
                         self.assertEqual(store.store.batch_copy.call_count, 6)
-                        self.assertEqual(complete_memcache_lookup(scheduler, hit_request, 0), (16, False))
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (16, False))
                         self.assertCountEqual(store.batch_is_readable.call_args.args[0], published)
 
                     while worker.current_layer < num_layers:
