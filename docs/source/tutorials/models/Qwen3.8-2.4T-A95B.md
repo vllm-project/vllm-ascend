@@ -4,8 +4,6 @@
 
 !!! note
 
-    The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
-
     **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
 Qwen3.8-2.4T-A95B is a large-scale MoE model with 2.4 trillion total
@@ -481,14 +479,9 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-### 5.2 Prefill-Decode Disaggregation
+### 5.2 Prefill-Decode Disaggregation (Not Covered in This Guide)
 
-PD disaggregation separates Prefill and Decode into different service groups.
-Prefill nodes process prompt chunks, Decode nodes serve token generation, and
-a proxy forwards requests between them.
-
-Detailed commands and configuration for PD disaggregation will be provided in
-a future update. Stay tuned.
+This guide does not include PD deployment commands for Qwen3.8-2.4T-A95B. The verification steps in Section 6 apply to the multi-node deployment in Section 5.1.
 
 ## 6 Functional Verification
 
