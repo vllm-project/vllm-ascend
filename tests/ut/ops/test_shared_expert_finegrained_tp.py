@@ -94,6 +94,8 @@ def test_shared_tp_config_for_qwen3_moe_with_only_routed_experts(shared_size):
 
 @pytest.mark.parametrize("has_shared_experts, tp_size", [(False, 1), (True, 1), (True, 2)])
 def test_worker_requires_shared_expert_tp_on_a_loaded_layer(monkeypatch, has_shared_experts, tp_size):
+    from vllm.v1.worker import gpu_worker
+
     from vllm_ascend.worker import worker as worker_module
 
     runner = AscendMoERunner.__new__(AscendMoERunner)
@@ -103,20 +105,26 @@ def test_worker_requires_shared_expert_tp_on_a_loaded_layer(monkeypatch, has_sha
     )
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.worker_sentinel = None
+    worker._external_weight_charges = SimpleNamespace(track=nullcontext, fallback_bytes=0)
+    worker._pp_transport = object()
     worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(enable_sleep_mode=False), weight_transfer_config=None
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        load_config=SimpleNamespace(release_weight_page_cache=False),
+        weight_transfer_config=None,
     )
     worker.model_runner = MagicMock()
     worker.model_runner.get_model.return_value = torch.nn.Sequential(runner)
     monkeypatch.setattr(worker_module, "shared_expert_tp_enable", lambda: True)
-    monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(gpu_worker, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(gpu_worker, "has_ec_transfer", lambda: False)
+    monkeypatch.setattr(gpu_worker, "set_torch_threads_for_runtime", lambda: None)
 
     if tp_size > 1:
         worker.load_model()
     else:
         with pytest.raises(ValueError, match="requires a layer using shared-expert TP"):
             worker.load_model()
-    worker.model_runner.load_model.assert_called_once()
+    worker.model_runner.load_model.assert_called_once_with(load_dummy_weights=False)
 
 
 @pytest.mark.parametrize("gather_output,input_is_parallel", [(False, True), (True, True), (False, False)])
