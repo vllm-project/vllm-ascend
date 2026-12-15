@@ -2295,11 +2295,24 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     if config is None or config.model_config is None:
         return False
     spec = config.speculative_config
-    if spec is None or spec.draft_model_config is None:
-        return False
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
+    if spec is None:
+        # Match the DFlash2 target backend for standalone Qwen3.8-27B full attention.
+        return (
+            model_tag == "backbone"
+            and FlashAttentionNpu3Model.QWEN in profile.flash_attn_npu_3_models
+            and "Qwen3_5ForConditionalGeneration" in (config.model_config.hf_config.architectures or ())
+            and selector.head_size == 256
+            and not selector.use_pcp
+            and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+            and _validate_fa3_common_constraints(config, selector)
+            and _validate_fa3_global_constraints(config, allow_local_draft=False)
+        )
+    if spec.draft_model_config is None:
+        return False
+
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"
