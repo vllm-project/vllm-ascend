@@ -1,0 +1,7 @@
+pr: 26198
+entries:
+  - category: feature
+    text: >-
+      The server now logs a warning at startup when the model ships MTP draft layers but no
+      `--speculative-config` was passed, so a speculative decoding flag that never reached the
+      server is visible in the log instead of silently running at non-speculative speed.
