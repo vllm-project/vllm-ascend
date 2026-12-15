@@ -45,6 +45,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "SWIGLU_MX_INPUT_ALIGNMENT",
             "SWIGLU_MX_QUANT_MODE",
             "SITU_MX_DST_TYPE_E4M3FN",
+            "SWIGLU_MX_DST_TYPE_E4M3FN",
             "DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT",
             "DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH",
         }
@@ -154,7 +155,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
     def test_fused_input_reaches_down_and_preserves_expert_gate(self):
         self.executor.layer.expert_gate = Mock(return_value=(2, None))
         self.assertEqual(self.run_mlp(), 14)
-        self.fused.assert_called_once_with(self.gate_up, group_index=None, dst_type=36, quant_mode=1, round_scale=True)
+        self.fused.assert_called_once_with(self.gate_up, group_index=None, dst_type=292, quant_mode=1, round_scale=True)
         self.executor.apply_activation.assert_not_called()
         self.executor._prepare_linear_input_for_overlap.assert_not_called()
         self.executor.layer.down_proj.assert_called_once_with(self.prepared_cls(self.quantized, "scale", "bf16"))
@@ -338,7 +339,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             order.mock_calls,
             [
                 call.wait_stage(self.events, "activation", "shared_activation_overlap_start"),
-                call.fused_activation(self.gate_up, group_index=None, dst_type=36, quant_mode=1, round_scale=True),
+                call.fused_activation(self.gate_up, group_index=None, dst_type=292, quant_mode=1, round_scale=True),
                 call.wait_stage(self.events, "combine", "routed_combine_start"),
                 call.down(self.prepared_cls(self.quantized, "scale", "bf16")),
             ],

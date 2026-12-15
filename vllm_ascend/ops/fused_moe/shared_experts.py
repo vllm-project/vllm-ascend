@@ -62,6 +62,7 @@ from vllm_ascend.utils import (
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+SWIGLU_MX_DST_TYPE_E4M3FN = 292
 MXFP8_ACTIVATION_GROUP_SIZE = 32
 # SwiGLU halves the input width; MX scales are stored in pairs of groups.
 SWIGLU_MX_INPUT_ALIGNMENT = 4 * MXFP8_ACTIVATION_GROUP_SIZE
@@ -1243,7 +1244,7 @@ class AscendSharedExperts:
             quantized_x, swiglu_out_scale, _ = swiglu_group_quant(
                 submitted_gate_up.gate_up,
                 group_index=None,
-                dst_type=SITU_MX_DST_TYPE_E4M3FN,
+                dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
                 round_scale=True,
                 clamp_limit=self.swiglu_limit if self.swiglu_limit > 0 else -1.0,
@@ -1288,7 +1289,7 @@ class AscendSharedExperts:
             quantized_x, scale, _ = swiglu_group_quant(
                 gate_up,
                 group_index=None,
-                dst_type=SITU_MX_DST_TYPE_E4M3FN,
+                dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
                 round_scale=True,
             )

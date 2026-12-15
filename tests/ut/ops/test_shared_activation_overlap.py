@@ -227,6 +227,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.namespace["torch_npu"] = SimpleNamespace(npu_quant_matmul=Mock(return_value="shared_down_output"))
         self.namespace["SITU_MX_DST_TYPE_E4M3FN"] = 1
         self.namespace["SWIGLU_MX_QUANT_MODE"] = 1
+        self.namespace["SWIGLU_MX_DST_TYPE_E4M3FN"] = 292
         self.namespace["PreparedLinearInput"] = lambda data, scale, dtype: (data, scale, dtype)
         self.namespace["get_current_hardware_profile"] = lambda: SimpleNamespace(supports=lambda _: False)
         self.namespace["HardwareCapability"] = SimpleNamespace(FUSED_SWIGLU_TUNING_ARGS=object())

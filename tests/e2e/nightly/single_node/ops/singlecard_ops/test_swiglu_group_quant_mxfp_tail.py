@@ -15,7 +15,7 @@ def require_ascend_950():
 def quantize(x, group_index):
     from cann_ops_nn import swiglu_group_quant
 
-    return swiglu_group_quant(x, group_index=group_index, dst_type=36, quant_mode=1, round_scale=True)[:2]
+    return swiglu_group_quant(x, group_index=group_index, dst_type=292, quant_mode=1, round_scale=True)[:2]
 
 
 def check_reference(x, quantized, scale, valid_rows):

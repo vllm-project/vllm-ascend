@@ -189,7 +189,7 @@ def main():
             from cann_ops_nn import swiglu_group_quant
 
             activated, act_scale, _ = swiglu_group_quant(
-                mm1, group_index=counts, dst_type=36, quant_mode=1, round_scale=True
+                mm1, group_index=counts, dst_type=292, quant_mode=1, round_scale=True
             )
         if act_scale.ndim == 2:
             act_scale = act_scale.reshape(act_scale.shape[0], -1, 2)

@@ -49,6 +49,7 @@ from ..registry import register_scheme
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+SWIGLU_MX_DST_TYPE_E4M3FN = 292
 
 
 @register_scheme("W4A8_MXFP", "linear")
@@ -526,7 +527,7 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states, out_scale, _ = swiglu_group_quant(
             hidden_states,
             group_index=group_index,
-            dst_type=SITU_MX_DST_TYPE_E4M3FN,
+            dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
             quant_mode=1,
             round_scale=True,
             clamp_limit=limit if limit > 0 else -1.0,
