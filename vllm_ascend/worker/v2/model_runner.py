@@ -29,12 +29,14 @@ import numpy.typing as npt
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
-from vllm.config import VllmConfig
+from vllm.config import LoRAConfig, VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
+from vllm.lora.layers import LoRAMappingType
+from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
@@ -132,6 +134,7 @@ from vllm_ascend.utils import (
     requires_lmhead_dp_sync,
     set_potential_max_tokens,
     should_skip_allreduce_across_dp_group,
+    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
@@ -164,6 +167,9 @@ if TYPE_CHECKING:
 
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
+
+    has_routed_expert_lora: bool | None = None
+    _idle_lora_shape: tuple[int, int] | None = None
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -366,6 +372,15 @@ class NPUModelRunner(GPUModelRunner):
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
+
+    def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
+        self.has_routed_expert_lora = None
+        model = super().load_lora_model(model, vllm_config, device)
+        # An idle DP peer may still apply routed expert deltas for other ranks.
+        self.has_routed_expert_lora = any(
+            getattr(module, "_ascend_moe_lora_context", None) is not None for module in model.modules()
+        )
+        return model
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
@@ -1338,6 +1353,13 @@ class NPUModelRunner(GPUModelRunner):
             input_batch,
             valid_state_slots=valid_state_slots,
         )
+        if self._idle_lora_shape is not None:
+            # DP alignment and graph padding can enlarge the batch after LoRA selection.
+            reqs, tokens = self._idle_lora_shape
+            padded_reqs = input_batch.num_reqs_after_padding
+            padded_tokens = input_batch.num_tokens_after_padding
+            if padded_reqs > reqs or padded_tokens > tokens:
+                self._set_active_loras((0,) * max(reqs, padded_reqs), (0,) * max(tokens, padded_tokens), set())
         prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
         slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
         return block_tables, slot_mappings
@@ -1429,6 +1451,40 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
+    @contextmanager
+    def _idle_lora_scope(self, enabled: bool):
+        previous = self._idle_lora_shape
+        self._idle_lora_shape = (0, 0) if enabled else None
+        try:
+            yield
+        finally:
+            self._idle_lora_shape = previous
+
+    @contextmanager
+    def maybe_dummy_run_with_lora(
+        self,
+        lora_config: LoRAConfig | None,
+        num_scheduled_tokens: np.ndarray,
+        num_sampled_tokens: np.ndarray | None,
+        remove_lora: bool = True,
+        num_active_loras: int = 0,
+        mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
+    ):
+        if self._idle_lora_shape is not None and mapping_type == LoRAMappingType.LANGUAGE:
+            # v0.34.0 passes max_loras unconditionally. Select no adapter for
+            # local padding without creating and removing warmup weights.
+            reqs = len(num_scheduled_tokens) if num_sampled_tokens is None else int(num_sampled_tokens.sum())
+            self._idle_lora_shape = (reqs, int(num_scheduled_tokens.sum()))
+            with self.maybe_select_dummy_loras(
+                lora_config, num_scheduled_tokens, mapping_type, num_sampled_tokens, num_active_loras=0
+            ):
+                yield
+            return
+        with super().maybe_dummy_run_with_lora(
+            lora_config, num_scheduled_tokens, num_sampled_tokens, remove_lora, num_active_loras, mapping_type
+        ):
+            yield
+
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1439,6 +1495,7 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_idle_dp: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
@@ -1450,6 +1507,17 @@ class NPUModelRunner(GPUModelRunner):
         # the forward would drop exactly that load from the rearrangement.
         keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
         recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
+        skip_warmup_loras = (
+            is_idle_dp
+            and not is_profile
+            and not skip_attn
+            and not context_len
+            and self.lora_config is not None
+            and self.has_routed_expert_lora is False
+            and vllm_version_is("0.34.0")
+            and isinstance(self.lora_manager, LRUCacheWorkerLoRAManager)
+            and not lmhead_tp_enable()
+        )
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1464,6 +1532,7 @@ class NPUModelRunner(GPUModelRunner):
         with (
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
+            self._idle_lora_scope(skip_warmup_loras),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
             recording_ctx,

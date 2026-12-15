@@ -1,0 +1,9 @@
+pr: 25651
+entries:
+  - category: performance
+    text: >-
+      Reduced decode latency on vLLM 0.34.0 when fewer requests are active
+      than data-parallel ranks and LoRA is disabled for routed experts.
+      On Ascend A3 with Qwen3-30B-A3B and attention-only LoRA, median time
+      per output token fell by 22% to 85% across the tested low-concurrency
+      configurations.
