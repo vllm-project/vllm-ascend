@@ -440,6 +440,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.n_shared_experts = n_shared_experts
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
+        self.moe_range_mask_thresholds = (
+            get_current_hardware_profile().moe_range_mask_thresholds
+            if ascend_config.enable_moe_range_mask and not ascend_config.enable_force_eplb and not self.mix_placement
+            else None
+        )
         self.global_redundant_expert_num: int = 0
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
