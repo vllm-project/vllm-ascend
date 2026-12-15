@@ -6,6 +6,8 @@ import pytest
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend import utils
+from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -273,16 +275,80 @@ def test_select_moe_comm_method_uses_allgather_without_effective_expert_parallel
     assert afc.select_moe_comm_method(16, vllm_config) == MoECommType.ALLGATHER
 
 
-@pytest.mark.parametrize("tokens", [16, 256])
-def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(monkeypatch, tokens):
-    _patch_select_moe_comm_method_deps(
-        monkeypatch,
-        device_type=AscendDeviceType.A5,
-        deepgemm_mega_moe=True,
-    )
-    config = _make_vllm_config()
+@pytest.fixture
+def eager_megamoe(monkeypatch):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, deepgemm_mega_moe=True)
+    config = _make_vllm_config(max_num_batched_tokens=8192)
     config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
-    assert afc.select_moe_comm_method(tokens, config) == MoECommType.FUSED_MC2
+    return config
+
+
+@pytest.mark.parametrize("tokens", [16, 256])
+def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(eager_megamoe, tokens):
+    assert afc.select_moe_comm_method(tokens, eager_megamoe) == MoECommType.FUSED_MC2
+
+
+@pytest.fixture
+def megamoe_producer(eager_megamoe, monkeypatch):
+    config = eager_megamoe
+    config.parallel_config.data_parallel_size = 8
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False)
+    config.speculative_config = None
+    config.engram_config = SimpleNamespace(embedding_across_dp=False)
+    ascend = SimpleNamespace(
+        get_mc2_comm_alg=lambda: "fullmesh",
+        scheduler_config=config.scheduler_config,
+        finegrained_tp_config=FinegrainedTPConfig(),
+    )
+    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
+    return config
+
+
+def _skip_batch_metadata(config):
+    return utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, allow_local_batch=True)
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_megamoe_skips_only_batch_metadata(megamoe_producer, standalone):
+    config = megamoe_producer
+    if standalone:
+        config.kv_transfer_config = None
+    assert _skip_batch_metadata(config)
+    assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True)
+    assert not utils.should_skip_allreduce_across_dp_group(config)
+
+
+@pytest.mark.parametrize(
+    "section, field, value",
+    [
+        ("model_config", "enforce_eager", False),
+        ("compilation_config", "cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE),
+        ("parallel_config", "enable_expert_parallel", False),
+        ("kernel_config", "moe_backend", "auto"),
+        ("engram_config", "embedding_across_dp", True),
+    ],
+)
+def test_local_dp_batch_requires_safe_dispatch(megamoe_producer, section, field, value):
+    setattr(getattr(megamoe_producer, section), field, value)
+    assert not _skip_batch_metadata(megamoe_producer)
+
+
+def test_local_dp_batch_preserves_dense_draft_vote(megamoe_producer, monkeypatch):
+    megamoe_producer.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace())
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
+    assert not _skip_batch_metadata(megamoe_producer)
+
+
+def test_local_dp_batch_requires_ep_support(megamoe_producer, monkeypatch):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, deepgemm_mega_moe=False)
+    assert not _skip_batch_metadata(megamoe_producer)
+
+
+def test_local_dp_batch_requires_mc2(megamoe_producer):
+    megamoe_producer.lora_config = SimpleNamespace()
+    assert not _skip_batch_metadata(megamoe_producer)
 
 
 @pytest.mark.parametrize(

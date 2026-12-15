@@ -352,6 +352,22 @@ def make_state(model, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize(
+    "dp_size, shared, row_sharded, expected",
+    [(1, False, False, True), (4, False, False, False), (4, True, False, True), (4, False, True, True)],
+)
+def test_local_dp_batch_requires_replay_without_collective_lookup(monkeypatch, dp_size, shared, row_sharded, expected):
+    monkeypatch.setattr(model_mod, "get_engram_dp_size", lambda: dp_size)
+    model = make_model()
+    model.engram_hash = object()
+    model.engram_dp_shared_memory = shared
+    model._engram_edp_buffer = object() if row_sharded else None
+    state = make_state(model, monkeypatch)
+    assert not state.supports_local_dp_batch
+    state.decoder_replay_state = object()
+    assert state.supports_local_dp_batch is expected
+
+
 def test_state_gathers_lookback_and_overlaps_engram(runtime, monkeypatch):
     calls, _, _, _ = runtime
     model = make_model()

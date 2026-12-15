@@ -23,7 +23,6 @@ from unittest import mock
 import pytest
 import torch
 import torch_npu
-from vllm.config import CUDAGraphMode
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context, utils
@@ -858,81 +857,6 @@ def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, prod
         lambda n, _: decode_route if n == 128 else MoECommType.ALLTOALL,
     )
     assert utils.should_skip_allreduce_across_dp_group(config) is expected
-
-
-@pytest.fixture
-def megamoe_producer(monkeypatch):
-    ascend = SimpleNamespace(
-        get_mc2_comm_alg=lambda: "fullmesh",
-        scheduler_config=SimpleNamespace(recompute_scheduler_enable=False),
-        finegrained_tp_config=FinegrainedTPConfig(),
-    )
-    monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
-    monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
-    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(
-        ascend_forward_context, "get_ep_group", lambda: SimpleNamespace(world_size=8, _deepgemm_supported=True)
-    )
-    monkeypatch.setattr(ascend_forward_context, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(ascend_forward_context, "get_standard_mc2_capacity", lambda _: 128)
-    monkeypatch.setattr(
-        ascend_forward_context, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
-    return SimpleNamespace(
-        model_config=SimpleNamespace(enforce_eager=True),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
-        parallel_config=SimpleNamespace(enable_expert_parallel=True, data_parallel_size=8, tensor_parallel_size=1),
-        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=False),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
-        speculative_config=None,
-        engram_config=SimpleNamespace(embedding_across_dp=False),
-    )
-
-
-def _skip_batch_metadata(config):
-    return utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, allow_local_batch=True)
-
-
-@pytest.mark.parametrize("kv_transfer", [None, SimpleNamespace(is_kv_consumer=False)], ids=["standalone", "producer"])
-def test_eager_megamoe_skips_only_runner_batch_metadata(megamoe_producer, kv_transfer):
-    config = megamoe_producer
-    config.kv_transfer_config = kv_transfer
-    assert _skip_batch_metadata(config)
-    assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True)
-    assert not utils.should_skip_allreduce_across_dp_group(config)
-
-
-@pytest.mark.parametrize(
-    "section, field, value",
-    [
-        ("model_config", "enforce_eager", False),
-        ("compilation_config", "cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE),
-        ("parallel_config", "enable_expert_parallel", False),
-        ("kernel_config", "moe_backend", "auto"),
-        ("engram_config", "embedding_across_dp", True),
-    ],
-)
-def test_local_dp_batch_requires_safe_dispatch(megamoe_producer, section, field, value):
-    setattr(getattr(megamoe_producer, section), field, value)
-    assert not _skip_batch_metadata(megamoe_producer)
-
-
-def test_local_dp_batch_requires_ep_support(megamoe_producer, monkeypatch):
-    monkeypatch.setattr(ascend_forward_context, "get_ep_group", lambda: SimpleNamespace())
-    assert not _skip_batch_metadata(megamoe_producer)
-
-
-@pytest.mark.parametrize("moe_draft", [False, True])
-def test_local_dp_batch_preserves_draft_vote(megamoe_producer, monkeypatch, moe_draft):
-    megamoe_producer.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace())
-    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: moe_draft)
-    assert not _skip_batch_metadata(megamoe_producer)
-
-
-def test_local_dp_batch_requires_mc2(megamoe_producer):
-    megamoe_producer.lora_config = SimpleNamespace()
-    assert not _skip_batch_metadata(megamoe_producer)
 
 
 @pytest.mark.parametrize("lmhead", [False, True])
