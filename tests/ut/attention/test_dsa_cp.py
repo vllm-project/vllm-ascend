@@ -20,9 +20,7 @@ class TestAscendDSAPCPMetadataBuilderWithoutContext:
         builder = AscendDSAPCPMetadataBuilder.__new__(AscendDSAPCPMetadataBuilder)
         builder._is_decode_sharded = True
         builder.use_pcp = True
-        common = SimpleNamespace(
-            pcp_context=None, pcp_cache_group_idx=None, slot_mapping=torch.zeros(1), num_input_tokens=1
-        )
+        common = SimpleNamespace(pcp_partitioned=False, slot_mapping=torch.zeros(1), num_input_tokens=1)
         sas_metadata: dict[Any, Any] = {}
         ordinary = object()
         with (

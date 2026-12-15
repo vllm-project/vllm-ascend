@@ -10,12 +10,8 @@ import torch
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
-
-
-class CommonMetadata(SimpleNamespace):
-    def replace(self, **kwargs):
-        return CommonMetadata(**(vars(self) | kwargs))
 
 
 def make_builder(cls, ratio=0):
@@ -83,7 +79,9 @@ class TestDSAMetadataBuilders(TestCase):
             )
         )
         self.builder = make_builder(dsa_v1.AscendDSASWAMetadataBuilder)
-        self.common = CommonMetadata(
+        self.common = AscendCommonAttentionMetadata(
+            max_query_len=2,
+            max_seq_len=6,
             num_reqs=1,
             num_actual_tokens=2,
             num_input_tokens=2,
