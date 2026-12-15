@@ -1,0 +1,4 @@
+pr: 24323
+entries:
+  - category: performance
+    text: Qwen4Exp reduces decode overhead in MTP draft steps and decode metadata preparation. Individual optimizations can be disabled under `qwen4_exp` in `--additional-config`.
