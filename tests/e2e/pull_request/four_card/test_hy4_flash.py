@@ -42,7 +42,7 @@ GOLDEN_CASES = (
     ("The capital of Germany is Berlin.\nThe capital of France is", " Paris", (15641,)),
     ("1 + 1 = 2\n2 + 2 =", " 4", (220, 19)),
     (
-        ", ".join(str(i) for i in range(1, 17)),
+        ", ".join(str(i) for i in range(1, 17)) + ",",
         " 17, 18, 19, 20, 21, 22",
         (220, 1162, 11, 220, 1004, 11, 220, 627, 11, 220, 405, 11, 220, 1723, 11, 220, 1411),
     ),
