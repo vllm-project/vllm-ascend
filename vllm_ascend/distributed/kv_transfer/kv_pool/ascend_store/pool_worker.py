@@ -1862,14 +1862,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 send_thread._fatal_error,
             )
 
-    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
-        meta = super().build_connector_worker_meta()
-        if self._transfer_layout is not None and self.m_store.transfers_disabled:
-            if meta is None:
-                meta = AscendStoreKVConnectorWorkerMetadata()
-            meta.transfers_disabled = True
-        return meta
-
     def _make_sub_key_str(self, base_key: str, effective_rank: int) -> str:
         """Rewrite ``@head_or_tp_rank:<local>`` in serialized ``base_key`` to ``<effective_rank>``.
 

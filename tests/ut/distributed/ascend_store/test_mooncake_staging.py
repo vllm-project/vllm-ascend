@@ -3,7 +3,7 @@
 
 import ctypes
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -11,16 +11,8 @@ import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend, mooncake_staging
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreRecvingThread
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
-    ChunkedTokenDatabase,
-    KeyMetadata,
-    LoadSpec,
-    ReqMeta,
-)
 
 
 def make_backend(store, staging=None):
@@ -52,20 +44,15 @@ def test_backend_recovery_releases_non_staged_store():
     assert not backend._store_initialized
 
 
-@pytest.mark.parametrize("retired", [False, True])
-def test_backend_recovery_only_releases_active_staging(retired):
-    staging = Mock(transfers_disabled=retired)
+@pytest.mark.parametrize("method", ["release_for_recovery", "close"])
+def test_backend_releases_staging_once(method):
+    staging = Mock()
     backend = make_backend(Mock(), staging)
-
-    if retired:
-        with pytest.raises(RuntimeError, match="retired"):
-            backend.release_for_recovery()
-        staging.shutdown.assert_not_called()
-        assert backend._host_staging is staging
-    else:
-        backend.release_for_recovery()
-        staging.shutdown.assert_called_once_with()
-        assert backend._host_staging is None
+    getattr(backend, method)()
+    staging.shutdown.assert_called_once_with()
+    assert backend._host_staging is None
+    backend.close()
+    staging.shutdown.assert_called_once_with()
 
 
 @pytest.fixture
@@ -93,16 +80,12 @@ def registered(monkeypatch):
         ]
         yield bulk, sdk, host, device
     finally:
-        retired = sdk.close.called
-        bulk.shutdown(registration_failed=True)
-        if retired:
-            sdk.unregister_buffer.assert_not_called()
-        else:
-            assert sdk.unregister_buffer.call_args_list == [
-                call(device_ptr),
-                call(bulk._recv.base),
-                call(bulk._send.base),
-            ]
+        bulk.shutdown()
+        assert sdk.unregister_buffer.call_args_list == [
+            call(device_ptr),
+            call(bulk._recv.base),
+            call(bulk._send.base),
+        ]
 
 
 def test_host_put_packs_payload_without_copying_gaps_and_reuses_bounded_buffer(registered):
@@ -149,380 +132,89 @@ def test_get_preserves_key_order_and_does_not_publish_short_host_read(registered
     assert device.raw == b"kkkkkkkk"
 
 
-def test_get_rejects_malformed_sdk_results(registered):
-    bulk, sdk, host, _ = registered
-    sdk.batch_get_into_multi_buffers.return_value = []
-    with pytest.raises(mooncake_staging.MooncakeStoreUnavailableError, match="0 results for 1") as error:
-        bulk.get(["bad"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST)
-    assert isinstance(error.value.__cause__, BatchResultShapeError)
-    assert host.raw[:8] == b"........"
-    sdk.close.assert_called_once_with()
-
-
-@pytest.mark.parametrize("memory_location", [MemoryLocation.HOST, MemoryLocation.DEVICE])
-@pytest.mark.parametrize("failed_op", ["get", "put"])
-def test_unconfirmed_batch_drains_store_before_returning_and_blocks_reuse(registered, memory_location, failed_op):
+@pytest.mark.parametrize("location", [MemoryLocation.HOST, MemoryLocation.DEVICE])
+@pytest.mark.parametrize("operation", ["get", "put"])
+@pytest.mark.parametrize("result", [[-800], [-1], [], [0, 0], None, TimeoutError(), RuntimeError("submit failed")])
+def test_unconfirmed_transfer_exits_before_reuse(registered, monkeypatch, location, operation, result):
     bulk, sdk, host, device = registered
-    assert not bulk.transfers_disabled
-    buffer = host if memory_location is MemoryLocation.HOST else device
-    args = (["key"], [[ctypes.addressof(buffer)]], [[8]])
-    in_sdk = threading.Event()
-    finish_sdk = threading.Event()
-
-    def complete_other_batch(*_):
-        in_sdk.set()
-        assert finish_sdk.wait(timeout=5)
-        return [0] if failed_op == "get" else [8]
-
-    def get():
-        return bulk.get(*args, memory_location=memory_location)
-
-    def put():
-        return bulk.put(*args, None, memory_location=memory_location)
-
-    if failed_op == "get":
-        sdk.batch_get_into_multi_buffers.return_value = [-800]
-        sdk.batch_put_from_multi_buffers.side_effect = complete_other_batch
-        failed, other = get, put
+    target = host if location is MemoryLocation.HOST else device
+    ptr = ctypes.addressof(target)
+    before = target.raw
+    method = sdk.batch_get_into_multi_buffers if operation == "get" else sdk.batch_put_from_multi_buffers
+    if isinstance(result, Exception):
+        method.side_effect = result
     else:
-        sdk.batch_put_from_multi_buffers.return_value = [-800]
-        sdk.batch_get_into_multi_buffers.side_effect = complete_other_batch
-        failed, other = put, get
-
-    def close_store():
-        assert finish_sdk.is_set()
-        assert not bulk._send.buffer.closed and not bulk._recv.buffer.closed
-
-    sdk.close.side_effect = close_store
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        other_future = executor.submit(other)
-        try:
-            assert in_sdk.wait(timeout=5)
-            failed_future = executor.submit(failed)
-            with pytest.raises(TimeoutError):
-                failed_future.result(timeout=0.1)
-            sdk.close.assert_not_called()
-        finally:
-            finish_sdk.set()
-        with pytest.raises(RuntimeError, match="completion unconfirmed"):
-            failed_future.result(timeout=5)
-        assert other_future.result(timeout=5) in ([True], [0])
-    sdk.close.assert_called_once_with()
-    assert bulk.transfers_disabled
-    assert bulk.exists(["key"]) == [0]
-    for op in (get, put):
-        with pytest.raises(RuntimeError, match="disabled"):
-            op()
-    assert sdk.batch_get_into_multi_buffers.call_count == sdk.batch_put_from_multi_buffers.call_count == 1
-
-
-def test_retired_store_rejects_new_calls_while_native_close_waits(registered, monkeypatch):
-    staging, sdk, host, device = registered
-    close_started = threading.Event()
-    finish_close = threading.Event()
-
-    def close_store():
-        close_started.set()
-        assert finish_close.wait(timeout=5)
-
-    sdk.close.side_effect = close_store
-    sdk.batch_get_into_multi_buffers.return_value = [-800]
-    memmove = Mock()
-    monkeypatch.setattr(ctypes, "memmove", memmove)
-
-    def try_host_put():
-        with pytest.raises(RuntimeError, match="Store disabled"):
-            staging.put(["save"], [[ctypes.addressof(host)]], [[8]], None, memory_location=MemoryLocation.HOST)
-
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        failed_get = executor.submit(
-            staging.get, ["load"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE
-        )
-        try:
-            assert close_started.wait(timeout=5)
-            assert executor.submit(staging.exists, ["probe"]).result(timeout=2) == [0]
-            executor.submit(try_host_put).result(timeout=2)
-            assert not failed_get.done()
-        finally:
-            finish_close.set()
-        with pytest.raises(RuntimeError, match="completion unconfirmed"):
-            failed_get.result(timeout=5)
-
-    sdk.batch_is_exist.assert_not_called()
-    sdk.batch_put_from_multi_buffers.assert_not_called()
-    sdk.close.assert_called_once_with()
-    memmove.assert_not_called()
-
-
-def test_backend_close_waits_for_timeout_shutdown_and_host_copy(registered, monkeypatch):
-    staging, sdk, host, device = registered
-    backend = make_backend(sdk, staging)
-    staging._close_store = backend._close_store
-    copy_started, finish_copy = threading.Event(), threading.Event()
-    close_started, finish_close = threading.Event(), threading.Event()
-
-    def copy_host_data(*_):
-        copy_started.set()
-        assert finish_copy.wait(timeout=5)
-        assert not staging._recv.buffer.closed
-
-    def close_store():
-        close_started.set()
-        assert finish_close.wait(timeout=5)
-
-    monkeypatch.setattr(ctypes, "memmove", copy_host_data)
-    sdk.batch_get_into_multi_buffers.side_effect = [[8], [-800]]
-    sdk.close.side_effect = close_store
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        host_get = executor.submit(
-            backend.get, ["host"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST
-        )
-        try:
-            assert copy_started.wait(timeout=5)
-            failed_get = executor.submit(
-                backend.get, ["device"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE
-            )
-            assert close_started.wait(timeout=5)
-            shutdown = executor.submit(backend.close)
-            with pytest.raises(TimeoutError):
-                shutdown.result(timeout=0.1)
-            sdk.close.assert_called_once_with()
-            assert not staging._recv.buffer.closed
-
-            finish_close.set()
-            assert failed_get.result(timeout=5) is None
-            with pytest.raises(TimeoutError):
-                shutdown.result(timeout=0.1)
-            assert not staging._recv.buffer.closed
-        finally:
-            finish_copy.set()
-            finish_close.set()
-        assert host_get.result(timeout=5) == [0]
-        shutdown.result(timeout=5)
-
-    assert staging._recv.buffer.closed and staging._send.buffer.closed
-    assert backend.transfers_disabled
-    assert backend.exists(["key"]) == [0]
-    backend.close()
-    sdk.close.assert_called_once_with()
-
-
-def test_explicit_shutdown_waits_for_in_flight_timeout_without_deregistering(registered, monkeypatch):
-    staging, sdk, _, device = registered
-    get_started, finish_get, shutdown_waiting = threading.Event(), threading.Event(), threading.Event()
-    wait_for = staging._store_state_changed.wait_for
-
-    def get(*_):
-        get_started.set()
-        assert finish_get.wait(timeout=5)
-        return [-800]
-
-    def wait_for_active_calls(predicate):
-        shutdown_waiting.set()
-        return wait_for(predicate)
-
-    sdk.batch_get_into_multi_buffers.side_effect = get
-    monkeypatch.setattr(staging._store_state_changed, "wait_for", wait_for_active_calls)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        transfer = executor.submit(
-            staging.get, ["key"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE
-        )
-        try:
-            assert get_started.wait(timeout=5)
-            shutdown = executor.submit(staging.shutdown)
-            assert shutdown_waiting.wait(timeout=5)
-            assert staging.exists(["next"]) == [0]
-            sdk.close.assert_not_called()
-            sdk.unregister_buffer.assert_not_called()
-        finally:
-            finish_get.set()
-        with pytest.raises(RuntimeError, match="completion unconfirmed"):
-            transfer.result(timeout=5)
-        shutdown.result(timeout=5)
-
-    sdk.close.assert_called_once_with()
+        method.return_value = result
+    exit_worker = Mock(side_effect=SystemExit(1))
+    monkeypatch.setattr(mooncake_staging, "os", SimpleNamespace(_exit=exit_worker))
+    with pytest.raises(SystemExit):
+        if operation == "get":
+            bulk.get(["key"], [[ptr]], [[8]], memory_location=location)
+        else:
+            bulk.put(["key"], [[ptr]], [[8]], None, memory_location=location)
+    exit_worker.assert_called_once_with(1)
+    assert target.raw == before
+    sdk.close.assert_not_called()
     sdk.unregister_buffer.assert_not_called()
-    assert staging._recv.buffer.closed and staging._send.buffer.closed
 
 
-def test_concurrent_shutdown_reports_failure_and_preserves_mappings_for_retry(monkeypatch):
-    monkeypatch.setattr(mooncake_staging, "_HOST_STAGING_BYTES", 16)
-    sdk = Mock()
-    sdk.register_buffer.return_value = sdk.unregister_buffer.return_value = 0
-    staging = mooncake_staging.MooncakeHostStaging(sdk, sdk.close)
-    staging.register([BufferDescriptor(address=100, size_bytes=16, memory_location=MemoryLocation.HOST)])
-    close_started, finish_close, shutdown_waiting = threading.Event(), threading.Event(), threading.Event()
-    wait_for = staging._store_state_changed.wait_for
+@pytest.mark.parametrize("location", [MemoryLocation.HOST, MemoryLocation.DEVICE])
+@pytest.mark.parametrize("operation", ["get", "put"])
+def test_shutdown_waits_for_transfers_and_blocks_new_calls(registered, location, operation):
+    bulk, sdk, host, device = registered
+    ptr = ctypes.addressof(host if location is MemoryLocation.HOST else device)
+    entered, release, closing = threading.Event(), threading.Event(), threading.Event()
 
-    def fail_close():
-        close_started.set()
-        assert finish_close.wait(timeout=5)
-        raise RuntimeError("SDK close failed")
+    def submit(*args):
+        entered.set()
+        release.wait(5)
+        return [8 if operation == "get" else 0]
 
-    def wait_for_shutdown(predicate):
-        shutdown_waiting.set()
-        return wait_for(predicate)
+    def transfer():
+        if operation == "get":
+            return bulk.get(["key"], [[ptr]], [[8]], memory_location=location)
+        return bulk.put(["key"], [[ptr]], [[8]], None, memory_location=location)
 
-    sdk.close.side_effect = fail_close
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        owner = executor.submit(staging.shutdown)
+    def shutdown():
+        closing.set()
+        bulk.shutdown()
+
+    sdk.batch_get_into_multi_buffers.side_effect = submit
+    sdk.batch_put_from_multi_buffers.side_effect = submit
+    with ThreadPoolExecutor(3) as executor:
+        pending = executor.submit(transfer)
+        assert entered.wait(5)
+        closing_calls = [executor.submit(shutdown) for _ in range(2)]
         try:
-            assert close_started.wait(timeout=5)
-            monkeypatch.setattr(staging._store_state_changed, "wait_for", wait_for_shutdown)
-            waiter = executor.submit(staging.shutdown)
-            assert shutdown_waiting.wait(timeout=5)
+            assert closing.wait(5)
+            sdk.unregister_buffer.assert_not_called()
+            assert not bulk._recv.buffer.closed and not bulk._send.buffer.closed
         finally:
-            finish_close.set()
-        with pytest.raises(RuntimeError, match="SDK close failed"):
-            owner.result(timeout=5)
-        with pytest.raises(RuntimeError):
-            waiter.result(timeout=5)
-
+            release.set()
+        assert pending.result(timeout=5) == ([0] if operation == "get" else [True])
+        for task in closing_calls:
+            task.result(timeout=5)
     sdk.close.assert_called_once_with()
-    assert sdk.unregister_buffer.call_count == 2
-    assert not staging._recv.buffer.closed and not staging._send.buffer.closed
-    assert staging.exists(["next"]) == [0]
-    sdk.close.side_effect = None
-    staging.shutdown()
-    assert sdk.close.call_count == 2
-    assert sdk.unregister_buffer.call_count == 2
-    assert staging._recv.buffer.closed and staging._send.buffer.closed
-
-
-def test_forward_after_timeout_preserves_failed_receipt_without_reinitializing_store(monkeypatch):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-
-    monkeypatch.setattr(mooncake_staging, "_HOST_STAGING_BYTES", 16)
-    sdk = Mock()
-    sdk.close.return_value = 0
-    sdk.batch_get_into_multi_buffers.return_value = [-800]
-    backend = make_backend(sdk)
-    setup_store = Mock(side_effect=AssertionError("a retired Store must not be reopened"))
-    monkeypatch.setattr(backend, "_setup_store", setup_store)
-    staging = mooncake_staging.MooncakeHostStaging(sdk, backend._close_store)
-    device = ctypes.create_string_buffer(8)
-    sdk.register_buffer.return_value = 0
-    staging.register([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
-    backend._host_staging = staging
-    connector = Mock()
-    connector.connector_worker.m_store = backend
-    connector.connector_worker.get_finished.return_value = (set(), set())
-    connector.connector_worker.get_failed_requests.side_effect = [{"failed"}, set()]
-    try:
-        assert backend.get(["page"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE) is None
-        assert backend.store is None
-        assert backend.transfers_disabled
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker.__new__(KVPoolWorker)
-        worker.m_store = backend
-        worker.kv_send_thread = None
-        worker._transfer_layout = object()
-        assert worker.build_connector_worker_meta().transfers_disabled
-        connector.get_finished.side_effect = lambda ids: AscendStoreConnector.get_finished(connector, ids)
-        for failed in ({"failed"}, set()):
-            connector._current_step_has_real_forward = True
-            result = AscendStoreConnector.get_transfer_results(connector, set())
-            assert result.failed_recving == failed
-            assert backend.exists(["new-page"]) == [0]
-        setup_store.assert_not_called()
-        sdk.close.assert_called_once_with()
-    finally:
-        staging.shutdown(registration_failed=True)
-
-
-def test_retired_store_fails_queued_reads_without_stopping_receiver(registered, monkeypatch):
-    staging, sdk, host, device = registered
-    backend = make_backend(sdk, staging)
-    monkeypatch.setattr(backend, "set_device", Mock())
-    monkeypatch.setattr(backend, "_build_replicate_config", Mock(return_value=object()))
-    db = ChunkedTokenDatabase([KeyMetadata("m", 0, 0, 0, group) for group in (0, 1)], [16, 16], None)
-    db.set_group_buffers(
-        {0: [ctypes.addressof(host)], 1: [ctypes.addressof(device)]}, {0: [8], 1: [8]}, {0: [8], 1: [8]}
-    )
-    receiver = KVCacheStoreRecvingThread(backend, db, 16, tp_rank=0, host_memory_group_ids=frozenset({0}))
-    draining = threading.Event()
-    release_shutdown = threading.Event()
-    completions = {name: threading.Event() for name in ("current", "queued", "after")}
-
-    def close_store():
-        draining.set()
-        assert release_shutdown.wait(5)
-
-    def add_request(name):
-        receiver.add_request(
-            ReqMeta(
-                req_id=name,
-                token_len_chunk=16,
-                block_ids_by_group=[[1], [1]],
-                kv_cache_group_ids=[0, 1],
-                block_hashes=[b"h0"],
-                load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
-            )
-        )
-
-    finish_failed = receiver._finish_failed_receives
-
-    def record_completion(requests):
-        finish_failed(requests)
-        for request in requests:
-            completions[request.req_id].set()
-
-    sdk.close.side_effect = close_store
-    sdk.batch_get_into_multi_buffers.return_value = [-800]
-    monkeypatch.setattr(receiver, "_finish_failed_receives", record_completion)
-    receiver.start()
-    try:
-        add_request("current")
-        assert draining.wait(5)
-        add_request("queued")
-        assert backend.put(["page"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST) is False
-        assert not completions["current"].is_set()
-        release_shutdown.set()
-        assert completions["queued"].wait(5)
-        add_request("after")
-        assert completions["after"].wait(5)
-        assert receiver.is_alive()
-        receiver.raise_if_failed()
-        request_ids = set(completions)
-        assert receiver.get_and_clear_receive_results(request_ids, set()) == (request_ids, request_ids)
-        sdk.batch_get_into_multi_buffers.assert_called_once()
-        sdk.batch_put_from_multi_buffers.assert_not_called()
-        sdk.close.assert_called_once_with()
-    finally:
-        release_shutdown.set()
-        receiver.stop()
-        receiver.join(timeout=5)
+    with pytest.raises(RuntimeError, match="not registered"):
+        transfer()
 
 
 def test_missing_object_does_not_disable_store(registered):
     bulk, sdk, host, _ = registered
     sdk.batch_get_into_multi_buffers.return_value = [-704]
     assert bulk.get(["missing"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST) == [-704]
-    assert not bulk.transfers_disabled
+    sdk.batch_get_into_multi_buffers.return_value = [8]
+    assert bulk.get(["next"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST) == [0]
     sdk.close.assert_not_called()
 
 
-def test_failed_store_close_terminates_worker_before_reporting_completion(monkeypatch):
-    sdk = Mock()
-    sdk.batch_get_into_multi_buffers.return_value = [-800]
-    sdk.close.side_effect = RuntimeError("could not close Store")
-    terminate_worker = Mock(side_effect=SystemExit(1))
-    monkeypatch.setattr(mooncake_staging.os, "_exit", terminate_worker)
-    staging = mooncake_staging.MooncakeHostStaging(sdk, sdk.close)
-    sdk.register_buffer.return_value = 0
-    staging.register([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
-    device_buffer = ctypes.create_string_buffer(8)
-
-    try:
-        with pytest.raises(SystemExit) as exit_status:
-            staging.get(["key"], [[ctypes.addressof(device_buffer)]], [[8]], memory_location=MemoryLocation.DEVICE)
-        assert exit_status.value.code == 1
-        terminate_worker.assert_called_once_with(1)
-        assert not staging._recv.buffer.closed
-    finally:
-        # The real worker exits on this branch. The patched exit leaves the test process alive.
-        staging._release_buffers()
+def test_confirmed_put_failure_allows_retry(registered):
+    bulk, sdk, host, _ = registered
+    sdk.batch_put_from_multi_buffers.side_effect = [[-600], [0]]
+    for expected in [False, True]:
+        assert bulk.put(["key"], [[ctypes.addressof(host)]], [[8]], None, memory_location=MemoryLocation.HOST) == [
+            expected
+        ]
 
 
 def test_unknown_memory_location_rejected_before_copy_or_sdk(registered, monkeypatch):
@@ -570,31 +262,20 @@ def test_mixed_registration_rejects_unsupported_store_modes(
     backend.store.register_buffer.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "missing_method",
-    [
-        "close",
-        "register_buffer",
-        "unregister_buffer",
-        "batch_put_from_multi_buffers",
-        "batch_get_into_multi_buffers",
-        "batch_is_exist",
-        "remove_all",
-    ],
-)
-def test_mixed_registration_rejects_incomplete_sdk_before_allocating_staging(monkeypatch, missing_method):
-    sdk = Mock()
-    setattr(sdk, missing_method, None)
-    backend = make_backend(sdk)
-    backend._use_store_independent_te = True
-    backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
-
-    allocate_staging = Mock()
-    monkeypatch.setattr(mooncake_backend, "MooncakeHostStaging", allocate_staging)
-    with pytest.raises(RuntimeError, match=f"Store methods: {missing_method}"):
-        backend.register_buffer([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
-    allocate_staging.assert_not_called()
-    assert backend._host_staging is None
+def test_staging_reuses_store_lookup_and_reset(registered):
+    staging, sdk, _, _ = registered
+    backend = make_backend(sdk, staging)
+    backend._lazy_init = False
+    backend._prefetch_conf = mooncake_backend.SsdPrefetchConf.disabled()
+    sdk.batch_is_exist.return_value = [1, 0]
+    assert backend.exists(["a", "b"]) == [1, 0]
+    sdk.batch_is_exist.assert_called_once_with(["a", "b"])
+    sdk.remove_all.return_value = 2
+    backend.remove_all()
+    sdk.remove_all.assert_called_once_with(force=True)
+    sdk.remove_all.return_value = -1
+    with pytest.raises(RuntimeError, match="remove_all failed"):
+        backend.remove_all()
 
 
 @pytest.fixture
@@ -728,7 +409,7 @@ def test_staging_pages_are_faulted_and_zeroed_before_registration(monkeypatch):
     try:
         bulk.register([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
     finally:
-        bulk.shutdown(registration_failed=True)
+        bulk.shutdown()
     sdk.close.assert_called_once_with()
 
 
@@ -799,7 +480,7 @@ def test_registration_rollback_keeps_mappings_until_store_closes(
     else:
         assert not staging._send.buffer.closed and not staging._recv.buffer.closed
         assert backend.store is sdk and backend._host_staging is staging
-        assert backend.transfers_disabled
+        assert not staging.ready
         backend.close()
         assert sdk.close.call_count == 2
         assert sdk.unregister_buffer.call_args_list == [*unregister_calls, call(staging._recv.base)]

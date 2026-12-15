@@ -121,11 +121,6 @@ class Backend(ABC):
         """Release backend resources after all store operations have stopped."""
         return None
 
-    @property
-    def transfers_disabled(self) -> bool:
-        """Whether this client can no longer transfer KV for the worker."""
-        return False
-
     def release_for_recovery(self) -> None:
         """Release backend resources before an in-place worker recovery."""
         self.close()

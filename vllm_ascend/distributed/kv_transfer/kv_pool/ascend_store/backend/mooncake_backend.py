@@ -28,10 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     set_scheduler_device,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import (
-    MooncakeHostStaging,
-    MooncakeStoreUnavailableError,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import MooncakeHostStaging
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -44,15 +41,6 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
-MOONCAKE_STAGING_CLIENT_METHODS = (
-    "register_buffer",
-    "unregister_buffer",
-    "batch_put_from_multi_buffers",
-    "batch_get_into_multi_buffers",
-    "batch_is_exist",
-    "remove_all",
-    "close",
-)
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -463,8 +451,6 @@ class MooncakeBackend(Backend):
         if staging is None:
             self._close_store()
             return
-        if staging.transfers_disabled:
-            raise RuntimeError("Cannot recover a retired Mooncake Host staging Store")
         staging.shutdown()
         self._host_staging = None
 
@@ -483,9 +469,8 @@ class MooncakeBackend(Backend):
 
     def close(self) -> None:
         # Only staging owns buffers that must be released before worker exit.
-        staging = self._host_staging
-        if staging is not None:
-            staging.shutdown()
+        if self._host_staging is not None:
+            self.release_for_recovery()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
@@ -494,9 +479,7 @@ class MooncakeBackend(Backend):
         self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
 
     def ensure_initialized(self):
-        # Host staging registers with an already initialized Store. After a
-        # transfer timeout its closed client must stay disabled for this worker.
-        if self._store_initialized or self._host_staging is not None:
+        if self._store_initialized:
             return
 
         with self._store_init_lock:
@@ -685,14 +668,13 @@ class MooncakeBackend(Backend):
             raise RuntimeError("Mooncake mixed bulk buffers are already registered")
         self.ensure_initialized()
         assert self.store is not None
-        self._require_store_methods(MOONCAKE_STAGING_CLIENT_METHODS, "Mooncake Host staging requires Store methods")
         staging = MooncakeHostStaging(self.store, self._close_store)
         self._host_staging = staging
         try:
             staging.register(buffers)
         except Exception:
             try:
-                staging.shutdown(registration_failed=True)
+                staging.shutdown()
             except Exception:
                 logger.exception("Mooncake mixed bulk registration rollback raised")
             finally:
@@ -723,11 +705,6 @@ class MooncakeBackend(Backend):
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
 
-    @property
-    def transfers_disabled(self) -> bool:
-        staging = self._host_staging
-        return staging is not None and staging.transfers_disabled
-
     def unregister_kv_caches(self) -> None:
         for ptr in self._device_regions:
             if ptr in self._released_regions:
@@ -749,8 +726,8 @@ class MooncakeBackend(Backend):
             self._released_regions.remove(ptr)
 
     def exists(self, keys: list[str]) -> list[int]:
-        if self._host_staging is not None:
-            return self._host_staging.exists(keys)
+        if self._host_staging is not None and not self._host_staging.ready:
+            return [0] * len(keys)
         if self._lazy_init and not self._store_initialized:
             logger.debug(
                 "MooncakeBackend.exists called before store initialization; treating %d keys as missing.",
@@ -766,12 +743,9 @@ class MooncakeBackend(Backend):
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""
-        if self._host_staging is not None:
-            removed_count = self._host_staging.remove_all()
-        elif not self._store_initialized or self.store is None:
+        if not self._store_initialized or self.store is None:
             return
-        else:
-            removed_count = self.store.remove_all(force=True)
+        removed_count = self.store.remove_all(force=True)
         if removed_count < 0:
             raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
@@ -789,19 +763,19 @@ class MooncakeBackend(Backend):
         config.prefer_alloc_in_same_node = self.config.prefer_alloc_in_same_node
         return config
 
-    def _require_store_methods(self, methods: tuple[str, ...], message: str) -> None:
-        missing = [name for name in methods if not callable(getattr(self.store, name, None))]
-        if missing:
-            raise RuntimeError(f"{message}: {', '.join(missing)}")
-
     def validate_layerwise_support(self) -> None:
         """Fail before serving traffic when the installed client is too old."""
         self.ensure_initialized()
-        self._require_store_methods(
-            MOONCAKE_LAYERWISE_CLIENT_METHODS,
-            "Mooncake layerwise requires a client containing the session/range APIs "
-            "from Mooncake PR #2881. Missing methods",
-        )
+        missing_methods = [
+            method_name
+            for method_name in MOONCAKE_LAYERWISE_CLIENT_METHODS
+            if self.store is None or not callable(getattr(self.store, method_name, None))
+        ]
+        if missing_methods:
+            raise RuntimeError(
+                "Mooncake layerwise requires a client containing the session/range APIs "
+                "from Mooncake PR #2881. Missing methods: " + ", ".join(missing_methods)
+            )
 
     def _call_layerwise_batch(self, operation: str, keys: list[str], *args: object) -> list[int]:
         self.ensure_initialized()
@@ -884,12 +858,11 @@ class MooncakeBackend(Backend):
         # hint; mooncake placement is governed by its own replicate config.
         staging = self._host_staging
         if staging is not None:
+            if not staging.ready:
+                return False
             if memory_location is None:
                 raise ValueError("Mooncake mixed bulk PUT requires an explicit memory location")
-            try:
-                return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
-            except MooncakeStoreUnavailableError:
-                return False
+            return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
         if memory_location is MemoryLocation.HOST:
             raise RuntimeError("Mooncake Host buffers have not been registered")
         self.ensure_initialized()
@@ -935,14 +908,11 @@ class MooncakeBackend(Backend):
     ):
         staging = self._host_staging
         if staging is not None:
+            if not staging.ready:
+                return None
             if memory_location is None:
                 raise ValueError("Mooncake mixed bulk GET requires an explicit memory location")
-            try:
-                return staging.get(keys, addrs, sizes, memory_location=memory_location)
-            except MooncakeStoreUnavailableError:
-                # The triggering call has drained the SDK. Unsubmitted calls
-                # also reach this path, including while the SDK is still draining.
-                return None
+            return staging.get(keys, addrs, sizes, memory_location=memory_location)
         if memory_location is MemoryLocation.HOST:
             raise RuntimeError("Mooncake Host buffers have not been registered")
         if self._lazy_init and not self._store_initialized:

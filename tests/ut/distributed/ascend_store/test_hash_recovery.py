@@ -11,7 +11,6 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
-from vllm.v1.outputs import KVConnectorOutput
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
@@ -117,7 +116,6 @@ def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_h
         store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[-1])] = b"checkpoint"
     worker = bare_worker(coord, db, store, kv_role)
     scheduler = object.__new__(KVPoolScheduler)
-    scheduler._store_transfers_disabled = False
     scheduler._failed_external_load_req_ids = set()
     scheduler.enable_partial_hash_hits = True
     scheduler.num_hash_lookahead_tokens = 2
@@ -377,7 +375,6 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
 @pytest.fixture
 def finishing_tail():
     scheduler = object.__new__(KVPoolScheduler)
-    scheduler._store_transfers_disabled = False
     scheduler.can_put = True
     scheduler.enable_partial_hash_hits = True
     scheduler.cache_coordinator = SimpleNamespace(
@@ -449,38 +446,6 @@ def test_finished_partial_tail_rejects_unusable_handoff(finishing_tail, offloads
     assert scheduler.register_finished_partial_tail(request, ([1, 2, 3], [50]), offloads) is False
     assert not scheduler._finished_partial_tail_metas
     scheduler._block_pool.touch.assert_not_called()
-
-
-def test_store_retirement_releases_only_unsubmitted_tail(finishing_tail):
-    scheduler, request = finishing_tail
-    tables = ([1, 2, 3, 4], [50])
-    tracker = scheduler._in_flight_save_blocks
-    dispatched = metadata.ReqMeta("dispatched", can_save=True, boundary_puts=[metadata.BoundaryPut(1, 51, 44)])
-    tracker.retain(dispatched, scheduler._block_pool)
-    scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)])
-    queued_event = scheduler._finished_partial_tail_metas["tail"].event_id
-    scheduler.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=metadata.AscendStoreKVConnectorWorkerMetadata(
-                {dispatched.event_id: 1}, transfers_disabled=True
-            )
-        )
-    )
-    assert not scheduler._finished_partial_tail_metas
-    assert queued_event not in tracker.sending_events
-    assert tracker.sending_events == {dispatched.event_id: 1}
-    scheduler._block_pool.free_blocks.assert_called_once_with([50, 3])
-
-    scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)])
-    assert not scheduler._finished_partial_tail_metas
-    assert scheduler._block_pool.touch.call_count == 2
-    scheduler.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=metadata.AscendStoreKVConnectorWorkerMetadata({dispatched.event_id: 1})
-        )
-    )
-    assert not tracker.has_pending_work()
-    scheduler._block_pool.free_blocks.assert_called_with([51])
 
 
 def test_current_save_tables_are_refreshed_without_mamba_offloads():

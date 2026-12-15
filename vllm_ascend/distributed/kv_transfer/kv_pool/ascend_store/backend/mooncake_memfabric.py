@@ -22,7 +22,7 @@ class MooncakeMemFabricBackend(MooncakeBackend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        # Direct registration bypasses the staging backend's transfer retirement.
+        # This backend registers Host memory directly and does not use staging.
         raise ValueError(
             "HiSparse with mooncake_memfabric is disabled because a timed-out PUT can overwrite "
             "another pool object (kvcache-ai/Mooncake#4491)."

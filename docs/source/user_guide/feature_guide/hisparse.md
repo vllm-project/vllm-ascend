@@ -240,8 +240,8 @@ AscendStore child's `kv_connector_extra_config` with the following settings.
 
 Use an isolated DDR pool. A [timed-out PUT](https://github.com/kvcache-ai/Mooncake/issues/4491)
 can overwrite another object if the Store reuses its destination before the
-transfer finishes. The client stops issuing transfers when completion is
-uncertain, but cannot prevent remote address reuse. If a PUT times out,
+transfer finishes. If transfer completion is uncertain, the worker exits to prevent
+local buffer reuse. This cannot prevent remote address reuse. If a PUT times out,
 stop using the affected pool and rebuild it from trusted data before reuse.
 
 1. Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
