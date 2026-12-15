@@ -65,3 +65,5 @@ import vllm_ascend.patch.worker.patch_dspark  # noqa
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa
+
+import vllm_ascend.patch.worker.patch_vit_int8_qfa  # noqa
