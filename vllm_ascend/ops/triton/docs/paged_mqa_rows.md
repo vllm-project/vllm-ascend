@@ -45,11 +45,21 @@ The eager C2 path calls `gather_c2_prefill(cache, positions, metadata, pitch, to
 once per index source before scoring chunks. Each 64- or 128-row page has a
 64-byte packed FP4 key per row followed by a 4-byte E8M0 scale per row in
 a separate plane. The UINT8 cache supports padding between pages. The cache
-offset and page stride must be divisible by four. Each request has a
+offset and page stride must be divisible by 32 bytes for the external
+FlashMLA TileLang loader. The indexer uses paged MQA when alignment is
+insufficient or the loader is unavailable. Each request has a
 `pitch` rounded up to 512 rows from the maximum compressed sequence length.
 The request table covers all used pages. Only the used cache prefix is valid.
 
-The result is `((keys, scales), starts, stops, visible)`. Keys are contiguous
+The bounds kernel also builds INT32 load segments on device. Each record
+contains the physical page ID, zero, the valid row count, and the destination
+row in the padded buffer. Unused records have page ID -1 and zero rows.
+The pinned DeepInfer [TileLang loader](../../../models/deepseek_v41/flashmla_kv/cache.py)
+reads the two planes using `FP4_INDEX_KV_FORMAT` without dequantizing.
+Only the scale pairs are transposed for DeepGEMM.
+
+The wrapper returns `None` if the loader is unavailable. Otherwise it returns
+`((keys, scales), starts, stops, visible)`. Keys are contiguous
 INT8 storage of shape `[R * pitch, 64]`. Scales are INT16 pairs with column
 stride `R * pitch`. The three INT32 vectors have length `T`. For request
 `r`, the global range is `[r * pitch, r * pitch + visible)` with the C2

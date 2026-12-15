@@ -652,8 +652,11 @@ def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pit
     from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
     from vllm_ascend.third_party.deepgemm import load_deepgemm
 
+    gathered = gather_c2_prefill(views, positions, metadata, pitch, output.shape[1], lengths)
+    if gathered is None:
+        return None
+    kv, starts, stops, visible = gathered
     deep_gemm = load_deepgemm()
-    kv, starts, stops, visible = gather_c2_prefill(views, positions, metadata, pitch, output.shape[1], lengths)
     tokens, heads, _ = query.shape
     chunk_size = _mqa_chunk_size(tokens, pitch, None, prefill=True)
     for first in range(0, tokens, chunk_size):
@@ -692,10 +695,13 @@ def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_
         pitch = _c2_prefill_pitch(tokens, metadata, max_context)
         if (
             pitch >= topk
-            and views.storage_offset() % 4 == 0
+            and views.storage_offset() % 32 == 0
+            and views.stride(0) % 32 == 0
             and metadata.max_cache_seq_len <= metadata.block_table.shape[1] * views.shape[1]
         ):
-            return _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths)
+            selected = _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths)
+            if selected is not None:
+                return selected
     chunk_size = _mqa_chunk_size(tokens, max_context, plan, prefill=slots is None)
     for first in range(0, tokens, chunk_size):
         chunk = slice(first, min(first + chunk_size, tokens))

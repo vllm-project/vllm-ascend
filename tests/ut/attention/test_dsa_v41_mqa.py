@@ -10,6 +10,7 @@ import torch
 from vllm_ascend import utils
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.models.deepseek_v41 import indexer
+from vllm_ascend.ops.triton import paged_mqa_rows
 
 
 class TestV41MQAChunks(TestCase):
@@ -21,6 +22,35 @@ class TestV41MQAChunks(TestCase):
         meta.num_reqs = 32
         self.assertEqual(indexer._c2_prefill_pitch(32768, meta, 69632), 0)
         self.assertEqual(indexer._c2_prefill_pitch(4096, meta, 69632), 0)
+
+    def test_c2_prefill_falls_back_without_aligned_flashmla_gather(self):
+        paged_mqa_rows._index_gather.cache_clear()
+        self.addCleanup(paged_mqa_rows._index_gather.cache_clear)
+        meta = SimpleNamespace(num_reqs=1, max_cache_seq_len=512, block_table=torch.zeros(1, 8))
+        query = torch.zeros(4096, 1, 64, dtype=torch.uint8)
+        positions = torch.arange(4096)
+        output = torch.empty(4096, 8, dtype=torch.int32)
+        for pad, offset in ((4, 0), (32, 4), (32, 0)):
+            with self.subTest(pad=pad, offset=offset):
+                raw = torch.empty(8, 64 * 68 + pad, dtype=torch.uint8)
+                view = raw[:, offset : offset + 64 * 68].view(8, 64, 1, 68)
+                with (
+                    patch.dict(
+                        "sys.modules",
+                        {
+                            "deep_select": SimpleNamespace(get_stride_requirement=lambda: (1024, 32)),
+                            "vllm_ascend.models.deepseek_v41.flashmla_kv.cache": None,
+                        },
+                    ),
+                    patch.object(indexer, "supports_paged_inputs", return_value=True),
+                    patch.object(indexer, "_paged_logits", return_value=(None, positions)),
+                    patch.object(indexer, "_topk", side_effect=lambda scores, valid, out: out.fill_(5)),
+                    patch.object(indexer, "_select_contiguous_c2", wraps=indexer._select_contiguous_c2) as gather,
+                ):
+                    output.fill_(-1)
+                    indexer.select_c2_mqa(view, query, positions, positions, positions, None, meta, 512, output, None)
+                    self.assertTrue(torch.all(output == 5))
+                    self.assertEqual(gather.called, pad == 32 and offset == 0)
 
     def test_chunk_limits(self):
         size = indexer._mqa_chunk_size

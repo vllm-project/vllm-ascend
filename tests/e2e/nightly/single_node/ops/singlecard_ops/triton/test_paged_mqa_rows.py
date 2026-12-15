@@ -69,22 +69,25 @@ def test_paged_mqa_rows_match_reference(ratio, with_lengths, split, use_slots):
         assert lengths.tolist() == [min(topk, length) for length in expected_visible]
 
 
-@pytest.mark.parametrize("page_rows", [64, 128])
-def test_gather_c2_prefill_padded_pages(page_rows):
+@pytest.mark.parametrize(("page_rows", "pitch"), [(64, 512), (128, 512), (64, 6144)])
+def test_gather_c2_prefill_padded_pages(page_rows, pitch):
+    pytest.importorskip("vllm_ascend.models.deepseek_v41.flashmla_kv.cache")
     from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
 
-    pitch = 512
     raw = torch.randint(0, 256, (5, page_rows * 68 + 32), dtype=torch.uint8)
     cache = raw.npu()[:, : page_rows * 68].view(5, page_rows, 1, 68)
-    pages = [[3, 1], [3, 4], [2, -1]]
-    used = [page_rows + 2, page_rows + 1, 6]
+    # The larger pitch enables four-page loads. Also exercise shared, partial and unused pages.
+    pages = [[3, 1, 4, 2, 0], [3, 4, -1, -1, -1], [2, -1, -1, -1, -1]]
+    used = [4 * page_rows + 2 if pitch > 512 else page_rows + 2, page_rows + 1, 6]
+    table = torch.full((3, 8), -1, dtype=torch.int32, device="npu")
+    table[:, :5] = torch.tensor(pages, dtype=torch.int32, device="npu")
     metadata = SimpleNamespace(
-        block_table=torch.tensor(pages, dtype=torch.int32, device="npu"),
+        block_table=table[:, :5],
         query_start_loc=torch.tensor([0, 3, 5, 7], dtype=torch.int32, device="npu"),
         cache_seq_lens=torch.tensor(used, dtype=torch.int32, device="npu"),
         num_reqs=3,
     )
-    positions = torch.tensor([0, 1, 2 * page_rows + 3, 9, 2 * page_rows + 5, 2, 11], device="npu")
+    positions = torch.tensor([0, 1, 2 * used[0] - 1, 9, 2 * page_rows + 5, 2, 11], device="npu")
     lengths = torch.empty(7, dtype=torch.int32, device="npu")
     (keys, scales), starts, stops, visible = gather_c2_prefill(cache, positions, metadata, pitch, 4, lengths)
     expected = [0, 1, used[0], 5, used[1], 1, 6]
@@ -104,6 +107,7 @@ def test_gather_c2_prefill_padded_pages(page_rows):
 
 
 def test_contiguous_c2_matches_paged_across_request_and_chunk_boundaries(monkeypatch):
+    pytest.importorskip("vllm_ascend.models.deepseek_v41.flashmla_kv.cache")
     pytest.importorskip("deep_select")
     pytest.importorskip("deep_gemm")
     from vllm_ascend.models.deepseek_v41 import indexer

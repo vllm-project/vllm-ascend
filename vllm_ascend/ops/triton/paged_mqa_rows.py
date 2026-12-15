@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build per-token row metadata for paged MQA."""
 
+from functools import cache as memoize
+
 import torch
+from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 
 _MQA_MAX_ROW_PROGRAMS = 32
@@ -93,36 +96,7 @@ def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows, 
     return visible, owners, table
 
 
-@triton.jit(do_not_specialize=["pages_per_req", "num_pages"])
-def _gather_c2_kernel(
-    cache,
-    table,
-    used,
-    keys,
-    scales,
-    pages_per_req,
-    num_pages,
-    PAGE_ROWS: tl.constexpr,
-    PAGE_STRIDE: tl.constexpr,
-    TABLE_STRIDE: tl.constexpr,
-):
-    # Each physical page stores all FP4 keys, followed by all E8M0 pairs.
-    cols = tl.arange(0, PAGE_ROWS * 16)
-    rows = tl.arange(0, PAGE_ROWS)
-    for page in range(tl.program_id(0), num_pages, tl.num_programs(0)):
-        req = page // pages_per_req
-        col = page % pages_per_req
-        length = tl.load(used + req)
-        if col * PAGE_ROWS < length:
-            block = tl.load(table + req * TABLE_STRIDE + col).to(tl.int64)
-            src = cache + block * PAGE_STRIDE
-            key = tl.load(src + cols)
-            tl.store(keys + page * PAGE_ROWS * 16 + cols, key)
-            sf = tl.load(src + PAGE_ROWS * 16 + rows)
-            tl.store(scales + page * PAGE_ROWS + rows, sf)
-
-
-@triton.jit(do_not_specialize=["tokens", "requests", "pitch"])
+@triton.jit(do_not_specialize=["tokens", "requests", "pitch", "pages_per_req"])
 def _c2_bounds_kernel(
     ends,
     used,
@@ -134,10 +108,32 @@ def _c2_bounds_kernel(
     tokens,
     requests,
     pitch,
+    table,
+    segments,
+    pages_per_req,
+    PAGE_ROWS: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
     TOPK: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    # Emit DeepInfer load segments alongside query bounds, without reading lengths on the host.
+    tiles = tl.cdiv(pages_per_req, BLOCK)
+    for tile in range(tl.program_id(0), requests * tiles, tl.num_programs(0)):
+        request = tile // tiles
+        first = tile % tiles * BLOCK
+        col = first + tl.arange(0, BLOCK)
+        offset = col * PAGE_ROWS
+        end = tl.minimum(PAGE_ROWS, tl.maximum(0, tl.load(used + request) - offset))
+        block = tl.load(table + request * TABLE_STRIDE + col, (col < pages_per_req) & (end > 0), -1)
+        dst = request * pitch + offset
+        # [physical page, first row, exclusive end, destination row]
+        record = tl.join(tl.join(block, end), tl.join(tl.full((BLOCK,), 0, tl.int32), dst))
+        field = first * 4 + tl.arange(0, BLOCK * 4)
+        tl.store(
+            segments + request * pages_per_req * 4 + field, tl.reshape(record, (BLOCK * 4,)), field < pages_per_req * 4
+        )
+
     for base in range(tl.program_id(0) * BLOCK, tokens, tl.num_programs(0) * BLOCK):
         row = base + tl.arange(0, BLOCK)
         mask = row < tokens
@@ -159,26 +155,27 @@ def _c2_bounds_kernel(
             tl.store(lengths + row, tl.minimum(size, TOPK), mask)
 
 
+@memoize
+def _index_gather():
+    # Resolve the optional FlashMLA assets only once per worker, including failed imports.
+    try:
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import gather_index
+    except (ImportError, FileNotFoundError) as exc:
+        logger.warning("C2 Prefill falling back to paged MQA because the FlashMLA KV loader is unavailable: %s", exc)
+        return None
+    return gather_index
+
+
 def gather_c2_prefill(cache, positions, metadata, pitch, topk, lengths):
-    """Gather padded request segments and global half-open ranges for non-paged C2 MQA."""
+    """Gather padded request segments and causal bounds, or return None without a KV loader."""
+    gather_index = _index_gather()
+    if gather_index is None:
+        return None
     rows = cache.shape[1]
     requests = metadata.num_reqs
-    total = requests * pitch
-    keys = cache.new_empty((total, 16), dtype=torch.int32)
-    scales = cache.new_empty((total, 1), dtype=torch.int32)
     table = metadata.block_table
-    _gather_c2_kernel[(32,)](
-        cache.view(torch.int32),
-        table,
-        metadata.cache_seq_lens,
-        keys,
-        scales,
-        pitch // rows,
-        total // rows,
-        rows,
-        cache.stride(0) // 4,
-        table.stride(0),
-    )
+    pages_per_req = min(table.shape[1], pitch // rows)
+    segments = table.new_empty((requests * pages_per_req, 4))
     tokens = positions.numel()
     starts, stops, visible = positions.new_empty((3, tokens), dtype=torch.int32).unbind()
     _c2_bounds_kernel[(32,)](
@@ -192,8 +189,13 @@ def gather_c2_prefill(cache, positions, metadata, pitch, topk, lengths):
         tokens,
         requests,
         pitch,
+        table,
+        segments,
+        pages_per_req,
+        rows,
+        table.stride(0),
         topk,
         lengths is not None,
         256,
     )
-    return (keys.view(torch.int8), scales.view(torch.int16).t().contiguous().t()), starts, stops, visible
+    return gather_index(cache, segments, requests * pitch), starts, stops, visible
