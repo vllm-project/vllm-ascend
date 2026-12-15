@@ -897,7 +897,7 @@ public:
         const uint64_t lruBase = d.pointers[7];
         int32_t p = 0;
         const uint64_t rowAddress = lruBase + uint64_t(state) * hot * sizeof(int16_t);
-        if (!(rowAddress & 3) && (end - first == 1 || shared)) {
+        if (!(rowAddress & 3) && (end - first == 1 || (checkRepeated && reuse && end - first == 4))) {
             for (; p + 3 < hot; p += 4) {
                 const uint32_t a = Read<uint32_t>(rowAddress, p / 2);
                 const uint32_t b = Read<uint32_t>(rowAddress, p / 2 + 1);

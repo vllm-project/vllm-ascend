@@ -886,3 +886,71 @@ def test_arch22_repeated_selection(delta):
         source[:, :16] = pages[:, :16]
         logical.copy_(original)
         check(run(4 * topk), topk - 1)
+
+
+@pytest.mark.skipif(not IS_A3, reason="Arch22 MTP3 LRU scan")
+@pytest.mark.parametrize("topk", [256, 1024, 2048])
+def test_arch22_shuffled_lru(topk):
+    hot = 10240
+    kw = {"device": "npu:0", "dtype": torch.int32}
+    # Each row has a different order and no shared tiles.
+    logical = (torch.arange(topk, **kw)[None, :] + torch.arange(4, **kw)[:, None]) % topk
+    table = torch.arange(hot // 128, **kw).view(1, -1)
+    source = torch.arange(1, 2049, **kw).view(1, -1)
+    resident = torch.zeros_like(source)
+    requests = torch.zeros(4, **kw)
+    states = torch.zeros(1, **kw)
+    valid = torch.tensor([4], **kw)
+
+    initial_lru = torch.arange(hot, dtype=torch.int16).to("npu:0").view(1, -1)
+
+    def run(capacity):
+        tags = torch.full((1, hot), -1, **kw)
+        # Visit a duplicate first so the smaller slot must replace it.
+        tags[0, 1] = 128
+        tags[0, 3] = 128
+        tags[0, 2] = 129
+        lru = initial_lru.flip(1)
+        physical = torch.empty_like(logical)
+        attention = torch.empty_like(logical)
+        plan = torch.zeros((4, topk + 8), **kw)
+        errors = torch.zeros((4, 8), **kw)
+        counts = torch.zeros(4, **kw)
+        resolve(
+            logical,
+            table,
+            requests,
+            states,
+            source,
+            resident,
+            valid,
+            tags,
+            lru,
+            physical,
+            plan,
+            errors,
+            attention,
+            counts,
+            None,
+            None,
+            None,
+            None,
+            None,
+            2049 * 128,
+            128,
+            128,
+            128,
+            0,
+            128,
+            capacity,
+            hot,
+            emit_overlap_plan=True,
+        )
+        return physical, attention, plan, errors, counts, tags, lru
+
+    actual = run(4 * topk)
+    expected = run(2 * topk)
+    assert not actual[3][:, 0].any()
+    assert actual[3][0, 2].item() == topk - 2
+    assert actual[0][0, 0].item() == 1
+    torch.testing.assert_close(actual, expected)
