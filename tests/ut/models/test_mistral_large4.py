@@ -379,6 +379,48 @@ def _check_flashcomm_distributed_layout(rank, world_size, rendezvous):
         dist.destroy_process_group()
 
 
+def test_pp_35_37_matches_full_target_and_dspark_taps(monkeypatch):
+    from vllm.distributed import parallel_state
+    from vllm.v1.worker.gpu.pp_utils import PPHandler
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+
+    # A boundary tap exercises ownership even though the production taps skip 35.
+    taps = (2, 19, 35, 37, 55, 72)
+    hidden = torch.arange(12, dtype=torch.float64).reshape(3, 4) * 0.01
+    positions = torch.arange(len(hidden))
+
+    def model(start, end):
+        target = ml4.AscendMistralFlashCommModel.__new__(ml4.AscendMistralFlashCommModel)
+        torch.nn.Module.__init__(target)
+        target.layers = torch.nn.ModuleList(
+            _FlashCommLayer(False, 0, 1, False) if start <= i < end else ml4.PPMissingLayer() for i in range(72)
+        )
+        target.start_layer, target.end_layer = start, end
+        target.norm = _FlashCommNorm()
+        target.rotary_emb = None
+        pp = SimpleNamespace(world_size=1 if end - start == 72 else 2, is_first_rank=start == 0, is_last_rank=end == 72)
+        monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp)
+        target._set_aux_hidden_state_layers(taps)
+        return target
+
+    full, full_taps = model(0, 72)(None, positions, inputs_embeds=hidden)
+    intermediate = model(0, 35)(None, positions, inputs_embeds=hidden)
+    assert set(intermediate.tensors) == {"hidden_states", "residual", *(f"aux_hidden_states_{i}" for i in range(3))}
+    last_stage = model(35, 72)
+    output = last_stage(None, positions, intermediate_tensors=intermediate)
+    # v0.34 collects earlier taps in forward. Newer runners prepend them on the last stage.
+    if hasattr(PPHandler, "add_upstream_aux_hidden_states"):
+        handler = PPHandler.__new__(PPHandler)
+        handler.configure_aux_hidden_state_relay(SimpleNamespace(model=last_stage))
+        output = handler.add_upstream_aux_hidden_states(intermediate, output)
+    split, split_taps = output
+    torch.testing.assert_close(split, full)
+    assert len(split_taps) == len(full_taps) == len(taps)
+    for actual, expected in zip(split_taps, full_taps, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Requires CPU Gloo")
 def test_flashcomm_matches_full_layout_across_two_cpu_ranks(tmp_path):
     # Real collectives exercise single-token ambiguity, TP padding, dense/MoE
