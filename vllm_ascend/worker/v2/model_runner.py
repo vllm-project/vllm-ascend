@@ -142,7 +142,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
-    skip_ring_state_update,
 )
 
 if not vllm_version_is("0.34.0"):
@@ -162,7 +161,6 @@ from vllm_ascend.worker.v2.utils import (
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
     communicator_switch,
-    prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -636,7 +634,7 @@ class NPUModelRunner(GPUModelRunner):
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
-                self.pcp_manager.max_num_local_reqs if self.pcp_manager is not None else self.max_num_reqs
+                self.pcp_manager.input_buffers.max_num_reqs if self.pcp_manager is not None else self.max_num_reqs
             ) + 1
             metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
             initialize_kernel_block_table_buffers(
@@ -959,15 +957,27 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
-            self.vllm_config
-        )
+        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
+            self.vllm_config, includes_draft_vote=True
+        ) and not requires_lmhead_dp_sync(self.vllm_config)
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            buffers = getattr(self, "input_buffers", None)
+            dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
+            previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
             try:
+                if dummy_buffers is not None:
+                    # Nested dummy forwards outside this path must not inherit a logical shape.
+                    if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+                        dummy_buffers.dummy_batch_shape = (
+                            len(scheduler_output.num_scheduled_tokens),
+                            scheduler_output.total_num_scheduled_tokens,
+                        )
+                    else:
+                        dummy_buffers.dummy_batch_shape = None
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -980,6 +990,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if dummy_buffers is not None:
+                    dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1447,23 +1459,6 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
-    def prepare_dummy_attn(
-        self, input_batch: AscendInputBatch, valid_state_slots: bool = False
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        block_tables, slot_mappings = super().prepare_dummy_attn(
-            input_batch,
-            valid_state_slots=valid_state_slots,
-        )
-        prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
-        slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
-        return block_tables, slot_mappings
-
-    def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
-        if input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The parent already filled the entire persistent slot buffer.
-            slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
-        return slot_mappings
-
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
         ``max_num_reqs * decode_query_len``); drift desyncs and hangs."""
@@ -1527,25 +1522,17 @@ class NPUModelRunner(GPUModelRunner):
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     @contextmanager
-    def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):
-        # TODO: Remove this workaround once upstream dummy-batch preparation
-        # preserves logical query lengths separately from graph padding.
-        dummy_query_tokens: int | None = None
-        if (
-            # FULL modes can also pad requests; only change token-only PIECEWISE padding.
-            self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
-            # PCP prepares and partitions its own dummy input layout.
-            and self.pcp_manager is None
-        ):
-            # Match the logical token count in the upstream dummy scheduler.
-            dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
-
-        previous_dummy_tokens = self.input_buffers.dummy_num_tokens
-        self.input_buffers.dummy_num_tokens = dummy_query_tokens
+    def _runtime_idle_dp_context(self, enabled: bool):
+        model_state = getattr(self, "model_state", None)
+        if model_state is None:
+            yield
+            return
+        previous = getattr(model_state, "is_runtime_idle_dp_run", False)
+        model_state.is_runtime_idle_dp_run = enabled
         try:
             yield
         finally:
-            self.input_buffers.dummy_num_tokens = previous_dummy_tokens
+            model_state.is_runtime_idle_dp_run = previous
 
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -1557,17 +1544,16 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_idle_dp: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
-        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
-        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
+        recording_ctx = self.eplb.idle_dummy_recording() if is_idle_dp else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1580,9 +1566,7 @@ class NPUModelRunner(GPUModelRunner):
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
-            # Preserve scheduled query tokens before PIECEWISE graph padding.
-            self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
-            skip_ring_state_update(skip_ring),
+            self._runtime_idle_dp_context(is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):

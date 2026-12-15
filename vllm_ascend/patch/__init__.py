@@ -547,26 +547,6 @@
 #       Remove once xgrammar >= 0.2.9 (which fixes separators handling) is
 #       pinned.
 #
-# ** 21. File: platform/patch_torch_accelerator.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `torch.accelerator.memory_stats`, `torch.accelerator.memory_reserved`,
-#      `torch.accelerator.reset_peak_memory_stats`, `torch.accelerator.get_memory_info`,
-#      `torch.accelerator.empty_cache`
-#    Why:
-#       Upstream vLLM (commit 747b068) replaced `current_platform.memory_stats()`
-#       with `torch.accelerator.memory_stats()`, but `torch.accelerator` does not
-#       route to the NPU backend, so memory APIs fail on Ascend. `empty_cache`
-#       also needs an NPU-compatible no-op-friendly implementation.
-#    How：
-#       Monkey-patch `torch.accelerator` memory APIs to delegate to the
-#       corresponding `torch.npu` implementations, and patch `empty_cache` to a
-#       compatible wrapper.
-#    Related PR (if no, explain why):
-#       No, maps upstream torch.accelerator memory APIs to the NPU backend.
-#    Future Plan:
-#       Remove this patch once `torch.accelerator` correctly routes to the NPU
-#       backend for these memory APIs.
-#
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.utils.torch_utils.get_accelerator_view_from_cpu_tensor`
@@ -760,21 +740,6 @@
 #   3. MambaSpecDecodeGPUContext.compute_aligned_state_indices
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
-#
-# ** 10. File: worker/patch_minimax_m2.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.minimax_m2.MiniMaxM2Attention.forward`
-#    Why:
-#       MiniMax-M2 attention benefits from the NPU fused split-qkv + RMSNorm + rope
-#       kernel path.
-#    How：
-#       Replace `forward` to call `torch.ops.vllm.split_qkv_tp_rmsnorm_rope` before
-#       the upstream attention and output projection steps.
-#    Related PR (if no, explain why):
-#       No, backend-specific fused kernel path.
-#    Future Plan:
-#       Remove this patch when upstream exposes a backend dispatch path for this
-#       fused attention preparation.
 #
 # ** 12. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

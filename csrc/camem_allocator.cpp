@@ -29,6 +29,10 @@ extern "C" {
 #include <sys/types.h>
 #include "acl/acl.h"
 
+#ifdef VLLM_ASCEND_GUARD_DIRECT_KERNEL_SOC
+extern "C" bool direct_kernel_soc_query_failed() noexcept;
+#endif
+
 // The fourth Python handle field is an opaque pointer to this state.
 struct CaMemAllocation {
   aclrtDrvMemHandle physical = nullptr;
@@ -392,6 +396,14 @@ static struct PyModuleDef camem_allocator_module = {
     "CANN-mem-based allocator for NPUPluggableAllocator", -1, module_methods};
 
 PyMODINIT_FUNC PyInit_vllm_ascend_C(void) {
+#ifdef VLLM_ASCEND_GUARD_DIRECT_KERNEL_SOC
+  if (direct_kernel_soc_query_failed()) {
+    PyErr_SetString(PyExc_ImportError,
+                    "aclrtGetSocName returned no SoC name while initializing "
+                    "Ascend direct kernels. Check the CANN runtime and NPU device access.");
+    return nullptr;
+  }
+#endif
   // Initialize the module
   PyObject* module = PyModule_Create(&camem_allocator_module);
   if (!module) {

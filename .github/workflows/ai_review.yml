@@ -27,7 +27,7 @@ jobs:
       )
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: ${{ vars.AI_REVIEW_IMAGE || 'quay.io/ascend-ci/vllm-ascend:ai-review' }}
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
     outputs:
       request: ${{ steps.authorize.outputs.request }}
     steps:
@@ -52,7 +52,7 @@ jobs:
     if: needs.authorize.outputs.request != ''
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: ${{ vars.AI_REVIEW_IMAGE || 'quay.io/ascend-ci/vllm-ascend:ai-review' }}
+      image: quay.io/ascend-ci/vllm-ascend:ai-review
     # Lightweight actions (push, unlabel, quota reset, waive, clean) finish in authorize.
     # AI review runs execute one at a time per PR.
     # Keep one pending job; a later queued job replaces it without canceling the running job.
@@ -76,7 +76,6 @@ jobs:
           AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
           AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
           AI_REVIEW_MODEL: deepseek-v4.1-flash
-          AI_REVIEW_MAX_REVIEWERS: ${{ vars.AI_REVIEW_MAX_REVIEWERS || '5' }}
           DOC_QUALITY_USERNAME: ${{ vars.DOC_QUALITY_USERNAME }}
           DOC_QUALITY_TOKEN: ${{ secrets.DOC_QUALITY_TOKEN }}
         run: |

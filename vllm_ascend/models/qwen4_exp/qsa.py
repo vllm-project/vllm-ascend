@@ -14,32 +14,46 @@
 
 """Ascend QSA owner for Qwen3.8-Flash-Next with unified C8 format dispatch."""
 
-from collections.abc import Iterator
+import importlib
+import math
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
-from vllm.config import VllmConfig
+from torch import nn
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_pcp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
+from vllm.model_executor.layers.linear import adjust_block_scale_shard, adjust_marlin_shard
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.model_executor.parameter import BlockQuantScaleParameter
 
 # Upstream model and QSA import each other; initialize the model first when
 # this submodule is imported directly, independently of lazy package exports.
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
     canonicalize_singleton_dim_strides,
+    direct_register_custom_op,
     get_dtype_size,
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
@@ -50,36 +64,120 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
-from vllm_ascend.ops.triton.qwen4_exp.qsa import (
-    can_fuse_qsa_compress_norm_store,
-    qsa_compress_groups_with_ratio,
-    qsa_store_cache_rows,
-    store_qsa_mxfp8_kv,
-)
+from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
+
+try:
+    _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope")
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope":
+        raise
+    _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.linearnorm.qsa_rmsnorm_mrope")
+
+from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
+from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
+
+try:
+    _qsa_compressed_cache = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache")
+    try_qsa_compress_groups_norm_rope_store = _qsa_compressed_cache.try_qsa_compress_groups_norm_rope_store
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache":
+        raise
+
+    def try_qsa_compress_groups_norm_rope_store(*args, **kwargs) -> bool:
+        """Keep the established unfused cache path when the cache PR is absent."""
+        return False
+
+
+from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
+from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
-from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
+from .attention_dispatch import QSARequestPlan, build_qsa_request_plan, dispatch_qsa_attention
 from .c8_formats import (
+    INT8_C8_SCALE_BYTES,
     QSAIndexerFormat,
+    QSAInt8C8Spec,
     QSAKVCacheFormat,
     QSAMXFP8Spec,
+    QSAStaticInt8VParameters,
     layer_kv_format,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
+    uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .gbsa import GBSA_PAGE_SIZE, MXFP8_HEAD_DIM, qsa_gbsa_attention, resolve_qsa_kv_layout
+from .capabilities import use_qsa_hotpath
+from .gbsa import (
+    C8_PROBABILITY_QUANT_SCALE,
+    GBSA_PAGE_SIZE,
+    MXFP8_HEAD_DIM,
+    qsa_gbsa_attention,
+    qsa_int8_c8_attention,
+    resolve_qsa_kv_layout,
+)
 from .lightning_indexer import (
     QSAIndexerMetadataProtocol,
     indexer_cache_views,
     qsa_select_paged_tokens_lightning_v2,
     quantize_indexer_rows,
 )
+
+try:
+    from .qsa_projection_quant import (  # type: ignore[import-not-found,import-untyped]
+        can_fuse_qsa_mxfp8_qkv_indexer_projection,
+        can_fuse_qsa_qkv_indexer_projection,
+        can_fuse_qsa_separate_projection_prepare,
+        can_reuse_qsa_dynamic_quant,
+        can_share_qsa_quant_input,
+        prepare_qsa_dynamic_quant,
+        qsa_dynamic_quant_prefix,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.models.qwen4_exp.qsa_projection_quant":
+        raise
+
+    def _qsa_projection_optimization_unavailable(*args, **kwargs) -> bool:
+        return False
+
+    can_fuse_qsa_mxfp8_qkv_indexer_projection = _qsa_projection_optimization_unavailable
+    can_fuse_qsa_qkv_indexer_projection = _qsa_projection_optimization_unavailable
+    can_fuse_qsa_separate_projection_prepare = _qsa_projection_optimization_unavailable
+    can_reuse_qsa_dynamic_quant = _qsa_projection_optimization_unavailable
+    can_share_qsa_quant_input = _qsa_projection_optimization_unavailable
+
+    def _qsa_projection_quant_unavailable(*args, **kwargs) -> NoReturn:
+        raise RuntimeError("QSA projection optimization is unavailable")
+
+    prepare_qsa_dynamic_quant = _qsa_projection_quant_unavailable
+    qsa_dynamic_quant_prefix = _qsa_projection_quant_unavailable
+
+
+from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
+
 from .topk_buffer import share_topk_buffer
 from .union_layout import UnionPageLayout, active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
+
+# The optional bundle extends these wrappers with source_row_map. Keep that
+# capability-gated ABI at this boundary rather than changing the base kernels.
+qsa_compress_groups_with_ratio_fused: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] = (
+    _qsa_kernels.qsa_compress_groups_with_ratio
+)
+qsa_store_cache_rows_fused: Callable[..., None] = _qsa_kernels.qsa_store_cache_rows
+
+
+def _missing_qsa_joint_store(*args, **kwargs) -> None:
+    """Guard a joint-store path that is disabled without its owning PR."""
+    raise RuntimeError("QSA joint key/position store is unavailable")
+
+
+qsa_store_key_position_rows_fused = getattr(_qsa_kernels, "qsa_store_key_position_rows", _missing_qsa_joint_store)
+qsa_store_packed_key_position_rows_fused = getattr(
+    _qsa_kernels, "qsa_store_packed_key_position_rows", _missing_qsa_joint_store
+)
 
 if TYPE_CHECKING:
     import vllm.models.qwen4_exp.amd.qsa_indexer as upstream_indexer
@@ -115,33 +213,252 @@ except ImportError:  # pragma: no cover - CPU-only import environments
 UpstreamQSABackend = upstream_qsa.Qwen4ExpQSABackend  # type: ignore[attr-defined]
 
 QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
+# Single-request TND grouped-query tiling bounds for A2/A3 CANN INT8 GBSA (`quant_mode=7`).
+# Below 512 query tokens per-row GBSA dispatch avoids grouped-tiling overhead; above
+# 10,240 KV tokens the prefill-only producer runs Union BF16 pages (or per-row fallback).
+_INT8_C8_GROUPED_PREFILL_MIN_TOKENS = 512
+_INT8_C8_GROUPED_PREFILL_MAX_KV_LEN = 10240
 QSAKVCache: TypeAlias = tuple[torch.Tensor, ...]
+
+
+def int8_c8_prefill_kv_length(
+    request_plan: QSARequestPlan | None,
+    tokens: int,
+    lengths_cpu: torch.Tensor | None,
+) -> int | None:
+    """Return grouped KV upper bound for A2/A3 single-request INT8 prefill chunks, or None."""
+    if (
+        request_plan is None
+        or request_plan.decode_spans
+        or len(request_plan.requests) != 1
+        or not (_INT8_C8_GROUPED_PREFILL_MIN_TOKENS <= tokens <= _INT8_C8_GROUPED_PREFILL_MAX_KV_LEN)
+        or lengths_cpu is None
+        or lengths_cpu.numel() < 1
+    ):
+        return None
+    kv_len = int(lengths_cpu[0])
+    return kv_len if tokens <= kv_len <= _INT8_C8_GROUPED_PREFILL_MAX_KV_LEN else None
+
+
+def _allow_qsa_source_row_map(skip_topk: bool) -> bool:
+    """Defer PCP row restoration only for plain eager execution.
+
+    Fused consumers can read rank-major gathered rows through source_row_map
+    without materializing an index_select. A captured full graph cannot retain
+    a request-specific map, so graph warmup/capture keeps logical-order rows.
+    """
+    if not use_qsa_hotpath() or skip_topk:
+        return False
+    if is_forward_context_available() and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE:
+        return False
+    npu = getattr(torch, "npu", None)
+    is_capturing = getattr(npu, "is_current_stream_capturing", None)
+    return not (callable(is_capturing) and is_capturing())
+
+
+class AscendQwen4ExpQSAQKVIndexerLinear(AscendMergedColumnParallelLinear):
+    """Load main QKV and replicated Indexer QK into one column projection.
+
+    For MXFP8, weight and per-group scale rows use the same shard mapping.
+    The quantization scheme transforms the complete logical tensors to NZ
+    only after all four checkpoint shards have been loaded.
+    """
+
+    tp_rank: int
+
+    def __init__(self, qkv_proj: nn.Module, index_size: int) -> None:
+        self.num_kv_head_replicas = qkv_proj.num_kv_head_replicas
+        super().__init__(
+            input_size=qkv_proj.input_size,
+            output_sizes=[*qkv_proj.output_sizes, index_size * qkv_proj.tp_size],
+            bias=False,
+            params_dtype=qkv_proj.params_dtype,
+            quant_config=qkv_proj.quant_config,
+            prefix=qkv_proj.prefix,
+        )
+
+    def _load_shard(
+        self,
+        loader: Callable[..., None],
+        param: nn.Parameter,
+        loaded_weight: torch.Tensor,
+        loaded_shard_id: int | tuple[int, ...] | None,
+    ) -> None:
+        if loaded_shard_id is None:
+            # A checkpoint's packed main tensor contains Q/K/V, not Indexer QK.
+            # K/V are stored before TP replication. Reuse the shard loaders for
+            # destination offsets, rank selection and quantized parameter data.
+            output_dim = getattr(param, "output_dim", None)
+            offset = 0
+            for shard_id, size in enumerate(self.output_sizes[:3]):
+                if shard_id in (1, 2):
+                    size //= self.num_kv_head_replicas
+                shard = loaded_weight
+                if output_dim is not None:
+                    shard_size, shard_offset = size, offset
+                    if isinstance(param, BlockQuantScaleParameter):
+                        shard_size, shard_offset = adjust_block_scale_shard(
+                            self.weight_block_size, shard_size, shard_offset
+                        )
+                    elif getattr(param, "packed_dim", None) == output_dim:
+                        shard_size, shard_offset = adjust_marlin_shard(
+                            param, shard_size // param.packed_factor, shard_offset // param.packed_factor
+                        )
+                    shard = loaded_weight.narrow(output_dim, shard_offset, shard_size)
+                self._load_shard(loader, param, shard, shard_id)
+                offset += size
+            return
+        tp_rank = self.tp_rank
+        param_tp_rank = getattr(param, "tp_rank", None)
+        if loaded_shard_id == 3:
+            shard_rank = 0
+        elif loaded_shard_id in (1, 2):
+            shard_rank = tp_rank // self.num_kv_head_replicas
+        else:
+            shard_rank = tp_rank
+        self.tp_rank = shard_rank
+        if param_tp_rank is not None:
+            param.tp_rank = shard_rank
+        try:
+            loader(param, loaded_weight, loaded_shard_id)
+        finally:
+            self.tp_rank = tp_rank
+            if param_tp_rank is not None:
+                param.tp_rank = param_tp_rank
+
+    def weight_loader(self, param, loaded_weight, loaded_shard_id=None) -> None:
+        self._load_shard(super().weight_loader, param, loaded_weight, loaded_shard_id)
+
+    def weight_loader_v2(self, param, loaded_weight, loaded_shard_id=None) -> None:
+        self._load_shard(super().weight_loader_v2, param, loaded_weight, loaded_shard_id)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterable[str]:
+        def remap_shards():
+            for name, weight in weights:
+                shard_id = getattr(weight, "shard_id", None)
+                if isinstance(shard_id, str):
+                    weight = weight.detach()
+                    weight.shard_id = {"q": 0, "k": 1, "v": 2}[shard_id]
+                yield name, weight
+
+        return super().load_weights(remap_shards())
 
 
 def _gather_pcp_cache_rows(
     rows: torch.Tensor, pcp_context: "AscendPCPAttentionContext", num_write_tokens: int
 ) -> torch.Tensor:
+    gathered, source_row_map = _gather_pcp_cache_rows_for_store(
+        rows,
+        pcp_context,
+        num_write_tokens,
+        allow_source_row_map=False,
+    )
+    assert source_row_map is None
+    return gathered
+
+
+def _gather_pcp_cache_rows_for_store(
+    rows: torch.Tensor,
+    pcp_context: "AscendPCPAttentionContext",
+    num_write_tokens: int,
+    *,
+    allow_source_row_map: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Gather PCP rows, optionally deferring logical-order restoration."""
     if rows.shape[0] != pcp_context.local_num_tokens:
         raise ValueError("QSA PCP cache input must include the rank-local padding")
     gathered, _ = all_gather_async(rows.contiguous(), get_pcp_group(), async_op=False)
-    return gathered.index_select(0, pcp_context.hidden_restore_idx[:num_write_tokens])
+    restore_idx = pcp_context.hidden_restore_idx[:num_write_tokens]
+    source_row_map = None
+    if (
+        allow_source_row_map
+        and restore_idx.shape == (num_write_tokens,)
+        and restore_idx.dtype == torch.int64
+        and restore_idx.device == gathered.device
+        and restore_idx.is_contiguous()
+        and (not num_write_tokens or gathered.shape[0] > 0)
+    ):
+        source_row_map = restore_idx
+    if source_row_map is None:
+        return gathered.index_select(0, restore_idx), None
+    return gathered, source_row_map
+
+
+def _qsa_cache_store_view(cache: torch.Tensor) -> torch.Tensor:
+    """Expose dense per-token KV heads without copying descriptor pages.
+
+    Leave incompatible layouts unchanged so the joint-store eligibility check
+    selects the existing fallback rather than materializing a contiguous cache.
+    """
+    if (
+        cache.ndim == 4
+        and cache.shape[1] == GBSA_PAGE_SIZE
+        and cache.shape[2] > 1
+        and cache.stride(2) == cache.shape[3] * cache.stride(3)
+    ):
+        return cache.view(cache.shape[0], cache.shape[1], 1, -1)
+    return cache
 
 
 def _store_qsa_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     rows: torch.Tensor,
+    source_row_map: torch.Tensor | None = None,
     *,
     is_hnd: bool = False,
 ) -> None:
     """Store rows with the fused kernel without compacting a strided cache."""
     flat_slots = slot_mapping.reshape(-1)
-    # Quantized values are already encoded; copy bytes so the Triton store
-    # never casts padding literals to an unsupported FP8 arithmetic type.
+    # Preserve the encoded FP8 payload when storing quantized indexer keys.
     if cache.dtype == torch.float8_e4m3fn:
         cache = cache.view(torch.uint8)
         rows = rows.view(torch.uint8)
-    qsa_store_cache_rows(cache, flat_slots, rows, is_hnd=is_hnd)
+    if is_hnd:
+        # HND uses the main store ABI. Restore logical rows before the store
+        # when the optional PCP consumer supplied a deferred row mapping.
+        if source_row_map is not None:
+            rows = rows.index_select(0, source_row_map)
+        qsa_store_cache_rows_fused(cache, flat_slots, rows, is_hnd=True)
+    elif source_row_map is None:
+        qsa_store_cache_rows_fused(cache, flat_slots, rows)
+    else:
+        qsa_store_cache_rows_fused(cache, flat_slots, rows, source_row_map)
+
+
+def _compress_qsa_groups(
+    raw_keys: torch.Tensor,
+    raw_positions: torch.Tensor,
+    compressor_state_cache: torch.Tensor,
+    compressor_state_block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    compress_ratio: int,
+    rope_cache: torch.Tensor | None,
+    *,
+    source_row_map: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pool completed groups with the fused QSA compression kernel."""
+    args = (
+        raw_keys,
+        raw_positions,
+        compressor_state_cache,
+        compressor_state_block_table,
+        token_to_req,
+        query_start_loc,
+        logical_positions,
+        compressed_slots,
+        compress_ratio,
+        rope_cache,
+    )
+    if source_row_map is None:
+        result = qsa_compress_groups_with_ratio_fused(*args)
+    else:
+        result = qsa_compress_groups_with_ratio_fused(*args, source_row_map=source_row_map)
+    # Pool-only calls omit compressed_cache, so the wrapper returns both tensors.
+    return cast(tuple[torch.Tensor, torch.Tensor], result)
 
 
 def _qsa_cache_is_bound(kv_cache: QSAKVCache) -> bool:
@@ -205,6 +522,13 @@ def apply_qsa_rope(
 class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     """QSA indexer using NPU-compatible cache, RoPE and top-k operators."""
 
+    @property
+    def output_width(self) -> int:
+        """Return the hardware-supported selection-row width."""
+        if use_qsa_hotpath():
+            return self.token_topk // self.compress_ratio + self.compress_ratio - 1
+        return self.token_topk + self.compress_ratio - 1
+
     if TYPE_CHECKING:
         raw_key_cache: QSARawKeyCache
         compressed_key_cache: qsa_indexer.QSACompressedKeyCache
@@ -215,6 +539,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         if indexer_format is QSAIndexerFormat.FP8_E4M3:
             self.compressed_key_cache.dtype = torch.uint8
             self.compressed_key_cache.head_size = self.index_head_dim + get_dtype_size(torch.float32)
+        elif indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+            if self.index_head_dim != 128 or not 0 < self.index_n_heads <= 64:
+                raise ValueError("QSA INT8 indexer requires head_dim=128 and 1..64 query heads")
+            self.compressed_key_cache.dtype = torch.int8
+            self.compressed_key_cache.head_size = self.index_head_dim + INT8_C8_SCALE_BYTES
+            self.indexer_dtype = torch.bfloat16
+            # Upstream's fused pre-indexer writes BF16 compressed keys directly and
+            # does not emit packed INT8 codes + FP16 scales into [P, 32, 1, 132] pages.
+            # TODO(qwen4_exp): re-enable once the fused pre-indexer kernel supports INT8 C8 pages.
+            self.use_fused_pre_indexer = False
 
     def configure_pcp_cache_backends(self, vllm_config: VllmConfig) -> None:
         # Only the cache owners need new backends. Keep upstream's indexer
@@ -265,18 +599,15 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         positions: torch.Tensor,
         compressed_cache: torch.Tensor | None = None,
     ) -> bool:
-        if compressed_cache is not None:
-            tensor_eligible = can_fuse_qsa_compress_norm_store(tensor, self.k_layernorm.weight, compressed_cache)
-        else:
-            tensor_eligible = (
-                tensor.dtype == torch.bfloat16
-                and tensor.ndim == 3
-                and tensor.shape[-1] == 128
-                and self.k_layernorm.weight.dtype == tensor.dtype
-            )
+        if compressed_cache is not None and not can_fuse_qsa_compress_norm_store(
+            tensor, self.k_layernorm.weight, compressed_cache
+        ):
+            return False
         return bool(
-            tensor_eligible
-            and self.index_head_dim == 128
+            tensor.dtype == torch.bfloat16
+            and tensor.ndim == 3
+            and tensor.shape[-1] == self.index_head_dim == 128
+            and self.k_layernorm.weight.dtype == tensor.dtype
             and getattr(self.rotary_emb, "rotary_dim", None) == 64
             and getattr(self.rotary_emb, "is_neox_style", False)
             and (
@@ -298,14 +629,27 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> torch.Tensor:
         logger.info_once("QSA indexer is using fused RMSNorm + MRoPE.")
         cache = self.rotary_emb._match_cos_sin_cache_dtype(tensor)  # noqa: SLF001
+        direct_rotary = (
+            tensor.shape[0] >= 2
+            and cache.ndim == 2
+            and cache.shape[0] > 0
+            and cache.stride(-1) == 1
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.device == tensor.device
+        )
+        if direct_rotary:
+            cos_sin = cache
+        else:
+            safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
+            cos_sin = cache[safe_positions]
         return torch.ops.vllm.triton_qsa_rmsnorm_mrope(
             tensor=tensor,
             weight=norm.weight,
-            cos_sin=cache,
-            positions=positions,
+            cos_sin=cos_sin,
             eps=norm.variance_epsilon,
             mrope_section=list(self.rotary_emb.mrope_section) if positions.ndim == 2 else [],
             rope_dim=self.rotary_emb.rotary_dim,
+            **({"positions": positions} if direct_rotary else {}),
         )
 
     def normalize_compressed_keys(
@@ -342,6 +686,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
+        prepared_input: PreparedLinearInput | None = None,
+        main_key: torch.Tensor | None = None,
+        main_value: torch.Tensor | None = None,
+        main_key_cache: torch.Tensor | None = None,
+        main_value_cache: torch.Tensor | None = None,
+        main_slot_mapping: torch.Tensor | None = None,
+        main_source_row_map: torch.Tensor | None = None,
+        projected_index_query: torch.Tensor | None = None,
+        projected_index_key: torch.Tensor | None = None,
+        indexer_pcp_payload: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -365,26 +719,56 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         if not pcp_active:
             hidden_states = hidden_states[:num_tokens]
             positions = positions[..., :num_tokens]
-        query, token_k = self.project_qk(hidden_states, positions)
+            if prepared_input is not None:
+                prepared_input = qsa_dynamic_quant_prefix(prepared_input, num_tokens)
+        if projected_index_query is None or projected_index_key is None:
+            projection_input = hidden_states if prepared_input is None else prepared_input
+            query, token_k = self.project_qk(projection_input, positions)
+        else:
+            query, token_k = projected_index_query, projected_index_key
+            if not pcp_active:
+                # Fused projection can retain graph/DP padding even though the
+                # caller supplies a live-row selection buffer. Match the normal
+                # project_qk path's trimmed input contract without a device copy.
+                query = query[:num_tokens]
+                token_k = token_k[:num_tokens]
         self._update_and_compress(
             token_k,
             positions,
             raw_metadata,
             compressed_metadata,
+            pcp_payload=indexer_pcp_payload,
         )
 
         if self.skip_topk:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, None
-        return self._select(query[:num_tokens] if pcp_active else query, compressed_metadata, out), None
+        return (
+            self._select(
+                query[:num_tokens] if pcp_active else query,
+                compressed_metadata,
+                out,
+                main_key=main_key,
+                main_value=main_value,
+                main_key_cache=main_key_cache,
+                main_value_cache=main_value_cache,
+                main_slot_mapping=main_slot_mapping,
+                main_source_row_map=main_source_row_map,
+            ),
+            None,
+        )
 
     def project_qk(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | PreparedLinearInput,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         qk, _ = self.index_qk_proj(hidden_states)
+        return self.prepare_projected_qk(qk, positions)
+
+    def prepare_projected_qk(self, qk: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Normalize an Indexer projection, including slices of merged weights."""
         q_raw, token_k = qk.split(
             (
                 self.index_n_heads * self.index_head_dim,
@@ -393,9 +777,13 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             dim=-1,
         )
         q = q_raw.reshape(-1, self.index_n_heads, self.index_head_dim)
-        if not self._fused_norm_rope_eligible(q, positions):
-            return super().project_qk(hidden_states, positions)
-        q = self._fused_norm_rope(q, self.q_layernorm, positions)
+        if self._fused_norm_rope_eligible(q, positions):
+            q = self._fused_norm_rope(q, self.q_layernorm, positions)
+        else:
+            # Reuse the already projected tensor, including prepared INT8 input.
+            q = upstream_indexer.apply_qsa_rmsnorm(self.q_layernorm, q.reshape(-1, self.index_head_dim)).reshape_as(q)
+            q = upstream_indexer.apply_qsa_rope(self.rotary_emb, positions, q)
+            q = q.to(self.indexer_dtype)
         return q, token_k.reshape(-1, 1, self.index_head_dim)
 
     def _update_and_compress(
@@ -404,8 +792,12 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         positions: torch.Tensor,
         raw_metadata: QSAIndexerMetadataProtocol,
         compressed_metadata: QSAIndexerMetadataProtocol,
+        *,
+        pcp_payload: torch.Tensor | None = None,
     ) -> None:
         pcp_context = getattr(raw_metadata, "pcp_context", None)
+        source_row_map = None
+        packed_rows = None
         if pcp_context is not None:
             if TYPE_CHECKING:
                 raw_metadata = cast(_PCPQSAIndexerMetadata, raw_metadata)
@@ -413,104 +805,209 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             raw_metadata = raw_metadata.write_metadata
             compressed_metadata = compressed_metadata.write_metadata
             num_write_tokens = raw_metadata.num_actual_tokens
-            token_k = _gather_pcp_cache_rows(token_k, pcp_context, num_write_tokens)
-            if self.raw_key_cache.rope_position_cache is not None:
-                gathered_positions = _gather_pcp_cache_rows(positions.movedim(-1, 0), pcp_context, num_write_tokens)
+            allow_source_row_map = _allow_qsa_source_row_map(self.skip_topk)
+            if pcp_payload is not None:
+                gathered_payload, source_row_map = _gather_pcp_cache_rows_for_store(
+                    pcp_payload,
+                    pcp_context,
+                    num_write_tokens,
+                    allow_source_row_map=allow_source_row_map,
+                )
+                packed_rows = gathered_payload
+            else:
+                token_k, source_row_map = _gather_pcp_cache_rows_for_store(
+                    token_k,
+                    pcp_context,
+                    num_write_tokens,
+                    allow_source_row_map=allow_source_row_map,
+                )
+            if pcp_payload is None and self.raw_key_cache.rope_position_cache is not None:
+                gathered_positions, position_source_row_map = _gather_pcp_cache_rows_for_store(
+                    positions.movedim(-1, 0),
+                    pcp_context,
+                    num_write_tokens,
+                    allow_source_row_map=source_row_map is not None,
+                )
+                if source_row_map is not None and position_source_row_map is None:
+                    # Both raw tensors must use the same source-row layout.
+                    token_k = token_k.index_select(0, source_row_map)
+                    source_row_map = None
                 positions = gathered_positions.movedim(0, -1)
         num_tokens = raw_metadata.num_actual_tokens
         raw_key_cache = self.raw_key_cache.key_cache
         rope_position_cache = self.raw_key_cache.rope_position_cache
-        if rope_position_cache is None:
+        if packed_rows is not None:
+            raw_rows = packed_rows.view(torch.bfloat16).reshape(packed_rows.shape[0], 1, -1)
+            position_rows = packed_rows
+        elif rope_position_cache is None:
             position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(-1, 1, 3)
         else:
-            position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)[:num_tokens].to(
-                device=raw_key_cache.device
-            )
+            position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)
+            if source_row_map is None:
+                position_rows = position_rows[:num_tokens]
+            position_rows = position_rows.to(device=raw_key_cache.device)
+        if packed_rows is None:
+            raw_rows = token_k if source_row_map is not None else token_k[:num_tokens]
         compressed_cache = self.compressed_key_cache.kv_cache
+        compressed_slots = compressed_metadata.slot_mapping
         fp8_quantized = isinstance(compressed_cache, tuple) or compressed_cache.dtype == torch.uint8
-        if not fp8_quantized and self._fused_norm_rope_eligible(token_k, positions, compressed_cache):
-            rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(token_k)  # noqa: SLF001
-            qsa_compress_groups_with_ratio(
-                token_k[:num_tokens],
-                position_rows,
-                raw_key_cache,
-                raw_metadata.block_table,
-                raw_metadata.token_to_req,
-                raw_metadata.query_start_loc,
-                raw_metadata.logical_positions,
-                compressed_metadata.slot_mapping,
-                self.compress_ratio,
-                rope_position_cache,
+        int8_quantized = not fp8_quantized and compressed_cache.dtype == torch.int8
+        compression_args = (
+            raw_rows,
+            position_rows,
+            raw_key_cache,
+            raw_metadata.block_table,
+            raw_metadata.token_to_req,
+            raw_metadata.query_start_loc,
+            raw_metadata.logical_positions,
+            compressed_slots,
+            self.compress_ratio,
+            rope_position_cache,
+        )
+        fused = False
+        compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
+        if (
+            use_qsa_hotpath()
+            and not fp8_quantized
+            and not int8_quantized
+            and self.compress_ratio == 4
+            and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
+            # Packed PCP rows already carry canonical MRoPE positions.
+            and (packed_rows is not None or rope_position_cache is None or positions.ndim in (1, 2))
+        ):
+            norm = self.k_layernorm
+            rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            fused = try_qsa_compress_groups_norm_rope_store(
+                *compression_args,
+                norm.weight,
+                rotary_cache,
+                compressed_cache,
+                norm.variance_epsilon,
+                **({"packed_payload": packed_rows} if packed_rows is not None else {}),
+                **compression_kwargs,
+            )
+        if (
+            not fused
+            and not fp8_quantized
+            and packed_rows is None
+            and source_row_map is None
+            and self._fused_norm_rope_eligible(raw_rows, positions, compressed_cache)
+        ):
+            # Keep main's existing fusion when the optional cache extension is absent.
+            rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            qsa_compress_groups_with_ratio_fused(
+                *compression_args,
                 norm_weight=self.k_layernorm.weight,
                 rotary_cache=rotary_cache,
                 compressed_cache=compressed_cache,
                 norm_eps=self.k_layernorm.variance_epsilon,
             )
-        else:
-            result = qsa_compress_groups_with_ratio(
-                token_k[:num_tokens],
-                position_rows,
-                raw_key_cache,
-                raw_metadata.block_table,
-                raw_metadata.token_to_req,
-                raw_metadata.query_start_loc,
-                raw_metadata.logical_positions,
-                compressed_metadata.slot_mapping,
-                self.compress_ratio,
-                rope_position_cache,
-            )
-            assert result is not None
-            pooled, first_positions = result
-            normalized = self.normalize_compressed_keys(
-                pooled,
-                first_positions,
-            )
+            fused = True
+        if not fused:
+            if packed_rows is not None:
+                key_words = packed_rows[:, : self.index_head_dim // 2]
+                token_k = key_words.view(torch.bfloat16).reshape(-1, 1, self.index_head_dim)
+                positions = packed_rows[:, self.index_head_dim // 2 :].movedim(0, 1)
+                position_rows = qsa_indexer.canonical_qsa_rope_positions(positions).to(device=raw_key_cache.device)
+                raw_rows = token_k if source_row_map is not None else token_k[:num_tokens]
+                compression_args = (
+                    raw_rows,
+                    position_rows,
+                    raw_key_cache,
+                    raw_metadata.block_table,
+                    raw_metadata.token_to_req,
+                    raw_metadata.query_start_loc,
+                    raw_metadata.logical_positions,
+                    compressed_slots,
+                    self.compress_ratio,
+                    rope_position_cache,
+                )
+                packed_rows = None
+            pooled, first_positions = _compress_qsa_groups(*compression_args, **compression_kwargs)
+            normalized = self.normalize_compressed_keys(pooled, first_positions)
             if fp8_quantized:
                 keys, scales = indexer_cache_views(compressed_cache)
                 key_rows, scale_rows = quantize_indexer_rows(normalized)
-                _store_qsa_cache_rows(keys, compressed_metadata.slot_mapping, key_rows)
-                _store_qsa_cache_rows(scales.unsqueeze(-1), compressed_metadata.slot_mapping, scale_rows)
+                _store_qsa_cache_rows(keys, compressed_slots, key_rows)
+                _store_qsa_cache_rows(scales.unsqueeze(-1), compressed_slots, scale_rows)
+            elif int8_quantized:
+                store_qsa_c8_rows(compressed_cache, compressed_slots, normalized)
             else:
-                _store_qsa_cache_rows(compressed_cache, compressed_metadata.slot_mapping, normalized)
-        # Keep ring writes after the fused launch: other rows can still read
-        # the previous ring contents while producing compressed groups.
-        _store_qsa_cache_rows(raw_key_cache, raw_metadata.slot_mapping, token_k[:num_tokens])
-        if rope_position_cache is not None:
-            _store_qsa_cache_rows(
-                rope_position_cache,
-                raw_metadata.slot_mapping,
-                position_rows,
-            )
+                _store_qsa_cache_rows(compressed_cache, compressed_slots, normalized)
+        if use_qsa_hotpath() and rope_position_cache is not None:
+            if packed_rows is not None:
+                packed_store_args = (
+                    raw_key_cache,
+                    rope_position_cache,
+                    raw_metadata.slot_mapping,
+                    packed_rows,
+                )
+                if source_row_map is None:
+                    qsa_store_packed_key_position_rows_fused(*packed_store_args)
+                else:
+                    qsa_store_packed_key_position_rows_fused(*packed_store_args, source_row_map)
+            else:
+                raw_store_args = (
+                    raw_key_cache,
+                    rope_position_cache,
+                    raw_metadata.slot_mapping,
+                    raw_rows,
+                    position_rows,
+                )
+                if source_row_map is None:
+                    qsa_store_key_position_rows_fused(*raw_store_args)
+                else:
+                    qsa_store_key_position_rows_fused(*raw_store_args, source_row_map)
+        else:
+            raw_row_store_args = (raw_key_cache, raw_metadata.slot_mapping, raw_rows)
+            if source_row_map is None:
+                _store_qsa_cache_rows(*raw_row_store_args)
+            else:
+                _store_qsa_cache_rows(*raw_row_store_args, source_row_map)
+            if rope_position_cache is not None:
+                position_store_args = (rope_position_cache, raw_metadata.slot_mapping, position_rows)
+                if source_row_map is None:
+                    _store_qsa_cache_rows(*position_store_args)
+                else:
+                    _store_qsa_cache_rows(*position_store_args, source_row_map)
 
     def _select(
         self,
         query: torch.Tensor,
         metadata: QSAIndexerMetadataProtocol,
         out: torch.Tensor | None,
+        *,
+        main_key: torch.Tensor | None = None,
+        main_value: torch.Tensor | None = None,
+        main_key_cache: torch.Tensor | None = None,
+        main_value_cache: torch.Tensor | None = None,
+        main_slot_mapping: torch.Tensor | None = None,
+        main_source_row_map: torch.Tensor | None = None,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
-        if indexer_format is None:
-            selected = qsa_select_paged_tokens_lightning_v2(
-                query,
-                keys,
-                metadata,
-                self.token_topk,
-                self.compress_ratio,
-                out,
+        kwargs = {} if indexer_format is None else {"indexer_format": indexer_format}
+        main_store_args = (main_key, main_value, main_key_cache, main_value_cache, main_slot_mapping)
+        if use_qsa_hotpath() and all(arg is not None for arg in main_store_args):
+            kwargs.update(
+                main_key=main_key,
+                main_value=main_value,
+                main_key_cache=main_key_cache,
+                main_value_cache=main_value_cache,
+                main_slot_mapping=main_slot_mapping,
+                main_source_row_map=main_source_row_map,
             )
-        else:
-            selected = qsa_select_paged_tokens_lightning_v2(
-                query,
-                keys,
-                metadata,
-                self.token_topk,
-                self.compress_ratio,
-                out,
-                indexer_format=indexer_format,
-            )
+        selected = qsa_select_paged_tokens_lightning_v2(
+            query, keys, metadata, self.token_topk, self.compress_ratio, out, **kwargs
+        )
         if isinstance(keys, tuple) or keys.dtype == torch.uint8:
             logger.info_once("QSA QuantLightningIndexerV2 executed: FP8 E4M3, per-token FP32 scale, mode 1.")
+        else:
+            logger.info_once(
+                "QSA is using native request-batched LightningIndexerV2 through the CANN Torch interface "
+                "(page_size=%d).",
+                keys.shape[1],
+            )
         return selected
 
 
@@ -583,10 +1080,15 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value: torch.Tensor,
         kv_cache: QSAKVCache,
         slot_mapping: torch.Tensor,
+        *,
+        source_row_map: torch.Tensor | None = None,
     ) -> None:
         key_cache, value_cache = kv_cache[:2]
         kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
+            if source_row_map is not None:
+                key = key.index_select(0, source_row_map)
+                value = value.index_select(0, source_row_map)
             key, key_scale = torch_npu.npu_dynamic_mx_quant(key.contiguous(), dst_type=torch.float8_e4m3fn)
             value = torch_npu.npu_quantize(
                 value.flatten(1), layer.v_cache_scale_reciprocal, None, torch.float8_e4m3fn, -1, False
@@ -594,9 +1096,21 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             key_scale = key_scale.view(torch.uint8).flatten(-2)
             store_qsa_mxfp8_kv(key, value, key_scale, key_cache, value_cache, kv_cache[2], slot_mapping)
             return
+        if kv_format is QSAKVCacheFormat.INT8_C8:
+            if len(kv_cache) != 3:
+                raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
+            store_qsa_c8_kv_rows(key_cache, value_cache, kv_cache[2], slot_mapping, key, value, layer.fa_v.scale)
+            return
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
-        _store_qsa_cache_rows(key_cache, slot_mapping, key, is_hnd=is_hnd)
-        _store_qsa_cache_rows(value_cache, slot_mapping, value, is_hnd=is_hnd)
+        store_kwargs = {"is_hnd": True} if is_hnd else {}
+        key_store_args = (key_cache, slot_mapping, key)
+        value_store_args = (value_cache, slot_mapping, value)
+        if source_row_map is None:
+            _store_qsa_cache_rows(*key_store_args, **store_kwargs)
+            _store_qsa_cache_rows(*value_store_args, **store_kwargs)
+        else:
+            _store_qsa_cache_rows(*key_store_args, source_row_map, **store_kwargs)
+            _store_qsa_cache_rows(*value_store_args, source_row_map, **store_kwargs)
 
     def forward(  # type: ignore[misc]
         self,
@@ -641,30 +1155,36 @@ class AscendQSAImpl(AttentionImplBase[Any]):
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
+        request_plan = getattr(attn_metadata, "qsa_request_plan", None)
+        if request_plan is not None and getattr(request_plan, "covered_rows", -1) != num_tokens:
+            output.zero_()
+        elif output.shape[0] > num_tokens:
+            output[num_tokens:].zero_()
         if num_tokens == 0:
+            output.zero_()
             return output
         compact_indices = _compact_qsa_indices(layer, num_tokens)
         key_cache, value_cache = kv_cache[:2]
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
-        request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
 
         if request_plan is not None:
             table = attn_metadata.block_table
-            if kv_format is QSAKVCacheFormat.MXFP8_C8:
+            if kv_format in (QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8):
                 if current_kv is None:
                     raise ValueError("C8 Union prefill requires current K/V")
                 layout = _prepare_step_union_layout(
                     attn_metadata, kv_cache[0].shape[0], compact_indices, logical_positions, seq_lens, token_to_req
                 )
                 table, request_plan = layout.block_table, layout.request_plan
+                v_scale = layer.fa_v.scale if kv_format is QSAKVCacheFormat.INT8_C8 else None
                 key_cache, value_cache = materialize_prepared_pages(
                     kv_cache,
                     current_kv,
                     layout.pages,
                     layout.current_destinations,
+                    v_scale=v_scale,
                     restore_indices=layout.restore_indices,
                 )
                 logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
@@ -681,12 +1201,33 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 request_plan,
             )
 
+        if kv_format is QSAKVCacheFormat.INT8_C8:
+            if len(kv_cache) != 3:
+                raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
+            return qsa_int8_c8_attention(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req[:num_tokens],
+                logical_positions[:num_tokens],
+                seq_lens,
+                output[:num_tokens],
+                layer.fa_v.scale,
+                layer.c8_p_scale,
+                key_scales=kv_cache[2],
+                prefill_kv_length=getattr(attn_metadata, "c8_prefill_kv_length", None),
+                layer=layer,
+                attn_metadata=attn_metadata,
+            )
         scales: dict[str, torch.Tensor] = {}
         query = query[:num_tokens]
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
             # Idle ranks need the downstream MoE collectives, but consume no
             # attention result. Never specialize a reusable graph to dummy data.
             if getattr(attn_metadata, "qsa_idle_eager", False):
+                output.zero_()
                 return output
             query, q_scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
             scales = dict(
@@ -745,17 +1286,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             logger.info_once("MTP QSA executed ordinary GBSA with MXFP8 KV, mode 6.")
         return result
 
-    @staticmethod
-    def update_graph_params(
-        update_stream,
-        forward_context,
-        num_tokens,
-        vllm_config,
-        speculative_config=None,
-        draft_attn_metadatas=None,
-    ):
-        """QSA replay parameters live in persistent buffers; nothing to rebind."""
-
 
 _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
 
@@ -771,6 +1301,8 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
+    supports_idle_dp_metadata = True
+
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
 
@@ -778,7 +1310,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
     def uses_c8_cache(self) -> bool:
-        return isinstance(self.kv_cache_spec, QSAMXFP8Spec)
+        return isinstance(self.kv_cache_spec, (QSAMXFP8Spec, QSAInt8C8Spec))
 
     def uses_prefill_union(self) -> bool:
         if not self.uses_c8_cache():
@@ -796,13 +1328,17 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         """Prepare shared QSA inputs after all cache metadata has been built."""
         from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
 
+        try:
+            lengths_ops = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton")
+        except ModuleNotFoundError as exc:
+            if exc.name != "vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton":
+                raise
+            lengths_ops = None
+
         if not layer_names:
             return
         main_metadata = attn_metadata.get(layer_names[0])
         if main_metadata is None:
-            return
-        request_plan = getattr(main_metadata, "qsa_request_plan", None)
-        if request_plan is None:
             return
         layer = self.vllm_config.compilation_config.static_forward_context.get(layer_names[0])
         if not hasattr(layer, "indexer"):
@@ -812,6 +1348,73 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             return
         if id(main_metadata) in prepared_metadata_ids:
             return
+        device = compressed_metadata.seq_lens.device
+        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        max_requests = max(
+            self.vllm_config.scheduler_config.max_num_seqs,
+            compressed_metadata.seq_lens.shape[0],
+        )
+        index_heads = int(layer.indexer.index_n_heads)
+        signature = (device, max_requests, max_tokens, index_heads)
+        buffer_cache = getattr(self, "_qsa_step_buffers", None)
+        if buffer_cache is None:
+            buffer_cache = {}
+            self._qsa_step_buffers = buffer_cache
+        buffers = buffer_cache.get(signature)
+        if buffers is None:
+            score_weight = math.ldexp(
+                round(math.ldexp(1.0 / math.sqrt(int(layer.indexer.index_head_dim)), 11)),
+                -11,
+            )
+            buffers = {
+                "compressed_lengths": torch.empty(max_requests, dtype=torch.int32, device=device),
+                "residual_lengths": torch.empty(max_requests, dtype=torch.int32, device=device),
+                "cu_seqlens_q": torch.empty(max_requests + 1, dtype=torch.int32, device=device),
+                "score_weights": torch.full(
+                    (max_tokens, index_heads),
+                    score_weight,
+                    dtype=torch.float32,
+                    device=device,
+                ),
+            }
+            buffer_cache[signature] = buffers
+
+        requests = compressed_metadata.seq_lens.shape[0]
+        prepare_lengths = getattr(lengths_ops, "prepare_qsa_lengths", None)
+        if prepare_lengths is not None and device.type == "npu":
+            prepare_lengths(
+                compressed_metadata.seq_lens,
+                compressed_metadata.query_start_loc,
+                buffers["compressed_lengths"],
+                buffers["residual_lengths"],
+                buffers["cu_seqlens_q"],
+                requests,
+                rows,
+                int(layer.indexer.compress_ratio),
+            )
+        else:
+            # Metadata is prepared before graph replay. Keep persistent buffers
+            # and the same integer semantics when the optional fused op is absent.
+            lengths = compressed_metadata.seq_lens[:requests]
+            ratio = int(layer.indexer.compress_ratio)
+            torch.div(lengths, ratio, rounding_mode="floor", out=buffers["compressed_lengths"][:requests])
+            torch.remainder(lengths, ratio, out=buffers["residual_lengths"][:requests])
+            torch.clamp(
+                compressed_metadata.query_start_loc[: requests + 1],
+                max=rows,
+                out=buffers["cu_seqlens_q"][: requests + 1],
+            )
+        compressed_metadata.qsa_num_live_tokens = rows
+        compressed_metadata.qsa_compressed_lengths = buffers["compressed_lengths"]
+        compressed_metadata.qsa_residual_lengths = buffers["residual_lengths"]
+        compressed_metadata.qsa_cu_seqlens_q = buffers["cu_seqlens_q"]
+        compressed_metadata.qsa_score_weights = buffers["score_weights"]
+
+        request_plan = getattr(main_metadata, "qsa_request_plan", None)
+        if request_plan is None:
+            prepared_metadata_ids.add(id(main_metadata))
+            return
+
         main_metadata.qsa_request_plan = prepare_qsa_union_batches(
             request_plan,
             compressed_metadata.seq_lens,
@@ -854,6 +1457,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         fast_build: bool = False,
         *,
         for_capture: bool = False,
+        is_runtime_idle_dp: bool = False,
     ):
         full_graph_mode = _qsa_full_graph_replay.get()
         pcp_context = getattr(common_attn_metadata, "pcp_context", None)
@@ -886,15 +1490,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         # The HiSparse target uses its own builder. Its dense MTP layers use standard GBSA.
         if for_capture or full_pcp_graph or self.vllm_config.attention_config.hisparse_config is not None:
             return metadata
-        from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
-
-        # MRV2 scopes ring-state suppression to execute_dummy_batch on idle DP ranks.
-        metadata.qsa_idle_eager = ring_state_update_skipped() and not full_graph_mode
+        # Runtime idle DP eager steps carry the runner-owned lifecycle marker.
+        metadata.qsa_idle_eager = is_runtime_idle_dp and not full_graph_mode
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
         is_c8 = self.uses_c8_cache()
-        if any(phases.tolist()) and (not is_c8 or self.uses_prefill_union()):
+        has_prefill = any(phases.tolist())
+        if has_prefill and (not is_c8 or self.uses_prefill_union()):
             metadata.qsa_request_plan = build_qsa_request_plan(
                 common_attn_metadata.query_start_loc_cpu,
                 common_attn_metadata.num_actual_tokens,
@@ -938,22 +1541,39 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     metadata.qsa_single_seq_len_bound = total_bound
                 if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
                     metadata.qsa_dense_page_layouts = {}
-        # A packed query segment is the causal suffix of its request. Graph
-        # padding, PCP sharding, and single-token draft loops must not freeze a
-        # temporary int64 `query_start_loc` tensor.
-        elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
-            n = common_attn_metadata.num_reqs
-            starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
+        else:
+            if has_prefill and isinstance(self.kv_cache_spec, QSAInt8C8Spec) and metadata.block_table.shape[0] == 1:
+                single_plan = build_qsa_request_plan(
+                    common_attn_metadata.query_start_loc_cpu,
+                    common_attn_metadata.num_actual_tokens,
+                    phases,
+                )
+                metadata.c8_prefill_kv_length = int8_c8_prefill_kv_length(
+                    single_plan,
+                    common_attn_metadata.num_actual_tokens,
+                    getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None),
+                )
+            # A packed query segment is the causal suffix of its request. Graph
+            # padding, PCP sharding, and single-token draft loops must not freeze a
+            # temporary int64 `query_start_loc` tensor.
             if (
-                # With nonempty segments, extra tokens imply at least one multi-query request.
-                0 < n < metadata.num_actual_tokens
-                and n == metadata.block_table.shape[0]
-                and len(starts) == n + 1
-                and starts[0] == 0
-                and starts[-1] == metadata.num_actual_tokens
-                and all(end > start for start, end in zip(starts, starts[1:]))
+                getattr(metadata, "c8_prefill_kv_length", None) is None
+                and not full_graph_mode
+                and pcp_context is None
+                and getattr(common_attn_metadata, "graph_pad_size", -1) < 0
             ):
-                metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
+                n = common_attn_metadata.num_reqs
+                starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
+                if (
+                    # With nonempty segments, extra tokens imply at least one multi-query request.
+                    0 < n < metadata.num_actual_tokens
+                    and n == metadata.block_table.shape[0]
+                    and len(starts) == n + 1
+                    and starts[0] == 0
+                    and starts[-1] == metadata.num_actual_tokens
+                    and all(end > start for start, end in zip(starts, starts[1:]))
+                ):
+                    metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata):
@@ -993,7 +1613,23 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         if isinstance(spec, QSAMXFP8Spec):
             return spec
-        slot_bytes = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        if (
+            spec.block_size == 1
+            and not isinstance(spec, QSAInt8C8Spec)
+            and spec.head_size % INT8_C8_SCALE_BYTES == 0
+            and (vllm_config := get_current_vllm_config_or_none()) is not None
+            and getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", "auto") == "auto"
+            and uses_qsa_int8_c8_target_layers(getattr(vllm_config, "quant_config", None))
+        ):
+            return QSAInt8C8Spec(
+                block_size=1,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=spec.head_size,
+                head_size_v=spec.head_size_v,
+                dtype=torch.int8,
+            )
+        storage_head_size = spec.storage_head_size if isinstance(spec, QSAInt8C8Spec) else spec.head_size
+        slot_bytes = spec.num_kv_heads * storage_head_size * get_dtype_size(spec.dtype)
         if spec.num_head_slots == 2 and spec.state_content_bytes == slot_bytes:
             return spec
         return replace(
@@ -1050,6 +1686,18 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         return super().get_attn_backend()
 
 
+def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec) -> AttentionSpec:
+    """Delegate 1-token hybrid block-size probing to AscendQSABackend without altering MLA indexer specs."""
+    if (
+        isinstance(spec, AttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+        and spec.block_size == 1
+        and spec.head_size_v == spec.head_size
+    ):
+        return AscendQSABackend.customize_spec(spec)
+    return spec
+
+
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
 upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
@@ -1057,6 +1705,7 @@ upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
+QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
 qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
@@ -1147,6 +1796,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the unified Ascend C8 implementation."""
 
     hisparse_cache: "HiSparseCacheHandle | None" = None
+    qkv_proj: nn.Module
 
     def __init__(
         self,
@@ -1159,16 +1809,32 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         prefix: str = "",
         **kwargs: Any,
     ) -> None:
+        self.fuse_indexer_projection = False
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
-        kv_format = resolve_qsa_kv_cache_format(quant_config, prefix, effective_cache_dtype=effective_cache_dtype)
-        indexer_format = resolve_qsa_indexer_format(quant_config, prefix, main_format=kv_format)
+        kv_format = resolve_qsa_kv_cache_format(
+            quant_config,
+            prefix,
+            effective_cache_dtype=effective_cache_dtype,
+            cache_config=vllm_config.cache_config,
+        )
+        indexer_format = resolve_qsa_indexer_format(
+            quant_config,
+            prefix,
+            main_format=kv_format,
+            cache_config=vllm_config.cache_config,
+        )
         validate_qsa_format_hardware_support(kv_format, indexer_format)
 
         use_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
+        use_int8_c8 = kv_format is QSAKVCacheFormat.INT8_C8
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         hisparse = is_qsa_hisparse_enabled(vllm_config)
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
+        if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
+            raise NotImplementedError("QSA HiSparse requires BF16 KV and does not support INT8 C8")
+        if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
+            raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
         construction_config = copy(vllm_config) if use_mxfp8 or use_pcp else vllm_config
         if use_pcp:
@@ -1221,6 +1887,25 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
             scale.weight_loader = _quant_weight_loader
             self.attn.register_parameter("v_cache_scale", scale)
+        elif use_int8_c8:
+            if self.head_dim % INT8_C8_SCALE_BYTES or self.kv_cache_dtype != "auto":
+                raise ValueError("Native QSA INT8 C8 requires aligned heads and --kv-cache-dtype auto")
+            self.kv_cache_torch_dtype = torch.int8
+            self.fa_v = QSAStaticInt8VParameters(
+                self.total_num_kv_heads,
+                self.head_dim,
+                get_tensor_model_parallel_world_size(),
+                get_tensor_model_parallel_rank(),
+            )
+            self.register_buffer(
+                "c8_p_scale",
+                torch.full((1,), C8_PROBABILITY_QUANT_SCALE, dtype=torch.float32),
+                persistent=False,
+            )
+            # Upstream's fused QSA prepare writes unquantized K/V cache rows directly
+            # and cannot emit dynamic INT8 K + FP32 K scales + static INT8 V.
+            # TODO(qwen4_exp): re-enable once the fused QSA prepare path supports INT8 C8 stores.
+            self.use_fused_qsa_prepare = False
 
         if use_pcp:
             self.indexer.configure_pcp_cache_backends(vllm_config)
@@ -1229,11 +1914,82 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
             init_qsa_hisparse(self, vllm_config)
 
+        if (
+            not hisparse
+            and kv_format is QSAKVCacheFormat.BF16
+            and indexer_format is QSAIndexerFormat.BF16
+            and use_qsa_hotpath()
+            and self.attn_output_gate
+            and vllm_config.lora_config is None
+            and (
+                can_fuse_qsa_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+                or can_fuse_qsa_mxfp8_qkv_indexer_projection(self.qkv_proj, self.indexer.index_qk_proj)
+            )
+        ):
+            self.index_qk_size = self.indexer.index_qk_proj.output_size
+            self.main_qkv_size = 2 * self.q_size + 2 * self.kv_size
+            self.qkv_proj = AscendQwen4ExpQSAQKVIndexerLinear(self.qkv_proj, self.index_qk_size)
+            del self.indexer.index_qk_proj
+            self.fuse_indexer_projection = True
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        mapper = None
+        if self.fuse_indexer_projection:
+            mapper = WeightsMapper(orig_to_new_stacked={"indexer.index_qk_proj.": ("qkv_proj.", 3)})
+        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
+
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            layer_kv_format(self) is not QSAKVCacheFormat.BF16
+            or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
+        ):
+            return super().forward(positions, hidden_states)
+        projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
+            self.qkv_proj, self.indexer.index_qk_proj
+        )
+        if not self.fuse_indexer_projection and (
+            self.hisparse_cache is not None
+            or not self.attn_output_gate
+            or not use_qsa_hotpath()
+            or hidden_states.device.type != "npu"
+            or not can_share_qsa_quant_input(hidden_states)
+            or not projection_eligible
+        ):
+            return super().forward(positions, hidden_states)
+
+        rows = hidden_states.shape[0]
+        output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
+        gate = torch.empty_like(output)
+        layer_name = _encode_layer_name(self.layer_name)
+        if current_platform.opaque_attention_op():
+            torch.ops.vllm.ascend_qsa_shared_dynamic_quant(hidden_states, positions, output, gate, layer_name)
+        else:
+            _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
+        flat_output = output.view(rows, -1)
+        if use_qsa_hotpath():
+            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
+                flat_output,
+                gate.view(rows, -1),
+                # Shape is available during Dynamo tracing. Reading runtime
+                # attention metadata here folds its profiling value (zero)
+                # into the compiled graph and clears every decoded QSA row.
+                # _dispatch_qsa already initializes graph-padding output, and
+                # the projection writes the gate for every physical row.
+                rows,
+            )
+            gated = flat_output
+        else:
+            gated = flat_output * torch.sigmoid(gate.view(rows, -1))
+        result, _ = self.o_proj(gated)
+        return result
+
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
         kv_format = layer_kv_format(self)
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
             self._refresh_mxfp_v_scale(kv_resident=False)
+        elif kv_format is QSAKVCacheFormat.INT8_C8:
+            self.fa_v.process_weights_after_loading()
 
     def _refresh_mxfp_v_scale(self, kv_resident: bool) -> None:
         scale = self.attn.v_cache_scale
@@ -1268,6 +2024,16 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 num_head_slots=2,
                 state_content_bytes=self.num_kv_heads * (self.head_dim + self.head_dim // 32),
             )
+        if kv_format is QSAKVCacheFormat.INT8_C8:
+            return QSAInt8C8Spec(
+                block_size=vllm_config.cache_config.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                head_size_v=self.head_dim,
+                dtype=torch.int8,
+                num_head_slots=2,
+                state_content_bytes=self.num_kv_heads * (self.head_dim + INT8_C8_SCALE_BYTES),
+            )
         get_spec = getattr(super(), "get_kv_cache_spec", None)
         if get_spec is not None:
             return get_spec(vllm_config)
@@ -1284,17 +2050,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         qkv: torch.Tensor,
         positions: torch.Tensor,
     ) -> bool:
-        section = getattr(self.rotary_emb, "mrope_section", None)
         return bool(
             self.attn_output_gate
-            and qkv.is_contiguous()
             and qkv.dtype == torch.bfloat16
             and qkv.ndim == 2
+            and qkv.is_contiguous()
             and qkv.shape[1] == 2 * self.q_size + 2 * self.kv_size
             and self.num_heads > 0
             and self.num_kv_heads > 0
             and self.head_dim == 256
-            and getattr(self.rotary_emb, "rotary_dim", None) == 64
+            and self._fused_prepare_rope_eligible(positions)
+        )
+
+    def _fused_prepare_rope_eligible(self, positions: torch.Tensor) -> bool:
+        """Match the interleaved MRoPE layout used by fused QSA preparation."""
+        section = getattr(self.rotary_emb, "mrope_section", None)
+        return bool(
+            getattr(self.rotary_emb, "rotary_dim", None) == 64
             and getattr(self.rotary_emb, "is_neox_style", False)
             and getattr(self.rotary_emb, "mrope_interleaved", False)
             and section is not None
@@ -1307,19 +2079,29 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self,
         qkv: torch.Tensor,
         positions: torch.Tensor,
+        gate_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        if getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp."):
-            return super()._project_qkv_gate(qkv, positions)
-        if not self._main_fused_norm_rope_eligible(qkv, positions):
-            return super()._project_qkv_gate(qkv, positions)
+        # MTP FULL graph reuses the temporary rotary-cache workspace, so keep
+        # the graph-safe decomposition for the draft layer.
+        if (
+            getattr(self, "is_mtp_qsa", False)
+            or self.layer_name.startswith("mtp.")
+            or not self._main_fused_norm_rope_eligible(qkv, positions)
+        ):
+            result = super()._project_qkv_gate(qkv, positions)
+            if gate_out is None:
+                return result
+            q, k, v, projected_gate = result
+            if projected_gate is not None:
+                gate_out.copy_(projected_gate.view_as(gate_out))
+                projected_gate = gate_out.view(projected_gate.shape)
+            return q, k, v, projected_gate
 
         cache = self.rotary_emb._match_cos_sin_cache_dtype(qkv)  # noqa: SLF001
-        return torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+        op_kwargs = dict(
             qkv=qkv,
             q_weight=self.q_norm.weight,
             k_weight=self.k_norm.weight,
-            cos_sin=cache,
-            positions=positions,
             num_q_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
@@ -1327,7 +2109,57 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             mrope_section=list(self.rotary_emb.mrope_section),
             is_interleaved=self.rotary_emb.mrope_interleaved,
             rope_dim=self.rotary_emb.rotary_dim,
-            has_gate=True,
+            weight_offset=1.0,
+        )
+        if gate_out is None or not use_qsa_hotpath():
+            result = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+                **op_kwargs,
+                cos_sin=cache,
+                positions=positions,
+                has_gate=True,
+            )
+            if gate_out is None:
+                return result
+            q, k, v, projected_gate = result
+            assert projected_gate is not None
+            gate_out.copy_(projected_gate.view_as(gate_out))
+            return q, k, v, gate_out.view(qkv.shape[0], -1)
+        flat_gate = gate_out.view(qkv.shape[0], -1)
+        q, k, v = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope_with_gate_out(
+            **op_kwargs,
+            cos_sin=cache,
+            positions=positions,
+            gate_output=flat_gate,
+        )
+        return q, k, v, flat_gate
+
+    def _project_qkv_indexer_gate(
+        self,
+        projection: torch.Tensor,
+        positions: torch.Tensor,
+        gate_out: torch.Tensor,
+        index_projection: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Prepare main QKV and Indexer QK, preserving packed PCP outputs."""
+        cache = self.rotary_emb._match_cos_sin_cache_dtype(projection)  # noqa: SLF001
+        return torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
+            projection=projection,
+            q_weight=self.q_norm.weight,
+            k_weight=self.k_norm.weight,
+            index_q_weight=self.indexer.q_layernorm.weight,
+            cos_sin=cache,
+            positions=positions,
+            gate_output=gate_out.view(projection.shape[0], -1),
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_size=self.head_dim,
+            index_num_q_heads=self.indexer.index_n_heads,
+            index_head_size=self.indexer.index_head_dim,
+            eps=self.q_norm.variance_epsilon,
+            index_eps=self.indexer.q_layernorm.variance_epsilon,
+            mrope_section=list(self.rotary_emb.mrope_section),
+            rope_dim=self.rotary_emb.rotary_dim,
+            index_projection=index_projection,
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
@@ -1362,6 +2194,28 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
         return replace(config, spec=spec)
 
+    @staticmethod
+    def _can_fuse_main_kv_store(
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        num_tokens: int,
+        skip_topk: bool,
+    ) -> bool:
+        """Select joint LIv2/KV storage for supported execution and layouts.
+
+        QKV preparation, cache allocation and attention metadata establish the
+        paired shapes, devices, dtypes and row counts before this dispatch.
+        """
+        if not use_qsa_hotpath() or skip_topk or num_tokens == 0:
+            return False
+        # Flatten local KV heads only when their inner storage is dense. Outer
+        # row strides remain supported by the pack/store kernel; no copy needed.
+        if key.ndim == 3 and any(t.stride(2) != 1 or t.stride(1) != t.shape[2] for t in (key, value)):
+            return False
+        row_width = key.shape[-1] if key.ndim == 2 else key.shape[1] * key.shape[2]
+        return key_cache.ndim == 4 and key_cache.shape[2] == 1 and key_cache.shape[3] == row_width
+
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -1372,6 +2226,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         output: torch.Tensor,
         qkv: torch.Tensor | None = None,
         gate: torch.Tensor | None = None,
+        prepared_input: PreparedLinearInput | None = None,
+        fused_projection: torch.Tensor | None = None,
+        index_projection: torch.Tensor | None = None,
+        projected_index_query: torch.Tensor | None = None,
+        projected_index_key: torch.Tensor | None = None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -1393,43 +2252,108 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
 
-        if qkv is not None:
-            q, k, v, projected_gate = self._project_qkv_gate(qkv, positions)
+        # Newer vLLM revisions call the owner with the packed projection when
+        # ``use_fused_qsa_prepare`` is enabled. The upstream indexer consumes
+        # that projection itself; Ascend materializes Q/K/V and gate through
+        # the inherited projection before its separate indexer preparation
+        # and the existing cache/update transaction.
+        indexer_pcp_payload = None
+        main_kv_payload = None
+        if (fused_projection is not None or qkv is not None) and gate is None:
+            raise RuntimeError("Fused QSA preparation requires an output gate")
+        if fused_projection is not None:
+            q, main_kv_payload, projected_index_query, projected_index_key, indexer_pcp_payload = (
+                self._project_qkv_indexer_gate(fused_projection, positions, gate, index_projection)
+            )
+            query = q.view(-1, self.num_heads, self.head_dim)
+            key = main_kv_payload[:, 0].view(-1, self.num_kv_heads, self.head_dim)
+            value = main_kv_payload[:, 1].view(-1, self.num_kv_heads, self.head_dim)
+        elif qkv is not None:
+            q, k, v, projected_gate = self._project_qkv_gate(qkv, positions, gate_out=gate)
             query = q.view(-1, self.num_heads, self.head_dim)
             key = k.view(-1, self.num_kv_heads, self.head_dim)
             value = v.view(-1, self.num_kv_heads, self.head_dim)
-            if gate is None or projected_gate is None:
+            if projected_gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
-            gate.copy_(projected_gate.view_as(gate))
 
+        if query is None or key is None or value is None:
+            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+        pcp_context = getattr(side_metadata, "pcp_context", None)
+        if hisparse:
+            main_key_cache = main_value_cache = None
+        else:
+            main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache[:2])
+        write_key, write_value = key, value
+        source_row_map = None
+        if pcp_context is not None:
+            local_main_kv = main_kv_payload
+            if local_main_kv is None:
+                local_main_kv = torch.stack((key, value), dim=1)
+            gathered_main_kv, source_row_map = _gather_pcp_cache_rows_for_store(
+                local_main_kv,
+                pcp_context,
+                main_metadata.slot_mapping.shape[0],
+                allow_source_row_map=(
+                    layer_kv_format(self) is QSAKVCacheFormat.BF16 and _allow_qsa_source_row_map(self.indexer.skip_topk)
+                ),
+            )
+            write_key, write_value = gathered_main_kv.unbind(dim=1)
+        can_fuse_main_store = (
+            not hisparse
+            and layer_kv_format(self) is QSAKVCacheFormat.BF16
+            and self._can_fuse_main_kv_store(
+                write_key,
+                write_value,
+                main_key_cache,
+                num_tokens,
+                self.indexer.skip_topk,
+            )
+        )
+        if can_fuse_main_store and write_key.ndim == 3:
+            write_key = write_key.flatten(1)
+            write_value = write_value.flatten(1)
+        fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
+        fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
+
+        # Main's indexer returns (selection, prepared main outputs).  On the
+        # supported non-PCP layout, its LIv2 pack launch also stores main K/V.
         selected = self.indexer(
             hidden_states,
             positions,
             self.topk_indices_buffer[:num_tokens],
             attn=self,  # type: ignore[call-arg]
+            prepared_input=prepared_input,
+            main_key=write_key if can_fuse_main_store else None,
+            main_value=write_value if can_fuse_main_store else None,
+            main_key_cache=fused_key_cache if can_fuse_main_store else None,
+            main_value_cache=fused_value_cache if can_fuse_main_store else None,
+            main_slot_mapping=main_metadata.slot_mapping if can_fuse_main_store else None,
+            main_source_row_map=source_row_map if can_fuse_main_store else None,
+            projected_index_query=projected_index_query,
+            projected_index_key=projected_index_key,
+            indexer_pcp_payload=indexer_pcp_payload,
         )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
-        if query is None or key is None or value is None:
-            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
         if hisparse:
             from .hisparse import run_qsa_hisparse
 
             run_qsa_hisparse(self, main_metadata, side_metadata, selected, query, key, value, output)
             return
-        pcp_context = getattr(side_metadata, "pcp_context", None)
-        write_key, write_value = key, value
-        if pcp_context is not None:
-            write_key, write_value = _gather_pcp_cache_rows(
-                torch.stack((key, value), dim=1), pcp_context, main_metadata.slot_mapping.shape[0]
-            ).unbind(dim=1)
-        self.impl.do_kv_cache_update(
-            self,
-            write_key,
-            write_value,
-            self.kv_cache,
-            main_metadata.slot_mapping,
-        )
+        if not can_fuse_main_store:
+            cache_update_args = (
+                self,
+                write_key,
+                write_value,
+                self.kv_cache,
+                main_metadata.slot_mapping,
+            )
+            if source_row_map is None:
+                self.impl.do_kv_cache_update(*cache_update_args)
+            else:
+                self.impl.do_kv_cache_update(*cache_update_args, source_row_map=source_row_map)
+        # `impl` is the class patched onto the upstream module, so its method
+        # name and signature follow the tree's upstream ABI.
         impl: Any = self.impl
         with attention_transfer_window():
             impl.forward(
@@ -1444,6 +2368,101 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 current_kv=(write_key, write_value),
             )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+
+
+def _qsa_shared_dynamic_quant_with_output(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    # The activation and its scales live only within this opaque transaction.
+    # The main and Indexer QBMM use the caller stream and their original weights.
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    if layer.fuse_indexer_projection:
+        fused_projection, _ = layer.qkv_proj(hidden_states)
+        if (
+            can_share_qsa_quant_input(hidden_states)
+            and fused_projection.dtype == torch.bfloat16
+            and fused_projection.is_contiguous()
+            and not getattr(layer, "is_mtp_qsa", False)
+            and layer._fused_prepare_rope_eligible(positions)
+        ):
+            layer._run_qsa(
+                hidden_states, positions, None, None, None, output, gate=gate, fused_projection=fused_projection
+            )
+        else:
+            # Merged weights cannot fall back to upstream's original QKV layout.
+            qkv, index_qk = fused_projection.split((layer.main_qkv_size, layer.index_qk_size), dim=-1)
+            index_query, index_key = layer.indexer.prepare_projected_qk(index_qk, positions)
+            layer._run_qsa(
+                hidden_states,
+                positions,
+                None,
+                None,
+                None,
+                output,
+                qkv=qkv,
+                gate=gate,
+                projected_index_query=index_query,
+                projected_index_key=index_key,
+            )
+        return
+    prepared = prepare_qsa_dynamic_quant(layer.qkv_proj, hidden_states)
+    qkv, _ = layer.qkv_proj(prepared)
+    if (
+        layer.use_fused_qsa_prepare
+        and can_fuse_qsa_separate_projection_prepare(layer.qkv_proj, layer.indexer.index_qk_proj)
+        # Eager MTP uses the same BF16 projection contract. During capture,
+        # retain its established rotary-workspace fallback until the complete
+        # MTP graph/cache lifetime is independently validated.
+        and (not layer.layer_name.startswith("mtp.") or not torch.npu.is_current_stream_capturing())
+        and layer._main_fused_norm_rope_eligible(qkv, positions)
+    ):
+        index_projection, _ = layer.indexer.index_qk_proj(prepared)
+        layer._run_qsa(
+            hidden_states,
+            positions,
+            None,
+            None,
+            None,
+            output,
+            gate=gate,
+            fused_projection=qkv,
+            index_projection=index_projection,
+        )
+        return
+    if layer.use_fused_qsa_prepare:
+        layer._run_qsa(hidden_states, positions, None, None, None, output, qkv=qkv, gate=gate, prepared_input=prepared)
+    else:
+        q, k, v, projected_gate = layer._project_qkv_gate(qkv, positions)
+        rows = hidden_states.shape[0]
+        query = q.view(rows, layer.num_heads, layer.head_dim)
+        key = k.view(rows, layer.num_kv_heads, layer.head_dim)
+        value = v.view(rows, layer.num_kv_heads, layer.head_dim)
+        assert projected_gate is not None
+        gate.copy_(projected_gate.view_as(gate))
+        layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
+
+
+def _qsa_shared_dynamic_quant_fake(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    # The schema already describes writes to the caller-provided buffers.
+    return None
+
+
+direct_register_custom_op(
+    op_name="ascend_qsa_shared_dynamic_quant",
+    op_func=_qsa_shared_dynamic_quant_with_output,
+    fake_impl=_qsa_shared_dynamic_quant_fake,
+    mutates_args=["output", "gate"],
+)
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]
