@@ -217,7 +217,11 @@ class RuntimeGuardDumpMixin:
     def _run_kv_dumps(self, jobs: list[dict[str, Any]]) -> None:
         reader = self.action_executor._kv_reader
         submit = self.action_executor.submit_heavy
-        dump_root = Path(self.runtime_config.dump_root())
+        # Prefer the dump_root frozen on the job at arm time so request_info,
+        # shards, and skip markers for one arm stay under a single tree when
+        # dump_dir is hot-reloaded between arm and drain. Fall back to the
+        # live config for older jobs that omit the field.
+        live_dump_root = Path(self.runtime_config.dump_root())
         rank_tag = dump_rank_tag(self.runner)
         store = RequestGuardStore.get()
         quota = self.quota
@@ -251,6 +255,8 @@ class RuntimeGuardDumpMixin:
                 seen.add(dump_key)
                 incident_type = str(job.get("incident_type") or "unknown")
                 wave_dir = kv_dump_wave_dirname(wave_i)
+                job_root = job.get("dump_root")
+                dump_root = Path(job_root) if job_root else live_dump_root
                 out_dir = dump_root / incident_type / req_id / wave_dir / rank_tag
 
                 def _skip(
@@ -260,10 +266,11 @@ class RuntimeGuardDumpMixin:
                     _req_id: str = req_id,
                     _incident_type: str = incident_type,
                     _wave_i: int | None = wave_i,
+                    _dump_root: Path = dump_root,
                 ) -> None:
                     # Evidence marker only — does not keep auto dump quota.
                     write_kv_dump_skipped(
-                        dump_root,
+                        _dump_root,
                         req_id=_req_id,
                         incident_type=_incident_type,
                         reason=reason,
