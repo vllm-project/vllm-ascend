@@ -40,9 +40,9 @@ def reference(storage, k, v, q, relative, gate, sinks, slots, positions, blocks,
 
 def fixture(rows, heads, kv_heads, max_context):
     pages = math.ceil(max_context / PAGE)
-    total_pages = pages * rows + 3
+    total_pages = pages + 3
     storage = torch.randn(total_pages, kv_heads, PAGE, D * 2, dtype=torch.bfloat16) * 0.13
-    blocks = torch.randperm(total_pages, dtype=torch.int32)[: pages * rows].view(rows, pages)
+    blocks = torch.randperm(total_pages, dtype=torch.int32)[:pages].unsqueeze(0)
     return {
         "storage": storage,
         "k": torch.randn(rows, kv_heads, D, dtype=torch.bfloat16) * 0.13,
@@ -52,6 +52,7 @@ def fixture(rows, heads, kv_heads, max_context):
         "gate": torch.randn(rows, heads * D),
         "sinks": torch.randn(rows, heads),
         "blocks": blocks,
+        "requests": torch.zeros(rows, dtype=torch.int32),
     }
 
 
@@ -83,7 +84,6 @@ def test_inkling2_paged_kv_replay(window, initial, alternate):
     device = torch.device("npu", torch.npu.current_device())
     torch.manual_seed(20261209)
     cpu = fixture(rows, heads, kv_heads, context)
-    cpu["requests"] = torch.zeros(rows, dtype=torch.int32)
     set_positions(cpu, initial)
     npu = {k: v.to(device) for k, v in cpu.items()}
     kc, vc = npu["storage"].transpose(1, 2).split(D, dim=-1)
