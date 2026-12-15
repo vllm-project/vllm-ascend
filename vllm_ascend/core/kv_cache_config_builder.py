@@ -79,6 +79,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
+from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
 from vllm_ascend.models.kimi_k3.cache_config import (
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
 )
@@ -349,6 +350,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if vllm_version_is("0.34.0"):
                 return deepseek_v4_pool_bytes_per_block(kv_cache_groups)
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
+        hy4_bytes = get_hy4_kv_cache_bytes_per_block(vllm_config, native_groups)
+        if hy4_bytes is not None:
+            return hy4_bytes
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 

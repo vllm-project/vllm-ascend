@@ -200,12 +200,26 @@
 #    How:
 #       Normalize generic fields and embedded/standalone pool settings into the
 #       existing typed configs, then call the upstream resolver unchanged.
+#   3. `vllm.config.engram.EngramConfig.verify_model_config`
+#    Why:
+#       Upstream Flash rejects shared tables, while the HY4 Ascend embedding
+#       implements same-node DP sharing of each TP-local host shard.
+#    How:
+#       Verify a copy of HY4 CPU/shared configurations with only sharing cleared;
+#       keep the actual storage request, all other checks and other models intact.
 #    Related PR (if no, explain why):
-#       No, Ascend-specific PCP topology support.
+#       HY4 model validation: https://github.com/vllm-project/vllm/pull/70177.
+#       PCP topology/input normalization remain Ascend-specific; their upstream
+#       removal targets are tracked separately in https://github.com/vllm-project/vllm-ascend/issues/25860.
 #    Future Plan:
-#       Remove this patch once upstream natively supports Engram PCP, including
-#       DP x PCP groups and parallel validation.
-#       Remove the input adapter when upstream accepts the unified configuration.
+#       Remove the HY4 saved verifier, wrapper and assignment when the verified
+#       vLLM revision includes #70177, after checking supported-version behavior.
+#       Remove the parallel validator once upstream supports Engram PCP,
+#       including DP x PCP groups and parallel validation.
+#       Remove the resolver adapter when upstream handles unified configuration
+#       and PCP sharing defaults. Drop the module/registration after all three
+#       overrides have been retired.
+#       Track staged removal in https://github.com/vllm-project/vllm-ascend/issues/25860.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
