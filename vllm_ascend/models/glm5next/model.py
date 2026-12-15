@@ -91,6 +91,7 @@ from .multimodal import (
     Glm5NextVisionTransformer,
 )
 from .ops.mhc_ops import hc_contract, hc_expand
+from ...ops.mhc_ascendc import hc_post_ascendc, hc_pre_ascendc
 
 # Trained GLM-5.3-Flash values formerly supplied by vLLM's vendored config.
 _MHC_TAU = 0.05
@@ -542,7 +543,7 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
-        layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
+        out = hc_pre_ascendc(
             x,
             hc_fn,
             hc_scale,
@@ -551,13 +552,13 @@ class Glm5NextDecoderLayer(nn.Module):
             self.mhc_sinkhorn_iterations,
             self.rms_norm_eps,
             self.hc_eps,
+            hc_post_mult_value=self.mhc_post_mult_value,
+            norm_weight=norm_weight,
+            layer_norm_eps=norm_eps,
         )
-        # HcPre uses 2 * sigmoid for post mixing; retain the model's scale.
-        if self.mhc_post_mult_value != 2.0:
-            post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
-        if norm_weight is not None:
-            layer_input = torch_npu.npu_rms_norm(layer_input, norm_weight, epsilon=norm_eps)[0]
-        return post_mix.unsqueeze(-1), res_mix, layer_input
+        # HcPre uses 2 * sigmoid for post mixing; the wrapper already applied
+        # the model's scale, so post is returned in its final form.
+        return out.post, out.comb, out.y
 
     def hc_post(
         self,
@@ -566,9 +567,7 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
-        return torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(0), residual.unsqueeze(0), post.squeeze(-1).unsqueeze(0), comb.unsqueeze(0)
-        ).squeeze(0)
+        return hc_post_ascendc(x, residual, post, comb)
 
     def hc_post_pre(
         self,
@@ -699,12 +698,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         if post is None:
             return hidden_states
         assert residual is not None and comb is not None
-        completed = torch.ops._C_ascend.npu_hc_post(
-            hidden_states.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.squeeze(-1).unsqueeze(0),
-            comb.unsqueeze(0),
-        ).squeeze(0)
+        completed = hc_post_ascendc(hidden_states, residual, post, comb)
         return hc_contract(completed, self.config.hc_mult)
 
     def make_empty_intermediate_tensors(
