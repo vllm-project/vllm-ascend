@@ -316,16 +316,19 @@ presets:
     data_parallel_lb: internal
     workload: 'Mixed serving (DP4 x TP16 / EP64), 4 nodes x 16-die Atlas 800 A3'
     source:
-      label: "Kimi-K3 tutorial, section 5.1"
+      label: "Kimi-K3 tutorial, section 5.1 (2026-12-09 snapshot)"
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K3.html
       key: kimi-k3-a3-w4a8-four-node
       revision: "2026-12-10"
     args:
-      # Serving flags from the tutorial section 5.1 node commands; the
-      # multi_node_tp_dp emitter renders the topology flags (--tensor-parallel-size 16
-      # per node, --data-parallel-size 4, --data-parallel-size-local 1 and the
-      # rendezvous address). Values that differ from the variant's migrated
-      # defaults are pinned here to the tutorial section 5.1 command.
+      # Serving flags of the first-party validated four-node command: the
+      # tutorial's section 5.1 form as captured on 2026-12-09 (main-era
+      # snapshot). The multi_node_tp_dp emitter renders the topology flags
+      # (--tensor-parallel-size 16 per node, --data-parallel-size 4,
+      # --data-parallel-size-local 1 and the rendezvous address). Values that
+      # differ from the variant's migrated defaults are pinned to that
+      # validated command; the current tutorial page shows some different
+      # values — the delta list is in the runbook.
       - '--host'
       - '0.0.0.0'
       - '--port'
@@ -350,17 +353,21 @@ presets:
       - kimi_k3
       - '--enable-auto-tool-choice'
     remove_args:
-      # Present in the variant's migrated defaults but not in the tutorial
-      # section 5.1 command.
+      # The validated command carries none of these five flags (the current
+      # tutorial page's section 5.1 command does — see the runbook delta
+      # list), so this lane renders the validated command.
       - '--additional-config'
       - '--mm-processor-cache-gb'
       - '--mm-encoder-tp-mode'
       - '--limit-mm-per-prompt'
       - '--allowed-local-media-path'
     env:
-      # Full export set from the tutorial section 5.1 shared-env block;
-      # $NODE_IP is the current node's own communication IP and $IFACE_NAME
-      # the NIC that owns it.
+      # Export set of the validated command (section 5.1 form, 2026-12-09
+      # snapshot); $NODE_IP is the current node's own communication IP and
+      # $IFACE_NAME the NIC that owns it. Values that differ from the current
+      # tutorial page are pinned to the validated run — delta list in the
+      # runbook. ASCEND_RT_VISIBLE_DEVICES defaults to all 16 dies visible,
+      # matching the validated value.
       HCCL_IF_IP: $NODE_IP
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
@@ -378,34 +385,70 @@ presets:
     runbook: |
       ## Evidence and versions
 
-      - Source: tutorial section 5.1, transcribed value-by-value. The tutorial
-        is based on main-branch vLLM-Ascend with vLLM 0.27.1.
-      - First-party run on four Atlas 800 A3 nodes with this topology and
-        these serving flags (GPQA 93.43 = 185/198 via AISBench; tutorial
-        benchmark command 8/8 requests succeeded, output 40.25 token/s,
-        total 5146.74 token/s; multimodal OCRBench accuracy not completed),
-        image quay.io/ascend/vllm-ascend:nightly-main-a3.
+      - Source: the tutorial's section 5.1 form as captured on 2026-12-09
+        (main-era snapshot), pinned value-by-value to the first-party
+        validated command.
+      - First-party run on four Atlas 800 A3 nodes with exactly this
+        topology and these serving flags (GPQA 93.43 = 185/198 via AISBench;
+        tutorial benchmark command 8/8 requests succeeded, output 40.25
+        token/s, total 5146.74 token/s; multimodal OCRBench accuracy not
+        completed), image quay.io/ascend/vllm-ascend:nightly-main-a3
+        (container reported vLLM 0.34.0+empty / vllm-ascend 0.34.0rc1).
       - Image from the ascend_w4a8 variant override:
         quay.io/ascend/vllm-ascend:kimi-k3-a3. That exact tag was not run
         first-party (the first-party run used the nightly above).
+
+      ## Delta vs the current tutorial page
+
+      The tutorial page has been updated since the 2026-12-09 snapshot this
+      preset is pinned to. Differences between the validated command and the
+      current page's section 5.1 A3 command:
+
+      - --max-model-len: validated 133120 vs current 131072.
+      - --gpu-memory-utilization: validated 0.85 vs current 0.9.
+      - HCCL_BUFFSIZE: validated 1024 vs current 800.
+      - HCCL_OP_EXPANSION_MODE: validated AIV vs current unset (the current
+        page notes A3 mixed deployment uses AI CPU by default).
+      - --safetensors-load-strategy lazy and --data-parallel-rpc-port 13345:
+        in the validated command; the current page has no lazy strategy and
+        uses an RPC_PORT placeholder.
+      - Validated-only flags this lane keeps: --host 0.0.0.0 and
+        --quantization ascend (the current page omits both). The validated
+        command also passed --tokenizer pointing at a standalone tokenizer
+        path; this lane follows the recipe convention and relies on the
+        tokenizer shipped with the model repository instead of pinning a
+        local path.
+      - Environment delta: the validated block sets HCCL_BUFFSIZE_EP=2048,
+        HCCL_INTRA_PCIE_ENABLE=1, HCCL_INTRA_ROCE_ENABLE=0,
+        TP_SOCKET_IFNAME, OMP_PROC_BIND=false, OPENBLAS_NUM_THREADS=1,
+        VLLM_ENGINE_READY_TIMEOUT_S=7200 and
+        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000, none of which the current
+        page's block sets; the current page sets VLLM_USE_V2_MODEL_RUNNER=1,
+        which the validated block does not.
+      - The current page's command carries --additional-config
+        (enable_cpu_binding + enable_flashcomm1), --mm-processor-cache-gb 0,
+        --mm-encoder-tp-mode data, --limit-mm-per-prompt and
+        --allowed-local-media-path /, plus --trust-remote-code and an
+        in-command --speculative-config; the validated command carries none
+        of these (speculative decoding is an optional step there), so this
+        lane renders without them.
 
       ## Rendering notes
 
       - Node 0 carries the rendezvous address and pool sizes; nodes 1-3 add
         --headless and --data-parallel-start-rank 1/2/3 (data_parallel_lb:
-        internal), so node 0 serves HTTP on port 8000, as in the tutorial.
+        internal), so node 0 serves HTTP on port 8000.
       - The plain render of the ascend_w4a8 variant keeps the migrated
         defaults (--max-num-batched-tokens 24576, --max-model-len 131072);
-        this preset pins the tutorial section 5.1 values (8192 / 133120)
-        for the four-node lane.
-      - TASK_QUEUE_ENABLE=1 from the variant's migrated defaults is still
-        inherited by this lane's environment; the tutorial section 5.1
-        export block does not set it.
+        this preset pins the validated values (8192 / 133120) for the
+        four-node lane.
+      - TASK_QUEUE_ENABLE=1 and OMP_NUM_THREADS=1 from the variant's
+        migrated defaults are still inherited by this lane's environment;
+        the validated command's export block sets neither.
       - Placeholders: $NODE_IP is the current node's own communication IP
-        (HCCL_IF_IP; the tutorial writes it as LOCAL_IP) and $IFACE_NAME is
-        the NIC that owns it (NIC_NAME in the tutorial). Set them per host
-        before launching.
-        
+        (HCCL_IF_IP) and $IFACE_NAME is the NIC that owns it. Set them per
+        host before launching.
+
 hardware_notes:
   ascend_950dt:
     title: Checkpoint memory estimate
