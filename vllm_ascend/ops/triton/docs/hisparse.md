@@ -101,7 +101,8 @@ existing direct/sorted dispatch.
 | `states` | Input | Request-to-state mapping | INT32 | `[requests]` |
 | `requests`, `written` | Input | Request ID and updated Host row ID per token | INT32; INT32 or INT64 | `[tokens]` |
 | Tables addressed by `tables` | Input/Output | Invalidate entries matching an updated row in its state | INT32 | Contiguous `[states, hot_capacity]` |
-| `REQUESTS`, `STATE_ROWS`, `REGION`, `BLOCK` | Attribute | Request count, state count, Hot capacity and scan tile | Integer | Scalar |
+| `STATE_ROWS`, `REGION`, `BLOCK` | Attribute | State count, Hot capacity and scan tile; `tl.constexpr`, fixed for the lifetime of a server | Integer | Scalar |
+| `REQUESTS` | Attribute | Request-table size. A runtime argument of the batched kernel that does not specialize it; `tl.constexpr` for `invalidate_kernel` | Integer | Scalar |
 | `ROWS` (batched only) | Attribute | Runtime write count; does not specialize the kernel | Integer | Scalar |
 
 ### `pack_written_slot_keys` and `invalidate_written_slots_sorted`
