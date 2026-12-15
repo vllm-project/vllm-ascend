@@ -71,7 +71,7 @@ def test_embedding_mask_performance(case):
     assert torch.equal(new[0], weight[0]) and torch.equal(new[2], torch.zeros_like(weight[0]))
 
     graphs = {"baseline": old_graph, "where": new_graph}
-    samples = {name: [] for name in graphs}
+    samples: dict[str, list[float]] = {name: [] for name in graphs}
     for i in range(12):
         for name in reversed(graphs) if i % 2 else graphs:
             samples[name].append(_latency_us(graphs[name]))
