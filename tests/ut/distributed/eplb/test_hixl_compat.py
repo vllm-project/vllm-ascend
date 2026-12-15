@@ -90,6 +90,76 @@ def test_resolve_raises_when_both_hixl_paths_are_unavailable(monkeypatch):
         eplb_communicator._resolve_hixl_module()
 
 
+class _FakeHixlEngine:
+    def __init__(self, fail_statuses):
+        self.fail_statuses = list(fail_statuses)
+        self.endpoints = []
+        self.finalized = 0
+
+    def initialize(self, endpoint, options):
+        self.endpoints.append((endpoint, options))
+        return self.fail_statuses.pop(0) if self.fail_statuses else 0
+
+    def finalize(self):
+        self.finalized += 1
+        return None
+
+
+def _patch_engine_endpoints(monkeypatch):
+    monkeypatch.setattr(eplb_communicator, "get_ip", lambda: "10.0.0.1")
+    ports = iter(range(40000, 40100))
+    monkeypatch.setattr(eplb_communicator, "get_open_port", lambda: next(ports))
+
+
+def test_initialize_hixl_engine_succeeds_on_first_attempt(monkeypatch):
+    _patch_engine_endpoints(monkeypatch)
+    engine = _FakeHixlEngine([])
+    hixl_module = SimpleNamespace(Hixl=lambda: engine, SUCCESS=0)
+
+    got_engine, endpoint = eplb_communicator._initialize_hixl_engine(hixl_module, {})
+
+    assert got_engine is engine
+    assert endpoint == "10.0.0.1:40000"
+    assert engine.endpoints == [("10.0.0.1:40000", {})]
+    assert engine.finalized == 0
+
+
+def test_initialize_hixl_engine_retries_with_fresh_endpoint(monkeypatch):
+    _patch_engine_endpoints(monkeypatch)
+    engines = [_FakeHixlEngine([503900]), _FakeHixlEngine([103901]), _FakeHixlEngine([])]
+    original = list(engines)
+    created = []
+    hixl_module = SimpleNamespace(Hixl=lambda: created.append(engines.pop(0)) or created[-1], SUCCESS=0)
+
+    got_engine, endpoint = eplb_communicator._initialize_hixl_engine(hixl_module, {})
+
+    assert created == original
+    assert got_engine is original[-1]
+    assert endpoint == "10.0.0.1:40002"
+    assert [e.endpoints for e in original] == [
+        [("10.0.0.1:40000", {})],
+        [("10.0.0.1:40001", {})],
+        [("10.0.0.1:40002", {})],
+    ]
+    assert original[0].finalized == 1
+    assert original[1].finalized == 1
+    assert original[2].finalized == 0
+
+
+def test_initialize_hixl_engine_raises_after_exhausting_attempts(monkeypatch):
+    _patch_engine_endpoints(monkeypatch)
+    engines = [_FakeHixlEngine([503900]) for _ in range(eplb_communicator._HIXL_INIT_ATTEMPTS)]
+    original = list(engines)
+    created = []
+    hixl_module = SimpleNamespace(Hixl=lambda: created.append(engines.pop(0)) or created[-1], SUCCESS=0)
+
+    with pytest.raises(RuntimeError, match="HIXL EPLB initialize failed with status 503900"):
+        eplb_communicator._initialize_hixl_engine(hixl_module, {})
+
+    assert created == original
+    assert all(engine.finalized == 1 for engine in engines)
+
+
 def test_hixl_communicator_reads_through_hixl_compat(monkeypatch):
     engine = _Engine()
     monkeypatch.setitem(
