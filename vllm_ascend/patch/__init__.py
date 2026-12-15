@@ -1482,6 +1482,7 @@
 #       vision attention class and draft backend substitutions to model loading.
 #       The A5 device adapter selects Triton decode and convolution paths.
 #    Related PR:
+#       https://github.com/vllm-project/vllm/pull/69028
 #       https://github.com/vllm-project/vllm-ascend/pull/25379
 #    Future Plan:
 #       Remove the overrides as upstream exposes equivalent replaceable
