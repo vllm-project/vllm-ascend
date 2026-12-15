@@ -23,7 +23,10 @@ from vllm.v1.request import Request
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
+    AscendStoreCoordinator,
+    needs_eagle_drop,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
@@ -98,11 +101,7 @@ class BaseKVPoolScheduler(ABC):
         self.pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
-        speculative_config = getattr(vllm_config, "speculative_config", None)
-        use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-        self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
-        use_eagle_block_drop_fn = getattr(speculative_config, "use_eagle_block_drop", None)
-        self.use_eagle_block_drop = use_eagle_block_drop_fn() is True if callable(use_eagle_block_drop_fn) else False
+        self.use_eagle = needs_eagle_drop(vllm_config)
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
@@ -295,27 +294,11 @@ class BaseKVPoolScheduler(ABC):
         num_external_hit_tokens = lookup_result.hit_length
 
         store_skip_tokens = num_external_hit_tokens
-        if self.use_eagle and not self.enable_partial_hash_hits and not self.num_hash_lookahead_tokens:
-            # Keep the draft model's recomputation zone intact: the
-            # generation-point hidden states must be freshly computed, and the
-            # local prefix-cache path already drops its trailing block
-            # (drop_eagle_block). Only trim the external hit when it reaches
-            # into the prompt's final granularity block, so that (local +
-            # external) never covers the last block whose KV the engine will
-            # rewrite during MTP draft/verify steps. Partial hits that stop on
-            # an interior block boundary carry a valid mamba state snapshot
-            # at that boundary and can be loaded as-is.
-            # The final granularity block starts at the lcm-aligned boundary
-            # containing the last token; num_tokens - lcm_block_size equals
-            # that boundary only for lcm-aligned prompts and over-trims
-            # unaligned prompts whose hit stops exactly on the boundary.
-            final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
-            hit_reaches_final_block = num_external_hit_tokens > final_block_start
-            if hit_reaches_final_block:
-                num_external_hit_tokens = max(
-                    num_computed_tokens,
-                    num_external_hit_tokens - self.lcm_block_size,
-                )
+        # Coordinated lookups already drop while reconciling groups, before
+        # selecting recurrent state. Flat lookups return raw coverage. The
+        # local prefix is already safe and must never be shortened again.
+        if self.use_eagle and self.cache_coordinator is None:
+            num_external_hit_tokens = max(num_computed_tokens, num_external_hit_tokens - self.lcm_block_size)
         if num_external_hit_tokens == request.num_tokens:
             num_external_hit_tokens -= 1
         if len(self.cacheable_group_ids) != len(self.original_block_size):
@@ -1083,8 +1066,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             token_len = self._floor_to_cache_transfer_granularity(
                 max(0, prompt_token_len - self.num_hash_lookahead_tokens)
             )
-        elif len(self.cacheable_group_ids) != len(self.original_block_size):
-            # Private compressor state is rebuilt from a whole token page.
+        elif not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size):
+            # The legacy drop already reserves a complete page. Only reduce
+            # the probe for private state when that proof page is not needed.
             token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len - 1, 0))
         else:
             token_len = (

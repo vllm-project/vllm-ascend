@@ -289,7 +289,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 if getattr(request, "skip_reading_external_kv", False):
                     return None
                 # KDA needs a checkpoint at the restart boundary before the final prompt token.
-                prompt_token_len -= 1
+                if not self.use_eagle:
+                    prompt_token_len -= 1
             elif not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size):
                 prompt_token_len -= 1
             token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len, 0))
@@ -312,19 +313,19 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     ) -> int:
         if track_request:
             self._get_or_create_request_tracker(request.request_id)
-        if self.layerwise_offload and (
-            self.num_mamba_speculative_blocks_by_group or len(self.cacheable_group_ids) != len(self.original_block_size)
+        if (
+            self.layerwise_offload
+            and not self.use_eagle
+            and (
+                self.num_mamba_speculative_blocks_by_group
+                or len(self.cacheable_group_ids) != len(self.original_block_size)
+            )
         ):
             # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
             token_len = min(token_len, self._floor_to_cache_transfer_granularity(request.num_tokens - 1))
             if token_len <= 0:
                 return 0
         if self.cache_coordinator is not None:
-            if self.use_eagle:
-                final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
-                token_len = min(token_len, final_block_start)
-                if token_len <= 0:
-                    return 0
             return self._lookup_layerwise_with_coordinator(
                 request, token_len, 0 if self.layerwise_offload else num_computed_tokens
             )

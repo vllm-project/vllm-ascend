@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from functools import lru_cache, partial
 from importlib import import_module
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from weakref import proxy
 
 from vllm.logger import logger
@@ -27,6 +27,17 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_block_hashes,
     infer_cacheable_group_ids,
 )
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+def needs_eagle_drop(config: VllmConfig) -> bool:
+    """Mirror Core's resolved drop policy on both sides of the pool RPC."""
+    spec = getattr(config, "speculative_config", None)
+    drop = getattr(spec, "use_eagle_block_drop", None)
+    return not config.num_hash_lookahead_tokens and callable(drop) and drop() is True
+
 
 _CACHE_MISSING = object()
 _MANAGER_CLASS_CACHE_ATTR = "_manager_class_cache"
@@ -162,9 +173,9 @@ class AscendStoreCoordinator:
             )
 
         self.eagle_group_ids = {i for i, group in enumerate(kv_cache_groups) if group.is_eagle_group}
-        if num_hash_lookahead_tokens:
+        if not self.use_eagle:
             self.eagle_group_ids.clear()
-        elif use_eagle and not self.eagle_group_ids:
+        elif not self.eagle_group_ids:
             self.eagle_group_ids = set(range(len(kv_cache_groups)))
 
         self._verify_and_split_kv_cache_groups()
@@ -246,7 +257,6 @@ class AscendStoreCoordinator:
         cached_block_pool: ExternalCachedBlockPool,
         *,
         hbm_hit_tokens: int,
-        apply_eagle: bool = True,
     ) -> int:
         core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
         lookahead_tokens = self.num_hash_lookahead_tokens
@@ -255,7 +265,6 @@ class AscendStoreCoordinator:
             core_hashes,
             self.align_lookup_length(lookup_length),
             cached_block_pool,
-            apply_eagle=apply_eagle,
         )
         if not lookahead_tokens and hit >= token_len:
             # Leave the last token for recomputation at a recoverable boundary.
@@ -263,7 +272,6 @@ class AscendStoreCoordinator:
                 core_hashes,
                 self.align_lookup_length(token_len - 1),
                 cached_block_pool,
-                apply_eagle=apply_eagle,
             )
         return hit
 
@@ -306,9 +314,8 @@ class AscendStoreCoordinator:
                 use_eagle=bool(self.eagle_reachable_group_ids),
                 **({"num_hash_lookahead_tokens": 0} if _REPLAY_HAS_HASH_LOOKAHEAD else {}),
             )
-            if not self.enable_partial_hash_hits:
-                # Whole-page lookup uses apply_eagle=False and trims the final
-                # block in the scheduler. Also retain the scheduler's boundary.
+            if not self.enable_partial_hash_hits and self.use_eagle:
+                # Save the proof page as well as the earlier replay window.
                 reachable_boundaries = tuple(sorted({*reachable_boundaries, max(0, num_prompt_tokens - 1)}))
         masks: list[tuple[int, list[bool] | None]] = []
         for group_id, spec in enumerate(self.group_effective_specs):
@@ -411,7 +418,6 @@ class AscendStoreCoordinator:
             hit_hashes,
             token_len,
             ExternalCachedBlockPool(self.hash_block_size, exists),
-            apply_eagle=False,
         )
         logger.debug("%s: token_len=%d hit_tokens=%d", log_context, token_len, hit_length)
         return hit_length

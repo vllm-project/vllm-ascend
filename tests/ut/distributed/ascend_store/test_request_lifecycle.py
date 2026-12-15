@@ -349,7 +349,7 @@ def test_raw_sequence_lifecycle(
     assert isinstance(pool.kv_recv_thread, KVCacheStoreRecvingThread) == load_async
     assert pool.hash_block_size == hash_size == (prefix_unit or 128)
     assert pool.cache_transfer_granularity == 128
-    assert pool.use_eagle == (speculative_method is not None)
+    assert pool.use_eagle == (speculative_method == "mtp")
     scheduler = Scheduler(
         config,
         plan,
@@ -509,7 +509,11 @@ def test_raw_sequence_lifecycle(
             tokens = list(range(length))
             if fork is not None:
                 tokens[fork] += 1000
-            if not has_private_state and not speculative_method and fork is None:
+            if speculative_method == "mtp":
+                # Only a further matching block proves the draft tail.
+                matched = min(length if fork is None else fork, len(producer_tokens))
+                hit = max(0, (matched // 128 - 1) * 128)
+            elif not has_private_state and fork is None:
                 # Legacy full hits still reserve only the final token.
                 hit = {125: 0, 126: 0, 127: 0, 128: 127, 129: 128, 256: 255, 257: 256, 512: 511, 513: 512}[length]
             generated = run_request(f"consumer-{case}", tokens, hit)
@@ -519,18 +523,25 @@ def test_raw_sequence_lifecycle(
                 for _, _, _, tensor in cache_entries(plan, caches):
                     tensor.fill_(-3)
                 # Reuse a page completed only after rejected drafts rolled back.
-                run_request(f"decoded-prefix-{case}", generated, 128 if save_decode_cache else 0)
+                run_request(
+                    f"decoded-prefix-{case}", generated, 128 if save_decode_cache and speculative_method != "mtp" else 0
+                )
             if has_private_state:
                 assert not any("@group:1@" in key for key in MemoryBackend.payloads)
         assert scheduler.reset_prefix_cache()
         MemoryBackend.payloads = dict(saved)
         seed_length = 256 if speculative_method else 128
-        seed_hit = 128 if speculative_method else (0 if has_private_state else 127)
+        seed_hit = 128 if speculative_method == "mtp" else seed_length - (128 if has_private_state else 1)
         run_request("local-prefix", producer_tokens[:seed_length], seed_hit)
         # DSpark does not drop trailing blocks, so all layouts keep both seeded
         # blocks in HBM.
         mixed_local = 256 if speculative_method == "dspark" else 128
-        run_request("mixed-local-remote", list(range(513)), 512, expected_local=mixed_local)
+        run_request(
+            "mixed-local-remote",
+            list(range(513)),
+            384 if speculative_method == "mtp" else 512,
+            expected_local=mixed_local,
+        )
         assert scheduler.reset_prefix_cache()
         missing_group = len(plan.kv_cache_groups) - 1
         MemoryBackend.payloads = {key: value for key, value in saved.items() if f"@group:{missing_group}@" not in key}

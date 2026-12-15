@@ -91,6 +91,8 @@ def test_partial_hit_caches_only_materialized_block_end(start, end, expected_end
     from vllm.v1.kv_cache_interface import MambaSpec
 
     scheduler = _scheduler(is_kv_consumer=None)
+    # Detached GDN checkpoints are only enabled without the legacy drop.
+    scheduler.use_eagle_block_drop = False
     scheduler.cache_config.block_size = scheduler.block_size = 1152
     scheduler.hash_block_size = 128
     scheduler.mamba_partial_cache_hit = scheduler.mamba_has_prefill_checkpoint_blocks = True
@@ -210,7 +212,7 @@ def test_producer_decode_fast_path_remains_unsplit():
     assert result == 8
 
 
-@pytest.mark.parametrize("length,expected", [(384, 384), (768, 384), (1536, 1152), (1537, 1536)])
+@pytest.mark.parametrize("length,expected", [(384, 384), (768, 384), (1536, 1152), (1537, 1152)])
 def test_producer_materializes_resend_checkpoint_for_aligned_prompt(length, expected):
     scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True)
     request = _request(num_computed_tokens=0, num_prompt_tokens=length, num_tokens=length)
@@ -296,16 +298,12 @@ def test_consumer_uses_internal_checkpoint_only_when_export_is_valid(
 
 def test_patch_is_registered_with_upstream_signature():
     registered = scheduler_module.Scheduler._mamba_block_aligned_split
-    # The producer/standalone EAGLE-backoff suppression is applied inline
-    # inside _mamba_block_aligned_split; no separate wrapper remains.
     assert registered is _mamba_block_aligned_split
     assert inspect.signature(_mamba_block_aligned_split) == inspect.signature(_original_mamba_block_aligned_split)
 
 
 # ---------------------------------------------------------------------------
-# Inline producer/standalone suppression: the drop knobs are cleared for the
-# duration of the upstream call and restored afterwards. The original is
-# monkeypatched so the observed knobs are version-independent.
+# Check both attributes while Core is making its split decision.
 # ---------------------------------------------------------------------------
 
 
@@ -318,28 +316,15 @@ def _fake_original_recording(observed: dict):
     return _fake_original
 
 
-def test_producer_clears_drop_knobs_around_upstream_call(monkeypatch):
+@pytest.mark.parametrize("producer", [True, None])
+@pytest.mark.parametrize("drop", [True, False])
+def test_upstream_sees_resolved_drop_policy(monkeypatch, producer, drop):
     observed: dict[str, bool | None] = {}
     monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _fake_original_recording(observed))
-    scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True)
-    result = _mamba_block_aligned_split(scheduler, _request(), num_new_tokens=8)
-    assert result == 42
-    # The original sees the EAGLE drop disabled...
-    assert observed == {"use_eagle": False, "use_eagle_block_drop": False}
-    # ...and the scheduler's own knobs are restored afterwards.
-    assert scheduler.use_eagle is True
-    assert scheduler.use_eagle_block_drop is True
-
-
-def test_standalone_clears_drop_knobs_around_upstream_call(monkeypatch):
-    observed: dict[str, bool | None] = {}
-    monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _fake_original_recording(observed))
-    scheduler = _scheduler(is_kv_consumer=None)
-    result = _mamba_block_aligned_split(scheduler, _request(), num_new_tokens=8)
-    assert result == 42
-    assert observed == {"use_eagle": False, "use_eagle_block_drop": False}
-    assert scheduler.use_eagle is True
-    assert scheduler.use_eagle_block_drop is True
+    scheduler = _scheduler(is_kv_consumer=False if producer else None, is_kv_producer=producer)
+    scheduler.use_eagle_block_drop = drop
+    assert _mamba_block_aligned_split(scheduler, _request(), num_new_tokens=8) == 42
+    assert observed == {"use_eagle": True, "use_eagle_block_drop": drop}
 
 
 def test_consumer_keeps_drop_knobs_around_upstream_call(monkeypatch):
@@ -363,37 +348,11 @@ def test_consumer_keeps_drop_knobs_around_upstream_call(monkeypatch):
     assert observed == {"use_eagle": True, "use_eagle_block_drop": True}
 
 
-def test_producer_restores_drop_knobs_on_exception(monkeypatch):
-    def _boom(self, request, num_new_tokens, nlc=0, nec=0):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _boom)
-    scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True)
-    with pytest.raises(RuntimeError, match="boom"):
-        _mamba_block_aligned_split(scheduler, _request(), num_new_tokens=8)
-    assert scheduler.use_eagle is True
-    assert scheduler.use_eagle_block_drop is True
-
-
-def test_producer_handles_missing_drop_attributes(monkeypatch):
-    monkeypatch.setattr(
-        mod,
-        "_original_mamba_block_aligned_split",
-        lambda self, request, num_new_tokens, nlc=0, nec=0: 42,
-    )
-    scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True)
-    del scheduler.use_eagle
-    del scheduler.use_eagle_block_drop
-    result = _mamba_block_aligned_split(scheduler, _request(), num_new_tokens=8)
-    assert result == 42
-    assert not hasattr(scheduler, "use_eagle")
-    assert not hasattr(scheduler, "use_eagle_block_drop")
-
-
 @pytest.mark.parametrize(
     ("start", "prompt", "width", "expected"),
     [
-        (11776, 14757, 2981, 2944),  # Save the fifth page before the suffix.
+        (11776, 14757, 2981, 2981),  # The fourth page is the verified boundary.
+        (8832, 14757, 5925, 2944),  # Stop at the fourth page to materialize it.
         (11776, 14720, 2944, 2944),  # The previous replay checkpoint is already available.
         (14720, 14757, 37, 37),  # Finish prefill after materializing its checkpoint.
         (14756, 14757, 6, 6),  # Preserve the speculative verifier window.

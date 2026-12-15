@@ -1,0 +1,7 @@
+pr: 26153
+entries:
+  - category: bugfix
+    text: >-
+      Fixed inconsistent prefix reuse with MTP or EAGLE when lookahead hashes
+      are unavailable. Hybrid engines and AscendStore now recompute the
+      unverified tail, which can reduce prefix hits and increase prefill work.

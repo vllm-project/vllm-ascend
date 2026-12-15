@@ -20,6 +20,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashList,
     KVCacheBlock,
+    eagle_proof_margin,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
@@ -42,28 +43,6 @@ _orig_get_kv_cache_coordinator = vllm.v1.core.kv_cache_coordinator.get_kv_cache_
 def _supports_detached_checkpoint(spec: KVCacheSpec) -> bool:
     # The Ascend GDN builder binds physical page IDs supplied by the scheduler.
     return isinstance(spec, MambaSpec) and spec.mamba_type.name == "GDN_ATTN" and spec.num_prefill_checkpoint_blocks > 0
-
-
-def _skips_eagle_block_drop(kv_transfer_config) -> bool:
-    """Whether the EAGLE last-block drop must be suppressed on this process.
-
-    Suppressed for a pure PD prefill producer (``is_kv_producer`` and not
-    ``is_kv_consumer``; ``getattr`` fallbacks keep the check working with
-    partial config doubles in unit tests and across vLLM revisions) and for
-    a standalone instance (``kv_transfer_config is None``). A standalone
-    instance has no connector: ``num_external_computed_tokens`` is always
-    zero and every content-hash match comes from verified local prompt
-    blocks, so the drop only erases hit length - on hybrid mamba-align
-    models with a fine ``prefix_match_unit`` it trims the full-attention
-    hit below the mamba partial-tail entry and collapses the reconciled
-    hybrid hit to 0 (the single-instance counterpart of the P-side kill
-    band). Consumers and ``kv_both`` instances keep upstream behavior: they
-    receive external loads whose verifier window the drop protects.
-    """
-    return kv_transfer_config is None or (
-        getattr(kv_transfer_config, "is_kv_producer", False)
-        and not getattr(kv_transfer_config, "is_kv_consumer", False)
-    )
 
 
 def _select_kv_token_budget(max_model_len: int, max_in_flight_tokens: int | None) -> int:
@@ -176,7 +155,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             self.eagle_group_ids = {
                 i
                 for i, g in enumerate(kv_cache_config.kv_cache_groups)
-                if isinstance(g.kv_cache_spec, FullAttentionSpec)
+                if isinstance(_manager_spec(g.kv_cache_spec), FullAttentionSpec)
             }
         # vLLM main (#61589) reads this base-class attribute in cache_blocks();
         # lookahead hashes clear the drop while keeping the groups flagged.
@@ -243,37 +222,9 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             mgr.cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
 
         self.use_eagle = use_eagle
-        # Roles are derived here, where they are used, from the kv-transfer
-        # config attached by the ``get_kv_cache_config_from_groups`` builder in
-        # ``vllm_ascend.core.kv_cache_config_builder`` (``KVCacheConfig`` has no
-        # native field;
-        # the attach survives the scheduler-side deepcopy and is dropped by
-        # worker pickle IPC, which never reads it). Configs built without it
-        # (e.g. unit tests) read as standalone (``kv_transfer_config is
-        # None``).
-        #
-        # A PD prefill producer only schedules fresh-request prefills;
-        # every content-hash block it can match is a verified prompt block
-        # (draft/lookahead tokens live in the request-private tail, whose
-        # hash can never match another request). The EAGLE last-block drop
-        # is therefore never needed on the producer, and with hybrid
-        # mamba-align pages (1536 tokens) it erases the whole shared prefix
-        # of typical ~2K prompts, pinning P-side prefix hits to 0.
-        kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
-        self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
-        if (
-            kv_transfer_config is None
-            and self.enable_partial_hash_hits
-            and any(_supports_detached_checkpoint(manager.kv_cache_spec) for manager in self.single_type_managers)
-        ):
-            # Standalone lookup already bypasses the EAGLE block drop.
-            # Full attention and GDN must publish the same resume boundary.
-            for manager in self.single_type_managers:
-                if isinstance(manager.kv_cache_spec, FullAttentionSpec):
-                    manager.use_eagle = False
-        # Keep Mamba checkpoint writes on the same boundary as prefill split
-        # and cache lookup. Only roles using EAGLE replay need the block drop.
-        if use_eagle and not self.skips_eagle_block_drop:
+        # Core resolves the replay policy once, including native lookahead
+        # and the explicit opt-out. A transfer role cannot prove draft KV.
+        if use_eagle:
             for manager in self.single_type_managers:
                 # All recurrent groups share the scheduler's checkpoint
                 # boundary, including groups outside the draft model.
@@ -376,6 +327,14 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         block_sizes = [self._get_effective_block_size(group.spec) for group in self.attention_groups]
         self.lcm_block_size = lcm(*block_sizes)
 
+    def _proof_lookup_length(self, spec, manager_cls, block_hashes, limit: int) -> int:
+        margin = eagle_proof_margin(
+            self._get_effective_block_size(spec),
+            self.hash_block_size,
+            self.enable_partial_hash_hits and manager_cls.supports_fine_grained_hash_lookup,
+        )
+        return min(limit + margin, len(block_hashes) * self.hash_block_size)
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
@@ -427,7 +386,6 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 manager_cls,
                 use_eagle,
             ) in enumerate(self.attention_groups):
-                group_block_size = self._get_effective_block_size(spec)
                 first_group_id = group_ids[0]
                 cached_blocks = hit_blocks_by_group[first_group_id]
                 if isinstance(spec, FullAttentionSpec) and cached_blocks is not None:
@@ -437,19 +395,13 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                     curr_hit_length = min(curr_hit_length, hit_length_by_group[first_group_id])
                     continue
 
-                drop_eagle_block = use_eagle and idx not in eagle_verified and not self.skips_eagle_block_drop
+                drop_eagle_block = use_eagle and idx not in eagle_verified
 
                 _max_length = curr_hit_length
                 if drop_eagle_block and not isinstance(spec, MambaSpec):
-                    # Eagle needs to match one more block and then pop the last.
-                    eagle_margin = (
-                        self.hash_block_size
-                        if self.enable_partial_hash_hits
-                        and manager_cls.supports_fine_grained_hash_lookup
-                        and group_block_size > self.hash_block_size
-                        else group_block_size
-                    )
-                    _max_length = min(curr_hit_length + eagle_margin, max_cache_hit_length)
+                    # The extra unit is proof only. Even when the prompt ends
+                    # on a page, the returned hit must leave room for logits.
+                    _max_length = self._proof_lookup_length(spec, manager_cls, block_hashes, curr_hit_length)
                 hit_result = manager_cls.find_longest_cache_hit(
                     block_hashes=_get_block_hashes(spec),
                     max_length=_max_length,
@@ -504,21 +456,20 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
     ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
-        # PD + hybrid connector path. Skip the EAGLE drop on the prefill
-        # producer and on standalone instances (see
-        # ``self.skips_eagle_block_drop``): matched content blocks are
-        # always verified prompt blocks there.
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
         for spec, group_ids, manager_cls, use_eagle in self.attention_groups:
+            lookup_length = max_cache_hit_length
+            if use_eagle and not isinstance(spec, MambaSpec):
+                lookup_length = self._proof_lookup_length(spec, manager_cls, block_hashes, lookup_length)
             blocks, group_hit = manager_cls.find_longest_cache_hit(
                 block_hashes=block_hashes,
-                max_length=max_cache_hit_length,
+                max_length=lookup_length,
                 kv_cache_group_ids=group_ids,
                 block_pool=self.block_pool,
                 kv_cache_spec=spec,
-                drop_eagle_block=use_eagle and not self.skips_eagle_block_drop,
+                drop_eagle_block=use_eagle,
                 alignment_tokens=self._cache_hit_alignment_tokens,
                 dcp_world_size=self.dcp_world_size if spec.dcp_sharded else 1,
                 pcp_world_size=1,

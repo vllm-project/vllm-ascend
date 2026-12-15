@@ -764,23 +764,24 @@ class TestKVPoolScheduler(unittest.TestCase):
                         block_hashes=[b"h"] * (token_count // 4096),
                     )
 
-                    self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (lookup_hit, False))
+                    expected_hit = max(0, lookup_hit - 4096) if use_eagle else lookup_hit
+                    self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (expected_hit, False))
                     if token_count < scheduler.cache_transfer_granularity:
                         mock_client_cls.return_value.lookup.assert_not_called()
                     else:
                         mock_client_cls.return_value.lookup.assert_called_once()
-                    if lookup_hit:
-                        self.assertEqual(scheduler.load_specs[request.request_id].kvpool_cached_tokens, lookup_hit)
+                    if expected_hit:
+                        self.assertEqual(scheduler.load_specs[request.request_id].kvpool_cached_tokens, expected_hit)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_mtp_retains_interior_hit_and_recomputes_prompt_tail(self, mock_client_cls):
+    def test_mtp_drops_last_matched_block_even_inside_prompt(self, mock_client_cls):
         cases = [
             (4096, 4096, 0),
-            (4097, 4096, 4096),
-            (5083, 4096, 4096),
+            (4097, 4096, 0),
+            (5083, 4096, 0),
             (8192, 8192, 4096),
-            (8193, 8192, 8192),
-            (9083, 8192, 8192),
+            (8193, 8192, 4096),
+            (9083, 8192, 4096),
         ]
         for token_count, lookup_hit, expected in cases:
             with self.subTest(token_count=token_count):
@@ -803,6 +804,32 @@ class TestKVPoolScheduler(unittest.TestCase):
                 if expected:
                     self.assertEqual(scheduler.load_specs[request.request_id].kvpool_cached_tokens, expected)
                     self.assertEqual(scheduler.load_specs[request.request_id].kvpool_store_skip_tokens, lookup_hit)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_flat_drop_respects_draft_policy_and_local_hit(self, mock_client_cls):
+        for drop, lookahead, expected in [(True, 0, 16), (False, 0, 32), (True, 1, 32)]:
+            with self.subTest(drop=drop, lookahead=lookahead):
+                config = self._make_config(block_size=16)
+                config.speculative_config = SimpleNamespace(
+                    use_eagle=lambda: True, use_eagle_block_drop=MagicMock(return_value=drop)
+                )
+                config.num_hash_lookahead_tokens = lookahead
+                scheduler = KVPoolScheduler(
+                    config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False
+                )
+                request = MagicMock(
+                    request_id="mixed", prompt_token_ids=list(range(81)), num_tokens=81, block_hashes=[b"h"] * 5
+                )
+                mock_client_cls.return_value.lookup.return_value = StoreLookupResult(64)
+                assert scheduler.get_num_new_matched_tokens(request, 32) == (expected, False)
+                load = scheduler.load_specs["mixed"]
+                assert load.kvpool_cached_tokens == 32 + expected
+                assert load.kvpool_store_skip_tokens == 64
+                # The local hit was checked by Core. Never subtract from it or
+                # leave an old plan around when the pool cannot extend it.
+                mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
+                assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+                assert "mixed" not in scheduler.load_specs
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_all_hit(self, mock_client_cls):
@@ -854,7 +881,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         self.assertTrue(load_spec.can_load)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
-    def test_layerwise_mtp_hit_on_final_block_boundary_not_trimmed(self, mock_client_cls):
+    def test_layerwise_mtp_hit_on_final_block_boundary_recomputes_last_match(self, mock_client_cls):
         scheduler = create_kv_pool_scheduler(
             self._make_config(block_size=16, extra_config={"backend": "memcache"}),
             kv_cache_config=make_resolved_cache_config(
@@ -875,13 +902,10 @@ class TestKVPoolScheduler(unittest.TestCase):
         self.addCleanup(scheduler.shutdown_async_lookup)
         need, is_async = complete_memcache_lookup(scheduler, request, 0)
 
-        # The hit (96) stops exactly on the final block's start boundary
-        # ((101 - 1) // 16 * 16 = 96) and must be loaded as-is instead of
-        # being trimmed back by one whole lcm block.
-        self.assertEqual(need, 96)
+        self.assertEqual(need, 80)
         self.assertFalse(is_async)
         load_spec = scheduler.load_specs["r1"]
-        self.assertEqual(load_spec.kvpool_cached_tokens, 96)
+        self.assertEqual(load_spec.kvpool_cached_tokens, 80)
         self.assertEqual(load_spec.kvpool_store_skip_tokens, 96)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
@@ -2393,6 +2417,11 @@ class _PrefixHitManager:
                 break
             for blocks, block in zip(computed, cached):
                 blocks.append(block)
+        if drop_eagle_block and computed[0]:
+            for blocks in computed:
+                blocks.pop()
+                while len(blocks) * kv_cache_spec.block_size % alignment_tokens:
+                    blocks.pop()
         return computed, len(computed[0]) * kv_cache_spec.block_size
 
 
@@ -2464,12 +2493,13 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             return _SparseSWAHitManager
         return _PrefixHitManager
 
-    def _make_coordinator(self):
+    def _make_coordinator(self, *, use_eagle=False):
         return AscendStoreCoordinator(
             [
                 KVCacheGroupSpec(
                     ["layer.0"],
                     FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
+                    is_eagle_group=use_eagle,
                 ),
                 KVCacheGroupSpec(
                     ["layer.1"],
@@ -2478,6 +2508,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
                     ),
                 ),
             ],
+            use_eagle=use_eagle,
             scheduler_block_size=32,
             hash_block_size=16,
             group_block_sizes=[16, 16],
@@ -2806,6 +2837,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
                     scheduler = self._make_scheduler()
                     scheduler.layerwise_offload = offload
                     scheduler.use_eagle = True
+                    scheduler.cache_coordinator = self._make_coordinator(use_eagle=True)
                     scheduler.lcm_block_size = scheduler.cache_coordinator.lcm_block_size
                     request = self._request(4)
                     request.prompt_token_ids = list(range(64))

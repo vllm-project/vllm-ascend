@@ -279,7 +279,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
     def test_whole_page_eagle_save_matches_external_lookup(self):
         # DeepSeek V4 layerwise: sparse retention, 128-token SWA and
-        # 16K compressed pages. The scheduler, not the mask, drops the tail.
+        # 16K compressed pages. Keep the proof page alongside the replay window.
         coord = AscendStoreCoordinator(
             [KVCacheGroupSpec(["layer.0"], _sliding_spec(128, 256))],
             scheduler_block_size=16384,
@@ -296,7 +296,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
             coord.find_reachable_hit_tokens(
                 hashes, 16384, lambda group, values, allowed: [h for h, keep in zip(values, mask) if keep]
             ),
-            16384,
+            0,  # The only complete scheduler page cannot prove its own tail.
         )
 
     def test_lookup_mask_preserves_retention_and_lcm_boundaries(self):
@@ -413,6 +413,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
                 KVCacheGroupSpec(["layer.0"], shared_spec),
                 KVCacheGroupSpec(["layer.mtp"], shared_spec, is_eagle_group=True),
             ],
+            use_eagle=True,
             scheduler_block_size=512,
             hash_block_size=128,
             group_block_sizes=[128, 128],
@@ -535,7 +536,7 @@ class TestFindReachableHitTokens(unittest.TestCase):
         self.assertEqual(received, [_hashes(3)])
         self.assertEqual(hit, 384)
         derive.assert_called_once()
-        self.assertFalse(derive.call_args.kwargs["apply_eagle"])
+        self.assertNotIn("apply_eagle", derive.call_args.kwargs)
 
     def test_no_hits_returns_zero_without_deriving(self):
         with patch(

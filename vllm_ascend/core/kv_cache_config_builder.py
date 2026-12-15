@@ -582,16 +582,9 @@ def _attach_transfer_and_speculation_metadata(
 ) -> KVCacheConfig:
     """Keep transfer and speculation metadata on every materialization path.
 
-    Attach ``kv_transfer_config`` onto the built config: ``KVCacheConfig`` has
-    no native field, and the PD prefill-producer role read back by the kv-cache
-    coordinator (see ``patch_kv_cache_coordinator.py``) must ride on the config
-    object - the coordinator factory receives ``KVCacheConfig`` but not
-    ``VllmConfig``. The attribute survives the scheduler-side ``copy.deepcopy``
-    in ``generate_scheduler_kv_cache_config`` and is dropped by worker pickle
-    IPC, which never reads it. The hybrid cache coordinator treats a config
-    without the role as standalone and would skip the EAGLE replay block drop
-    used for external cache loads, so the upstream default materializer's
-    result carries it too.
+    The scheduler-side copy needs the transfer metadata, including
+    layerwise backing sizes, even for a layout built by Core's default
+    materializer. Cache hits use Core's draft policy independently of role.
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     kv_cache_config.kv_transfer_config = kv_transfer_config
