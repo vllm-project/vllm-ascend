@@ -870,12 +870,18 @@ def megamoe_producer(monkeypatch):
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(ascend_forward_context, "get_ep_group", lambda: SimpleNamespace(_deepgemm_supported=True))
-    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
+    monkeypatch.setattr(
+        ascend_forward_context, "get_ep_group", lambda: SimpleNamespace(world_size=8, _deepgemm_supported=True)
+    )
+    monkeypatch.setattr(ascend_forward_context, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(ascend_forward_context, "get_standard_mc2_capacity", lambda _: 128)
+    monkeypatch.setattr(
+        ascend_forward_context, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
     return SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=True),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
-        parallel_config=SimpleNamespace(enable_expert_parallel=True, data_parallel_size=8),
+        parallel_config=SimpleNamespace(enable_expert_parallel=True, data_parallel_size=8, tensor_parallel_size=1),
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         kv_transfer_config=SimpleNamespace(is_kv_consumer=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
@@ -917,14 +923,15 @@ def test_local_dp_batch_requires_ep_support(megamoe_producer, monkeypatch):
     assert not _skip_batch_metadata(megamoe_producer)
 
 
-def test_local_dp_batch_preserves_moe_draft_vote(megamoe_producer, monkeypatch):
+@pytest.mark.parametrize("moe_draft", [False, True])
+def test_local_dp_batch_preserves_draft_vote(megamoe_producer, monkeypatch, moe_draft):
     megamoe_producer.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace())
-    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: moe_draft)
     assert not _skip_batch_metadata(megamoe_producer)
 
 
-def test_local_dp_batch_requires_mc2(megamoe_producer, monkeypatch):
-    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.ALLTOALL)
+def test_local_dp_batch_requires_mc2(megamoe_producer):
+    megamoe_producer.lora_config = SimpleNamespace()
     assert not _skip_batch_metadata(megamoe_producer)
 
 

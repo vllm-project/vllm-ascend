@@ -1608,7 +1608,9 @@ def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
 
     engram = getattr(vllm_config, "engram_config", None)
     return (
-        vllm_config.model_config.enforce_eager
+        # Even a dense drafter can use collectives that require a shared skip_drafts vote.
+        vllm_config.speculative_config is None
+        and vllm_config.model_config.enforce_eager
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         and vllm_config.parallel_config.enable_expert_parallel
         and use_deepgemm_megamoe(vllm_config)

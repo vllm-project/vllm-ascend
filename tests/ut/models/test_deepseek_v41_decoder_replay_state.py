@@ -489,12 +489,27 @@ def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, 
     state._gather.assert_not_called()
 
 
-def test_local_dp_batch_requires_decoder_replay(state):
+@pytest.mark.parametrize(
+    "dp_size, shared, row_sharded, expected",
+    [(1, False, False, True), (4, False, False, False), (4, True, False, True), (4, False, True, True)],
+)
+def test_local_dp_batch_requires_replay_without_collective_lookup(
+    state, monkeypatch, dp_size, shared, row_sharded, expected
+):
+    from vllm_ascend.models.deepseek_v41 import model
+
+    monkeypatch.setattr(model, "get_engram_dp_size", lambda: dp_size)
+    inner = model.DeepseekV41Model.__new__(model.DeepseekV41Model)
+    torch.nn.Module.__init__(inner)
+    inner.engram_hash = object()
+    inner.engram_dp_shared_memory = shared
+    inner._engram_edp_buffer = object() if row_sharded else None
     model_state = EngramModelState.__new__(EngramModelState)
+    model_state.model = SimpleNamespace(requires_engram_dp_sync=inner.requires_engram_dp_sync)
     model_state.decoder_replay_state = None
     assert not model_state.supports_local_dp_batch
     model_state.decoder_replay_state = state
-    assert model_state.supports_local_dp_batch
+    assert model_state.supports_local_dp_batch is expected
 
 
 @pytest.mark.parametrize("local_batch", [False, True])

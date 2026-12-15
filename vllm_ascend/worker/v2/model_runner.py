@@ -170,6 +170,15 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
+def _dp_coordination_context(vllm_config: VllmConfig, *, allow_local_batch: bool) -> AbstractContextManager:
+    # Reduced LMHead padding needs synchronized token buckets even with MC2.
+    if not should_skip_allreduce_across_dp_group(
+        vllm_config, includes_draft_vote=True, allow_local_batch=allow_local_batch
+    ) or requires_lmhead_dp_sync(vllm_config):
+        return nullcontext()
+    return skip_dp_batch_metadata() if allow_local_batch else skip_dp_coordination()
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -953,21 +962,10 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        # Reduced LMHead padding needs synchronized token buckets for V2,
-        # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
-        # DCP>1 retains full capacity and the original coordination policy.
-        # TODO: Merge the requires_lmhead_dp_sync interface into
-        # should_skip_allreduce_across_dp_group in a future refactor.
         allow_local_batch = not is_profile and getattr(self.model_state, "supports_local_dp_batch", False)
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
-            self.vllm_config, includes_draft_vote=True, allow_local_batch=allow_local_batch
-        ) and not requires_lmhead_dp_sync(self.vllm_config)
-        dp_coordination_context = nullcontext()
-        if skip_dp_metadata_sync:
-            dp_coordination_context = skip_dp_batch_metadata() if allow_local_batch else skip_dp_coordination()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        with _dp_coordination_context(self.vllm_config, allow_local_batch=allow_local_batch):
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
