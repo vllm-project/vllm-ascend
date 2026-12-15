@@ -2628,7 +2628,7 @@ def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
         validate_producer_dcp_config(vllm_config, validator)
     elif not model_supports_dcp(model_config):
         raise ValueError(
-            "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
+            "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
         )
 
 

@@ -1690,10 +1690,7 @@ class TestNPUWorker(TestBase):
             worker.model_runner._init_kv_zero_meta.assert_called_once_with()
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
-    @patch("vllm_ascend.worker.worker.allows_dcp_kv_interleave_auto_resolution", return_value=False)
-    def test_initialize_from_config_syncs_kv_cache_layout_to_draft_copies(
-        self, mock_allow_dcp_auto, mock_ensure_kv_transfer
-    ):
+    def test_initialize_from_config_syncs_kv_cache_layout_to_draft_copies(self, mock_ensure_kv_transfer):
         """Detached draft CacheConfig copies receive the worker's resolved layout."""
         import vllm.envs as envs_vllm
 
