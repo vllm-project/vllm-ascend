@@ -39,7 +39,7 @@ def _cfg(**overrides) -> SimpleNamespace:
         lplb_min_tokens=0,
         lplb_debug=False,
         lplb_fail_fast=False,
-        lplb_route_solver="gj",
+        lplb_route_solver="lp",
         lplb_max_dup=4,
         lplb_relief_passes=3,
         lplb_refine_from=1,
@@ -115,14 +115,14 @@ class TestFailFastStartup(unittest.TestCase):
             LplbPlanner(_cfg(lplb_route_solver="relief", lplb_fail_fast=True))
 
     def test_missing_route_op_rejected(self):
-        # same for the gj arm without lplb_route
+        # same for the lp arm without lplb_route
         fake_ops = SimpleNamespace(lplb_solve=object(), lplb_count_idx=object())
         with (
             mock.patch.object(planner_mod, "kernel_available", lambda: True),
             mock.patch.object(planner_mod.torch, "ops", SimpleNamespace(_C_ascend=fake_ops)),
             self.assertRaises(RuntimeError),
         ):
-            LplbPlanner(_cfg(lplb_route_solver="gj", lplb_fail_fast=True))
+            LplbPlanner(_cfg(lplb_route_solver="lp", lplb_fail_fast=True))
 
     def test_missing_arm_op_warns_without_fail_fast(self):
         fake_ops = SimpleNamespace(lplb_solve=object(), lplb_count_idx=object())
@@ -130,7 +130,7 @@ class TestFailFastStartup(unittest.TestCase):
             mock.patch.object(planner_mod, "kernel_available", lambda: True),
             mock.patch.object(planner_mod.torch, "ops", SimpleNamespace(_C_ascend=fake_ops)),
         ):
-            planner = LplbPlanner(_cfg(lplb_route_solver="gj"))
+            planner = LplbPlanner(_cfg(lplb_route_solver="lp"))
             self.assertFalse(planner._has_route)
 
 

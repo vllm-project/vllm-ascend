@@ -154,7 +154,7 @@ class TestCountMapKernel(unittest.TestCase):
 
     def _install_layer(self, tables):
         """Install the layer into the planner on device and build the
-        native route plan (gj arm)."""
+        native route plan (lp arm)."""
         view = build_npu_view(tables)
         self.assertIsNotNone(view)
         mv = build_map_view(tables, view)

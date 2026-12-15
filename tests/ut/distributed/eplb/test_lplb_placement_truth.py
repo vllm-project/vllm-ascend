@@ -97,7 +97,7 @@ class TestBuildLayerTablesTruth(unittest.TestCase):
                 self.assertEqual(phy // SLOTS, rank)  # decoded with the true stride
 
     def test_legacy_map_view_still_folds(self):
-        # legacy path without l2p (zero regression for the gj arm): K folds
+        # legacy path without l2p (zero regression for the lp arm): K folds
         # to 8 -- known lossy, the relief arm must never land here (the
         # planner fails fast instead, see below)
         t = build_layer_tables(self.gem, self.log2phy, SLOTS, relief_max_dup=4)

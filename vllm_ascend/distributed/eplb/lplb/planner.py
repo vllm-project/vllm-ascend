@@ -24,7 +24,7 @@ before the ``log2phy`` static lookup:
 
 Two solver arms, selected once at startup (``lplb_route_solver``):
 
-- ``"gj"``: the LP interior-point route kernel over the dup=2 edge view.
+- ``"lp"``: the LP interior-point route kernel over the dup=2 edge view.
   Requires the layer's placement to admit the kernel topology (EP size
   in {8, 16}, orientable edge graph); the plan is built from the
   virtual-topology views of ``npu_solve.py`` plus the LP coefficient
@@ -32,7 +32,7 @@ Two solver arms, selected once at startup (``lplb_route_solver``):
 - ``"relief"``: the multi-replica integer move-half kernel over
   arbitrary K in [1, ``lplb_max_dup``] placements; the plan is built
   straight from the placement CSR (``relief.build_relief_plan_multi``),
-  so it also serves placements the gj topology cannot map.
+  so it also serves placements the lp topology cannot map.
 
 Everything runs on the NPU kernels registered as
 ``torch.ops._C_ascend.lplb_*``; there is no torch fallback solver.
@@ -117,8 +117,8 @@ class LplbPlanner:
         self.fail_fast: bool = bool(getattr(eplb_config, "lplb_fail_fast", False))
         self._fallback_warned: set[str] = set()  # reasons already warned once
         # solver arm and its parameters (see module docstring)
-        self._route_solver = str(getattr(eplb_config, "lplb_route_solver", "gj"))
-        if self._route_solver not in ("gj", "relief"):
+        self._route_solver = str(getattr(eplb_config, "lplb_route_solver", "lp"))
+        if self._route_solver not in ("lp", "relief"):
             raise ValueError(f"Unknown LPLB route solver: {self._route_solver}")
         self._relief_passes = int(getattr(eplb_config, "lplb_relief_passes", 3))
         if self._route_solver == "relief" and self._relief_passes < 1:
@@ -158,14 +158,14 @@ class LplbPlanner:
                 "[lplb] route solver 'relief' selected but lplb_relief_finish_multi is "
                 "unavailable; affected layers keep static replica binding"
             )
-        elif self._route_solver == "gj" and not self._has_route:
+        elif self._route_solver == "lp" and not self._has_route:
             if self.fail_fast:
                 raise RuntimeError(
-                    "[lplb] fail_fast=true: route solver 'gj' selected but lplb_route "
+                    "[lplb] fail_fast=true: route solver 'lp' selected but lplb_route "
                     "is unavailable"
                 )
             logger.warning(
-                "[lplb] route solver 'gj' selected but lplb_route is unavailable; "
+                "[lplb] route solver 'lp' selected but lplb_route is unavailable; "
                 "affected layers keep static replica binding"
             )
         # per-layer native plans (rebuilt at placement refresh)
@@ -470,7 +470,7 @@ class LplbPlanner:
         if self._route_solver == "relief":
             # The relief arm is decoupled from the dup=2 view machinery:
             # the plan is built straight from the placement CSR, so
-            # placements the gj topology cannot map still balance.
+            # placements the lp topology cannot map still balance.
             if (
                 not self._has_relief_multi
                 or not (0 < tables.n_logical <= 512 and tables.n_logical % 8 == 0)
@@ -563,7 +563,7 @@ class LplbPlanner:
             local_slots = None
         # slots_per_rank must come from the pre-drop map: dropping edges
         # erases rank-0 cells and a post-hoc count under-reports.  The
-        # relief arm uses the explicit truth (local_slots); the gj arm
+        # relief arm uses the explicit truth (local_slots); the lp arm
         # keeps the inferred metric.
         stride = (
             local_slots

@@ -25,7 +25,7 @@ for the relief arm:
   within an expert
 - K=2 consistency with the legacy edge table (CSR endpoints ==
   phy_orig/phy_copy)
-- f_mat semantics unchanged for the gj arm: K>=3 still spreads 1/n
+- f_mat semantics unchanged for the lp arm: K>=3 still spreads 1/n
 - unplaced experts fall back to a single static-binding entry
 """
 

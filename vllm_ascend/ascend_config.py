@@ -420,10 +420,10 @@ class EplbConfig:
     # operators are missing, instead of degrading to static binding.
     # Verification windows only; production keeps the fallback resilience.
     lplb_fail_fast: bool = False
-    # Solver arm: "gj" = LP interior-point route kernel over the dup=2 edge
+    # Solver arm: "lp" = LP interior-point route kernel over the dup=2 edge
     # view; "relief" = multi-replica integer move-half kernel for arbitrary
     # K placements (arXiv 2611.11402).
-    lplb_route_solver: str = "gj"
+    lplb_route_solver: str = "lp"
     # Instance cap of the relief arm (kernel hard cap 4); groups with more
     # replicas are subset-selected at plan time.
     lplb_max_dup: int = 4
@@ -448,9 +448,9 @@ class EplbConfig:
                     'enable_lplb requires redundant placement: set eplb_config.mode="dynamic" '
                     "or expert_placement_path"
                 )
-            if self.lplb_route_solver not in ("gj", "relief"):
+            if self.lplb_route_solver not in ("lp", "relief"):
                 raise ValueError(
-                    f'lplb_route_solver must be "gj" or "relief"; got "{self.lplb_route_solver}"'
+                    f'lplb_route_solver must be "lp" or "relief"; got "{self.lplb_route_solver}"'
                 )
             if not isinstance(self.lplb_min_tokens, int) or self.lplb_min_tokens < 0:
                 raise ValueError(

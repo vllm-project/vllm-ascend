@@ -306,7 +306,7 @@ balanced.
 - The solve runs in the in-tree LPLB operators (count, solve, map, and fused
   route variants); no additional extension is required. On builds without the
   operators every layer keeps the static binding.
-- Two solver arms: `lplb_route_solver="gj"` (default) solves a split-weight LP
+- Two solver arms: `lplb_route_solver="lp"` (default) solves a split-weight LP
   over the two-replica edge view; `"relief"` runs integer half-move sweeps over
   the multi-replica placement truth with up to `lplb_max_dup` instances per
   expert.

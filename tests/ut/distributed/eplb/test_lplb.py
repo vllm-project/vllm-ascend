@@ -19,7 +19,7 @@
 
 - table building: the worked example of the design report (4 ranks /
   24 logical experts / 40 physical slots) and a small case
-- matrix plan layout: the layer-invariant LP coefficient plan of the gj
+- matrix plan layout: the layer-invariant LP coefficient plan of the lp
   route kernel
 - dropped-edge physical ids: regression that slots-per-rank must come
   from the pre-drop placement (post-drop counting under-reports and

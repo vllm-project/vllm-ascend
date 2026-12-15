@@ -167,11 +167,11 @@ class TestReliefRedirect(unittest.TestCase):
         self.assertTrue(torch.equal(a, b), "redirect must be bitwise deterministic")
 
     def test_gj_arm_still_routes_this_placement(self):
-        # the same ring placement is also served by the gj arm (K=2
+        # the same ring placement is also served by the lp arm (K=2
         # everywhere): both arms must land on real instances
         from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
 
-        cfg = SimpleNamespace(lplb_min_tokens=0, lplb_debug=False, lplb_route_solver="gj")
+        cfg = SimpleNamespace(lplb_min_tokens=0, lplb_debug=False, lplb_route_solver="lp")
         planner = LplbPlanner(cfg)
         layer = SimpleNamespace(
             global_expert_map=self.global_map,
@@ -179,7 +179,7 @@ class TestReliefRedirect(unittest.TestCase):
             get_log2phy_map=lambda: self.log2phy.clone(),
         )
         planner.build_all_layers([layer])
-        self.assertTrue(planner._native_route_tables, "the gj route plan must be built for this placement")
+        self.assertTrue(planner._native_route_tables, "the lp route plan must be built for this placement")
         true = self._true_instances()
         g = torch.Generator().manual_seed(8)
         topk = torch.randint(0, self.n_logical, (256, 8), generator=g).to(self.device).to(torch.int32)

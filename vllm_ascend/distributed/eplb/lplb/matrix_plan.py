@@ -14,7 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""Layer-invariant LP coefficient plan for the gj route kernel.
+"""Layer-invariant LP coefficient plan for the lp route kernel.
 
 The route kernel's plan path evaluates the split-weight LP directly on
 device from a flat int32 plan: the per-edge copy-column permutation
