@@ -1,7 +1,0 @@
-pr: 25610
-entries:
-  - category: bugfix
-    text: >-
-      Fixed a drop in draft token acceptance and output throughput during
-      long-context speculative decoding with sliding-window attention on
-      Model Runner V2, including DFlash2 and DSpark on Qwen3.6-35B-A3B.
