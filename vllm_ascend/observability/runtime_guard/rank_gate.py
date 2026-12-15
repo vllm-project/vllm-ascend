@@ -79,24 +79,34 @@ def runner_tp_world_size(runner: Any) -> int:
 def runner_dp_rank(runner: Any) -> int:
     """Global data-parallel replica id for dump paths / ``rank_tag``.
 
-    Prefer the runner / config / env global DP rank. Do **not** trust
-    ``get_dp_group().rank_in_group`` first: with external multi-DP each replica
-    is often its own world (``world_size==1``), so that value is always ``0`` and
-    every replica would write ``dp0_…`` and collide.
+    Prefer ``parallel_config.data_parallel_index``: for dense (non-MoE)
+    external DP, upstream sets it to the global replica id and then
+    ``reconfigure_for_independent_dp_rank()`` forces
+    ``data_parallel_rank`` (and thus ``runner.dp_rank``) to ``0`` on every
+    replica, so reading those first collapses all replicas to ``dp0_…``.
+    ``data_parallel_index`` is never reset, so it keeps the true id. Fall
+    back to ``data_parallel_rank`` / ``runner.dp_rank`` (MoE DP, where the
+    index may stay at its ``0`` default) and only then to the DP group,
+    whose ``rank_in_group`` is ``0`` inside each independent world.
     """
-    try:
-        val = getattr(runner, "dp_rank", None)
-        if val is not None:
-            return int(val)
-    except (TypeError, ValueError):
-        pass
+    candidates: list[Any] = []
     try:
         vllm_config = getattr(runner, "vllm_config", None)
         pc = getattr(runner, "parallel_config", None) or getattr(vllm_config, "parallel_config", None)
         if pc is not None:
-            return int(getattr(pc, "data_parallel_rank", 0) or 0)
-    except (TypeError, ValueError, AttributeError):
+            candidates.append(getattr(pc, "data_parallel_index", None))
+            candidates.append(getattr(pc, "data_parallel_rank", None))
+    except AttributeError:
         pass
+    candidates.append(getattr(runner, "dp_rank", None))
+    for val in candidates:
+        try:
+            if val is not None and int(val) != 0:
+                return int(val)
+        except (TypeError, ValueError):
+            continue
+    if any(val is not None for val in candidates):
+        return 0
     try:
         from vllm.distributed.parallel_state import get_dp_group
 

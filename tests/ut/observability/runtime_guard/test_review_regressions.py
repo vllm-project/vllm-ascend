@@ -2288,6 +2288,24 @@ def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
     assert rank_gate.runner_dp_rank(runner) == 1
     assert rank_gate.dump_rank_tag(runner).startswith("dp1_tp")
 
+    # Dense independent DP: reconfigure_for_independent_dp_rank() forces
+    # data_parallel_rank / runner.dp_rank to 0; only data_parallel_index
+    # keeps the global replica id, so it must win over the zeroes.
+    dense_runner = SimpleNamespace(
+        dp_rank=0,
+        tp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+        pcp_rank=0,
+        parallel_config=SimpleNamespace(
+            data_parallel_index=1,
+            data_parallel_rank=0,
+            data_parallel_size=1,
+        ),
+    )
+    assert rank_gate.runner_dp_rank(dense_runner) == 1
+    assert rank_gate.dump_rank_tag(dense_runner).startswith("dp1_tp")
+
 
 def test_v25c_dump_rank_tag_reads_pcp_manager_rank(monkeypatch):
     """PCP rank lives on pcp_manager; runner.pcp_rank is usually unset."""
