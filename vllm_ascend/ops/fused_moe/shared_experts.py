@@ -811,9 +811,12 @@ class AscendSharedExperts:
         return self._apply_output_gate(hidden_states, shared_out)
 
     def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
-        # Qwen3-Next specific gating mechanism
+        # Qwen3-Next / Qwen4Exp specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if getattr(self, "_defer_output_gate", False):
+                self._deferred_gate_logits = gate_out
+                return shared_out
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 
@@ -1477,3 +1480,51 @@ class AscendSharedExperts:
         ):
             shared_out = self._pad_and_reduce_scatter(shared_out)
         return shared_out
+
+    def forward_local_dp_shard(
+        self,
+        prepared_input: PreparedSharedExpertInput,
+        milestones: RoutedMoEMilestones,
+        submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[int, int]]:
+        """Run local-DP shared MLP on the TP shard, deferring sigmoid/mul and all-gather."""
+        if self._megamoe_shared_weights_disposed:
+            raise RuntimeError(
+                "AscendSharedExperts.forward_local_dp_shard() called after shared-expert linear weights "
+                "were released for MegaMoe shared-expert fusion."
+            )
+        mode = self.parallel_mode()
+        assert mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+        if submitted_gate_up is None:
+            with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+                hidden_states, local_dp_metadata = self._prepare_execution_input(
+                    prepared_input,
+                    milestones,
+                    mode,
+                )
+                gate_up_input = self._prepare_gate_up_input(hidden_states)
+            prepared_execution = PreparedSharedExpertExecution(
+                hidden_states=hidden_states,
+                gate_up_input=gate_up_input,
+                local_dp_metadata=local_dp_metadata,
+            )
+            submitted_gate_up = self.enqueue_gate_up_after_router(
+                prepared_execution,
+                milestones.router_output_ready,
+            )
+
+        local_dp_metadata = submitted_gate_up.local_dp_metadata
+        assert local_dp_metadata is not None
+        self._defer_output_gate = True
+        self._deferred_gate_logits = None
+        try:
+            with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+                shared_shard = self._finish_shared_mlp(submitted_gate_up, milestones)
+            gate_logits = self._deferred_gate_logits
+        finally:
+            self._defer_output_gate = False
+            self._deferred_gate_logits = None
+
+        if self.multistream_overlap:
+            self.wait_for_output()
+        return shared_shard, gate_logits, local_dp_metadata

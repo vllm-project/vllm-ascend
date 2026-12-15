@@ -499,6 +499,9 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
         )
         if self.use_hc_sequence_parallel:
             full_num_tokens = positions.shape[-1]
+            if getattr(self, "_skip_multi_hidden_gather", False):
+                sample_hidden_states = sp_all_gather(sample_hidden_states)[:full_num_tokens].contiguous()
+                return sample_hidden_states, multi_hidden
             multi_hidden_size = multi_hidden.shape[-1]
             gathered_hidden = sp_all_gather(torch.cat((multi_hidden, sample_hidden_states), dim=-1))[:full_num_tokens]
             multi_hidden, sample_hidden_states = gathered_hidden.split((multi_hidden_size, hidden_size), dim=-1)
@@ -771,7 +774,9 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
 
         # Use torch.argmax (ArgMaxV2 on AIV, deterministic lowest-index tie-break)
         # + fused int32 pair packing and dim=0 AllGather (zero transpose).
-        local_max_indices = torch.argmax(logits, dim=-1).to(torch.int64)
+        local_max_indices = torch.argmax(logits, dim=-1)
+        if local_max_indices.dtype != torch.int64:
+            local_max_indices = local_max_indices.to(torch.int64)
         vocab_start = int(lm_head.shard_indices.org_vocab_start_index)
         tp_size = int(lm_head.tp_size)
         if tp_size <= 1:

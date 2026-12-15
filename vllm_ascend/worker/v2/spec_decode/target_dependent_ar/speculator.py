@@ -505,12 +505,22 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         operator."""
         model = getattr(self, "model", None)
         raw_model = model.get_original_model() if model is not None and hasattr(model, "get_original_model") else model
+        step_idx = getattr(self, "current_draft_step", 0)
         launch_async = getattr(raw_model, "launch_async_qsa_metadata", None)
-        async_meta_handle = (
-            launch_async(attn_metadata, spec_step_idx=getattr(self, "current_draft_step", 0))
-            if callable(launch_async)
-            else None
+        async_meta_handle = launch_async(attn_metadata, spec_step_idx=step_idx) if callable(launch_async) else None
+        inner_model = getattr(raw_model, "model", None)
+        skip_multi_hidden = (
+            inner_model is not None
+            and num_speculative_steps is not None
+            and isinstance(step_idx, int)
+            and not isinstance(step_idx, bool)
+            and step_idx >= num_speculative_steps - 1
         )
+        prev_skip_multi_hidden = (
+            getattr(inner_model, "_skip_multi_hidden_gather", False) if inner_model is not None else False
+        )
+        if skip_multi_hidden:
+            inner_model._skip_multi_hidden_gather = True
         try:
             with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
                 super()._decode(
@@ -523,6 +533,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                     num_speculative_steps,
                 )
         finally:
+            if skip_multi_hidden:
+                inner_model._skip_multi_hidden_gather = prev_skip_multi_hidden
             if async_meta_handle is not None:
                 comp_meta, main_meta, li_evt, gbsa_evt = async_meta_handle
                 cur = torch.npu.current_stream()

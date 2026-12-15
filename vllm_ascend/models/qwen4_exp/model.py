@@ -49,6 +49,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.ops.triton.qwen4_exp import mtp_embedding as _mtp_embedding  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -56,10 +57,11 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
-from .capabilities import use_fast_mtp_hidden_buffer, use_qwen4exp_lmhead_nz
+from .capabilities import use_fast_mtp_hidden_buffer, use_fused_mtp_entry, use_qwen4exp_lmhead_nz
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .ple import AscendPCPPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
@@ -297,6 +299,41 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+
+    def _can_fuse_vocab_embedding(self) -> bool:
+        if not use_fused_mtp_entry():
+            return False
+        embed = getattr(self, "embed_tokens", None)
+        if embed is None:
+            return False
+        shard_indices = getattr(embed, "shard_indices", None)
+        reduce_group = getattr(embed, "output_reduce_group", None)
+        weight = getattr(embed, "weight", None)
+        return (
+            getattr(embed, "parallel_mode", None) is VocabParallelMode.STANDARD
+            and getattr(embed, "token_exchange_group", None) is None
+            and int(getattr(embed, "tp_size", 1)) > 1
+            and shard_indices is not None
+            and shard_indices.added_vocab_start_index == shard_indices.added_vocab_end_index
+            and isinstance(getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod)
+            and reduce_group is not None
+            and int(getattr(reduce_group, "world_size", 1)) > 1
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+        )
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self._can_fuse_vocab_embedding():
+            embed = self.embed_tokens
+            shard_indices = embed.shard_indices
+            output_parallel = torch.ops.vllm.ascend_qwen4_exp_vocab_parallel_embedding(
+                input_ids,
+                embed.weight,
+                int(shard_indices.org_vocab_start_index),
+                int(shard_indices.org_vocab_end_index),
+            )
+            return torch.ops.vllm.all_reduce(output_parallel, embed.output_reduce_group.unique_name)
+        return super().embed_input_ids(input_ids)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
         if not recurse or not self._share_qsa_topk_buffers:

@@ -457,3 +457,69 @@ def test_launch_async_qsa_metadata_avoids_tensor_step_index_sync() -> None:
     outer.model = SimpleNamespace(layers=[layer, layer], num_mtp_layers=2)
     # Multi-layer MTP skips async launch safely when spec_step_idx is non-int.
     assert outer.launch_async_qsa_metadata({}, spec_step_idx=_NoSyncStepTensor()) is None
+
+
+@pytest.mark.parametrize("with_gate", [True, False])
+def test_shared_expert_gate_add_shard_cpu_parity(with_gate: bool) -> None:
+    from vllm_ascend.ops.triton.shared_expert_gate_add import shared_expert_gate_add_shard
+
+    torch.manual_seed(7)
+    routed = torch.randn((5, 64), dtype=torch.bfloat16)
+    shared = torch.randn((5, 64), dtype=torch.bfloat16)
+    gate = torch.randn((5, 1), dtype=torch.bfloat16) if with_gate else None
+
+    got = shared_expert_gate_add_shard(routed, shared, gate)
+    if with_gate:
+        assert gate is not None
+        expected = (routed.float() + torch.sigmoid(gate.float()) * shared.float()).to(torch.bfloat16)
+    else:
+        expected = routed + shared
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+def test_shared_expert_apply_output_gate_deferred() -> None:
+    from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
+
+    se = AscendSharedExperts.__new__(AscendSharedExperts)
+    gate_val = torch.tensor([[0.5], [-0.5]], dtype=torch.bfloat16)
+    se.layer = SimpleNamespace(expert_gate=lambda _x: (gate_val, None))
+    x = torch.randn((2, 8), dtype=torch.bfloat16)
+    shared = torch.randn((2, 8), dtype=torch.bfloat16)
+
+    se._defer_output_gate = True
+    se._deferred_gate_logits = None
+    out = se._apply_output_gate(x, shared)
+    assert out is shared
+    assert se._deferred_gate_logits is gate_val
+
+    se._defer_output_gate = False
+    gated = se._apply_output_gate(x, shared)
+    torch.testing.assert_close(gated, torch.sigmoid(gate_val) * shared)
+
+
+def test_target_model_can_fuse_vocab_embedding(monkeypatch) -> None:
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    from vllm_ascend.models.qwen4_exp import model as qwen4_model
+    from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+
+    monkeypatch.setattr(qwen4_model, "use_fused_mtp_entry", lambda: True)
+    m = qwen4_model.AscendQwen4ExpModel.__new__(qwen4_model.AscendQwen4ExpModel)
+    torch.nn.Module.__init__(m)
+    m.embed_tokens = SimpleNamespace(
+        parallel_mode=VocabParallelMode.STANDARD,
+        token_exchange_group=None,
+        tp_size=4,
+        shard_indices=SimpleNamespace(
+            org_vocab_start_index=0,
+            org_vocab_end_index=62080,
+            added_vocab_start_index=62080,
+            added_vocab_end_index=62080,
+        ),
+        quant_method=UnquantizedEmbeddingMethod(),
+        output_reduce_group=SimpleNamespace(world_size=4, unique_name="tp:0"),
+        weight=torch.empty((62080, 16), dtype=torch.bfloat16),
+    )
+    assert m._can_fuse_vocab_embedding() is True
+    m.embed_tokens.tp_size = 1
+    assert m._can_fuse_vocab_embedding() is False
