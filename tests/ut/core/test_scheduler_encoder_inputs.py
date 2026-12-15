@@ -18,7 +18,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
-from tests.ut.kv_offload.utils import EOS_TOKEN_ID, create_model_runner_output
+from tests.ut.distributed.kv_transfer.kv_connector_utils import EOS_TOKEN_ID, create_model_runner_output
 from vllm_ascend.core.dyntra_lb_scheduler import AsyncDyntraLBScheduler, DyntraLBScheduler
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
@@ -239,12 +239,13 @@ def test_dp_prefill_hold_defers_waiting_prefill_and_records_the_step(scheduler_c
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 @pytest.mark.parametrize("path", ["waiting", "running"])
 @pytest.mark.parametrize(
-    ("lookahead", "chunk_end", "expected_end"),
-    [(3, 31, 29), (3, 32, 32), (1, 31, 31)],
-    ids=["reserve-lookahead", "finish-prefill", "single-module"],
+    ("lookahead", "chunk_end", "expected_end", "alignment"),
+    [(3, 31, 29, 1), (3, 32, 32, 1), (1, 31, 31, 1)] + ([] if vllm_version_is("0.34.0") else [(1, 31, 24, 8)]),
 )
-def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, chunk_end, expected_end):
+def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, chunk_end, expected_end, alignment):
     scheduler = _make_scheduler(scheduler_cls)
+    if not vllm_version_is("0.34.0"):
+        scheduler.prefill_chunk_alignment = alignment
     scheduler.num_prefill_lookahead = lookahead
     sampling_params = SamplingParams(max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)

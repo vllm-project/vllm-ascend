@@ -129,7 +129,7 @@ class TestSnapshotV3(unittest.TestCase):
         self._save(model)
         manifest = self._manifest()
 
-        self.assertEqual(manifest["schema_version"], 3)
+        self.assertEqual(manifest["schema_version"], 4)
         tensors = manifest["tensors"]
         self.assertIn("caches.0", tensors)
         self.assertIn("caches.1.a.b", tensors)
@@ -499,13 +499,13 @@ class TestSnapshotV3(unittest.TestCase):
         self.assertEqual(moe_layers, ["live.layers.0.mlp.experts", "model.layers.0.mlp.experts"])
         # fresh path ran process_weights exactly once, on the fresh model
         self.assertEqual(processed, [created[1]])
-        # the corrupt snapshot was deleted and regenerated as v3
+        # the corrupt snapshot was deleted and regenerated as v4
         manifest_path = os.path.join(self._tmpdir, "0.json")
         deadline = time.monotonic() + 10
         while not os.path.exists(manifest_path) and time.monotonic() < deadline:
             time.sleep(0.1)
         with open(manifest_path) as manifest_file:
-            self.assertEqual(json.load(manifest_file)["schema_version"], 3)
+            self.assertEqual(json.load(manifest_file)["schema_version"], 4)
         # fallback path returns fresh weights (not the corrupt snapshot's)
         self.assertTrue(torch.equal(returned.w.data, created[1].w.data))
 

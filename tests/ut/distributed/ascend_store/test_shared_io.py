@@ -96,7 +96,7 @@ class MemoryBackend:
         self.leases.update(key for key in keys if key in self.readable)
         return [0 if key in self.readable else -1 for key in keys]
 
-    def batch_get_key_info(self, keys, **kwargs):
+    def batch_get_key_info(self, keys):
         return [
             SimpleNamespace(
                 size=lambda key=key: len(self.objects[key]),
@@ -118,7 +118,8 @@ class MemoryBackend:
         if self.fail_copy:
             return -1
         for gva, address, size in zip(gvas, addresses, sizes):
-            ctypes.memmove(gva if direction == 0 else address, address if direction == 0 else gva, size)
+            dst, src = (gva, address) if direction == 0 else (address, gva)
+            ctypes.memmove(int(dst), int(src), int(size))
         return 0
 
 

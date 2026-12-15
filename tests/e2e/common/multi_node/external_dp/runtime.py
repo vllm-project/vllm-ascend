@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,10 @@ import regex as re
 from tests.e2e.common.kv_pool.config import (
     MemcacheKVPoolConfig,
     MooncakeKVPoolConfig,
+    format_memcache_config,
+    write_standalone_memcache_config,
 )
+from tests.e2e.common.multi_node.external_dp import utils
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
     ROUTING_DISAGGREGATED_PREFILL,
     ExternalDPConfig,
@@ -34,6 +38,7 @@ from tests.e2e.common.multi_node.external_dp.utils import (
 )
 from tests.e2e.common.multi_node.utils import get_net_interface
 from tools.profiling.capture import ProfileSpec, ServeInstance, configure_profiler_command
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +245,12 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         runtime_dir = self.log_root / f"node-{self.current_node_index}" / "runtime"
         self.meta_config_path = (runtime_dir / "mmc-meta.conf").resolve()
         self.local_config_path = (runtime_dir / "mmc-local.conf").resolve()
+        self.standalone_config_path = (
+            self.local_config_path.with_name("mmc-local-standalone.conf")
+            if get_current_hardware_profile().memcache_requires_standalone
+            else None
+        )
+        self._provider_stack = ExitStack()
 
     @property
     def memcache_config(self) -> MemcacheKVPoolConfig:
@@ -248,14 +259,18 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
             raise TypeError("Memcache manager requires MemcacheKVPoolConfig")
         return kv_pool
 
-    @staticmethod
-    def _format_config(config: dict[str, Any]) -> str:
-        def format_value(value: Any) -> str:
-            if isinstance(value, bool):
-                return str(value).lower()
-            return str(value)
+    def start(self) -> None:
+        super().start()
+        if self.standalone_config_path is not None:
+            self._provider_stack.enter_context(
+                utils.run_standalone_memcache(self.standalone_config_path, KV_POOL_READY_TIMEOUT_SECONDS)
+            )
 
-        return "".join(f"{key} = {format_value(value)}\n" for key, value in config.items())
+    def cleanup(self) -> None:
+        try:
+            self._provider_stack.close()
+        finally:
+            super().cleanup()
 
     def _write_config(self) -> None:
         local_ip = self.config.cluster_ips[self.current_node_index]
@@ -273,8 +288,12 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         meta_config["ock.mmc.meta_service.config_store_url"] = config_store_url
         local_config["ock.mmc.meta_service_url"] = meta_service_url
         local_config["ock.mmc.local_service.config_store_url"] = config_store_url
-        self._write_text_atomic(self.meta_config_path, self._format_config(meta_config))
-        self._write_text_atomic(self.local_config_path, self._format_config(local_config))
+        if self.standalone_config_path is not None:
+            local_config = write_standalone_memcache_config(
+                self.standalone_config_path, local_config, self.memcache_config.standalone_dram_size
+            )
+        self._write_text_atomic(self.meta_config_path, format_memcache_config(meta_config))
+        self._write_text_atomic(self.local_config_path, format_memcache_config(local_config))
         self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
         logger.info("Generated Memcache configs for node %d", self.current_node_index)
 

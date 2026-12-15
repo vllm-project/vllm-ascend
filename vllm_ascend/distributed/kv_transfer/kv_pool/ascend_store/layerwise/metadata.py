@@ -47,6 +47,13 @@ class StoreLayerLoadTask:
     copy_lock: threading.Lock
 
 
+# Read lease TTL (ms) for the layerwise load path. batch_add_lease acquires a
+# read lease before batch_copy(G2L); the lease must cover the asynchronous
+# multi-layer load time.
+LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
+MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
+
+
 def sliding_window_pages(endpoint: int, retained_tokens: int, page_tokens: int) -> slice:
     """Return the logical page range needed at a sliding-window endpoint."""
     first = max(0, endpoint - retained_tokens) // page_tokens
@@ -216,3 +223,4 @@ class LayerLoadTask:
     layer_id: int
     load_gate: AttentionLoadGate | None = None
     compute_boundary: torch.npu.Event | None = None
+    uses_scheduler_lease: bool = False

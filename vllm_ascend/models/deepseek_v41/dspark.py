@@ -53,6 +53,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
+    prepare_mega_gate_image_mask,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
@@ -281,15 +282,19 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         last_layer.markov_head = self.markov_head
 
     def _store_standard_swa_kv(self, shared_kv, slot_mapping, attn=None):
+        """Store materialized context KV rows in a non-native SWA cache.
+
+        Native FlashMLA drafts never take this path: they hand the raw ``wkv``
+        projection to :meth:`_store_flashmla_context_kv`, whose fused kernel
+        applies the KV norm and the partial RoPE itself.
+        """
+        assert not getattr(attn, "is_native_flashmla_draft", False), (
+            "native FlashMLA drafts store context KV through fused_norm_rope_write"
+        )
         if slot_mapping is None or slot_mapping.numel() == 0:
             return
         cache = attn.dsa_attn.swa_cache_layer
         values = shared_kv.squeeze(1)
-        if getattr(attn, "is_native_flashmla_draft", False):
-            from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
-
-            write(cache.kv_cache, slot_mapping, values)
-            return
         if attn.packed_cache_ops is not None:
             # A5's cache is physically packed and must be updated through the
             # device-routed writer.  The draft proposer already supplies linear
@@ -326,7 +331,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        mhc_state = DecoderMHCState()
+        mhc_state = DecoderMHCState(image_token_mask=prepare_mega_gate_image_mask(input_ids, self.config))
         layers = tuple(self.layers.values())
         for idx, layer in enumerate(layers):
             last_layer = layer
@@ -345,6 +350,28 @@ class DeepseekV41DSparkModel(torch.nn.Module):
 
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         return self.main_norm(self.main_proj(aux_hidden_states))
+
+    def _store_flashmla_context_kv(self, kv, positions, slot_mapping, attn) -> None:
+        """Write one draft layer's context rows into its native FlashMLA SWA cache.
+
+        ``fused_norm_rope_write`` performs the KV RMSNorm, the partial RoPE, the
+        MXFP8/E8M0 cast and the paged store in a single kernel, so the raw
+        ``wkv`` projection is handed over instead of a materialized KV row.
+        ``-1`` slots (padding, capture) are skipped by the kernel, matching the
+        native store used before.
+        """
+        if slot_mapping is None or slot_mapping.numel() == 0:
+            return
+        from vllm_ascend.models.deepseek_v41.flashmla_kv import cache as kv_ops
+
+        kv_ops.fused_norm_rope_write(
+            attn.dsa_attn.swa_cache_layer.kv_cache,
+            slot_mapping,
+            kv,
+            attn.kv_norm,
+            positions,
+            attn.rotary_emb.flashmla_rope_table,
+        )
 
     def _project_shared_kv(
         self,
@@ -377,13 +404,18 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         if context_slot_mapping is None:
             return
 
-        rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
-        rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
+        rope = None
         for layer_idx, (layer, kv) in enumerate(zip(self.layers.values(), all_kv.unbind(1), strict=True)):
             layer_context_slot_mapping = context_slot_mapping[layer_idx]
             if layer_context_slot_mapping is None:
                 continue
             attn = layer.self_attn
+            if getattr(attn, "is_native_flashmla_draft", False):
+                self._store_flashmla_context_kv(kv, context_positions, layer_context_slot_mapping, attn)
+                continue
+            if rope is None:
+                rope_layers = [entry.self_attn.rotary_emb.layername for entry in self.layers.values()]
+                rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
             shared_kv = self._project_shared_kv(kv, context_positions, attn, rope=rope)
             self._store_standard_swa_kv(shared_kv, layer_context_slot_mapping, attn)
 
@@ -443,6 +475,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
+
+        configure_deepgemm_lmhead(self.lm_head, vllm_config)
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType
@@ -650,6 +685,18 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
                 loaded_params.add(name)
+
+        # Install the same packed Q-A/WKV decode projection the target loads, so
+        # the draft can use FlashMLA's fused decode path. This has to run here:
+        # ``pack_qkv_weights`` reads the checkpoint's FP8 weight and MXFP8 scale
+        # layout, which the quant methods transpose and repack later in
+        # ``process_weights_after_loading``. ``DeepseekV41DSparkModel.layers`` is a
+        # ModuleDict, so iterating it yields prefixes; the target's ModuleList does
+        # not need ``values()``.
+        if self.model.vllm_config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+            from vllm_ascend.models.deepseek_v41.input_projections import prepare_flashmla_input_projections
+
+            prepare_flashmla_input_projections(self.model.layers.values())
 
         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
         return loaded_params

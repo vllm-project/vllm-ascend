@@ -36,7 +36,8 @@ from vllm_ascend.ascend_forward_context import (
     select_moe_comm_method,
     use_cann_megamoe,
 )
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
@@ -47,7 +48,10 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     validate_expert_checkpoint_layout,
     validate_expert_reload_methods,
 )
-from vllm_ascend.worker.sentinel.graph_recovery import recover_acl_graphs, validate_hbm_recovery
+from vllm_ascend.worker.sentinel.graph_recovery import (
+    recover_acl_graphs,
+    validate_graph_recovery,
+)
 from vllm_ascend.worker.sentinel.uce_fault import (
     HbmUceNonKvFault,
     classify_uce_after_stop,
@@ -60,19 +64,14 @@ if TYPE_CHECKING:
 _sentinel: "WorkerSentinel | None" = None
 
 
-def _agree_retry(
+def _agree_fault_classification(
     store: torch.distributed.Store,
     rank_key: str,
     members: list[str],
     report: str,
     timeout: timedelta,
-    timeout_message: str = "HBM retry classification timed out",
 ) -> bytes:
-    """Agree before restart so no rank rebuilds collectives while a peer rejects retry.
-
-    All DP/TP participants also need the same graph-recapture decision.
-    compare_set prevents late reports from reversing a timeout or rejection.
-    """
+    """Classify faults across workers before device restart."""
     store.set(rank_key, report)
     if store.check(members):
         reports = store.multi_get(members)
@@ -87,6 +86,19 @@ def _agree_retry(
             else:
                 result = "HBM prefix recovery requires retry with abort=True on every worker"
         return store.compare_set("decision", "", result)
+    return _wait_recovery_decision(store, timeout, "HBM retry classification timed out")
+
+
+def _agree_recovery_ready(store, rank_key, members, timeout) -> bytes:
+    """Wait for every worker to finish transfer teardown before reset."""
+    store.set(rank_key, "ready")
+    if store.check(members):
+        return store.compare_set("decision", "", "ready")
+    return _wait_recovery_decision(store, timeout, "Timed out waiting for KV transfer teardown")
+
+
+def _wait_recovery_decision(store, timeout, timeout_message) -> bytes:
+    # A late participant cannot overwrite an earlier failure or timeout.
     try:
         store.wait(["decision"], timeout)
     except torch.distributed.DistStoreError:
@@ -181,7 +193,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             preparation = self._agree_retry_and_release_transfers(ft_request)
             if isinstance(preparation, WorkerRecoveryResult):
                 return preparation
-            hbm_detected, local_kv_uce, transfer_state = preparation
+            local_kv_uce, transfer_state, recover_graphs = preparation
         self._requires_restart = True
         self.reset_device()
         super().retry(ft_request)
@@ -190,7 +202,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             torch.npu.synchronize()
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if is_retry:
-            self._restore_after_retry(ft_request.request_id, hbm_detected, transfer_state)
+            self._restore_after_retry(ft_request.request_id, transfer_state, recover_graphs)
         self._requires_restart = False
         self.fault_info = None
         self.worker_faulted = False
@@ -229,8 +241,6 @@ class WorkerSentinel(GPUWorkerSentinel):
             if torch_npu.npu.stop_device(self.device.index) != 0:
                 raise RuntimeError("Failed to stop device tasks before UCE classification")
             local_kv_uce = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
-            if local_kv_uce:
-                validate_hbm_recovery(self.worker, params.get("dead_dp_ranks", ()))
             report = json.dumps((local_kv_uce, bool(params.get("abort"))))
         except HbmUceNonKvFault:
             report = "non_kv"
@@ -238,7 +248,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
 
-        decision = _agree_retry(store, rank_key, members, report, timeout)
+        decision = _agree_fault_classification(store, rank_key, members, report, timeout)
         if rank_key == "0/0":
             logger.info(
                 "[FT] HBM retry decision: request_id=%s classification=%s retry_allowed=%s",
@@ -250,8 +260,11 @@ class WorkerSentinel(GPUWorkerSentinel):
             return self._repair_non_kv_fault(store, dp_rank, local_size, rank_key, members, timeout)
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
+        recover_graphs = decision == b"kv" or get_ascend_device_type() != AscendDeviceType.A3
+        if recover_graphs:
+            validate_graph_recovery(self.worker, params.get("dead_dp_ranks", ()))
         transfer_state = self._prepare_retry_transfers(store, rank_key, members, timeout, decision == b"kv")
-        return decision == b"kv", local_kv_uce, transfer_state
+        return local_kv_uce, transfer_state, recover_graphs
 
     def _repair_non_kv_fault(self, store, dp_rank, local_size, rank_key, members, timeout):
         """Repair devices before exiting every worker of a non-KV-faulted DP."""
@@ -282,16 +295,8 @@ class WorkerSentinel(GPUWorkerSentinel):
         except Exception as exc:
             ready_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
-        # Classification is complete, but a peer can still fail transport teardown.
-        decision = _agree_retry(
-            ready_store,
-            rank_key,
-            members,
-            "[false,false]",
-            timeout,
-            timeout_message="Timed out waiting for all workers to finish KV transfer teardown",
-        )
-        if decision != b"normal":
+        decision = _agree_recovery_ready(ready_store, rank_key, members, timeout)
+        if decision != b"ready":
             raise RuntimeError(f"KV transfer teardown failed: {decision.decode()}")
         return transfer_state
 
@@ -301,11 +306,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         regions = mooncake_recovery.release_kv_transfer_resources(connectors, timeout)
         return connectors, regions
 
-    def _restore_after_retry(self, request_id: str, hbm_detected: bool, transfer_state) -> None:
-        """Restore transfers before HBM graph capture can issue dummy forwards."""
+    def _restore_after_retry(self, request_id: str, transfer_state, recover_graphs: bool) -> None:
+        """Restore transfers before MC2/ACL graph recovery can issue dummy forwards."""
         mooncake_recovery.restore_kv_transfer_resources(self.worker.model_runner, *transfer_state)
-        # All participants use the agreed decision to preserve MC2 collective order.
-        if hbm_detected:
+        if recover_graphs:
             recover_acl_graphs(self.worker, request_id)
 
     def _clean_worker_state(self):
@@ -366,7 +370,8 @@ class WorkerSentinel(GPUWorkerSentinel):
 
         self._check_comm_method_supports_scale_down(raise_on_error=True)
 
-        if use_cann_megamoe(config):
+        use_megamoe = use_cann_megamoe(config)
+        if use_megamoe:
             if not get_ep_all2all_manager().has_mega_moe_buffer:
                 raise ValueError("[FT] MegaMoe fault-tolerance buffer was not initialized during warmup.")
         else:
@@ -386,16 +391,29 @@ class WorkerSentinel(GPUWorkerSentinel):
                 )
 
         drafter_info = self._get_drafter_reload_info()
-        target_model = self._eplb_model_state().model
+        target_state = self._eplb_model_state()
+        target_model = target_state.model
         validate_expert_reload_methods(target_model.moe_layers)
         if drafter_info is not None:
             draft_state, _, _ = drafter_info
+            if not use_megamoe:
+                # MC2 shares elastic_info across models, so both need the same expert slots per EP rank.
+                draft_num_physical_experts = draft_state.physical_to_logical_map.shape[1]
+                target_num_physical_experts = target_state.physical_to_logical_map.shape[1]
+                if draft_num_physical_experts != target_num_physical_experts:
+                    raise ValueError(
+                        f"[FT] MC2 scale_down requires the drafter's physical expert count "
+                        f"({draft_num_physical_experts}) to match the target's ({target_num_physical_experts})."
+                    )
             validate_expert_reload_methods(draft_state.model.moe_layers)
         validate_expert_checkpoint_layout(
             target_model,
             config.model_config,
             config.load_config,
         )
+        if drafter_info is not None:
+            draft_state, draft_model_config, draft_load_config = drafter_info
+            validate_expert_checkpoint_layout(draft_state.model, draft_model_config, draft_load_config)
 
     def _max_reachable_num_tokens(self) -> int:
         """Largest batch in tokens: max_num_batched_tokens or the largest graph capture size."""
@@ -451,15 +469,6 @@ class WorkerSentinel(GPUWorkerSentinel):
         drafter_info = self._get_drafter_reload_info()
         if drafter_info is not None:
             drafter_state, draft_model_config, draft_load_config = drafter_info
-            draft_layer = drafter_state.model.moe_layers[0]
-            draft_ep_size = getattr(draft_layer, "routed_experts", draft_layer).moe_config.ep_size
-            target_ep_size = get_ep_group().world_size
-            if draft_ep_size != target_ep_size:
-                raise ValueError(
-                    f"[FT] scale_down requires the drafter's EP size ({draft_ep_size}) to match the "
-                    f"target's ({target_ep_size}); otherwise expert weights are reloaded into the "
-                    f"wrong physical slots."
-                )
             models.append((drafter_state.model, drafter_state, draft_model_config, draft_load_config))
 
         for model, model_state, model_config, load_config in models:
@@ -508,7 +517,11 @@ class WorkerSentinel(GPUWorkerSentinel):
             )
 
     def _get_drafter_reload_info(self) -> tuple[EplbModelState, ModelConfig, LoadConfig] | None:
-        """Return the drafter's EPLB state and draft checkpoint config; reject an unregistered drafter."""
+        """Return the MoE drafter's EPLB state and checkpoint configs, or None if there is no MoE drafter.
+
+        Raise ValueError if the drafter is missing EPLB registration or a draft model config.
+        MC2 checks physical expert counts in _validate_scale_down_preconditions before recovery starts.
+        """
         model_runner = self.worker.model_runner
         drafter = getattr(getattr(model_runner, "speculator", None), "model", None)
         draft_moe = get_mixture_of_experts_model(drafter)
