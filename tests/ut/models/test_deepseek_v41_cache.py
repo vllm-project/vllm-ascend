@@ -383,7 +383,7 @@ def test_long_kv_page_allocation(config, runtime, monkeypatch, block_size, int8_
                 compress_ratio=spec.tokens_per_state,
                 int8_long_kv=int8_long_kv,
             )
-    groups = make_cache_groups(group_cache_specs(specs))
+    groups = cache_config.group_layer_configs(make_layer_cache_configs(specs))
     cache = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
     _, views = allocate_cache_views(cache)
     for name, tensor in views.items():

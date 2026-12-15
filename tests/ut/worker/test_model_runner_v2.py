@@ -1268,8 +1268,7 @@ def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
 
 def test_v41_dummy_attn_keeps_generic_state_slots_out_of_attention_tables():
     runner = _make_runner()
-    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(model_version="deepseek_v41")])
-    runner.block_tables.v41_shared_ring_groups = (1, 2)
+    runner.kv_cache_config = SimpleNamespace(shared_ring_groups=(1, 2))
     dummy = SimpleNamespace(num_reqs=4, num_tokens=4, num_tokens_after_padding=4)
     with (
         patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent,

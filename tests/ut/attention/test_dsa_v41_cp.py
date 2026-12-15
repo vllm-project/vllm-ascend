@@ -679,6 +679,7 @@ class TestPCPMetadata:
                 for gid, group in enumerate(groups)
             ],
             page_owners=("model.layers.0.swa_cache", "model.layers.1.swa_cache"),
+            shared_ring_groups=(),
         )
         batch_slots = Mock(wraps=owners[0]._batch_swa_slots)
         global_batch_slots = Mock(wraps=owners[0]._global_builder._batch_swa_slots)

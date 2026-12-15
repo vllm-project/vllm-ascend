@@ -79,7 +79,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -111,10 +110,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
-from vllm_ascend.models.deepseek_v41.cache_config import (
-    is_deepseek_v41_cache,
-    uses_a5_packed_cache,
-)
+from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
@@ -681,11 +677,6 @@ class NPUModelRunner(GPUModelRunner):
         if any(is_circular_kv_cache_spec(spec) for spec in _get_layer_kv_cache_specs(self.kv_cache_config).values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
-            groups = self.kv_cache_config.kv_cache_groups
-            if is_deepseek_v41_cache(groups):
-                self.block_tables.v41_shared_ring_groups = tuple(
-                    gid for gid, group in enumerate(groups) if is_circular_kv_cache_spec(get_group_layout(group))
-                )
             for module in self.model.modules():
                 if isinstance(module, DeepseekV41Compressor) and module.ratio == 2:
                     module.prepare_ring_compressor(self.max_num_tokens, self.device)
@@ -1497,23 +1488,14 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        # Generic state IDs 1..N would alias V4.1 groups that share a pool.
-        v41_state = valid_state_slots and is_deepseek_v41_cache(self.kv_cache_config.kv_cache_groups)
-        if vllm_version_is("0.34.0") and getattr(self.kv_cache_config, "requires_padded_dummy_slots", False):
-            # v0.34 slices at num_tokens. INT8 metadata also consumes the padded
-            # rows, using the persistent rank-major buffer under PCP.
-            provider = self.pcp_manager or self.block_tables
-            tables = provider.get_dummy_block_tables(input_batch.num_reqs)
-            slots = provider.get_dummy_slot_mappings(input_batch.num_tokens_after_padding)
-        else:
-            tables, slots = super().prepare_dummy_attn(
-                input_batch, valid_state_slots=valid_state_slots and not v41_state
-            )
-        # PCP dummy batches keep null ring pages in both local and global tables.
-        if self.pcp_manager is None and bool(getattr(self.block_tables, "v41_shared_ring_groups", ())):
-            # A normal dummy run after a writable warmup uses null pages again.
+        ring_groups = getattr(self.kv_cache_config, "shared_ring_groups", ())
+        # Upstream assigns the same state IDs to every group, which would alias shared ring pages.
+        tables, slots = super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots and not ring_groups)
+        if ring_groups:
+            self.block_tables.v41_shared_ring_groups = ring_groups
             self.block_tables.v41_dummy_read_limit = None
-            if v41_state:
+            # PCP dummy batches keep null ring pages in both local and global tables.
+            if valid_state_slots and self.pcp_manager is None:
                 prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
         return tables, slots
 

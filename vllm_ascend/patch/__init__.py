@@ -1263,11 +1263,11 @@
 #   4. `vllm.v1.worker.gpu.model_runner.set_dummy_context`
 #    Why:
 #       After `prepare_dummy_attn`, upstream fills each group's block table
-#       from block zero for dummy context reads. This can redirect writes to the same
-#       page or let attention read a page being updated (e.g., C2 State groups of deepseek_v41).
+#       from block zero for dummy context reads. The V4.1 INT8 long KV layout
+#       maps multiple C2 ring groups to the same physical slots.
 #    How:
-#       Record ring group IDs during KV cache initialization. Pass zero-column
-#       views of their tables to the upstream helper to preserve null blocks.
+#       Only layouts declaring shared ring groups pass their IDs through
+#       prepare_dummy_attn. Use zero-column views to preserve their null blocks.
 #       Only explicit writable state warmups reserve disjoint ring pages.
 #       Keep their IDs intact and limit attention reads to the remaining pages.
 #    Related PR:

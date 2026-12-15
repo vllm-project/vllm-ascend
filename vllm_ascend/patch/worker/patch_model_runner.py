@@ -38,21 +38,22 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
 
 
 # Upstream reuses block IDs across groups for dummy reads.
-# In DeepSeek-V4.1, this can make two ring groups write to the same page.
-def set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables=None):
+# In DeepSeek-V4.1 INT8 long KV, this can make two ring groups write to the same page.
+def set_dummy_context(
+    input_batch, block_tables, context_len, num_kv_blocks_per_group, max_model_len, input_block_tables=None
+):
     ring_groups = getattr(block_tables, "v41_shared_ring_groups", ())
     if ring_groups:
         tables = block_tables.input_block_tables if input_block_tables is None else input_block_tables
         # Keep null pages for ordinary dummy runs and the disjoint IDs for explicit state warmups.
         input_block_tables = [t[:, :0] if gid in ring_groups else t for gid, t in enumerate(tables)]
-        read_limit = getattr(block_tables, "v41_dummy_read_limit", None)
+        read_limit = block_tables.v41_dummy_read_limit
         if read_limit is not None:
             # Only writable warmups reserve the tail of the shared pool.
-            if isinstance(num_kv_blocks, int):
-                num_kv_blocks = min(num_kv_blocks, read_limit)
-            else:
-                num_kv_blocks = [min(limit, read_limit) for limit in num_kv_blocks]
-    return _set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables)
+            num_kv_blocks_per_group = [min(limit, read_limit) for limit in num_kv_blocks_per_group]
+    return _set_dummy_context(
+        input_batch, block_tables, context_len, num_kv_blocks_per_group, max_model_len, input_block_tables
+    )
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
