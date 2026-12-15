@@ -4,7 +4,6 @@
 import pytest
 import torch
 from torch import nn
-
 from vllm_ascend.models.deepseek_v41.vision import DeepseekV41VisionAttention
 
 
@@ -21,9 +20,7 @@ def _rotary(x, cos, sin):
     dtype = x.dtype
     left, right = x.float().chunk(2, dim=-1)
     cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
-    return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1).to(
-        dtype
-    )
+    return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1).to(dtype)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -44,9 +41,7 @@ def test_projected_qkv_rotation_matches_stacked_reference(dtype, tokens):
 
     attention.apply_rotary_emb = rotary
     actual_q, actual_k, actual_v = attention._rotate_projected_qkv(qkv, cos, sin)
-    for actual, expected in zip(
-        (actual_q, actual_k, actual_v), (expected_q, expected_k, v)
-    ):
+    for actual, expected in zip((actual_q, actual_k, actual_v), (expected_q, expected_k, v)):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual_q.is_contiguous() and actual_k.is_contiguous()
     assert actual_v.stride() == v.stride()
