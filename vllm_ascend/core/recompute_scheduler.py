@@ -46,6 +46,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
+from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
 
@@ -103,7 +104,7 @@ class RecomputeScheduler(Scheduler):
     def _can_trim_local_hit(self, computed_blocks: KVCacheBlocks, boundary: int) -> bool:
         manager = self.kv_cache_manager
         return all(
-            not group.kv_cache_spec.prefix_cacheable or len(blocks) * mgr.block_size >= boundary
+            not is_prefix_cacheable(group.kv_cache_spec) or len(blocks) * mgr.block_size >= boundary
             for blocks, mgr, group in zip(
                 computed_blocks.blocks,
                 manager.coordinator.single_type_managers,

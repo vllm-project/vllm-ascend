@@ -209,15 +209,25 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
     assert local_zeroed.isdisjoint(block_id for group_blocks in blocks for block_id in group_blocks)
 
 
-@pytest.mark.parametrize("blocks,cacheable,expected", [(1, True, False), (2, True, True), (0, False, True)])
-def test_trim_local_hit_checks_each_cacheable_groups_coverage(blocks, cacheable, expected):
+@pytest.mark.parametrize(
+    "blocks,spec,expected",
+    [
+        (1, SimpleNamespace(prefix_cacheable=True), False),
+        (2, SimpleNamespace(prefix_cacheable=True), True),
+        (0, SimpleNamespace(prefix_cacheable=False), True),
+        (1, SimpleNamespace(), False),
+        (0, SimpleNamespace(participates_in_prefix_caching=False), True),
+    ],
+)
+def test_trim_local_hit_checks_each_cacheable_groups_coverage(blocks, spec, expected):
     manager = SimpleNamespace(
         coordinator=SimpleNamespace(
             single_type_managers=[SimpleNamespace(block_size=32), SimpleNamespace(block_size=16)]
         ),
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=SimpleNamespace(prefix_cacheable=flag)) for flag in (True, cacheable)
+                SimpleNamespace(kv_cache_spec=SimpleNamespace(prefix_cacheable=True)),
+                SimpleNamespace(kv_cache_spec=spec),
             ]
         ),
     )
