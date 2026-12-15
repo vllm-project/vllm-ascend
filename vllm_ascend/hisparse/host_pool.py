@@ -537,12 +537,13 @@ def install() -> None:
         shared = pool.kv_cache_config.hisparse_shared_host_pool
         if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)
-        pd = uses_memfabric_pd(pool.vllm_config.kv_transfer_config)
+        config = pool.vllm_config
+        pd = uses_memfabric_pd(config.kv_transfer_config if config is not None else None)
         # Prefer rank-local URMA Host KV pool by default on Ascend 950 when available.
-        if not (shared or pd or is_memfabric_pd_deployment(pool.vllm_config.kv_transfer_config)):
+        if not (shared or pd):
             from vllm_ascend.hisparse.urma_group import is_urma_prefetch_available
 
-            if is_urma_prefetch_available():
+            if is_urma_prefetch_available(config):
                 try:
                     registration = allocate_urma_host(size)
                 except (ImportError, OSError, RuntimeError, MemoryError, ValueError, AttributeError, TypeError) as exc:
