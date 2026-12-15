@@ -340,8 +340,12 @@ class KVCacheSendingThread(threading.Thread):
             started = time.perf_counter()
             ready.synchronize()
             self.final_prefill_exporter.export_layers(request.layers, request.destination)
-            logger.info("Final-prefill export request=%s layers=%d elapsed_ms=%.2f",
-                        request.request_id, len(request.layers), (time.perf_counter() - started) * 1000)
+            logger.info(
+                "Final-prefill export request=%s layers=%d elapsed_ms=%.2f",
+                request.request_id,
+                len(request.layers),
+                (time.perf_counter() - started) * 1000,
+            )
         finally:
             with tracker.done_task_lock:
                 tracker.active_exports.discard(request.request_id)
@@ -550,7 +554,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.remote_kv_group2layeridx: dict[str, dict[int, dict[int, tuple[dict[str, Any], list[int]]]]] = SizedDict()
         self.remote_metadata_lock = threading.Lock()
         self.export_metadata = None
-        self.remote_export_metadata: dict[tuple[str, int], "MooncakeAgentMetadata"] = {}
+        self.remote_export_metadata: dict[tuple[str, int], MooncakeAgentMetadata] = {}
         # Reformat metadata keyed by request_id then CP shard index. Populated by the
         # last TP-offset pull task for each PP segment within a shard; applied once all pull tasks finish.
         self.pending_reformat: defaultdict[str, dict[int, list[tuple[int, list[list[int]], int, list[int]]]]] = (
@@ -844,39 +848,41 @@ class KVCacheRecvingThread(threading.Thread):
                     request_id,
                 )
                 self.request_queue.task_done()
-                return
-            all_tasks_done = self._mark_request_task_done(request_id, all_task_done)
-            if all_tasks_done:
-                transfer_failed = transfer_failed or self._is_failed_recv_request(request_id)
-                if transfer_failed:
-                    with self.pending_reformat_lock:
-                        self.pending_reformat.pop(request_id, None)
-                else:
-                    try:
-                        self._reformat_pending_kv_caches(request_id)
-                    except Exception as e:
-                        transfer_failed = True
-                        self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
+            else:
+                all_tasks_done = self._mark_request_task_done(request_id, all_task_done)
+                if all_tasks_done:
+                    transfer_failed = transfer_failed or self._is_failed_recv_request(request_id)
+                    if transfer_failed:
                         with self.pending_reformat_lock:
                             self.pending_reformat.pop(request_id, None)
-                        logger.exception(
-                            "Failed to reformat KV cache after all pulls for request %s: %s",
-                            remote_request_id,
-                            e,
-                        )
-                # Drain the failure with completion, after all local writes end.
-                if req_meta.get("awaiting_kvs", True):
-                    self.task_tracker.update_done_task_count(request_id)
-                else:
-                    self.task_tracker.update_done_task_count(request_id, report_completion=False)
-                with self.proc_not_transfer_request_lock:
-                    self.proc_not_transfer_request.pop(remote_request_id, None)
-            self.request_queue.task_done()
-            self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
-            # Always send the done signal to the remote host to ensure proper
-            # resource cleanup. Failing to do so may cause a memory leak on the
-            # remote host.
-            self._send_done_recv_signal(remote_request_id, remote_host, remote_handshake_port, remote_port_send_num)
+                    else:
+                        try:
+                            self._reformat_pending_kv_caches(request_id)
+                        except Exception as e:
+                            transfer_failed = True
+                            self._mark_failed_recv_request(request_id, req_meta["local_block_ids"])
+                            with self.pending_reformat_lock:
+                                self.pending_reformat.pop(request_id, None)
+                            logger.exception(
+                                "Failed to reformat KV cache after all pulls for request %s: %s",
+                                remote_request_id,
+                                e,
+                            )
+                    # Drain the failure with completion, after all local writes end.
+                    if req_meta.get("awaiting_kvs", True):
+                        self.task_tracker.update_done_task_count(request_id)
+                    else:
+                        self.task_tracker.update_done_task_count(request_id, report_completion=False)
+                    with self.proc_not_transfer_request_lock:
+                        self.proc_not_transfer_request.pop(remote_request_id, None)
+                self.request_queue.task_done()
+                self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
+                # Always send the done signal to the remote host to ensure proper
+                # resource cleanup. Failing to do so may cause a memory leak on the
+                # remote host.
+                self._send_done_recv_signal(remote_request_id, remote_host, remote_handshake_port, remote_port_send_num)
+        if transfer_uncertain:
+            return
 
     def _send_done_signal_to_free_remote_port(
         self, request_id: str, remote_host: str, remote_port_send_num: dict[int, RemotePortInfo]
@@ -1221,12 +1227,14 @@ class KVCacheRecvingThread(threading.Thread):
                 dst_ids = req_meta["local_block_ids"][destination.tensor_group_idx[0]]
                 prefix = req_meta["num_computed_tokens"] // source.logical_block_size
                 external = req_meta.get("num_external_tokens")
-                pages = len(dst_ids) if external is None else (
-                    cdiv(req_meta["num_computed_tokens"] + external, source.logical_block_size) - prefix
+                pages = (
+                    len(dst_ids)
+                    if external is None
+                    else (cdiv(req_meta["num_computed_tokens"] + external, source.logical_block_size) - prefix)
                 )
                 # D may allocate additional MTP lookahead pages. They contain
                 # no prompt KV and must not be exported or marked initialized.
-                src_ids = src_ids[prefix:prefix + pages]
+                src_ids = src_ids[prefix : prefix + pages]
                 dst_ids = dst_ids[:pages]
                 if len(src_ids) != pages or len(dst_ids) != pages:
                     raise ValueError("Final-prefill prompt pages do not cover destination pages")
@@ -1234,8 +1242,10 @@ class KVCacheRecvingThread(threading.Thread):
         if not layers:
             return
         request = ExportRequest(
-            req_meta["remote_request_id"], remote.engine_id,
-            f"{local.local_ip}:{local.te_rpc_port}", layers,
+            req_meta["remote_request_id"],
+            remote.engine_id,
+            f"{local.local_ip}:{local.te_rpc_port}",
+            layers,
         )
         sock = self._get_remote_socket(remote_host, remote_port)
         try:
@@ -1243,8 +1253,9 @@ class KVCacheRecvingThread(threading.Thread):
             # acknowledged completion/failure. A receive timeout must never
             # return these pages to the allocator while P can still write.
             sock.setsockopt(zmq.RCVTIMEO, max(int(self.timeout * 1000), get_transfer_timeout_value()))
-            ensure_zmq_send(sock, self.encoder.encode((EXPORT_KV_MSG, self.encoder.encode(request))),
-                            f"{remote_host}:{remote_port}")
+            ensure_zmq_send(
+                sock, self.encoder.encode((EXPORT_KV_MSG, self.encoder.encode(request))), f"{remote_host}:{remote_port}"
+            )
             success, error = msgspec.msgpack.decode(sock.recv())
         except Exception as error:
             sock.close()
@@ -2961,24 +2972,39 @@ class MooncakeConnectorWorker:
             for name, tensors in caches.items():
                 index = layer_name_to_idx[name]
                 group_id = next(
-                    spec["kv_cache_group_id"] for spec, _ in self.kv_group2layeridx.values()
+                    spec["kv_cache_group_id"]
+                    for spec, _ in self.kv_group2layeridx.values()
                     if name in spec["layer_names"]
                 )
                 layout = ExportLayerMetadata(
-                    [group_id] * len(tensors), self.kv_caches_base_addr[index],
-                    self.block_len_per_addr[index], self.block_size_scale[index],
+                    [group_id] * len(tensors),
+                    self.kv_caches_base_addr[index],
+                    self.block_len_per_addr[index],
+                    self.block_size_scale[index],
                 )
-                describe_layout(layout, tensors, self._get_layer_spec(name),
-                                self.final_prefill_export, self.kv_role == "kv_producer")
+                describe_layout(
+                    layout,
+                    tensors,
+                    self._get_layer_spec(name),
+                    self.final_prefill_export,
+                    self.kv_role == "kv_producer",
+                )
                 metadata.export_layers[name] = layout
             if self.kv_role == "kv_producer":
                 self.final_prefill_exporter = FinalPrefillExporter(
-                    caches, metadata.export_layers, self.final_prefill_export,
+                    caches,
+                    metadata.export_layers,
+                    self.final_prefill_export,
                     self.vllm_config.kv_transfer_config.get_from_extra_config("final_prefill_chunk_tokens", 4096),
                     self.engine,
                 )
-            logger.info("Final-prefill export mode=%s role=%s PP rank=%d registered_layers=%d",
-                        self.final_prefill_export, self.kv_role, self.pp_rank, len(metadata.export_layers))
+            logger.info(
+                "Final-prefill export mode=%s role=%s PP rank=%d registered_layers=%d",
+                self.final_prefill_export,
+                self.kv_role,
+                self.pp_rank,
+                len(metadata.export_layers),
+            )
 
         ready_event = threading.Event()
         if self.kv_role == "kv_producer":
