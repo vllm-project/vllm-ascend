@@ -1,0 +1,8 @@
+pr: 26343
+entries:
+  - category: bugfix
+    text: >-
+      Fixed serving of GLM-5 dense-MLA DSpark draft checkpoints exported by
+      speculators. The draft is now loaded with its dense MLA attention
+      instead of being treated as a Qwen3 GQA draft, removing the need to
+      manually edit the checkpoint's `config.json`.
