@@ -1258,15 +1258,10 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
 def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
     runner = _make_runner()
     runner.pcp_manager = None
-    # num_reqs feeds the V4.1 ring-state prep that runs after the upstream call.
     dummy = SimpleNamespace(num_reqs=0, num_tokens=0, num_tokens_after_padding=0)
-    with (
-        patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent,
-        patch("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state") as prepare_ring,
-    ):
+    with patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent:
         assert runner.prepare_dummy_attn(dummy, valid_state_slots=valid_state_slots) == ((), None)
     parent.assert_called_once_with(dummy, valid_state_slots=valid_state_slots)
-    prepare_ring.assert_called_once_with(runner, dummy.num_reqs)
 
 
 @pytest.mark.parametrize("promised,padded,expected", [(6, 16, 6), (6, 1, 6), (None, 16, 1)])
