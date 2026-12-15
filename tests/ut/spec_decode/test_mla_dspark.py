@@ -42,6 +42,7 @@ def make_query_metadata(query_lengths):
 
 def make_speculator():
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.dtype = torch.bfloat16
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
     spec.attn_architecture = "MLA"
@@ -51,6 +52,7 @@ def make_speculator():
     spec.requires_non_causal = True
     spec.vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(),
+        model_config=SimpleNamespace(dtype=spec.dtype),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, pipeline_parallel_size=1),
     )
     spec.draft_model_config = SimpleNamespace(
@@ -417,7 +419,10 @@ def test_replay_metadata_preserves_architecture_behavior(monkeypatch, architectu
     captured: dict[str, Any] = {}
 
     @contextmanager
-    def factory(positions, pad, seq_lens_cpu=None, *, attn_state=None, parallel_config=None):
+    def factory(
+        positions, pad, seq_lens_cpu=None, *, attn_state=None, parallel_config=None, transform_model_metadata=None
+    ):
+        assert transform_model_metadata is None
         if architecture == "MLA":
             assert seq_lens_cpu.tolist() == [5, 0]
         else:

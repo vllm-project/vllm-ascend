@@ -71,8 +71,10 @@ jobs:
 
       - name: Resolve command
         id: cmd
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
-          if [ "${{ github.event.action }}" = "ignore-owner-clear-command" ]; then
+          if [ "$EVENT_ACTION" = "ignore-owner-clear-command" ]; then
             WORD=ignore-owner-clear
             EFFECT="The CODEOWNERS approval gate will require owner approval for all paths again on every CI run of this PR from now on."
           else

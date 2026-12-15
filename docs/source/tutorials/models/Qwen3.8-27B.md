@@ -68,7 +68,6 @@ Select an image based on your machine type and start the docker container on you
         --net=host \
         --shm-size=1g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /etc/hixlep/:/etc/hixlep/ \
         -v /root/.cache:/root/.cache \
         -v /usr/local/sbin:/usr/local/sbin \
@@ -179,7 +178,7 @@ Before starting the service:
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-    
+
     vllm serve $MODEL_PATH \
         --host 0.0.0.0 \
         --port 8000 \
@@ -936,6 +935,6 @@ The following optimizations are enabled by default and require no additional con
 
 For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
