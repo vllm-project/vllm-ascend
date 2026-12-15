@@ -771,6 +771,70 @@ def test_v17c_check_after_spec_forwards_req_ids():
     assert seen["req_ids"] == ["cmpl-a"]
 
 
+def test_v18_dump_payload_carries_tp_rank_and_heads(tmp_path: Path):
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    cache = torch.randn(4, 8, 2, 16)  # [blocks, block_size, kv_heads, head_dim]
+    runner = SimpleNamespace(kv_caches={"L0": cache}, tp_rank=3, dp_rank=0, dcp_rank=0, dcp_size=1)
+    reader = KvCacheReader(runner)
+    snaps = reader.snapshot_request_blocks(
+        req_id="r1",
+        block_ids=[0, 2],
+        out_dir=tmp_path / "kv",
+    )
+    assert snaps[0].payload["tp_rank"] == 3
+    assert snaps[0].payload["num_kv_heads"] == 2
+    assert "tp3" in str(snaps[0].payload["rank_tag"])
+    assert snaps[0].path.parent == tmp_path / "kv"
+
+
+def test_v18c_list_kv_caches_use_global_layer_names(tmp_path: Path):
+    """PP last stage: list caches must not be named layer_0.. locally."""
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    cache0 = torch.randn(2, 4, 1, 8)
+    cache1 = torch.randn(2, 4, 1, 8)
+    groups = [SimpleNamespace(layer_names=["model.layers.14.self_attn", "model.layers.15.self_attn"])]
+    runner = SimpleNamespace(
+        kv_caches=[cache0, cache1],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        model=SimpleNamespace(start_layer=14),
+        tp_rank=0,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    reader = KvCacheReader(runner)
+    snaps = reader.snapshot_request_blocks(
+        req_id="r1",
+        block_ids=[0],
+        out_dir=tmp_path / "kv",
+    )
+    layers = [s.payload["layer"] for s in snaps]
+    assert layers == ["model.layers.14.self_attn", "model.layers.15.self_attn"]
+    assert all("layer_0" not in str(s.path) for s in snaps)
+
+
+def test_v18d_list_kv_caches_fallback_start_layer(tmp_path: Path):
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    cache = torch.randn(2, 4, 1, 8)
+    runner = SimpleNamespace(
+        kv_caches=[cache],
+        model=SimpleNamespace(start_layer=14),
+        tp_rank=0,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    snaps = KvCacheReader(runner).snapshot_request_blocks(
+        req_id="r1",
+        block_ids=[0],
+        out_dir=tmp_path / "kv",
+    )
+    assert snaps[0].payload["layer"] == "layer_14"
+
+
 def test_v18h_apply_config_payload_bumps_follower_reload_ts(tmp_path: Path):
     """Followers must advance _last_reload_ts even when data is None."""
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
@@ -882,6 +946,66 @@ def _quota_stub(ok: bool = True):
     return q
 
 
+def test_v19a4_manual_dump_arms_with_empty_block_ids(monkeypatch):
+    """First prefill wave: req ids known, block table empty — still queue."""
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, Incident
+
+    rc = _ConsumeRecorder(remaining=1)
+    kv_reader = MagicMock()
+    ctx = _dump_ctx(
+        Incident(
+            incident_type=MANUAL_TRIGGER_TYPE,
+            req_id="__manual_trigger__",
+            consume_quota=False,
+            block_ids=[],
+        ),
+        rc,
+        kv_reader,
+        _quota_stub(),
+        req_ids=["r1"],
+    )
+    ctx.action_overrides = {"dump_kv": {"scope": "all_requests"}}
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.dump.block_ids_for_request",
+        lambda *_a, **_k: [],
+    )
+    DumpKvAction().run(ctx)
+    assert ctx.runner.runtime_guard.queue_kv_dump.call_count == 1
+    assert ctx.runner.runtime_guard.queue_kv_dump.call_args.args[0]["req_id"] == "r1"
+
+
+def test_v19a_manual_dump_forces_all_requests_no_consume_in_prepare(monkeypatch):
+    """Manual dump ignores scope=request; consume happens in processor handle."""
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, Incident
+
+    rc = _ConsumeRecorder(remaining=2)
+    kv_reader = MagicMock()
+    ctx = _dump_ctx(
+        Incident(
+            incident_type=MANUAL_TRIGGER_TYPE,
+            req_id="__manual_trigger__",
+            consume_quota=False,
+            block_ids=[0],
+        ),
+        rc,
+        kv_reader,
+        _quota_stub(),
+        req_ids=["r1", "r2"],
+    )
+    ctx.action_overrides = {"dump_kv": {"scope": "request"}}
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.dump.block_ids_for_request",
+        lambda _runner, req_id, req_idx=None, **kw: [0] if req_id == "r1" else [1],
+    )
+    DumpKvAction().run(ctx)  # arm only; D2H is end_of_wave at sample end
+    assert rc.consume_calls == 0  # consume moved to _handle_manual_trigger
+    assert ctx.runner.runtime_guard.queue_kv_dump.call_count == 2
+    queued = [c.args[0]["req_id"] for c in ctx.runner.runtime_guard.queue_kv_dump.call_args_list]
+    assert queued == ["r1", "r2"]
+
+
 def test_v19b_non_manual_incident_does_not_consume():
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import Incident
@@ -901,6 +1025,31 @@ def test_v19b_non_manual_incident_does_not_consume():
     )
     DumpKvAction().run(ctx)
     assert rc.consume_calls == 0
+
+
+def test_v19c_empty_block_ids_manual_still_queues(monkeypatch):
+    """Manual arm with empty block_ids still queues (resolve at flush)."""
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, Incident
+
+    rc = _ConsumeRecorder(remaining=2)
+    kv_reader = MagicMock()
+    quota = _quota_stub()
+    ctx = _dump_ctx(
+        Incident(incident_type=MANUAL_TRIGGER_TYPE, req_id="__manual_trigger__", consume_quota=False),
+        rc,
+        kv_reader,
+        quota,
+        req_ids=["r1"],
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.dump.block_ids_for_request",
+        lambda *_a, **_k: [],
+    )
+    DumpKvAction().run(ctx)
+    assert rc.consume_calls == 0  # manual count consumed in processor, not here
+    quota.try_consume.assert_called_once_with(consume_quota=False)
+    assert ctx.runner.runtime_guard.queue_kv_dump.call_count == 1
 
 
 def test_v19d_dump_kv_queues_jobs_on_leader():
