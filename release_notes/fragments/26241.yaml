@@ -1,0 +1,9 @@
+pr: 26241
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silent sampling corruption in MRV2 sampling kernels (sampling mask,
+      bad-words, min-p, penalties) that occurred when a single prefill batch held
+      more than 2**31 / vocab_size tokens (e.g. ~14k tokens at vocab=151936). The
+      kernels no longer wrap the logits-row offset to int32, so sampling reads the
+      correct logits row for large batches.
