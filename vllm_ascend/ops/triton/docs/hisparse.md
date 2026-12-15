@@ -13,7 +13,7 @@
   plans. `HiSparseNPUOps` validates them and launches the kernels below on the
   current stream. Completion dependencies remain owned by the runtime/connector.
 - **Supported modes**: 950PR&950DT Products with the qualified CANN 9.2 stack.
-  A2/A3 use batched written-slot invalidation for small writes. A3 also supports
+  A2/A3 use batched written-slot invalidation for every step. A3 also supports
   batched recycled-block invalidation. Refill, layout and written-slot
   invalidation have eager and ACLGraph test cases. Recycled-block invalidation
   runs outside capture and uses an initialization-time sentinel warmup.
@@ -86,11 +86,14 @@ use `HOT_ROWS` and `TOP_K`.
 
 ### `invalidate_kernel` and `invalidate_written_slots_batched`
 
-On A2/A3, up to 64 writes use one program per group and tag tile, processing
-writes sequentially within that owner. Contiguous stores preserve unmatched
-tags and avoid the cross-program locking of masked scatter stores. INT64
-written slots are range-checked before INT32 comparison. Larger writes and
-950PR&950DT Products retain the existing direct/sorted dispatch.
+On A2/A3, every step uses one program per group and tag tile, processing
+writes sequentially within that owner. A launched program costs several
+microseconds there, so keeping the program count fixed is faster than
+launching one program per written token or per (group, state, tile), even for
+prefill-sized write sets. Contiguous stores preserve unmatched tags and avoid
+the cross-program locking of masked scatter stores. INT64 written slots are
+range-checked before INT32 comparison. 950PR&950DT Products retain the
+existing direct/sorted dispatch.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
