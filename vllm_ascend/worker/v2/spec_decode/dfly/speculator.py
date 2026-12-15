@@ -260,6 +260,22 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
+    def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
+        # vLLM v0.35.0's DFly speculator calls compute_logits directly and
+        # bypasses DraftModelSpeculator.sample_draft, which skips the
+        # LM-head TP row padding in LmheadTPDraftSamplingMixin.
+        batch = hidden.shape[0]
+        pos = self.anchors[:batch] + step
+        return self.sample_draft(
+            hidden,
+            pos,
+            self.idx_mapping[:batch],
+            self.temperature,
+            self.seeds,
+            self._step_cols[step],
+            self.draft_logits,
+        )
+
     @contextmanager
     def _proposal_context(
         self, batch: InputBatch, local_reqs: int, num_reqs: int, attn_metadata: dict[str, Any]
