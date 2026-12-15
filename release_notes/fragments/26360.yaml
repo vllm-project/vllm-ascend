@@ -1,0 +1,5 @@
+pr: 26360
+entries:
+  - category: performance
+    text: Qwen3.5-VL video requests now run frame resize, temporal padding, patchify, and input normalization on the NPU instead of the host CPU when device-side input normalization is enabled (the default), reducing host preprocessing latency by about 8x for 16-frame 480x640 clips and lowering 10-concurrent video prefill wall time by about 3% on A3. Setting `mm_device_do_normalize=false` restores the stock CPU video pipeline.
+    model: qwen3.5-vl
