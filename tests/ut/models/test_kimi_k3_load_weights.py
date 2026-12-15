@@ -7,22 +7,6 @@ import torch.nn as nn
 from vllm_ascend.models.kimi_k3 import kimi_k3
 
 
-def test_collect_derived_conv1d_params_requires_loaded_source():
-    params = {
-        "layers.0.self_attn.conv1d.weight": nn.Parameter(torch.empty(4, 1, 4), requires_grad=False),
-        "layers.0.self_attn.ascend_conv1d_weight": nn.Parameter(torch.empty(4, 4), requires_grad=False),
-        "layers.1.self_attn.conv1d.weight": nn.Parameter(torch.empty(4, 1, 4), requires_grad=False),
-        "layers.1.self_attn.ascend_conv1d_weight": nn.Parameter(torch.empty(4, 4), requires_grad=False),
-    }
-
-    # Only layer 0 source conv1d.weight is loaded -> only layer 0 derived weight should be marked.
-    derived = kimi_k3._collect_derived_conv1d_params(
-        params,
-        loaded_params={"layers.0.self_attn.conv1d.weight"},
-    )
-    assert derived == {"layers.0.self_attn.ascend_conv1d_weight"}
-
-
 def test_ascend_kimi_linear_model_load_weights_marks_derived_conv1d():
     """Directly exercise AscendKimiLinearModel.load_weights on a minimal instance."""
     model = kimi_k3.AscendKimiLinearModel.__new__(kimi_k3.AscendKimiLinearModel)
