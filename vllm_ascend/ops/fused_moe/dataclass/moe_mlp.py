@@ -73,6 +73,24 @@ def build_mlp_compute_input(
         raise ValueError("fused_experts_input.quant.mxfp is required for MXFP quant types.")
 
     expanded_row_idx = getattr(token_dispatch_output.combine_metadata, "expanded_row_idx", None)
+    topk_ids = fused_experts_input.topk_ids
+    lora_context = fused_experts_input.lora_context
+    if expanded_row_idx is not None and getattr(lora_context, "use_ep", False):
+        # Both floating-point and quantized LoRA index rank-local expert weights.
+        # Dispatch and combine still use the original global routes.
+        expert_map = fused_experts_input.routing.expert_map
+        if expert_map is None:
+            raise ValueError("AllGather EP LoRA requires a global-to-local expert map.")
+        if (
+            moe_config is not None
+            and moe_config.dp_size > 1
+            and (
+                getattr(lora_context, "gathered_lora_indices", None) is None
+                or getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None) is None
+            )
+        ):
+            raise ValueError("AllGather EP LoRA with DP > 1 requires cross-DP adapter coordination and gathered slots.")
+        topk_ids = expert_map[topk_ids]
     activation = fused_experts_input.activation
     activation_situ_beta = None if moe_config is None else moe_config.activation_situ_beta
     activation_situ_linear_beta = None if moe_config is None else moe_config.activation_situ_linear_beta
@@ -115,6 +133,6 @@ def build_mlp_compute_input(
         swiglu_alpha=swiglu_alpha,
         swiglu_beta=swiglu_beta,
         expanded_row_idx=expanded_row_idx,
-        topk_ids=fused_experts_input.topk_ids,
-        lora_context=fused_experts_input.lora_context,
+        topk_ids=topk_ids,
+        lora_context=lora_context,
     )
