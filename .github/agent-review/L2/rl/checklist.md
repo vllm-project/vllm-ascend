@@ -5,15 +5,49 @@ For shared workers, attention or MoE code, identify the active configuration
 and caller first. Use `docs/source/user_guide/feature_guide/rl.md` for the
 supported workflows and the pinned vLLM source for inherited behavior.
 
-## Scope and compatibility
+## Common engineering quality
 
+Check the applicable `AGENTS.md` and contribution guidelines. Use
+`L1#release-note` and the release-note checklist for fragment decisions.
+Ground each finding in a changed line, a reachable trigger and its impact.
+Keep optional simplifications separate from confirmed defects.
+
+- `L2-rl#pr-scope` [Default: SHOULD-FIX]: Map each change to the stated
+  rollout goal. Identify independent fixes, features, optimizations or
+  refactors that can ship separately. Split independent prerequisites
+  and document the dependency. Keep a trainer, worker and test change
+  together when all three implement the same transfer contract.
 - `L2-rl#upstream-reuse` [Default: SHOULD-FIX]: Compare new overrides with
   the target branch's pinned vLLM transfer, sleep or replay hooks. Flag
   duplicated lifecycle logic when an existing hook preserves call order,
   ownership and error handling. Identify the exact hook. Keep adaptations
   needed for NPU semantics or a supported version missing that hook.
-  For temporary compatibility code, check its removal condition against
-  the upstream commit and supported versions before suggesting deletion.
+  When upstream main already provides a missing hook, look for an inline
+  `TODO` identifying the limitation, verified upstream PR and commit or
+  version, and removal condition. Check the pins for all supported target
+  branches before recommending removal.
+- `L2-rl#workaround` [Default: SHOULD-FIX]: Revisit the original failure
+  path. Flag a claimed fix that only forces a fallback, skips an update
+  or swallows an error. For a necessary temporary workaround, look for a
+  separate PR tracking the underlying issue, rationale, affected modes,
+  behavior and performance costs, and a removal condition. Allow explicit
+  rejection of an unsupported configuration.
+- `L2-rl#shared-responsibility` [Default: SHOULD-FIX]: Before adding a
+  module, trace its callers and check existing loaders and adapters.
+  Flag shared transfer logic copied into model files or a second model
+  forced to import the first model's adapter. Use a role-based module name
+  for shared code and keep model-specific behavior local. Require concrete
+  callers before proposing a new abstraction.
+- `L2-rl#targeted-change` [Default: SHOULD-FIX]: For a fix targeting one
+  weight or layer, compare exact lookup with any new scan, regex or fuzzy
+  match. Show which other names match or how often redundant work repeats.
+  Check whether wrappers or defensive branches duplicate an existing
+  guarantee. Preserve necessary small loops and compatibility guards.
+- `L2-rl#lifecycle-comments` [Default: NIT]: Check changed comments and
+  PR claims against actual ownership, stream ordering and reload behavior.
+  Flag stale guidance that would lead a caller to reuse a buffer too soon
+  or skip a required step. Keep explanations of non-obvious constraints
+  and avoid findings based on wording alone.
 - `L2-rl#feature-scope` [Default: MUST-FIX]: Follow `rl_config.enabled` and
   each changed option from its default to worker initialization and dispatch.
   Check independent switches such as routed-expert capture separately.
@@ -84,11 +118,16 @@ supported workflows and the pinned vLLM source for inherited behavior.
   token must carry its own logprob from the model distribution. Check that
   neighboring requests without a trace keep normal sampling behavior.
 
-## Regression coverage and runtime evidence
+## Regression coverage and performance
 
-- `L2-rl#regression-signal` [Default: SHOULD-FIX]: Compare new tests with
-  the actual pinned upstream cases before flagging duplication. Keep NPU
-  integration and consecutive lifecycle checks. Flag an update test that
+- `L2-rl#test-scope` [Default: SHOULD-FIX]: Identify the production trigger
+  and distinct regression each case catches. Cite the pinned upstream test
+  and matching execution path before suggesting removal. Retain Ascend
+  wiring, compatibility and NPU checks. Flag shared tests hidden by a
+  model-specific dependency, `importorskip` or autouse fixture. Consolidate
+  redundant model loads and device configurations only when coverage is
+  equivalent. Keep consecutive lifecycle steps in one scenario.
+- `L2-rl#regression-signal` [Default: SHOULD-FIX]: Flag an update test that
   would pass if loading were a no-op, such as replaying identical weights
   and checking only RPC success. Look for distinct updates and subsequent
   inference against a reference. For batch invariance, align tokens and
@@ -100,12 +139,28 @@ supported workflows and the pinned vLLM source for inherited behavior.
   covered by the same stream dependency. Exclude work confined to a new
   opt-in path from claims about existing workloads.
 
-Record missing hardware evidence in `runtime_gaps`. For WeightTransfer behavior
-changes, check the PR description or comments for local model runs on the
-latest relevant commit, covering supported IPC and HCCL combinations with
-and without packing. Distinguish unsupported combinations from untested or
-skipped ones. Check the model, NPU, software versions, parallelism, commands
-and results or logs. When new synchronization or data movement affects an
-existing path, look for end-to-end measurements before and after the change
-with matching settings and load. Missing runs alone do not establish a
-defect or a slowdown.
+## Author self-check and runtime evidence
+
+These checks guide human review. Distinguish source inspection, author
+reports and CI results. Record missing runtime evidence in `runtime_gaps`.
+Missing measurements alone do not establish a defect or a slowdown.
+
+- **Author review.** For AI-assisted changes, review each diff and explain
+  its purpose, affected callers, shared state and defaults. Remove unrelated
+  edits and unnecessary abstractions. Keep useful design rationale and
+  update stale comments and PR descriptions. A passing test cannot establish
+  that the author understands the change.
+- **WeightTransfer behavior changes.** Before merge, check the PR description
+  or comments for local model runs covering supported IPC and HCCL paths
+  with and without packing. Explain unsupported combinations and identify
+  untested ones. Record the commit, software versions, NPU, model, parallelism,
+  commands and results or logs. Use distinguishable weights across rounds
+  and verify subsequent inference consumes them. Rerun affected cases on
+  the latest commit after relevant production changes. Unit tests, mocks
+  and CI status alone leave this local validation outstanding.
+- **Existing workloads.** For added synchronization, copies, collectives or
+  hot-path allocations, compare end-to-end model runs at the base and head
+  commits with matching hardware, model, software, parallelism and load.
+  Report the affected phase, metric, repetitions and variation. Quantify
+  any regression and explain why the operation is needed and how to address
+  the cost. Kernel timing alone cannot establish end-to-end impact.
