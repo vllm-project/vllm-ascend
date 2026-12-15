@@ -160,30 +160,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
-            return model
-
-        # Ordinary DFlash has no post_process hook. Only align its auxiliary
-        # projection when the draft owns both vocabulary layers.
-        from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
-
-        if (
-            isinstance(model, DFlashQwen3ForCausalLM)
-            and getattr(model, "has_own_embed_tokens", False)
-            and getattr(model, "has_own_lm_head", False)
-        ):
-            from vllm_ascend.models.quarot_utils import align_draft_weights
-            from vllm_ascend.utils import get_rotation_path
-
-            projection = getattr(getattr(model, "model", None), "fc", None)
-            weight = getattr(projection, "weight", None)
-            if (
-                weight is not None
-                and weight.is_floating_point()
-                and not getattr(projection, "_quarot_aligned", False)
-                and get_rotation_path(self.vllm_config) is not None
-            ):
-                align_draft_weights(model, projection, self.vllm_config)
-                projection._quarot_aligned = True
         return model
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):

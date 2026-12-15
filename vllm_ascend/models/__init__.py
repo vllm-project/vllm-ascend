@@ -89,6 +89,10 @@ def register_model():
         "vllm_ascend.models.qwen3_dspark:AscendQwen3DSparkForCausalLM",
     )
     ModelRegistry.register_model(
+        "DFlashDraftModel",
+        "vllm_ascend.models.qwen3_dflash:AscendDFlashQwen3ForCausalLM",
+    )
+    ModelRegistry.register_model(
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
     )

@@ -7,23 +7,36 @@ from unittest.mock import Mock
 import pytest
 import torch
 from torch import nn
+from vllm import ModelRegistry
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+from vllm.model_executor.models.utils import process_eagle_weight
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.models import quarot_utils
+from vllm_ascend.models import quarot_utils, qwen3_dflash, register_model
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+
+
+def test_dflash_registration(monkeypatch):
+    monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
+    register_model()
+    config = SimpleNamespace(model_impl="auto")
+    cls, _ = ModelRegistry.resolve_model_cls("DFlashDraftModel", config)
+    assert cls is qwen3_dflash.AscendDFlashQwen3ForCausalLM
+    alias, _ = ModelRegistry.resolve_model_cls("DFlashMuseGlimmerAssistantModel", config)
+    assert alias is DFlashQwen3ForCausalLM
 
 
 @pytest.fixture
 def standalone_draft(monkeypatch):
-    # Exercise the Ascend loader after the upstream model has loaded its weights.
-    draft = DFlashQwen3ForCausalLM.__new__(DFlashQwen3ForCausalLM)
+    cls = qwen3_dflash.AscendDFlashQwen3ForCausalLM
+    draft = cls.__new__(cls)
     nn.Module.__init__(draft)
     draft.model = nn.Module()
     draft.model.embed_tokens = nn.Embedding(8, 2)
     draft.lm_head = nn.Linear(2, 3, bias=False)
     draft.draft_id_to_target_id = torch.tensor([0, 2, 5])
-    draft.has_own_embed_tokens = draft.has_own_lm_head = True
+    process_eagle_weight(draft, "model.embed_tokens.weight")
+    process_eagle_weight(draft, "lm_head.weight")
     monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft)
     runner = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
     rotation_map = {"global_rotation": "rotation.safetensors"}
@@ -74,7 +87,7 @@ def test_skip_alignment(standalone_draft, monkeypatch, case):
         draft.post_process = Mock()
 
     align = Mock()
-    monkeypatch.setattr(quarot_utils, "align_draft_weights", align)
+    monkeypatch.setattr(qwen3_dflash, "align_draft_weights", align)
     assert runner.load_draft_model(nn.Module(), set()) is draft
     align.assert_not_called()
     if case == "hook":
