@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import copy
+
 import vllm.v1.engine.core as _engine_core_mod
 from vllm.v1.engine.core import EngineCoreProc
 
@@ -42,6 +44,17 @@ def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
 
 def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
     vllm_config = kwargs.get("vllm_config")
+    # Dense replicas run with local DP=1. Keep the serving size for KV topology
+    # validation when the worker builds a draft config and the core revalidates.
+    kv = getattr(vllm_config, "kv_transfer_config", None)
+    if kv is not None and kv.kv_connector == "MooncakeConnectorV1":
+        serving_dp = vllm_config.parallel_config.data_parallel_size
+        if serving_dp > 1 and not vllm_config.model_config.is_moe:
+            # Keep this marker local to the replica even if callers reuse the KV config.
+            replica_kv = copy(kv)
+            replica_kv._ascend_independent_serving_dp = serving_dp
+            vllm_config.kv_transfer_config = replica_kv
+
     init_ascend_config(vllm_config)
 
     if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):

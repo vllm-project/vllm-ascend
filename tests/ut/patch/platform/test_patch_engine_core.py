@@ -26,16 +26,21 @@ re-wrapping ``run_engine_core`` in import order). What is guarded here
 """
 
 import inspect
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import vllm.v1.engine.core as _engine_core_mod
+from vllm.config.kv_transfer import KVTransferConfig
+from vllm.config.parallel import ParallelConfig
 from vllm.v1.engine.core import DPEngineCoreProc as _UpstreamDPEngineCoreProc
 from vllm.v1.engine.core import EngineCoreProc as _UpstreamEngineCoreProc
 
 import vllm_ascend.patch.platform.patch_engine_core as _engine_core_patch
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceDPEngineCoreProc
 from vllm_ascend.patch.platform.patch_dyntra_lb_core import DyntraLBDPEngineCoreProc
+from vllm_ascend.utils import check_kv_extra_config
 
 
 def _ascend_config():
@@ -157,3 +162,68 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
     ]
     init_ascend.assert_called_once_with(vllm_config)
     dp_proc_patch.assert_called_once_with(vllm_config, 1)
+
+
+@pytest.mark.parametrize("role,side", [("kv_consumer", "decode"), ("kv_producer", "prefill")])
+@pytest.mark.parametrize("size,rank", [(2, 0), (2, 1), (4, 3)])
+def test_dense_dp_kv_revalidation(monkeypatch, role, side, size, rank):
+    kv = KVTransferConfig(
+        kv_connector="MooncakeConnectorV1",
+        kv_role=role,
+        kv_buffer_device="cpu",
+        kv_connector_extra_config={side: {"tp_size": 1, "dp_size": size}},
+    )
+    # Exercise the real independent-rank transition without starting a distributed runtime.
+    parallel = object.__new__(ParallelConfig)
+    parallel.nnodes = 1
+    parallel.node_rank = 0
+    parallel.tensor_parallel_size = 1
+    parallel.data_parallel_size = size
+    parallel.data_parallel_size_local = size
+    config = SimpleNamespace(
+        kv_transfer_config=kv, parallel_config=parallel, model_config=SimpleNamespace(is_moe=False)
+    )
+    check_kv_extra_config(config)
+
+    def run_replica(*, vllm_config, dp_rank, local_dp_rank):
+        parallel.data_parallel_index = dp_rank
+        parallel.data_parallel_rank_local = local_dp_rank
+        parallel.reconfigure_for_independent_dp_rank()
+        check_kv_extra_config(deepcopy(vllm_config))
+        check_kv_extra_config(vllm_config)
+
+    monkeypatch.setattr(_engine_core_patch, "init_ascend_config", MagicMock())
+    monkeypatch.setattr(_engine_core_patch, "_patch_dp_engine_core_proc", MagicMock())
+    monkeypatch.setattr(_engine_core_patch, "_OriginalRunEngineCore", run_replica)
+    _engine_core_patch._run_engine_core_patch_func(vllm_config=config, dp_rank=rank, local_dp_rank=rank)
+    assert parallel.data_parallel_size == 1
+    assert config.kv_transfer_config.kv_connector_extra_config[side] == {"tp_size": 1, "dp_size": size}
+
+    # A separate DP=1 instance reusing the input must reject the larger topology.
+    single = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=1), kv_transfer_config=kv
+    )
+    with pytest.raises(ValueError, match=f"Expected 1, but got {size}"):
+        check_kv_extra_config(single)
+
+    replica_kv = config.kv_transfer_config
+    replica_kv.kv_connector_extra_config = {side: {"tp_size": 1, "dp_size": 1}}
+    with pytest.raises(ValueError, match=f"Expected {size}, but got 1"):
+        check_kv_extra_config(config)
+    replica_kv.kv_connector_extra_config = {side: {"tp_size": 2, "dp_size": size}}
+    with pytest.raises(ValueError, match="conflicting tensor parallel size"):
+        check_kv_extra_config(config)
+
+
+def test_single_dp_rejects_incorrect_kv_topology():
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeConnectorV1",
+            kv_role="kv_consumer",
+            kv_buffer_device="cpu",
+            kv_connector_extra_config={"decode": {"dp_size": 2}},
+        ),
+    )
+    with pytest.raises(ValueError, match="Expected 1, but got 2"):
+        check_kv_extra_config(config)
