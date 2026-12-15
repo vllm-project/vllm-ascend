@@ -172,12 +172,13 @@ def _hc_down_silu_inject_kernel(
         / HC_COUNT
     )
     sigmoid = tl.sigmoid(values)
-    tl.store(activated + row * LOWRANK + column, values * sigmoid, column < LOWRANK)
-    tl.store(
-        injection + row * HC_COUNT + column - LOWRANK,
-        2.0 * sigmoid,
-        (column >= LOWRANK) & (column < LOWRANK + HC_COUNT),
-    )
+    # Keep masked lanes inside both output allocations.
+    is_activation = column < LOWRANK
+    activation_col = tl.where(is_activation, column, 0)
+    tl.store(activated + row * LOWRANK + activation_col, values * sigmoid, is_activation)
+    is_injection = (column >= LOWRANK) & (column < LOWRANK + HC_COUNT)
+    injection_col = tl.where(is_injection, column - LOWRANK, 0)
+    tl.store(injection + row * HC_COUNT + injection_col, 2.0 * sigmoid, is_injection)
 
 
 def _hc_down_silu_inject(down: torch.Tensor, lowrank: int, hc_count: int) -> tuple[torch.Tensor, torch.Tensor]:
