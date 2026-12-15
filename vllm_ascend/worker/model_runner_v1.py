@@ -47,6 +47,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_dp_group,
+    get_ep_group,
     get_pp_group,
     get_tp_group,
     model_parallel_is_initialized,
@@ -839,13 +840,42 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens_after_padding = torch.tensor([num_tokens] * self.dp_size, device="cpu", dtype=torch.int32)
             return num_tokens, num_tokens_after_padding, cudagraph_mode
 
-        packed_tensor = torch.zeros(2, self.dp_size, device="cpu", dtype=torch.int32)
-        packed_tensor[0][self.dp_rank] = num_tokens
-        packed_tensor[1][self.dp_rank] = cudagraph_mode.value
-        dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group)
+        sync_group = get_dp_group().cpu_group
+        sync_size, sync_rank = self.dp_size, self.dp_rank
+        sync_tp_size = 1
+        if hasattr(self, "_vision_rl") and self.parallel_config.enable_expert_parallel:
+            ep_group, tp_group = get_ep_group(), get_tp_group()
+            if tp_group.world_size > 1 and ep_group.world_size == self.dp_size * tp_group.world_size:
+                # Captured EP collectives require the same execution mode on
+                # every TP participant, as well as across DP replicas.
+                sync_size, sync_rank = ep_group.world_size, ep_group.rank_in_group
+                sync_tp_size = tp_group.world_size
+                assert sync_rank == self.dp_rank * sync_tp_size + tp_group.rank_in_group
 
-        # Unpack the results
+        packed_tensor = torch.zeros(2, sync_size, device="cpu", dtype=torch.int32)
+        packed_tensor[0][sync_rank] = num_tokens
+        packed_tensor[1][sync_rank] = cudagraph_mode.value
+        if sync_tp_size > 1:
+            # Keep all TP votes, but only TP leaders exchange them across hosts.
+            dist.all_reduce(packed_tensor, group=tp_group.cpu_group)
+            if tp_group.rank_in_group == 0:
+                dp_group = get_dp_group()
+                gathered = ([torch.empty_like(packed_tensor) for _ in range(self.dp_size)]
+                            if dp_group.rank_in_group == 0 else None)
+                dist.gather(packed_tensor, gather_list=gathered,
+                            dst=dp_group.ranks[0], group=dp_group.cpu_group)
+                if gathered is not None:
+                    packed_tensor.zero_()
+                    for contribution in gathered:
+                        packed_tensor.add_(contribution)
+                dist.broadcast(packed_tensor, src=dp_group.ranks[0], group=dp_group.cpu_group)
+            dist.broadcast(packed_tensor, src=tp_group.ranks[0], group=tp_group.cpu_group)
+        else:
+            dist.all_reduce(packed_tensor, group=sync_group)
+
         num_tokens_across_dp = packed_tensor[0, :]
+        if sync_tp_size > 1:
+            num_tokens_across_dp = num_tokens_across_dp.reshape(self.dp_size, sync_tp_size).amax(dim=1)
         max_tokens_across_dp = int(num_tokens_across_dp.max().item())
         synced_cudagraph_mode = CUDAGraphMode(_post_process_cudagraph_mode(packed_tensor))
 
@@ -4559,6 +4589,12 @@ class NPUModelRunner(GPUModelRunner):
         join_nz_warm_thread()
         join_early_kernel_warmup("load_model")
 
+        if self.ascend_config.rl_config.enabled:
+            from vllm_ascend.models.deepseek_v4 import rl_lifecycle
+
+            if rl_lifecycle.vision_rl_enabled(self.vllm_config, self.ascend_config):
+                rl_lifecycle.install(self)
+
         load_model_total_time = time.perf_counter() - load_model_start_time
         logger.info(
             "Model runner load_model total time: %.2f seconds",
@@ -4612,6 +4648,10 @@ class NPUModelRunner(GPUModelRunner):
         )
         self.kernel_block_sizes = kernel_block_sizes
         self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
+        if hasattr(self, "_vision_rl"):
+            from vllm_ascend.models.deepseek_v4.c4_pages import install_table_guard
+
+            install_table_guard(self)
         if self.sparse_kv_offload_enabled:
             self.sparse_kv_offload_manager = init_sparse_kv_offload_manager(
                 self.vllm_config,

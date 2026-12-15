@@ -1378,6 +1378,13 @@ def _setup_worker_and_scheduler(
     if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
         vllm_config.compilation_config.custom_ops = ["all"]
 
+    from vllm_ascend.models.deepseek_v4.rl_lifecycle import vision_rl_enabled
+
+    scheduler = vllm_config.scheduler_config
+    if scheduler.scheduler_cls is None and vision_rl_enabled(vllm_config, ascend_config):
+        cls = "VisionAsyncScheduler" if scheduler.async_scheduling else "VisionScheduler"
+        scheduler.scheduler_cls = f"vllm_ascend.models.deepseek_v4.scheduler.{cls}"
+
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
     if scheduler_config.dyntra_lb_config.enabled and not scheduler_config.recompute_scheduler_enable:
