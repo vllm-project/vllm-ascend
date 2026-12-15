@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Eager Ascend operations for the upstream looped decoder."""
 
-from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property, wraps
@@ -10,7 +9,6 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 from torch import nn
-from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.v1.attention.backend import AttentionMetadataBuilder
 
 from vllm_ascend.device.device_op import DeviceOperator
@@ -329,64 +327,8 @@ def experts_after_load(self):
         scales.data = scales.data.new_empty(0)
 
 
-def moe_forward(self, x, reduce=True, push=None, lora=None, pass_idx=0):
-    assert reduce and push is None and lora is None
-    gate, experts = self.gate, self.experts
-    logits = linear_groups(x, gate.weight)
-    ids = (logits.sigmoid() + gate.bias).topk(gate.topk, dim=-1).indices
-    weights = F.logsigmoid(logits.gather(1, ids)).softmax(-1) * gate.route_scale
-    output = torch.zeros_like(x, dtype=torch.float32)
-    first = experts.ep_rank * experts.num_experts
-    routes = defaultdict(lambda: ([], []))
-    for token, row in enumerate(ids.tolist()):
-        for slot, expert in enumerate(row):
-            local = expert - first
-            if 0 <= local < experts.num_experts:
-                routes[local][0].append(token)
-                routes[local][1].append(slot)
-    for expert, (tokens, slots) in routes.items():
-        tokens = torch.tensor(tokens, device=x.device, dtype=torch.long)
-        slots = torch.tensor(slots, device=x.device, dtype=torch.long)
-        gate_up = F.linear(x[tokens], experts.w13_weight[expert]).float()
-        g, u = gate_up[:, 0::2], gate_up[:, 1::2]
-        hidden = experts.gate_cap * (g / experts.gate_cap).tanh() * g.sigmoid()
-        hidden = hidden * experts.up_cap * (u / experts.up_cap).tanh()
-        hidden = (hidden * weights[tokens, slots, None]).bfloat16()
-        down = F.linear(hidden, experts.w2_weight[expert])
-        output.index_add_(0, tokens, down.float())
-    return tensor_model_parallel_all_reduce(output.bfloat16())
-
-
 def loop_blend(self, streams, dest, message, norm_weight, norm_eps):
     pair = pair_rms(dest, message)
     hidden = torch.bmm(pair, self.controller_down[streams].transpose(1, 2))
     gain_forget = torch.bmm(hidden.float(), self.controller_gain_forget[streams].float().transpose(1, 2))
     return blend_rms(dest, message, gain_forget, norm_weight, norm_eps)
-
-
-def install(loop):
-    from functools import partial
-
-    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadataBuilder
-    from vllm.models.inkling2.nvidia import attention as attn
-    from vllm.models.inkling2.nvidia import model, moe, sconv
-    from vllm.models.inkling2.nvidia.ops import conv_mix
-
-    attn.Inkling2Attention._attention = attention
-    attn.Inkling2Attention.process_weights_after_loading = lambda self: None
-    attn.Inkling2AttentionBackend.get_builder_cls = staticmethod(lambda: MetadataBuilder)
-    attn.linear = linear
-    attn.use_qkv_bmm = lambda *args: False
-    InklingSconvMetadataBuilder.build = conv_metadata_build
-    model.rms_norm = rms
-    model.compute_log_scaling_tau = lambda pos, n, alpha: 1 + ((pos.float() + 1) / n).clamp_min(1).log() * alpha
-    for module in (model, conv_mix, loop):
-        module.attn_res = attn_res
-    for module in (sconv, conv_mix):
-        module.short_conv = short_conv
-    sconv.fused_conv_mix = partial(conv_mix_with_int64, conv_mix.conv_mix)
-    sconv.linear_k_groups = linear_groups
-    loop.Inkling2LoopDecoderLayer.blend = loop_blend
-    loop.Inkling2LoopModel.forward = reuse_host_metadata(loop.Inkling2LoopModel.forward)
-    moe.Inkling2Experts.process_weights_after_loading = experts_after_load
-    moe.Inkling2MoE.forward = moe_forward

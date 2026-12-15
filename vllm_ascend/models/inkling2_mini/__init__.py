@@ -54,7 +54,7 @@ def get_model_kv_cache_allocator(vllm_config: VllmConfig):
 def get_model_graph_replay_context(vllm_config: VllmConfig):
     """Return the per-replay context factory selected for this model."""
     if is_inkling2_mini(vllm_config):
-        from vllm_ascend.patch.worker.inkling2_mini.eager import host_metadata_scope
+        from .eager import host_metadata_scope
 
         return host_metadata_scope
     return nullcontext
@@ -63,7 +63,7 @@ def get_model_graph_replay_context(vllm_config: VllmConfig):
 def get_model_load_context(vllm_config: VllmConfig):
     """Select any model-specific setup needed around construction."""
     if is_inkling2_mini(vllm_config):
-        from vllm_ascend.patch.worker.inkling2_mini import model_load_scope
+        from vllm_ascend.patch.worker.patch_inkling2_mini import model_load_scope
 
         return model_load_scope(with_dspark=vllm_config.speculative_config is not None)
     return nullcontext()

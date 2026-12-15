@@ -1470,7 +1470,7 @@
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
 
-# ** Directory: worker/inkling2_mini/ **
+# ** File: worker/patch_inkling2_mini.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #    Target:
 #       vllm.models.inkling2.nvidia target, vision, and DSpark operations.

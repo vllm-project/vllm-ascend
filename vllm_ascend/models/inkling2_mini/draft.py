@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ascend eager implementations of the upstream DSpark draft operators."""
 
-from unittest.mock import patch
-
 import torch
 import torch.nn.functional as F
 from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
@@ -154,32 +152,3 @@ def draft_attention(self, positions, x, rotary_cache):
         scores = torch.bmm(query, keys.transpose(1, 2)) * self.head_dim**-0.5
         out[start:end].copy_(torch.bmm(scores.softmax(-1), values).transpose(0, 1).flatten(1))
     return linear(out, self.o_proj.weight)
-
-
-def install():
-    from vllm.models.inkling2.nvidia import dspark
-
-    dspark._RMSNorm.forward = draft_norm
-    dspark.linear = linear
-    dspark.rope_ = rope
-    dspark.qk_norm_rope_ = qk_norm_rope
-    dspark.mix_rmsnorm = lambda targets, alpha, weight, eps: rms(
-        (targets.float() * alpha[None, :, None]).sum(1), weight, eps, targets.dtype
-    )
-    dspark.silu_and_mul = lambda x: (F.silu(x.float().chunk(2, -1)[0]) * x.float().chunk(2, -1)[1]).to(x.dtype)
-    dspark.add_softcap = lambda a, b, limit: (
-        limit * (((a.float() + b.float()).to(a.dtype).float()) / limit).tanh()
-    ).to(a.dtype)
-    dspark.greedy_argmax = lambda x: torch.nan_to_num(x, nan=-torch.inf).argmax(dim=-1)
-    dspark.Inkling2DraftSelfAttention._write_kv = write_draft_cache
-    dspark.Inkling2DraftSelfAttention.forward = draft_attention
-    dspark.Inkling2MarkovHead.fold = markov_fold
-    dspark.Inkling2MarkovHead.context = markov_context
-    dspark.Inkling2MarkovHead.step = markov_step
-
-
-def cache_backend_load_scope():
-    """Select Ascend draft metadata while the upstream draft is constructed."""
-    from vllm.models.inkling2.nvidia import dspark
-
-    return patch.object(dspark, "FlashAttentionBackend", DraftCacheBackend)

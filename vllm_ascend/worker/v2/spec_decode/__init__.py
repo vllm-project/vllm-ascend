@@ -42,7 +42,7 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
         "vllm_ascend.worker.v2.spec_decode.dspark.speculator.AscendDSparkSpeculator"
     ),
     "vllm.models.inkling2.speculator.Inkling2DSparkSpeculator": (
-        "vllm_ascend.patch.worker.inkling2_mini.draft.AscendInkling2DSparkSpeculator"
+        "vllm_ascend.models.inkling2_mini.draft.AscendInkling2DSparkSpeculator"
     ),
     "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator": (
         "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator.AscendLiLiCorrSpeculator"

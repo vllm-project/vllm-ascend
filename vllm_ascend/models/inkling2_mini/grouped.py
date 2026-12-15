@@ -62,10 +62,3 @@ def forward(self, x, reduce=True, push=None, lora=None, pass_idx=0):
         down = grouped(activated, experts.w2_weight, counts)
         output.index_add_(0, tokens, down.float())
     return tensor_model_parallel_all_reduce(output.bfloat16())
-
-
-def install():
-    from vllm.models.inkling2.nvidia import moe
-
-    moe.Inkling2Experts.process_weights_after_loading = prepare
-    moe.Inkling2MoE.forward = forward
