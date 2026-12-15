@@ -28,7 +28,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
-    buffer_arrays,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_sharded_mamba_group_ids,
@@ -368,7 +367,7 @@ class MemcacheBackend(Backend):
         self.store: Any | None = None
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
-        self._pending_buffers: tuple[list[int], list[int], bool] | None = None
+        self._pending_buffers: tuple[BufferDescriptor, ...] | None = None
         self._checked_buffer_sizes: dict[int, int] = {}
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
@@ -503,8 +502,7 @@ class MemcacheBackend(Backend):
             return None
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
-        ptrs, sizes = buffer_arrays(buffers)
-        self._pending_buffers = (ptrs, sizes, any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers))
+        self._pending_buffers = tuple(buffers)
         self._register_buffers_if_needed()
 
     def unregister_buffer(self, ptrs: list[int], sizes: list[int]):
@@ -545,11 +543,11 @@ class MemcacheBackend(Backend):
         if self._pending_buffers is None or not self._store_initialized:
             return
         assert self.store is not None
-        ptrs, sizes, check_result = self._pending_buffers
-        if not check_result:
-            for ptr, size in zip(ptrs, sizes):
-                if self.store.register_buffer(ptr, size) == 0:
-                    self._device_regions[ptr] = size
+        buffers = self._pending_buffers
+        if all(buffer.memory_location is MemoryLocation.DEVICE for buffer in buffers):
+            for buffer in buffers:
+                if self.store.register_buffer(buffer.address, buffer.size_bytes) == 0:
+                    self._device_regions[buffer.address] = buffer.size_bytes
             self._pending_buffers = None
             return
 
@@ -557,7 +555,8 @@ class MemcacheBackend(Backend):
         # earlier successful registrations out of this call's rollback set.
         registered: dict[int, int] = {}
         try:
-            for ptr, size in zip(ptrs, sizes, strict=True):
+            for buffer in buffers:
+                ptr, size = buffer.address, buffer.size_bytes
                 previous_size = registered.get(ptr, self._checked_buffer_sizes.get(ptr))
                 if previous_size == size:
                     continue
@@ -581,6 +580,9 @@ class MemcacheBackend(Backend):
             raise
         else:
             self._checked_buffer_sizes.update(registered)
+            for buffer in buffers:
+                if buffer.memory_location is MemoryLocation.DEVICE:
+                    self._device_regions[buffer.address] = buffer.size_bytes
         finally:
             self._pending_buffers = None
 
