@@ -186,8 +186,10 @@ def main():
         if a.activation == "situ":
             activated, act_scale = situ_mx_quant(x=mm1, beta=4.0, linear_beta=25.0, activate_left=True, dst_type=36)
         else:
-            activated, act_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
-                mm1, topk_weight=None, group_index=counts, dst_type=torch.float8_e4m3fn, quant_mode=2, clamp_value=0.0
+            from cann_ops_nn import swiglu_group_quant
+
+            activated, act_scale, _ = swiglu_group_quant(
+                mm1, group_index=counts, dst_type=292, quant_mode=1, round_scale=True
             )
         if act_scale.ndim == 2:
             act_scale = act_scale.reshape(act_scale.shape[0], -1, 2)
