@@ -1957,23 +1957,11 @@ class AscendPCPQSAIndexerBackend(QSAIndexerBackend):
 class AscendPCPQSARawKeyCache(QSARawKeyCache):
     supports_dcp = True
 
-    # TODO(main2main): Once all supported vLLM versions expose get_kv_cache_config, remove this guard,
-    # the v0.34.0 get_kv_cache_spec branch, and the matching guard in test_qsa_upstream_abi.py.
-    if hasattr(QSARawKeyCache, "get_kv_cache_config"):
-
-        def get_kv_cache_config(self, vllm_config):
-            config = super().get_kv_cache_config(vllm_config)
-            if vllm_config.parallel_config.decode_context_parallel_size > 1:
-                return replace(config, spec=replace(config.spec, dcp_sharded=False))
-            return config
-
-    else:
-
-        def get_kv_cache_spec(self, vllm_config):
-            spec = super().get_kv_cache_spec(vllm_config)
-            if vllm_config.parallel_config.decode_context_parallel_size > 1:
-                return replace(spec, dcp_sharded=False)
-            return spec
+    def get_kv_cache_config(self, vllm_config):
+        config = super().get_kv_cache_config(vllm_config)
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            return replace(config, spec=replace(config.spec, dcp_sharded=False))
+        return config
 
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
         return AscendPCPQSAIndexerBackend
