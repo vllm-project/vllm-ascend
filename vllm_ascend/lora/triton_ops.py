@@ -2,14 +2,70 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Punica entry points for A3/A5. No dependency on native LoRA schemas."""
 
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.triton_utils import HAS_TRITON
+
+from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
+from vllm_ascend.lora.lora_ops import _lora_is_capturing
+
+if HAS_TRITON:
+    from vllm_ascend.ops.triton import lora_expand, lora_shrink
+
+if TYPE_CHECKING:
+    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+
+
+def lora_linear(
+    wrapper: "PunicaWrapperNPU",
+    x: torch.Tensor,
+    y: torch.Tensor,
+    weights_a: tuple[torch.Tensor, ...],
+    weights_b: tuple[torch.Tensor, ...],
+    widths: tuple[int, ...],
+    scale: float,
+    add_inputs: bool,
+) -> None:
+    """Route all slices together and update the active rows of y in place."""
+    x = x.view(-1, x.size(-1))
+    y = y.view(-1, y.size(-1))
+    rows, rank = x.size(0), weights_b[0].size(-1)
+
+    if HAS_TRITON and get_mrv2_in_profile_run() and x.device.type == "npu" and rows:
+        seen = wrapper._profiled_lora_shapes
+        max_seqs = wrapper._seq_start_locs.size(0)
+        warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, max_seqs)
+
+    # The fused small-batch kernel needs neither scratch space nor prefill metadata.
+    fast_path = HAS_TRITON and add_inputs and rank == 8
+    if fast_path and rows <= 4 and not _lora_is_capturing():
+        ids = wrapper._get_token_lora_indices(x)
+        if lora_expand.try_bgmv_linear(x, weights_a, weights_b, y, ids, scale, widths):
+            return
+
+    buffer = wrapper._get_shrink_buffer(len(widths), rows, rank, x.device)
+    if wrapper._use_sgmv():
+        starts, lengths, ids, _, max_len, _ = wrapper.prefill_metadata
+        if fast_path and lora_expand.try_sgmv_linear(
+            x, weights_a, weights_b, y, ids, lengths, scale, widths, buffer[0]
+        ):
+            return
+    else:
+        ids = wrapper._get_token_lora_indices(x)
+        starts = lengths = None
+        max_len = 0
+
+    for a, z in zip(weights_a, buffer):
+        _project(x, a, z, ids, 0, rank, starts=starts, lengths=lengths, max_len=max_len, scale=scale)
+    offset = 0
+    for b, z, width in zip(weights_b, buffer, widths):
+        _project(z, b, y, ids, offset, width, starts=starts, lengths=lengths, max_len=max_len, add_inputs=add_inputs)
+        offset += width
 
 
 def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, max_seqs):
     """Exercise the other launch shapes with inactive IDs during the model profile."""
-    from vllm_ascend.ops.triton.lora_expand import try_bgmv_linear, try_lora_expand
-    from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
 
     # The MC2 profile can run a smaller batch before the main profile.
     limit = min(x.size(0), 257)
@@ -19,7 +75,7 @@ def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, m
     # Reuse the profiled tensors. No adapter is selected, so the launches
     # preserve both the dummy forward's output and the live routing buffers.
     ids = torch.full((limit,), -1, dtype=torch.long, device=x.device)
-    fused = add_inputs and try_bgmv_linear(x[:1], weights_a, weights_b, y[:1], ids[:1], scale, widths)
+    fused = add_inputs and lora_expand.try_bgmv_linear(x[:1], weights_a, weights_b, y[:1], ids[:1], scale, widths)
     # Match the row thresholds in _launch_bgmv, _launch_sgmv and _launch_expand.
     # Five rows cover the first non-fused decode and 257 the long rank-8 prefill.
     decode_sizes = (1, 4, 5, 16, 32, 64, 129, 256)
@@ -31,14 +87,14 @@ def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, m
         for rows in decode_sizes:
             if rows > min(limit, max_seqs) or (fused and rows <= 4):
                 continue
-            try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)
-            try_lora_expand(z[:rows], b, y[:rows], ids[:rows], offset, width, add_inputs)
+            lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)
+            lora_expand.try_lora_expand(z[:rows], b, y[:rows], ids[:rows], offset, width, add_inputs)
         for rows in prefill_sizes:
             if rows > limit or (fused and rows <= 4):
                 continue
             lengths = torch.full_like(ids[:1], rows)
-            try_lora_shrink(x[:rows], a, z[:rows], ids[:1], scale, lengths, rows)
-            try_lora_expand(z[:rows], b, y[:rows], ids[:1], offset, width, add_inputs, lengths, rows)
+            lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:1], scale, lengths, rows)
+            lora_expand.try_lora_expand(z[:rows], b, y[:rows], ids[:1], offset, width, add_inputs, lengths, rows)
         offset += width
     seen.add(key)
 
@@ -74,14 +130,10 @@ def _project(x, weight, y, ids, offset, width, *, lengths=None, starts=None, max
     # Only redo the generic shape checks when using the Torch implementation.
     if HAS_TRITON and x.device.type == "npu" and x.numel() and width and ids.numel():
         if scale is not None:
-            from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
-
-            if try_lora_shrink(x, weight, y, ids, scale, lengths, max_len, starts):
+            if lora_shrink.try_lora_shrink(x, weight, y, ids, scale, lengths, max_len, starts):
                 return
         else:
-            from vllm_ascend.ops.triton.lora_expand import try_lora_expand
-
-            if try_lora_expand(x, weight, y, ids, offset, width, add_inputs, lengths, max_len, starts):
+            if lora_expand.try_lora_expand(x, weight, y, ids, offset, width, add_inputs, lengths, max_len, starts):
                 return
 
     if weight.ndim == 4 and weight.size(1) == 1:
