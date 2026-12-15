@@ -1,7 +1,7 @@
 # L2 ReplaySSM Review Checklist
 
 Review ReplaySSM and RecoverSSM operators, integration, warmup and dispatch.
-Follow the [shared review workflow](../code-change-principles/checklist.md).
+Follow the [shared review workflow](../speculative-decoding-common/checklist.md).
 
 ## Operator interfaces and ownership
 
