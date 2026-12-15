@@ -611,13 +611,10 @@ class MXFPWeightSource(WeightSource):
 
     def write_model_config(self, directory: str | Path) -> None:
         """Write the two files needed to initialize a dummy ModelSlim model."""
-        from huggingface_hub import hf_hub_download
-
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        local_config = Path(self._case.model) / "config.json"
-        config = local_config if local_config.is_file() else hf_hub_download(self._case.model, "config.json")
-        shutil.copyfile(config, target / "config.json")
+        asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
+        shutil.copyfile(asset_dir / "config.json", target / "config.json")
         (target / QUANT_DESCRIPTION_FILENAME).write_text(json.dumps(self.quant_description), encoding="utf-8")
 
     def write_checkpoint(self, directory: str | Path) -> None:
