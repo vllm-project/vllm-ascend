@@ -1,15 +1,16 @@
 # L2 Speculative Decoding Review Checklist
 
 Review draft proposal, target verification, rejection sampling and their state.
-Apply the `code-change-principles` checklist alongside these domain checks.
+Follow the [shared review workflow](../code-change-principles/checklist.md).
 
-## 1. Establish the baseline
+## Upstream adapters
 
 - `L2-speculative-decoding#pinned-upstream` [Default: SHOULD-FIX]: Confirm the
   revision in `.github/vllm-main-verified.commit` and the version used by the
   affected runtime. Trace the active upstream caller and implementation for the
   relevant configuration. Record which contract was verified and identify
-  any version-dependent behavior that remains unverified.
+  any version-dependent behavior that remains unverified. Cite the upstream
+  guarantee or missing extension point.
 - `L2-speculative-decoding#upstream-hook-reuse` [Default: SHOULD-FIX]: Trace the
   pinned upstream hook and the equivalent Ascend path. Compare their inputs,
   outputs, model role, execution mode, and call order. Reuse a compatible hook
@@ -23,7 +24,7 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   supported vLLM revision. Prefer direct calls or a proven version split via
   `vllm_version_is`. Flag broad import catches and probes hiding broken APIs.
 
-## 2. Judge the smallest correct change
+## Proposal, verification and target KV reuse
 
 - `L2-speculative-decoding#unnecessary-mechanism` [Default: MUST-FIX]: Require
   removal of a duplicate proposal, input preparation, capture, verification,
@@ -42,6 +43,9 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   Check explicit budgets and block overrides. Identify the missing planner
   capability before adding worker hooks. Keep weight mapping, model math and
   kernel launches in their owning modules.
+
+## Distributed execution and graph capture
+
 - `L2-speculative-decoding#dispatch-eligibility` [Default: MUST-FIX]: Compare the
   actual base and head paths for affected dispatch and supported modes. Follow
   the real collective participants and ordering, including idle ranks. Check
@@ -54,13 +58,14 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   output slicing. Bound target reads by live rows and derive draft token counts
   from query width. Check existing runner and sampling mixins before proposing
   more synchronization or padding. Treat extraction alone as a suggestion.
+  Distinguish demonstrated failures from unverified distributed execution risks.
 - `L2-speculative-decoding#graph-stream` [Default: SHOULD-FIX]: Prefer upstream
   pools and streams. For private pools, identify the live tensor, replay order
   and conflicting write. For a stream override, locate the divergence from
   the capture stream. Check bucket selection, eager fallback and restoration
   after exceptions. Request a reproducer for an unverified hazard.
 
-## 3. Check the PR description, evidence, and regression coverage
+## Serving evidence and test budgets
 
 - `L2-speculative-decoding#reproducible-evidence` [Default: SHOULD-FIX]: Match the
   stated symptom, launch and test commands, and base/head claims to the
@@ -70,16 +75,10 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   evidence as a coverage gap. Check prior findings against the current head.
 - `L2-speculative-decoding#regression-assertion` [Default: SHOULD-FIX]:
   Use exactly one unit test per critical feature and one end-to-end case per
-  new kernel across PR and nightly suites combined. Count moved and renamed
-  tests. Assert observable behavior through the production path. Keep internal
-  contracts in focused unit or operator tests. Use serving results, acceptance
-  or performance for end-to-end checks.
+  new kernel across PR and nightly suites combined. Report coverage by feature
+  and kernel, including moved and renamed tests. Assert observable behavior
+  through the production path. Keep internal contracts in focused unit or operator
+  tests. Use serving results, acceptance or performance for end-to-end checks.
 - `L2-speculative-decoding#ci-selection` [Default: SHOULD-FIX]: Trace workflow
   selection, configuration, and skips for the affected modes. Record whether the
   applicable PR or nightly job selects the test and which results were verified.
-
-## 4. Report and follow up
-
-Cite the upstream guarantee or missing extension point. Report coverage by
-feature and kernel. Distinguish a demonstrated failure from an extraction
-suggestion or an unverified distributed execution risk.

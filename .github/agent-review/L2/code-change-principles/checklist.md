@@ -1,7 +1,8 @@
 # L2 Code Change Principles
 
-Apply these checks once across the affected paths. Use the matching domain
-checklist for its operator, runtime and test requirements.
+Use this workflow once per review, including changes that span multiple domains.
+At each step, apply the relevant checks from all matching domain checklists.
+Combine their findings into one report.
 
 ## 1. Establish the baseline
 
