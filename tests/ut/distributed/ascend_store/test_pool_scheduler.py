@@ -19,6 +19,7 @@ import copy
 import tempfile
 import time
 import unittest
+from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
 from threading import Lock
@@ -470,6 +471,91 @@ class TestKVPoolScheduler(unittest.TestCase):
                     lookup.assert_called_once_with(request, 0)
                 else:
                     lookup.assert_not_called()
+
+    def test_memcache_lookup_concurrency(self):
+        for concurrency in (None, 1, 2, 18):
+            with self.subTest(concurrency=concurrency):
+                config = self._make_config("kv_both", {"backend": "memcache"})
+                if concurrency is not None:
+                    config.kv_transfer_config.kv_connector_extra_config["memcache_lookup_concurrency"] = concurrency
+                scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
+                self.addCleanup(scheduler.shutdown_async_lookup)
+                request = SimpleNamespace(
+                    request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
+                )
+                with patch.object(scheduler, "_get_layerwise_hit_tokens", return_value=32) as lookup:
+                    if concurrency is not None and concurrency > 1:
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (None, False))
+                        _, future = scheduler._lookup_jobs[request.request_id]
+                        future.result(timeout=5)
+                        self.assertEqual(scheduler._lookup_executor._max_workers, concurrency)
+                    else:
+                        self.assertIsNone(scheduler._lookup_executor)
+                    self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (32, False))
+                    lookup.assert_called_once()
+
+    def test_memcache_lookup_rejects_invalid_concurrency(self):
+        for invalid in (0, -1, True, False, 1.5, "2", None):
+            with self.subTest(invalid=invalid):
+                config = self._make_config("kv_both", {"backend": "memcache", "memcache_lookup_concurrency": invalid})
+                with self.assertRaisesRegex(ValueError, "memcache_lookup_concurrency"):
+                    create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
+
+    def test_memcache_lookup_timeout_does_not_retry_on_scheduler(self):
+        config = self._make_config(
+            "kv_consumer", {"backend": "memcache", "enable_lookup": True, "memcache_lookup_concurrency": 2}
+        )
+        scheduler = create_kv_pool_scheduler(
+            config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
+        )
+        self.addCleanup(scheduler.shutdown_async_lookup)
+        slow = SimpleNamespace(
+            request_id="slow", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"a"] * 4
+        )
+        other = SimpleNamespace(
+            request_id="other", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"b"] * 4
+        )
+        slow_job: Future[StoreLookupResult] = Future()
+        other_job: Future[StoreLookupResult] = Future()
+        scheduler._lookup_jobs.update({"slow": (0, slow_job), "other": (0, other_job)})
+        scheduler._lookup_running.update((slow_job, other_job))
+
+        with patch.object(scheduler, "_lookup_external_hit_tokens") as sync_lookup:
+            self.assertEqual(scheduler.get_num_new_matched_tokens(slow, 0), (None, False))
+            self.assertEqual(scheduler.get_num_new_matched_tokens(other, 0), (None, False))
+            third = SimpleNamespace(request_id="third", block_hashes=[b"c"])
+            self.assertEqual(scheduler.get_num_new_matched_tokens(third, 0), (None, False))
+            self.assertNotIn("third", scheduler._lookup_jobs)
+            slow_job.set_exception(TimeoutError("MemCache lookup timed out"))
+            self.assertEqual(scheduler.get_num_new_matched_tokens(slow, 0), (0, False))
+            self.assertNotIn("slow", scheduler.load_specs)
+            self.assertNotIn("slow", scheduler._lookup_jobs)
+            self.assertIn("slow", scheduler._request_trackers)
+            other_job.set_result(StoreLookupResult(32))
+            self.assertEqual(scheduler.get_num_new_matched_tokens(other, 0), (32, False))
+            sync_lookup.assert_not_called()
+
+    def test_memcache_empty_hashes_skip_saturated_lookup_pool(self):
+        config = self._make_config(
+            "kv_consumer", {"backend": "memcache", "enable_lookup": True, "memcache_lookup_concurrency": 18}
+        )
+        scheduler = create_kv_pool_scheduler(
+            config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
+        )
+        self.addCleanup(scheduler.shutdown_async_lookup)
+        pending: set[Future[StoreLookupResult]] = {Future() for _ in range(18)}
+        scheduler._lookup_running.update(pending)
+        request = SimpleNamespace(request_id="short", num_tokens=1, prompt_token_ids=[1], block_hashes=[])
+
+        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+        self.assertIn(request.request_id, scheduler._request_trackers)
+        self.assertNotIn(request.request_id, scheduler.load_specs)
+        self.assertNotIn(request.request_id, scheduler._lookup_jobs)
+        request.block_hashes = [b"h"]
+        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (None, False))
+        self.assertIsNone(scheduler._lookup_executor)
+        self.assertEqual(scheduler._lookup_running, pending)
+        self.assertTrue(all(not future.done() for future in pending))
 
     def test_pcp_cache_geometry_and_worker_count(self):
         for pcp_size, dcp_size in ((1, 1), (2, 1), (4, 1), (1, 2)):
