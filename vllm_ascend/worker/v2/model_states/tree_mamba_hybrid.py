@@ -361,6 +361,17 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """Validate sampling parameters and reset the request's tree state."""
         params = new_req_data.sampling_params
+        # The v2 kernel warmup injects internal requests (req_id prefix
+        # ``_warmup_``) whose sampling parameters deliberately enable every
+        # sampler feature to JIT the sampler.  They never produce output, so
+        # skip the tree validation for them instead of failing engine startup.
+        if new_req_data.req_id.startswith("_warmup_"):
+            super().add_request(req_index, new_req_data)
+            if self._tree_prev_num_sampled is not None:
+                self._tree_prev_num_sampled[req_index] = 0
+            if self._tree_prev_path is not None:
+                self._tree_prev_path[req_index] = 0
+            return
         if params is not None and (
             params.logprobs is not None
             or params.logprob_token_ids
