@@ -60,6 +60,15 @@ def test_maybe_fused_add_norm_quant_routes_by_guards(
         expected = 1.0 + layer.weight if is_gemma else layer.weight
         assert torch.equal(args[4], expected)
         native.assert_not_called()
+        if is_gemma:
+            layer.process_weights_after_loading()
+            producer.reset_mock()
+            with (
+                patch("vllm_ascend.models.common.ops.fused_norm_quant.get_ascend_input_quant_key", return_value=key),
+                patch.object(fq, "_fused_add_norm_quant_producers", return_value={key: producer}),
+            ):
+                fq.maybe_fused_add_norm_quant(hidden, residual, layer, linear)
+            assert producer.call_args.args[4] is layer._folded_weight
     else:
         producer.assert_not_called()
         assert all(a is b for a, b in zip(native.call_args.args, (hidden, residual)))
