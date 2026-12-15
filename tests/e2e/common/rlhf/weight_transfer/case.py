@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -217,6 +218,50 @@ QWEN38_CASE = WeightUpdateModelCase(
         str(4 * 2**30),
     ),
 )
+
+
+def _mxfp8_weight_source(
+    case: WeightUpdateModelCase,
+    device: torch.device,
+    *,
+    base_case: WeightUpdateModelCase,
+    projection_pattern: str | None,
+    check_weights: tuple[str, ...],
+) -> WeightSource:
+    import torch
+
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
+
+    source = MXFPWeightSource(
+        case, device, scheme=MXFP8_SCHEME, base_case=base_case, projection_pattern=projection_pattern
+    )
+    # Cold load and live transfer share the recipe, so both could silently skip the same projection.
+    metadata = {param.name: param for param in source.metadata}
+    assert source.quant_description["group_size"] == 32
+    for name in check_weights:
+        weight = metadata[name]
+        assert weight.dtype == torch.float8_e4m3fn, f"{name}: expected FP8 E4M3, got {weight.dtype}"
+        scale = metadata[name + "_scale"]
+        assert scale.dtype == torch.uint8, f"{scale.name}: expected uint8, got {scale.dtype}"
+        rows, inputs = weight.shape
+        expected = (rows, math.ceil(inputs / 32))
+        assert tuple(scale.shape) == expected, f"{scale.name}: expected {expected}, got {scale.shape}"
+    return source
+
+
+def mxfp8_case(
+    base: WeightUpdateModelCase, *, case_id: str, check_weights: tuple[str, ...], projection_pattern: str | None = None
+) -> WeightUpdateModelCase:
+    """Apply the sender-side MXFP8 recipe to an existing reduced model."""
+    return replace(
+        base,
+        id=case_id,
+        weight_source_factory=partial(
+            _mxfp8_weight_source, base_case=base, projection_pattern=projection_pattern, check_weights=check_weights
+        ),
+        extra_server_args=(*base.extra_server_args, "--quantization", "ascend"),
+    )
+
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
