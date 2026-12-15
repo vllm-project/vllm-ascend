@@ -2,7 +2,6 @@ import torch
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
-from vllm_ascend.utils import vllm_version_is
 
 try:
     import vllm.model_executor.models.lilicorr as lilicorr_module
@@ -100,9 +99,8 @@ def context_kv_modules(self) -> list[torch.nn.Module]:
     return [*_upstream_context_kv_modules(self), *(layer.self_attn.k_norm for layer in self.layers)]
 
 
-if not vllm_version_is("0.34.0"):
-    _upstream_context_kv_modules = DFlashQwen3Model.context_kv_modules
-    DFlashQwen3Model.context_kv_modules = context_kv_modules
+_upstream_context_kv_modules = DFlashQwen3Model.context_kv_modules
+DFlashQwen3Model.context_kv_modules = context_kv_modules
 DFlashQwen3Model._normalize_context_states = _normalize_context_states
 DFlashQwen3Model.precompute_and_store_context_kv = precompute_and_store_context_kv
 

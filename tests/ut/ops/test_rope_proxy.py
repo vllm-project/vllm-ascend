@@ -16,10 +16,8 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="num_scheduled_spec_tokens requires vLLM main")
 def test_context_only_prefill_allocates_only_target_rope_buffers(monkeypatch):
     state = rope_dsv4.RopeGlobalState()
     monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)

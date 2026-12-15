@@ -30,7 +30,6 @@ from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.worker import NPUWorker
@@ -61,13 +60,9 @@ def _iter_dspark_draft_groups(runner: Any) -> Any:
             else:
                 yield item
 
-    flat_groups = _flatten(groups)
-    if not vllm_version_is("0.34.0"):
-        from vllm.v1.worker.utils import groups_with_metadata_builders
+    from vllm.v1.worker.utils import groups_with_metadata_builders
 
-        flat_groups = groups_with_metadata_builders(flat_groups)
-
-    for group in flat_groups:
+    for group in groups_with_metadata_builders(_flatten(groups)):
         yield adapter, group
 
 
@@ -81,8 +76,9 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     """
     runner = worker.model_runner
     speculative_config = worker.vllm_config.speculative_config
-    if not hasattr(runner, "jit_warmup_registry") or (
-        not vllm_version_is("0.34.0") and getattr(speculative_config, "prefill_context_kv_only", False) is True
+    if (
+        not hasattr(runner, "jit_warmup_registry")
+        or getattr(speculative_config, "prefill_context_kv_only", False) is True
     ):
         return 0
 

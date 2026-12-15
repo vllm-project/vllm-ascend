@@ -84,7 +84,7 @@ def initialize_kv_cache(
         target_attn_layer_names = {
             layer_name for group in self.kv_cache_config.kv_cache_groups for layer_name in group.layer_names
         } - draft_attn_layer_names
-        if not vllm_version_is("0.34.0") and self.speculator.speculative_config.prefill_context_kv_only:
+        if self.speculator.speculative_config.prefill_context_kv_only:
             no_attn_metadata_layer_names = draft_attn_layer_names
     # Metadata builders select attention kernels that need JIT warmup.
     with self.jit_warmup_registry.activate():
@@ -97,7 +97,7 @@ def initialize_kv_cache(
             self.vllm_config,
             self.device,
             draft_layer_names=draft_attn_layer_names,
-            **({} if vllm_version_is("0.34.0") else {"no_attn_metadata_layer_names": no_attn_metadata_layer_names}),
+            no_attn_metadata_layer_names=no_attn_metadata_layer_names,
         )
     additional_attn_cg_support = self.model_state.get_additional_cg_support()
     attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)

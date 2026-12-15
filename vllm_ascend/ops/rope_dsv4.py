@@ -9,7 +9,7 @@ import torch_npu
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
-from vllm_ascend.utils import speculator_uses_target_hidden_states, vllm_version_is
+from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 _ROPE_RUNTIME_VIEW_CACHE_SIZE = 32
 
@@ -324,14 +324,11 @@ class ComplexExpRotaryEmbedding(nn.Module):
             self.register_buffer("flashmla_rope_table", tables[config_key], persistent=False)
 
         spec = vllm_config.speculative_config
-        if spec is not None and speculator_uses_target_hidden_states(spec):
-            num_draft_steps = (
-                spec.num_speculative_tokens or 0
-                if vllm_version_is("0.34.0")
-                else spec.speculator_config.num_scheduled_spec_tokens
-            )
-        else:
-            num_draft_steps = 0
+        num_draft_steps = (
+            spec.speculator_config.num_scheduled_spec_tokens
+            if spec is not None and speculator_uses_target_hidden_states(spec)
+            else 0
+        )
         target_buffers = _ROPE_STATE.runtime_buffer.setdefault(config_key, {})
         draft_buffers = _ROPE_STATE.spec_runtime_buffer.setdefault(config_key, {}) if num_draft_steps else {}
 

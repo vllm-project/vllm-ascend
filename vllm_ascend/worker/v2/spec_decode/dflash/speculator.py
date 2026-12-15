@@ -17,6 +17,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
@@ -31,9 +32,6 @@ from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_l
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.worker.utils import groups_with_metadata_builders
-
 
 def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
@@ -42,7 +40,7 @@ def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, 
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
-            for group in (groups if vllm_version_is("0.34.0") else groups_with_metadata_builders(groups))
+            for group in groups_with_metadata_builders(groups)
             if issubclass(group.backend, AscendMLABackend)
         ]
         use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
@@ -309,7 +307,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         self._windowed_flashmla_builders = tuple(
             group.get_metadata_builder(0).flashmla_state
             for groups in self.attn_groups
-            for group in (groups if vllm_version_is("0.34.0") else groups_with_metadata_builders(groups))
+            for group in groups_with_metadata_builders(groups)
             if not windowed_flashmla_layers.isdisjoint(group.layer_names)
         )
         install_ascend_dflash_input_preparation()

@@ -16,7 +16,6 @@ import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.models import register_model
 from vllm_ascend.models.quarot_utils import process_weight
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import (
     AscendDSparkSpeculator,
@@ -197,8 +196,6 @@ def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_
 
 @pytest.mark.parametrize("context_only", [False, True])
 def test_dspark_adaptive_verification_with_lmhead_tp(monkeypatch, context_only):
-    if context_only and vllm_version_is("0.34.0"):
-        pytest.skip("prefill_context_kv_only requires vLLM main")
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.max_num_reqs, spec.num_speculative_steps = 4, 2
     spec.use_local_argmax_reduction = False

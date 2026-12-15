@@ -688,9 +688,7 @@ def test_draft_mapper_reuses_upstream_rules(owns_embed):
     assert (selected is mapper) is not owns_embed
 
 
-def initialize_pp_cpu_count_sync(runner, scheduled_tokens, *, num_speculative_steps: int | None = None):
-    from vllm_ascend.utils import vllm_version_is
-
+def initialize_pp_cpu_count_sync(runner, scheduled_tokens):
     tree = ast.parse((ROOT / "vllm_ascend/worker/v2/model_runner.py").read_text())
     runner_cls = next(node for node in tree.body if getattr(node, "name", None) == "NPUModelRunner")
     assert isinstance(runner_cls, ast.ClassDef)
@@ -704,11 +702,9 @@ def initialize_pp_cpu_count_sync(runner, scheduled_tokens, *, num_speculative_st
             isinstance(target, ast.Attribute) and target.attr == "sync_spec_pp_cpu_counts" for target in node.targets
         )
     )
-    runner.num_speculative_steps = scheduled_tokens if num_speculative_steps is None else num_speculative_steps
     namespace: dict[str, Any] = {
         "self": runner,
         "vllm_config": SimpleNamespace(num_scheduled_spec_tokens=scheduled_tokens),
-        "vllm_version_is": vllm_version_is,
     }
     exec(compile(ast.Module(body=[assignment], type_ignores=[]), "model_runner.py", "exec"), namespace)
 
@@ -738,11 +734,11 @@ def test_pp_cpu_count_sync_is_scoped(architecture, use_pp, num_speculative_steps
 
 
 def test_pp_cpu_count_sync_asymmetric_scheduled_count():
-    from vllm_ascend.utils import vllm_version_is
-
-    runner = SimpleNamespace(use_pp=True, model_config=SimpleNamespace(architecture="KimiK3ForCausalLM"))
-    initialize_pp_cpu_count_sync(runner, scheduled_tokens=0, num_speculative_steps=7)
-    assert runner.sync_spec_pp_cpu_counts is vllm_version_is("0.34.0")
+    runner = SimpleNamespace(
+        use_pp=True, model_config=SimpleNamespace(architecture="KimiK3ForCausalLM"), num_speculative_steps=7
+    )
+    initialize_pp_cpu_count_sync(runner, scheduled_tokens=0)
+    assert not runner.sync_spec_pp_cpu_counts
 
 
 @pytest.mark.parametrize("architecture", ["KimiK3ForCausalLM", "DeepseekV4ForCausalLM"])

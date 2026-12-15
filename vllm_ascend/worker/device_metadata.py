@@ -23,8 +23,6 @@ from typing import Protocol, runtime_checkable
 import torch
 from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
 
-from vllm_ascend.utils import vllm_version_is
-
 _metadata_submission: ContextVar[object | None] = ContextVar("metadata_submission", default=None)
 
 
@@ -221,19 +219,16 @@ class TargetDeviceMetadata:
 
     @contextmanager
     def build(self, attn_groups, full_graph: bool):
+        from vllm.v1.worker.utils import groups_with_metadata_builders
+
         if self._failed:
             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
         if self.executor.submission_in_flight or self._tasks:
             raise RuntimeError("Target metadata was not retired before rebuilding inputs")
-        if vllm_version_is("0.34.0"):
-            active_groups = [group for groups in attn_groups for group in groups]
-        else:
-            from vllm.v1.worker.utils import groups_with_metadata_builders
-
-            active_groups = [group for groups in attn_groups for group in groups_with_metadata_builders(groups)]
         providers = {
             id(builder): builder
-            for group in active_groups
+            for groups in attn_groups
+            for group in groups_with_metadata_builders(groups)
             for builder in (group.get_metadata_builder(0),)
             if hasattr(builder, "defer_device_metadata")
         }

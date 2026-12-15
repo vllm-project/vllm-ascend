@@ -33,8 +33,6 @@ from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as df_spec
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
-_MAIN_ONLY = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="prefill_context_kv_only requires vLLM main")
-
 _CPU = torch.device("cpu")
 _VllmCfg = make_dataclass(
     "_VllmCfg", ["speculative_config", "attention_config", "cache_config", "load_config", "model_config"]
@@ -59,7 +57,6 @@ def _assert_retained(wrap: nn.Module, kept: tuple[torch.Tensor, ...], freed: tup
     assert all(t.numel() > 0 for t in kept) and all(t.numel() == 0 for t in freed)
 
 
-@_MAIN_ONLY
 def test_qwen3_dflash_keeps_ascend_k_norm():
     attn = _mod(k_norm=nn.LayerNorm(4), o_proj=_lin())
     model = _new(
@@ -79,7 +76,6 @@ def test_qwen3_dflash_keeps_ascend_k_norm():
     )
 
 
-@_MAIN_ONLY
 def test_qwen3_dflash_unannotated_fallbacks():
     glm5 = _new(Glm5DSparkForCausalLM, model=_mod(context_proj=_lin(), mlp=_lin()))
     _assert_retained(glm5, (glm5.model.context_proj.weight, glm5.model.mlp.weight), ())
@@ -88,7 +84,6 @@ def test_qwen3_dflash_unannotated_fallbacks():
     _assert_retained(q_sub, (q_sub.hidden_norm.weight, q_sub.mlp.weight), ())
 
 
-@_MAIN_ONLY
 @pytest.mark.parametrize("ckv", [False, True])
 def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, ckv: bool):
     ve = lambda **kw: _new(
@@ -130,16 +125,11 @@ def _run_kv_cache_init(monkeypatch, names: tuple[str, ...], speculator: Any, spe
         get_builder_cls = staticmethod(_fn(Builder))
         get_impl_cls = staticmethod(_fn(object))
 
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16)
-    if vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroupSpec
-
-        groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name in names]
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}) for name in names]
+    groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}) for name in names]
 
     r = MagicMock(
         is_encoder_decoder=False, max_model_len=64, speculator=speculator, device=_CPU, vocab_size=16, max_num_reqs=2
@@ -183,10 +173,7 @@ def test_mrv2_import_and_kv_init_without_speculation(monkeypatch):
 
     r, init_backend = _run_kv_cache_init(monkeypatch, ("target.0",), speculator=None, spec_cfg=None)
     assert [len(g[0].metadata_builders) for g in r.attn_groups] == [1]
-    if vllm_version_is("0.34.0"):
-        assert "no_attn_metadata_layer_names" not in init_backend.call_args.kwargs
-    else:
-        assert init_backend.call_args.kwargs["no_attn_metadata_layer_names"] == set()
+    assert init_backend.call_args.kwargs["no_attn_metadata_layer_names"] == set()
     starts = _t([0, 1])
     meta = attn_utils.build_attn_metadata(
         attn_groups=r.attn_groups,
@@ -204,13 +191,20 @@ def test_mrv2_import_and_kv_init_without_speculation(monkeypatch):
     assert meta == {"target.0": (20, 7)}
 
 
-@_MAIN_ONLY
 @pytest.mark.parametrize(
     ("prefill_only", "skip_verify", "expect_target_spec", "expect_draft_spec"),
     [
         (False, False, 3, 3),
         (True, False, 0, 0),
-        (False, True, 0, 3),
+        pytest.param(
+            False,
+            True,
+            0,
+            3,
+            marks=pytest.mark.skipif(
+                vllm_version_is("0.35.0"), reason="prefill_skip_draft_verification requires vLLM main"
+            ),
+        ),
     ],
 )
 def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(
@@ -261,7 +255,6 @@ _DS_MODELS = [
 ]
 
 
-@_MAIN_ONLY
 @pytest.mark.parametrize(("mod", "m_name", "l_name", "lattr"), _DS_MODELS)
 def test_deepseek_dspark_prefill_keeps_context_kv_without_oproj(monkeypatch, mod, m_name, l_name, lattr: str):
     cfg = NS(hc_mult=2, hidden_size=4, vocab_size=8, draft_vocab_size=None, dspark_block_size=4, num_hidden_layers=2)

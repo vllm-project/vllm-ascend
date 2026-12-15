@@ -8,7 +8,6 @@ from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import (
 )
 
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
@@ -25,8 +24,7 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # DFlash2 supports ACL graphs, but LiLiCorr's scoring path still
         # requires eager execution. Keep this restriction local to LiLiCorr.
-        is_context_kv_only = not vllm_version_is("0.34.0") and getattr(self, "context_kv_only", False) is True
-        if not is_context_kv_only and not self.speculative_config.enforce_eager:
+        if getattr(self, "context_kv_only", False) is not True and not self.speculative_config.enforce_eager:
             raise NotImplementedError("LiLiCorr does not currently support graph mode; please enable enforce_eager.")
         super().init_cudagraph_manager(CUDAGraphMode.NONE)
 
@@ -35,7 +33,7 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
         target_model: torch.nn.Module,
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
-        if not vllm_version_is("0.34.0") and getattr(self, "context_kv_only", False) is True:
+        if getattr(self, "context_kv_only", False) is True:
             # Context-KV-only prefill never scores or samples candidates; reuse
             # the common Ascend DFlash loader before LiLiCorr's candidate
             # target-embedding and LM-head checks.

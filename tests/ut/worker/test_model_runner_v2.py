@@ -1749,14 +1749,13 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
     assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
     assert speculator.update_stream is runner.update_stream
-    expected_sync = True if vllm_version_is("0.34.0") else scheduled_tokens > 0
-    assert runner.sync_spec_pp_cpu_counts is expected_sync
+    assert runner.sync_spec_pp_cpu_counts is (scheduled_tokens > 0)
     with (
         patch.object(GPUModelRunner, "postprocess_num_computed_tokens"),
         patch.object(runner, "_copy_num_computed_tokens_to_cpu") as copy_counts,
     ):
         runner.postprocess_num_computed_tokens(SimpleNamespace())
-    assert copy_counts.call_count == int(expected_sync)
+    assert copy_counts.call_count == int(scheduled_tokens > 0)
     assert all(channel_group is broadcast_group for channel_group in _pp_handler_groups(runner.pp_handler))
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2

@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode
 
 
 @pytest.fixture
@@ -96,7 +96,6 @@ def runner_cls(mamba_state_cls):
         "Parent": Parent,
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
-        "vllm_version_is": vllm_version_is,
         "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
         "contextmanager": contextmanager,
         "np": np,
@@ -135,7 +134,6 @@ def test_exact_counts_after_rejection_or_chunk(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
     )
     runner.speculative_config = None
-    runner.num_speculative_steps = steps
     runner.__init__(SimpleNamespace(num_scheduled_spec_tokens=steps), None)
     assert runner.sync_spec_pp_cpu_counts == (enabled and use_pp and steps > 0)
     runner.speculator = object() if owns_speculator else None

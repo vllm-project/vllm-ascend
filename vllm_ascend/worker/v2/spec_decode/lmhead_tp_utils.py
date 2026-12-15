@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits, lmhead_tp_pad_rows, vllm_version_is
+from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits, lmhead_tp_pad_rows
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -66,9 +66,7 @@ class LmheadTPDraftSamplingMixin:
 
     def _lmhead_tp_validate_draft_sampling(self) -> None:
         """Validate LM-head TP only for workers that sample drafts."""
-        if (
-            not vllm_version_is("0.34.0") and getattr(self, "context_kv_only", False) is True
-        ) or not lmhead_tp_enable():
+        if getattr(self, "context_kv_only", False) is True or not lmhead_tp_enable():
             return
         if not self._lmhead_tp_sample_draft_supported:
             raise NotImplementedError(

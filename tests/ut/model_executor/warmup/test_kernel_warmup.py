@@ -20,7 +20,6 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.triton import rms_norm
 from vllm_ascend.ops.triton.dcp import dcp_a2a, dcp_warmup
 from vllm_ascend.ops.triton.dcp.dcp_jit import DcpJitKernel
-from vllm_ascend.utils import vllm_version_is
 
 # The package __init__ re-exports the function of the same name, so resolve
 # the module explicitly.
@@ -136,8 +135,9 @@ def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register)
     worker, _ = _make_worker()
     group, _ = _make_dspark_builder()
     nested_group, _ = _make_dspark_builder()
-    first_group = [group] if vllm_version_is("0.34.0") else [group, SimpleNamespace(metadata_builders=[])]
-    worker.model_runner.speculator = SimpleNamespace(attn_groups=[first_group, nested_group])
+    worker.model_runner.speculator = SimpleNamespace(
+        attn_groups=[[group, SimpleNamespace(metadata_builders=[])], nested_group]
+    )
     block_table = MagicMock()
     block_table.get_device_tensor.return_value.shape = [0, 1024]
     worker.model_runner.input_batch = SimpleNamespace(block_table=[block_table])
@@ -160,7 +160,6 @@ def test_dspark_walker_skips_eager_builders(mock_register):
     mock_register.assert_not_called()
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="prefill_context_kv_only requires vLLM main")
 def test_dspark_warmup_skips_context_only_prefill():
     worker, _ = _make_worker(speculative_config=SimpleNamespace(prefill_context_kv_only=True))
     group, _ = _make_dspark_builder()

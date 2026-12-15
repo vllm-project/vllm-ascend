@@ -417,7 +417,7 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             # Context-KV-only can configure three drafts while scheduling none.
-            num_speculative_tokens=num_spec if vllm_version_is("0.34.0") else 3,
+            num_speculative_tokens=3,
             num_spec_tokens_for_verification=3,
             num_scheduled_spec_tokens=num_spec,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -1525,9 +1525,7 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     gather = MagicMock(return_value=indices)
     builders = [SimpleNamespace(mamba_aligned_state_indices=None) for _ in range(24)]
     groups = [[SimpleNamespace(metadata_builders=[b], get_metadata_builder=lambda _, b=b: b)] for b in builders]
-    skip_first = not vllm_version_is("0.34.0")
-    if skip_first:
-        groups[0] = [SimpleNamespace(metadata_builders=[])]
+    groups[0] = [SimpleNamespace(metadata_builders=[])]
     state = _MetadataState(
         vllm_config=SimpleNamespace(num_speculative_tokens=3, num_scheduled_spec_tokens=3, parallel_config=None),
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
@@ -1565,12 +1563,8 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         state, batch, CUDAGraphMode.FULL, tables, torch.empty(0), groups, MagicMock(), for_capture=for_capture
     )
     gather.assert_called_once_with(batch.seq_lens, 6)
-    if skip_first:
-        assert builders[0].mamba_aligned_state_indices is None
-        aligned_slice = enumerate(builders[1:], start=1)
-    else:
-        aligned_slice = enumerate(builders)
-    for group_idx, builder in aligned_slice:
+    assert builders[0].mamba_aligned_state_indices is None
+    for group_idx, builder in enumerate(builders[1:], start=1):
         torch.testing.assert_close(builder.mamba_aligned_state_indices, indices[group_idx])
     model_metadata = build.call_args.kwargs["model_specific_attn_metadata"]
     assert model_metadata.is_prefilling.tolist() == [False, True, False, False, False, False]
@@ -1600,24 +1594,15 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
     follower = group("follower", AscendGDNAttentionMetadataBuilder, spec)
     other_spec = group("other_spec", AscendGDNAttentionMetadataBuilder, replace(spec, block_size=spec.block_size * 2))
     host = group("host", AscendGDNHostMetadataBuilder, spec)
-    if vllm_version_is("0.34.0"):
-        groups = [[owner], [other_spec, follower], [host]]
-        expected_built = [[owner], [other_spec], [host]]
-        expected_full = groups
-        follower_gid = 1
-    else:
-        empty = SimpleNamespace(metadata_builders=[])
-        groups = [[owner], [empty], [other_spec, follower], [host]]
-        expected_built = [[owner], [], [other_spec], [host]]
-        expected_full = [[owner], [], [other_spec, follower], [host]]
-        follower_gid = 2
+    empty = SimpleNamespace(metadata_builders=[])
+    groups = [[owner], [empty], [other_spec, follower], [host]]
     built, followers = mamba_hybrid_module._partition_gdn_groups(groups)
-    assert built == expected_built
-    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(follower_gid, follower, "owner")]
+    assert built == [[owner], [], [other_spec], [host]]
+    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(2, follower, "owner")]
 
     # A group with its own hook must still get a full build.
     follower.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
-    assert mamba_hybrid_module._partition_gdn_groups(groups) == (expected_full, [])
+    assert mamba_hybrid_module._partition_gdn_groups(groups) == ([[owner], [], [other_spec, follower], [host]], [])
 
 
 def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):

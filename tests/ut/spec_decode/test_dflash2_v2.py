@@ -772,7 +772,6 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     assert torch.count_nonzero(speculator._context_slot_mappings) == 0
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="groups_with_metadata_builders requires vLLM main")
 @pytest.mark.parametrize("windowed", [False, True], ids=["mla", "windowed_flashmla"])
 def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, windowed):
     layer_name = "draft.0"

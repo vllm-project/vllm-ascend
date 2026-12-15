@@ -21,7 +21,6 @@ import torch
 from vllm.forward_context import BatchDescriptor
 
 import vllm_ascend.worker.device_metadata as device_metadata
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataExecutor,
     DeviceMetadataStage,
@@ -429,8 +428,7 @@ def state(monkeypatch):
 
 def prepare(state, builder, full=False, fail=False):
     group = SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
-    groups = [[group]] if vllm_version_is("0.34.0") else [[SimpleNamespace(metadata_builders=[]), group]]
-    with state.build(groups, full):
+    with state.build([[SimpleNamespace(metadata_builders=[]), group]], full):
         assert builder.enabled and builder.in_graph == full
         builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
         if fail:

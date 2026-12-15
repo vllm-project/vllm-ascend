@@ -9,5 +9,4 @@ entries:
       `kv_both`) can skip draft ACLGraph capture and free decode-only draft
       weights on Qwen3-DFlash, DeepSeek-V4 DSpark, and DeepSeek-V4.1 DSpark
       (3.77 GiB/die freed on Atlas A3 1P1D with DeepSeek-V4.1-Flash) while
-      writing context KV for decode workers. On vLLM `v0.34.0`, the existing
-      option-off behavior is preserved.
+      writing context KV for decode workers.

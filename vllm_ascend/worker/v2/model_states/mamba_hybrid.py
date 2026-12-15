@@ -75,7 +75,7 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
     build_groups = []
     for group_id, groups in enumerate(attn_groups):
         retained = []
-        for group in groups if vllm_version_is("0.34.0") else groups_with_metadata_builders(groups):
+        for group in groups_with_metadata_builders(groups):
             builder = group.get_metadata_builder(0)
             # Hook owners must stay in the build loop so their hooks are collected.
             if (
@@ -550,11 +550,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        num_scheduled_spec_tokens = (
-            self.vllm_config.num_speculative_tokens
-            if vllm_version_is("0.34.0")
-            else self.vllm_config.num_scheduled_spec_tokens
-        )
+        num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
         if not for_capture and num_scheduled_spec_tokens > 0:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
@@ -587,11 +583,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             aligned_builders = [
                 (group_idx, builder)
                 for group_idx, group_id in enumerate(mamba_group_ids)
-                for group in (
-                    attn_groups[group_id]
-                    if vllm_version_is("0.34.0")
-                    else groups_with_metadata_builders(attn_groups[group_id])
-                )
+                for group in groups_with_metadata_builders(attn_groups[group_id])
                 if hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
             ]
             if aligned_builders:
