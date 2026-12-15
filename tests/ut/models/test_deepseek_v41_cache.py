@@ -21,6 +21,7 @@ from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
 # vLLM #61183 moved the KV-cache planning helpers to `kv_cache_planning` on main.
 from vllm.v1.core import kv_cache_planning, kv_cache_utils
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
 
 from tests.deepseek_v41_utils import (
@@ -147,8 +148,11 @@ def config():
 @pytest.fixture
 def runtime(config):
     return SimpleNamespace(
+        additional_config={},
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v41"), hf_text_config=config, enforce_eager=True
+            hf_config=SimpleNamespace(model_type="deepseek_v41"),
+            hf_text_config=config,
+            enforce_eager=True,
         ),
         cache_config=SimpleNamespace(
             block_size=64,
@@ -370,7 +374,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         Mock(side_effect=AssertionError("legacy backend shapes")),
     )
     caches = attn_utils.allocate_kv_cache_main(
-        planned, torch.device("cpu"), None, [g.kv_cache_spec.block_size for g in groups]
+        planned, torch.device("cpu"), KVCacheLayout.LBNHC, [g.kv_cache_spec.block_size for g in groups]
     )
     assert len(allocations) == 1
     backing = allocations[0]
@@ -379,14 +383,15 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert backing.data_ptr() % (2 * 1024 * 1024) == 0
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     for name, cache in caches.items():
-        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
-        assert isinstance(cache, expected_type)
+        assert isinstance(cache, tuple)
+        assert len(cache) == (2 if getattr(layer_specs[name], "scale_dim", 0) else 1)
         layers[name].bind_kv_cache(cache)
-        assert layers[name].kv_cache is cache
-        first = cache[0] if isinstance(cache, tuple) else cache
+        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
+        assert isinstance(layers[name].kv_cache, expected_type)
+        first = cache[0]
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
-    views = caches
+    views = {name: layer.kv_cache for name, layer in layers.items()}
     assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
     views[folded][1].fill_(7)
     assert torch.count_nonzero(views[long_kv]) == 0
