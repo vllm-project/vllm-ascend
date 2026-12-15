@@ -30,6 +30,7 @@ the MoE wrapper is mapped.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -44,6 +45,9 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
+if TYPE_CHECKING:
+    from vllm.config import LoRAConfig
+
 _MOE_LORA_INDEX_FIELDS = (
     "split_lora_indices",
     "permuted_lora_indices",
@@ -54,6 +58,17 @@ _MOE_LORA_INDEX_FIELDS = (
 def has_lora(lora_context) -> bool:
     """Return whether the current batch contains at least one LoRA token."""
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
+
+
+def _has_nonzero_lora_weights(
+    lora_a: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...],
+    lora_b: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...],
+) -> bool:
+    for group in (lora_a, lora_b):
+        tensors = (group,) if isinstance(group, torch.Tensor) else group
+        if any(t is not None and t.numel() > 0 and bool(torch.any(t != 0)) for t in tensors):
+            return True
+    return False
 
 
 def reset_lora_indices(lora_context) -> None:
@@ -105,6 +120,9 @@ def preprocess_lora_indices(
     split_indices = getattr(lora_context, "split_lora_indices", None)
     if split_indices is None:
         return
+    if split_indices.numel() == 0 or reversed_permutation_mapping.numel() == 0:
+        lora_context.permuted_lora_indices = split_indices.new_empty((0,))
+        return
     expanded = split_indices.repeat_interleave(topk_ids.shape[1])
     permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).long())
     lora_context.permuted_lora_indices = expanded[permutation]
@@ -127,6 +145,9 @@ def postprocess_lora_indices(
     """
     exchanged = getattr(lora_context, "exchanged_lora_indices", None)
     if exchanged is None:
+        return
+    if exchanged.numel() == 0 or reversed_permutation_mapping.numel() == 0:
+        lora_context.exchanged_lora_indices = exchanged.reshape(-1)
         return
     permutation = torch.argsort(reversed_permutation_mapping.reshape(-1).long())
     lora_context.exchanged_lora_indices = exchanged[permutation]
@@ -210,18 +231,29 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
     ``.item()``/data-dependent host sync.
     """
     top_k = lora_context.top_k
-    expanded = torch.abs(expanded_row_idx).to(torch.float32)
+    flat_expanded = expanded_row_idx.reshape(-1)
+    expanded = torch.where(flat_expanded >= 0, flat_expanded, torch.full_like(flat_expanded, flat_expanded.numel())).to(
+        torch.float32
+    )
     inv_perm = torch.argsort(expanded)
+    active_row = flat_expanded[inv_perm] >= 0
     expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
+    if getattr(lora_context, "use_ep", False):
+        ep_offset = getattr(lora_context, "ep_rank", 0) * getattr(lora_context, "local_num_experts", 0)
+        if ep_offset:
+            expert_per_row = expert_per_row - ep_offset
 
     # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
     # (host-known constant). Clamping defensively to the last index is a no-op
     # in normal operation but keeps the gather graph-safe.
     orig_token = inv_perm // top_k
     token_lora_indices = lora_context.punica_wrapper.token_lora_indices
-    orig_token = orig_token.clamp_(max=token_lora_indices.numel() - 1)
-    lora_per_row = token_lora_indices[orig_token]
-    return expert_per_row, lora_per_row
+    if token_lora_indices.numel() == 0:
+        lora_per_row = torch.full_like(orig_token, -1, dtype=torch.long)
+    else:
+        active_row = active_row & (orig_token < token_lora_indices.numel())
+        lora_per_row = token_lora_indices[orig_token.clamp(max=token_lora_indices.numel() - 1)]
+    return expert_per_row, torch.where(active_row, lora_per_row, torch.full_like(lora_per_row, -1))
 
 
 def _recover_moe_lora_routing_all2all(
@@ -317,6 +349,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
 @dataclass(slots=True)
 class AscendMoELoRAContext(MoELoRAContext):
     use_ep: bool = False
+    ep_rank: int = 0
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None
@@ -340,7 +373,17 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         # internals and calls _inject_lora_into_fused_moe which is GPU-only.
         BaseLayerWithLoRA.__init__(self)
         self.base_layer = base_layer
-        _assert_ascend_moe_lora_supported(base_layer)
+        dp_size = getattr(getattr(base_layer, "moe_config", None), "dp_size", 1)
+        self._dp_passthrough_guard = dp_size > 1
+        if self._dp_passthrough_guard:
+            logger.warning_once(
+                "Ascend routed-expert MoE LoRA does not support data_parallel_size > 1 (dp_size=%d); "
+                "attention/dense LoRA adapters remain supported, while routed-expert LoRA weights "
+                "will be rejected when loaded.",
+                dp_size,
+            )
+        else:
+            _assert_ascend_moe_lora_supported(base_layer)
         self.moe_config = base_layer.moe_config
         self._validate_expert_placement()
         # Match upstream FusedMoEWithLoRA: EP collapses the MoE TP dimension
@@ -362,18 +405,36 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         # `create_lora_weights`) so `create_dummy_lora`'s n_slices fallback
         # matches `lora_a_stacked` length under EP.
         self.n_slices = self.local_num_experts * (self._w13_slices + 1)
-        # Preserve the model-manager-visible module path used to discover and
-        # wrap shared_experts.{gate_up,down}_proj as ordinary dense LoRA.
-        shared_experts = getattr(base_layer, "_shared_experts", None)
-        if shared_experts is not None:
-            self._shared_experts = shared_experts
+        # Preserve model-manager-visible submodule paths (shared experts and
+        # router gate) so LoRAModelManager discovers and rewires aliases cleanly.
+        for name in ("_shared_experts", "gate"):
+            module = getattr(base_layer, name, None)
+            if module is not None:
+                setattr(self, name, module)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        # LoRAModelManager rewires runner submodule aliases (e.g. `mlp.experts.gate`)
+        # onto the outer MoE LoRA wrapper; mirror direct submodule updates back into
+        # `base_layer` because `forward()` delegates to `self.base_layer.forward()`.
+        if name != "base_layer":
+            base_layer = self._modules.get("base_layer")
+            if (
+                base_layer is not None
+                and isinstance(value, nn.Module)
+                and name in base_layer._modules
+                and base_layer._modules[name] is not value
+            ):
+                setattr(base_layer, name, value)
 
     def _validate_expert_placement(self) -> None:
         # Match upstream FusedMoEWithLoRA._ep_check for expert placement while
         # skipping its GPU-only all2all_backend assertion: Ascend uses its own
         # MoECommType.ALLTOALL path and defaults all2all_backend to
         # "flashinfer_all2allv" when FlashComm1 is disabled.
-        if self.use_ep:
+        # Check super().use_ep (the real runtime EP topology) rather than
+        # self.use_ep so DP > 1 weight-slicing passthrough does not skip this guard.
+        if super().use_ep:
             placement = self.base_layer.expert_placement_strategy
             # Current MoE LoRA weight loading assumes each EP rank owns a
             # contiguous range of global experts, which only holds under linear
@@ -393,7 +454,80 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         # Keep the LoRA weight tensors and Punica wrapper shared with the upstream
         # context. dataclasses.asdict() would deep-copy them.
         upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
-        return AscendMoELoRAContext(**upstream_fields, use_ep=self.use_ep)
+        return AscendMoELoRAContext(**upstream_fields, use_ep=self.use_ep, ep_rank=super().ep_rank)
+
+    @property
+    def use_ep(self) -> bool:
+        # Under DP > 1 guard, disable EP weight slicing so every rank inspects
+        # the full global expert set identically in set_lora() with zero collectives.
+        return not self._dp_passthrough_guard and super().use_ep
+
+    @property
+    def ep_rank(self) -> int:
+        return 0 if self._dp_passthrough_guard else super().ep_rank
+
+    @property
+    def local_num_experts(self) -> int:
+        return self.global_num_experts if self._dp_passthrough_guard else super().local_num_experts
+
+    def create_lora_weights(
+        self,
+        max_loras: int,
+        lora_config: LoRAConfig,
+        model_config: Any = None,
+    ) -> None:
+        if not self._dp_passthrough_guard:
+            super().create_lora_weights(max_loras, lora_config, model_config)
+            return
+        # Allocate zero-byte CPU shape/dtype stubs so LoRAModelManager's warmup
+        # dummy LoRA construction works without reserving HBM on DP > 1.
+        self._verify_lora_config(lora_config)
+        self.enable_moe_shared_loras = lora_config.enable_moe_shared_loras
+        self.adapter_enabled = torch.zeros(max_loras + 1, dtype=torch.int, device="cpu")
+        dtype = lora_config.lora_dtype
+        num_experts = self.local_num_experts
+        hidden = self.hidden_size
+        intermediate = self.intermediate_size_per_partition
+        w13_b_out = intermediate
+        if isinstance(self, FusedMoE3DWithLoRA) and self.moe_config.is_act_and_mul:
+            w13_b_out = 2 * intermediate
+
+        def stacked(rows: int, cols: int, slices: int = 1) -> tuple[torch.Tensor, ...]:
+            return tuple(torch.empty((1, num_experts, rows, cols), dtype=dtype, device="cpu") for _ in range(slices))
+
+        self.w13_lora_a_stacked = stacked(0, hidden, self._w13_slices)
+        self.w13_lora_b_stacked = stacked(w13_b_out, 0, self._w13_slices)
+        self.w2_lora_a_stacked = stacked(0, intermediate)
+        self.w2_lora_b_stacked = stacked(hidden, 0)
+
+        def slots(w13_shape: tuple[int, int], w2_shape: tuple[int, int]) -> list[torch.Tensor]:
+            w13 = torch.empty(w13_shape, dtype=dtype, device="cpu")
+            w2 = torch.empty(w2_shape, dtype=dtype, device="cpu")
+            slot = [w13, w2, w13] if self._w13_slices == 2 else [w13, w2]
+            return slot * (max_loras * num_experts)
+
+        self.lora_a_stacked = slots((0, hidden), (0, intermediate))
+        self.lora_b_stacked = slots((intermediate, 0), (hidden, 0))
+
+    def reset_lora(self, index: int) -> None:
+        if self._dp_passthrough_guard:
+            return
+        super().reset_lora(index)
+
+    def set_lora(
+        self,
+        index: int,
+        lora_a: torch.Tensor | list[torch.Tensor],
+        lora_b: torch.Tensor | list[torch.Tensor],
+    ) -> None:
+        if self._dp_passthrough_guard:
+            if _has_nonzero_lora_weights(lora_a, lora_b):
+                raise ValueError(
+                    "Routed-expert MoE LoRA is not supported when data_parallel_size > 1. "
+                    "Set data_parallel_size=1 or use an adapter without routed-expert weights."
+                )
+            return
+        super().set_lora(index, lora_a, lora_b)
 
     # ------------------------------------------------------------------
     # Mapping
@@ -410,6 +544,8 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         # publish it through the Ascend MoE runner. The runner stores it on
         # routed_experts; batch-local LoRA indices are refreshed before each forward.
         BaseLayerWithLoRA.set_mapping(self, punica_wrapper)
+        if self._dp_passthrough_guard:
+            return
         self.base_layer.set_lora_context(self._build_lora_context())
 
 

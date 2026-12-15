@@ -1,0 +1,13 @@
+pr: 25392
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MoE LoRA serving stability and accuracy under expert parallelism,
+      sequence parallelism, and ACLGraph capture, including MoE router gate
+      adapter support.
+  - category: config
+    text: >-
+      Automatically disables `enable_shared_expert_dp` when `--enable-lora` is
+      enabled, and fails fast when loading routed-expert MoE LoRA adapters under
+      `data_parallel_size > 1` while keeping attention and dense LoRA adapters
+      supported.

@@ -359,6 +359,28 @@ def get_mc2_mask():
     return _reserved_mc2_mask
 
 
+def select_ep_lora_moe_comm_type(vllm_config: VllmConfig) -> MoECommType | None:
+    """Select the EP MoE communication method forced by LoRA, if any.
+
+    Under DP=1 with EP and LoRA, MC2/FUSED_MC2 cannot inject routed-expert
+    LoRA deltas. Prefer graph-capturable ALLGATHER whenever ACLGraph capture
+    is enabled and ALLTOALL only when graphs are off. DP > 1 runs routed
+    experts in passthrough guard mode and keeps the hardware policy.
+    """
+    if getattr(vllm_config, "lora_config", None) is None:
+        return None
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is None or not getattr(parallel_config, "enable_expert_parallel", False):
+        return None
+    if getattr(parallel_config, "data_parallel_size", 1) != 1:
+        return None
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    cudagraph_mode = getattr(compilation_config, "cudagraph_mode", None)
+    if cudagraph_mode is None or cudagraph_mode == CUDAGraphMode.NONE:
+        return MoECommType.ALLTOALL
+    return MoECommType.ALLGATHER
+
+
 def _select_capacity_and_expert_density_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -483,15 +505,10 @@ def select_moe_comm_method(
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
-    lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
-        # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
-        # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
-        # is a single fused C++ op. This covers both normal model
-        # forward and _dummy_run during profile_run.
-        moe_comm_type = MoECommType.ALLTOALL
+    elif (ep_lora_comm := select_ep_lora_moe_comm_type(vllm_config)) is not None:
+        moe_comm_type = ep_lora_comm
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
