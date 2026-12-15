@@ -599,7 +599,6 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
     base.input_ids.copy_(torch.arange(4 * query_len, dtype=torch.int32))
     base.positions.copy_(torch.from_numpy((base.num_computed_tokens_np[:, None] + np.arange(query_len)).ravel()))
     base.is_padding.fill_(False)
-    base.is_dummy = False
     batch = AscendInputBatch(**_input_batch_fields(base), seq_lens_np=seq_lens.copy(), attn_state="decode")
     padded_rows = 4 if graph_mode == CUDAGraphMode.FULL else 3
     desc = BatchExecutionDescriptor(graph_mode, padded_rows * query_len, padded_rows, query_len)
