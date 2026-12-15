@@ -184,3 +184,14 @@ def test_sparse_decode_batch_preserves_shard_order_and_reuses_maps():
     assert first_schedule is not last_schedule
     assert batch.native_inputs(0, 32)[0] is first
     assert batch.native_inputs(0, 32)[1] is first_schedule
+
+
+def test_sparse_decode_maps_are_cached_by_full_span():
+    rows = tuple(SparseDecodeInputs(*(torch.tensor([i]) for _ in range(5))) for i in range(3))
+    batch = SparseDecodeBatch(rows, use_native=True)
+    first, first_schedule = batch.native_inputs(0, 1)
+    first_two, first_two_schedule = batch.native_inputs(0, 2)
+    assert first.positions.tolist() == [0]
+    assert first_two.positions.tolist() == [0, 1]
+    assert first_schedule is not first_two_schedule
+    assert batch.native_inputs(0, 1)[0] is first

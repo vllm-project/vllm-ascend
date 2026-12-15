@@ -287,8 +287,12 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             if previous is not None and previous[:2] == (replay_key, prev_seq):
                 self._refresh_capture_seq_lens(batch.seq_lens)
                 self._stage_native_rows(batch, replay_tables, self._graph_qsa_layers[0])
-                self._native_decode_cache = (replay_key, seq, previous[2])
-                return previous[2]
+                metadata = previous[2]
+                # Reuse fixed input buffers, but discard tensors derived by a Python forward.
+                decode_inputs = metadata[self._graph_qsa_layers[0].layer_name].qsa_310_decode_inputs
+                decode_inputs.schedules.clear()
+                self._native_decode_cache = (replay_key, seq, metadata)
+                return metadata
 
         metadata = super().prepare_attn(
             input_batch,

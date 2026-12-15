@@ -286,7 +286,16 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
             return prepare.call_count
 
         prepare.reset_mock()
-        assert step(5) == step(6) == 1
+        assert step(5) == 1
+        prepared = main.qsa_310_decode_inputs
+        _, schedule = prepared.native_inputs(0, 1)
+        schedule["length_snapshot"] = pos.clone()
+        assert step(6) == 1
+        assert main.qsa_310_decode_inputs is prepared
+        assert not prepared.schedules
+        refreshed, next_schedule = prepared.native_inputs(0, 1)
+        assert refreshed.positions.item() == 5
+        assert next_schedule is not schedule
         state._refresh_capture_seq_lens.assert_called_once_with(batch.seq_lens)
         assert slot.item() == 9
         batch.block_tables_np[3][0, 0] += 1

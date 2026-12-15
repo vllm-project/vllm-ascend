@@ -26,11 +26,11 @@ class SparseDecodeInputs:
 class SparseDecodeBatch:
     rows: tuple[SparseDecodeInputs, ...]
     use_native: bool
-    # These tensors are shared across QSA layers within one capture.
-    schedules: dict[int, dict] = field(default_factory=dict)
+    # Share derived tensors across QSA layers within one forward or capture.
+    schedules: dict[tuple[int, int], dict] = field(default_factory=dict)
 
     def native_inputs(self, start: int, end: int) -> tuple[SparseDecodeInputs, dict]:
-        schedule = self.schedules.setdefault(start, {})
+        schedule = self.schedules.setdefault((start, end), {})
         if "maps" not in schedule:
             rows = self.rows[start:end]
             schedule["maps"] = (
