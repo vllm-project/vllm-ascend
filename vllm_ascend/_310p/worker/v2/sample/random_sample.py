@@ -17,15 +17,15 @@ def random_sample(probs: torch.Tensor, generators: Mapping[int, torch.Generator 
     with npu_stream_switch(rng_stream) if rng_stream is not None else nullcontext():
         noise = torch.empty(probs.shape, dtype=probs.dtype, device=probs.device)
         # Draw default noise in a batch, then overwrite rows with request-owned RNG.
-        use_default = len(generators) != probs.shape[0]
-        if use_default:
+        if len(generators) != probs.shape[0]:
             noise.exponential_()
+        elif None in generators.values():
+            # Initialize discarded rows in one launch for logprob gathering.
+            # A regular all-seeded decode needs no fill.
+            noise.fill_(1)
         for row, generator in generators.items():
             if generator is not None:
                 noise[row].exponential_(generator=generator)
-            elif not use_default:
-                # Discarded rows still need a valid token index for logprob gathering.
-                noise[row].fill_(1)
     if rng_stream is not None:
         compute_stream = torch.npu.current_stream(probs.device)
         compute_stream.wait_stream(rng_stream)
