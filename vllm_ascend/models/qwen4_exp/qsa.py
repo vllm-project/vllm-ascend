@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -1706,13 +1707,20 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
-# The upstream Triton metadata kernel guards CUDA PDL intrinsics behind
-# ``if launch_pdl:`` (which evaluates to False on Ascend), so Ascend can use
-# the Triton builder when Triton is available and fall back to Torch otherwise.
-if getattr(qsa_indexer, "HAS_TRITON", False) and hasattr(qsa_indexer, "build_qsa_metadata_triton"):
-    qsa_indexer.build_qsa_metadata = qsa_indexer.build_qsa_metadata_triton
-else:
-    qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+
+
+def _ascend_build_qsa_metadata(common_attn_metadata: Any, *args: Any, **kwargs: Any) -> Any:
+    """Use Triton metadata builder for NPU tensors; keep Torch path for CPU."""
+    if (
+        HAS_TRITON
+        and hasattr(qsa_indexer, "build_qsa_metadata_triton")
+        and common_attn_metadata.query_start_loc.device.type == "npu"
+    ):
+        return qsa_indexer.build_qsa_metadata_triton(common_attn_metadata, *args, **kwargs)
+    return qsa_indexer._build_qsa_metadata_torch(common_attn_metadata, *args, **kwargs)
+
+
+qsa_indexer.build_qsa_metadata = _ascend_build_qsa_metadata
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
