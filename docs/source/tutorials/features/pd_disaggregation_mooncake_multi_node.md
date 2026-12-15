@@ -454,7 +454,6 @@ transfer pool; Push uses the prefiller's sending pool.
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
 | `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
 | `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
-| `local_decode_benchmark` | `false` | JSON boolean. Set to `true` only on dedicated `kv_consumer` ranks to run [virtual decode benchmarks](#multi-node-virtual-decode). |
 
 ```json
 {"kv_connector_extra_config": {"pull_transfer_mode": "request", "transfer_max_workers": 32}}
@@ -465,6 +464,28 @@ matching setting. Both Pull modes prepare addresses and
 execute READs in the transfer pool, and wait for submitted READs to finish before
 reporting a failed receive. Request mode avoids the batch completion barrier but
 can increase READ call overhead; compare both modes under the same workload.
+
+##### Run every request as a virtual decode benchmark
+
+On each rank of a dedicated Decode group, enable `local_decode_benchmark`
+in the `MooncakeConnectorV2` connector configuration:
+
+```bash
+--kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_connector_extra_config":{"local_decode_benchmark":true}}'
+```
+
+Send ordinary generation requests directly to D, including requests from
+`vllm bench serve`. No `--extra-body` or prefill service is needed. Both pull
+and layerwise push replace **every** request's KV transfer parameters with
+virtual prefill settings, even if the caller supplied real producer metadata.
+Do not route production traffic or requests from a PD proxy to this group.
+
+The option defaults to `false` and accepts a JSON boolean. Enabling it requires
+`kv_consumer`. Normal Mooncake startup still applies. Virtual prefill restores
+no cache groups. When KV cache zeroing is enabled, the scheduler keeps newly
+allocated external attention blocks eligible for zeroing, including recycled
+Indexer pages. Local prefix hits are preserved. The skipped prompt KV is
+never transferred, so do not use the outputs for accuracy tests.
 
 ### 5.3 QoS Configuration {: #qos-configuration}
 
@@ -1434,8 +1455,6 @@ You can get the proxy program in the repository's examples, [load\_balance\_prox
 
 ## 8. Performance Testing
 
-### 8.1 End-to-end PD benchmark
-
 We recommend using the [aisbench](https://github.com/AISBench/benchmark) tool to assess performance. Execute the following commands to install aisbench.
 
 ```shell
@@ -1486,66 +1505,6 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
 ```
 
 - For more details for commands and parameters for AISBench, refer to [aisbench](https://github.com/AISBench/benchmark).
-
-### 8.2 Virtual decode benchmark across nodes {: #multi-node-virtual-decode}
-
-Use a dedicated Decode (D) group to measure decode throughput without starting
-a prefiller or the PD proxy. Normal Mooncake initialization and communication
-between D ranks still apply.
-
-1. On **every D node**, update the decoder launch template to use
-   `MooncakeConnectorV2` with `kv_role` set to `kv_consumer`. Merge the following
-   fields into `--kv-transfer-config`. Keep your KV port, network settings
-   and any `use_layerwise` setting.
-
-    ```json
-    {
-      "kv_connector": "MooncakeConnectorV2",
-      "kv_role": "kv_consumer",
-      "kv_connector_extra_config": {"local_decode_benchmark": true}
-    }
-    ```
-
-2. Start only the two decoder launchers in [Start the service](#start-the-service).
-   In that example, `192.0.0.3` hosts ranks 0–15 and `192.0.0.4` hosts ranks
-   16–31. Both nodes expose local API ports 7100–7115. Check each rank's log
-   for `All requests use virtual prefill`.
-
-3. Send ordinary requests directly to a D endpoint. This example targets rank 0
-   with eight concurrent requests, each with 8,192 input and 128 output tokens.
-   Set `--model` to the model path on the benchmark client.
-
-    ```bash
-    vllm bench serve --backend vllm \
-      --host 192.0.0.3 --port 7100 \
-      --model /path_to_weight/DeepSeek-r1_w8a8_mtp --served-model-name ds_r1 \
-      --dataset-name random --random-input-len 8192 --random-output-len 128 \
-      --ignore-eos --num-prompts 8 --max-concurrency 8
-    ```
-
-With external DP, one client targeting one endpoint drives only that rank.
-To load the full group, run the clients concurrently against all 32 endpoints.
-At eight requests per rank the group can have up to 256 requests in flight.
-Measure aggregate output tokens per second over the same interval on all ranks.
-
-For a shared-prefix benchmark, enable prefix caching on every D rank. Prime
-each endpoint with the same 126,976-token prefix plus one token. Then send
-131,072-token prompts with that prefix and a unique 4,096-token suffix per
-request. Check prefix hits on each rank before measuring throughput. With
-5,120 output tokens, the model and `--max-model-len` must support at least
-136,192 tokens. The A3 example sets the limit to 40,000.
-
-Virtual prefill reports no restored cache groups. When KV cache zeroing is
-enabled, newly allocated external attention blocks remain eligible for
-zeroing, including recycled Indexer pages. Local prefix hits are preserved.
-
-!!! warning "Benchmark traffic only"
-
-    Both pull and layerwise push override every request's KV transfer parameters,
-    including explicit producer metadata. No `--extra-body` is needed. The
-    producer sends no prompt KV, so generated text cannot be used for accuracy
-    evaluation. Disable `local_decode_benchmark` and restart all D ranks before
-    routing normal PD traffic to them.
 
 ## 9. Verify the Deployment
 
