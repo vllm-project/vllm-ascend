@@ -258,12 +258,16 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             if vllm_version_is("0.34.0")
             else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
         )
-        if (
-            full_attention
-            and is_c8_mxfp_kv_quant(vllm_config)
-            and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
-        ):
-            spec = mxfp_cache_spec(spec)
+        if full_attention and is_c8_mxfp_kv_quant(vllm_config):
+            # A draft may override the target dtype even when its attention
+            # module does not expose kv_cache_dtype. None means inherit.
+            is_draft = spec.is_draft if vllm_version_is("0.34.0") else configs[layer_name].is_draft
+            default_dtype = "mxfp8"
+            if is_draft:
+                draft_config = getattr(vllm_config, "speculative_config", None)
+                default_dtype = getattr(draft_config, "kv_cache_dtype", None) or default_dtype
+            if getattr(attn_module, "kv_cache_dtype", default_dtype) == "mxfp8":
+                spec = mxfp_cache_spec(spec)
         elif full_attention and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
@@ -721,10 +725,20 @@ def build_attn_state(
     return attn_state
 
 
-def _get_layer_kv_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
-    return {
+def _get_layer_kv_cache_specs(
+    kv_cache_config: KVCacheConfig, vllm_config: VllmConfig | None = None
+) -> dict[str, KVCacheSpec]:
+    specs = {
         name: spec for group in kv_cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
     }
+    if getattr(vllm_config, "speculative_config", None) is not None and is_c8_mxfp_kv_quant(vllm_config):
+        # FullAttentionSpec.merge can lose the draft flag. Restore it per
+        # layer without mutating the shared group or its target layers.
+        for name, layer in get_layers_from_vllm_config(vllm_config, AttentionLayerBase).items():
+            spec = specs.get(name)
+            if type(spec) is FullAttentionSpec and not spec.is_draft and layer.is_draft_layer:
+                specs[name] = replace(spec, is_draft=True)
+    return specs
 
 
 def _get_attention_kv_cache_dims(
@@ -1053,7 +1067,7 @@ def _allocate_kv_cache(
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, vllm_config)
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
         if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
@@ -1317,7 +1331,7 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if layer_spec.dtype == torch.float8_e4m3fn and is_c8_mxfp_kv_quant(vllm_config):
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1827,7 +1841,7 @@ def _reshape_kv_cache_v2(
         raise ValueError("Reshape KV cache requires KVCacheConfig.")
 
     vllm_config = get_current_vllm_config()
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, vllm_config)
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
