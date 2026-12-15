@@ -291,23 +291,28 @@ def test_worker_reuses_core_local_events(monkeypatch):
 @pytest.mark.parametrize("source_first", [True, False])
 def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorWorkerMetadata
+    from vllm.v1.hisparse.coordinator import _HiSparseRequestState
 
     from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
     from vllm_ascend.hisparse.connector import CoreHiSparseConnector, HiSparseConnector
 
-    connector = HiSparseConnector.__new__(HiSparseConnector)
-
-    class PendingSpills(dict):
+    class PendingTransfers(dict):
         def values(self):
             pytest.fail("Do not scan all requests for restores")
 
-    states = {
-        "a": NS(pending_pages={0: 1, 1: 2}),
-        "b": NS(pending_pages={0: 3}),
-        "spill": NS(pending_pages={0: 4}),
-        "empty": NS(pending_pages={}),
-    }
-    coordinator = NS(pending_spills=PendingSpills(), request_states=states)
+    connector = HiSparseConnector.__new__(HiSparseConnector)
+    states = {key: _HiSparseRequestState() for key in ("a", "b", "spill", "empty")}
+    legacy = hasattr(states["a"], "pending_pages")
+    pages = {k: v.pending_pages if legacy else v.in_flight_transfers for k, v in states.items()}
+    pending = PendingTransfers()
+    coordinator = NS(request_states=states)
+    if legacy:
+        coordinator.pending_spills = pending
+    else:
+        coordinator.pending_transfers = pending
+    for i, (key, page) in enumerate((("a", 0), ("a", 1), ("b", 0), ("spill", 0)), 1):
+        pages[key][page] = i
+        pending[i] = NS(restore=key != "spill") if legacy else NS(is_restore=key != "spill")
     connector.connector_scheduler = NS(coordinator=coordinator)
     connector._restoring = set()
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
@@ -317,14 +322,6 @@ def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
     multi._connectors = [connector, pull] if source_first else [pull, connector]
     multi._async_restore_source = connector
     monkeypatch.setattr(CoreHiSparseConnector, "update_connector_output", lambda self, output: None)
-    coordinator.pending_spills.update(
-        {
-            1: NS(page=("a", 0), restore=True),
-            2: NS(page=("a", 1), restore=True),
-            3: NS(page=("b", 0), restore=True),
-            4: NS(page=("spill", 0), restore=False),
-        }
-    )
     output = NS(
         kv_connector_worker_meta=None,
         finished_recving={"a", "b", "spill", "empty", "failed"},
@@ -342,12 +339,12 @@ def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
     output.kv_connector_worker_meta = MultiKVConnectorWorkerMetadata(
         metadata=(progress, None) if source_first else (None, progress)
     )
-    del states["a"].pending_pages[0], states["b"].pending_pages[0]
-    del coordinator.pending_spills[1], coordinator.pending_spills[3]
+    del pages["a"][0], pages["b"][0]
+    del pending[1], pending[3]
     output.finished_recving = None
     multi.update_connector_output(output)
     assert output.finished_recving == {"b"}
-    del states["a"].pending_pages[1], coordinator.pending_spills[2]
+    del pages["a"][1], pending[2]
     output.finished_recving = None
     multi.update_connector_output(output)
     assert output.finished_recving == {"a"}

@@ -8,6 +8,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSp
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
 
+def _has_pending_restore(coordinator, state) -> bool:
+    if hasattr(state, "in_flight_transfers"):
+        return any(coordinator.pending_transfers[i].is_restore for i in state.in_flight_transfers.values())
+    # vLLM 0.34.0
+    return any(coordinator.pending_spills[i].restore for i in state.pending_pages.values())
+
+
 class HiSparseConnector(CoreHiSparseConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
         if role != KVConnectorRole.WORKER:
@@ -42,7 +49,7 @@ class HiSparseConnector(CoreHiSparseConnector):
         for request_id in waiting:
             state = coordinator.request_states.get(request_id)
             # Ordinary spills do not block decode.
-            if state is None or not any(coordinator.pending_spills[i].restore for i in state.pending_pages.values()):
+            if state is None or not _has_pending_restore(coordinator, state):
                 ready.add(request_id)
         waiting.difference_update(ready)
         connector_output.finished_recving = ready or None
