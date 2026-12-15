@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded final export of ordinary C8/BF16 SFA caches.
+"""Bounded final or double-buffer pipelined export of C8/BF16 SFA caches.
 
-The producer cache (including shared prefix pages) is read-only here. Only the
-registered staging tensor is recycled, after each synchronous Mooncake write.
+The producer cache (including shared prefix pages) is read-only here. With
+double buffering, two registered staging tensors are recycled: conversion N+1
+is queued on the export stream while the synchronous Mooncake write of buffer N
+is in flight. A buffer is reused only after its synchronous write completed.
 Logical block IDs are retained until this boundary: main and indexer components
 can have different kernel page sizes and padded physical strides.
 """
@@ -246,7 +248,9 @@ def validate_block_ids(ids, meta):
 class FinalPrefillExporter:
     """One per sending worker; called only by its serial transfer thread."""
 
-    def __init__(self, caches, metadata, mode, chunk_tokens, engine):
+    double_buffer = False
+
+    def __init__(self, caches, metadata, mode, chunk_tokens, engine, *, double_buffer=False):
         if not isinstance(chunk_tokens, int) or chunk_tokens <= 0:
             raise ValueError("final_prefill_chunk_tokens must be a positive integer")
         self.caches = caches
@@ -257,7 +261,10 @@ class FinalPrefillExporter:
         self.stream = torch.npu.Stream(device=self.device)
         self.quantizer = TurboQuantLatent()
         self.chunk_tokens = chunk_tokens
+        self.double_buffer = double_buffer
         self.staging: torch.Tensor | None = None
+        self.staging_buffers: list[torch.Tensor] = []
+        self._second_storage: torch.Tensor | None = None
         if mode in (C8_TO_TQ4, BF16_TO_TQ4, BF16_TO_C8):
             largest_block = max(m.logical_block_size for m in metadata.values())
             if chunk_tokens < largest_block:
@@ -269,9 +276,19 @@ class FinalPrefillExporter:
             size = chunk_tokens * slot_bytes
             self._staging_storage = torch.empty(size + TRANSFER_ALIGNMENT, dtype=torch.uint8, device=self.device)
             offset = (-self._staging_storage.data_ptr()) % TRANSFER_ALIGNMENT
-            self.staging = self._staging_storage[offset : offset + size].view(chunk_tokens, slot_bytes)
-            if engine.register_memory(self.staging.data_ptr(), self.staging.numel()) != 0:
+            staging = self._staging_storage[offset : offset + size].view(chunk_tokens, slot_bytes)
+            self.staging = staging
+            if engine.register_memory(staging.data_ptr(), staging.numel()) != 0:
                 raise RuntimeError("Final-prefill staging memory registration failed")
+            self.staging_buffers.append(staging)
+            if double_buffer:
+                second_storage = torch.empty(size + TRANSFER_ALIGNMENT, dtype=torch.uint8, device=self.device)
+                offset = (-second_storage.data_ptr()) % TRANSFER_ALIGNMENT
+                second = second_storage[offset : offset + size].view(chunk_tokens, slot_bytes)
+                self._second_storage = second_storage
+                if engine.register_memory(second.data_ptr(), second.numel()) != 0:
+                    raise RuntimeError("Final-prefill staging memory registration failed")
+                self.staging_buffers.append(second)
         if mode == C8_TO_TQ4:
             # Load/compile the packer before serving requests. Doing this in
             # the serial export thread can block other D workers' handshakes.
@@ -296,6 +313,13 @@ class FinalPrefillExporter:
         if src and self.engine.batch_transfer_sync_write(session, src, dst, lengths) < 0:
             raise RuntimeError(f"Final-prefill transfer failed: {session}")
 
+    def _pack_pages(self, parts):
+        if self.mode == BF16_TO_TQ4:
+            return pack_bf16_kv(parts[0], parts[1], self.quantizer)
+        if self.mode == BF16_TO_C8:
+            return pack_bf16_c8(parts[0], parts[1])
+        return pack_c8_kv(parts[0], self.quantizer)
+
     @torch.inference_mode()
     def export_layers(self, layers, session):
         """Export name-mapped logical pages supplied by a bulk connector.
@@ -306,6 +330,7 @@ class FinalPrefillExporter:
         """
         self.ready.synchronize()
         indices_cache: dict[tuple[tuple[int, ...], int], torch.Tensor] = {}
+        pending = None
         for name, (remote, source, destination) in layers.items():
             local = self.metadata[name]
             validate_remote_layout(local, remote, match_group=False)
@@ -317,7 +342,20 @@ class FinalPrefillExporter:
             for name, (remote, source, destination) in layers.items():
                 local = self.metadata[name]
                 if remote.cache_format == TQ_ABI or (self.mode == BF16_TO_C8 and remote.cache_format == C8_ABI):
-                    self._convert_and_write(name, local, remote, source, destination, session, indices_cache)
+                    if self.double_buffer:
+                        pending = self._pipeline_convert_and_write(
+                            name,
+                            local,
+                            remote,
+                            source,
+                            destination,
+                            session,
+                            indices_cache,
+                            pending=pending,
+                            finish=False,
+                        )
+                    else:
+                        self._convert_and_write(name, local, remote, source, destination, session, indices_cache)
                 else:
                     src, dst, lengths = [], [], []
                     for i, scale in enumerate(local.block_size_scale):
@@ -326,6 +364,8 @@ class FinalPrefillExporter:
                             dst.append(remote.kv_caches_base_addr[i] + d * remote.block_stride[i])
                             lengths.append(local.block_len[i])
                     self._write(session, src, dst, lengths)
+            if pending is not None:
+                self._send_converted(pending, session)
         finally:
             # A failed transfer must also retire any queued conversion before
             # the connector can release source pages or acknowledge failure.
@@ -348,6 +388,14 @@ class FinalPrefillExporter:
     def _convert_and_write(self, name, local, remote, src_ids, dst_ids, session, indices_cache=None):
         if indices_cache is None:
             indices_cache = {}
+        if self.double_buffer:
+            try:
+                return self._pipeline_convert_and_write(name, local, remote, src_ids, dst_ids, session, indices_cache)
+            except Exception:
+                # A later buffer may still be reading source pages when an
+                # earlier transfer fails; retire it before ownership is released.
+                self.stream.synchronize()
+                raise
         staging = self.staging
         if staging is None:
             raise RuntimeError("Final-prefill staging buffer is not initialized")
@@ -361,12 +409,7 @@ class FinalPrefillExporter:
                 for tensor, scale, all_indices in zip(self.caches[name], local.block_size_scale, layer_indices):
                     indices = all_indices[start * scale : (start + len(source)) * scale]
                     parts.append(tensor.index_select(0, indices).reshape(-1, tensor.shape[-1]))
-                if self.mode == BF16_TO_TQ4:
-                    packed = pack_bf16_kv(parts[0], parts[1], self.quantizer)
-                elif self.mode == BF16_TO_C8:
-                    packed = pack_bf16_c8(parts[0], parts[1])
-                else:
-                    packed = pack_c8_kv(parts[0], self.quantizer)
+                packed = self._pack_pages(parts)
                 staging[: packed.shape[0]].copy_(packed)
             self.stream.synchronize()
             page_bytes = math.prod(remote.component_shapes[0])
@@ -378,3 +421,55 @@ class FinalPrefillExporter:
                 [page_bytes] * len(remote_ids),
             )
             # No next conversion may overwrite staging until _write completes.
+
+    def _send_converted(self, item, session):
+        event, buffer_index, destinations, remote = item
+        event.synchronize()
+        buffer = self.staging_buffers[buffer_index]
+        page_bytes = math.prod(remote.component_shapes[0])
+        remote_ids = kernel_ids(destinations, remote.block_size_scale[0])
+        self._write(
+            session,
+            [buffer.data_ptr() + i * page_bytes for i in range(len(remote_ids))],
+            [remote.kv_caches_base_addr[0] + block * remote.block_stride[0] for block in remote_ids],
+            [page_bytes] * len(remote_ids),
+        )
+
+    def _pipeline_convert_and_write(
+        self, name, local, remote, src_ids, dst_ids, session, indices_cache=None, *, pending=None, finish=True
+    ):
+        """Queue conversion N+1 before the blocking transfer of buffer N.
+
+        At most two registered buffers are live; a buffer is reused only after
+        its synchronous transfer completed. Pipeline state is retained across
+        layers so the last chunk of one layer can overlap the first of the next.
+        """
+        if not self.staging_buffers:
+            raise RuntimeError("Final-prefill staging buffer is not initialized")
+        if self.double_buffer and len(self.staging_buffers) < 2:
+            raise RuntimeError("Final-prefill double buffering requires two staging buffers")
+        pages = self.chunk_tokens // local.logical_block_size
+        if indices_cache is None:
+            indices_cache = {}
+        layer_indices = self._source_indices(src_ids, local.block_size_scale, indices_cache)
+        for start in range(0, len(src_ids), pages):
+            buffer_index = 0 if pending is None else (pending[1] + 1) % len(self.staging_buffers)
+            buffer = self.staging_buffers[buffer_index]
+            source = src_ids[start : start + pages]
+            with torch.npu.stream(self.stream):
+                parts = []
+                for tensor, scale, all_indices in zip(self.caches[name], local.block_size_scale, layer_indices):
+                    indices = all_indices[start * scale : (start + len(source)) * scale]
+                    parts.append(tensor.index_select(0, indices).reshape(-1, tensor.shape[-1]))
+                packed = self._pack_pages(parts)
+                buffer[: packed.shape[0]].copy_(packed)
+                event = torch.npu.Event()
+                event.record()
+            if pending is not None:
+                self._send_converted(pending, session)
+            pending = (event, buffer_index, dst_ids[start : start + pages], remote)
+        if finish:
+            if pending is not None:
+                self._send_converted(pending, session)
+            return None
+        return pending

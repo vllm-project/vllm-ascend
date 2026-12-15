@@ -3001,6 +3001,7 @@ class MooncakeConnectorWorker:
                     self.final_prefill_export,
                     self.vllm_config.kv_transfer_config.get_from_extra_config("final_prefill_chunk_tokens", 4096),
                     self.engine,
+                    double_buffer=True,
                 )
             logger.info(
                 "Final-prefill export mode=%s role=%s PP rank=%d registered_layers=%d",

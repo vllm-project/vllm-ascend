@@ -522,3 +522,110 @@ def test_bf16_sources_convert_and_write(mode, slot_bytes, dest_dtype):
     # exported view is asserted above.
     for original, current in zip(source_before, (ns, rs)):
         torch.testing.assert_close(current, original)
+
+
+def test_double_buffer_allocates_two_aligned_registered_buffers():
+    caches = {"main": (torch.empty(4, 128, 1, 656, dtype=torch.int8),)}
+    meta = {"main": metadata(caches["main"], logical_block=256)}
+    engine = MagicMock()
+    engine.register_memory.return_value = 0
+    with (
+        patch("torch.npu.Stream"),
+        patch("torch.npu.Event"),
+        patch("vllm_ascend.distributed.kv_transfer.kv_p2p.final_prefill.pack_c8_kv", side_effect=fake_pack),
+    ):
+        exporter = FinalPrefillExporter(caches, meta, C8_TO_TQ4, 1024, engine, double_buffer=True)
+    assert exporter.double_buffer is True
+    assert exporter.staging_buffers[0] is exporter.staging
+    assert len(exporter.staging_buffers) == 2
+    assert exporter.staging_buffers[0].data_ptr() != exporter.staging_buffers[1].data_ptr()
+    for buffer in exporter.staging_buffers:
+        assert buffer.data_ptr() % (2 * 1024**2) == 0
+        assert buffer.numel() == 1024 * 386
+        engine.register_memory.assert_any_call(buffer.data_ptr(), buffer.numel())
+    assert engine.register_memory.call_count == 2
+    assert exporter._second_storage.numel() == 1024 * 386 + 2 * 1024**2
+
+
+def test_double_buffer_reuse_waits_for_previous_transfer():
+    exporter = FinalPrefillExporter.__new__(FinalPrefillExporter)
+    exporter.double_buffer = True
+    exporter.mode = C8_TO_TQ4
+    exporter.device = torch.device("cpu")
+    exporter.stream = MagicMock()
+    exporter.chunk_tokens = 4
+    exporter.staging = torch.empty(4, 386, dtype=torch.uint8)
+    exporter.staging_buffers = [exporter.staging, torch.empty(4, 386, dtype=torch.uint8)]
+    nope = torch.arange(16, dtype=torch.bfloat16).view(8, 2, 1, 1).expand(-1, -1, -1, 512).contiguous()
+    rope = torch.zeros(8, 2, 1, 64, dtype=torch.bfloat16)
+    active = c8_cache(nope, rope)
+    destination = torch.zeros(4, 4, 1, 386, dtype=torch.uint8)
+    exporter.caches = {"main": (active,)}
+    local = metadata((active,))
+    remote = metadata((destination,), tq=True)
+    exporter.metadata = {"main": local}
+    exporter.quantizer = MagicMock()
+    exporter.engine = CopyEngine()
+    order = []
+    send = exporter._send_converted
+
+    def store(packed, quantizer):
+        order.append("convert")
+        return fake_pack(packed, quantizer)
+
+    def drain(item, session):
+        order.append(f"send:{item[1]}")
+        return send(item, session)
+
+    exporter._send_converted = drain
+    with (
+        patch("torch.npu.Event"),
+        patch("torch.npu.stream", side_effect=lambda _: contextlib.nullcontext()),
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_p2p.final_prefill.pack_c8_kv",
+            side_effect=store,
+        ),
+    ):
+        exporter._convert_and_write("main", local, remote, [3, 1, 2, 0], [0, 1, 2, 3], "remote")
+    # Buffer 0 is only reused for the third chunk after its first send drained;
+    # each conversion into the other buffer precedes the pending transfer.
+    assert order == ["convert", "convert", "send:0", "convert", "send:1", "convert", "send:0", "send:1"]
+    for target, source in enumerate([3, 1, 2, 0]):
+        expected = fake_pack(active[source * 2 : source * 2 + 2].reshape(4, 656), None)
+        torch.testing.assert_close(destination[target].reshape(4, 386), expected)
+
+
+def test_double_buffer_failed_conversion_drains_export_stream():
+    exporter = FinalPrefillExporter.__new__(FinalPrefillExporter)
+    exporter.double_buffer = True
+    exporter.stream = MagicMock()
+    with (
+        patch.object(exporter, "_pipeline_convert_and_write", side_effect=RuntimeError("failed")) as pipeline,
+        pytest.raises(RuntimeError, match="failed"),
+    ):
+        exporter._convert_and_write(None, None, None, [], [], "remote")
+    pipeline.assert_called_once()
+    exporter.stream.synchronize.assert_called_once()
+
+
+def test_bulk_pending_transfer_failure_drains_next_layer_conversion():
+    exporter, layers, _ = make_bulk_exporter()
+    # One chunk per layer makes the first failed write happen after the next
+    # layer has already queued its conversion in the other buffer.
+    for name, (remote, source, destination) in layers.items():
+        layers[name] = (remote, source[:1], destination[:1])
+    exporter.double_buffer = True
+    exporter.staging_buffers = [exporter.staging, torch.empty_like(exporter.staging)]
+    exporter.engine.batch_transfer_sync_write = MagicMock(return_value=-1)
+    with (
+        patch("torch.npu.Event"),
+        patch("torch.npu.stream", side_effect=lambda _: contextlib.nullcontext()),
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_p2p.final_prefill.pack_c8_kv",
+            side_effect=fake_pack,
+        ) as pack,
+        pytest.raises(RuntimeError, match="transfer failed"),
+    ):
+        exporter.export_layers(layers, "failed")
+    assert pack.call_count == 2
+    exporter.stream.synchronize.assert_called_once()

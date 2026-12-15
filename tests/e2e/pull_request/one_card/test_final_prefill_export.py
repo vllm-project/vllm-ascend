@@ -117,8 +117,9 @@ def test_converted_cache_is_consumable_by_tq_attention():
 
 
 @pytest.mark.parametrize("logical_block,chunk_tokens", [(128, 256), (256, 4096)])
+@pytest.mark.parametrize("double_buffer", [False, True])
 @torch.inference_mode()
-def test_bulk_export_reused_indices_and_cross_layer_overlap_are_byte_exact(logical_block, chunk_tokens):
+def test_bulk_export_reused_indices_and_cross_layer_overlap_are_byte_exact(logical_block, chunk_tokens, double_buffer):
     torch.manual_seed(213)
     device = torch.device("npu")
     exporter = FinalPrefillExporter.__new__(FinalPrefillExporter)
@@ -128,9 +129,14 @@ def test_bulk_export_reused_indices_and_cross_layer_overlap_are_byte_exact(logic
     exporter.quantizer = TurboQuantLatent()
     exporter.quantizer._initialize(device)
     exporter.chunk_tokens = chunk_tokens
+    exporter.double_buffer = double_buffer
     exporter.staging = torch.empty(chunk_tokens, 386, dtype=torch.uint8, device=device)
+    exporter.staging_buffers = [exporter.staging]
+    if double_buffer:
+        exporter.staging_buffers.append(torch.empty(chunk_tokens, 386, dtype=torch.uint8, device=device))
     exporter.caches, exporter.metadata = {}, {}
-    layers, expected, targets, originals, regions = {}, {}, {}, {}, [exporter.staging]
+    layers, expected, targets, originals = {}, {}, {}, {}
+    regions = list(exporter.staging_buffers)
     count = 2 * (chunk_tokens // logical_block) + 1
     source_ids = list(reversed(range(count)))
     destination_ids = list(range(1, count + 1))
