@@ -1314,6 +1314,7 @@ public:
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     Sync<HardEvent::MTE2_S>();
                 }
+                int32_t packedCount = 0;
                 uint32_t maxRow = 0;
                 bool clean = false;
                 if constexpr (allowSwitch) {
@@ -1410,8 +1411,23 @@ public:
                         Or(io.ReinterpretCast<uint16_t>(), io.ReinterpretCast<uint16_t>(),
                            keep.ReinterpretCast<uint16_t>(), 2 * kTile);
                         PipeBarrier<PIPE_V>();
-                        // Force compaction even if all valid physical rows fit.
-                        maxRow = UINT32_MAX;
+                        // Convert 0/1 flags to exact 0.0/2.0 values for the packed validity mask.
+                        auto flags = tags[5 * kTile].ReinterpretCast<uint32_t>();
+                        ShiftLeft(flags, flags, uint32_t(30), kTile);
+                        PipeBarrier<PIPE_V>();
+                        CompareScalar(bases.ReinterpretCast<uint8_t>(), flags.ReinterpretCast<float>(),
+                                      0.0f, CMPMODE::EQ, kTile);
+                        PipeBarrier<PIPE_V>();
+                        GatherMaskParams params;
+                        params.repeatTimes = 1;
+                        params.src0BlockStride = 1;
+                        params.src0RepeatStride = 8;
+                        params.src1RepeatStride = 8;
+                        uint64_t reserved = 0;
+                        GatherMask(indices, io.ReinterpretCast<uint32_t>(), bases.ReinterpretCast<uint32_t>(),
+                                   true, uint32_t(kTile), params, reserved);
+                        PipeBarrier<PIPE_V>();
+                        packedCount = int32_t(reserved);
                     }
                     Sync<HardEvent::V_S>();
                 } else if (allHit) {
@@ -1508,7 +1524,12 @@ public:
                 }
                 Store(deviceOut, int64_t(row) * topk + base, io, extent);
                 if (!overlap) Store(hostOut, PlanBase(row) + base, io[kTile], extent);
-                if (compact && attentionGap == blockSpan && maxRow < attentionCapacity) {
+                if (holes && vectorHit) {
+                    // Preserve the uncompressed device output and the all-negative refill plan.
+                    Store(attentionOut, int64_t(row) * attentionStride + compactCount, tags[kTile], packedCount);
+                    Store(hostOut, PlanBase(row) + compactCount, io[kTile], packedCount);
+                    compactCount += packedCount;
+                } else if (compact && attentionGap == blockSpan && maxRow < attentionCapacity) {
                     // Contiguous pages and a full tile need neither remapping nor compaction.
                     Store(attentionOut, int64_t(row) * attentionStride + compactCount, io, extent);
                     if (overlap) Store(hostOut, PlanBase(row) + compactCount, io[kTile], extent);
