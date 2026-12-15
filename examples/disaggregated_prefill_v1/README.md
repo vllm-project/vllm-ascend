@@ -82,3 +82,22 @@ Affinity does not move a conversation away from a busy prefill endpoint, so it
 can trade load balance for cache reuse. It does not reserve cache space or
 guarantee hits after eviction, service restart or prompt-prefix changes. Decode
 requests still use the existing KV-transfer flow and load-based scheduler.
+
+## Prometheus metrics
+
+`load_balance_proxy_server_example.py` exposes Prometheus text format on
+`GET /metrics`. The series describe the proxy itself, which no backend can
+report: per-instance scheduling load, in-flight requests, recompute fallbacks,
+and the split between the prefiller leg and the KV-transfer leg of a request.
+
+```bash
+curl -s http://localhost:9000/metrics | grep '^pd_proxy_'
+```
+
+The values live in the shared scheduler, so `--workers N` reports one
+consistent set of series and no `PROMETHEUS_MULTIPROC_DIR` setup is needed.
+Backends keep their own endpoint: scrape every `vllm serve` `/metrics` for
+`vllm:*` metrics, and on Ascend scrape `npu-exporter` (port `8082`) on each node
+for NPU, RoCE and optical-module metrics. Label the proxy and backend targets
+with their role (`prefill`/`decode`) because both pools serve the same
+`model_name`.
