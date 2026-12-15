@@ -135,63 +135,34 @@ class V41PCPC2Metadata:
     # Request-relative offsets; the writer resolves slots from device positions.
     ring_token_offsets: torch.Tensor
 
+
 def _upload_v41_pcp_c2_metadata(
-    specs,
+    specs: tuple[tuple[str, list[int] | list[bool], int, int | bool, torch.dtype], ...],
     device: torch.device,
-    *,
-    buffers: dict[str, torch.Tensor] | None,
-    buffer_capacity: int,
 ) -> V41PCPC2Metadata:
-    """Upload the PCP C2 controls together, with fixed offsets for FULL replay."""
+    """Pack the non-FULL PCP C2 metadata for a single host-to-device copy."""
     alignment = 32
     layout = []
-    capacity_end = 0
-    live_end = 0
+    end = 0
     for name, values, size, fill, dtype in specs:
-        capacity = size if buffers is None else buffer_capacity
-        if not 0 <= len(values) <= size <= capacity:
-            raise ValueError(
-                f"Invalid PCP C2 metadata length for {name}: "
-                f"{len(values)=}, {size=}, {capacity=}"
-            )
         np_dtype = np.dtype(np.bool_ if dtype == torch.bool else np.int64)
-        start = (capacity_end + alignment - 1) // alignment * alignment
-        end = start + size * np_dtype.itemsize
-        capacity_end = start + capacity * np_dtype.itemsize
-        if size:
-            live_end = end
+        start = (end + alignment - 1) // alignment * alignment
+        end = start + max(size, len(values)) * np_dtype.itemsize
         layout.append((name, values, fill, dtype, np_dtype, start, end))
 
-    copy_bytes = capacity_end if buffers is None else live_end
-    # The pinned allocator tracks each copy from its own staging allocation.
-    host = torch.empty(copy_bytes, dtype=torch.uint8, device="cpu", pin_memory=device.type != "cpu")
+    # Use a fresh staging allocation for each asynchronous transfer.
+    host = torch.empty(end, dtype=torch.uint8, device="cpu", pin_memory=device.type != "cpu")
     data = host.numpy()
     previous_end = 0
     for _, values, fill, _, np_dtype, start, end in layout:
-        if start == end:
-            continue
         data[previous_end:start] = 0
         field = data[start:end].view(np_dtype)
         field[: len(values)] = values
         field[len(values) :] = fill
         previous_end = end
-    data[previous_end:] = 0
 
-    if buffers is None:
-        packed = host.to(device=device, non_blocking=True)
-    else:
-        # The shared owner retains this storage through capture and replay.
-        packed = buffers.get("packed_c2_metadata")
-        if packed is None:
-            packed = torch.empty(capacity_end, dtype=torch.uint8, device=device)
-            buffers["packed_c2_metadata"] = packed
-        elif packed.numel() != capacity_end:
-            raise RuntimeError("PCP C2 metadata capacity changed after allocating the FULL buffer")
-        packed[:copy_bytes].copy_(host, non_blocking=True)
-
-    return V41PCPC2Metadata(
-        **{name: packed[start:end].view(dtype) for name, _, _, dtype, _, start, end in layout}
-    )
+    packed = host.to(device=device, non_blocking=True)
+    return V41PCPC2Metadata(**{name: packed[start:end].view(dtype) for name, _, _, dtype, _, start, end in layout})
 
 
 def build_v41_pcp_c2_metadata(
@@ -259,7 +230,6 @@ def build_v41_pcp_c2_metadata(
             ring_request_indices.append(req_idx)
             ring_token_offsets.append(global_row - int(query_start_rows[req_idx]))
     send_token_indices = [local_row for _, local_row in rank_send_rows[rank]]
-    # Pad on the host and copy directly into the final graph-stable buffers.
     ring_rows = num_ring_rows or len(ring_source_row_indices)
     specs = (
         ("send_token_indices", send_token_indices, num_send_rows, 0, torch.int64),
@@ -269,9 +239,20 @@ def build_v41_pcp_c2_metadata(
         ("ring_request_indices", ring_request_indices, ring_rows, -1, torch.int64),
         ("ring_token_offsets", ring_token_offsets, ring_rows, 0, torch.int64),
     )
-    return _upload_v41_pcp_c2_metadata(
-        specs, device, buffers=buffers, buffer_capacity=buffer_capacity
-     )
+    if buffers is None:
+        return _upload_v41_pcp_c2_metadata(specs, device)
+
+    # FULL replay keeps per-field buffers and uploads only the requested rows.
+    result = {}
+    for name, values, size, fill, dtype in specs:
+        value = torch.tensor(values + [fill] * (size - len(values)), dtype=dtype)
+        if device.type != "cpu":
+            value = value.pin_memory()
+        if name not in buffers:
+            buffers[name] = torch.empty(buffer_capacity, dtype=dtype, device=device)
+        result[name] = buffers[name][:size]
+        result[name].copy_(value, non_blocking=True)
+    return V41PCPC2Metadata(**result)
 
 
 @dataclass(kw_only=True)
@@ -668,7 +649,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         c2_metadata = shared.get("c2_metadata")
         if c2_metadata is None:
             batch = pcp_context.global_batch
-            owner = self._pcp_context_owner
             c2_metadata = build_v41_pcp_c2_metadata(
                 batch,
                 self._pcp_world_size,
@@ -679,8 +659,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
                 num_local_reqs=local_common.num_reqs,
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
-                buffers=owner._c2_metadata_buffers if full_graph_mode else None,
-                buffer_capacity=max(owner._max_tokens, owner._seq_lens.numel()),
+                buffers=self._pcp_context_owner._c2_metadata_buffers if full_graph_mode else None,
+                buffer_capacity=max(self._max_tokens, self._seq_lens.numel()),
             )
             shared["c2_metadata"] = c2_metadata
         return AscendDSAV41PCPMetadata.from_local_metadata(
