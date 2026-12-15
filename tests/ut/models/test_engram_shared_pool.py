@@ -529,6 +529,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     )
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
+        additional_config={},
         load_config=types.SimpleNamespace(load_format="real"),
         quant_config=object(),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
@@ -568,7 +569,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
         load_engram_rotation_block=lambda *args: rotation,
-        create_engram_hash_state=lambda *args: "hash",
+        create_engram_hash_state=lambda *args, **kwargs: "hash",
         make_decoder_replay=lambda *args: replay,
         prefix="model",
         rollback_shared_engram=lambda fn: fn(),
@@ -622,6 +623,9 @@ def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, own
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, cleanup_fails):
+    from vllm.config import AttentionConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     module = ast.parse(path.read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
@@ -646,6 +650,7 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
 
     ns = dict(
         Base=object,
+        AttentionBackendEnum=AttentionBackendEnum,
         close_engram_on_init_failure=lifecycle_decorator(),
         get_ascend_config=lambda: types.SimpleNamespace(
             shared_engram=SharedEngramConfig(backend="a3", endpoint=owner.endpoint)
@@ -662,7 +667,11 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
     exec(compile(tree, str(path), "exec"), ns)
     ns["Model"].model_cls = staticmethod(lambda **kwargs: inner)
     config = types.SimpleNamespace(vocab_size=1, hidden_size=1)
-    vc = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_config=config), quant_config=None)
+    vc = types.SimpleNamespace(
+        attention_config=AttentionConfig(),
+        model_config=types.SimpleNamespace(hf_config=config),
+        quant_config=None,
+    )
     try:
         with pytest.raises(RuntimeError, match="head failed"):
             ns["Model"](vllm_config=vc)

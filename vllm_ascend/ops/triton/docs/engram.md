@@ -94,6 +94,34 @@ strides and vocabulary bounds retain Triton's normal specialization rules.
 Argument types, tensor dtypes/alignment and constexpr values can still create
 variants. No new warmup registry is added here.
 
+## Cross-DP HBM lookup on Ascend 950
+
+With HBM Engram and TP/PCP/DCP all set to 1, enabling
+`EngramConfig.embedding_across_dp` lets the Engram group share table storage.
+If hash heads do not divide evenly across the group and DP shared memory is
+disabled, the model shards the flattened table by row and uses DeepEP-Ascend's
+`EngramBuffer` for local and remote row fetches. DeepEP must provide
+`fetch(..., use_tma_aligned_col_major_sf=False)`. The hash kernel can write
+`int32` IDs in layer-major order, along with a per-token mask that includes
+image tokens and padding. Masked tokens get in-range IDs for direct fetch.
+
+The fetched rows are either decoded to BF16, staged in capture-sized MXFP8
+buffers, or consumed directly as FP8 values and paired E8M0 scale bytes by the
+TileKernels MXFP8 Engram gate. The Triton staging kernel clears masked heads
+and replay padding. The direct path is used for eligible unrotated MXFP8 models
+on a single stream, keeping the receive views live until the gate consumes them.
+
+The deployment pipeline supplies the external DeepEP-Ascend and TileKernels
+wheels for the target A5 Torch and CANN stack. TileKernels requires Python 3.12
+or newer. For compiler-free serving, provision the matching DeepEP and
+TileKernels device caches and the Engram Triton kernel cache used by the framework.
+
+The hash layout, mask polarity and dispatch are covered by
+`tests/ut/models/test_engram_v2_model_state.py`. Run
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_gate.py`
+on Ascend 950 for numerical comparisons with the unfused gate and exact
+comparisons for staging and replay padding.
+
 ## Memory and synchronization
 
 Host lookup receives an NPU-visible pointer table created after ACL host-memory

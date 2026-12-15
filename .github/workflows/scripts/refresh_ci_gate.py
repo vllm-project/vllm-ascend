@@ -20,9 +20,12 @@ a ``workflow_run`` trigger with a writable base-repo token). The review-event
 relay (``.github/workflows/pr_refresh_ci_gate.yaml``) only ships the review
 payload as an artifact: ``GITHUB_TOKEN`` is read-only for every run tied to a
 fork PR regardless of the triggering event (#22134), so the rerun API calls
-must happen here, in the ``workflow_run`` context. All payload fields arrive
-as environment variables and are re-validated against live API state below.
-Instead of producing a second, review-event
+must happen here, in the ``workflow_run`` context.
+
+The script reads the review payload as data from a file. GitHub supplies
+the branch and SHA that identify the open PR. The validated review
+metadata only filters whether a re-run is worth firing. The gate derives
+its verdict from live API state. Instead of producing a second, review-event
 verdict, this re-runs the gate jobs inside the original ``pull_request`` run
 so the required ``E2E / ci-gate (pull_request)`` check itself updates in
 place. The job is always fast: it never waits for an in-flight CI run,
@@ -61,9 +64,9 @@ ci-gate job's artifact contract. Two kinds exist:
   when nothing is (PR #21892 is the motivating example). The job signals a
   comment is wanted via the ``needs_comment``/``gate_verdict`` step outputs.
 
-Environment inputs: ``GITHUB_REPOSITORY``, ``HEAD_SHA``, ``GH_TOKEN``,
-``REVIEW_STATE``, ``REVIEW_ACTION``, ``REVIEWER``, ``PR_NUMBER``,
-``PR_AUTHOR``, ``BASE_REF`` and ``RUNNER_TEMP``.
+Environment inputs: ``GITHUB_REPOSITORY``, ``HEAD_SHA``, ``HEAD_BRANCH``,
+``GH_TOKEN``, ``PAYLOAD_FILE``, ``RUNNER_TEMP`` and (set by the runner)
+``GITHUB_OUTPUT``.
 """
 
 import base64
@@ -79,6 +82,22 @@ API_ROOT = "https://api.github.com"
 WORKFLOW_PATH = ".github/workflows/pr_test.yaml"
 IGNORED_RUN_PREFIX = "E2E (ignored label): "
 IN_FLIGHT_STATUSES = ("queued", "requested", "waiting", "in_progress")
+PAYLOAD_PATH = "payload/payload.json"
+# Cap the payload size before parsing.
+MAX_PAYLOAD_BYTES = 65536
+_REVIEW_STATES = frozenset({"approved", "changes_requested", "commented", "dismissed"})
+_REVIEW_ACTIONS = frozenset({"submitted", "dismissed"})
+_LOGIN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+
+
+def _sha_ok(sha: str) -> bool:
+    """A full 40-hex commit SHA, as GitHub generates it for the event."""
+    return len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
+
+
+def _login_ok(login: str) -> bool:
+    """Whether ``login`` is shaped like a GitHub login (ASCII, <=39 chars)."""
+    return 1 <= len(login) <= 39 and all(c in _LOGIN_CHARS for c in login)
 
 
 def _get_json(url: str, token: str) -> dict:
@@ -165,6 +184,91 @@ def rerun_run(repo: str, token: str, run_id: int) -> None:
     _post(f"{API_ROOT}/repos/{repo}/actions/runs/{run_id}/rerun", token)
 
 
+def resolve_review_pull(repo: str, token: str, sha: str, branch: str) -> dict | None:
+    """Fork review runs may list no PRs and name the base repository as the head."""
+    owner, name = repo.split("/")
+    query = """
+        query($owner: String!, $repo: String!, $branch: String!, $after: String) {
+          repository(owner: $owner, name: $repo) {
+            pullRequests(headRefName: $branch, states: OPEN, first: 100, after: $after) {
+              nodes { number headRefOid baseRefName author { login } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+    """
+    variables = {"owner": owner, "repo": name, "branch": branch}
+    match = None
+    while True:
+        request = urllib.request.Request(
+            f"{API_ROOT}/graphql",
+            data=json.dumps({"query": query, "variables": variables}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.load(response)
+        if result.get("errors"):
+            raise ValueError("GitHub could not query open pull requests")
+        pulls = result["data"]["repository"]["pullRequests"]
+        for pull in pulls["nodes"]:
+            if pull["headRefOid"] == sha:
+                if match is not None:
+                    return None
+                match = pull
+        if not pulls["pageInfo"]["hasNextPage"]:
+            return match
+        variables["after"] = pulls["pageInfo"]["endCursor"]
+
+
+def load_review_payload(path: str, trusted_sha: str, trusted_pr: int) -> dict | None:
+    """Parse and validate the relay's payload file.
+
+    Every consumed field is schema-checked and the identifying fields are
+    cross-checked against the ``workflow_run`` event context. On any
+    problem, print a notice and return None: a review that cannot be
+    classified must not fire a re-run, and there is nothing actionable to
+    comment.
+    """
+    try:
+        if os.path.getsize(path) > MAX_PAYLOAD_BYTES:
+            print("::notice::Review payload exceeds the size cap; ignoring the review.")
+            return None
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, ValueError) as error:
+        print(f"::notice::Review payload unreadable ({type(error).__name__}); ignoring the review.")
+        return None
+    if not isinstance(payload, dict):
+        print("::notice::Review payload is not a JSON object; ignoring the review.")
+        return None
+    state = payload.get("review_state")
+    action = payload.get("review_action")
+    reviewer = payload.get("reviewer")
+    if (
+        not isinstance(state, str)
+        or not isinstance(action, str)
+        or not isinstance(reviewer, str)
+        or state.lower() not in _REVIEW_STATES
+        or action.lower() not in _REVIEW_ACTIONS
+        or not _login_ok(reviewer)
+    ):
+        print("::notice::Review payload failed validation; ignoring the review.")
+        return None
+    # Identifying fields are advisory cross-checks: a payload naming another
+    # commit or PR does not describe this run, so ignore the whole review.
+    if payload.get("head_sha") not in (None, trusted_sha):
+        print("::notice::Review payload names a different commit than the triggering run; ignoring the review.")
+        return None
+    # The relay reads PR_NUMBER from os.environ, so its JSON value is a string.
+    shipped_pr = payload.get("pr_number")
+    if shipped_pr is not None and str(shipped_pr) != str(trusted_pr):
+        print("::notice::Review payload names a different PR than the triggering run; ignoring the review.")
+        return None
+    # Event payloads carry lowercase states ("approved"), while the REST API
+    # used below compares uppercase ("APPROVED"). Normalize here.
+    return {"state": state.upper(), "action": action.upper(), "reviewer": reviewer}
+
+
 def reviewer_in_owner_pool(pr_number: int, pr_author: str, reviewer: str, base_ref: str) -> bool:
     """Whether ``reviewer`` sits in this PR's approver/veto pool.
 
@@ -206,29 +310,49 @@ def failure_message(verdict: str, detail: str, sha: str) -> str:
 
 def main() -> int:
     repo = os.environ["GITHUB_REPOSITORY"]
-    sha = os.environ["HEAD_SHA"]
+    sha = os.environ.get("HEAD_SHA", "")
     token = os.environ["GH_TOKEN"]
-    # Event payloads carry lowercase states ("approved"), while the REST API
-    # used everywhere below compares uppercase ("APPROVED"). Normalize here.
-    action = os.environ["REVIEW_ACTION"].upper()
-    state = os.environ["REVIEW_STATE"].upper()
     failure_file = os.path.join(os.environ["RUNNER_TEMP"], "ci_gate_failure_reason.txt")
 
-    def emit_step_outputs(verdict: str) -> None:
-        # The workflow's Package/Upload steps read these to ship the reason
-        # file even when this script exits 0 (see bot_ci_gate_refresh.yaml).
+    def emit_step_outputs(text: str) -> None:
+        # The workflow's Package/Upload steps read these step outputs to ship
+        # the reason file even when this script exits 0 (see
+        # bot_ci_gate_refresh.yaml).
         output_path = os.environ.get("GITHUB_OUTPUT")
         if not output_path:
             return
         with open(output_path, "a", encoding="utf-8") as f:
-            f.write(f"needs_comment=true\ngate_verdict={verdict}\n")
+            f.write(text)
+
+    branch = os.environ.get("HEAD_BRANCH")
+    if not _sha_ok(sha) or not branch:
+        print("::error::Missing or malformed head metadata on the triggering run.")
+        return 1
+    try:
+        pull = resolve_review_pull(repo, token, sha, branch)
+    except (OSError, ValueError):
+        print("::error::Could not query the pull request for the triggering run.")
+        return 1
+    if pull is None:
+        print("::notice::No unique open PR matches the reviewed branch and commit. Skipping.")
+        return 0
+    pr_number = pull["number"]
+    emit_step_outputs(f"pr_number={pr_number}\nhead_sha={sha}\n")
+
+    payload = load_review_payload(os.environ.get("PAYLOAD_FILE") or PAYLOAD_PATH, sha, pr_number)
+    if payload is None:
+        print("Ignoring the review payload: nothing to re-run.")
+        return 0
+    action = payload["action"]
+    state = payload["state"]
+    reviewer = payload["reviewer"]
 
     def fail(verdict: str, detail: str = "") -> int:
         message = failure_message(verdict, detail, sha)
         with open(failure_file, "w", encoding="utf-8") as f:
             f.write(message + "\n")
         print(f"::error::{message}")
-        emit_step_outputs(verdict)
+        emit_step_outputs(f"needs_comment=true\ngate_verdict={verdict}\n")
         return 1
 
     def notify(verdict: str) -> int:
@@ -242,7 +366,7 @@ def main() -> int:
         with open(failure_file, "w", encoding="utf-8") as f:
             f.write(message + "\n")
         print(f"::notice::{message}")
-        emit_step_outputs(verdict)
+        emit_step_outputs(f"needs_comment=true\ngate_verdict={verdict}\n")
         return 0
 
     # COMMENTED reviews never change the approval state (the job's if already
@@ -255,11 +379,11 @@ def main() -> int:
     # Only reviews from the changed files' CODEOWNERS pool (minus the author)
     # can move the gate; re-running for anyone else is pure churn on busy,
     # widely-commented PRs. Fail open when ownership cannot be determined: a
-    # harmless no-op re-run is better than a suppressed rescue.
-    reviewer = os.environ["REVIEWER"]
-    pr_number = int(os.environ["PR_NUMBER"])
+    # harmless no-op re-run is better than a suppressed rescue. The author
+    # and base branch come from the API, never from the payload.
+    pr_author = (pull["author"] or {}).get("login", "")
     try:
-        relevant = reviewer_in_owner_pool(pr_number, os.environ["PR_AUTHOR"], reviewer, os.environ["BASE_REF"])
+        relevant = reviewer_in_owner_pool(pr_number, pr_author, reviewer, pull["baseRefName"])
     except Exception as error:
         print(
             f"::notice::Could not determine CODEOWNERS ownership "
@@ -277,6 +401,9 @@ def main() -> int:
         run = latest_pull_request_run(repo, token, sha)
         if run is None:
             return notify("no-ci")
+        if run.get("head_sha") != sha:
+            print("The CI run no longer matches the reviewed head. Skipping.")
+            return 0
 
         def try_rerun(rerun) -> bool:
             # Another retrigger may already have started the re-run: a conflict
@@ -289,16 +416,6 @@ def main() -> int:
                     print("A re-run is already in flight; nothing else to do.")
                     return True
                 raise
-
-        # A push that landed while CI ran re-runs everything on a new head
-        # anyway; re-running the stale head would only churn runners.
-        pull = owners_gate.gh_api("repos/{owner}/{repo}/pulls/{pr}", pr=pr_number)
-        current_head = (pull.get("head") or {}).get("sha")
-        if current_head and current_head != run.get("head_sha"):
-            print(
-                "A new commit was pushed while waiting for CI; the fresh pull_request run covers it. Nothing to re-run."
-            )
-            return 0
 
         # Never wait for an in-flight run: the CODEOWNERS gate lives inside
         # the ci-gate job, which runs last in the workflow, so reviews

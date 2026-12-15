@@ -17,6 +17,7 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolRowShard,
     _ensure_row_shard_exchange_workspace,
     _exchange_row_shard_topk,
+    _row_shard_exchange_chunk_rows,
     _row_shard_exchange_reservation_supported,
     balanced_indexer_row_shard,
 )
@@ -319,11 +320,12 @@ def test_exchange_allocates_and_shares_workspace_across_layers():
             _exchange_row_shard_topk(buffer, shard, width)
             assert torch.equal(buffer[:total], expected)
 
-    # The workspace was allocated once from the first exchange, with the
-    # buffer's row capacity and one gather slot per rank.
+    # The workspace was allocated once from the first exchange, sized to
+    # ceil(capacity / world_size) per rank so gather_out stays O(capacity).
+    expected_chunk_rows = _row_shard_exchange_chunk_rows(capacity, len(sizes))
     scratch, gather = _ROW_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
-    assert scratch.shape == (capacity, width)
-    assert gather.shape == (len(sizes) * capacity, width)
+    assert scratch.shape == (expected_chunk_rows, width)
+    assert gather.shape == (len(sizes) * expected_chunk_rows, width)
     # Every layer's exchange staged and gathered through the same tensors.
     assert seen_ptrs and all(local == scratch.data_ptr() and out == gather.data_ptr() for local, out in seen_ptrs)
     # A later layer (or the draft model) fetching the workspace gets the
@@ -477,3 +479,124 @@ def test_topk_buffer_padding_survives_exchange_and_mtp_compact():
     _compact(buffer, slot_ids2)
     assert torch.equal(buffer[: slot_ids2.numel(), :logical_width], expected2[slot_ids2])
     assert torch.all(buffer[:, logical_width:] == -1), "padding must survive a second compact reuse"
+
+
+def test_row_shard_exchange_chunk_rows_scales_workspace_as_o_n():
+    """Chunk sizing keeps total workspace at (1 + 1/tp) * capacity (a 1/tp
+    factor vs the old (1 + tp) * capacity reservation), with no fixed byte cap."""
+    assert _row_shard_exchange_chunk_rows(8192, 8) == 1024
+    assert _row_shard_exchange_chunk_rows(16384, 8) == 2048
+    assert _row_shard_exchange_chunk_rows(32768, 8) == 4096
+    assert _row_shard_exchange_chunk_rows(65536, 8) == 8192
+    # Non-divisible capacities round up so balanced splits still fit 1 chunk.
+    assert _row_shard_exchange_chunk_rows(8193, 8) == 1025
+    assert _row_shard_exchange_chunk_rows(100, 4) == 25
+    assert _row_shard_exchange_chunk_rows(100, 2) == 50
+    assert _row_shard_exchange_chunk_rows(100, 1) == 100
+    # Verify exact -87.5% (1/8) workspace reduction at GLM-5.3-Flash TP8 / 8192.
+    width, elem = 2051, 4
+    chunk_rows = _row_shard_exchange_chunk_rows(8192, 8)
+    new_bytes = (chunk_rows + 8 * chunk_rows) * width * elem
+    old_bytes = (8192 + 8 * 8192) * width * elem
+    assert new_bytes * 8 == old_bytes
+
+
+def test_exchange_chunks_skewed_shards_in_place_without_aliasing():
+    """Skewed splits exceeding chunk_rows exchange in multiple bounded chunks,
+    preserve total gathered rows (sum(chunk_lens) == max(sizes)), never
+    overwrite unread local rows or tail sentinels, and keep workspace O(N)."""
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    sizes = (11, 1, 1, 1)
+    total = sum(sizes)
+    capacity = 16  # chunk_rows = ceil(16 / 4) = 4 -> 3 chunks: [4, 4, 3]
+    width = 6
+    expected = torch.arange(total * width, dtype=torch.int32).reshape(total, width)
+    chunk_lens_per_rank: list[list[int]] = []
+
+    with patch(f"{MODULE}.get_tp_group") as group:
+        group.return_value.device_group = object()
+        group.return_value.world_size = len(sizes)
+
+        for rank, shard in enumerate(_make_shards(sizes)):
+            seen_chunks: list[int] = []
+            row_cursor = 0
+
+            def fake_all_gather(out, local, group=None, _seen=seen_chunks, _rank=rank):
+                nonlocal row_cursor
+                chunk_len = local.shape[0]
+                _seen.append(chunk_len)
+                assert out.shape == (len(sizes) * chunk_len, width)
+                # Confirm the staged local chunk was not corrupted by earlier chunks.
+                my_start = sum(sizes[:_rank])
+                my_valid = max(0, min(sizes[_rank] - row_cursor, chunk_len))
+                if my_valid:
+                    assert torch.equal(
+                        local[:my_valid],
+                        expected[my_start + row_cursor : my_start + row_cursor + my_valid],
+                    )
+                if my_valid < chunk_len:
+                    assert torch.all(local[my_valid:] == -1)
+                out.fill_(-1)
+                for r, sz in enumerate(sizes):
+                    r_start = sum(sizes[:r])
+                    valid = max(0, min(sz - row_cursor, chunk_len))
+                    if valid:
+                        out[r * chunk_len : r * chunk_len + valid] = expected[
+                            r_start + row_cursor : r_start + row_cursor + valid
+                        ]
+                row_cursor += chunk_len
+
+            buffer = torch.full((capacity, width), -7, dtype=torch.int32)
+            start = sum(sizes[:rank])
+            buffer[start : start + sizes[rank]] = expected[start : start + sizes[rank]]
+            with patch("torch.distributed.all_gather_into_tensor", fake_all_gather):
+                _exchange_row_shard_topk(buffer, shard, width)
+            assert torch.equal(buffer[:total], expected)
+            assert torch.all(buffer[total:] == -7)
+            chunk_lens_per_rank.append(seen_chunks)
+
+    assert all(chunks == [4, 4, 3] for chunks in chunk_lens_per_rank)
+    scratch, gather = _ROW_SHARD_EXCHANGE_WORKSPACE[torch.empty(0).device]
+    assert scratch.shape == (4, width)
+    assert gather.shape == (16, width)
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+
+
+def test_exchange_handles_zero_sized_shard_without_skipping_peer():
+    """A zero-row rank shares offset 0 with the next non-empty rank; self-copy
+    skipping must not drop that peer's rows."""
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()
+    sizes = (0, 6, 2)
+    total = sum(sizes)
+    capacity = 9  # chunk_rows = ceil(9 / 3) = 3 -> 2 chunks: [3, 3]
+    width = 4
+    expected = torch.arange(total * width, dtype=torch.int32).reshape(total, width)
+
+    with patch(f"{MODULE}.get_tp_group") as group:
+        group.return_value.device_group = object()
+        group.return_value.world_size = len(sizes)
+
+        for rank, shard in enumerate(_make_shards(sizes)):
+            row_cursor = 0
+
+            def fake_all_gather(out, local, group=None):
+                nonlocal row_cursor
+                chunk_len = local.shape[0]
+                out.fill_(-1)
+                for r, sz in enumerate(sizes):
+                    r_start = sum(sizes[:r])
+                    valid = max(0, min(sz - row_cursor, chunk_len))
+                    if valid:
+                        out[r * chunk_len : r * chunk_len + valid] = expected[
+                            r_start + row_cursor : r_start + row_cursor + valid
+                        ]
+                row_cursor += chunk_len
+
+            buffer = torch.full((capacity, width), -7, dtype=torch.int32)
+            start = sum(sizes[:rank])
+            buffer[start : start + sizes[rank]] = expected[start : start + sizes[rank]]
+            with patch("torch.distributed.all_gather_into_tensor", fake_all_gather):
+                _exchange_row_shard_topk(buffer, shard, width)
+            assert torch.equal(buffer[:total], expected)
+            assert torch.all(buffer[total:] == -7)
+    _ROW_SHARD_EXCHANGE_WORKSPACE.clear()

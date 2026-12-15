@@ -493,7 +493,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             common_attn_metadata.num_actual_tokens,
             num_actual_reqs,
             full_graph_mode,
-            bool(kwargs.get("skip_ring_state_update", False)),
         )
         cached_signature = shared.setdefault("signature", signature)
         if cached_signature != signature:
@@ -547,9 +546,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             else:
                 local_common = local_common.replace(query_start_loc=offsets[0], query_start_loc_cpu=offsets[1])
 
-        kwargs["skip_ring_state_update"] = (
-            bool(kwargs.get("skip_ring_state_update", False)) or pcp_context.global_batch.is_dummy
-        )
         kwargs["common_v41_batch_metadata"] = shared
         if needs_global_metadata:
             global_kwargs = dict(kwargs)
@@ -568,6 +564,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
 
         if needs_global_metadata and local_common.num_actual_tokens == 0:
             local_metadata = self._build_empty_local_metadata(local_common)
+            local_metadata.is_runtime_idle_dp = kwargs.get("is_runtime_idle_dp", False)
         else:
             local_kwargs = dict(kwargs)
             local_kwargs.update(
@@ -682,6 +679,8 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     @staticmethod
     def _pack_cache_rows(rows, metadata):
+        if rows.shape[0] == metadata.local_num_tokens_after_padding:
+            return rows.contiguous()
         padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
         padded[: rows.shape[0]].copy_(rows)
         return padded
@@ -694,10 +693,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     @classmethod
     def _start_swa_rows_gather(cls, rows, metadata) -> Callable[[], torch.Tensor]:
-        if rows.shape[0] == metadata.local_num_tokens_after_padding:
-            send = rows.contiguous()
-        else:
-            send = cls._pack_cache_rows(rows, metadata)
+        send = cls._pack_cache_rows(rows, metadata)
         gathered, work = all_gather_async(send, get_pcp_group())
 
         def finish():

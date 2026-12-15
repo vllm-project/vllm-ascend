@@ -642,6 +642,7 @@ def _register_mooncake_worker(config, caches, monkeypatch, kvpp_size=1):
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp_size))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.dcp_size = 1
     worker.kv_cache_config = config
     worker.engine_id, worker.te_rpc_port = "test", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 4, "127.0.0.1", 5000
@@ -687,7 +688,7 @@ def test_mooncake_exports_per_component_addresses_for_glm(connector, monkeypatch
 @pytest.mark.parametrize("li_c4", [False, True], ids=["li_c8", "li_c4"])
 @pytest.mark.parametrize("decode_blocks", [1, 3], ids=["single_block_decode", "multi_block_decode"])
 def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, decode_blocks):
-    from tests.ut.kv_offload.mooncake_v2.helpers import make_pp_metadata
+    from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_pp_metadata
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 
@@ -764,9 +765,10 @@ def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch)
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
     with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
         _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
-    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
-    with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+    for layout in ("LBHNC", "HND", "BLHNC"):
+        monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout)
+        with pytest.raises(ValueError, match="HND layout"):
+            AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
