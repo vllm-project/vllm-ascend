@@ -607,6 +607,8 @@ class PDHeterogeneousKVCacheRecvingThread(threading.Thread):
         self.remote_metadata_lock = threading.Lock()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
+        if not self.kv_caches:
+            raise RuntimeError("Mooncake KV transfer requires registered KV caches")
         first_kv_cache = next(iter(self.kv_caches.values()))
         first_tensor = first_kv_cache[0] if isinstance(first_kv_cache, (tuple, list)) else first_kv_cache
         # NPU device selection is thread-local. Executor workers do not inherit

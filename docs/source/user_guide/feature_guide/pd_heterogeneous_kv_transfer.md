@@ -133,7 +133,7 @@ Conversion accuracy is checked in two layers before the service-level
 evaluation.
 
 Converter numerics are covered by
-`tests/ut/kv_offload/test_heterogeneous_indexer_precision.py`. The test extracts
+`tests/ut/distributed/kv_transfer/kv_p2p/test_heterogeneous_indexer_precision.py`. The test extracts
 the indexer dequantization expression from the converter source and compares it
 against an FP64 reference over every INT8 value across the FP16 scale range. The
 scale must be multiplied in FP32 and rounded once, at the final BF16 write-back;
