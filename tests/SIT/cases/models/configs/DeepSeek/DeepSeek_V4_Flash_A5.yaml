@@ -22,6 +22,9 @@ _envs: &envs
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   HCCL_BUFFSIZE: "1024"
   TASK_QUEUE_ENABLE: "1"
+  ASCEND_GLOBAL_LOG_LEVEL: "1"
+  ASCEND_SLOG_PRINT_TO_STDOUT: "0"
+  ASCEND_PROCESS_LOG_PATH: "/tmp/test-logs/ascend"
   ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
   # Mooncake forwards this environment variable to HIXL on both P/D engines.
   ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.link_priority":"PEER2PEER"}'
