@@ -60,8 +60,6 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
     with set_current_vllm_config(runner.vllm_config):
         torch.npu.synchronize()
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
-        # sleep() alone does not release breakable PIECEWISE graphs.
-        graph_manager.release_graphs()
         manager.sleep()
         _rebuild_mc2_after_recovery(worker, request_id)
         _renew_graph_pool(runner)
