@@ -463,6 +463,52 @@ curl --fail-with-body http://127.0.0.1:10002/v1/chat/completions \
 EOF
 ```
 
+### Send image bytes the client already has
+
+If the client already holds the original compressed image bytes, it can
+send them inline so the Encoder skips the HTTP fetch. From the vLLM Ascend
+source checkout, build the request before posting to the same proxy.
+
+```python
+import os
+from pathlib import Path
+
+import requests
+
+from tools.epd_images import inline_image_urls
+
+url = "https://example.com/image.jpg"
+messages = [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": url}},
+    {"type": "text", "text": "Describe this image."},
+]}]
+images = {url: Path("image.jpg").read_bytes()}
+response = requests.post(
+    "http://127.0.0.1:10002/v1/chat/completions",
+    json={"model": os.environ["MODEL"], "messages": inline_image_urls(messages, images)},
+    timeout=120,
+)
+response.raise_for_status()
+```
+
+The helper matches the full URL, including its query string. It preserves
+unmatched URLs, existing data URIs, item order, and image identifiers. The
+repository's `send_image_request` client accepts the same mapping as
+`image_bytes_by_url=images`. No image is fetched by the helper. If the client
+only has a URL, keep the URL. Base64 increases upload size by about one third,
+so measure client-to-proxy upload time when evaluating end-to-end performance.
+
+The client recognizes PNG, JPEG, and WebP by their signatures. For other
+formats, such as GIF, BMP, and TIFF, it uses Pillow to identify the image
+MIME type and sends the original bytes without re-encoding the pixels.
+The Encoder must also support the format.
+
+By default, an unidentified format raises `ValueError` before sending the
+request. Pass `fallback_to_url=True` to `inline_image_urls` or
+`send_image_request` to keep that image's original URL and inline the others.
+Only enable this option if the Encoder may fetch those URLs. An empty payload
+still raises an error. Format detection does not validate the entire image.
+
 ## 4. Enable cross-Encoder caching with Mooncake Store
 
 Store reuse is an optional producer-side feature. Configure it only on the
