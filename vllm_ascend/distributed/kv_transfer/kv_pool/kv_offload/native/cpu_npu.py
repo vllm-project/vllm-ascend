@@ -340,6 +340,18 @@ class SingleDirectionNPUOffloadingHandler:
             if transfer.failed and not self.npu_to_cpu:
                 raise RuntimeError(f"KV offload sync load job {job_id} failed")
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        # Transfers in one direction are chained, including stream fences
+        # used when recording a completion event failed.
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                compute = torch.npu.current_stream()
+                if transfer.use_stream_fence:
+                    compute.wait_stream(transfer.stream)
+                else:
+                    compute.wait_event(transfer.end_event)
+                return
+
     def shutdown(self) -> None:
         while self._transfers:
             self._transfers[0].synchronize()
@@ -551,6 +563,10 @@ class NPUOffloadingWorker(OffloadingWorker):
     def wait(self, job_ids: set[int]) -> None:
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
+        self._load_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # No new scheduler/worker attachment is needed during shutdown.

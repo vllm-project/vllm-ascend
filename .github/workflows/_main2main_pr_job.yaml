@@ -122,7 +122,7 @@ jobs:
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
     env:
-      # PAT_TOKEN drives the GitHub API, comments and the AI review allowlist.
+      # PAT_TOKEN handles GitHub API requests and comments.
       GH_TOKEN: ${{ secrets.PAT_TOKEN }}
       # DEV_SUBMITTER_TOKEN is only swapped in for git push inside the script.
       MAIN2MAIN_PUSH_TOKEN: ${{ secrets.DEV_SUBMITTER_TOKEN }}

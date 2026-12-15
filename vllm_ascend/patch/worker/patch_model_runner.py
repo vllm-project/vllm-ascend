@@ -264,7 +264,12 @@ def initialize_kv_cache(
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
         self.kv_caches_by_layer = kv_caches_dict
-        self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
+        if vllm_version_is("0.34.0"):
+            self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
+        else:
+            self.kv_connector = upstream.get_kv_connector(
+                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+            )
         # vLLM main carries routed-experts output through the AuxOutput
         # connector, which the V2 NPUModelRunner relies on via super().
         if self.vllm_config.aux_output_config.enabled:
