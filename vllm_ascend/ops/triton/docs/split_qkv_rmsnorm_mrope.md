@@ -42,20 +42,24 @@ contiguous BF16, and positions/cache must be on the same device. The full cache
 is nonempty BF16 `[cache_rows, rope_dim]` with contiguous rotary width. Weights
 are contiguous `[head_size]` on the QKV device in BF16, FP16 or FP32.
 
-Direct-position mode adds one to raw Q/K weights **in their parameter dtype**
-before normalization; legacy mode does not. Do not pass pre-offset weights to
-the direct-position mode. Positions are clamped inside the kernel and may have
-non-contiguous token/axis strides. Single-axis inputs reuse the position across
-the three rotary axes. QSA keeps this mode to preserve the cache's exact
-rotary values. On-device sin/cos can round differently from the precomputed
-values in BF16.
+Direct cache-gather mode adds one to raw Q/K weights **in their parameter dtype**
+before normalization; legacy mode does not. Inline cos/sin callers pass
+`weight_offset=1.0` when their model uses `1 + weight`, and pass zero otherwise.
+Do not pass pre-offset weights when requesting a nonzero offset. Positions are
+clamped inside the kernel and may have non-contiguous token/axis strides.
+Single-axis inputs reuse the position across the three rotary axes. QSA keeps
+this mode to preserve the cache's exact rotary values. On-device sin/cos can
+round differently from the precomputed values in BF16.
 
 Inline mode takes one or three position axes and FP32 inverse frequencies.
 For YaRN, pass the model's corrected inverse frequencies and its amplitude
 scale. The kernel multiplies the FP32 cosine and sine by this scale before
-rounding them to the QKV dtype. Pass effective Q/K weights as for pre-gathered
-rows and use valid model position IDs. Qwen3-VL and Qwen3.5 use this mode
-for eligible projections.
+rounding them to the QKV dtype. Pass raw Q/K weights and set `weight_offset` to
+reproduce the model's normalization weights. Use valid model position IDs.
+Qwen3-VL and Qwen3.5 use this mode for eligible projections. The Q-head tile is
+padded to the next power of two,
+so the query-head count may be any positive integer; KV-head count, head size
+and rotary width must remain powers of two.
 
 The Qwen4Exp QSA integration requires an enabled output gate, head size 256,
 rotary width 64, NeoX-style interleaved sections `[11, 11, 10]`, and exact packed

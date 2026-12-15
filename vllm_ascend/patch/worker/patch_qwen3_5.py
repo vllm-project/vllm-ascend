@@ -144,8 +144,8 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         ):
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
+                q_weight=self.q_norm.weight,
+                k_weight=self.k_norm.weight,
                 cos_sin=None,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
@@ -156,6 +156,7 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 rope_dim=self.rotary_emb.rotary_dim,
                 has_gate=self.attn_output_gate,
                 positions=positions,
+                weight_offset=1.0,
                 inv_freq=self.rotary_emb.inv_freq,
                 cos_sin_scale=self.rotary_emb.mscale,
             )

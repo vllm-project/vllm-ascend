@@ -354,11 +354,15 @@ def test_split_qkv_rmsnorm_mrope(
 # - qwen35: Qwen3.5-35B-A3B text attention, 16q/2kv, head_size 256, gate
 #   output, interleaved sections [11,11,10], partial rope 64, zero-centered
 #   weights (rms_weight_offset=1.0).
+# - qwen38_24q / qwen38_tp3: Qwen3.8 Flash Next's 24 query heads globally,
+#   including the 3-query-head local tile at TP=8.
 # - qwen3vl: Qwen3-VL-32B text attention, 64q/8kv, head_size 128, full rope
 #   128, interleaved sections [24,20,20], plain weights.
 # - partial_small: small partial-rope shape exercising kv_head_tile == 1.
 INLINE_CONFIGS = [
     ("qwen35", 16, 2, 256, [11, 11, 10], True, 1.0, 64),
+    ("qwen38_24q", 24, 2, 256, [11, 11, 10], True, 1.0, 64),
+    ("qwen38_tp3", 3, 2, 256, [11, 11, 10], True, 1.0, 64),
     ("qwen3vl", 64, 8, 128, [24, 20, 20], False, 0.0, 128),
     ("partial_small", 2, 1, 256, [24, 20, 20], False, 0.0, 128),
 ]
@@ -390,6 +394,25 @@ def test_inline_cos_sin_model_inputs(scaling_factor: float | None):
         phase = positions[..., None].float() * rotary_emb.inv_freq
         generated = torch.cat((phase.cos(), phase.sin()), dim=-1) * rotary_emb.mscale
         torch.testing.assert_close(generated.to(qkv), rotary_emb.cos_sin_cache[positions], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("num_q_heads", [24, 3], ids=["global_q_heads", "tp8_local_q_heads"])
+def test_inline_cos_sin_accepts_non_power_of_two_query_heads(num_q_heads: int):
+    with set_current_vllm_config(VllmConfig()), torch.device("cpu"):
+        rotary_emb = AscendMRotaryEmbedding(
+            head_size=256,
+            rotary_dim=64,
+            max_position_embeddings=128,
+            base=ROPE_THETA,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+            mrope_section=[11, 11, 10],
+        )
+        num_kv_heads = 2
+        qkv = torch.empty(1, (num_q_heads + 2 * num_kv_heads) * 256, dtype=torch.bfloat16)
+        positions = torch.zeros(1, dtype=torch.int64)
+
+    assert can_use_fused_mrope(rotary_emb, num_kv_heads, num_q_heads, positions, qkv)
 
 
 def make_mrope_inv_freq(rope_dim: int, device: str) -> torch.Tensor:
@@ -444,8 +467,8 @@ def _run_inline_case(
     cos, sin = make_inline_cos_sin(positions_ref, inv_freq, dtype)
     cos_sin_cache = torch.cat([cos, sin], dim=-1)
 
-    q_weight_ref = rms_weight_offset + q_weight if rms_weight_offset != 0.0 else q_weight
-    k_weight_ref = rms_weight_offset + k_weight if rms_weight_offset != 0.0 else k_weight
+    q_weight_ref = (q_weight.float() + rms_weight_offset).to(dtype) if rms_weight_offset != 0.0 else q_weight
+    k_weight_ref = (k_weight.float() + rms_weight_offset).to(dtype) if rms_weight_offset != 0.0 else k_weight
 
     if has_gate:
         q_gate_data = qkv[:, : q_size * 2].view(-1, num_q_heads, head_size * 2)
@@ -496,9 +519,13 @@ def _run_inline_case(
         cos_sin=None,
         positions=positions,
         inv_freq=inv_freq,
+        weight_offset=rms_weight_offset,
+        **common,
+    )
+    cache_out = op(
+        cos_sin=cos_sin_cache,
         **(common | {"q_weight": q_weight_ref, "k_weight": k_weight_ref}),
     )
-    cache_out = op(cos_sin=cos_sin_cache, **(common | {"q_weight": q_weight_ref, "k_weight": k_weight_ref}))
 
     return dict(
         golden=(golden_q, golden_k, golden_v, golden_gate),
@@ -541,7 +568,7 @@ def _assert_inline_case(result: dict, has_gate: bool) -> None:
 
 
 @pytest.mark.parametrize("num_tokens", INLINE_NUM_TOKENS)
-@pytest.mark.parametrize("inline_cfg", INLINE_CONFIGS, ids=["qwen35", "qwen3vl", "partial_small"])
+@pytest.mark.parametrize("inline_cfg", INLINE_CONFIGS, ids=[cfg[0] for cfg in INLINE_CONFIGS])
 @pytest.mark.parametrize("is_interleaved", [True, False])
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -623,7 +650,7 @@ def test_split_qkv_rmsnorm_mrope_inline_cos_sin_core_boundary(device: str):
     [
         pytest.param(INLINE_CONFIGS[0], None, id="qwen35-default"),
         pytest.param(INLINE_CONFIGS[0], 2.0, id="qwen35-yarn"),
-        pytest.param(INLINE_CONFIGS[1], 2.0, id="qwen3vl-yarn"),
+        pytest.param(INLINE_CONFIGS[3], 2.0, id="qwen3vl-yarn"),
     ],
 )
 @pytest.mark.parametrize("axes", [1, 3])
@@ -784,7 +811,7 @@ def test_split_qkv_rmsnorm_mrope_inline_cos_sin_empty(device: str):
 @torch.inference_mode()
 def test_split_qkv_rmsnorm_mrope_inline_cos_sin_invalid_args(device: str):
     """Host-side validation of the inline arguments (no kernel launch)."""
-    _, num_q_heads, num_kv_heads, head_size, mrope_section, _, _, rope_dim = INLINE_CONFIGS[2]
+    _, num_q_heads, num_kv_heads, head_size, mrope_section, _, _, rope_dim = INLINE_CONFIGS[4]
     num_tokens = 4
     qkv = torch.randn(
         num_tokens, num_q_heads * head_size + num_kv_heads * head_size * 2, dtype=torch.bfloat16, device=device

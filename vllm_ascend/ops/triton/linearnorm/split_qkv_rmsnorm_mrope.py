@@ -135,6 +135,7 @@ def split_qkv_rmsnorm_mrope_kernel(
     cache_stride,
     cache_rows,
     GATHER_CACHE: tl.constexpr,
+    BLOCK_Q_HEADS: tl.constexpr = 1,
     index_projection_ptr=None,
     INDEX_INPUT_ROW_SIZE: tl.constexpr = 0,
     SEPARATE_INDEXER_INPUT: tl.constexpr = False,
@@ -181,28 +182,41 @@ def split_qkv_rmsnorm_mrope_kernel(
         ## load ##
         # q
         in_q_offset = in_qkv_ptr + token_id * INPUT_ROW_SIZE
+        q_head_indices = tl.arange(0, BLOCK_Q_HEADS)
+        q_feature_indices = tl.arange(0, HEAD_SIZE)
+        q_head_mask = q_head_indices < NUM_Q_HEADS
         if GATE_SIZE > 0:
             # Each head packs a query and its output gate.
             Q_AND_GATE_COMPONENTS: tl.constexpr = 2
             in_q_gate_tensor = (
-                tl.load(in_q_offset + tl.arange(0, Q_SIZE + GATE_SIZE))
+                tl.load(
+                    in_q_offset
+                    + q_head_indices[:, None] * (HEAD_SIZE * Q_AND_GATE_COMPONENTS)
+                    + tl.arange(0, HEAD_SIZE * Q_AND_GATE_COMPONENTS)[None, :],
+                    mask=q_head_mask[:, None],
+                    other=0,
+                )
                 .to(tl.float32)
-                .reshape(NUM_Q_HEADS, HEAD_SIZE * Q_AND_GATE_COMPONENTS)
+                .reshape(BLOCK_Q_HEADS, HEAD_SIZE * Q_AND_GATE_COMPONENTS)
             )
             in_q_tensor = extract_slice(
                 in_q_gate_tensor,
                 offsets=(0, 0),
-                sizes=(NUM_Q_HEADS, HEAD_SIZE),
+                sizes=(BLOCK_Q_HEADS, HEAD_SIZE),
                 strides=(1, 1),
             )
             in_gate_tensor = extract_slice(
                 in_q_gate_tensor,
                 offsets=(0, HEAD_SIZE),
-                sizes=(NUM_Q_HEADS, HEAD_SIZE),
+                sizes=(BLOCK_Q_HEADS, HEAD_SIZE),
                 strides=(1, 1),
-            ).reshape(Q_SIZE)
+            )
         else:
-            in_q_tensor = tl.load(in_q_offset + tl.arange(0, Q_SIZE)).to(tl.float32).reshape(NUM_Q_HEADS, HEAD_SIZE)
+            in_q_tensor = tl.load(
+                in_q_offset + q_head_indices[:, None] * HEAD_SIZE + q_feature_indices[None, :],
+                mask=q_head_mask[:, None],
+                other=0,
+            ).to(tl.float32)
 
         # k
         in_k_offset = in_q_offset + Q_SIZE + GATE_SIZE
@@ -283,7 +297,7 @@ def split_qkv_rmsnorm_mrope_kernel(
         # q-rmsnorm
         squares = in_q_tensor * in_q_tensor
         variances = tl.sum(squares, axis=1) / HEAD_SIZE
-        reciprocal_std = (1 / tl.sqrt(variances + EPS)).reshape(NUM_Q_HEADS, 1)
+        reciprocal_std = (1 / tl.sqrt(variances + EPS)).reshape(BLOCK_Q_HEADS, 1)
         q_normalized = in_q_tensor * reciprocal_std
         q_normalized = q_normalized * q_rmsnorm_weight
         if HAS_BIAS:
@@ -302,35 +316,35 @@ def split_qkv_rmsnorm_mrope_kernel(
         x1 = extract_slice(
             q_normalized,
             offsets=(0, 0),
-            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
+            sizes=(BLOCK_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         x2 = extract_slice(
             q_normalized,
             offsets=(0, HALF_ROPE_DIM),
-            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
+            sizes=(BLOCK_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
-        cat_x = tl.zeros((NUM_Q_HEADS, ROPE_DIM), dtype=tl.float32)
+        cat_x = tl.zeros((BLOCK_Q_HEADS, ROPE_DIM), dtype=tl.float32)
         cat_x = insert_slice(
             cat_x,
             -x2,
             offsets=(0, 0),
-            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
+            sizes=(BLOCK_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         cat_x = insert_slice(
             cat_x,
             x1,
             offsets=(0, HALF_ROPE_DIM),
-            sizes=(NUM_Q_HEADS, HALF_ROPE_DIM),
+            sizes=(BLOCK_Q_HEADS, HALF_ROPE_DIM),
             strides=(1, 1),
         )
         if IS_PARTIAL_ROPE:
             orig_qk = extract_slice(
                 q_normalized,
                 offsets=(0, 0),
-                sizes=(NUM_Q_HEADS, ROPE_DIM),
+                sizes=(BLOCK_Q_HEADS, ROPE_DIM),
                 strides=(1, 1),
             )
         else:
@@ -381,7 +395,7 @@ def split_qkv_rmsnorm_mrope_kernel(
                 q_normalized,
                 roped_q,
                 offsets=(0, 0),
-                sizes=(NUM_Q_HEADS, ROPE_DIM),
+                sizes=(BLOCK_Q_HEADS, ROPE_DIM),
                 strides=(1, 1),
             )
             k_normalized = insert_slice(
@@ -454,8 +468,8 @@ def split_qkv_rmsnorm_mrope_kernel(
         ## store ##
         # out_q
         out_q_offset = out_q_ptr + token_id * Q_SIZE
-        out_q_indices = tl.arange(0, Q_SIZE)
-        tl.store(out_q_offset + out_q_indices, q_normalized.reshape(Q_SIZE))
+        q_out_indices = q_head_indices[:, None] * HEAD_SIZE + q_feature_indices[None, :]
+        tl.store(out_q_offset + q_out_indices, q_normalized, mask=q_head_mask[:, None])
 
         # out_k
         out_k_offset = out_k_ptr + token_id * OUT_K_STRIDE_TOKEN
@@ -469,7 +483,7 @@ def split_qkv_rmsnorm_mrope_kernel(
         # out_gate
         if GATE_SIZE > 0:
             out_gate_offset = out_gate_ptr + token_id * GATE_SIZE
-            tl.store(out_gate_offset + tl.arange(0, GATE_SIZE), in_gate_tensor)
+            tl.store(out_gate_offset + q_out_indices, in_gate_tensor, mask=q_head_mask[:, None])
 
         if HAS_INDEXER:
             tl.store(
@@ -551,6 +565,8 @@ def _triton_split_qkv_rmsnorm_mrope(
     gather_cache = cos_sin is not None and positions is not None
     if inv_freq is not None and cos_sin is not None:
         raise ValueError("cos_sin and inv_freq are mutually exclusive")
+    if num_q_heads <= 0 or num_kv_heads <= 0:
+        raise ValueError("head counts must be positive")
     if gather_cache:
         assert positions is not None and cos_sin is not None
         _validate_rope_positions(positions, cos_sin, qkv, rope_dim)
@@ -558,8 +574,8 @@ def _triton_split_qkv_rmsnorm_mrope(
             raise ValueError("QSA QKV projection must be packed and contiguous")
         _validate_qk_weights(q_weight, k_weight, head_size, qkv)
     else:
-        if inline_cos_sin and any(size <= 0 or size & (size - 1) for size in (num_q_heads, num_kv_heads, head_size)):
-            raise ValueError("head counts and head_size must be positive powers of two")
+        if inline_cos_sin and any(size <= 0 or size & (size - 1) for size in (num_kv_heads, head_size)):
+            raise ValueError("num_kv_heads and head_size must be positive powers of two")
         if not 2 <= rope_dim <= head_size or rope_dim & (rope_dim - 1):
             raise ValueError("rope_dim must be a power of two between 2 and head_size")
         if (
@@ -681,6 +697,7 @@ def _triton_split_qkv_rmsnorm_mrope(
         cache_stride=cos_sin.stride(0) if gather_cache and cos_sin is not None else None,
         cache_rows=cos_sin.shape[0] if gather_cache and cos_sin is not None else None,
         GATHER_CACHE=gather_cache,
+        BLOCK_Q_HEADS=triton.next_power_of_2(num_q_heads),
         inv_freq_ptr=inv_freq,
         INLINE_COS_SIN=inline_cos_sin,
         MULTI_AXIS=positions is not None and positions.ndim == 2 and positions.stride(0) != 0,
@@ -898,6 +915,7 @@ def triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
         cache_stride=cos_sin.stride(0),
         cache_rows=cos_sin.shape[0],
         GATHER_CACHE=True,
+        BLOCK_Q_HEADS=triton.next_power_of_2(num_q_heads),
         index_projection_ptr=index_projection if index_projection is not None else projection,
         INDEX_INPUT_ROW_SIZE=index_projection.shape[1] if index_projection is not None else 0,
         SEPARATE_INDEXER_INPUT=index_projection is not None,

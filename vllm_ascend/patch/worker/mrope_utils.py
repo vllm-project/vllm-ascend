@@ -16,7 +16,7 @@ def can_use_fused_mrope(
     if not HAS_TRITON or not isinstance(rotary_emb, AscendMRotaryEmbedding):
         return False
     sections = rotary_emb.mrope_section
-    # The Triton kernel rotates two half rows and uses unpadded power-of-two tiles.
+    # The query-head tile is padded internally; the other vector dimensions stay power-of-two.
     return (
         rotary_emb.is_neox_style
         and positions.device == qkv.device
@@ -31,8 +31,9 @@ def can_use_fused_mrope(
         and min(sections) >= 0
         and 2 * sum(sections) == rotary_emb.rotary_dim
         and 0 < rotary_emb.rotary_dim <= rotary_emb.head_size
+        and num_q_heads > 0
         and all(
             size > 0 and (size & (size - 1)) == 0
-            for size in (rotary_emb.head_size, rotary_emb.rotary_dim, num_kv_heads, num_q_heads)
+            for size in (rotary_emb.head_size, rotary_emb.rotary_dim, num_kv_heads)
         )
     )
