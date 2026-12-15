@@ -257,7 +257,7 @@ class FinalPrefillExporter:
         self.stream = torch.npu.Stream(device=self.device)
         self.quantizer = TurboQuantLatent()
         self.chunk_tokens = chunk_tokens
-        self.staging = None
+        self.staging: torch.Tensor | None = None
         if mode in (C8_TO_TQ4, BF16_TO_TQ4, BF16_TO_C8):
             largest_block = max(m.logical_block_size for m in metadata.values())
             if chunk_tokens < largest_block:
@@ -305,7 +305,7 @@ class FinalPrefillExporter:
         Cache manager group numbers need not agree across PP stages or formats.
         """
         self.ready.synchronize()
-        indices_cache = {}
+        indices_cache: dict[tuple[tuple[int, ...], int], torch.Tensor] = {}
         for name, (remote, source, destination) in layers.items():
             local = self.metadata[name]
             validate_remote_layout(local, remote, match_group=False)
@@ -348,6 +348,7 @@ class FinalPrefillExporter:
     def _convert_and_write(self, name, local, remote, src_ids, dst_ids, session, indices_cache=None):
         if indices_cache is None:
             indices_cache = {}
+        assert self.staging is not None
         pages_per_chunk = self.chunk_tokens // local.logical_block_size
         layer_indices = self._source_indices(src_ids, local.block_size_scale, indices_cache)
         for start in range(0, len(src_ids), pages_per_chunk):

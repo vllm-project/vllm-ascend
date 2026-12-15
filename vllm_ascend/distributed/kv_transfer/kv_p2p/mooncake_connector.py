@@ -113,6 +113,7 @@ EXPORT_KV_MSG = b"export_kv_msg"
 # other peers already waiting in the global executor queue can make progress.
 MAX_REQUESTS_PER_PEER_HANDLER = 5
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+_ZMQ_RCVTIMEO: int = zmq.RCVTIMEO  # type: ignore[attr-defined]
 
 
 class RemotePortInfo(TypedDict):
@@ -324,8 +325,8 @@ class KVCacheSendingThread(threading.Thread):
 
         self.task_tracker = KVCacheTaskTracker()
         self.recovery_lock = threading.Lock()
-        self.final_prefill_exporter = None
-        self.cache_ready = None
+        self.final_prefill_exporter: FinalPrefillExporter | None = None
+        self.cache_ready: torch.npu.Event | None = None
 
     def export_kv(self, request: ExportRequest) -> None:
         tracker = self.task_tracker
@@ -553,7 +554,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.remote_block_stride_per_addr: dict[str, dict[int, list[list[int]]]] = SizedDict()
         self.remote_kv_group2layeridx: dict[str, dict[int, dict[int, tuple[dict[str, Any], list[int]]]]] = SizedDict()
         self.remote_metadata_lock = threading.Lock()
-        self.export_metadata = None
+        self.export_metadata: MooncakeAgentMetadata | None = None
         self.remote_export_metadata: dict[tuple[str, int], MooncakeAgentMetadata] = {}
         # Reformat metadata keyed by request_id then CP shard index. Populated by the
         # last TP-offset pull task for each PP segment within a shard; applied once all pull tasks finish.
@@ -586,7 +587,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
         self.remote_sockets_lock = threading.Lock()
         self.remote_sockets: dict[  # type: ignore
-            str, deque[zmq.Socket]
+            str, deque[zmq.Socket]  # type: ignore[name-defined]
         ] = defaultdict(  # type: ignore
             deque
         )
@@ -1200,8 +1201,10 @@ class KVCacheRecvingThread(threading.Thread):
     def _export_kv_cache(self, req_meta):
         remote_host = req_meta["remote_host"]
         remote_port = req_meta["remote_handshake_port"]
-        remote = self.remote_export_metadata[(req_meta["remote_engine_id"], remote_port)]
+        remote = self.remote_export_metadata.get((req_meta["remote_engine_id"], remote_port))
         local = self.export_metadata
+        if remote is None or local is None:
+            raise ValueError("Final-prefill export metadata is not registered")
         if remote.export_mode != local.export_mode:
             raise ValueError("P/D final-prefill export modes differ")
         layers = {}
@@ -1252,16 +1255,16 @@ class KVCacheRecvingThread(threading.Thread):
             # Once a write is accepted, D pages must stay owned until P has
             # acknowledged completion/failure. A receive timeout must never
             # return these pages to the allocator while P can still write.
-            sock.setsockopt(zmq.RCVTIMEO, max(int(self.timeout * 1000), get_transfer_timeout_value()))
+            sock.setsockopt(_ZMQ_RCVTIMEO, max(int(self.timeout * 1000), get_transfer_timeout_value()))
             ensure_zmq_send(
                 sock, self.encoder.encode((EXPORT_KV_MSG, self.encoder.encode(request))), f"{remote_host}:{remote_port}"
             )
             success, error = msgspec.msgpack.decode(sock.recv())
-        except Exception as error:
+        except Exception as exc:
             sock.close()
-            raise FinalPrefillTransferUncertain("Final-prefill export acknowledgment was lost") from error
+            raise FinalPrefillTransferUncertain("Final-prefill export acknowledgment was lost") from exc
         else:
-            sock.setsockopt(zmq.RCVTIMEO, int(self.timeout * 1000))
+            sock.setsockopt(_ZMQ_RCVTIMEO, int(self.timeout * 1000))
             self._return_remote_socket(sock, remote_host, remote_port)
         if not success:
             raise RuntimeError(f"Final-prefill export failed: {error}")
@@ -1663,7 +1666,7 @@ class KVCacheRecvingThread(threading.Thread):
             if self.export_metadata is not None:
                 # Metadata shares the producer's serial export queue. A cold
                 # handshake may wait behind an in-flight quantization/transfer.
-                sock.setsockopt(zmq.RCVTIMEO, max(int(self.timeout * 1000), get_transfer_timeout_value()))
+                sock.setsockopt(_ZMQ_RCVTIMEO, max(int(self.timeout * 1000), get_transfer_timeout_value()))
             ensure_zmq_send(sock, self.encoder.encode((GET_META_MSG, "")), f"{remote_host}:{remote_handshake_port}")
             metadata_bytes = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
             agent_meta = self.decoder.decode(metadata_bytes)
@@ -1697,7 +1700,7 @@ class KVCacheRecvingThread(threading.Thread):
         finally:
             if sock is not None:
                 if self.export_metadata is not None:
-                    sock.setsockopt(zmq.RCVTIMEO, int(self.timeout * 1000))
+                    sock.setsockopt(_ZMQ_RCVTIMEO, int(self.timeout * 1000))
                 self._return_remote_socket(sock, remote_host, remote_handshake_port)
                 logger.debug("Returned socket to pool for %s:%d", remote_host, remote_handshake_port)
 
@@ -1715,7 +1718,7 @@ class KVCacheRecvingThread(threading.Thread):
         try:
             sock = self._get_remote_socket(remote_host, remote_handshake_port)
             if self.export_metadata is not None:
-                sock.setsockopt(zmq.RCVTIMEO, max(int(self.timeout * 1000), get_transfer_timeout_value()))
+                sock.setsockopt(_ZMQ_RCVTIMEO, max(int(self.timeout * 1000), get_transfer_timeout_value()))
             data_bytes = self.encoder.encode((DONE_RECVING_MSG, request_id, remote_port_send_num))
             ensure_zmq_send(sock, data_bytes, f"{remote_host}:{remote_handshake_port}")
             resp = ensure_zmq_recv(sock, f"{remote_host}:{remote_handshake_port}")
@@ -1737,7 +1740,7 @@ class KVCacheRecvingThread(threading.Thread):
         finally:
             if sock is not None:
                 if self.export_metadata is not None:
-                    sock.setsockopt(zmq.RCVTIMEO, int(self.timeout * 1000))
+                    sock.setsockopt(_ZMQ_RCVTIMEO, int(self.timeout * 1000))
                 self._return_remote_socket(sock, remote_host, remote_handshake_port)
                 logger.debug("Returned socket to pool for %s:%d", remote_host, remote_handshake_port)
 
@@ -1760,7 +1763,7 @@ class KVCacheRecvingThread(threading.Thread):
                 int(self.timeout * 1000),
             )
             sock.setsockopt(
-                zmq.RCVTIMEO,  # type: ignore
+                _ZMQ_RCVTIMEO,
                 int(self.timeout * 1000),
             )
             return sock
@@ -1910,6 +1913,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         worker = self.connector_worker
         if worker is not None and worker.final_prefill_exporter is not None:
+            assert worker.kv_send_thread is not None
             # Called after each actual target/draft cache write on its model
             # stream. Replacing the event avoids re-recording an in-flight one.
             event = torch.npu.Event()
@@ -2371,7 +2375,7 @@ class MooncakeConnectorWorker:
         self.vllm_config = vllm_config
         self.ascend_config = get_ascend_config()
         self.final_prefill_export = final_prefill_mode(vllm_config)
-        self.final_prefill_exporter = None
+        self.final_prefill_exporter: FinalPrefillExporter | None = None
         self.engine_id = engine_id
         self.use_sfa_sparse = model_uses_sfa_sparse(vllm_config.model_config)
         self.tp_rank = get_tensor_model_parallel_rank()
@@ -2534,7 +2538,7 @@ class MooncakeConnectorWorker:
         if total_num_kv_heads is not None:
             serialized_kv_cache_spec["total_num_kv_heads"] = total_num_kv_heads
 
-        serialized = {
+        serialized: dict[str, Any] = {
             "layer_names": layer_names,
             "kv_cache_spec_type": type(kv_cache_spec).__name__,
             "kv_cache_spec": serialized_kv_cache_spec,

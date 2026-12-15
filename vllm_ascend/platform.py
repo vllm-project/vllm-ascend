@@ -967,7 +967,7 @@ class NPUPlatform(Platform):
     @classmethod
     def set_additional_forward_context(
         cls,
-        attn_metadata: dict[str, Any],
+        attn_metadata: dict[str, Any] | None,
         vllm_config: VllmConfig,
         dp_metadata,
         num_tokens: int = 0,
@@ -979,7 +979,7 @@ class NPUPlatform(Platform):
         """set additional forward context for ascend npus.
 
         Args:
-            attn_metadata (dict[str, Any]): attention metadata for all layers.
+            attn_metadata (dict[str, Any] | None): attention metadata for all layers.
             vllm_config (VllmConfig): configuration of vllm.
             dp_metadata (Dpmetadata): metadata for data parallelism.
                 lack of typehint because of circular import.

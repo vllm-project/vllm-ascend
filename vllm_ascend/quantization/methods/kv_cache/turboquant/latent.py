@@ -76,7 +76,7 @@ class TurboQuantLatent:
         self._initialize_transforms(device)
 
     def _initialize_transforms(self, device):
-        h = np.ones((1, 1), dtype=np.float32)
+        h: np.ndarray = np.ones((1, 1), dtype=np.float32)
         while h.shape[0] < HEAD_DIM:
             h = np.block([[h, h], [h, -h]])
         rng = np.random.default_rng(0)
@@ -87,7 +87,7 @@ class TurboQuantLatent:
         signs = rng.choice([-1.0, 1.0], HEAD_DIM).astype(np.float32)
         self.rotation = torch.tensor(signs[:, None] * h / math.sqrt(HEAD_DIM), device=device)
         self.centroids = torch.tensor(CENTROIDS, dtype=torch.float32, device=device)
-        cent = np.asarray(CENTROIDS, dtype=np.float32)
+        cent: np.ndarray = np.asarray(CENTROIDS, dtype=np.float32)
         codes = np.arange(256)
         self.norm_lut = torch.tensor(cent[codes & 15] ** 2 + cent[codes >> 4] ** 2, device=device)
 
@@ -148,7 +148,8 @@ def unpack_c8_kv(packed, tile_size=SFA_QSFA_TILE_SIZE):
 
 def pack_c8_kv(packed, quantizer):
     """Convert a bounded C8 chunk using the unchanged TurboQuant quantizer."""
-    return pack_bf16_kv(*unpack_c8_kv(packed), quantizer)
+    nope, rope = unpack_c8_kv(packed)
+    return pack_bf16_kv(nope, rope, quantizer)
 
 
 def pack_bf16_c8(nope, rope, tile_size=SFA_QSFA_TILE_SIZE):
