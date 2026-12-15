@@ -104,7 +104,7 @@ Each PR allows one running review job and one pending job. When another authoriz
 
 ## For PR authors
 
-1. Apply the `ai-review` label to your PR or ask someone with triage+ to do so.
+1. Ask someone with triage+ access to apply the `ai-review` label to your PR. If you have triage+ access, you can apply it yourself.
 2. Follow a finding link in the summary to read its evidence and reply in that discussion.
 3. Push your fixes and submit a separate top-level `/ai-review` comment to request the next round.
 4. Everything is optional: without the label your PR flow is unchanged.
