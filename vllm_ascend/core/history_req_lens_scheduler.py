@@ -71,8 +71,12 @@ def request_output_len(request) -> int:
 _PROMPT_KEY_ATTR = "history_prompt_key"
 
 
-def cached_prompt_key(request) -> int:
+def cached_prompt_key(request) -> int | None:
     """Return the request's prompt hash, computing and memoizing it once.
+
+    Returns ``None`` for requests without token ids (embeddings-only pooling
+    requests carry ``prompt_token_ids=None``); nothing is hashed or memoized
+    in that case, and callers treat ``None`` as a guaranteed history miss.
 
     The waiting-queue selection scan calls this for every waiting request on
     every schedule() step; without memoization the same prompt would be
@@ -83,9 +87,12 @@ def cached_prompt_key(request) -> int:
     ``Request`` is a plain class, so the extra attribute is safe to add, and
     a prompt never changes after creation.
     """
+    prompt_token_ids = request.prompt_token_ids
+    if prompt_token_ids is None:
+        return None
     key = getattr(request, _PROMPT_KEY_ATTR, None)
     if key is None:
-        key = prompt_key(request.prompt_token_ids)
+        key = prompt_key(prompt_token_ids)
         setattr(request, _PROMPT_KEY_ATTR, key)
     return key
 
@@ -145,13 +152,20 @@ class HistoryReqLensDB:
     def record_request(self, request_id: str, request: Request) -> None:
         if request_id in self._recorded_request_ids:
             return
+        if request.prompt_token_ids is None:
+            # Embeddings-only requests have no prompt to key on: not a valid
+            # observation, nothing to hash or record.
+            return
         self._recorded_request_ids[request_id] = None
         limit = self.max_size * self.RECORDED_IDS_LIMIT_MULTIPLIER
         while len(self._recorded_request_ids) > limit:
             self._recorded_request_ids.popitem(last=False)
         self.record(prompt_key(request.prompt_token_ids), request_output_len(request))
 
-    def predict(self, key: int) -> float | None:
+    def predict(self, key: int | None) -> float | None:
+        if key is None:
+            # Tokenless requests carry no prompt hash: always a miss.
+            return None
         lens = self._data.get(key)
         if not lens:
             return None

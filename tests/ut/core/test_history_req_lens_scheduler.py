@@ -50,7 +50,7 @@ def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS):
 
 def make_request(
     request_id: str,
-    prompt_token_ids: list[int],
+    prompt_token_ids: list[int] | None,
     *,
     status: RequestStatus = RequestStatus.WAITING,
     num_computed_tokens: int = 0,
@@ -75,23 +75,16 @@ def seed_history(db: HistoryReqLensDB, prompt_token_ids: list[int], output_lens:
 # ---------------------------------------------------------------------------
 
 
-def test_db_predict_returns_rolling_mean():
-    db = HistoryReqLensDB(max_size=16, window_size=6)
+def test_db_predict_uses_rolling_window():
+    db = HistoryReqLensDB(max_size=16, window_size=3)
     key = prompt_key([1, 2, 3])
 
-    for length in (100, 200, 300):
-        db.record(key, length)
+    db.record(key, 100)
+    db.record(key, 200)
+    assert db.predict(key) == pytest.approx(150.0)  # underfilled window: divide by 2
 
-    assert db.predict(key) == pytest.approx(200.0)
-
-
-def test_db_respects_window_size():
-    db = HistoryReqLensDB(max_size=16, window_size=2)
-    key = prompt_key([1, 2, 3])
-
-    for length in (100, 200, 400):
-        db.record(key, length)
-
+    db.record(key, 300)
+    db.record(key, 400)  # overflow evicts the oldest sample (100) -> (200, 300, 400)
     assert db.predict(key) == pytest.approx(300.0)
 
 
@@ -135,6 +128,15 @@ def test_record_request_falls_back_to_output_token_ids():
     db.record_request("r1", request)
 
     assert db.predict(prompt_key([7])) == pytest.approx(3.0)
+
+
+def test_record_request_skips_tokenless_requests():
+    db = HistoryReqLensDB(max_size=16, window_size=6)
+
+    db.record_request("emb", SimpleNamespace(request_id="emb", prompt_token_ids=None, num_output_tokens=50))
+
+    assert db.record_count == 0
+    assert db.predict(None) is None  # tokenless requests are always a miss
 
 
 def test_recorded_ids_guard_evicts_oldest():
@@ -184,34 +186,48 @@ def test_pop_orders_by_predicted_decode_length():
     assert queue.pop_request() is requests[2]  # no history keeps FCFS tail
 
 
-def test_no_history_degrades_to_fcfs():
-    scheduler = make_scheduler()
-    queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
-
-    requests = [make_request(f"r{i}", [i]) for i in range(3)]
-    for request in requests:
-        queue.add_request(request)
-
-    for request in requests:
-        assert queue.pop_request() is request
-
-
-def test_ties_keep_fcfs_order():
+def test_equal_scores_keep_fcfs_arrival_order():
     scheduler = make_scheduler()
     queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
     db = scheduler._history_req_lens_db
 
-    prompt_a = [1]
-    prompt_b = [2]
-    seed_history(db, prompt_a, [500])
-    seed_history(db, prompt_b, [500])
+    # Cold DB: every prediction is a 0.0 miss; strict arrival order.
+    cold = [make_request(f"cold-{i}", [100 + i]) for i in range(3)]
+    for request in cold:
+        queue.add_request(request)
 
-    first = make_request("a", prompt_a)
-    second = make_request("b", prompt_b)
+    assert [queue.pop_request() for _ in cold] == cold
+
+    # Equal nonzero predictions tie-break to arrival order as well.
+    seed_history(db, [1], [500])
+    seed_history(db, [2], [500])
+    first = make_request("a", [1])
+    second = make_request("b", [2])
     queue.add_request(first)
     queue.add_request(second)
 
-    assert queue.pop_request() is first  # equal prediction -> arrival order
+    assert queue.pop_request() is first
+    assert queue.pop_request() is second
+
+
+def test_embeddings_request_takes_history_miss_path():
+    scheduler = make_scheduler()
+    queue = install_history_req_lens_waiting_queue(scheduler, max_db_size=64, window_size=6)
+    db = scheduler._history_req_lens_db
+
+    seed_history(db, [20], [4000])
+    tokenized = make_request("tokenized", [20])
+    embeddings = make_request("embeddings", None)  # pooling request: no token ids
+    queue.add_request(tokenized)
+    queue.add_request(embeddings)
+
+    # tuple(None) must not break the waiting scan: the tokenless request goes
+    # down the history-miss path -- no hash computed, FCFS tail, counted miss.
+    assert queue.pop_request() is tokenized
+    assert queue.pop_request() is embeddings
+    assert db.hit_count == 1 and db.miss_count == 1
+    assert not hasattr(embeddings, "history_prompt_key")
+    assert not hasattr(embeddings, "last_decode_len")
 
 
 def test_peek_pin_then_pop_returns_same_request():
@@ -281,11 +297,14 @@ def test_add_request_invalidates_peek_pin():
 
     assert queue.peek_request() is target  # pins target
 
-    late = make_request("late", [30])  # no history, arrives after the peek
-    queue.add_request(late)  # add clears the pin
+    # A higher-scored late arrival must clear the pin: re-selection picks it
+    # over the pinned target (a stale pin would pop target first).
+    seed_history(db, [30], [9000])
+    late = make_request("late", [30])
+    queue.add_request(late)
 
-    assert queue.pop_request() is target  # re-selection still wins on score
     assert queue.pop_request() is late
+    assert queue.pop_request() is target
 
 
 def test_pop_counts_hit_and_miss_once_each():
@@ -520,26 +539,20 @@ def test_retraction_key_uses_max_of_stored_prediction_and_output_len():
     assert retraction_key(no_history) == 0.0
 
 
-def test_retraction_victim_is_largest_predicted_decoder():
+def test_retraction_victim_is_largest_retraction_key():
     db = HistoryReqLensDB(max_size=16, window_size=6)
-    short = make_request("short", [1])
-    short.last_decode_len = 100  # admission-time prediction
-    long = make_request("long", [2])
-    long.last_decode_len = 5000
 
-    running = make_running_list(db, short, long)
-
-    assert running[-1] is long  # predicted 5000
-
-
-def test_retraction_victim_follows_current_output_len_past_prediction():
-    db = HistoryReqLensDB(max_size=16, window_size=6)
+    # The admission-time prediction picks the victim...
     predicted_100 = make_request("predicted-100", [1])
     predicted_100.last_decode_len = 100
-    decoded_3000 = make_request("decoded-3000", [2], num_output_tokens=3000)
+    predicted_5000 = make_request("predicted-5000", [2])
+    predicted_5000.last_decode_len = 5000
+    running = make_running_list(db, predicted_100, predicted_5000)
+    assert running[-1] is predicted_5000
 
+    # ...until the already-decoded length dominates the prediction.
+    decoded_3000 = make_request("decoded-3000", [3], num_output_tokens=3000)
     running = make_running_list(db, predicted_100, decoded_3000)
-
     assert running[-1] is decoded_3000  # max(100, 0) vs max(0, 3000)
 
 
