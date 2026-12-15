@@ -146,8 +146,12 @@ class TestDisableHeterogeneousKVAlign(TestBase):
         self.assertFalse(AscendConfig().disable_heterogeneous_kv_align)
         self.assertTrue(AscendConfig(disable_heterogeneous_kv_align=True).disable_heterogeneous_kv_align)
         self.assertFalse(AscendConfig(disable_heterogeneous_kv_align="false").disable_heterogeneous_kv_align)  # type: ignore[arg-type]
+        # Pydantic lax bool coerces the whole truthy/falsy word list, including "no".
+        self.assertFalse(AscendConfig(disable_heterogeneous_kv_align="no").disable_heterogeneous_kv_align)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            AscendConfig(disable_heterogeneous_kv_align="no")  # type: ignore[arg-type]
+            AscendConfig(disable_heterogeneous_kv_align="invalid")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            AscendConfig(disable_heterogeneous_kv_align=2)  # type: ignore[arg-type]
 
 
 class TestQuantizedAllReduceConfig(TestBase):

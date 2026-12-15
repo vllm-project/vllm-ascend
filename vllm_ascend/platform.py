@@ -69,6 +69,7 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
     from vllm.utils import FlexibleArgumentParser
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
     from vllm_ascend.ascend_config import AscendConfig
@@ -779,31 +780,6 @@ class NPUPlatform(Platform):
         if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
             cls._validate_explicit_mxfp_block_size(vllm_config)
 
-        # Upstream Phase 3 (_align_heterogeneous_kv_block_size) assumes every
-        # higher-precision padded spec (the bf16 skip layers) has a LARGER
-        # per-token page than the quantized primary, as in the CUDA nvfp4
-        # primary it was designed for. Ascend C8-packed MLA inverts that
-        # direction: with TP8 the bf16 skip-layer page is smaller than the
-        # packed primary page, so the per-token direction assert trips, and
-        # with TP2 the shared page Phase 3 derives cannot cover the skip
-        # layer's native page, so startup dies on the padded-vs-unpadded
-        # page assert. Native unify/fallback reconciles both directions
-        # without a shared page, so allow skipping this hook for skip-layer
-        # models and let the native path take over.
-        if (
-            validate_additional_config_bool(
-                (vllm_config.additional_config or {}).get("disable_heterogeneous_kv_align", False),
-                "additional_config.disable_heterogeneous_kv_align",
-            )
-            and getattr(cache_config, "kv_cache_dtype_skip_layers", None)
-        ):
-            logger.info_once(
-                "additional_config.disable_heterogeneous_kv_align=true: skipping "
-                "update_block_size_for_backend; heterogeneous skip-layer "
-                "specs fall through to native unify/fallback handling."
-            )
-            return
-
         super().update_block_size_for_backend(vllm_config)
 
         # TODO: NPU still sets block_size in check_and_update_config.
@@ -824,6 +800,40 @@ class NPUPlatform(Platform):
                 assert cache_config.mamba_block_size % cache_config.block_size == 0, (
                     f"mamba_block_size must be a multiple of block_size: {cache_config.block_size}"
                 )
+
+    @classmethod
+    def _align_heterogeneous_kv_block_size(
+        cls, vllm_config: VllmConfig, backend_cls: type[AttentionBackend]
+    ) -> None:
+        """Skip upstream Phase 3 heterogeneous KV alignment when opted out.
+
+        Upstream Phase 3 assumes every higher-precision padded spec (the bf16
+        skip layers) has a LARGER per-token page than the quantized primary,
+        as in the CUDA nvfp4 primary it was designed for. Ascend C8-packed MLA
+        inverts that direction: with TP8 the bf16 skip-layer page is smaller
+        than the packed primary page, so the per-token direction assert trips,
+        and with TP2 the shared page Phase 3 derives cannot cover the skip
+        layer's native page, so startup dies on the padded-vs-unpadded page
+        assert. Native unify/fallback reconciles both directions without a
+        shared page, so allow skipping this hook for skip-layer models and
+        let the native path take over. Phase 1 backend block-size selection,
+        Phase 2 hybrid alignment, the aligned-size check, and the mamba tail
+        of update_block_size_for_backend stay intact.
+        """
+        cache_config = vllm_config.cache_config
+        skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+        disable_align = validate_additional_config_bool(
+            (vllm_config.additional_config or {}).get("disable_heterogeneous_kv_align", False),
+            "additional_config.disable_heterogeneous_kv_align",
+        )
+        if skip_layers and disable_align:
+            logger.info_once(
+                "additional_config.disable_heterogeneous_kv_align=true: skipping "
+                "heterogeneous KV block-size alignment; skip-layer specs fall "
+                "through to native unify/fallback handling."
+            )
+            return
+        super()._align_heterogeneous_kv_block_size(vllm_config, backend_cls)
 
     @classmethod
     def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
