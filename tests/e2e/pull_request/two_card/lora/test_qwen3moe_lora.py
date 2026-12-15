@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import vllm
 from vllm.lora.request import LoRARequest
@@ -86,12 +88,14 @@ def test_qwen3moe_lora_ep(qwen3moe_lora_files):
 
 
 class LoRAReplayWorker:
-    def start_lora_replay_check(self):
+    model_runner: Any  # Provided by the worker extension host.
+
+    def start_lora_replay_check(self) -> None:
         manager = self.model_runner.cudagraph_manager
         assert manager.recovery_replayed_graphs is None
         manager.recovery_replayed_graphs = set()
 
-    def saw_lora_replay(self):
+    def saw_lora_replay(self) -> bool:
         # ModelAclGraphManager records the descriptor only after a successful FULL replay.
         manager = self.model_runner.cudagraph_manager
         replayed = manager.recovery_replayed_graphs
