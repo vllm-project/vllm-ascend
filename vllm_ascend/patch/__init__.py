@@ -653,6 +653,9 @@
 #       Preserve `sample_from_anchor` while translating the checkpoint config
 #       and populate `dflash_config` with the mask token and zero-based target
 #       layer IDs consumed by v0.26's DFlash model constructor.
+#       Also drop an inapplicable `mrope_section` from combined Qwen3
+#       default-RoPE `rope_parameters` (the text-only backbone keeps the 1D
+#       theta and rotary dimension).
 #    Related PRs:
 #       https://github.com/vllm-project/vllm/pull/48524
 #       https://github.com/vllm-project/vllm/pull/48639

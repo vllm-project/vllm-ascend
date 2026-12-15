@@ -777,6 +777,11 @@ class NPUModelRunner310(NPUModelRunner):
                         for support_size in self.attn_backend.get_supported_kernel_block_sizes()
                         if support_size * kv_cache_spec.head_size <= _ATTENTION_BLOCK_SIZE_LIMIT
                     ]
+                    if supported_sizes and self.speculative_config and self.speculative_config.method == "dspark":
+                        # Shared target/draft caches must use the same physical
+                        # view. Qwen's 256-d target heads require smaller pages
+                        # than the 128-d DSpark heads would select independently.
+                        supported_sizes = [min(supported_sizes)]
                     if supported_sizes:
                         block_size = supported_sizes[0]
                         block_size_chunk = kv_cache_spec.block_size // block_size
@@ -941,6 +946,9 @@ class NPUModelRunner310(NPUModelRunner):
                         for support_size in backend.get_supported_kernel_block_sizes()
                         if support_size * kv_cache_spec.head_size <= _ATTENTION_BLOCK_SIZE_LIMIT
                     ]
+                    if supported_sizes and self.speculative_config and self.speculative_config.method == "dspark":
+                        # Match _allocate_kv_cache_tensors, including shared views.
+                        supported_sizes = [min(supported_sizes)]
                     kernel_block_size_list = supported_sizes if supported_sizes else [self.cache_config.block_size]
                 except IndexError:
                     kernel_block_size_list = [self.cache_config.block_size]

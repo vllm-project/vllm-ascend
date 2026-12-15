@@ -4,6 +4,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 
+from vllm_ascend.utils import is_310p
 from vllm_ascend.patch.worker.patch_draft_quarot import get_rotataion_matrix, get_rotation_path
 
 
@@ -29,9 +30,16 @@ def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        if is_310p():
+            self.logits_processor._dspark_force_full_logits_310 = True
+            for layer in self.model.layers:
+                layer.self_attn.rotary_emb._dspark_own_rope_310 = True
+
         self.rotation_path = get_rotation_path(vllm_config) if vllm_config.quant_config is not None else None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        from vllm_ascend.spec_decode.dspark_vocab_adapter import track_checkpoint
+        weights = track_checkpoint(self, weights)
         if self.rotation_path is not None:
             processed_weights: list[tuple[str, torch.Tensor]] = []
             rotation_weight = get_rotataion_matrix(self.rotation_path)

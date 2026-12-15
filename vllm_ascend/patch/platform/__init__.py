@@ -34,6 +34,7 @@ if not is_310p():
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa
 else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
+    import vllm_ascend.patch.platform.patch_dspark_kv_groups  # noqa
 import vllm_ascend.patch.platform.patch_minimax_m2_config  # noqa
 import vllm_ascend.patch.platform.patch_recompute_chat  # noqa
 import vllm_ascend.patch.platform.patch_shm_broadcast  # noqa

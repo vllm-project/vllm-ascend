@@ -132,6 +132,35 @@ def _rope_forward_oot(
     if self.cos_sin_cache.dtype != query.dtype:
         self.cos_sin_cache = self.cos_sin_cache.to(query.dtype)
 
+    if getattr(self, "_dspark_own_rope_310", False):
+        # Draft RoPE can differ from the target in dimension and theta. Never
+        # consume the target runner's global pre-sliced cosine/sine buffers.
+        cache = self.cos_sin_cache.index_select(0, positions.reshape(-1).long())
+        cos, sin = cache.chunk(2, dim=-1)
+        if self.rotary_dim not in (64, 128):
+            # ApplyRotaryPosEmbV2 supports only 64/128 on 310P. The
+            # trained Qwen3.8 DSpark backbone uses full-dimension 256 RoPE.
+            num_tokens = query.shape[0]
+            query = ApplyRotaryEmb.forward_static(
+                query.view(num_tokens, -1, self.head_size), cos, sin, is_neox_style
+            )
+            key = ApplyRotaryEmb.forward_static(
+                key.view(num_tokens, -1, self.head_size), cos, sin, is_neox_style
+            )
+            return query.view(query_shape), key.view(key_shape)
+        if is_neox_style:
+            cos, sin = cos.repeat(1, 2), sin.repeat(1, 2)
+        else:
+            cos, sin = cos.repeat_interleave(2, dim=-1), sin.repeat_interleave(2, dim=-1)
+        cos = cos.view(1, -1, 1, self.head_size)
+        sin = sin.view(1, -1, 1, self.head_size)
+        query = query.contiguous().view(1, query.shape[0], -1, self.head_size)
+        key = key.contiguous().view(1, key.shape[0], -1, self.head_size)
+        query, key = torch_npu.npu_apply_rotary_pos_emb(
+            query, key, cos, sin, rotary_mode="half" if is_neox_style else "interleave"
+        )
+        return query.view(query_shape), key.view(key_shape)
+
     # This flag should set to True when doing drafting.
     if getattr(self, "_is_drafting_update_enabled", False):
         update_cos_sin(positions)
