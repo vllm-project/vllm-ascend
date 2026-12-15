@@ -25,25 +25,47 @@ base and its production caller before evaluating the proposed changes.
   directly and remove superseded local copies. Check the method resolution
   order and preserve existing initialization and validation. For split flows,
   identify the precise operation that requires an Ascend adaptation.
+  Follow normal sampling and dummy execution from the runner through draft
+  proposal, attention and sampling. Inspect parent calls for skipped checks
+  or reconstructed arguments. Check draft configuration after validation,
+  isolation from nested target state and restoration on failure. Verify each
+  supported vLLM revision. Prefer direct calls or a proven version split via
+  `vllm_version_is`. Flag broad import catches and probes hiding broken APIs.
 
 ## 2. Judge the smallest correct change
 
-Use the baseline to decide whether the proposed mechanism is needed before
-checking its individual branches and state. Verify the smallest viable change
-through the actual caller on each affected path.
+- `L2-speculative-decoding#minimal-change` [Default: SHOULD-FIX]: Apply the same
+  checks to the patch and each suggested fix. First ask whether the whole
+  mechanism can be removed. Prefer the pinned upstream implementation, then
+  a compatible Ascend helper. Verify width, signedness and per-item semantics
+  at the consumer. Keep backend conversions there. Preserve names, signatures
+  and defaults unless the requested behavior requires a contract change.
+  For each caller, find the narrowest point where the owner has the required
+  guarantees. Put work that depends on a successful mutation on its success
+  path. Check temporary contexts, aliases and remaining consumers before
+  moving work or releasing state. Share code only across compatible lifecycles.
+  Require a reachable failure to justify each added guard, fallback, allowlist,
+  field, helper or forwarded argument.
 
 - `L2-speculative-decoding#unnecessary-mechanism` [Default: MUST-FIX]: Require
   removal of a duplicate proposal, input preparation, capture, verification,
   or sampling path when the existing owner can implement the required behavior.
-  Locate the narrowest existing point that already has the required guarantees.
-  Check the actual caller and which consumers still use shared state before
-  moving work across a context boundary.
 - `L2-speculative-decoding#cross-layer-ownership` [Default: MUST-FIX]: Require
   removal of caller logic that reads or mutates private state or reimplements
   another component's policy. Pay particular attention to eligibility shortcuts
   that reconstruct sampler or verifier policy from flags, processor lists, or
   per-request state. Use the owning interface when its contract is sufficient.
   Run the normal path when the contract does not establish eligibility.
+- `L2-speculative-decoding#target-kv-reuse` [Default: MUST-FIX]: Keep logical
+  query preparation in the speculator. The reuse adapter binds target layers,
+  validates storage and maintains Top-K snapshots and index updates. Reject
+  callbacks that return these decisions to the speculator. Trace BF16/C8 page
+  tables, packing, index buffers and temporary causal draft KV through the
+  attention backend and metadata builder. Verify replay preserves target
+  history. Charge mirror bytes per physical block and fixed scratch once.
+  Check explicit budgets and block overrides. Identify the missing planner
+  capability before adding worker hooks. Keep weight mapping, model math and
+  kernel launches in their owning modules.
 - `L2-speculative-decoding#oversized-conditional` [Default: MUST-FIX]: Require
   removal of every oversized conditional that bundles separate decisions or
   obscures what its predicates protect. Identify each one separately, including
@@ -52,9 +74,13 @@ through the actual caller on each affected path.
   failure it prevents.
   Reject attempts to split an oversized `if` into smaller `if` statements, early
   returns, or helpers that still implement the same bundled decision. Trace the
-  predicates together even on the first review. Keep the finding open until the
-  bundled decision is removed. Preserve independent guards that prevent distinct
-  reachable failures at their owning boundaries.
+  predicates together even on the first review. Expand chained comparisons,
+  inverted returns and Boolean flags across files and layers. On re-review,
+  account for each previous predicate. Identify its new location, removal or
+  verified guarantee from the owner. Check both ends of forwarded flags for
+  duplication. Cite surviving restrictions and keep the finding open until
+  the bundled decision is removed. Preserve independent guards that prevent
+  distinct reachable failures at their owning boundaries.
 - `L2-speculative-decoding#configuration-specific-optimization` [Default: MUST-FIX]:
   Require removal of fast paths tailored to a single configuration value, input
   shape, or benchmark workload. Trace dispatch to its owner and check neighboring
@@ -72,8 +98,28 @@ through the actual caller on each affected path.
   the real collective participants and ordering, including idle ranks. Check
   live request rows, replay buffer ownership, and metadata refresh. Report a
   supported path whose dispatch or execution contract the change breaks.
+  Trace embedding, LM head and expert groups separately, including partial
+  vocabulary sharing. Inspect how `dp_sync_state` was produced. Distinguish
+  exchanged metadata, replicated local values, a group-wide skip and a local
+  zero-work return. Trace an uneven batch through dummy inputs, masks and
+  output slicing. Bound target reads by live rows and derive draft token counts
+  from query width. Check existing runner and sampling mixins before proposing
+  more synchronization or padding. Treat extraction alone as a suggestion.
+- `L2-speculative-decoding#graph-stream` [Default: SHOULD-FIX]: Prefer upstream
+  pools and streams. For private pools, identify the live tensor, replay order
+  and conflicting write. For a stream override, locate the divergence from
+  the capture stream. Check bucket selection, eager fallback and restoration
+  after exceptions. Request a reproducer for an unverified hazard.
 
 ## 3. Check the PR description, evidence, and regression coverage
+
+Trace the same supported input through base and head, including skip and no-op
+paths. Prefer an existing production-path test that fails on base and passes on
+head. Require a distinct observable failure for each additional case. Check
+claims about compiler or runtime behavior against a focused reproducer and its
+compiled output or runtime result. Limit microbenchmark conclusions to the
+measured operation. Distinguish source inspection, reported results and
+independent runs. State what evidence would verify each proposed correction.
 
 - `L2-speculative-decoding#reproducible-evidence` [Default: SHOULD-FIX]: Match the
   stated symptom, launch and test commands, and base/head claims to the
@@ -83,9 +129,10 @@ through the actual caller on each affected path.
   evidence as a coverage gap. Check prior findings against the current head.
 - `L2-speculative-decoding#regression-assertion` [Default: SHOULD-FIX]: Start
   with existing unit tests, fixtures, and helpers. Extend the closest test
-  before requesting a new one. Use one representative unit test per critical
+  before requesting a new one. Use exactly one unit test per critical
   feature and one end-to-end case per new kernel across PR and nightly suites
-  combined. Count parameterized variants and subtests separately. Preserve
+  combined. Report counts by feature and kernel across moves and renames.
+  Count parameterized variants and subtests separately. Preserve
   unrelated existing coverage. Assert the observable regression through the
   production path and keep internal contracts in focused unit or operator
   tests. Use serving results, acceptance, or performance for end-to-end checks.
