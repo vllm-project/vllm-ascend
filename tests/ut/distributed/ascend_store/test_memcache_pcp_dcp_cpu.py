@@ -362,6 +362,33 @@ class TestMemcachePCPDCP(unittest.TestCase):
         config.model_config.revision = "different-revision"
         self.assertNotEqual(namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes), expected)
 
+    def test_projected_mamba_groups_ignore_process_local_block_size(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = 143360
+        worker.cache_config.mamba_block_size = 32
+        namespace = self.production["_cp_layout_namespace"]
+        infer_sizes = self.production["infer_group_block_sizes"]
+
+        def make_namespace(config, state_sizes, *, projected=False):
+            groups = self.groups(mamba=False)
+            for i, size in enumerate(state_sizes):
+                spec = _MambaSpec()
+                spec.block_size = size
+                spec = _UniformSpecs(spec) if projected else spec
+                groups.append(SimpleNamespace(layer_names=[f"state.{i}"], kv_cache_spec=spec))
+            sizes = infer_sizes(16, groups, dcp_size=8)
+            return namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes)
+
+        keys = []
+        for state_sizes in ((32,), (32, 32), (32, 64), (64, 32)):
+            key = make_namespace(scheduler, state_sizes)
+            keys.append(key)
+            with self.subTest(state_sizes=state_sizes):
+                self.assertEqual(key, make_namespace(worker, state_sizes, projected=True))
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertEqual(scheduler.cache_config.mamba_block_size, 143360)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
+
     def test_state_span_upgrade_also_invalidates_standalone_dcp_objects(self):
         builder = self.bind(tp=8, pcp=1, dcp=8)
         self.assertTrue(builder.namespace.startswith("memcache-cp-v2:"))
