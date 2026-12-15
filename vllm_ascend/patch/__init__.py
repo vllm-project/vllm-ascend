@@ -650,7 +650,9 @@
 #       process-local `HcclPgRegistry` (see `worker/_hccl_pg_registry.py`) that
 #       deduplicates groups by ranks / backend / pg_options / reuse-domain, and
 #       wrap `destroy_distributed_environment` so the registry is cleared after
-#       teardown.
+#       teardown. The subclass reimplements `__init__`, so it must keep the
+#       upstream CPU group timeout (`--cpu-distributed-timeout-seconds`): a long
+#       weight load synchronizes on that Gloo group.
 #    Related PR (if no, explain why):
 #       No, HCCL process-group reuse is Ascend-specific.
 #    Future Plan:
