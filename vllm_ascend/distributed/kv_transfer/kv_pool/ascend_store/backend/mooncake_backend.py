@@ -44,6 +44,15 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
+MOONCAKE_STAGING_CLIENT_METHODS = (
+    "register_buffer",
+    "unregister_buffer",
+    "batch_put_from_multi_buffers",
+    "batch_get_into_multi_buffers",
+    "batch_is_exist",
+    "remove_all",
+    "close",
+)
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -660,18 +669,7 @@ class MooncakeBackend(Backend):
             raise RuntimeError("Mooncake mixed bulk buffers are already registered")
         self.ensure_initialized()
         assert self.store is not None
-        required_methods = (
-            "register_buffer",
-            "unregister_buffer",
-            "batch_put_from_multi_buffers",
-            "batch_get_into_multi_buffers",
-            "batch_is_exist",
-            "remove_all",
-            "close",
-        )
-        missing_methods = [name for name in required_methods if not callable(getattr(self.store, name, None))]
-        if missing_methods:
-            raise RuntimeError(f"Mooncake Host staging requires Store methods: {', '.join(missing_methods)}")
+        self._require_store_methods(MOONCAKE_STAGING_CLIENT_METHODS, "Mooncake Host staging requires Store methods")
         staging = MooncakeHostStaging(self.store, self._close_store)
         self._host_staging = staging
         try:
@@ -791,19 +789,19 @@ class MooncakeBackend(Backend):
         config.prefer_alloc_in_same_node = self.config.prefer_alloc_in_same_node
         return config
 
+    def _require_store_methods(self, methods: tuple[str, ...], message: str) -> None:
+        missing = [name for name in methods if not callable(getattr(self.store, name, None))]
+        if missing:
+            raise RuntimeError(f"{message}: {', '.join(missing)}")
+
     def validate_layerwise_support(self) -> None:
         """Fail before serving traffic when the installed client is too old."""
         self.ensure_initialized()
-        missing_methods = [
-            method_name
-            for method_name in MOONCAKE_LAYERWISE_CLIENT_METHODS
-            if self.store is None or not callable(getattr(self.store, method_name, None))
-        ]
-        if missing_methods:
-            raise RuntimeError(
-                "Mooncake layerwise requires a client containing the session/range APIs "
-                "from Mooncake PR #2881. Missing methods: " + ", ".join(missing_methods)
-            )
+        self._require_store_methods(
+            MOONCAKE_LAYERWISE_CLIENT_METHODS,
+            "Mooncake layerwise requires a client containing the session/range APIs "
+            "from Mooncake PR #2881. Missing methods",
+        )
 
     def _call_layerwise_batch(self, operation: str, keys: list[str], *args: object) -> list[int]:
         self.ensure_initialized()
