@@ -4,12 +4,12 @@
 
 - **Function**. Project each token through its selected LoRA A matrix into the existing FP32 buffer. The Punica caller uses [Triton Expand](lora_expand.md) for the B projection.
 - **Formula**. For an active row `t` with slot `s`, compute `out[t, j] = scale * sum_h(x[t, h] * a[s, j, h])`. Inactive rows retain their previous contents.
-- **Algorithm flow**. BGMV uses one reduction per output or a block of rank rows sharing one activation. For sufficiently large batches with one or two slots, it projects a tile through each matrix with FP32 accumulation and selects by device ID. SGMV finds segment starts from device lengths. It uses vector reductions through four tokens and tiled dot products otherwise. Each program owns disjoint output elements.
+- **Algorithm flow**. BGMV uses one reduction per output or a block of rank rows sharing one activation. For sufficiently large batches with one or two slots, it projects a tile through each matrix with FP32 accumulation and selects by device ID. SGMV reuses the segment starts computed by Punica. It uses vector reductions through four tokens and tiled dot products otherwise. Each program owns disjoint output elements.
 - **Supported modes**. A3 and A5 Eager and graph execution. The existing A3 single-slot packed optimization remains available for eligible same-dtype linear projections.
 
 ## Parameters
 
-The Python entry point is [try_lora_shrink](../lora_shrink.py). It returns whether it handled the call. Only SGMV supplies the last two arguments.
+The Python entry point is [try_lora_shrink](../lora_shrink.py). It returns whether it handled the call. Only SGMV supplies the last three arguments.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -20,16 +20,23 @@ The Python entry point is [try_lora_shrink](../lora_shrink.py). It returns wheth
 | scale | Attribute | Multiply after reduction | float | Scalar |
 | lengths | Input | Contiguous segment lengths, omitted for BGMV | int64 | [segments] |
 | max_len | Attribute | Capture-time hint for SGMV tiling | int | Scalar |
+| starts | Input | Optional exclusive prefix of lengths for Eager SGMV | int64 | [segments] |
 
 ## Constraints
 
 - All tensors reside on one NPU. Output must not alias any input. H exceeds R. Supported R values are 1, 2, 4, 8, 16, 32 and 64, including TP-local ranks. Empty input is a no-op.
 - The caller supplies slots below S, with negative IDs for disabled rows. Nonnegative active lengths sum to T. Shapes and addresses stay fixed during replay. IDs and lengths may change in place. The dot kernel loops over additional tiles when a segment grows beyond the hint.
-- Punica uses SGMV for Eager prefill. At capture it uses the per-token BGMV route so that merging many short segments into a single long segment cannot serialize the work. Padding and retired rows have slot -1. Direct SGMV replay requires fixed metadata capacity. Both SGMV projections sum lengths in blocks of 128, clip work at T and skip stale segments before matrix multiplication.
+- Punica uses SGMV for Eager prefill. At capture it uses the per-token BGMV route so that merging many short segments into a single long segment cannot serialize the work. Padding and retired rows have slot -1. Direct SGMV replay requires fixed metadata capacity. During direct graph capture, or when the caller omits starts, each multi-segment projection computes one exclusive prefix sum on device. Replay can update lengths without refreshing starts. Each tile loads its segment start, clips work at T and skips stale segments.
 - Launch dimensions are capped at 65535 programs. Vector BGMV uses a grid-stride loop. Unsupported layouts or grid sizes return false before launch and use the bounded Torch fallback. No host read of device routing data is required.
 - Hidden size, rank, tile dimensions and the small BGMV dot slot count specialize the kernels. A new combination can incur JIT compilation on first use. Token counts, strides and segment counts are runtime inputs or grid dimensions.
 
 ## Eager dispatch
+
+During the model runner's startup profile, A3/A5 exercise representative
+decode and prefill tile sizes once per observed linear layout. Inactive
+IDs preserve the dummy output and routing. This shifts compilation into
+initialization. Unseen layouts and operators outside the profiled linear
+and sampler paths may still compile on first use.
 
 The linear operation keeps its graph boundary under Dynamo. Eager calls
 use vLLM's direct Python entry point. A single segment starts at zero, so

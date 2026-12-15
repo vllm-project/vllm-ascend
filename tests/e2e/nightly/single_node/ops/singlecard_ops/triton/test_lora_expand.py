@@ -17,6 +17,7 @@ from vllm_ascend.lora import triton_ops
         (8, 8, 8, torch.bfloat16, True),  # GLM narrow projection
         (32, 8, 12, torch.float32, True),  # partial reduction
         (128, 16, 257, torch.float32, True),  # partial dot tile
+        (512, 8, 256, torch.bfloat16, False),  # full 64 x 256 SGMV tile
         (128, 32, 257, torch.bfloat16, True),  # masked addition with low-precision output
         (128, 64, 256, torch.float16, False),
     ],
@@ -65,7 +66,7 @@ def test_expand_eager_and_replay(rows, rank, width, out_dtype, add, segmented):
         if segmented:
             sizes = torch.tensor([1, 0, rows - 2, 1])
             lengths.copy_(sizes)
-            starts.copy_(sizes.cumsum(0) - sizes)
+            # Leave starts stale. Direct replay must use the new lengths.
         route = torch.arange(ids.numel()) % 3 - 1
         for current in (route, torch.ones_like(route)):
             ids.copy_(current)
@@ -150,3 +151,16 @@ def test_single_segment_linear_reuses_scratch():
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
         assert not try_sgmv_linear(x, (a, a), b, y, ids, lengths, 0.5, widths, scratch.half())
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+
+def test_linear_warmup_preserves_output():
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    x = torch.ones(257, 128, dtype=torch.bfloat16, device="npu")
+    a = torch.ones(2, 1, 8, 128, dtype=x.dtype, device=x.device)
+    b = torch.ones(2, 1, 256, 8, dtype=x.dtype, device=x.device)
+    y = torch.full((257, 256), -3, dtype=x.dtype, device=x.device)
+    seen: set[tuple] = set()
+    for add in (False, True):
+        triton_ops.warmup_linear(seen, x, y, (a,), (b,), (256,), 1.0, add, 4)
+        torch.testing.assert_close(y, torch.full_like(y, -3), atol=0, rtol=0)
