@@ -213,6 +213,16 @@ def test_the_pre_norm_all_reduce_reaches_a_quantized_checkpoints_scheme():
     assert not muse_spark.has_post_expert_norm(adapter)
 
 
+def test_muse_restores_activation_dtype_before_moe_finalize():
+    layer = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
+    combined = torch.tensor([[0.12345, -0.6789]], dtype=torch.float32)
+
+    unchanged = muse_spark.AscendRoutedExperts._prepare_routed_output_for_finalize(layer, combined, torch.bfloat16)
+    assert unchanged is combined
+    output = layer._prepare_routed_output_for_finalize(combined, torch.bfloat16)
+    torch.testing.assert_close(output, combined.to(torch.bfloat16))
+
+
 def test_tp_partial_rows_are_summed_before_the_norm():
     """Without expert parallelism each TP rank holds half of every expert's
     intermediate size, so its down-projection rows are partial sums. Summing

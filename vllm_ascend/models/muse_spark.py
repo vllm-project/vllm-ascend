@@ -250,7 +250,6 @@ def adopt_post_expert_norm(method: Any) -> Any:
     # The bound method is held, not the module: the host can be an
     # ``nn.Module``, so holding the norm itself would register its weight a
     # second time and put a key in the state dict no checkpoint carries.
-    target.combine_output_in_activation_dtype = True
     target.post_expert_norm_fn = None
     # Set by AscendMuseSparkRoutedExperts, which is the one place holding both
     # the MoE config and this object.
@@ -311,6 +310,13 @@ class AscendMuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts, AscendRou
         as a submodule and duplicate its parameters in the state dict.
         """
         return adopt_post_expert_norm(self.quant_method)
+
+    def _prepare_routed_output_for_finalize(
+        self, routed_output: torch.Tensor, activation_dtype: torch.dtype
+    ) -> torch.Tensor:
+        # ALLGATHER and ALLTOALL combine the per-route norm in FP32. Restore
+        # the activation dtype before any finalization collectives.
+        return routed_output.to(activation_dtype)
 
     def attach_post_expert_norm(self, norm_fn: Callable[..., torch.Tensor]) -> None:
         """Hand the per-route norm to the MLP stage; it raises without one."""
