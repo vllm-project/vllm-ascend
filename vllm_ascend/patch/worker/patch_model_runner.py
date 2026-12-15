@@ -7,7 +7,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import set_dummy_context as _set_dummy_context
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -35,25 +34,6 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             get_ascend_config().enable_shared_expert_dp,
         )
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
-
-
-# Upstream reuses block IDs across groups for dummy reads.
-# In DeepSeek-V4.1 INT8 long KV, this can make two ring groups write to the same page.
-def set_dummy_context(
-    input_batch, block_tables, context_len, num_kv_blocks_per_group, max_model_len, input_block_tables=None
-):
-    ring_groups = getattr(block_tables, "v41_shared_ring_groups", ())
-    if ring_groups:
-        tables = block_tables.input_block_tables if input_block_tables is None else input_block_tables
-        # Keep null pages for ordinary dummy runs and the disjoint IDs for explicit state warmups.
-        input_block_tables = [t[:, :0] if gid in ring_groups else t for gid, t in enumerate(tables)]
-        read_limit = block_tables.v41_dummy_read_limit
-        if read_limit is not None:
-            # Only writable warmups reserve the tail of the shared pool.
-            num_kv_blocks_per_group = [min(limit, read_limit) for limit in num_kv_blocks_per_group]
-    return _set_dummy_context(
-        input_batch, block_tables, context_len, num_kv_blocks_per_group, max_model_len, input_block_tables
-    )
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -295,7 +275,6 @@ def initialize_kv_cache(
             self.aux_output_connector.initialize_output_storage(kv_cache_config)
 
 
-upstream.set_dummy_context = set_dummy_context
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 
 upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp

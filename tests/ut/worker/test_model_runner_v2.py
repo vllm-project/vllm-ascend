@@ -98,7 +98,9 @@ def _make_runner(*args, **kwargs):
     runner.eplb = SimpleNamespace(suppress=nullcontext, step=Mock())  # type: ignore[assignment]
     # Set by NPUModelRunner.__init__ on real instances.
     runner._finegrained_tp_requires_graph = False
-    runner.block_tables = SimpleNamespace()
+    # Empty groups keep prepare_dummy_attn's V4.1 ring-state prep a no-op;
+    # these tests focus on buffer refresh / upstream passthrough only.
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     return runner
 
 
@@ -1264,19 +1266,6 @@ def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
     with patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent:
         assert runner.prepare_dummy_attn(dummy, valid_state_slots=valid_state_slots) == ((), None)
     parent.assert_called_once_with(dummy, valid_state_slots=valid_state_slots)
-
-
-def test_v41_dummy_attn_keeps_generic_state_slots_out_of_attention_tables():
-    runner = _make_runner()
-    runner.kv_cache_config = SimpleNamespace(shared_ring_groups=(1, 2))
-    dummy = SimpleNamespace(num_reqs=4, num_tokens=4, num_tokens_after_padding=4)
-    with (
-        patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent,
-        patch("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state") as prepare_ring,
-    ):
-        runner.prepare_dummy_attn(dummy, valid_state_slots=True)
-    parent.assert_called_once_with(dummy, valid_state_slots=False)
-    prepare_ring.assert_called_once_with(runner, 4)
 
 
 @pytest.mark.parametrize("promised,padded,expected", [(6, 16, 6), (6, 1, 6), (None, 16, 1)])

@@ -162,7 +162,6 @@ from vllm_ascend.worker.v2.utils import (
     C8VScaleCacheEntry,
     KVCacheBlockOps,
     communicator_switch,
-    prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -1484,20 +1483,6 @@ class NPUModelRunner(GPUModelRunner):
             # Preserve upstream canvas allocation and its zero bonus tokens.
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
-
-    def prepare_dummy_attn(
-        self, input_batch: AscendInputBatch, valid_state_slots: bool = False
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        ring_groups = getattr(self.kv_cache_config, "shared_ring_groups", ())
-        # Upstream assigns the same state IDs to every group, which would alias shared ring pages.
-        tables, slots = super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots and not ring_groups)
-        if ring_groups:
-            self.block_tables.v41_shared_ring_groups = ring_groups
-            self.block_tables.v41_dummy_read_limit = None
-            # PCP dummy batches keep null ring pages in both local and global tables.
-            if valid_state_slots and self.pcp_manager is None:
-                prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
-        return tables, slots
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:

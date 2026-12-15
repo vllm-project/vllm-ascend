@@ -220,7 +220,6 @@ def get_layer_tuples(specs):
 class V41Int8LongKVCacheConfig(KVCacheConfig):
     # Each owner starts at byte zero of its physical slot.
     page_owners: tuple[str, ...]
-    shared_ring_groups: tuple[int, ...]
 
     batch_swa_slot_mapping: ClassVar[bool] = True
 
@@ -444,11 +443,5 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
             page_sizes,
             len(groups),
         )
-        return V41Int8LongKVCacheConfig(
-            **fields,
-            page_owners=tuple(names[0] for names in layer_tuples),
-            shared_ring_groups=tuple(
-                gid for gid, group in enumerate(groups) if isinstance(specs[group.layer_names[0]], CircularBufferSpec)
-            ),
-        )
+        return V41Int8LongKVCacheConfig(**fields, page_owners=tuple(names[0] for names in layer_tuples))
     return KVCacheConfig(**fields)

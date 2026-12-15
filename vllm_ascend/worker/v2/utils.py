@@ -293,22 +293,3 @@ def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
                 if isinstance(builder, AscendDSAV41PCPMetadataBuilder):
                     pcp_builders.append(builder)
     AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers(pcp_builders)
-
-
-def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
-    """Reserve disjoint V4.1 ring pages for a warmup requesting writable state."""
-    config = runner.kv_cache_config
-    shared_groups = runner.block_tables.v41_shared_ring_groups
-    read_limit = config.num_blocks - num_reqs * len(shared_groups)
-    if read_limit <= 0:
-        raise ValueError("Insufficient ring pages for dummy graph requests")
-    runner.block_tables.v41_dummy_read_limit = read_limit
-    for index, gid in enumerate(shared_groups):
-        stop = config.num_blocks - index * num_reqs
-        start = stop - num_reqs
-        table = runner.block_tables.input_block_tables[gid]
-        table[:num_reqs, 0] = torch.arange(start, stop, dtype=table.dtype, device=table.device)
-        for name in config.kv_cache_groups[gid].layer_names:
-            cache = runner.compilation_config.static_forward_context[name].kv_cache
-            ring = cache if isinstance(cache, torch.Tensor) else cache[0]
-            ring[start:stop].zero_()

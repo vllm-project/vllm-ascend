@@ -3,7 +3,6 @@
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 import torch
 from vllm.config import CacheConfig
@@ -64,22 +63,6 @@ def _cache_specs(int8_long_kv=False):
 
 def _cache_groups(specs):
     return group_layer_configs(make_layer_cache_configs(specs))
-
-
-def _dummy_context_batch(num_reqs):
-    return NS(
-        num_reqs=num_reqs,
-        num_reqs_after_padding=num_reqs,
-        max_query_len=1,
-        num_tokens=num_reqs,
-        num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
-        seq_lens=torch.ones(num_reqs, dtype=torch.int32),
-        seq_lens_cpu_upper_bound=np.ones(num_reqs, dtype=np.int32),
-        num_computed_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-        num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-        query_start_loc_np=np.arange(num_reqs + 1),
-        positions=torch.zeros(num_reqs, dtype=torch.int64),
-    )
 
 
 @pytest.mark.parametrize("a5,head_size", [(True, 512), (False, 256)])
@@ -143,172 +126,22 @@ def test_int8_long_kv_rejects_padded_ring_pages():
         get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
 
 
-@pytest.mark.parametrize("component_list", [False, True], ids=["tensor-binding", "list-binding"])
-def test_dummy_ring_clears_assigned_blocks_only(component_list):
-    from vllm_ascend.worker.v2.utils import prepare_v41_dummy_ring_state
-
-    num_reqs = 33  # More requests than the 32 token rows inside a V4.1 ring block.
-    cache = torch.ones(num_reqs + 3, 32, 1, 8)
-    group = NS(layer_names=["ring"])
-    table = torch.full((num_reqs + 1, 1), -1, dtype=torch.int32)
-    layer = NS(kv_cache=[cache] if component_list else cache)
-    runner = NS(
-        kv_cache_config=NS(num_blocks=cache.shape[0], kv_cache_groups=[group]),
-        block_tables=NS(input_block_tables=[table], v41_shared_ring_groups=(0,)),
-        compilation_config=NS(static_forward_context={"ring": layer}),
-    )
-
-    prepare_v41_dummy_ring_state(runner, num_reqs)
-    assert table[:, 0].tolist() == [*range(3, num_reqs + 3), -1]
-    assert torch.all(cache[:3] == 1)
-    assert torch.all(cache[3:] == 0)
-
-
-def _dummy_runner(cfg, batch):
-    from vllm.v1.worker.gpu.block_table import BlockTables
-
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
-    groups = cfg.kv_cache_groups
-    provider = object.__new__(BlockTables)
-    provider.block_sizes = [group.block_size for group in groups]
-    provider.input_block_tables = [torch.full((batch.num_reqs, 3), -1, dtype=torch.int32) for _ in groups]
-    provider._num_dirty_rows = 0
-    provider.slot_mappings = torch.empty(len(groups), batch.num_tokens_after_padding, dtype=torch.int64)
-    runner = object.__new__(NPUModelRunner)
-    runner.device = torch.device("cpu")
-    runner.pcp_manager = None
-    runner.kv_cache_config = cfg
-    runner.block_tables = provider
-    return runner
-
-
-@pytest.mark.parametrize(
-    "num_blocks,ring_ids",
-    [
-        (1, None),
-        (2, None),
-        (4, None),
-        (8, None),
-        (9, ([5, 6, 7, 8], [1, 2, 3, 4])),
-        (12, ([8, 9, 10, 11], [4, 5, 6, 7])),
-    ],
-)
-def test_packed_dummy_ring_page_allocation(num_blocks, ring_ids):
-    from tests.deepseek_v41_utils import allocate_cache_views
-    from vllm_ascend.patch.worker.patch_model_runner import set_dummy_context
-
-    groups = _cache_groups(_cache_specs(int8_long_kv=True))
-    runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=num_blocks)
-    (raw,), caches = allocate_cache_views(cfg)
-    batch = _dummy_context_batch(4)
-    batch.num_tokens_after_padding = 6
-    assert isinstance(cfg, V41Int8LongKVCacheConfig)
-    assert cfg.shared_ring_groups == (1, 2)
-    runner = _dummy_runner(cfg, batch)
-    provider = runner.block_tables
-    tables = provider.input_block_tables
-    runner.compilation_config = NS(static_forward_context={n: NS(kv_cache=v) for n, v in caches.items()})
-
-    def check_null_dummy():
-        raw.fill_(17)
-        dummy = _dummy_context_batch(batch.num_reqs)
-        dummy.num_tokens_after_padding = batch.num_tokens_after_padding
-        prepared, slots = runner.prepare_dummy_attn(dummy)
-        assert slots.shape == (len(groups), dummy.num_tokens_after_padding)
-        assert slots.data_ptr() == provider.slot_mappings.data_ptr()
-        assert torch.all(slots == -1)
-        set_dummy_context(dummy, provider, 256, cfg.num_blocks_per_group(cfg.num_blocks), 1024, prepared)
-        for gid, table in enumerate(prepared):
-            if gid in cfg.shared_ring_groups:
-                assert torch.count_nonzero(table) == 0
-            else:
-                assert torch.equal(table, torch.arange(12).reshape(4, 3) % num_blocks)
-        assert torch.all(raw == 17)
-
-    # Ordinary dummy runs must work even when only the null block exists.
-    check_null_dummy()
-    raw.fill_(1)
-    # Four requests in two ring groups need eight writable pages plus block zero.
-    if ring_ids is None:
-        with pytest.raises(ValueError, match="^Insufficient ring pages for dummy graph requests$"):
-            runner.prepare_dummy_attn(batch, valid_state_slots=True)
-        assert torch.all(raw == 1)
-        return
-
-    prepared, slots = runner.prepare_dummy_attn(batch, valid_state_slots=True)
-    for gid, ids in zip(cfg.shared_ring_groups, ring_ids):
-        assert prepared[gid][:, 0].tolist() == ids
-    assert all(torch.count_nonzero(t) == 0 for gid, t in enumerate(prepared) if gid not in (1, 2))
-    assert torch.all(slots == -1)
-    set_dummy_context(batch, provider, 256, cfg.num_blocks_per_group(cfg.num_blocks), 1024, prepared)
-    for gid, ids in zip(cfg.shared_ring_groups, ring_ids):
-        assert tables[gid][:, 0].tolist() == ids
-        assert torch.all(tables[gid][:, 1:] == 0)
-        for name in groups[gid].layer_names:
-            assert torch.all(caches[name][ids] == 0)
-    available_blocks_for_non_ring_groups = num_blocks - 8
-    # Neither ring group may clear any page in the attention read range.
-    assert torch.all(raw.view(2, num_blocks, -1)[:, :available_blocks_for_non_ring_groups] == 1)
-    expected_reads = torch.arange(12).reshape(4, 3) % available_blocks_for_non_ring_groups
-    assert all(torch.equal(table, expected_reads) for gid, table in enumerate(tables) if gid not in (1, 2))
-    assert batch.seq_lens.tolist() == [257] * batch.num_reqs
-    # A previous warmup must not leave live ring IDs or reduce the read range.
-    check_null_dummy()
-
-
-@pytest.mark.parametrize("bf16", [True, False], ids=["bf16", "int8"])
-def test_unpacked_dummy_context_uses_upstream_tables(bf16):
-    from dataclasses import replace
-
-    from vllm_ascend.patch.worker.patch_model_runner import set_dummy_context
-
-    specs = _cache_specs()
-    if bf16:
-        for name, spec in specs.items():
-            if name.endswith(".long_kv_cache"):
-                specs[name] = replace(spec, dtype=torch.bfloat16, head_size=512, scale_dtype=torch.int8)
-    groups = _cache_groups(specs)
-    runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=7)
-    batch = _dummy_context_batch(4)
-    batch.num_tokens_after_padding = batch.num_tokens
-    runner = _dummy_runner(cfg, batch)
-
-    tables, _ = runner.prepare_dummy_attn(batch, valid_state_slots=True)
-    assert all(table[:, 0].tolist() == [1, 2, 3, 4] for table in tables)
-    set_dummy_context(batch, runner.block_tables, 256, cfg.num_blocks_per_group(cfg.num_blocks), 1024, tables)
-    assert all(torch.equal(table, torch.arange(12).reshape(4, 3) % cfg.num_blocks) for table in tables)
-
-
-def test_int8_long_kv_ring_dummy_and_block_copy():
+def test_int8_long_kv_block_copy():
     from vllm.v1.worker.utils import AttentionGroup
 
     from tests.deepseek_v41_utils import allocate_cache_views
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-    from vllm_ascend.worker.v2.utils import prepare_v41_dummy_ring_state
 
     groups = _cache_groups(_cache_specs(int8_long_kv=True))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
-    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=9)
+    cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
     assert isinstance(cfg, V41Int8LongKVCacheConfig)
     (raw,), caches = allocate_cache_views(cfg)
-    layers = {n: NS(kv_cache=v) for n, v in caches.items()}
-    tables = [torch.zeros((2, 1), dtype=torch.int32) for _ in groups]
+    raw.fill_(1)
     runner = object.__new__(NPUModelRunner)
     runner.kv_cache_config = cfg
-    runner.block_tables = NS(input_block_tables=tables, v41_shared_ring_groups=cfg.shared_ring_groups)
-    runner.compilation_config = NS(static_forward_context=layers)
-    raw.fill_(1)
-    prepare_v41_dummy_ring_state(runner, 2)
-    assert tables[1].flatten().tolist() == [7, 8]
-    assert tables[2].flatten().tolist() == [5, 6]
-    for g in (1, 2):
-        for n in groups[g].layer_names:
-            assert torch.count_nonzero(caches[n][tables[g].flatten().long()]) == 0
-            assert torch.count_nonzero(caches[n][4]) == caches[n][4].numel()
+    runner.compilation_config = NS(static_forward_context={n: NS(kv_cache=v) for n, v in caches.items()})
 
     owners = [
         AttentionGroup(backend=DeepseekV41CacheBackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=gid)
@@ -330,52 +163,6 @@ def test_int8_long_kv_ring_dummy_and_block_copy():
     ops.copy_blocks([KVCacheBlockCopy(1, 2), KVCacheBlockCopy(2, 1)])
     assert torch.all(slots[:, 1] == 13) and torch.all(slots[:, 2] == 7)
     assert torch.all(slots[:, 0] == 1)
-
-
-@pytest.mark.parametrize("num_blocks", [1, 9])
-@pytest.mark.parametrize("valid_state_slots", [False, True])
-def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks, valid_state_slots):
-    from tests.deepseek_v41_utils import allocate_cache_views
-    from vllm_ascend.patch.worker.patch_model_runner import set_dummy_context
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
-
-    groups = _cache_groups(_cache_specs(int8_long_kv=True))
-    cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, num_blocks=num_blocks)
-    (raw,), caches = allocate_cache_views(cfg)
-    raw.fill_(17)
-    runner = object.__new__(NPUModelRunner)
-    runner.kv_cache_config = cfg
-    runner.block_tables = NS(
-        block_sizes=[g.block_size for g in groups],
-        input_block_tables=[torch.full((4, 3), 5, dtype=torch.int32) for _ in groups],
-    )
-    runner.compilation_config = NS(static_forward_context={k: NS(kv_cache=v) for k, v in caches.items()})
-    pcp = runner.pcp_manager = object.__new__(AscendPCPManager)
-    pcp._kernel_block_table_groups = {}
-    pcp.device = torch.device("cpu")
-    pcp.shard_decode_requests = False
-    pcp.pcp_world_size = 4
-    pcp.pcp_rank = 3
-    pcp._local_block_tables = tuple(torch.full((4, 3), 7, dtype=torch.int32) for _ in groups)
-    pcp._gathered_kv_slot_mappings = torch.zeros((len(groups), 24), dtype=torch.int64)
-    batch = _dummy_context_batch(4)
-    batch.num_tokens_after_padding = 6
-    batch.num_reqs_after_padding = 4
-    batch.idx_mapping = torch.arange(4, dtype=torch.int32)
-    batch.is_dummy = True
-    tables, slots = runner.prepare_dummy_attn(batch, valid_state_slots=valid_state_slots)
-    assert slots.shape == (len(groups), 4 * 6) and torch.all(slots == -1)
-    assert slots.data_ptr() == pcp._gathered_kv_slot_mappings.data_ptr()
-    set_dummy_context(batch, runner.block_tables, 128, cfg.num_blocks_per_group(cfg.num_blocks), 1024, tables)
-    ctx = pcp.build_attention_context(batch, tables, slots)
-    assert ctx.global_slot_mappings.shape == (len(groups), 6)
-    assert torch.all(ctx.global_slot_mappings == -1)
-    for gid in (1, 2):
-        assert tables[gid].data_ptr() == pcp._local_block_tables[gid].data_ptr()
-        assert torch.count_nonzero(tables[gid]) == 0
-    assert all(torch.all(t == 5) for t in runner.block_tables.input_block_tables)
-    assert torch.all(raw == 17)
 
 
 @pytest.mark.parametrize("owner,ratio", [(20, 1), (2, 2)])
