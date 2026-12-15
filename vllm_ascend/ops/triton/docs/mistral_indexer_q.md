@@ -71,7 +71,7 @@ The single-row stride-160 case remains logically contiguous and returns the
 input weights by alias. Graph replay verifies updated query and packed weights.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_decode_fusions.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_indexer_q.py
 ```
 
 ## Example
