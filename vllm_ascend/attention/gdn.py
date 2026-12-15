@@ -1239,8 +1239,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            # Only FLA CHUNK32 applies sigmoid internally. Choose the recurrence
+            # before gating so Triton always receives processed beta.
+            use_triton_checkpoint = use_checkpoint_prefill and not _fla_prefill_exports_checkpoints(
+                fla_gdn_prefill_op, ssm_state.dtype
+            )
+            use_chunk32 = (
+                not use_triton_checkpoint
+                and fla_gdn_prefill_op is not None
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
             )
             if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
                 # RecoverSSM already prepared the non-spec gates. Without spec
@@ -1269,9 +1276,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             # Wider caches and older FLA packages keep the Triton recurrence,
             # including batches that do not create a new checkpoint.
-            if use_checkpoint_prefill and not _fla_prefill_exports_checkpoints(
-                fla_gdn_prefill_op, ssm_state.dtype
-            ):
+            if use_triton_checkpoint:
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,

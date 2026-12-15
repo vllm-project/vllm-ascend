@@ -2962,6 +2962,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     backend = Mock(return_value=(expected_output, expected_state))
     monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", backend)
 
+    monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+
     def fla_without_intermediate_states(*_args, **_kwargs):
         raise AssertionError("older FLA prefill must not run for this cache")
 
@@ -2992,7 +2994,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
 
 
 @pytest.mark.parametrize("creates_checkpoint", [False, True])
-def test_forward_core_reuses_fla_prefill_for_bf16_checkpoints(monkeypatch, creates_checkpoint):
+@pytest.mark.parametrize("chunk32", [False, True])
+def test_forward_core_reuses_fla_prefill_for_bf16_checkpoints(monkeypatch, creates_checkpoint, chunk32):
     from vllm_ascend.device.hardware_profile import HardwareCapability
     from vllm_ascend.ops import gdn_checkpoint
 
@@ -3029,7 +3032,7 @@ def test_forward_core_reuses_fla_prefill_for_bf16_checkpoints(monkeypatch, creat
         if capability == HardwareCapability.FLA_GDN_PREFILL:
             return True
         if capability == HardwareCapability.FLA_GDN_PREFILL_CHUNK32:
-            return False
+            return chunk32
         return real_profile.supports(capability)
 
     monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: SimpleNamespace(supports=supports))
@@ -3044,9 +3047,8 @@ def test_forward_core_reuses_fla_prefill_for_bf16_checkpoints(monkeypatch, creat
     monkeypatch.setattr(ascend_gdn, "_get_packed_conv_weights", lambda _: torch.empty(4, 384))
     monkeypatch.setattr(ascend_gdn, "causal_conv1d_fn", lambda x, *args, **kwargs: x.clone())
     monkeypatch.setattr(ascend_gdn, "_split_head_first_conv_output", lambda *args: (q, q, q))
-    monkeypatch.setattr(
-        ascend_gdn.DeviceOperator, "fused_gdn_gating", lambda *args: (torch.zeros(1, 4, 1), torch.ones(1, 4, 1))
-    )
+    gating = Mock(return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)))
+    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fused_gdn_gating", gating)
     monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
     scatter = Mock()
     monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
@@ -3072,6 +3074,7 @@ def test_forward_core_reuses_fla_prefill_for_bf16_checkpoints(monkeypatch, creat
 
     AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
+    assert gating.call_args.kwargs["output_raw_beta"] is chunk32
     triton_checkpoint.assert_not_called()
     scatter.assert_called_once()
     assert exported.call_count == int(creates_checkpoint)
