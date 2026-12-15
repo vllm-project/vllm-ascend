@@ -62,6 +62,15 @@ def _model(routers, *, replay_start=None, start=0):
     return model
 
 
+def test_mixed_quantization_does_not_share_dp_routing_ids():
+    routers = [_router(), _router()]
+    model = _model(routers)
+    model.layers[0].mlp.experts.quant_type = prepare_module.QuantType.W4A8
+    model.layers[1].mlp.experts.quant_type = prepare_module.QuantType.W8A8
+    model._init_routing_input_ids_cache(_config(dp=4, pcp=1, tp=2))
+    assert all(router.routing_input_ids_buffer is None for router in routers)
+
+
 @pytest.mark.parametrize("capture_tokens,expected_local_capacity", [(None, 8), (9, 12)])
 def test_cache_setup_supports_dp_pcp_and_graph_capacity(capture_tokens, expected_local_capacity):
     routers = [_router(hash_routing=False), _router(), _router(), _router(hash_routing=False, vision=True)]

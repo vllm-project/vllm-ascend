@@ -22,6 +22,66 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
 from vllm_ascend.quantization.quant_type import QuantType
 
 
+def test_uneven_dp_round_trip(monkeypatch):
+    monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
+    splits = [1024, 6, 12, 6]
+    group = MagicMock(rank_in_group=1)
+    config = SimpleNamespace(dp_size=4, ep_size=8, pcp_size=1, dp_group=group, is_sequence_parallel=False)
+    layer = PrepareAndFinalizeWithAllGather(config)
+    ctx = SimpleNamespace(
+        cudagraph_runtime_mode=pf.CUDAGraphMode.NONE,
+        ubatch_slices=None,
+        dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor(splits)),
+    )
+    extra = SimpleNamespace(
+        max_tokens_across_dp=1024,
+        in_profile_run=False,
+        capturing=False,
+        is_draft_model=False,
+        draft_moe_comm_types=None,
+    )
+    monkeypatch.setattr(pf, "_EXTRA_CTX", extra)
+    monkeypatch.setattr(pf, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(pf, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(pf, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(pf, "get_dp_group", lambda: group)
+
+    def gather(out, x, output_split_sizes, group):
+        assert output_split_sizes == splits and group is config.dp_group.device_group
+        assert out.shape == (sum(splits), x.size(1))
+        out.zero_()
+        out.split(splits)[1].copy_(x)
+
+    def scatter(out, x, input_split_sizes, group):
+        assert input_split_sizes == splits and group is config.dp_group.device_group
+        out.copy_(x.split(splits)[1])
+
+    monkeypatch.setattr(pf.torch_npu.distributed, "all_gather_into_tensor_uneven", gather, raising=False)
+    monkeypatch.setattr(pf.torch_npu.distributed, "reduce_scatter_tensor_uneven", scatter, raising=False)
+    extra.capturing = True
+    assert layer._uneven_dp_splits(QuantType.W4A8) is None
+    extra.capturing = False
+    assert layer._uneven_dp_splits(QuantType.W8A8) is None
+    x = torch.ones(6, 8, dtype=torch.bfloat16)
+    logits = torch.ones(6, 4)
+    prepared = layer.prepare(x, logits, quant_type=QuantType.W4A8)
+    assert torch.equal(prepared.router_logits.split(splits)[1], logits)
+    group.all_gather.return_value = torch.arange(4096)
+    ids = layer.all_gather_input_ids(torch.arange(6))
+    assert torch.equal(ids, torch.cat([torch.arange(n) + i * 1024 for i, n in enumerate(splits)]))
+    assert torch.equal(layer.finalize(prepared.hidden_states, True), x)
+
+    # The same object serves the next batch. Never reuse the previous split sizes.
+    ctx.dp_metadata.num_tokens_across_dp_cpu = torch.tensor([6] * 4)
+    extra.max_tokens_across_dp = 6
+    group.all_gather.side_effect = lambda t, dim: t.repeat(4, 1)
+    group.reduce_scatter.return_value = x
+    prepared = layer.prepare(x, logits, quant_type=QuantType.W4A8)
+    assert prepared.hidden_states.shape == (24, 8)
+    layer.finalize(prepared.hidden_states, True)
+    group.reduce_scatter.assert_called_once()
+
+
 class TestPrepareAndFinalize(unittest.TestCase):
     def setUp(self):
         # Mock FusedMoEConfig

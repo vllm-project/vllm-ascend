@@ -1794,6 +1794,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             (self.start_layer, self.decoder_replay_start),
             (self.decoder_replay_start, self.end_layer),
         ):
+            # W4A8 may gather unpadded rows. Layers with different row layouts
+            # cannot reuse a single producer's routing IDs in the same segment.
+            if parallel.data_parallel_size > 1 and parallel.prefill_context_parallel_size == 1:
+                layouts = {
+                    getattr(getattr(experts, "routed_experts", experts), "quant_type", None)
+                    for experts in (layer.mlp.experts for layer in self.layers[start:end])
+                    if experts.router.tid2eid is not None or experts.router.bias_vl is not None
+                }
+                if len(layouts) > 1:
+                    continue
             buffer = None
             for layer in self.layers[start:end]:
                 router = layer.mlp.experts.router
