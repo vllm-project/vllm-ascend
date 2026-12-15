@@ -966,8 +966,9 @@ def test_arch22_shuffled_lru(topk):
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.skipif(not IS_A3, reason="Arch22 MTP3 all-hit compaction")
-def test_arch22_all_hit_holes():
+@pytest.mark.skipif(not IS_A3, reason="Arch22 MTP3 compaction")
+@pytest.mark.parametrize("miss", [False, True])
+def test_arch22_compaction_with_holes(miss):
     topk = 2048
     hot = 10240
     kw = {"device": "npu:0", "dtype": torch.int32}
@@ -988,6 +989,9 @@ def test_arch22_all_hit_holes():
 
     tags = torch.full((1, hot), -1, **kw)
     tags[0, :topk] = torch.arange(topk, **kw) + 128
+    if miss:
+        # Token zero first appears after compaction in row one, then repeats.
+        tags[0, 0] = -1
     lru = initial_lru.flip(1)
     physical = torch.empty_like(logical)
     attention = torch.empty_like(logical)
@@ -1024,19 +1028,34 @@ def test_arch22_all_hit_holes():
         hot,
         emit_overlap_plan=True,
     )
-    torch.testing.assert_close(tags[0, :topk], torch.arange(topk, **kw) + 128)
-    assert (tags[0, topk:] == -1).all()
-    # The union covers every hot token. The hit slots already form the LRU suffix.
-    torch.testing.assert_close(lru, initial_lru.flip(1))
+    expected_tags = torch.full((hot,), -1, dtype=torch.int32)
+    expected_tags[:topk] = torch.arange(topk) + 128
+    expected_lru = initial_lru.cpu().flip(1)[0]
+    if miss:
+        expected_tags[0], expected_tags[-1] = -1, 128
+        expected_lru = torch.cat((expected_lru[1:-topk], expected_lru[-1:], expected_lru[:1], expected_lru[-topk:-1]))
+    torch.testing.assert_close(tags[0].cpu(), expected_tags)
+    torch.testing.assert_close(lru[0].cpu(), expected_lru)
     assert not errors[:, 0].any()
-    assert not errors[:, 2].any()
-    assert errors[:, 1].sum().item() == counts.sum().item()
-    assert (plan[:, :topk] == -1).all()
-    assert not plan[:, topk:].any()
+    assert errors[:, 2].sum().item() == int(miss)
+    assert errors[:, 1].sum().item() == counts.sum().item() - int(miss)
     for row, tokens in enumerate(logical.cpu()):
-        kept = tokens[(tokens >= 0) & (tokens < topk)]
+        valid_tokens = (tokens >= 0) & (tokens < topk)
+        mapped = torch.where(valid_tokens, tokens, -1)
+        if miss:
+            mapped[tokens == 0] = hot - 1
+        torch.testing.assert_close(physical[row].cpu(), mapped)
+        kept = mapped[valid_tokens]
         assert counts[row].item() == kept.numel()
         expected = torch.full_like(tokens, -1)
         expected[: kept.numel()] = kept
         torch.testing.assert_close(attention[row].cpu(), expected)
-        torch.testing.assert_close(physical[row].cpu(), torch.where((tokens >= 0) & (tokens < topk), tokens, -1))
+        expected_plan = torch.full_like(tokens, -1)
+        groups = 0
+        if miss and row:
+            pos = (kept == hot - 1).nonzero().item()
+            expected_plan[pos] = 128 if row == 1 else -130
+            groups = 1 << (pos // 32)
+        torch.testing.assert_close(plan[row, :topk].cpu(), expected_plan)
+        expected_mask = torch.tensor([groups & 0xFFFFFFFF, groups >> 32] + [0] * 6).int()
+        torch.testing.assert_close(plan[row, topk:].cpu(), expected_mask)

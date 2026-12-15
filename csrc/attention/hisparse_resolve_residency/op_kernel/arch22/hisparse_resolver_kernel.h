@@ -1210,6 +1210,42 @@ public:
         return result;
     }
 
+    // Use the unused tail beyond the live int16 LRU segments. Both
+    // outputs must keep exactly the same lanes, including repeated misses.
+    __aicore__ __attribute__((noinline)) int32_t PackMixedTile(int32_t capacity)
+    {
+        auto packed = order[hot - 3 * kTile];
+        auto floats = packed.ReinterpretCast<float>();
+        auto mask = order[hot - kTile].ReinterpretCast<uint8_t>();
+        auto upper = mask[32];
+        Sync<HardEvent::S_V>();
+        Cast(floats, io, RoundMode::CAST_NONE, kTile);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(mask, floats, 0.0f, CMPMODE::GE, kTile);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(upper, floats, float(capacity), CMPMODE::LT, kTile);
+        PipeBarrier<PIPE_V>();
+        And(mask.ReinterpretCast<uint16_t>(), mask.ReinterpretCast<uint16_t>(),
+            upper.ReinterpretCast<uint16_t>(), kTile / 16);
+        PipeBarrier<PIPE_V>();
+        GatherMaskParams params;
+        params.repeatTimes = 1;
+        params.src0BlockStride = 1;
+        params.src0RepeatStride = 8;
+        params.src1RepeatStride = 8;
+        uint64_t kept = 0;
+        for (int32_t i = 0; i < 2; ++i) {
+            GatherMask(packed[i * kTile].ReinterpretCast<uint32_t>(), io[i * kTile].ReinterpretCast<uint32_t>(),
+                       mask.ReinterpretCast<uint32_t>(), true, uint32_t(kTile), params, kept);
+            PipeBarrier<PIPE_V>();
+        }
+        auto bits = packed.ReinterpretCast<uint16_t>();
+        Or(io.ReinterpretCast<uint16_t>(), bits, bits, 4 * kTile);
+        PipeBarrier<PIPE_V>();
+        Sync<HardEvent::V_S>();
+        return int32_t(kept);
+    }
+
     __aicore__ __attribute__((noinline)) void PublishPartialHits()
     {
         Publish<false, false, true>(true, true);
@@ -1536,7 +1572,11 @@ public:
                     compactCount += extent;
                 } else if (attentionOut) {
                     int32_t kept = 0;
-                    if ((allowSwitch || holes) && compact && attentionGap == blockSpan) {
+                    if (allowSwitch && overlap && compact && attentionGap == blockSpan &&
+                        extent == kTile && !canSwitch && spare >= 6 * kTile && hot % 8 == 0 &&
+                        attentionCapacity <= (1 << 24)) {
+                        kept = PackMixedTile(int32_t(attentionCapacity));
+                    } else if ((allowSwitch || holes) && compact && attentionGap == blockSpan) {
                         for (int32_t i = 0; i < extent; ++i) {
                             const int32_t device = io.GetValue(i);
                             if (device < 0 || device >= attentionCapacity) continue;
