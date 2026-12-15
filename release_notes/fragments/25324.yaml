@@ -1,0 +1,4 @@
+pr: 25324
+entries:
+  - category: performance
+    text: Single-token decode batches no longer pass the attention mask to the fused-infer-attention operator; the mask is still built, but it is not consumed by the operator. In eager mode on Ascend 910 with CANN 9.2.1 and Qwen3-8B BF16, ABBA testing at batch size 64 with a context around 4K tokens measured an 8.2% decode-throughput improvement with identical output token IDs.

@@ -40,15 +40,16 @@ def _make_impl(impl_cls=AscendAttentionBackendImpl):
     return impl
 
 
-def _make_metadata(state=AscendAttentionState.PrefillNoCache):
+def _make_metadata(state=AscendAttentionState.PrefillNoCache, query_len=3):
+    kv_len = max(query_len, 3)
     return SimpleNamespace(
         attn_state=state,
-        actual_seq_lengths_q=[3],
-        max_query_len=3,
-        seq_lens=torch.tensor([3], dtype=torch.int32),
-        seq_lens_list=[3],
+        actual_seq_lengths_q=[query_len],
+        max_query_len=query_len,
+        seq_lens=torch.tensor([kv_len], dtype=torch.int32),
+        seq_lens_list=[kv_len],
         block_tables=torch.tensor([[0]], dtype=torch.int32),
-        num_actual_tokens=3,
+        num_actual_tokens=query_len,
         num_decodes=0,
         num_decode_tokens=0,
         num_prefills=1,
@@ -298,56 +299,81 @@ def test_graph_provider_preserves_captured_pa_mode(sliding_window, is_draft_mode
 
 
 def test_graph_provider_selects_maskless_single_token_decode():
-    metadata = _make_metadata(AscendAttentionState.DecodeOnly)
-    metadata.max_query_len = 1
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly, query_len=1)
     provider = FIAParamProvider("layer", None)
 
     params = provider.resolve({"layer": metadata})
 
+    assert params["actual_seq_lengths"] == [1]
+    assert params["atten_mask"] is None
+    assert params["sparse_mode"] == 0
+
+
+def test_graph_provider_selects_maskless_for_single_token_draft_decode():
+    # Draft-model metadata is DecodeOnly with one query token, so it takes the
+    # same maskless replay path as any other single-token DecodeOnly batch.
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly, query_len=1)
+    provider = FIAParamProvider("layer", None, is_draft_model=True)
+
+    params = provider.resolve({"layer": metadata})
+
+    assert params["actual_seq_lengths"] == [1]
     assert params["atten_mask"] is None
     assert params["sparse_mode"] == 0
 
 
 def test_graph_provider_keeps_captured_mask_for_multi_token_replay():
-    metadata = _make_metadata(AscendAttentionState.DecodeOnly)
-    metadata.max_query_len = 4
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly, query_len=4)
     provider = FIAParamProvider("layer", None)
 
     params = provider.resolve({"layer": metadata})
 
+    assert params["actual_seq_lengths"] == [4]
+    assert "atten_mask" not in params
+    assert "sparse_mode" not in params
+
+
+def test_graph_provider_keeps_captured_mask_for_multi_token_draft_decode():
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly, query_len=4)
+    provider = FIAParamProvider("layer", None, is_draft_model=True)
+
+    params = provider.resolve({"layer": metadata})
+
+    assert params["actual_seq_lengths"] == [4]
     assert "atten_mask" not in params
     assert "sparse_mode" not in params
 
 
 def test_graph_provider_keeps_captured_mask_for_non_decode_state():
-    metadata = _make_metadata(AscendAttentionState.ChunkedPrefill)
-    metadata.max_query_len = 1
+    metadata = _make_metadata(AscendAttentionState.ChunkedPrefill, query_len=1)
     provider = FIAParamProvider("layer", None)
 
     params = provider.resolve({"layer": metadata})
 
+    assert params["actual_seq_lengths"] == [1]
     assert "atten_mask" not in params
     assert "sparse_mode" not in params
 
 
 def test_graph_provider_keeps_captured_mask_for_sliding_window():
-    metadata = _make_metadata(AscendAttentionState.DecodeOnly)
-    metadata.max_query_len = 1
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly, query_len=1)
     provider = FIAParamProvider("layer", 16)
 
     params = provider.resolve({"layer": metadata})
 
+    assert params["actual_seq_lengths"] == [1]
     assert "atten_mask" not in params
     assert "sparse_mode" not in params
 
 
 def test_graph_provider_tolerates_missing_max_query_len():
-    metadata = _make_metadata(AscendAttentionState.DecodeOnly)
+    metadata = _make_metadata(AscendAttentionState.DecodeOnly, query_len=1)
     del metadata.max_query_len
     provider = FIAParamProvider("layer", None)
 
     params = provider.resolve({"layer": metadata})
 
+    assert params["actual_seq_lengths"] == [1]
     assert "atten_mask" not in params
     assert "sparse_mode" not in params
 
@@ -409,16 +435,19 @@ def test_graph_replay_rebinds_mask_only_for_single_token_decode():
     )
     graph = SimpleNamespace(tasks=[captured_task], provider_sizes={provider: 1})
 
-    single_token = _make_metadata(AscendAttentionState.DecodeOnly)
-    single_token.max_query_len = 1
+    single_token = _make_metadata(AscendAttentionState.DecodeOnly, query_len=1)
     single_replay = UpdatableGraph.resolve_tasks(graph, ContextSource({"layer": single_token}))[0]
+    assert single_replay.kwargs["actual_seq_lengths"] == [1]
     assert single_replay.kwargs["atten_mask"] is None
     assert single_replay.kwargs["sparse_mode"] == 0
 
-    for state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding):
-        multi_or_spec = _make_metadata(state)
-        multi_or_spec.max_query_len = 4 if state == AscendAttentionState.DecodeOnly else 1
+    for state, query_len in (
+        (AscendAttentionState.DecodeOnly, 4),
+        (AscendAttentionState.SpecDecoding, 1),
+    ):
+        multi_or_spec = _make_metadata(state, query_len=query_len)
         replay = UpdatableGraph.resolve_tasks(graph, ContextSource({"layer": multi_or_spec}))[0]
+        assert replay.kwargs["actual_seq_lengths"] == [query_len]
         assert replay.kwargs["atten_mask"] is captured_mask
         assert replay.kwargs["sparse_mode"] == 3
 
