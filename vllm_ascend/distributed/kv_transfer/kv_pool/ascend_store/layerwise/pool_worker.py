@@ -372,12 +372,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     raise ValueError("layerwise_prefetch_layers must be a positive integer") from exc
                 if self.num_prefetch_layers <= 0:
                     raise ValueError("layerwise_prefetch_layers must be a positive integer")
-        # Rank zero (including PCP size one) keeps the original order.
         self._stagger_gva_reads = (
-            self._extra_config.get("pcp_stagger_gva_reads", False) is True
-            and self.backend_name == "memcache"
+            self.pcp_size > 1
             and self.pcp_rank > 0
+            and self.backend_name == "memcache"
             and self.num_kv_cache_groups == 1
+            and not self.layerwise_offload
         )
         self.sync_save_events: list[torch.npu.Event] | None = None
 
@@ -1474,7 +1474,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _stagger_shared_read(self, shared: SharedBlockData) -> None:
         """Rotate paired GVA sources and block destinations once per shared load batch."""
         ids, gvas = shared.block_ids_arr, shared.block_gvas_arr
-        if gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
+        if ids is None or gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
             return
         # With repeated destinations the copy order can affect the result.
         if ids.size < self.pcp_size or np.unique(ids).size != ids.size:

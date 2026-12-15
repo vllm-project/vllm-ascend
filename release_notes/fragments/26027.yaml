@@ -2,4 +2,6 @@ pr: 26027
 entries:
   - category: performance
     text: >-
-      Set `pcp_stagger_gva_reads` to `true` in `kv_connector_extra_config` to stagger the starting block of Memcache layerwise GVA reads across PCP ranks. This option is disabled by default and works with or without scheduler lookup.
+      Layerwise Memcache now automatically staggers shared prefix reads across
+      prefill context parallel ranks to reduce contention on long prefixes.
+      No configuration change is required.

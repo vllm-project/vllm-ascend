@@ -3639,7 +3639,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             pcp_size=3,
             pcp_rank=2,
             enforce_eager=True,
-            extra_config={"backend": "memcache", "pcp_stagger_gva_reads": True},
+            extra_config={"backend": "memcache"},
         )
         worker.kv_recv_thread = object.__new__(KVCacheStoreLayerRecvingThread)
         waiter = MagicMock()
@@ -3665,9 +3665,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         waiter.assert_not_called()
 
     def test_pcp_stagger_preserves_unsupported_reads(self):
-        worker = self._make_worker()
-        worker.pcp_size = 2
-        worker.pcp_rank = 1
+        worker = make_worker(self, use_layerwise=True, pcp_size=2, pcp_rank=1, extra_config={"backend": "memcache"})
         for blocks in ([], [2], [2, 1, 2]):
             with self.subTest(blocks=blocks):
                 ids = np.array(blocks, dtype=np.int64)
@@ -3677,11 +3675,11 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 self.assertIs(shared.block_ids_arr, ids)
                 self.assertIs(shared.block_gvas_arr, gvas)
 
-    def test_pcp_stagger_defaults_off_and_skips_rank_zero(self):
-        for rank, options in [(1, {}), (0, {"pcp_stagger_gva_reads": True}), (1, {"pcp_stagger_gva_reads": "true"})]:
-            with self.subTest(rank=rank, options=options):
+    def test_pcp_stagger_skips_rank_zero_and_other_backends(self):
+        for backend, size, rank in [("memcache", 1, 0), ("memcache", 2, 0), ("mooncake", 2, 1)]:
+            with self.subTest(backend=backend, size=size, rank=rank):
                 worker = make_worker(
-                    self, use_layerwise=True, pcp_size=2, pcp_rank=rank, extra_config={"backend": "memcache", **options}
+                    self, use_layerwise=True, pcp_size=size, pcp_rank=rank, extra_config={"backend": backend}
                 )
                 self.assertFalse(worker._stagger_gva_reads)
 
