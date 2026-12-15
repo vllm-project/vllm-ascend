@@ -1,0 +1,4 @@
+pr: 26363
+entries:
+  - category: bugfix
+    text: Fixed an attention layout error during standard eager MLA decoding on Ascend systems whose CANN build rejects BNSD_NBSD.

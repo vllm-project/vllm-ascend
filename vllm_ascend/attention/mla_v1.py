@@ -1,9 +1,9 @@
-import re
 from copy import copy
 from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
+import regex as re
 import torch
 import torch.nn.functional as F
 import torch_npu
