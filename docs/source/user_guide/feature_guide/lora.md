@@ -14,7 +14,7 @@ LoRA on vLLM-Ascend is supported on Atlas 300I Duo, Atlas A2, and Atlas A3.
 
 LoRA applies to both dense models and mixture-of-experts (MoE) models. The base model stays frozen. Each request selects an adapter by the `name` registered at startup. The current MoE support status is as follows:
 
-| MoE mode | Tensor parallel (AllGather) | Expert parallelism (All-to-All by default) |
+| MoE mode | Tensor parallel (AllGather) | Expert parallelism (AlltoAllV or AllGather) |
 | --- | --- | --- |
 | Non-quantized | Supported | Supported |
 | W8A8 dynamic quantization | Supported | Supported |
@@ -23,16 +23,11 @@ Other MoE quantization methods, Fused MC2, and EPLB are not supported with LoRA.
 
 ### LoRA with expert parallelism
 
-If full decode graph capture fails while waiting for AlltoAllV split sizes, use the same AllGather path for eager execution and graph replay. For example, on two TP ranks with DP size 1, add these options to your MoE launch command.
+With `--enable-lora` and `--enable-expert-parallel`, eager and piecewise execution keep AlltoAllV. A batch running in `FULL` mode automatically uses AllGather to avoid a host wait during graph capture. For example, `FULL_DECODE_ONLY` keeps AlltoAllV for eager prefill and uses AllGather for captured decode. No extra flag is required.
 
-```bash
---enable-lora --enable-expert-parallel --tensor-parallel-size 2 \
-    --additional-config '{"enable_lora_ep_allgather": true}'
-```
+Full-graph EP LoRA requires linear expert placement, PCP size 1 and MoE sequence parallelism off. Leave `--fully-sharded-loras` off for expert LoRA.
 
-Keep linear expert placement, PCP size 1 and MoE sequence parallelism off. Leave `--fully-sharded-loras` off for expert LoRA. Omitting the switch keeps the default AlltoAllV path.
-
-With DP size 1, TP ranks already share the same token rows and reduce their expert contributions with AllReduce. With DP size greater than 1, AllGather replicates padded token rows and ReduceScatter returns each sum to its owner. This can increase memory usage. Cross-DP expert LoRA requires coordinated adapter loading and a gathered token-to-slot mapping. Without that support, use DP size 1.
+With DP size 1, TP ranks already share the same token rows and reduce their expert contributions with AllReduce. With DP size greater than 1, AllGather replicates padded token rows and ReduceScatter returns each sum to its owner. This can increase memory usage. Cross-DP expert LoRA requires coordinated adapter loading and a gathered token-to-slot mapping. Without that support, use DP size 1 for full graphs.
 
 ## LoRA Parameters
 

@@ -102,7 +102,7 @@ def _patch_select_moe_comm_method_deps(
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
-        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
+        lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2, mix_placement=False),
     )
 
 
@@ -241,16 +241,31 @@ def test_is_decode_only_node_false_without_recompute_scheduler(monkeypatch):
     assert afc._is_decode_only_node(vllm_config) is False
 
 
-@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
-@pytest.mark.parametrize("enabled, expected", [(False, MoECommType.ALLTOALL), (True, MoECommType.ALLGATHER)])
-def test_lora_ep_transport_is_independent_of_graph_mode(monkeypatch, mode, enabled, expected):
-    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, ep_world_size=2)
-    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_lora_ep_allgather=enabled))
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_lora_ep_only_switches_to_allgather_for_full_batches(monkeypatch, device_type):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=device_type, ep_world_size=2)
     config = _make_vllm_config(tensor_parallel_size=2, world_size=2)
     config.lora_config = SimpleNamespace()
-    config.compilation_config.cudagraph_mode = mode
-    config.model_config.enforce_eager = mode == CUDAGraphMode.NONE
-    assert afc.select_moe_comm_method(1, config) == expected
+    config.parallel_config.use_sequence_parallel_moe = False
+    config.parallel_config.expert_placement_strategy = "linear"
+    config.model_config.enforce_eager = False
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+
+    # The same engine can run eager prefill, captured decode and an eager
+    # batch outside the capture sizes. A previous FULL batch must not stick.
+    assert afc.select_moe_comm_method(1, config) == MoECommType.ALLTOALL
+    for mode, expected in (
+        (CUDAGraphMode.FULL, MoECommType.ALLGATHER),
+        (CUDAGraphMode.NONE, MoECommType.ALLTOALL),
+        (CUDAGraphMode.PIECEWISE, MoECommType.ALLTOALL),
+    ):
+        assert afc.select_moe_comm_method(1, config, cudagraph_runtime_mode=mode) == expected
+        assert afc.select_draft_moe_comm_routes(1, config, cudagraph_runtime_mode=mode) == (expected, {})
+
+    config.parallel_config.use_sequence_parallel_moe = True
+    assert afc.select_moe_comm_method(1, config) == MoECommType.ALLTOALL
+    with pytest.raises(ValueError, match="sequence parallelism"):
+        afc.select_moe_comm_method(1, config, cudagraph_runtime_mode=CUDAGraphMode.FULL)
 
 
 def test_select_moe_comm_method_returns_none_for_non_moe(monkeypatch):
