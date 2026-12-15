@@ -27,8 +27,8 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
-from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
@@ -140,7 +140,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
         with qsa_metadata_build_scope(full_graph=full_graph):
             metadata = super().prepare_attn(*args, **kwargs)
-        if not is_310p():
+        if not use_qwen4_compatibility_backend():
             self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 

@@ -31,7 +31,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.device.device_config import get_ascend_device_type, is_310p
+from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -44,6 +44,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.ops.triton.qwen4_exp import hc as triton_hc
 
 from . import ops as torch_hc
@@ -61,7 +62,7 @@ if TYPE_CHECKING:
 # Keep the upstream model and weight loader authoritative. HyperConnection's
 # CUDA glue functions are module globals, so replace them before importing the
 # model classes that instantiate GatedResidual.
-hc_ops = torch_hc if is_310p() else triton_hc
+hc_ops = torch_hc if use_qwen4_compatibility_backend() else triton_hc
 upstream_hc.grouped_gemma_rmsnorm = hc_ops.grouped_gemma_rmsnorm
 upstream_hc.hc_combine = hc_ops.hc_combine
 upstream_hc.hc_combine_norm = hc_ops.hc_combine_norm
@@ -104,7 +105,7 @@ def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
 
 upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter
 upstream_model.sp_shard = sp_shard
-if is_310p():
+if use_qwen4_compatibility_backend():
     from vllm_ascend._310p.models.qwen4_exp import ple as ple_310
 
     upstream_ple.ple_ngram_ids = ple_310.ple_ngram_ids
@@ -120,7 +121,7 @@ upstream_model.GatedResidual = AscendTextGatedResidual
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
     # Choose the backend before PLE allocates its host table and registers
     # the layer in the static forward context.
-    if is_310p():
+    if use_qwen4_compatibility_backend():
         return Ascend310PPLELayer(config, vllm_config=vllm_config, **kwargs)
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
@@ -408,7 +409,7 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
 
     @staticmethod
     def get_model_state_cls():
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 
             return AscendQwen4Exp310ModelState
@@ -430,7 +431,7 @@ class AscendQwen4ExpProcessingInfo(_AscendProcessorMixin, upstream_model.Qwen4Ex
     """Preserve Qwen4Exp config handling while emitting raw image payloads."""
 
     def get_hf_processor(self, **kwargs):
-        if not is_310p():
+        if not use_qwen4_compatibility_backend():
             return super().get_hf_processor(**kwargs)
         config = self.ctx.model_config
         image_processor, video_processor = _get_310p_vision_preprocessors(config.model, config.revision)
@@ -473,7 +474,7 @@ class AscendQwen4ExpForConditionalGeneration(
 
     @staticmethod
     def get_model_state_cls():
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 
             return AscendQwen4Exp310ModelState

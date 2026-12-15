@@ -19,7 +19,6 @@ from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
 
-from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.models.deepseek_v41.engram.npu import (
     CHUNK_ROWS,
     HostUvaBuffer,
@@ -29,6 +28,7 @@ from vllm_ascend.models.deepseek_v41.engram.npu import (
 from vllm_ascend.models.deepseek_v41.engram.shared_pool import ple_checkpoint_index
 from vllm_ascend.models.deepseek_v41.engram.shared_rdma import _reader_operation
 from vllm_ascend.models.host_offload import register_host_offload_owner
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
 from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
@@ -302,7 +302,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         self._cpu_checkpoint = None
         self._cpu_lookup_dtype = kwargs.get("params_dtype", torch.float16)
         self._shared = shared_ple_config(vllm_config)
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             if self._shared is not None or self._quantized:
                 raise ValueError("310P PLE requires a local BF16 safetensors table")
             self._cpu_checkpoint = PLECheckpoint(vllm_config.model_config.model)

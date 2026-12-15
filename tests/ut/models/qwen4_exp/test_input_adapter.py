@@ -48,7 +48,7 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
     namespace = {
         "torch": torch,
         "os": os,
-        "is_310p": lambda: False,
+        "use_qwen4_compatibility_backend": lambda: False,
         "Any": object,
         "QSAIndexerFormat": QSAIndexerFormat,
         "QSAKVCacheFormat": QSAKVCacheFormat,

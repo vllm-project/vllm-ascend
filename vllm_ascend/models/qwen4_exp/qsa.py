@@ -63,7 +63,6 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -112,7 +111,7 @@ from .c8_formats import (
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
-from .capabilities import use_qsa_hotpath
+from .capabilities import use_qsa_hotpath, use_qwen4_compatibility_backend
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
     GBSA_PAGE_SIZE,
@@ -480,7 +479,7 @@ def apply_qsa_rope(
     # has identical semantics and is graph-capturable by the NPU backend.
     safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
     cos_sin = cache[safe_positions]
-    if is_310p() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
+    if use_qwen4_compatibility_backend() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
         # Select the same axis for both halves without strided in-place writes.
         half = cos_sin.shape[-1] // 2
         from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks
@@ -515,7 +514,7 @@ def apply_qsa_rope(
 def _apply_qsa_rotary(rotary_emb, tensor, cos, sin):
     rotary_dim = int(rotary_emb.rotary_dim)
     if (
-        is_310p()
+        use_qwen4_compatibility_backend()
         and rotary_dim == 64
         and getattr(rotary_emb, "is_neox_style", False)
         and tensor.ndim == 3
@@ -629,7 +628,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         positions: torch.Tensor,
         compressed_cache: torch.Tensor | None = None,
     ) -> bool:
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             return False
         if compressed_cache is not None and not can_fuse_qsa_compress_norm_store(
             tensor, self.k_layernorm.weight, compressed_cache
@@ -796,7 +795,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         hidden_states: torch.Tensor | PreparedLinearInput,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if is_310p() or hidden_states.dtype != torch.bfloat16:
+        if use_qwen4_compatibility_backend() or hidden_states.dtype != torch.bfloat16:
             return super().project_qk(hidden_states, positions)
         qk, _ = self.index_qk_proj(hidden_states)
         return self.prepare_projected_qk(qk, positions)
@@ -1360,7 +1359,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         prepared_metadata_ids: set[int],
     ) -> None:
         """Prepare shared QSA inputs after all cache metadata has been built."""
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             return
         from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
 
@@ -1846,8 +1845,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         **kwargs: Any,
     ) -> None:
         self.fuse_indexer_projection = False
-        if is_310p():
-            import vllm_ascend._310p.models.qwen4_exp.patch_metadata  # noqa: F401
+        if use_qwen4_compatibility_backend():
+            from vllm_ascend._310p.models.qwen4_exp.patch_metadata import install_qsa_metadata_patch
+
+            install_qsa_metadata_patch()
 
             # Limit the shared gather path to single-sequence deployments.
             self._qsa_share_request_kv = vllm_config.scheduler_config.max_num_seqs == 1
@@ -1916,7 +1917,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if use_pcp and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
             raise NotImplementedError("Qwen4Exp QSA INT8 C8 requires prefill context parallel size 1")
 
-        use_310p_fp16 = is_310p() and vllm_config.model_config.dtype == torch.float16
+        use_310p_fp16 = use_qwen4_compatibility_backend() and vllm_config.model_config.dtype == torch.float16
         construction_config = copy(vllm_config) if use_mxfp8 or use_pcp or use_310p_fp16 else vllm_config
         if use_310p_fp16:
             construction_config.model_config = copy(vllm_config.model_config)
@@ -2074,7 +2075,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         return result
 
     def process_weights_after_loading(self) -> None:
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             # The eager FP16 path uses the cache directly and does not dequantize it.
             self._k_scale_float = 1.0
             self._v_scale_float = 1.0
@@ -2147,7 +2148,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         positions: torch.Tensor,
     ) -> bool:
         return bool(
-            not is_310p()
+            not use_qwen4_compatibility_backend()
             and self.attn_output_gate
             and qkv.dtype == torch.bfloat16
             and qkv.ndim == 2
@@ -2178,7 +2179,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         positions: torch.Tensor,
         gate_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        if is_310p() and (getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp.")):
+        if use_qwen4_compatibility_backend() and (
+            getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp.")
+        ):
             # 310P draft runs outside target position preparation. Gather
             # the draft layer's own rotary cache instead of target cos/sin.
             q_width = self.q_size * (2 if self.attn_output_gate else 1)
@@ -2390,7 +2393,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if projected_gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
 
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             if query is None or key is None or value is None:
                 raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
             long_inputs = getattr(main_metadata, "qsa_310_long_graph_inputs", None)

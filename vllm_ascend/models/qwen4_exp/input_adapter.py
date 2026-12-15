@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.device.device_config import is_310p
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
@@ -146,7 +146,7 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             from .qsa import apply_qsa_rope
 
             if offsets is not None:

@@ -17,7 +17,7 @@ from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.device.device_config import is_310p
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.ops.triton.qwen4_exp.hc import _fallback_hc_combine_final, combine_final
 from vllm_ascend.utils import vllm_version_is
 
@@ -50,12 +50,12 @@ class AscendTextGatedResidual(GatedResidual):
     _textgr_gamma: torch.Tensor | None
 
     def __init__(self, config, *args, **kwargs):
-        if is_310p() and config.params_dtype == torch.bfloat16:
+        if use_qwen4_compatibility_backend() and config.params_dtype == torch.bfloat16:
             config = replace(config, params_dtype=torch.float16)
         super().__init__(config, *args, **kwargs)
-        self._textgr_enabled = (not is_310p() or get_ascend_config().enable_native_sparse_attention) and bool(
-            getattr(self.config, "hc_per_branch_norm", True)
-        )
+        self._textgr_enabled = (
+            not use_qwen4_compatibility_backend() or get_ascend_config().enable_native_sparse_attention
+        ) and bool(getattr(self.config, "hc_per_branch_norm", True))
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -77,7 +77,7 @@ class AscendTextGatedResidual(GatedResidual):
         # Keep the upstream implementation available when the optional CANN
         # extension is absent.  The operator is registered by the import below.
         try:
-            if is_310p():
+            if use_qwen4_compatibility_backend():
                 import cann_ops_transformer_qwen4_transformer  # noqa: F401
             else:
                 from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import (
@@ -87,7 +87,7 @@ class AscendTextGatedResidual(GatedResidual):
             registered_op = torch.ops.cann_ops_transformer.text_gated_residual
             del registered_op
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
-            if is_310p():
+            if use_qwen4_compatibility_backend():
                 raise
             self._textgr_enabled = False
             logger.warning_once(
@@ -138,7 +138,7 @@ class AscendTextGatedResidual(GatedResidual):
     def combine(self, hidden_states, block_output, injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine(hidden_states, block_output, injection)
-        if is_310p():
+        if use_qwen4_compatibility_backend():
             op = getattr(torch.ops._C_ascend, "qwen4_hc_combine_310", None)
             if (
                 op is not None

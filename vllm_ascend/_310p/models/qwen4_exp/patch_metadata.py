@@ -4,13 +4,11 @@
 """Token-to-request mapping on 310P, where Triton is unavailable."""
 
 from contextvars import ContextVar
-from functools import wraps
+from functools import cache, wraps
 
 import torch
 from vllm.models.qwen4_exp.common import qsa_indexer
 from vllm.v1.attention.ops import metadata
-
-from vllm_ascend.device.device_config import is_310p
 
 _building_qsa = ContextVar("qwen4_310p_building_qsa_metadata", default=False)
 _original_mapping = metadata.compute_token_to_req_indices
@@ -36,6 +34,7 @@ def _build_qsa_metadata(*args, **kwargs):
         _building_qsa.reset(token)
 
 
-if is_310p():
+@cache
+def install_qsa_metadata_patch() -> None:
     metadata.compute_token_to_req_indices = _compute_token_to_req_indices
     qsa_indexer.build_qsa_metadata = _build_qsa_metadata

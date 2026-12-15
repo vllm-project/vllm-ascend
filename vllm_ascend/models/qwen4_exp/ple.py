@@ -34,7 +34,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
-from vllm_ascend.device.device_config import is_310p
+from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
 from vllm_ascend.ops.triton_ple import (
     ple_conv_decode,
@@ -452,7 +452,7 @@ def patch_upstream_ple_short_conv() -> None:
 
     # The AMD PLE class binds this function at module import time.  Replace
     # only that model-local binding; other platforms keep the upstream kernel.
-    if is_310p():
+    if use_qwen4_compatibility_backend():
         from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv
 
         upstream_ple_layer.ple_conv = ple_conv
