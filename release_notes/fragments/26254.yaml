@@ -1,0 +1,11 @@
+pr: 26254
+entries:
+  - category: performance
+    text: >-
+      For Qwen3.5-397B-A17B (W4A8) on eight Ascend 950 NPUs with TP8, EP,
+      AllGather and `--enable-eplb`, mean time to first token (TTFT) fell
+      3.40% (6,941.37 to 6,705.25 ms). P95 TTFT fell 3.28% (7,272.35 to
+      7,034.17 ms) and input throughput rose 3.52% (36,205 to 37,478 tokens/s).
+      Each of three prefill benchmark runs per version served 36 requests in
+      eager mode at concurrency 4, with 65,536 input tokens and one output
+      token per request and no prefix cache hits.
