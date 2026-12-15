@@ -2674,18 +2674,17 @@ def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     # verification allocates each request's draft budget on device.
     model_config = vllm_config.model_config
     text_config = getattr(model_config, "hf_text_config", None)
-    if _get_deepseek_v4_variant(model_config) == "V4.1":
-        model_name = "DeepSeek V4.1"
-    elif getattr(text_config, "model_type", None) in ("glm5_next", "glm5_next_text"):
-        model_name = "GLM"
-    else:
-        return
-    raise ValueError(
-        f"{model_name} adaptive verification on Ascend does not support "
-        f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
-        "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
-        "or set enable_adaptive_verification=false in --speculative-config."
-    )
+    is_v41 = _get_deepseek_v4_variant(model_config) == "V4.1"
+    is_glm5_next = getattr(text_config, "model_type", None) in ("glm5_next", "glm5_next_text")
+
+    if is_v41 or is_glm5_next:
+        model_name = "DeepSeek V4.1" if is_v41 else "GLM"
+        raise ValueError(
+            f"{model_name} adaptive verification on Ascend does not support "
+            f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
+            "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
+            "or set enable_adaptive_verification=false in --speculative-config."
+        )
 
 
 def _validate_deepseek_v4_tp_config(vllm_config: VllmConfig) -> None:
