@@ -11,13 +11,23 @@ from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_asc
 
 
 @pytest.fixture(scope="module")
-def small_k():
+def sampling_ops():
     if get_ascend_device_type() != AscendDeviceType.A2:
         pytest.skip("requires A2")
     bootstrap_custom_op_env()
     import vllm_ascend.vllm_ascend_C  # type: ignore[import-not-found, import-untyped]  # noqa: F401
 
-    return torch.ops._C_ascend._try_small_k
+    return torch.ops._C_ascend
+
+
+@pytest.fixture(scope="module")
+def small_k(sampling_ops):
+    return sampling_ops._try_small_k
+
+
+@pytest.fixture(scope="module")
+def moon24(sampling_ops):
+    return sampling_ops._try_moon24
 
 
 @pytest.mark.parametrize("cooperative", [False, True])
@@ -93,7 +103,7 @@ def test_small_k_rounding_guard(small_k, top_p, count, cooperative):
     torch.testing.assert_close(out.cpu(), logits, rtol=0, atol=0)
 
 
-def test_moon24_ninth_peak(small_k):
+def test_moon24_ninth_peak(moon24):
     # Lane zero has 19 winners in eight groups. The ninth peak can
     # tie or displace candidate 20 on lane one, requiring a retry.
     logits = torch.full((4, 248320), -100.0)
@@ -104,31 +114,75 @@ def test_moon24_ninth_peak(small_k):
     logits[:3, 8 * 8192] = torch.tensor([-20.0, -19.0, -18.5])
     logits[3, -21:] = torch.arange(21, dtype=torch.float32)
     x = logits.npu()
-    out, status = small_k(x, 20, 0.95, False, True)
+    k = torch.full((4,), 20, dtype=torch.int32, device="npu")
+    p = torch.full((4,), 0.95, dtype=torch.float32, device="npu")
+    out, status = moon24(x, k, p)
     assert status[:, 0].cpu().tolist() == [3, 0, 0, 3]
     expected = torch.full_like(logits, -torch.inf)
     expected[0, :3] = logits[0, :3]
     expected[3, -3:] = logits[3, -3:]
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
     torch.testing.assert_close(x.cpu(), logits, rtol=0, atol=0)
-    with pytest.raises(RuntimeError, match="moon24 requires"):
-        small_k(x, 21, 0.95, False, True)
+    with pytest.raises(RuntimeError, match="int32 k per row"):
+        moon24(x, k[:3], p)
+    with pytest.raises(RuntimeError, match="FP32 p per row"):
+        moon24(x, k, p.half())
 
 
-@pytest.mark.parametrize("rows", [1, 2, 4, 5, 6, 8, 16, 32])
-def test_small_k_graph_latency(small_k, rows):
+@pytest.mark.parametrize("width", [4097, 262145, 1048576])
+def test_moon24_row_parameters_on_replay(moon24, width):
+    # Adjacent unaligned rows, clipped pages, a tie spanning lanes and a
+    # concentrated tie that cannot be certified from one lane's 24 pairs.
+    logits = torch.full((5, width), -torch.inf)
+    ids = [*range(0, 30 * 128, 128), width - 1]
+    logits[0, ids] = 0
+    logits[1, [0, -1]] = 0
+    logits[2, :24] = 0
+    logits[3, [0, -1]] = torch.tensor([0.0, -2.9444384574890137])
+    logits[4, [-1, 0]] = torch.tensor([2.0, 1.0])
+    x = logits.npu()
+    k = torch.tensor([23, 1, 1, 2, 1], dtype=torch.int32, device="npu")
+    p = torch.tensor([1.0, 0.8, 1.0, 0.95, 1.0], dtype=torch.float32, device="npu")
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        moon24(x, k, p)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            out, status = moon24(x, k, p)
+        graph.replay()
+        expected = logits.clone()
+        expected[2:4] = -torch.inf
+        expected[4, 0] = -torch.inf
+        assert status[:, 0].cpu().tolist() == [31, 2, 0, 0, 1]
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+        # Invalid k, split tie, invalid p, unambiguous cut, wider k.
+        k.copy_(torch.tensor([32, 1, 1, 2, 2], dtype=torch.int32))
+        p.copy_(torch.tensor([1.0, 0.4, 0.0, 0.9501, 1.0], dtype=torch.float32))
+        graph.replay()
+        expected[:3] = -torch.inf
+        expected[3:] = logits[3:]
+        assert status[:, 0].cpu().tolist() == [0, 0, 0, 2, 2]
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(x.cpu(), logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16, 32, 64, 96, 128])
+def test_small_k_graph_latency(small_k, moon24, rows):
     """Compare eager and captured calls in bursts; exclude input preparation and capture."""
     torch.manual_seed(25107)
     x = torch.randn(rows, 248320, dtype=torch.float32, device="npu")
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
-        # Capture once per implementation. Keep both graphs and outputs live.
-        eager = {
-            "bitwalk": lambda: small_k(x, 20, 0.95),
-            "stripe": lambda: small_k(x, 20, 0.95, True),
-            "moon24": lambda: small_k(x, 20, 0.95, False, True),
-        }
+        k = torch.full((rows,), 20, dtype=torch.int32, device="npu")
+        p = torch.full((rows,), 0.95, dtype=torch.float32, device="npu")
+        eager = {"moon24": lambda: moon24(x, k, p)}
+        if rows <= 96:
+            eager["bitwalk"] = lambda: small_k(x, 20, 0.95)
+        if rows <= 32:
+            eager["stripe"] = lambda: small_k(x, 20, 0.95, True)
         graphs = {}
         captured = {}
         for name, op in eager.items():
@@ -139,8 +193,6 @@ def test_small_k_graph_latency(small_k, rows):
             graphs[name] = graph
         # Replay must consume new data, not return the capture-time result.
         x.normal_()
-        k = torch.full((rows,), 20, dtype=torch.int32, device="npu")
-        p = torch.full((rows,), 0.95, dtype=torch.float32, device="npu")
         expected = torch_npu.npu_top_k_top_p(x.clone(), k=k, p=p).cpu()
         accepted = True
         for name, op in eager.items():
@@ -162,7 +214,7 @@ def test_small_k_graph_latency(small_k, rows):
         ops = [(f"{name}-eager", op) for name, op in eager.items()]
         ops.extend((f"{name}-replay", graph.replay) for name, graph in graphs.items())
         samples: dict[str, list[float]] = {name: [] for name, _ in ops}
-        burst = 16
+        burst = 16 if rows <= 32 else 4
         start = torch.npu.Event(enable_timing=True)
         end = torch.npu.Event(enable_timing=True)
         for i in range(18):
@@ -184,10 +236,10 @@ def test_small_k_graph_latency(small_k, rows):
 
 @pytest.mark.parametrize(
     ("rows", "top_k", "top_p"),
-    [(rows, 20, 0.95) for rows in (1, 2, 4, 8, 16, 32, 64, 96)]
+    [(rows, 20, 0.95) for rows in (1, 2, 4, 8, 16, 32, 64, 96, 128)]
     + [(1, 1, 1.0), (4, 2, 0.5), (8, 20, 0.8), (16, 31, 0.99)],
 )
-def test_small_k_matches_cann(small_k, rows, top_k, top_p):
+def test_small_k_matches_cann(small_k, moon24, rows, top_k, top_p):
     torch.manual_seed(0)
     x = torch.randn(rows, 248320, dtype=torch.float32, device="npu")
     k = torch.full((rows,), top_k, dtype=torch.int32, device="npu")
@@ -196,34 +248,29 @@ def test_small_k_matches_cann(small_k, rows, top_k, top_p):
     def stock():
         return torch_npu.npu_top_k_top_p(stock_input, k=k, p=p)
 
-    def candidate():
-        return small_k(x, top_k, top_p)
-
-    def cooperative():
-        return small_k(x, top_k, top_p, True)
-
     before = x.clone()
     stock_input = x.clone()
-    expected = stock()
-    out, status = candidate()
-    counts = status[:, 0].cpu()
-    assert ((counts >= 0) & (counts <= top_k)).all()
-    valid = counts > 0
-    assert valid.any()
-    actual = out.cpu()
-    assert torch.equal(x, before)
-    assert torch.equal(torch.isfinite(actual).sum(dim=1), counts)
-    torch.testing.assert_close(actual[valid], expected.cpu()[valid], rtol=0, atol=0)
-    assert torch.isneginf(actual[~valid]).all()
-    print(f"small-k B={rows} k={top_k} p={top_p}: {int(valid.sum())}/{rows} rows accepted")
-    ops = [("stock", stock), ("bitwalk", candidate)]
+    expected = stock().cpu()
+    ops = [("stock", stock), ("moon24", lambda: moon24(x, k, p))]
+    if rows <= 96:
+        ops.append(("bitwalk", lambda: small_k(x, top_k, top_p)))
     if rows <= 32:
-        striped, flags = cooperative()
+        ops.append(("stripe", lambda: small_k(x, top_k, top_p, True)))
+    accepted = True
+    for name, op in ops[1:]:
+        out, status = op()
+        counts = status[:, 0].cpu()
+        assert ((counts >= 0) & (counts <= (31 if name == "moon24" else top_k))).all()
+        valid = counts > 0
+        assert valid.any()
+        actual = out.cpu()
         assert torch.equal(x, before)
-        assert torch.equal(flags, status)
-        torch.testing.assert_close(striped.cpu(), actual, rtol=0, atol=0)
-        ops.append(("stripe", cooperative))
-    if not valid.all() or (top_k, top_p) != (20, 0.95):
+        assert torch.equal(torch.isfinite(actual).sum(dim=1), counts)
+        torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+        assert torch.isneginf(actual[~valid]).all()
+        print(f"{name} B={rows} k={top_k} p={top_p}: {int(valid.sum())}/{rows} rows accepted")
+        accepted &= bool(valid.all())
+    if not accepted or (top_k, top_p) != (20, 0.95):
         return
 
     # Diagnostic only: exclude retry/dispatch policy and avoid timing assertions on shared CI.

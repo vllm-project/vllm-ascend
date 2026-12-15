@@ -354,9 +354,9 @@ void launch_small_k(uint8_t* input, uint8_t* output, uint8_t* status, uint8_t* s
   small_k_filter<<<blocks, nullptr, stream>>>(input, output, status, rows, k, p);
 }
 
-// Experimental FP32 k=20, p=.95 only. Rank 64-score groups by maximum,
-// inspect eight groups per lane, and publish 24 pairs (including rank 21
-// for cutoff ties). Every discarded group is bounded by the ninth peak.
+// Moon24: 32 lanes process interleaved 256-score stripes. Rank groups
+// of 64 by maximum and inspect eight groups per lane per page. The ninth
+// peak bounds omitted groups; the 24th local score bounds trimmed lists.
 namespace {
 template <int len, int times>
 __aicore__ inline void four(LocalTensor<float> dst, LocalTensor<float> src) {
@@ -365,38 +365,37 @@ __aicore__ inline void four(LocalTensor<float> dst, LocalTensor<float> src) {
           MrgSort4Info(lens, false, 15, times));
   PipeBarrier<PIPE_V>();
 }
-constexpr uint32_t rowBytes = 248320 * sizeof(float);
+constexpr int pageSize = 262144;
+constexpr int chunkSize = 16384;
 constexpr uint32_t scratchBytes = 1792 * sizeof(float);
 
-__aicore__ inline void scanLane(GM_ADDR input, GM_ADDR scratch, int l) {
-  GlobalTensor<float> src, ws;
-  src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(input), n);
-  ws.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scratch), 1792);
-  TPipe pipe;
-  TQue<QuePosition::VECIN, 1> in;
-  TBuf<QuePosition::VECCALC> tmp;
-  pipe.InitBuffer(in, 1, 8192 * 4);
-  pipe.InitBuffer(tmp, 4096 * 4);
-  auto a = tmp.Get<float>();
+__aicore__ inline float scanPage(GlobalTensor<float> src, int base, int size, int l, TQue<QuePosition::VECIN, 1>& in,
+                                 LocalTensor<float> a) {
   auto b = a[1024];
   auto x = a[2048];
   auto ids = a[2560].ReinterpretCast<int32_t>();
   auto peaks = a[3072];
   auto ix = a[3200].ReinterpretCast<int32_t>();
   auto top = a[3328];
-  auto bound = a[3584];
-  // 970 stripes of 256: first ten lanes own 31 stripes, others 30.
-  int ng = l < 10 ? 124 : 120;
+  // GM strides and lengths are bytes. Never read into an adjacent row.
+  int full = size / 8192 + (l < size % 8192 / 256);
+  int tail = l == size % 8192 / 256 ? size % 256 : 0;
+  int start = base + l * 256;
   auto load = in.AllocTensor<float>();
-  DataCopy(load, src[l * 256], DataCopyParams((uint16_t)(ng / 4), 32, 992, 0));
+  if (full)
+    DataCopyPad(load, src[start], DataCopyExtParams(full, 1024, 7936 * 4, 0, 0),
+                DataCopyPadExtParams<float>(false, 0, 0, 0.f));
+  if (tail)
+    DataCopyPad(load[full * 256], src[start + full * 8192], DataCopyExtParams(1, tail * 4, 0, 0, 0),
+                DataCopyPadExtParams<float>(true, 0, (8 - tail % 8) % 8, -__builtin_inff()));
   in.EnQue(load);
-  Duplicate(peaks, -__builtin_inff(), 128);
   CreateVecIndex(ix, int32_t(0), 128);
   PipeBarrier<PIPE_V>();
   auto scores = in.DeQue<float>();
-  Duplicate(scores[ng * 64], -__builtin_inff(), (128 - ng) * 64);
+  int padded = full * 256 + (tail + 7) / 8 * 8;
+  if (padded < 8192) Duplicate(scores[padded], -__builtin_inff(), 8192 - padded);
   PipeBarrier<PIPE_V>();
-  WholeReduceMax(peaks, scores, 64, ng, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+  WholeReduceMax(peaks, scores, 64, 128, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
   PipeBarrier<PIPE_V>();
   Sort32(a, peaks, ix.ReinterpretCast<uint32_t>(), 4);
   PipeBarrier<PIPE_V>();
@@ -406,7 +405,7 @@ __aicore__ inline void scanLane(GM_ADDR input, GM_ADDR scratch, int l) {
   for (int j = 0; j < 8; j++) {
     int g = top.ReinterpretCast<uint32_t>().GetValue(2 * j + 1);
     DataCopy(x[j * 64], scores[g * 64], 64);
-    Adds(ids[j * 64], ix, int32_t(((g / 4 * 32 + l) * 4 + g % 4) * 64), 64);
+    Adds(ids[j * 64], ix, int32_t(base + ((g / 4 * 32 + l) * 4 + g % 4) * 64), 64);
   }
   PipeBarrier<PIPE_V>();
   Sort32(a, x, ids.ReinterpretCast<uint32_t>(), 16);
@@ -417,20 +416,47 @@ __aicore__ inline void scanLane(GM_ADDR input, GM_ADDR scratch, int l) {
   PipeBarrier<PIPE_V>();
   SetFlag<HardEvent::V_S>(0);
   WaitFlag<HardEvent::V_S>(0);
-  // Ninth peak bounds every omitted score. The scratch holds 32 local
-  // 24-pair lists followed by one aligned block per bound.
-  float r = top.GetValue(16);
+  in.FreeTensor(scores);
+  return top.GetValue(16);
+}
+
+__aicore__ inline void scanLane(GM_ADDR input, GM_ADDR scratch, int l, int width) {
+  GlobalTensor<float> src, ws;
+  src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(input), width);
+  ws.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scratch), 1792);
+  TPipe pipe;
+  TQue<QuePosition::VECIN, 1> in;
+  TBuf<QuePosition::VECCALC> tmp;
+  pipe.InitBuffer(in, 1, 8192 * 4);
+  pipe.InitBuffer(tmp, 4096 * 4);
+  auto a = tmp.Get<float>();
+  auto bound = a[3584];
+  auto best = a[3648];
+  // Carry only the best 24 pairs and the maximum omitted peak across pages.
+  float r = -__builtin_inff();
+  for (int base = 0; base < width; base += pageSize) {
+    int size = width - base < pageSize ? width - base : pageSize;
+    float ninth = scanPage(src, base, size, l, in, a);
+    if (ninth > r) r = ninth;
+    if (base) {
+      const uint16_t lens[4] = {24, 24, 0, 0};
+      MrgSort(a[1024], MrgSortSrcList<float>(a, best, a, a), MrgSort4Info(lens, false, 3, 1));
+      PipeBarrier<PIPE_V>();
+    }
+    DataCopy(best, a[base ? 1024 : 0], 48);
+    PipeBarrier<PIPE_V>();
+  }
   Duplicate(bound, r, 8);
   SetFlag<HardEvent::V_MTE3>(0);
   WaitFlag<HardEvent::V_MTE3>(0);
-  DataCopy(ws[l * 48], a, 48);
+  DataCopy(ws[l * 48], best, 48);
   DataCopy(ws[1536 + l * 8], bound, 8);
-  in.FreeTensor(scores);
 }
-__aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR status, int lane, int writers) {
+__aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR status, int lane, int writers, int k,
+                                  float p, int width) {
   GlobalTensor<float> ws, dst;
   ws.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scratch), 1792);
-  dst.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output), n);
+  dst.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output), width);
   TPipe pipe;
   TQue<QuePosition::VECIN, 1> in;
   TBuf<QuePosition::VECCALC> tmp;
@@ -445,7 +471,9 @@ __aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR statu
   auto load = in.AllocTensor<float>();
   DataCopy(load, ws, 1792);
   in.EnQue(load);
-  Duplicate(fill, -__builtin_inff(), 15520);
+  int span = (width + 15) / 16;
+  int capacity = span < chunkSize ? span : chunkSize;
+  Duplicate(fill, -__builtin_inff(), capacity);
   auto data = in.DeQue<float>();
   WholeReduceMax(limits, data[1536], 64, 4, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
   four<24, 8>(a, data);
@@ -458,23 +486,34 @@ __aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR statu
   PipeBarrier<PIPE_V>();
   SetFlag<HardEvent::V_S>(0);
   WaitFlag<HardEvent::V_S>(0);
-  // Require strict separation, including when a discarded peak ties #20.
-  bool ok = true;
-  for (int i = 0; i < 4; i++) ok &= t.GetValue(38) > limits.GetValue(i);
+  // Rank 32 witnesses overflow in the retained union. Expand the entire
+  // kth level; no arbitrary choice of IDs among equal scores is allowed.
+  bool ok = k >= 1 && k < 32 && p > 0.f && p <= 1.f;
+  if (!ok) k = 1;
+  float cutoff = t.GetValue(2 * (k - 1));
+  for (int i = 0; i < 4; i++) ok &= cutoff > limits.GetValue(i);
+  while (ok && k < 32 && t.GetValue(2 * k) == cutoff) ++k;
+  if (k == 32) ok = false;
+  // A discarded lane suffix can only matter with >=24 inclusive winners.
+  if (ok && k >= 24) {
+    for (int l = 0; l < 32; ++l) ok &= cutoff > data.GetValue(l * 48 + 46);
+  }
   float high = t.GetValue(0);
-  for (int i = 0; i < 20; i++) {
+  for (int i = 0; i < k; i++) {
     float v = t.GetValue(i * 2);
-    ok &= v > t.GetValue(i * 2 + 2);
     a.SetValue(i, v - high);
   }
   uint32_t count = 0;
-  if (ok) {
+  if (ok && p == 1.f) {
+    count = k;
+  } else if (ok) {
     SetFlag<HardEvent::S_V>(0);
     WaitFlag<HardEvent::S_V>(0);
-    Exp(b, a, 20);
+    Exp(b, a, k);
     SetFlag<HardEvent::V_S>(0);
     WaitFlag<HardEvent::V_S>(0);
-    count = guardedCount(b, a, 20, .95f);
+    count = guardedCount(b, a, k, p);
+    if (count && count < k && t.GetValue(2 * count - 2) == t.GetValue(2 * count)) count = 0;
   }
   if (!lane) {
     GlobalTensor<uint32_t> code;
@@ -486,49 +525,61 @@ __aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR statu
   }
   // On retry emit an all-masked placeholder, as in the other two paths.
   for (int tileId = lane; tileId < 16; tileId += writers) {
-    if (tileId != lane) {
-      // Finish reading the previous DMA source before reusing it.
-      SetFlag<HardEvent::MTE3_V>(0);
-      WaitFlag<HardEvent::MTE3_V>(0);
-      Duplicate(fill, -__builtin_inff(), 15520);
-      SetFlag<HardEvent::V_S>(0);
-      WaitFlag<HardEvent::V_S>(0);
+    int end = (tileId + 1) * span;
+    if (end > width) end = width;
+    for (int start = tileId * span; start < end; start += chunkSize) {
+      int size = end - start < chunkSize ? end - start : chunkSize;
+      if (start != lane * span) {
+        // Finish reading the previous DMA source before reusing it.
+        SetFlag<HardEvent::MTE3_V>(0);
+        WaitFlag<HardEvent::MTE3_V>(0);
+        Duplicate(fill, -__builtin_inff(), size);
+        SetFlag<HardEvent::V_S>(0);
+        WaitFlag<HardEvent::V_S>(0);
+      }
+      for (int i = 0; i < count; i++) {
+        uint32_t off = t.ReinterpretCast<uint32_t>().GetValue(2 * i + 1) - start;
+        if (off < size) fill.SetValue(off, t.GetValue(i * 2));
+      }
+      SetFlag<HardEvent::S_MTE3>(0);
+      WaitFlag<HardEvent::S_MTE3>(0);
+      DataCopyPad(dst[start], fill, DataCopyExtParams(1, size * 4, 0, 0, 0));
     }
-    for (int i = 0; i < count; i++) {
-      uint32_t off = t.ReinterpretCast<uint32_t>().GetValue(2 * i + 1) - tileId * 15520;
-      if (off < 15520) fill.SetValue(off, t.GetValue(i * 2));
-    }
-    SetFlag<HardEvent::S_MTE3>(0);
-    WaitFlag<HardEvent::S_MTE3>(0);
-    DataCopy(dst[tileId * 15520], fill, 15520);
   }
   in.FreeTensor(data);
 }
 }  // namespace
 
-extern "C" __global__ __aicore__ void moon_scan(GM_ADDR input, GM_ADDR scratch, uint32_t rows) {
+extern "C" __global__ __aicore__ void moon_scan(GM_ADDR input, GM_ADDR scratch, uint32_t rows, uint32_t width) {
+  uint32_t rowBytes = width * sizeof(float);
   for (uint32_t j = GetBlockIdx(); j < 32 * rows; j += GetBlockNum()) {
     uint32_t r = j / 32;
-    scanLane(input + r * rowBytes, scratch + r * scratchBytes, j % 32);
+    scanLane(input + r * rowBytes, scratch + r * scratchBytes, j % 32, width);
   }
 }
 
-extern "C" __global__ __aicore__ void moon_finish(GM_ADDR scratch, GM_ADDR output, GM_ADDR status, uint32_t rows,
-                                                  uint32_t writers) {
+extern "C" __global__ __aicore__ void moon_finish(GM_ADDR scratch, GM_ADDR output, GM_ADDR status, GM_ADDR ks,
+                                                  GM_ADDR ps, uint32_t rows, uint32_t writers, uint32_t width) {
+  uint32_t rowBytes = width * sizeof(float);
+  GlobalTensor<int32_t> k;
+  GlobalTensor<float> p;
+  k.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(ks), rows);
+  p.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(ps), rows);
   for (uint32_t j = GetBlockIdx(); j < writers * rows; j += GetBlockNum()) {
     uint32_t r = j / writers;
-    finishLane(scratch + r * scratchBytes, output + r * rowBytes, status + r * 32, j % writers, writers);
+    finishLane(scratch + r * scratchBytes, output + r * rowBytes, status + r * 32, j % writers, writers, k.GetValue(r),
+               p.GetValue(r), width);
   }
 }
 
-void launch_moon24(uint8_t* input, uint8_t* output, uint8_t* status, uint8_t* scratch, uint32_t rows, uint32_t blocks,
-                   void* stream) {
+void launch_moon24(uint8_t* input, uint8_t* output, uint8_t* status, uint8_t* scratch, uint8_t* ks, uint8_t* ps,
+                   uint32_t rows, uint32_t blocks, void* stream, uint32_t width) {
   // Minimize tiles per writer, then the number of duplicate merges.
   uint32_t capacity = blocks < rows ? 1 : blocks / rows;
   if (capacity > 16) capacity = 16;
   uint32_t tiles = (16 + capacity - 1) / capacity;
   uint32_t writers = (16 + tiles - 1) / tiles;
   uint32_t finishBlocks = blocks < writers * rows ? blocks : writers * rows;
-  moon_scan<<<blocks, nullptr, stream>>>(input, scratch, rows);
-  moon_finish<<<finishBlocks, nullptr, stream>>>(scratch, output, status, rows, writers);
+  moon_scan<<<blocks, nullptr, stream>>>(input, scratch, rows, width);
+  moon_finish<<<finishBlocks, nullptr, stream>>>(scratch, output, status, ks, ps, rows, writers, width);
 }
