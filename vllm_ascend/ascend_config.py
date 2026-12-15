@@ -697,6 +697,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "enable_lora_ep_allgather": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -835,6 +836,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_lora_ep_allgather: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -1075,6 +1077,13 @@ class AscendConfig:
                 "and an SP-capable model family: MoE with expert parallelism or the dense "
                 "Qwen3.5 family). Disabling."
             )
+
+        if self.enable_lora_ep_allgather and vc.lora_config is not None and vc.parallel_config.enable_expert_parallel:
+            parallel = vc.parallel_config
+            if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
+                raise ValueError("enable_lora_ep_allgather requires MoE sequence parallelism off and PCP size 1.")
+            if parallel.expert_placement_strategy != "linear" or self.mix_placement:
+                raise ValueError("enable_lora_ep_allgather requires linear expert placement.")
 
         # quantized_all_reduce_config and FlashComm1/SP are mutually exclusive:
         # SP replaces TP all-reduce with all-gather/reduce-scatter, so the

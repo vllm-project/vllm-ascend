@@ -238,6 +238,13 @@ def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
     assert torch.equal(lora_slots, torch.tensor([0, -1, 0, -1, 1, 1]))
 
 
+def test_allgather_ep_lora_skips_all_remote_routes() -> None:
+    context = SimpleNamespace(use_ep=True, top_k=2, gathered_lora_indices=torch.tensor([1, 0]))
+    experts, slots = _recover_moe_lora_routing_allgather(context, torch.tensor([-1, -1, 0, 1]), torch.full((2, 2), -1))
+    assert experts.tolist() == [0] * 4
+    assert slots.tolist() == [-1] * 4
+
+
 def test_all2all_routing_uses_local_experts_and_exchanged_adapters() -> None:
     context = SimpleNamespace(
         local_num_experts=3,

@@ -251,6 +251,18 @@ def test_is_decode_only_node_false_without_recompute_scheduler(monkeypatch):
     assert afc._is_decode_only_node(vllm_config) is False
 
 
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
+@pytest.mark.parametrize("enabled, expected", [(False, MoECommType.ALLTOALL), (True, MoECommType.ALLGATHER)])
+def test_lora_ep_transport_is_independent_of_graph_mode(monkeypatch, mode, enabled, expected):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, ep_world_size=2)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_lora_ep_allgather=enabled))
+    config = _make_vllm_config(tensor_parallel_size=2, world_size=2)
+    config.lora_config = SimpleNamespace()
+    config.compilation_config.cudagraph_mode = mode
+    config.model_config.enforce_eager = mode == CUDAGraphMode.NONE
+    assert afc.select_moe_comm_method(1, config) == expected
+
+
 def test_select_moe_comm_method_returns_none_for_non_moe(monkeypatch):
     _patch_select_moe_comm_method_deps(
         monkeypatch,

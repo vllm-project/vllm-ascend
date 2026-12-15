@@ -1,3 +1,4 @@
+import pytest
 import vllm
 from vllm.lora.request import LoRARequest
 
@@ -84,13 +85,13 @@ def test_qwen3moe_lora_ep(qwen3moe_lora_files):
         generate_and_test(vllm_model.model, qwen3moe_lora_files, lora_id=1)
 
 
+@pytest.mark.parametrize("allgather", [False, True])
 @wait_until_npu_memory_free()
 @wait_until_npu_memory_free(target_free_percentage=0.7)
-def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files):
+def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files, allgather):
     """Test multiple different LoRA IDs (-1, 1, 2) in a single batch on EP path.
 
-    This exercises the AlltoAll + LoRA routing where different tokens carry
-    different lora_id values, including -1 for no-LoRA.
+    Exercise the default eager AlltoAll path and opt-in AllGather full decode.
     """
     # Per-prompt LoRA assignment: lora_id=1 / -1 / 2 / -1
     prompts = [
@@ -111,7 +112,11 @@ def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files):
         max_model_len=1024,
         enable_lora=True,
         max_loras=4,
-        enforce_eager=True,
+        enforce_eager=not allgather,
+        additional_config={"enable_lora_ep_allgather": allgather},
+        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
+        if allgather
+        else {},
         enable_chunked_prefill=True,
         tensor_parallel_size=2,
         enable_expert_parallel=True,
