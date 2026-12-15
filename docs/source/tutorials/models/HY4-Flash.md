@@ -34,7 +34,7 @@ Download the complete checkpoint to a local directory on each deployment host. I
 
 ### 3.2 Verify Multi-node Communication
 
-Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#verify-multi-node-communication-environment).
+Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#22-communication-verification-on-a2a3).
 
 Prepare the UB endpoint configuration directory used by `ascend_local_comm_res_path`. Set `UB_ENDPOINTS_PATH` to that directory in both role scripts.
 
