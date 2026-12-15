@@ -541,6 +541,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "enable_w4a8_moe_shared_scale": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
@@ -676,6 +677,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_w4a8_moe_shared_scale: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
@@ -808,6 +810,15 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_w4a8_moe_shared_scale:
+            parallel_config = vc.parallel_config
+            if (
+                parallel_config.enable_expert_parallel
+                or parallel_config.tensor_parallel_size != 1
+                or parallel_config.data_parallel_size != 2
+                or parallel_config.prefill_context_parallel_size != 1
+            ):
+                raise ValueError("enable_w4a8_moe_shared_scale requires EP off, TP=1, DP=2, and PCP=1")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

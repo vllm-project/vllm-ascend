@@ -608,6 +608,7 @@ class TestAscendConfig(TestBase):
         ascend_config = init_ascend_config(test_vllm_config)
         self.assertFalse(ascend_config.multistream_overlap_shared_expert)
         self.assertFalse(ascend_config.enable_kv_nz)
+        self.assertFalse(ascend_config.enable_w4a8_moe_shared_scale)
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
@@ -619,6 +620,31 @@ class TestAscendConfig(TestBase):
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
         self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_w4a8_moe_shared_scale_accepts_ep_off_dp2(self, mock_fix_incompatible_config):
+        vllm_config = VllmConfig()
+        vllm_config.parallel_config.data_parallel_size = 2
+        vllm_config.additional_config = {"enable_w4a8_moe_shared_scale": True}
+        self.assertTrue(init_ascend_config(vllm_config).enable_w4a8_moe_shared_scale)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_w4a8_moe_shared_scale_rejects_unsupported_parallelism(self, mock_fix_incompatible_config):
+        for field, unsupported in (
+            ("enable_expert_parallel", True),
+            ("tensor_parallel_size", 2),
+            ("data_parallel_size", 1),
+            ("prefill_context_parallel_size", 2),
+        ):
+            with self.subTest(field=field):
+                vllm_config = VllmConfig()
+                vllm_config.parallel_config.data_parallel_size = 2
+                setattr(vllm_config.parallel_config, field, unsupported)
+                vllm_config.additional_config = {"enable_w4a8_moe_shared_scale": True}
+                with self.assertRaisesRegex(ValueError, "requires EP off, TP=1, DP=2, and PCP=1"):
+                    init_ascend_config(vllm_config)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

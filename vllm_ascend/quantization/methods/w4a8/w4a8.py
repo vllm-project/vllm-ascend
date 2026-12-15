@@ -21,10 +21,11 @@ import numpy as np
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_dp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -48,6 +49,7 @@ _INT4_VALUES_PER_BYTE = 2
 _INT4_VALUES_PER_INT32 = 8
 _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
+_DYNAMIC_QUANT_PADDING_LANES = 32
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -513,9 +515,18 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
         if not super().supports_fused_activation(activation):
             return False
-        if MoEActivation(activation) == MoEActivation.SITU:
+        activation = MoEActivation(activation)
+        if activation == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
-        return True
+        return not self._uses_shared_activation_scale(activation)
+
+    @staticmethod
+    def _uses_shared_activation_scale(activation: MoEActivation) -> bool:
+        return (
+            activation == MoEActivation.SILU
+            and get_ascend_config().enable_w4a8_moe_shared_scale
+            and _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER
+        )
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
@@ -585,7 +596,23 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return hidden_states
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
-        return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+        if not self._uses_shared_activation_scale(mlp_compute_input.activation) or hidden_states.shape[0] == 0:
+            return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+
+        # The EP-off ALLGATHER dispatcher routes the same rows on both DP ranks.
+        # Match the flattened token/expert assignments even if the two permutations differ.
+        row_indices = mlp_compute_input.expanded_row_idx
+        assert row_indices is not None
+        row_indices = row_indices.reshape(-1, 1).to(torch.int64)
+        local_max = hidden_states.abs().amax(dim=-1, keepdim=True)
+        in_router_order = torch.zeros_like(local_max).scatter(0, row_indices, local_max)
+        shard_maxima = get_dp_group().all_gather(in_router_order, dim=-1)
+        full_max = shard_maxima.amax(dim=-1, keepdim=True).gather(0, row_indices)
+
+        # Aligned padding supplies the full-row maximum to the native INT8 quantizer.
+        quant_input = torch.cat((hidden_states, full_max.expand(-1, _DYNAMIC_QUANT_PADDING_LANES)), dim=-1)
+        quantized, scale = torch_npu.npu_dynamic_quant(quant_input, dst_type=torch.int8)
+        return quantized[:, : hidden_states.shape[-1]].contiguous(), scale
 
     def apply_gmm2(self, mlp_compute_input: MoEMlpComputeInput, hidden_states, act_out_scale):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)

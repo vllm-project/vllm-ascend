@@ -4,10 +4,13 @@ from unittest.mock import Mock, patch
 
 import regex as re
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.quantization.methods.w4a8 import w4a8
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
     AscendW4A8DynamicLinearMethod,
@@ -33,6 +36,58 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         )
         get_current_vllm_config.return_value = mock_vllm_config
         self.quant_method = AscendW4A8DynamicFusedMoEMethod()
+
+    def test_shared_scale_matches_unsharded_activation_with_different_routing_orders(self):
+        def dynamic_quant(hidden_states, dst_type):
+            scale = hidden_states.abs().amax(dim=-1, keepdim=True) / 127
+            quantized = (hidden_states / scale.clamp_min(torch.finfo(hidden_states.dtype).tiny)).round()
+            return quantized.clamp(-127, 127).to(dst_type), scale.squeeze(-1)
+
+        left = torch.tensor([[0.0, 0.0], [2.0, 4.0], [1.0, -3.0], [0.0, 0.0]])
+        right = torch.tensor([[-8.0, 9.0], [2.0, 8.0], [20.0, 0.0], [0.0, 0.0]])
+        reference, reference_scale = dynamic_quant(torch.cat((left, right), dim=-1), torch.int8)
+
+        for rank, order in enumerate((torch.tensor([2, 0, 3, 1]), torch.tensor([1, 3, 2, 0]))):
+            with self.subTest(rank=rank):
+                local, peer = (left, right) if rank == 0 else (right, left)
+                group = Mock()
+                local_max = local.abs().amax(dim=-1, keepdim=True)
+                peer_max = peer.abs().amax(dim=-1, keepdim=True)
+                group.all_gather.return_value = torch.cat((local_max, peer_max), dim=-1)
+                inputs = SimpleNamespace(activation=MoEActivation.SILU, expanded_row_idx=order)
+                with (
+                    patch.object(
+                        w4a8, "get_ascend_config", return_value=SimpleNamespace(enable_w4a8_moe_shared_scale=True)
+                    ),
+                    patch.object(w4a8, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+                    patch.object(w4a8, "get_dp_group", return_value=group),
+                    patch.object(w4a8.torch_npu, "npu_dynamic_quant", side_effect=dynamic_quant),
+                ):
+                    self.assertFalse(self.quant_method.supports_fused_activation(MoEActivation.SILU))
+                    quantized, scale = self.quant_method.apply_act_quant(inputs, local[order])
+                torch.testing.assert_close(group.all_gather.call_args.args[0], local_max)
+                self.assertEqual(group.all_gather.call_args.kwargs, {"dim": -1})
+                torch.testing.assert_close(quantized, reference.chunk(2, dim=-1)[rank][order])
+                torch.testing.assert_close(scale, reference_scale[order])
+                self.assertTrue(quantized.is_contiguous())
+
+    def test_shared_scale_skips_collective_when_disabled_or_empty(self):
+        for enabled, rows in ((False, 2), (True, 0)):
+            with (
+                self.subTest(enabled=enabled, rows=rows),
+                patch.object(
+                    w4a8, "get_ascend_config", return_value=SimpleNamespace(enable_w4a8_moe_shared_scale=enabled)
+                ),
+                patch.object(w4a8, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+                patch.object(w4a8, "get_dp_group") as get_group,
+                patch.object(w4a8.torch_npu, "npu_dynamic_quant") as quant,
+            ):
+                hidden_states = torch.zeros(rows, 2)
+                inputs = SimpleNamespace(activation=MoEActivation.SILU)
+                self.assertEqual(self.quant_method.supports_fused_activation(MoEActivation.SILU), not enabled)
+                self.assertIs(self.quant_method.apply_act_quant(inputs, hidden_states), quant.return_value)
+                quant.assert_called_once_with(hidden_states, dst_type=torch.int8)
+                get_group.assert_not_called()
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
