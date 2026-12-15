@@ -372,18 +372,17 @@ def _split_head_first_conv_output(
     if output.ndim != 3 or output.shape[0] != total_heads:
         raise ValueError(f"Expected convolution output [{total_heads}, T, D], got {tuple(output.shape)}")
 
-    # ``torch.split`` lowers to three Slice kernels on NPU.  These outputs
-    # only alias contiguous head ranges, so expose them as storage views.
-    stride = output.stride()
-    base_offset = output.storage_offset()
+    # Share the layout view, while keeping head slices free of NPU Slice kernels.
+    sequence_major = output.transpose(0, 1).unsqueeze(0)
+    stride = sequence_major.stride()
+    base_offset = sequence_major.storage_offset()
 
     def head_view(start: int, count: int) -> torch.Tensor:
-        part = output.as_strided(
-            (count, output.shape[1], output.shape[2]),
+        return sequence_major.as_strided(
+            (1, sequence_major.shape[1], count, sequence_major.shape[3]),
             stride,
-            base_offset + start * stride[0],
+            base_offset + start * stride[2],
         )
-        return part.transpose(0, 1).unsqueeze(0)
 
     return (
         head_view(0, num_k_heads),
