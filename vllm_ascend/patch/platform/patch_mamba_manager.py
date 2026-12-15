@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import KVCacheBlock, MambaManager
 
 from vllm_ascend.utils import vllm_version_is
@@ -74,6 +75,7 @@ class AscendMambaManager(MambaManager):
             if num_local_computed_tokens is not None
             else len(new_computed_blocks) * self.block_size
         )
+        is_release = vllm_version_is("0.34.0")
         num_new_blocks = (
             super().get_num_blocks_to_allocate(
                 request_id,
@@ -85,7 +87,7 @@ class AscendMambaManager(MambaManager):
                 apply_admission_cap=apply_admission_cap,
                 prefill_end=prefill_end,
             )
-            if vllm_version_is("0.34.0")
+            if is_release
             else _original_get_num_blocks_to_allocate(
                 self,
                 request_id,
@@ -100,20 +102,18 @@ class AscendMambaManager(MambaManager):
                 retention_interval=retention_interval,
             )
         )
-        # When external KV cache is loaded synchronously with new
-        # tokens, allocate_new_computed_blocks() allocates one
-        # extra block to hold the external cache content. Account
-        # for it here so the free-capacity check is accurate.
-        # (External tokens exist when total_computed_tokens exceeds
-        # what local prefix-cache hits cover; sync loading when
-        # num_tokens_main_model exceeds total_computed_tokens.)
         # vLLM #70743 includes the transferred state in new prefix-cache admissions.
-        if not vllm_version_is("0.34.0") and self.prefix_caching and not self.req_to_blocks[request_id]:
+        if not is_release and self.prefix_caching and not self.req_to_blocks[request_id]:
             return num_new_blocks
         has_external_tokens = total_computed_tokens > local_hit_tokens
         has_new_scheduled_tokens = num_tokens_main_model > total_computed_tokens
         if has_external_tokens and has_new_scheduled_tokens:
-            # one more block for external computed tokens
+            if is_release and self.mamba_cache_mode == "align" and not self.req_to_blocks[request_id]:
+                # A state block loaded beyond the local hits can hold the continuation until its boundary.
+                state_blocks = cdiv(total_computed_tokens, self.block_size)
+                target_blocks = cdiv(num_tokens_main_model, self.block_size)
+                if state_blocks > len(new_computed_blocks) and target_blocks == state_blocks:
+                    return num_new_blocks
             num_new_blocks += 1
         return num_new_blocks
 
