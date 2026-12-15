@@ -34,12 +34,17 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
             tensor_parallel_size=1,
             data_parallel_size=2,
             prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
         )
         parallel.update(parallel_overrides)
         mock_vllm_config = Mock()
         mock_vllm_config.quant_config = Mock(quant_description={"group_size": 0})
         mock_vllm_config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
-        mock_vllm_config.parallel_config = SimpleNamespace(**parallel)
+        tp_pcp = parallel["tensor_parallel_size"] * parallel["prefill_context_parallel_size"]
+        mock_vllm_config.parallel_config = SimpleNamespace(
+            **parallel, world_size=tp_pcp * parallel["pipeline_parallel_size"]
+        )
+        group = SimpleNamespace(world_size=tp_pcp * parallel["data_parallel_size"])
         mock_vllm_config.additional_config = {}
         mock_vllm_config.scheduler_config = Mock(
             max_num_batched_tokens=2048, max_model_len=2048, enable_chunked_prefill=False
@@ -47,6 +52,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         with (
             patch.object(w4a8, "get_current_vllm_config", return_value=mock_vllm_config),
             patch.object(w4a8, "get_tensor_model_parallel_world_size", return_value=parallel["tensor_parallel_size"]),
+            patch.object(w4a8, "get_ep_group", return_value=group),
             patch.object(w4a8, "get_mc2_group"),
             patch("torch.distributed.get_rank", return_value=0),
         ):
@@ -104,6 +110,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         for overrides, comm_type, rows, uses_fused in (
             ({"enable_expert_parallel": True}, MoECommType.ALLGATHER, 2, True),
             ({"data_parallel_size": 1}, MoECommType.ALLGATHER, 2, True),
+            ({"data_parallel_size": 1, "pipeline_parallel_size": 2}, MoECommType.ALLGATHER, 2, True),
             ({}, MoECommType.ALLTOALL, 2, True),
             ({}, MoECommType.ALLGATHER, 0, False),
         ):

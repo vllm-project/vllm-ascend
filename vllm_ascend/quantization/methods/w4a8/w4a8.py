@@ -143,15 +143,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         self.quant_method = vllm_config.quant_config.get_name()
         parallel_config = vllm_config.parallel_config
         self.tp_size = 1 if parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
-        # With EP off, vLLM folds DP and PCP into the routed experts' TP dimension.
-        self._has_sharded_experts = not parallel_config.enable_expert_parallel and (
-            self.tp_size > 1
-            or parallel_config.data_parallel_size > 1
-            or parallel_config.prefill_context_parallel_size > 1
-        )
         self.use_expert_weight_list = parallel_config.enable_eplb is True
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+
+        # With EP off, the EP group spans the expert TP shards (TP x DP x PCP) within one pipeline stage.
+        self._has_sharded_experts = not parallel_config.enable_expert_parallel and get_ep_group().world_size > 1
 
         try:
             device_group = get_mc2_group().device_group
