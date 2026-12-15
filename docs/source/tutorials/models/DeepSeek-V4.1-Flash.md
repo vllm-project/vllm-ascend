@@ -59,8 +59,8 @@ The following table summarizes the hardware-specific configurations.
 
 The A2 configurations in this guide also use W4A8 weights and model runner
 V2. The PD configuration uses Mooncake KV transfer, DP2/TP1/PCP4 on the
-Prefill node, and DP8/TP1 on the Decode node, with SWA bounded replay and
-MegaMoE on Prefill, DSpark speculative decoding, and `FULL_DECODE_ONLY` ACL
+Prefill node, and DP8/TP1 on the Decode node, with SWA bounded replay on
+Prefill, DSpark speculative decoding, and `FULL_DECODE_ONLY` ACL
 Graph on Decode. The two-node colocated configuration uses DP2/TP8/EP16.
 
 ## 3 Prerequisites
@@ -1494,7 +1494,6 @@ that includes that change to get the optimization with the same serving flags.
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "enable_fused_mc2":2,
             "enable_flashcomm1":false,
             "enable_shared_expert_dp":true
         }' \
@@ -1655,7 +1654,7 @@ that includes that change to get the optimization with the same serving flags.
       node-level chunk size comparable to a four-rank layout and is the
       validated value for the A2 1M-context configuration. Lowering it to
       `2048` roughly halves Prefill throughput. Raising it above `4096`
-      increases Prefill activation and MegaMoE workspace pressure at 1M
+      increases Prefill activation and workspace pressure at 1M
       context and has not been validated.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode
       engine up to 36,000 seconds to finish startup, including weight loading
@@ -1672,7 +1671,7 @@ that includes that change to get the optimization with the same serving flags.
       fix the KV cache budget. A 1M-token request needs about 4.49 GiB per
       device, so the fixed budget keeps 1M support with about 1.5% headroom.
       Without the explicit budget, `0.97` utilization leaves too little free
-      HBM for the eager dummy batch and the MegaMoE symmetric buffer, and
+      HBM for the eager dummy batch, and
       idle DP ranks can fail during dummy-batch execution.
     - The Decode role uses `--kv-cache-memory-bytes 4600000000` (about
       4.28 GiB) for the same reason. On A2 with DP8/TP1 a device holds about
@@ -1692,13 +1691,13 @@ that includes that change to get the optimization with the same serving flags.
       and sets `--no-swa-bounded-replay` because its
       `recompute_scheduler_enable` path cannot perform bounded replay.
     - Both roles set `enable_flashcomm1` to `false`; on Prefill this is required
-      for compatibility with SWA bounded replay. Prefill sets
-      `enable_fused_mc2: 2`, which selects CANN MegaMoE on A2, and
-      `enable_shared_expert_dp: true`. A2 does not support
-      `enable_fused_mc2: 3` (MegaMoE with shared-expert fusion); it fails at
-      startup. Mode `1` selects the legacy dispatch/FFN-combine path and does
-      not enable MegaMoE. Decode does not enable fused MC2 and uses
-      `multistream_overlap_shared_expert` instead.
+      for compatibility with SWA bounded replay. `enable_fused_mc2` keeps its
+      default value `0` on both roles, so the fused MC2 path is disabled.
+      Prefill sets `enable_shared_expert_dp: true`. Mode `2` selects CANN
+      MegaMoE and mode `3` adds shared-expert fusion; mode `1` selects the
+      legacy dispatch/FFN-combine path. None of these modes is enabled in
+      this configuration.
+      Decode uses `multistream_overlap_shared_expert` instead.
     - Both roles use `MooncakeConnectorV2` with
       `"pull_transfer_mode": "batch"`. The default `request` mode can trigger
       `507001` on idle DP-rank dummy-batch graph replay; batch mode was used
@@ -2539,7 +2538,7 @@ Select the tab for the target hardware.
     `AscendStoreConnector` for Memcache access. Both roles use the
     non-layerwise pool path.
 
-    This recipe uses Prefill DP2/PCP4/TP1 with MegaMoE, Decode DP8/TP1, and
+    This recipe uses Prefill DP2/PCP4/TP1, Decode DP8/TP1, and
     the same W4A8 checkpoint and scheduling parameters as the A2 1P1D
     deployment.
 
@@ -2698,7 +2697,6 @@ Select the tab for the target hardware.
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "enable_fused_mc2":2,
             "enable_flashcomm1":false,
             "enable_shared_expert_dp":true
         }' \
@@ -3253,7 +3251,7 @@ For A2 PD deployment, keep Prefill DP2/TP1/PCP4 with
 `--kv-cache-memory-bytes`, and Decode DP8/TP1 with its KV budget fixed,
 until an alternative configuration has been validated. On A2,
 `--max-num-batched-tokens` is a per-DP-rank budget; raising it above `4096`
-increases Prefill activation and MegaMoE workspace pressure at 1M context and
+increases Prefill activation and workspace pressure at 1M context and
 is not validated. For the A2 two-node colocated deployment,
 keep `--gpu-memory-utilization` at `0.9`: each 64GB device already reports
 about 61.4 GiB of HBM in use at that setting, so higher values leave no
