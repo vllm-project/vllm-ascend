@@ -42,45 +42,40 @@ def _worker(monkeypatch, recover):
         offset += views[-1][0].nbytes
     w = module.MooncakeBaseConnectorWorker.__new__(module.MooncakeBaseConnectorWorker)
     w.__dict__.update(
-        kv_cache_config=NS(num_blocks=num_blocks, kv_cache_tensors=[NS(size=backing.numel(), layers=["gdn"])]),
-        vllm_config=NS(parallel_config=NS(cp_kv_cache_interleave_size=1)),
+        kv_cache_config=NS(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[NS(size=backing.numel(), layers=["gdn"])],
+            kv_cache_groups=[NS(layer_names=["gdn"], kv_cache_spec=descriptor)],
+        ),
+        vllm_config=NS(parallel_config=NS(cp_kv_cache_interleave_size=1), cache_config=NS(use_replayssm=recover)),
         ascend_config=NS(kvpp_config=NS(size=1)),
         tp_rank=0,
         tp_size=2,
         pcp_rank=0,
         pcp_size=1,
-        layer_name_to_group_index={"gdn": 0},
-        layer_name_to_spec_index={"gdn": 0},
-        kv_cache_specs=[descriptor],
+        dcp_size=1,
         engine_id="on" if recover else "off",
         te_rpc_port=1,
         block_size=descriptor.block_size,
         side_channel_host="127.0.0.1",
         handshake_port=2,
     )
-    monkeypatch.setattr(w, "_build_kv_cache_spec_mappings", MagicMock())
     monkeypatch.setattr(module.global_te, "register_buffer", MagicMock())
     w.register_kv_caches({"gdn": views})
-    return w, views, descriptor
+    assert len(descriptor.shapes) == len(w.kv_caches["gdn"]) == (3 if recover else 2)
+    assert w.kv_cache_specs[0].shapes == descriptor.shapes[:2]
+    return w, views
 
 
 @pytest.mark.parametrize("sender_recover,receiver_recover", [(False, True), (True, False)])
 def test_off_and_recovery_share_two_state_wire_and_replay_stays_local(monkeypatch, sender_recover, receiver_recover):
-    a, av, a_spec = _worker(monkeypatch, sender_recover)
-    b, bv, _ = _worker(monkeypatch, receiver_recover)
+    a, av = _worker(monkeypatch, sender_recover)
+    b, bv = _worker(monkeypatch, receiver_recover)
     assert len(a.transfer_metadata.kv_caches_base_addr[0]) == len(b.transfer_metadata.kv_caches_base_addr[0]) == 2
     am, bm = a.transfer_metadata, b.transfer_metadata
-    wire_a = NS(
-        tp_rank=0,
-        tp_size=2,
-        pcp_rank=0,
-        pcp_size=1,
-        layer_names=am.layer_names,
-        kv_caches_base_addr=am.kv_caches_base_addr,
-        block_shapes=am.block_shapes,
-        block_strides=am.block_strides,
-        block_lens=am.block_lens,
-    )
+    # Mirror the Push worker's bindings to its registered transfer metadata.
+    for name in ("layer_names", "kv_caches_base_addr", "block_shapes", "block_strides", "block_lens"):
+        setattr(a, name, getattr(am, name))
     remote_b = NS(
         metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: bm})},
         block_shapes=bm.block_shapes,
@@ -90,8 +85,8 @@ def test_off_and_recovery_share_two_state_wire_and_replay_stays_local(monkeypatc
     src: list[int] = []
     dst: list[int] = []
     sizes: list[int] = []
-    module.MooncakeTransferAddressMixin._append_mamba_transfer_addresses(
-        wire_a, a_spec, 0, 0, 2, {(0, 0): [("push", [1], [2])]}, remote_b, src, dst, sizes
+    a._append_mamba_transfer_addresses(
+        a.kv_cache_specs[0], 0, 0, 2, {(0, 0): [("push", [1], [2])]}, remote_b, src, dst, sizes
     )
     # Only the convolution and checkpoint pages belong on the wire.
     assert src == [view[1].data_ptr() for view in av[:2]]
@@ -102,8 +97,11 @@ def test_off_and_recovery_share_two_state_wire_and_replay_stays_local(monkeypatc
 def test_persistent_mamba_transfer_spec_preserves_ple_and_rejects_invalid_replay():
     recover = _spec(True)
     ple = MambaSpec(block_size=1024, shapes=((16, 32),), dtypes=(torch.bfloat16,), tp_replicated=True)
-    assert module._persistent_mamba_transfer_spec(ple) is ple
+    config = NS(cache_config=NS(use_replayssm=False))
+    assert module._persistent_mamba_transfer_spec(recover, config) is recover
+    config.cache_config.use_replayssm = True
+    assert module._persistent_mamba_transfer_spec(ple, config) is ple
     with pytest.raises(ValueError, match="FP32 third state"):
         module._persistent_mamba_transfer_spec(
-            replace(recover, dtypes=(torch.bfloat16, torch.bfloat16, torch.bfloat16))
+            replace(recover, dtypes=(torch.bfloat16, torch.bfloat16, torch.bfloat16)), config
         )

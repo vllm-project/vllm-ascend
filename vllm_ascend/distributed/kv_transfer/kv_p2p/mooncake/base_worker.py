@@ -107,17 +107,15 @@ def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tenso
     return rope.storage_offset() - nope.storage_offset() == nope_block_elems
 
 
-def _persistent_mamba_transfer_spec(spec: MambaSpec) -> MambaSpec:
-    """Publish GDN conv/checkpoint only; speculative replay is decoder-local.
-
-    Keep the runner's original three-view descriptor and backing untouched.
-    Both registration and address validation must use the same wire schema.
-    """
-    if spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN and len(spec.shapes) == 3:
-        if len(spec.dtypes) != 3 or spec.dtypes[2] != torch.float32:
-            raise ValueError("RecoverSSM replay transfer descriptor must have an FP32 third state")
-        return replace(spec, shapes=spec.shapes[:2], dtypes=spec.dtypes[:2])
-    return spec
+def _persistent_mamba_transfer_spec(spec: MambaSpec, config: VllmConfig) -> MambaSpec:
+    """Only GDN RecoverSSM keeps a decoder-local replay after conv and checkpoint."""
+    if spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN or len(spec.shapes) != 3:
+        return spec
+    if not config.cache_config.use_replayssm:
+        return spec
+    if len(spec.dtypes) != len(spec.shapes) or spec.dtypes[-1] != torch.float32:
+        raise ValueError("RecoverSSM replay transfer descriptor must have an FP32 third state")
+    return replace(spec, shapes=spec.shapes[:-1], dtypes=spec.dtypes[:-1])
 
 
 class MooncakeTransferAddressMixin:
@@ -147,7 +145,6 @@ class MooncakeTransferAddressMixin:
         length_list: list[int],
     ) -> None:
         """Append a replicated Mamba state or one producer PCP/TP head shard."""
-        spec = _persistent_mamba_transfer_spec(spec)
         tp_replicated = getattr(spec, "tp_replicated", False)
         remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         local_rank = self.tp_rank * self.pcp_size + self.pcp_rank
@@ -609,6 +606,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         # Like NIXL, only independently allocated caches enter transfer metadata.
         # Validate the runner's extra shared bindings before registering memory.
         self._validate_kv_sharing_layers(kv_caches)
+        # Push and Pull must use the same descriptors as the published addresses.
+        # Keep the runner's full cache views and physical registration intact.
+        transfer_specs = self.kv_cache_specs.copy()
         self.kvpp_layer_owners = (
             map_kvpp_layers_to_owners(self.vllm_config, kv_caches.keys())
             if self.ascend_config.kvpp_config.size > 1
@@ -663,8 +663,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
                 if isinstance(spec, MambaSpec):
-                    wire_spec = _persistent_mamba_transfer_spec(spec)
-                    caches = caches[: len(wire_spec.shapes)]
+                    wire_spec = _persistent_mamba_transfer_spec(spec, self.vllm_config)
+                    if len(wire_spec.shapes) != len(spec.shapes):
+                        conv, checkpoint, _replay = caches
+                        caches = (conv, checkpoint)
+                        transfer_specs[spec_index] = wire_spec
                 # KVPP and layerwise reuse can store indexer K and scales in
                 # separate buffers on the peer. Always advertise per-component
                 # indexer addresses even when packed into one local page.
@@ -749,6 +752,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
         )
+        self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata
         self.xfer_handshake_metadata = transfer_metadata
 

@@ -383,9 +383,6 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
         speculative_config=NS(draft_model_config=draft_model, target_model_config=target_model),
         quant_config=None,
     )
-    monkeypatch.setattr(qwen4_mtp, "_align_draft_rope_with_target", lambda _: None)
-    monkeypatch.setattr(qwen4_mtp, "_align_qwen4_exp_mtp_position_cache", lambda _: None)
-    monkeypatch.setattr(qwen4_mtp, "_remap_modelslim_mtp_layer_ids", lambda *_: None)
     monkeypatch.setattr(
         qwen4_mtp,
         "_upstream_make_draft_vllm_config",
