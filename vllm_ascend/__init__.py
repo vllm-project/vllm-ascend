@@ -67,6 +67,9 @@ def _ensure_global_patch():
 
     adapt_patch(is_global_patch=True)
     _GLOBAL_PATCH_APPLIED = True
+    from vllm_ascend.core.bytelevel import install as install_bytelevel
+
+    install_bytelevel()
 
 
 def register():
