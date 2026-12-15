@@ -96,7 +96,6 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
         root = Path(vllm_config.model_config.model)
         index = json.loads((root / "model.safetensors.index.json").read_bytes())["weight_map"]
         self.required_keys = {k for k in index if k.startswith("model.llm.")}
-        torch.npu.matmul.allow_hf32 = False
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_input_ids(input_ids)
