@@ -54,8 +54,28 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, ring_state_update_skipped
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+
+_SLOT_MAPPING_ROW_CACHE_SIZE = 32
+
+
+class _IdleDPAttnMetadata(ModelSpecificAttnMetadata):
+    """Add the idle DP marker for builders that consume it."""
+
+    def __init__(self, base: ModelSpecificAttnMetadata | None):
+        self.base = base
+
+    def get_extra_common_attn_kwargs(self, cache_group_idx: int, num_reqs: int) -> dict[str, Any]:
+        if self.base is not None:
+            return self.base.get_extra_common_attn_kwargs(cache_group_idx, num_reqs)
+        return {}
+
+    def get_extra_attn_kwargs(self, attn_metadata_builder: Any, num_reqs: int) -> dict[str, Any]:
+        kwargs = self.base.get_extra_attn_kwargs(attn_metadata_builder, num_reqs) if self.base is not None else {}
+        if getattr(attn_metadata_builder, "supports_idle_dp_metadata", False):
+            return {**kwargs, "is_runtime_idle_dp": True}
+        return kwargs
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
@@ -86,7 +106,9 @@ class AscendModelState(DefaultModelState):
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
+    is_runtime_idle_dp_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
+    _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
     attn_metadata: dict[str, Any]
@@ -100,6 +122,24 @@ class AscendModelState(DefaultModelState):
         """Join auxiliary metadata work even if input preparation failed."""
         if self.device_metadata is not None:
             self.device_metadata.finish()
+
+    # TODO(vllm-project/vllm#74277): Remove local slot-mapping row caching
+    # (_SLOT_MAPPING_ROW_CACHE_SIZE / _slot_mapping_rows / _get_slot_mapping_rows)
+    # and inherit DefaultModelState._get_slot_mapping_rows once the upstream vLLM PR is merged.
+    def _get_slot_mapping_rows(self, slot_mappings: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        cache = self._slot_mapping_rows
+        if cache is None:
+            cache = {}
+            self._slot_mapping_rows = cache
+        slot_id = id(slot_mappings)
+        entry = cache.get(slot_id)
+        if entry is not None and entry[0] is slot_mappings:
+            return entry[1]
+        if len(cache) >= _SLOT_MAPPING_ROW_CACHE_SIZE:
+            cache.pop(next(iter(cache)))
+        rows = tuple(slot_mappings[i] for i in range(slot_mappings.shape[0]))
+        cache[slot_id] = (slot_mappings, rows)
+        return rows
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
@@ -362,6 +402,9 @@ class AscendModelState(DefaultModelState):
             slot_mapping=slot_mapping,
             is_padding=outer.is_padding,
         ):
+            # Carry the MoE layer cursor into the new replay context.
+            inner = get_forward_context()
+            inner.moe_layer_index = outer.moe_layer_index
             yield
 
     def remove_request(self, req_id: str) -> None:
@@ -377,7 +420,7 @@ class AscendModelState(DefaultModelState):
         kv_cache_config = getattr(self, "kv_cache_config", None)
         if layer_name is None or kv_cache_config is None:
             return {}
-        if self.kvpp_is_dummy_run or ring_state_update_skipped():
+        if getattr(input_batch, "is_dummy", False) or self.kvpp_is_dummy_run:
             return {}
         group_id = next(
             (
@@ -499,9 +542,16 @@ class AscendModelState(DefaultModelState):
             return prepare_engram_graph_inputs(num_tokens)
         return {}
 
+    def with_idle_dp_attn_metadata(
+        self, metadata: ModelSpecificAttnMetadata | None = None
+    ) -> ModelSpecificAttnMetadata | None:
+        if getattr(self, "is_runtime_idle_dp_run", False):
+            return _IdleDPAttnMetadata(metadata)
+        return metadata
+
     def _check_finegrained_tp_idle_graph_step(self, cudagraph_mode: CUDAGraphMode) -> None:
         if (
-            ring_state_update_skipped()
+            getattr(self, "is_runtime_idle_dp_run", False)
             and cudagraph_mode == CUDAGraphMode.NONE
             and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
         ):
@@ -672,7 +722,7 @@ class AscendModelState(DefaultModelState):
             if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
             else None
         )
-        # attn_metadata is needed when update_full_graph_params, but no way can get it now.
+        # attn_metadata is needed when for UpdatableGraph task resolution, but no way can get it now.
         # Temporarily store it in model_state.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
@@ -683,6 +733,14 @@ class AscendModelState(DefaultModelState):
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
+        slot_mapping_rows = (
+            self._get_slot_mapping_rows(slot_mappings)
+            if cudagraph_mode == CUDAGraphMode.FULL
+            and not for_capture
+            and pcp_context is None
+            and isinstance(slot_mappings, torch.Tensor)
+            else None
+        )
         self.attn_metadata = build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -698,6 +756,7 @@ class AscendModelState(DefaultModelState):
             max_seq_len=self.max_model_len,
             block_tables=block_tables,
             slot_mappings=slot_mappings,
+            slot_mapping_rows=slot_mapping_rows,
             kv_cache_config=kv_cache_config,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
@@ -709,7 +768,7 @@ class AscendModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             # Same wiring as model_runner_v1
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
-            model_specific_attn_metadata=model_specific_attn_metadata,
+            model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_attn_metadata),
             req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,
             token_to_req=offload_token_to_req.gpu[:num_input_tokens] if offload_token_to_req is not None else None,
             offload_dummy=getattr(input_batch, "is_dummy", False),

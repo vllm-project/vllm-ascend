@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Real-Scheduler regression for the V2 Mooncake pull connector with speculative decoding.
 
-Mirrors tests/ut/kv_offload/test_hybrid_prefix_truncation.py: the producer
+Mirrors tests/ut/distributed/kv_transfer/kv_p2p/test_hybrid_prefix_truncation.py: the producer
 scheduler truncates the last prompt token before the local prefix-cache
 lookup. Building the real Scheduler mutates process-global state (KVCacheSpec
 registry, prefix-cache hash seed); the autouse fixture below restores it.
@@ -28,7 +28,11 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    assert_scheduler_empty,
+    create_model_runner_output,
+    create_vllm_config,
+)
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,

@@ -62,7 +62,7 @@ def supports_deepgemm_mega_mhc() -> bool:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return False
     properties = torch.npu.get_device_properties(torch.npu.current_device())
-    return getattr(properties, "cube_core_num", None) == 32 and _get_deepgemm() is not None
+    return getattr(properties, "cube_core_num", None) in (32, 36) and _get_deepgemm() is not None
 
 
 def load_deepgemm() -> ModuleType:

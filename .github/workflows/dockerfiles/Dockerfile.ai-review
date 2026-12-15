@@ -62,4 +62,17 @@ ARG DIFFT_VERSION=0.72.0
 RUN curl -fsSL "https://github.com/Wilfred/difftastic/releases/download/${DIFFT_VERSION}/difft-${DIFFT_VERSION}-$(uname -m)-unknown-linux-gnu.tar.gz" \
       | tar -xz -C /usr/local/bin difft
 
+# Serena MCP + Pyright power semantic Python symbol/reference search for Reviewers.
+ARG UV_VERSION=0.13.13
+ARG SERENA_VERSION=2.1.0
+ARG PYRIGHT_VERSION=1.1.403
+ENV UV_TOOL_BIN_DIR=/usr/local/bin \
+    UV_TOOL_DIR=/opt/uv/tools \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python
+RUN python3 -m pip install --no-cache-dir "uv==${UV_VERSION}" && \
+    uv tool install --no-cache -p 3.13 "serena-agent==${SERENA_VERSION}" && \
+    rm -rf /root/.cache && \
+    npm install -g "pyright@${PYRIGHT_VERSION}" && \
+    npm cache clean --force
+
 CMD ["/bin/bash"]

@@ -81,9 +81,9 @@ class AscendInputBuffers(InputBuffers):
         # define seq_lens_np for easier calculation with numpy.
         self.seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
 
-        # Logical query token count, scoped to _dummy_run before graph padding.
+        # Logical (request count, token count), scoped to PIECEWISE dummy execution.
         # None keeps the default layout for other dummy/capture paths.
-        self.dummy_num_tokens: int | None = None
+        self.dummy_batch_shape: tuple[int, int] | None = None
 
 
 @dataclass
@@ -111,14 +111,14 @@ class AscendInputBatch(InputBatch):
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
-        # views below, while building query metadata from the original scheduled
-        # count used for DP synchronization. Only _dummy_run supplies that override.
+        # views below, while building query metadata from the scheduled
+        # shape used for DP synchronization. execute_model scopes it to dummy forwards.
         # TODO: Remove this workaround once upstream dummy-batch preparation
         # preserves logical query lengths separately from graph padding.
         num_tokens_after_padding = num_tokens
-        if input_buffers.dummy_num_tokens is not None:
+        if input_buffers.dummy_batch_shape is not None:
             # PIECEWISE pads model inputs without adding scheduled queries.
-            num_tokens = input_buffers.dummy_num_tokens
+            num_reqs, num_tokens = input_buffers.dummy_batch_shape
             assert num_tokens <= num_tokens_after_padding
         input_batch = InputBatch.make_dummy(
             num_reqs,

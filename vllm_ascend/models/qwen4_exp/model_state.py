@@ -43,7 +43,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     preparation from :class:`Qwen4ExpModelState`, while ``prepare_attn``
     resolves to :class:`AscendMambaHybridModelState`, which builds Ascend
     attention metadata and stores it on the state for FULL aclgraph replay
-    (``update_full_graph_params`` reads ``model_state.attn_metadata``).
+    (UpdatableGraph task resolution reads model_state.attn_metadata).
     """
 
     _skip_spec_cpu_length_sync: bool

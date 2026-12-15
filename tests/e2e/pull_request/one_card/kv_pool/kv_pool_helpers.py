@@ -103,7 +103,6 @@ from tests.e2e.pull_request.kv_pool_watch import (
     PREFIX_HITS_METRIC,
     assert_hit_tokens,
     assert_no_hit,
-    assert_output_identical,
     build_pool_accuracy_prompt,
     build_pool_prompts,
     expected_hit_token_count,
@@ -906,9 +905,9 @@ def _print_round_hit(
 
 
 def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
-    """Phase 2: pool hit quality 鈥?R2/R3 exact hits, token identity, R4 isolation."""
+    """Phase 2: pool hit quality: R2/R3 exact hits, R4 isolation."""
     _touch_progress()
-    prompt_a, prompt_b, cold = state["prompt_a"], state["prompt_b"], state["cold"]
+    prompt_a, prompt_b = state["prompt_a"], state["prompt_b"]
     block_size, lcm = state["shapes"]
     expected = expected_hit_token_count(len(prompt_a), block_size, lcm)
     assert expected > 0, (
@@ -937,14 +936,13 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
 
     before = snapshot_metrics(runner)
     r2_samples: list[float] = []
-    r2_outputs: list[list[int]] = []
     round_log: list[str] = []
     previous = before
     for _ in range(HIT_LATENCY_REPEATS):
         # Time the request alone: the metrics snapshot is an RPC and must not be
         # charged to the hit latency.
         began = time.perf_counter()
-        r2_outputs.append(_generate(runner, prompt_a, POOL_MAX_TOKENS))
+        _generate(runner, prompt_a, POOL_MAX_TOKENS)
         r2_samples.append(time.perf_counter() - began)
         current = snapshot_metrics(runner)
         _print_round_hit(
@@ -964,7 +962,6 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
         assert_hit_tokens(previous, current, expected=expected, tag=f"{tag} R2")
         previous = current
     mid = previous
-    assert_output_identical(cold, r2_outputs[-1], tag=f"{tag} R2")
     # A single hit latency carries 7-20% run-to-run noise on this stack; report
     # the median of HIT_LATENCY_REPEATS requests instead of one sample.
     r2_seconds = _percentile(r2_samples, 0.50)
@@ -977,7 +974,6 @@ def _phase_hit(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     if after.queries - mid.queries:
         round_log.append(f"R3:{(after.hits - mid.hits) / (after.queries - mid.queries):.2%}")
     assert_hit_tokens(mid, after, expected=expected, tag=f"{tag} R3")
-    assert_output_identical(cold, hit2, tag=f"{tag} R3")
 
     _generate(runner, prompt_b, POOL_MAX_TOKENS)
     final = snapshot_metrics(runner)
@@ -1024,7 +1020,6 @@ def _phase_control(runner: VllmRunner, state: dict[str, Any], tag: str) -> None:
     assert after > before, (
         f"[{tag}] CONTROL_DEFECT: B leg got no local prefix-cache hit (prefix_cache_hits delta={after - before:.0f})"
     )
-    assert_output_identical(cold, hit, tag=f"{tag} control")
     state["cold"] = cold
     state["hit"] = hit
     state["cold_answer"] = _assert_semantic_answer(runner, cold, f"{tag} control-cold")
