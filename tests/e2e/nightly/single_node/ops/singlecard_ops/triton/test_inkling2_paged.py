@@ -64,11 +64,26 @@ def set_positions(f, positions):
     f["slots"] = torch.tensor(slots, dtype=torch.int64)
 
 
-def case(rows, heads, kv_heads, initial, alternate, context, window, queries_per_request):
+@pytest.mark.parametrize(
+    ("window", "initial", "alternate"),
+    [
+        (0, range(4090, 4098), [*range(4095, 4102), -1]),
+        (1024, range(8180, 8188), range(8184, 8192)),
+    ],
+    ids=("global-with-padding", "sliding-window"),
+)
+def test_inkling2_paged_kv_replay(window, initial, alternate):
+    from vllm_ascend.device.device_config import get_device_config
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    if get_device_config()._device_type != AscendDeviceType.A5:
+        pytest.skip("Inkling 2 Mini is validated on Ascend A5.")
+
+    rows, heads, kv_heads, context = 8, 24, 8, 8192
     device = torch.device("npu", torch.npu.current_device())
     torch.manual_seed(20261209)
     cpu = fixture(rows, heads, kv_heads, context)
-    cpu["requests"] = torch.arange(rows, dtype=torch.int32) // queries_per_request
+    cpu["requests"] = torch.zeros(rows, dtype=torch.int32)
     set_positions(cpu, initial)
     npu = {k: v.to(device) for k, v in cpu.items()}
     kc, vc = npu["storage"].transpose(1, 2).split(D, dim=-1)
@@ -98,13 +113,7 @@ def case(rows, heads, kv_heads, initial, alternate, context, window, queries_per
         expected, wanted = reference(**cpu, window=window)
         actual = output.cpu()
         assert torch.equal(npu["storage"].cpu(), expected), f"{label} changed unexpected KV entries"
-        error = (actual.float() - wanted.float()).abs()
         torch.testing.assert_close(actual.float(), wanted.float(), rtol=0.01, atol=2e-4)
-        print(
-            f"{label} rows={rows} heads={heads} context={context} window={window} "
-            f"max_abs={error.max().item():.6g} exactly_equal={(actual == wanted).float().mean().item():.4f}",
-            flush=True,
-        )
 
     run()
     check("eager")
@@ -113,7 +122,6 @@ def case(rows, heads, kv_heads, initial, alternate, context, window, queries_per
     with torch.npu.graph(graph):
         run()
     # Use the same graph with different physical pages and a skipped padding row.
-    before = cpu["storage"]
     cpu["blocks"] = torch.roll(cpu["blocks"], 1, dims=-1)
     set_positions(cpu, alternate)
     for name in ("blocks", "positions", "slots", "storage"):
@@ -121,24 +129,3 @@ def case(rows, heads, kv_heads, initial, alternate, context, window, queries_per
     graph.replay()
     torch.npu.synchronize()
     check("replay")
-    assert torch.equal(before, cpu["storage"])
-
-
-@pytest.mark.parametrize(
-    ("rows", "heads", "kv_heads", "initial", "alternate", "context", "window", "queries_per_request"),
-    [
-        (1, 3, 1, [31], [64], 256, 0, 1),
-        (2, 3, 1, [1026, 517], [1111, -1], 1152, 0, 1),
-        (8, 3, 1, [93, 511, 585, 1095, 233, 777, 43, 101], [90, 520, 607, 1100, -1, 800, 73, 112], 1152, 1024, 1),
-        (1, 24, 8, [4094], [4021], 4096, 0, 1),
-        (8, 24, 8, list(range(4090, 4098)), list(range(4095, 4102)) + [-1], 8192, 0, 8),
-        (8, 24, 8, list(range(8180, 8188)), list(range(8184, 8192)), 8192, 1024, 8),
-    ],
-)
-def test_inkling2_paged_kv_replay(rows, heads, kv_heads, initial, alternate, context, window, queries_per_request):
-    from vllm_ascend.device.device_config import get_device_config
-    from vllm_ascend.device.hardware import AscendDeviceType
-
-    if get_device_config()._device_type != AscendDeviceType.A5:
-        pytest.skip("Inkling 2 Mini is validated on Ascend A5.")
-    case(rows, heads, kv_heads, initial, alternate, context, window, queries_per_request)

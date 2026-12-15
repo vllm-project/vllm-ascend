@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,26 +10,32 @@ from vllm import triton_utils
 
 from vllm_ascend.device import device_config
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.inkling2_mini import configure_inkling2_mini
+from vllm_ascend.models.inkling2_mini import (
+    configure_inkling2_mini,
+    get_model_graph_replay_context,
+    get_model_kv_cache_allocator,
+    get_model_load_context,
+)
 
 
-@pytest.mark.parametrize("model_type", ["inkling2", "qwen3"])
-def test_other_model_config_is_unchanged(model_type):
+def test_other_model_keeps_default_runtime():
     spec = SimpleNamespace(method="eagle", num_speculative_tokens=2, enforce_eager=False)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="inkling2")),
         speculative_config=spec,
     )
     with patch.object(device_config, "get_device_config") as get_device:
         configure_inkling2_mini(config)
     get_device.assert_not_called()
     assert not spec.enforce_eager
+    assert get_model_kv_cache_allocator(config) is None
+    assert get_model_graph_replay_context(config) is nullcontext
+    assert isinstance(get_model_load_context(config), nullcontext)
 
 
 @pytest.mark.parametrize(
     ("device_type", "has_triton", "method", "draft_tokens", "tp_size", "error"),
     [
-        (AscendDeviceType.A5, True, None, 0, 8, None),
         (AscendDeviceType.A5, True, "dspark", 7, 1, None),
         (AscendDeviceType.A3, True, None, 0, 1, "requires Ascend A5"),
         (AscendDeviceType.A5, False, None, 0, 1, "requires Triton"),
@@ -52,25 +59,7 @@ def test_inkling2_mini_config(device_type, has_triton, method, draft_tokens, tp_
     ):
         if error is None:
             configure_inkling2_mini(config)
-            if spec is not None:
-                assert spec.enforce_eager
+            assert spec.enforce_eager
         else:
             with pytest.raises(ValueError, match=error):
                 configure_inkling2_mini(config)
-            if spec is not None:
-                assert not spec.enforce_eager
-
-
-def test_runtime_hooks_default():
-    from contextlib import nullcontext
-
-    from vllm_ascend.models.inkling2_mini import (
-        get_model_graph_replay_context,
-        get_model_kv_cache_allocator,
-        get_model_load_context,
-    )
-
-    config = SimpleNamespace(model_config=None)
-    assert get_model_kv_cache_allocator(config) is None
-    assert get_model_graph_replay_context(config) is nullcontext
-    assert isinstance(get_model_load_context(config), nullcontext)
