@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.circuit_breaker import (
     CallToken,
+    CircuitOperation,
     StoreCircuitBreaker,
     parse_circuit_breaker_config,
     parse_rpc_timeout_ms,
@@ -77,14 +78,12 @@ _MOONCAKE_OUTAGE_ERROR_CODES = frozenset(
         -1601,  # DFS_SERVICE_UNAVAILABLE
     }
 )
-_CIRCUIT_BROKEN_LAYERWISE_OPS = frozenset(
-    {
-        "batch_put_session_start",
-        "batch_put_from_multi_buffer_ranges",
-        "batch_get_session_start",
-        "batch_get_into_multi_buffer_ranges",
-    }
-)
+_CIRCUIT_BROKEN_LAYERWISE_OPS: dict[str, CircuitOperation] = {
+    "batch_put_session_start": "session_start",
+    "batch_put_from_multi_buffer_ranges": "transfer",
+    "batch_get_session_start": "session_start",
+    "batch_get_into_multi_buffer_ranges": "transfer",
+}
 
 
 def _record_transfer_result(
@@ -94,7 +93,7 @@ def _record_transfer_result(
 ) -> None:
     if any(code in _MOONCAKE_OUTAGE_ERROR_CODES for code in codes):
         breaker.record_failure(token)
-    elif not codes or any(code >= 0 for code in codes):
+    elif any(code >= 0 for code in codes):
         breaker.record_success(token)
     else:
         breaker.record_neutral(token)
@@ -823,8 +822,10 @@ class MooncakeBackend(Backend):
             if breaker is not None and token is not None:
                 if any(isinstance(value, Integral) and not isinstance(value, bool) and int(value) < 0 for value in res):
                     breaker.record_failure(token)
-                else:
+                elif res:
                     breaker.record_success(token)
+                else:
+                    breaker.record_neutral(token)
             completed = True
             return res
         except Exception:
@@ -879,10 +880,11 @@ class MooncakeBackend(Backend):
         method = getattr(self.store, operation, None)
         if not callable(method):
             raise RuntimeError(f"Mooncake client does not support {operation}")
-        breaker = self._circuit_breaker if operation in _CIRCUIT_BROKEN_LAYERWISE_OPS else None
+        circuit_op = _CIRCUIT_BROKEN_LAYERWISE_OPS.get(operation)
+        breaker = self._circuit_breaker if circuit_op is not None else None
         token: CallToken | None = None
-        if breaker is not None:
-            token = breaker.acquire("transfer")
+        if breaker is not None and circuit_op is not None:
+            token = breaker.acquire(circuit_op)
             if token is None:
                 logger.debug(
                     "Short-circuiting MooncakeBackend.%s for %d keys (circuit breaker open).",
