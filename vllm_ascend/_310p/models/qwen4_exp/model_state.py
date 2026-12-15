@@ -13,6 +13,10 @@ from .qsa import use_native_qsa_decode
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch, SparseDecodeInputs
 
 
+def _has_exact_decode_rows(batch):
+    return batch.num_reqs == batch.num_tokens == batch.num_tokens_after_padding
+
+
 def _native_single_ids(token, history, constants, eos, heads):
     """Hash one host token with the same signed wraparound as torch.int64."""
     multipliers, sizes, offsets = constants
@@ -48,11 +52,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         max_requests = vllm_config.scheduler_config.max_num_seqs
         self._graph_query_len = vllm_config.num_speculative_tokens + 1
         capacity = max_requests * self._graph_query_len
-        self._graph_qsa = (
-            torch.zeros(capacity, device=device, dtype=torch.int64),
-            torch.zeros((capacity, budget), device=device, dtype=torch.int64),
-            torch.ones((capacity, budget), device=device, dtype=torch.bool),
-        )
+        self._graph_qsa_capacity = capacity
+        self._graph_qsa = None
         self._graph_long_qsa = None
         self._requires_exact_qsa_graph = self._use_native_qsa_decode or vllm_config.model_config.max_model_len > budget
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
@@ -83,7 +84,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 return
             # Keep a full TopK input extent for the native operator at short lengths.
             max_len = self._graph_arange.numel()
-        capacity = self._graph_qsa[0].numel()
+        capacity = self._graph_qsa_capacity
         if getattr(self, "_graph_query_len", 1) != 1:
             raise ValueError("310P long QSA graph requires one query per request")
         group_count = max_len // self._qsa_compress_ratio
@@ -249,7 +250,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             and get_ascend_config().enable_native_sparse_attention
             and self._graph_long_qsa is not None
             and self._graph_qsa_layers
-            and batch.num_reqs == batch.num_tokens == batch.num_tokens_after_padding
+            and _has_exact_decode_rows(batch)
             and batch.num_reqs > 0
             and getattr(batch, "block_tables_np", None) is not None
             and batch.num_reqs_after_padding == batch.num_reqs
@@ -328,20 +329,13 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                             item.ple_310_decode_offsets = offsets[: item.num_decodes]
             return metadata
         tokens = batch.num_tokens_after_padding
-        if tokens > self._graph_qsa[0].numel():
+        if tokens > self._graph_qsa_capacity:
             raise ValueError("310P Qwen4 Decode ACLGraph exceeds its configured capacity")
-        qsa_inputs = tuple(t[:tokens] for t in self._graph_qsa)
-        slot, indices, visible = qsa_inputs
         live = 0 if capture else batch.num_tokens
-        if live < tokens:
-            slot[live:].zero_()
-            indices[live:].zero_()
-            visible[live:].zero_()
-            visible[live:, 0] = True
         if self._graph_long_qsa is None:
             self._init_long_qsa_graph_inputs()
         long_inputs = self._graph_long_qsa
-        multi = long_inputs is not None and self._graph_qsa[0].numel() > 1
+        multi = long_inputs is not None and self._graph_qsa_capacity > 1
         if multi:
             if live and live != tokens:
                 raise ValueError("310P long QSA requires exact Decode capture sizes without padding")
@@ -374,21 +368,36 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                         compressed_table[row].index_select(0, group_columns // group_page) * group_page
                         + group_columns % group_page
                     )
-        elif live and self._graph_qsa_layers:
-            layer = self._graph_qsa_layers[0]
-            main = metadata[layer.layer_name]
-            side = metadata[layer.indexer.raw_key_cache.prefix]
-            page = layer.kv_cache[0].shape[1]
-            if int(batch.seq_lens_np[: batch.num_reqs].max()) > self._graph_arange.numel():
-                raise ValueError("310P Qwen4 Decode ACLGraph exceeds the dense QSA budget")
-            pos = side.logical_positions[:live].long().unsqueeze(1)
-            req = side.token_to_req[:live].long()
-            visible[:live].copy_(self._graph_arange <= pos)
-            col = torch.minimum(self._graph_arange, pos)
-            pages = main.block_table.index_select(0, req).gather(1, col // page)
-            indices[:live].copy_(pages * page + col % page)
-            slot[:live].copy_(main.slot_mapping[:live])
         if long_inputs is None:
+            if self._graph_qsa is None:
+                device = self._graph_arange.device
+                capacity = self._graph_qsa_capacity
+                budget = self._graph_arange.numel()
+                self._graph_qsa = (
+                    torch.zeros(capacity, device=device, dtype=torch.int64),
+                    torch.zeros((capacity, budget), device=device, dtype=torch.int64),
+                    torch.ones((capacity, budget), device=device, dtype=torch.bool),
+                )
+            slot, indices, visible = (tensor[:tokens] for tensor in self._graph_qsa)
+            if live < tokens:
+                slot[live:].zero_()
+                indices[live:].zero_()
+                visible[live:].zero_()
+                visible[live:, 0] = True
+            if live and self._graph_qsa_layers:
+                layer = self._graph_qsa_layers[0]
+                main = metadata[layer.layer_name]
+                side = metadata[layer.indexer.raw_key_cache.prefix]
+                page = layer.kv_cache[0].shape[1]
+                if int(batch.seq_lens_np[: batch.num_reqs].max()) > self._graph_arange.numel():
+                    raise ValueError("310P Qwen4 Decode ACLGraph exceeds the dense QSA budget")
+                pos = side.logical_positions[:live].long().unsqueeze(1)
+                req = side.token_to_req[:live].long()
+                visible[:live].copy_(self._graph_arange <= pos)
+                col = torch.minimum(self._graph_arange, pos)
+                pages = main.block_table.index_select(0, req).gather(1, col // page)
+                indices[:live].copy_(pages * page + col % page)
+                slot[:live].copy_(main.slot_mapping[:live])
             decode_inputs = DenseDecodeInputs(slot, indices, visible)
         else:
             rows = long_inputs if multi else (long_inputs,)
@@ -429,6 +438,23 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             self._native_decode_cache = (replay_key, seq, metadata)
         return metadata
 
+    def flush_sampled_history(self, states):
+        self._flush_host_sample(states)
+
+    def finish_sampled_history(self, scheduler_output, states):
+        pending = getattr(self, "_pending_host_sample", None)
+        if pending is None:
+            return
+        scheduled = scheduler_output.num_scheduled_tokens
+        if (
+            scheduler_output.finished_req_ids
+            or scheduler_output.scheduled_new_reqs
+            or scheduler_output.preempted_req_ids
+            or set(scheduled) != set(pending[-1])
+            or any(count != 1 for count in scheduled.values())
+        ):
+            self.flush_sampled_history(states)
+
     def _flush_host_sample(self, states):
         pending = getattr(self, "_pending_host_sample", None)
         if pending is None:
@@ -451,8 +477,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             or not get_ascend_config().enable_native_sparse_attention
             or self.vllm_config.num_speculative_tokens
             or batch.pcp is not None
-            or batch.num_reqs != batch.num_tokens
-            or batch.num_tokens != batch.num_tokens_after_padding
+            or not _has_exact_decode_rows(batch)
             or batch.is_prefilling_np.any()
             or getattr(batch, "is_dummy", False)
             or len(self._ple_hash_constants_cpu) != len(layers)
@@ -472,6 +497,13 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         self._pending_decode_ple = (batch, self._decode_ple_pool.submit(self._lookup_decode_ple, tokens, history))
 
     @torch.inference_mode()
+    def _get_native_ple_constants(self, layer):
+        if not hasattr(self, "_native_constants"):
+            self._native_constants = {}
+        if layer not in self._native_constants:
+            self._native_constants[layer] = tuple(x.tolist() for x in self._ple_hash_constants_cpu[layer])
+        return self._native_constants[layer]
+
     def _lookup_decode_ple(self, tokens, history):
         from .ple import ple_ngram_ids
 
@@ -481,19 +513,14 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         if single_tile:
             token_list = tokens.tolist()
             history_list = history.tolist()
-            if not hasattr(self, "_native_constants"):
-                self._native_constants = {}
         else:
             starts = torch.arange(len(tokens) + 1, device="cpu")
         for layer in self._graph_ple_layers:
             if single_tile:
-                if layer not in self._native_constants:
-                    self._native_constants[layer] = tuple(x.tolist() for x in self._ple_hash_constants_cpu[layer])
+                constants = self._get_native_ple_constants(layer)
                 ids = torch.cat(
                     [
-                        _native_single_ids(
-                            t, h, self._native_constants[layer], layer.eos_token_id, layer.heads_per_ngram
-                        )
+                        _native_single_ids(t, h, constants, layer.eos_token_id, layer.heads_per_ngram)
                         for t, h in zip(token_list, history_list)
                     ]
                 )
@@ -612,15 +639,12 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 if (
                     getattr(self, "_native_decode_cache", None) is not None
                     and self._ple_history_cpu is not None
-                    and input_batch.num_reqs == input_batch.num_tokens == input_batch.num_tokens_after_padding == 1
+                    and input_batch.num_reqs == 1
+                    and _has_exact_decode_rows(input_batch)
                     and not input_batch.is_prefilling_np.any()
                     and not getattr(input_batch, "is_dummy", False)
                 ):
-                    if not hasattr(self, "_native_constants"):
-                        self._native_constants = {}
-                    if layer not in self._native_constants:
-                        self._native_constants[layer] = tuple(x.tolist() for x in self._ple_hash_constants_cpu[layer])
-                    constants = self._native_constants[layer]
+                    constants = self._get_native_ple_constants(layer)
                     ids = _native_single_ids(
                         req_states.last_sampled_tokens_cpu[int(input_batch.idx_mapping_np[0]), 0].item(),
                         self._ple_history_cpu[0].tolist(),

@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
-"""Eager paged GQA for the QSA range where every visible token is selected."""
+"""Qwen4 QSA configuration and execution dispatch on 310P."""
 
 import torch
 
+from .qsa_cache import _live_slots, _write_slots
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
+from .qsa_sparse import _dense_request, graph_paged_qsa, graph_sparse_paged_qsa, sparse_paged_qsa
 
 
 def project_mtp_qkv_gate(
@@ -53,11 +55,9 @@ def dense_paged_qsa(
     key_cache, value_cache = cache
     page_size = key_cache.shape[1]
     slots = metadata.slot_mapping[:num_tokens].long()
-    rows = (slots >= 0).nonzero().flatten()
-    live_slots = slots.index_select(0, rows)
-    pages, offsets = live_slots // page_size, live_slots % page_size
-    key_cache[pages, offsets] = key.index_select(0, rows)
-    value_cache[pages, offsets] = value.index_select(0, rows)
+    mapping = _live_slots(slots)
+    _write_slots(key_cache, mapping, key[:num_tokens])
+    _write_slots(value_cache, mapping, value[:num_tokens])
 
     output.zero_()
     first = 0
@@ -80,56 +80,6 @@ def dense_paged_qsa(
                 scale,
             )
         first = last
-
-
-def _dense_request(query, output, key_cache, value_cache, table, page_size, positions, first, last, scale):
-    """Share one paged K/V gather across a block of queries from the same request."""
-    for start in range(first, last, 64):
-        end = min(start + 64, last)
-        row_positions = positions[start:end]
-        width = max(row_positions) + 1
-        if not width:
-            continue
-        columns = torch.arange(width, device=query.device)
-        pages = table[columns // page_size].long()
-        offsets = columns % page_size
-        keys = key_cache[pages, offsets].transpose(0, 1)
-        values = value_cache[pages, offsets].transpose(0, 1)
-        row_pos = torch.tensor(row_positions, dtype=torch.int32, device=query.device)
-        allowed = columns[None, :] <= row_pos[:, None]
-        _shared_key_attention(query[start:end], keys, values, allowed, output[start:end], scale)
-        if min(row_positions) < 0:
-            output[start:end].masked_fill_(row_pos[:, None, None] < 0, 0)
-
-
-def _shared_key_attention(query, keys, values, allowed, output, scale):
-    rows, _, dim = query.shape
-    kv_heads = keys.shape[0]
-    queries = query.reshape(rows, kv_heads, -1, dim).transpose(0, 1).flatten(1, 2)
-    scores = torch.bmm(queries * scale, keys.transpose(1, 2)).float()
-    scores = scores.reshape(kv_heads, rows, -1, keys.shape[1])
-    scores.masked_fill_(~allowed[None, :, None, :], torch.finfo(scores.dtype).min)
-    weights = scores.softmax(dim=-1).to(values.dtype).flatten(1, 2)
-    attended = torch.bmm(weights, values).reshape(kv_heads, rows, -1, dim)
-    output.copy_(attended.transpose(0, 1).reshape_as(output))
-
-
-def graph_paged_qsa(query, key, value, cache, output, inputs, scale):
-    """Fixed decode batch with GQA and a causal mask per request."""
-    slots, indices, visible = inputs.slots, inputs.indices, inputs.visible
-    key_cache, value_cache = (tensor.flatten(0, 1) for tensor in cache)
-    key_cache.index_copy_(0, slots, key)
-    value_cache.index_copy_(0, slots, value)
-    # The batch dimension is fixed by the captured descriptor. Keep each
-    # gather small so scratch memory scales with one context window at a time.
-    for row in range(query.shape[0]):
-        keys = key_cache.index_select(0, indices[row]).transpose(0, 1)
-        values = value_cache.index_select(0, indices[row]).transpose(0, 1)
-        q = query[row].reshape(keys.shape[0], -1, keys.shape[-1])
-        scores = torch.bmm(q * scale, keys.transpose(1, 2)).float()
-        scores = scores.masked_fill(~visible[row], float("-inf"))
-        result = torch.bmm(scores.softmax(dim=-1).to(values.dtype), values)
-        output[row].copy_(result.reshape_as(output[row]))
 
 
 def use_native_qsa_decode(vllm_config):
@@ -190,8 +140,6 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
         raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
     decode_inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
     if isinstance(decode_inputs, SparseDecodeBatch):
-        from .qsa_long import graph_sparse_paged_qsa
-
         graph_sparse_paged_qsa(
             self.indexer,
             hidden_states,
@@ -210,8 +158,6 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
         graph_paged_qsa(query, key, value, self.kv_cache, output, decode_inputs, self.impl.scale)
         return
     if self._requires_sparse_qsa_310 or self._native_qsa_decode_310:
-        from .qsa_long import sparse_paged_qsa
-
         compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
         sparse_paged_qsa(
             self.indexer,

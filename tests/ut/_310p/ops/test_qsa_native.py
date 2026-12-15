@@ -8,11 +8,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend._310p.models.qwen4_exp import qsa_long
+from vllm_ascend._310p.models.qwen4_exp import qsa_sparse
 from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
     NativeDecodeSchedule,
     batch_pages,
-    padded_gather_rows,
     split_page_table,
 )
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
@@ -49,7 +48,7 @@ def test_schedule_refreshes_counts(monkeypatch, heads):
 
 
 def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
-    monkeypatch.setattr(qsa_long, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
+    monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
     n = 3
     positions = torch.tensor([2048, 2049, 4096])
     raw = SimpleNamespace(num_actual_tokens=n, logical_positions=positions, query_start_loc=torch.tensor([0, 2, n]))
@@ -58,12 +57,12 @@ def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
     x = torch.zeros(n, 1, 1)
     cache = x.new_zeros((6, 1, 1, 1))
     monkeypatch.setattr(
-        qsa_long,
+        qsa_sparse,
         "_selected_tokens",
         lambda q, *args: (torch.zeros(len(q), 1, dtype=torch.long), torch.ones(len(q), 1, dtype=torch.bool)),
     )
-    monkeypatch.setattr(qsa_long, "_update_indexer", lambda *args: (x, x))
-    monkeypatch.setattr(qsa_long, "_write_slots", lambda *args: None)
+    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x, x))
+    monkeypatch.setattr(qsa_sparse, "_write_slots", lambda *args: None)
     calls = []
 
     def select(query, cache, table, visible, length):
@@ -74,9 +73,9 @@ def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
         return torch.full_like(query, int(table[0]))
 
     module = SimpleNamespace(select_groups=select, native_attention=attention)
-    monkeypatch.setitem(sys.modules, qsa_long.__package__ + ".qsa_native", module)
+    monkeypatch.setitem(sys.modules, qsa_sparse.__package__ + ".qsa_native", module)
     output = torch.empty_like(x)
-    qsa_long.sparse_paged_qsa(
+    qsa_sparse.sparse_paged_qsa(
         SimpleNamespace(compress_ratio=4),
         x,
         positions,
@@ -98,7 +97,7 @@ def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
 @pytest.mark.parametrize("size", [1, 96, 127, 128, 129, 1023, 1024, 1025])
 def test_gather_padding_never_uses_an_unmapped_row(size):
     rows = torch.arange(size, dtype=torch.long) + 123
-    aligned = padded_gather_rows(rows, 128)
+    aligned, _ = batch_pages(rows, 1, 128)
     assert len(aligned) == ((size + 127) // 128) * 128
     torch.testing.assert_close(aligned[:size], rows)
     assert (aligned[size:] == rows[-1]).all()
@@ -114,7 +113,7 @@ def test_graph_slot_stores_update_physical_pages(width, gap):
     expected = backing.clone()
     for slot, row in zip(slots.tolist(), rows, strict=True):
         expected[slot // width, slot % width] = row
-    qsa_long._write_graph_slots(cache, slots, rows)
+    qsa_sparse._write_graph_slots(cache, slots, rows)
     torch.testing.assert_close(backing, expected, rtol=0, atol=0)
 
 

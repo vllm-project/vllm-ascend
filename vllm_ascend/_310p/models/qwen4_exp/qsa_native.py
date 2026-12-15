@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in 310P QSA sparse prefill and single-query ACLGraph decode."""
 
-import math
-
 import cann_ops_transformer_qwen4_transformer  # noqa: F401
 import torch
 from vllm.logger import logger
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
-_INDEXER_HEAD_DIM = 128
-_GROUP_SIZE = 4
-_TOPK = 512
-_GBSA_PAGE = 128
+from .native_decode_schedule import (
+    GBSA_PAGE,
+    GROUP_SIZE,
+    INDEXER_HEAD_DIM,
+    INDEXER_Q_HEADS,
+    INDEXER_WEIGHT,
+    MAIN_HEAD_DIM,
+    MAIN_SOFTMAX_SCALE,
+    TOPK,
+)
+from .qsa_cache import _page_major_index_cache, _write_graph_slots
 
 
 def select_groups(query, cache, table, visible, final_length):
@@ -20,22 +25,22 @@ def select_groups(query, cache, table, visible, final_length):
     offsets = torch.arange(2, device=query.device, dtype=torch.int32) * query.shape[0]
     weights = torch.full(
         query.shape[:2],
-        round(2048 / math.sqrt(_INDEXER_HEAD_DIM)) / 2048,
+        INDEXER_WEIGHT,
         device=query.device,
         dtype=torch.float32,
     )
     common = dict(
         cu_seqlens_q=offsets,
-        seqused_k=lengths // _GROUP_SIZE,
-        cmp_residual_k=lengths % _GROUP_SIZE,
+        seqused_k=lengths // GROUP_SIZE,
+        cmp_residual_k=lengths % GROUP_SIZE,
         layout_q="TND",
         layout_k="PA_BBND",
         mask_mode=3,
-        cmp_ratio=_GROUP_SIZE,
+        cmp_ratio=GROUP_SIZE,
     )
     ops = torch.ops.cann_ops_transformer
     page = cache.shape[1]
-    compressed_length = final_length // _GROUP_SIZE
+    compressed_length = final_length // GROUP_SIZE
     pages = (compressed_length + page - 1) // page
     table = table[:pages].to(torch.int32).contiguous()
     # The existing 310P cache can use smaller kernel pages. Repage only
@@ -48,14 +53,14 @@ def select_groups(query, cache, table, visible, final_length):
             -1,
             native_page,
             1,
-            _INDEXER_HEAD_DIM,
+            INDEXER_HEAD_DIM,
         )
         table = torch.arange(cache.shape[0], device=query.device, dtype=torch.int32)
     metadata = ops.lightning_indexer_metadata(
         query.shape[1],
         1,
-        _INDEXER_HEAD_DIM,
-        _TOPK,
+        INDEXER_HEAD_DIM,
+        TOPK,
         batch_size=1,
         **common,
     )
@@ -63,7 +68,7 @@ def select_groups(query, cache, table, visible, final_length):
         query.contiguous(),
         canonicalize_singleton_dim_strides(cache.contiguous()),
         weights,
-        _TOPK,
+        TOPK,
         block_table=table.view(1, -1),
         metadata=metadata,
         return_value=0,
@@ -89,22 +94,22 @@ def native_attention(
         raise ValueError("310P native eager GBSA requires a single query")
     page_size = key.shape[1]
     num_kv_heads = key.shape[2]
-    if page_size % _GBSA_PAGE:
+    if page_size % GBSA_PAGE:
         raise ValueError(f"QSA cache page size {page_size} is incompatible with GBSA")
-    ratio = page_size // _GBSA_PAGE
+    ratio = page_size // GBSA_PAGE
     table = page_table.to(torch.int32).view(1, -1).contiguous()
     if ratio > 1:
         base = table[..., None] * ratio
         table = torch.where(base >= 0, base + torch.arange(ratio, device=key.device), -1)
         table = table.to(torch.int32).flatten(1)
-        key = key.view(-1, _GBSA_PAGE, num_kv_heads, head_dim)
+        key = key.view(-1, GBSA_PAGE, num_kv_heads, head_dim)
         value = value.view_as(key)
-    used_pages = (final_length + _GBSA_PAGE - 1) // _GBSA_PAGE
+    used_pages = (final_length + GBSA_PAGE - 1) // GBSA_PAGE
     table = table[:, :used_pages].contiguous()
     cu_q = torch.arange(2, dtype=torch.int64, device=query.device) * rows
     seq_kv = visible[-1:].to(torch.int32).contiguous()
     groups = groups.to(torch.int32).contiguous()
-    live = (groups >= 0) & (groups < (visible // _GROUP_SIZE)[:, None])
+    live = (groups >= 0) & (groups < (visible // GROUP_SIZE)[:, None])
     groups = torch.where(live, groups, -1)
     sparse = groups.unsqueeze(0).expand(num_kv_heads, -1, -1).contiguous()
     counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows).expand(num_kv_heads, -1).contiguous()
@@ -121,7 +126,7 @@ def native_attention(
         is_consistent_topk=False,
     )
     ops = torch.ops.cann_ops_transformer
-    shape = [1, _GROUP_SIZE]
+    shape = [1, GROUP_SIZE]
     metadata = ops.generic_block_sparse_attention_metadata(
         sparse,
         counts,
@@ -130,7 +135,7 @@ def native_attention(
         head_dim,
         shape,
         max_seqlen_q=rows,
-        max_seqlen_kv=used_pages * _GBSA_PAGE,
+        max_seqlen_kv=used_pages * GBSA_PAGE,
         **common,
     )
     result, _ = ops.generic_block_sparse_attention(
@@ -166,7 +171,6 @@ def native_decode(
     scale,
 ):
     from .native_decode_schedule import NativeDecodeSchedule, batch_pages, split_page_table
-    from .qsa_long import _page_major_index_cache, _write_graph_slots
 
     pos = inputs.positions
     main_slot, kv_rows, group_rows = inputs.main_slots, inputs.kv_rows, inputs.group_rows
@@ -200,12 +204,17 @@ def native_decode(
     group_page = physical_groups.shape[1]
     batch = pos.numel()
     capacity = kv_rows.numel() // batch
-    if index_query.shape != (batch, 4, 128) or capacity > 65537 or head_dim != 256 or scale != 1 / 16:
+    if (
+        index_query.shape != (batch, INDEXER_Q_HEADS, INDEXER_HEAD_DIM)
+        or capacity > 65537
+        or head_dim != MAIN_HEAD_DIM
+        or scale != MAIN_SOFTMAX_SCALE
+    ):
         raise ValueError("310P native QSA requires one query per request, four index heads, D256 and context <= 65537")
     # LI and GBSA have independent page contracts. A 384-token page is three
     # GBSA pages even though its 96 compressed groups need repacking for LI.
     direct_index = group_page in (128, 160) and physical_groups.is_contiguous()
-    direct_kv = main_page % _GBSA_PAGE == 0 and all(t.is_contiguous() and t.shape == cache[0].shape for t in cache)
+    direct_kv = main_page % GBSA_PAGE == 0 and all(t.is_contiguous() and t.shape == cache[0].shape for t in cache)
     schema = (query.shape[1], kv_heads, capacity, main_page, group_page, query.device, direct_index, direct_kv)
     if schema not in native_schedules:
         schedule = NativeDecodeSchedule.allocate(query.shape[1], kv_heads, capacity, query.device, batch)
@@ -215,11 +224,11 @@ def native_decode(
         else:
             gather_rows, index_table = batch_pages(group_rows, batch, 128)
         if direct_kv:
-            table = split_page_table(kv_rows.view(batch, -1)[:, ::main_page] // main_page, main_page // _GBSA_PAGE)
-            table = table[:, : (capacity + _GBSA_PAGE - 1) // _GBSA_PAGE].contiguous()
+            table = split_page_table(kv_rows.view(batch, -1)[:, ::main_page] // main_page, main_page // GBSA_PAGE)
+            table = table[:, : (capacity + GBSA_PAGE - 1) // GBSA_PAGE].contiguous()
             gather_kv = None
         else:
-            gather_kv, table = batch_pages(kv_rows, batch, _GBSA_PAGE)
+            gather_kv, table = batch_pages(kv_rows, batch, GBSA_PAGE)
         native_schedules[schema] = schedule, schedule.prepare(pos + 1), index_table, table, gather_rows, gather_kv
     schedule, prepared, index_table, table, gather_rows, gather_kv = native_schedules[schema]
     _write_graph_slots(cache[0], main_slot, key)
@@ -237,8 +246,8 @@ def native_decode(
         index_keys,
         index_table,
         query.contiguous(),
-        cache_k.view(-1, _GBSA_PAGE, kv_heads, head_dim),
-        cache_v.view(-1, _GBSA_PAGE, kv_heads, head_dim),
+        cache_k.view(-1, GBSA_PAGE, kv_heads, head_dim),
+        cache_v.view(-1, GBSA_PAGE, kv_heads, head_dim),
         table,
     )
     output.copy_(result)

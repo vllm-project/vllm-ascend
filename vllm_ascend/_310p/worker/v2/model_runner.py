@@ -785,8 +785,9 @@ class NPUModelRunner310V2(NPUModelRunner):
         # argument; the 310P path does not use it.
         del batch_req_state
         state = getattr(self, "model_state", None)
-        if getattr(state, "_pending_host_sample", None) is not None:
-            state._flush_host_sample(self.req_states)
+        flush = getattr(state, "flush_sampled_history", None)
+        if flush is not None:
+            flush(self.req_states)
         batch = self._prepare_inputs_310p(scheduler_output, batch_desc)
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             prefetch = getattr(state, "prefetch_decode_ple", None)
@@ -796,17 +797,9 @@ class NPUModelRunner310V2(NPUModelRunner):
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
         state = getattr(self, "model_state", None)
-        pending = getattr(state, "_pending_host_sample", None)
-        if isinstance(pending, tuple):
-            scheduled = scheduler_output.num_scheduled_tokens
-            if (
-                scheduler_output.finished_req_ids
-                or scheduler_output.scheduled_new_reqs
-                or scheduler_output.preempted_req_ids
-                or set(scheduled) != set(pending[-1])
-                or any(v != 1 for v in scheduled.values())
-            ):
-                state._flush_host_sample(self.req_states)
+        finish = getattr(state, "finish_sampled_history", None)
+        if finish is not None:
+            finish(scheduler_output, self.req_states)
         super().finish_requests(scheduler_output)
         if scheduler_output.finished_req_ids:
             # ACLGraph may still

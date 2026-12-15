@@ -12,7 +12,7 @@ from vllm.v1.attention.ops import metadata
 
 _building_qsa = ContextVar("qwen4_310p_building_qsa_metadata", default=False)
 _original_mapping = metadata.compute_token_to_req_indices
-_original_build = qsa_indexer.build_qsa_metadata
+_original_build = qsa_indexer._build_qsa_metadata_torch
 
 
 def _compute_token_to_req_indices(query_start_loc, out, num_mapped_tokens, num_tokens):
@@ -37,4 +37,5 @@ def _build_qsa_metadata(*args, **kwargs):
 @cache
 def install_qsa_metadata_patch() -> None:
     metadata.compute_token_to_req_indices = _compute_token_to_req_indices
+    _build_qsa_metadata._qwen4_310p = True
     qsa_indexer.build_qsa_metadata = _build_qsa_metadata

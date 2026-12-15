@@ -61,22 +61,8 @@ class PLECheckpoint310(PLECheckpoint):
         return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, self.width)
 
     def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
-        """Read only the rows owned by this ETP rank from the mapped checkpoint."""
-        flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1)
-        output = torch.zeros((flat.numel(), self.width), device="cpu", dtype=dtype)
-        flat_np = flat.numpy()
-        owned = np.flatnonzero((flat_np >= max(0, vocab_start)) & (flat_np < min(self.rows, vocab_end)))
-        shard_ids = np.searchsorted(self._cpu_shard_ends, flat_np[owned], side="right")
-        for shard_id in np.unique(shard_ids):
-            path, key, left, _ = self.shards[shard_id]
-            positions = torch.from_numpy(owned[shard_ids == shard_id])
-            handle = self._cpu_shard_files.get(path)
-            if handle is None:
-                handle = safe_open(path, framework="pt", device="cpu")
-                self._cpu_shard_files[path] = handle
-            rows = handle.get_tensor(key).index_select(0, flat[positions] - left)
-            output.index_copy_(0, positions, rows.to(dtype))
-        return output.view(*ids.shape, self.width)
+        """Read owned rows from the checkpoint's cached BF16 mappings."""
+        return self.lookup_native_batch(ids.to(device="cpu", dtype=torch.int64), vocab_start, vocab_end, dtype)
 
 
 class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):

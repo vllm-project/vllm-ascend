@@ -5,6 +5,15 @@ from dataclasses import dataclass
 
 import torch
 
+INDEXER_HEAD_DIM = 128
+GROUP_SIZE = 4
+TOPK = 512
+INDEXER_WEIGHT = 181 / 2048
+GBSA_PAGE = 128
+MAIN_HEAD_DIM = 256
+MAIN_SOFTMAX_SCALE = 1 / 16
+INDEXER_Q_HEADS = 4
+
 
 @dataclass(frozen=True)
 class NativeDecodeSchedule:
@@ -24,8 +33,8 @@ class NativeDecodeSchedule:
             max_seq_len,
             torch.arange(batch_size + 1, dtype=torch.int64, device=device),
             torch.arange(batch_size + 1, dtype=torch.int32, device=device),
-            torch.full((batch_size, 4), 181 / 2048, dtype=torch.float32, device=device),
-            torch.full((n_kv_heads, batch_size, 512), -1, dtype=torch.int32, device=device),
+            torch.full((batch_size, INDEXER_Q_HEADS), INDEXER_WEIGHT, dtype=torch.float32, device=device),
+            torch.full((n_kv_heads, batch_size, TOPK), -1, dtype=torch.int32, device=device),
         )
 
     def prepare(self, visible):
@@ -40,12 +49,14 @@ class NativeDecodeSchedule:
             "layout_q": "TND",
             "layout_k": "PA_BBND",
             "mask_mode": 3,
-            "cmp_ratio": 4,
+            "cmp_ratio": GROUP_SIZE,
         }
-        li_meta = ops.lightning_indexer_metadata(4, 1, 128, 512, batch_size=length.numel(), **li)
+        li_meta = ops.lightning_indexer_metadata(
+            INDEXER_Q_HEADS, 1, INDEXER_HEAD_DIM, TOPK, batch_size=length.numel(), **li
+        )
         # LI emits exactly min(512, floor(L/4)) unique full groups for one
         # decoded query. GBSA Mode A metadata reads the count and shape.
-        count = groups.clamp(max=512).view(1, -1).expand(self.n_kv_heads, -1).contiguous()
+        count = groups.clamp(max=TOPK).view(1, -1).expand(self.n_kv_heads, -1).contiguous()
         gb = {
             "cu_seqlens_q": self.cu_q,
             "seqused_kv": length,
@@ -63,8 +74,8 @@ class NativeDecodeSchedule:
             count,
             self.n_q_heads,
             self.n_kv_heads,
-            256,
-            [1, 4],
+            MAIN_HEAD_DIM,
+            [1, GROUP_SIZE],
             max_seqlen_q=1,
             max_seqlen_kv=self.max_seq_len,
             **gb,
@@ -79,23 +90,23 @@ class NativeDecodeSchedule:
             iq,
             cached_index,
             self.score_weights,
-            512,
+            TOPK,
             block_table=index_table,
             metadata=li_meta,
             return_value=0,
             **li,
         )
-        sparse = indices.view(1, -1, 512).expand(self.n_kv_heads, -1, 512).contiguous()
+        sparse = indices.view(1, -1, TOPK).expand(self.n_kv_heads, -1, TOPK).contiguous()
         out, _ = ops.generic_block_sparse_attention(
             q,
             k,
             v,
             sparse,
             count,
-            [1, 4],
+            [1, GROUP_SIZE],
             metadata=gb_meta,
             block_table=page_table,
-            softmax_scale=1 / 16,
+            softmax_scale=MAIN_SOFTMAX_SCALE,
             **gb,
         )
         return indices.squeeze(1), out
@@ -106,14 +117,6 @@ def split_page_table(manager_table, pages_per_block):
     offsets = torch.arange(pages_per_block, dtype=torch.int32, device=manager_table.device)
     table = manager_table.to(torch.int32).unsqueeze(-1)
     return torch.where(table >= 0, table * pages_per_block + offsets, -1).flatten(1)
-
-
-def padded_gather_rows(rows, page_size):
-    """Repeat a valid address only outside the logical extent masked by the sequence length."""
-    padding = -rows.numel() % page_size
-    if not padding:
-        return rows
-    return torch.cat((rows, rows[-1:].expand(padding)))
 
 
 def batch_pages(rows, batch_size, page_size):

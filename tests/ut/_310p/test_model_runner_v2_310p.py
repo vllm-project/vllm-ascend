@@ -663,19 +663,18 @@ def test_qwen4_runner_flushes_sample_before_input_build_and_prefetch():
     runner = object.__new__(NPUModelRunner310V2)
     runner.req_states = object()
     state = Mock()
-    state._pending_host_sample = object()
     runner.model_state = state
     batch = object()
     runner._prepare_inputs_310p = Mock(return_value=batch)
     trace = Mock()
-    trace.attach_mock(state._flush_host_sample, "flush")
+    trace.attach_mock(state.flush_sampled_history, "flush")
     trace.attach_mock(runner._prepare_inputs_310p, "prepare")
     trace.attach_mock(state.prefetch_decode_ple, "prefetch")
     scheduler = object()
     desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL)
     assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
     assert [call[0] for call in trace.mock_calls] == ["flush", "prepare", "prefetch"]
-    state._flush_host_sample.assert_called_once_with(runner.req_states)
+    state.flush_sampled_history.assert_called_once_with(runner.req_states)
     state.prefetch_decode_ple.assert_called_once_with(batch, runner.req_states)
 
 

@@ -127,7 +127,8 @@ def test_qwen4_long_graph_uses_context_resolved_after_model_load():
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32768))
     state._graph_arange = torch.arange(2048)
-    state._graph_qsa = (torch.zeros(1, dtype=torch.long),)
+    state._graph_qsa_capacity = 1
+    state._graph_qsa = None
     state._graph_long_qsa = None
     state._qsa_compress_ratio = 4
 
@@ -145,7 +146,8 @@ def test_qwen4_native_decode_allocates_sparse_inputs_below_budget():
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024))
     state._graph_arange = torch.arange(2048)
-    state._graph_qsa = (torch.zeros(1, dtype=torch.long),)
+    state._graph_qsa_capacity = 1
+    state._graph_qsa = None
     state._graph_long_qsa = None
     state._qsa_compress_ratio = 4
 
@@ -249,7 +251,8 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
     state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
     state._graph_query_len = 1
     state._qsa_compress_ratio = 4
-    state._graph_qsa = (torch.zeros(1), torch.zeros(1, 4), torch.ones(1, 4))
+    state._graph_qsa_capacity = 1
+    state._graph_qsa = None
     state._graph_qsa_storage = torch.zeros(18, dtype=torch.long)
     state._graph_long_qsa = state._graph_qsa_storage.split((1, 1, 1, 12, 3))
     state._host_columns = np.arange(12, dtype=np.int64)
@@ -339,7 +342,8 @@ def test_native_qsa_stages_partial_pages_and_remapped_slots():
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4163))
     state._graph_arange = torch.arange(2048)
-    state._graph_qsa = (torch.zeros(1),)
+    state._graph_qsa_capacity = 1
+    state._graph_qsa = None
     state._qsa_compress_ratio = 4
     state._init_long_qsa_graph_inputs()
     addresses = [t.data_ptr() for t in state._graph_long_qsa]
@@ -394,7 +398,8 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
     state._graph_query_len = 1
     state._graph_arange = torch.arange(4)
     state._qsa_compress_ratio = 4
-    state._graph_qsa = (torch.zeros(4), torch.zeros(4, 4), torch.ones(4, 4))
+    state._graph_qsa_capacity = 4
+    state._graph_qsa = None
     state._graph_ple = (torch.zeros(4), torch.zeros(4), torch.zeros(4))
     state._graph_long_qsa = None
     indexer = SimpleNamespace(
@@ -416,6 +421,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
                 main.slot_mapping[i] = main.block_table[i, p // 4] * 4 + p % 4
             state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
             inputs = main.qsa_310_decode_inputs
+            assert state._graph_qsa is None
             assert inputs.use_native and not inputs.schedules
             assert len(inputs.rows) == n
             for i, row in enumerate(inputs.rows):

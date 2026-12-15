@@ -3,7 +3,7 @@
 
 import torch
 
-from vllm_ascend._310p.models.qwen4_exp.qsa_long import _select_top_groups
+from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import _select_top_groups
 
 
 def test_sparse_topk_is_independent_of_capture_padding():

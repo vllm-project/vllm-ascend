@@ -50,13 +50,17 @@ def test_checkpoint_supports_both_index_names(checkpoint, index_name):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_native_decode_ple_shard_views(checkpoint, dtype):
-    root, _ = checkpoint
+    root, data = checkpoint
     from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
 
     table = PLECheckpoint310(root)
     for ids in ([4, 0, 3, 3, 2, -1, 5], [3, 0, 2, 1, 4]):
         for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
-            expected = table.lookup_cpu(torch.tensor([ids]), start, end, dtype)
+            indices = torch.tensor([ids])
+            owned = (indices >= max(0, start)) & (indices < min(end, len(data)))
+            expected = torch.zeros((*indices.shape, table.width), dtype=dtype)
+            expected[owned] = data[indices[owned]].to(dtype)
+            torch.testing.assert_close(table.lookup_cpu(indices, start, end, dtype), expected, rtol=0, atol=0)
             actual = table.lookup_native_row(ids, start, end, dtype)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert len(table._native_views) == 2

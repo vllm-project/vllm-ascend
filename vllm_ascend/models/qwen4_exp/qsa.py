@@ -1721,7 +1721,8 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+if not getattr(qsa_indexer.build_qsa_metadata, "_qwen4_310p", False):
+    qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
@@ -2117,19 +2118,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         positions: torch.Tensor,
         gate_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        if use_qwen4_compatibility_backend() and (
-            getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp.")
-        ):
+        is_mtp = getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp.")
+        if is_mtp and use_qwen4_compatibility_backend():
             from vllm_ascend._310p.models.qwen4_exp.qsa import project_mtp_qkv_gate
 
             return project_mtp_qkv_gate(self, qkv, positions, gate_out)
         # MTP FULL graph reuses the temporary rotary-cache workspace, so keep
         # the graph-safe decomposition for the draft layer.
-        if (
-            getattr(self, "is_mtp_qsa", False)
-            or self.layer_name.startswith("mtp.")
-            or not self._main_fused_norm_rope_eligible(qkv, positions)
-        ):
+        if is_mtp or not self._main_fused_norm_rope_eligible(qkv, positions):
             result = super()._project_qkv_gate(qkv, positions)
             if gate_out is None:
                 return result

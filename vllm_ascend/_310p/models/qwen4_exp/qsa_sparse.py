@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Torch reference for paged Qwen4 QSA on 310P."""
+"""Paged Qwen4 sparse QSA and shared attention routines on 310P."""
 
 import math
 
@@ -8,37 +8,60 @@ import torch
 
 from vllm_ascend.ascend_config import get_ascend_config
 
+from .qsa_cache import _live_slots, _page_major_index_cache, _write_graph_slots, _write_slots
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
 
 _SPARSE_ROWS_PER_TILE = 8
 
 
-def _page_major_index_cache(cache):
-    """Expose the physical manager page as [blocks, states, 1, dim]."""
-    if cache.shape[1] == 1:
-        cache = cache.transpose(1, 2)
-    if cache.shape[2] != 1:
-        raise ValueError(f"Expected a single QSA indexer K head, got {cache.shape}.")
-    return cache
+def _dense_request(query, output, key_cache, value_cache, table, page_size, positions, first, last, scale):
+    """Share one paged K/V gather across a block of queries from the same request."""
+    for start in range(first, last, 64):
+        end = min(start + 64, last)
+        row_positions = positions[start:end]
+        width = max(row_positions) + 1
+        if not width:
+            continue
+        columns = torch.arange(width, device=query.device)
+        pages = table[columns // page_size].long()
+        offsets = columns % page_size
+        keys = key_cache[pages, offsets].transpose(0, 1)
+        values = value_cache[pages, offsets].transpose(0, 1)
+        row_pos = torch.tensor(row_positions, dtype=torch.int32, device=query.device)
+        allowed = columns[None, :] <= row_pos[:, None]
+        _shared_key_attention(query[start:end], keys, values, allowed, output[start:end], scale)
+        if min(row_positions) < 0:
+            output[start:end].masked_fill_(row_pos[:, None, None] < 0, 0)
 
 
-def _live_slots(slots):
-    live = (slots >= 0).nonzero().flatten()
-    return live, slots.index_select(0, live)
+def _shared_key_attention(query, keys, values, allowed, output, scale):
+    rows, _, dim = query.shape
+    kv_heads = keys.shape[0]
+    queries = query.reshape(rows, kv_heads, -1, dim).transpose(0, 1).flatten(1, 2)
+    scores = torch.bmm(queries * scale, keys.transpose(1, 2)).float()
+    scores = scores.reshape(kv_heads, rows, -1, keys.shape[1])
+    scores.masked_fill_(~allowed[None, :, None, :], torch.finfo(scores.dtype).min)
+    weights = scores.softmax(dim=-1).to(values.dtype).flatten(1, 2)
+    attended = torch.bmm(weights, values).reshape(kv_heads, rows, -1, dim)
+    output.copy_(attended.transpose(0, 1).reshape_as(output))
 
 
-def _write_graph_slots(cache, slots, rows):
-    """Write through physical pages, including views with gaps between pages."""
-    width = cache.shape[1]
-    if cache.shape[0] == 1 or cache.stride(0) == width * cache.stride(1):
-        cache.view(-1, *cache.shape[2:]).index_copy_(0, slots, rows)
-    else:
-        cache[slots // width, slots % width] = rows
-
-
-def _write_slots(cache, mapping, rows):
-    live, slots = mapping
-    _write_graph_slots(cache, slots, rows.index_select(0, live))
+def graph_paged_qsa(query, key, value, cache, output, inputs, scale):
+    """Fixed decode batch with GQA and a causal mask per request."""
+    slots, indices, visible = inputs.slots, inputs.indices, inputs.visible
+    key_cache, value_cache = (tensor.flatten(0, 1) for tensor in cache)
+    key_cache.index_copy_(0, slots, key)
+    value_cache.index_copy_(0, slots, value)
+    # The batch dimension is fixed by the captured descriptor. Keep each
+    # gather small so scratch memory scales with one context window at a time.
+    for row in range(query.shape[0]):
+        keys = key_cache.index_select(0, indices[row]).transpose(0, 1)
+        values = value_cache.index_select(0, indices[row]).transpose(0, 1)
+        q = query[row].reshape(keys.shape[0], -1, keys.shape[-1])
+        scores = torch.bmm(q * scale, keys.transpose(1, 2)).float()
+        scores = scores.masked_fill(~visible[row], float("-inf"))
+        result = torch.bmm(scores.softmax(dim=-1).to(values.dtype), values)
+        output[row].copy_(result.reshape_as(output[row]))
 
 
 def _update_indexer(indexer, hidden, positions, raw, compressed, starts, logical):
@@ -147,8 +170,6 @@ def sparse_paged_qsa(
     for req, (first, stop) in enumerate(zip(starts[:-1], starts[1:])):
         last_dense = min(stop, first + max(0, budget - logical[first])) if first < stop else first
         if first < last_dense:
-            from .qsa import _dense_request
-
             _dense_request(
                 query, output, cache_k, cache_v, main.block_table[req], page_size, logical, first, last_dense, scale
             )
@@ -316,6 +337,4 @@ def _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, ou
     selected = torch.cat((complete, tail))
     valid = torch.cat(((best[:, None] < visible).expand(-1, ratio).flatten(), tail <= pos))
     slots = kv_rows.index_select(0, torch.minimum(selected, pos))
-    from .qsa import graph_paged_qsa
-
     graph_paged_qsa(query, key, value, cache, output, DenseDecodeInputs(main_slot, slots[None], valid[None]), scale)
