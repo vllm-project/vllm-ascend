@@ -12,7 +12,6 @@ from vllm_ascend.device import device_config
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.inkling2_mini import (
     configure_inkling2_mini,
-    get_model_graph_replay_context,
     get_model_kv_cache_allocator,
     get_model_load_context,
 )
@@ -29,7 +28,6 @@ def test_other_model_keeps_default_runtime():
     get_device.assert_not_called()
     assert not spec.enforce_eager
     assert get_model_kv_cache_allocator(config) is None
-    assert get_model_graph_replay_context(config) is nullcontext
     assert isinstance(get_model_load_context(config), nullcontext)
 
 

@@ -30,7 +30,6 @@ from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.models.inkling2_mini import get_model_graph_replay_context
 
 
 class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
@@ -50,7 +49,6 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
 
         self.use_eagle = use_eagle
         self.enable_enpu = enable_enpu
-        self._replay_context = get_model_graph_replay_context(vllm_config)
 
     def _capture(
         self,
@@ -95,6 +93,5 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
             is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
             if not self.enable_enpu and not is_draft_eagle:
                 torch.npu.current_stream().synchronize()
-        with self._replay_context():
-            super()._replay(entry, args, kwargs)
+        super()._replay(entry, args, kwargs)
         return entry.output
