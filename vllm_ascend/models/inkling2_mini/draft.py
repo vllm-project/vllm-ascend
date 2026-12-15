@@ -4,7 +4,7 @@
 import torch
 import torch.nn.functional as F
 from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
-from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
+from vllm.v1.attention.backend import AttentionBackend, AttentionImpl
 
 from vllm_ascend.ops.triton.inkling2_paged import write_kv
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
@@ -16,7 +16,7 @@ class AscendInkling2DSparkSpeculator(AscendDSparkSpeculator, Inkling2DSparkSpecu
     """Use Ascend's runner integration and the upstream recurrent sampler."""
 
 
-class DraftCacheImpl(FlashAttentionImpl):
+class DraftCacheImpl(AttentionImpl):
     """The upstream draft owns its attention computation and uses this for metadata."""
 
     def __init__(
@@ -32,10 +32,16 @@ class DraftCacheImpl(FlashAttentionImpl):
         self.head_size = head_size
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
-        self.supports_quant_query_input = False
+
+    def forward(self, *args, **kwargs):
+        raise NotImplementedError("Inkling 2 DSpark computes attention outside the cache backend.")
 
 
-class DraftCacheBackend(FlashAttentionBackend):
+class DraftCacheBackend(AttentionBackend):
+    @staticmethod
+    def get_name() -> str:
+        return "CUSTOM"
+
     @staticmethod
     def get_builder_cls():
         return MetadataBuilder
