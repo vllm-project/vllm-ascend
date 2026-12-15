@@ -16,6 +16,7 @@ from vllm_ascend import ascend_config
 from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
+from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
 from vllm_ascend.ops.triton import engram_lookback
 from vllm_ascend.utils import vllm_version_is
 
@@ -362,7 +363,13 @@ def test_local_dp_batch_requires_replay_without_collective_lookup(monkeypatch, d
     model.engram_hash = object()
     model.engram_dp_shared_memory = shared
     model._engram_edp_buffer = object() if row_sharded else None
-    state = make_state(model, monkeypatch)
+    language_model = object.__new__(model_mod.AscendDeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(language_model)
+    language_model.model = model
+    wrapper = object.__new__(AscendDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.language_model = language_model
+    state = make_state(wrapper, monkeypatch)
     assert not state.supports_local_dp_batch
     state.decoder_replay_state = object()
     assert state.supports_local_dp_batch is expected
