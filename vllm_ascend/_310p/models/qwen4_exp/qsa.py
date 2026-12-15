@@ -132,20 +132,36 @@ def graph_paged_qsa(query, key, value, cache, output, inputs, scale):
         output[row].copy_(result.reshape_as(output[row]))
 
 
+def use_native_qsa_decode(vllm_config):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    model = vllm_config.model_config
+    return (
+        get_ascend_config().enable_native_sparse_attention
+        and not model.enforce_eager
+        and model.dtype == torch.float16
+        and vllm_config.speculative_config is None
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    )
+
+
 def configure_paged_qsa(self, vllm_config):
     from .patch_metadata import install_qsa_metadata_patch
 
     install_qsa_metadata_patch()
 
     self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
+    self._native_qsa_decode_310 = use_native_qsa_decode(vllm_config)
     speculative = vllm_config.speculative_config
-    self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
+    self._requires_sparse_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
     # The upstream projections validate TP, and vLLM sizes the KV cache
     # for the requested context. The Torch path uses the local head counts.
     parallel = vllm_config.parallel_config
     single_replica_and_stage = parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
     supported_spec = speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1)
-    if self._long_qsa_310 and (
+    if self._requires_sparse_qsa_310 and (
         vllm_config.model_config.dtype != torch.float16 or speculative is not None or not single_replica_and_stage
     ):
         raise ValueError("310P long QSA requires FP16, DP1, PP1, and MTP disabled.")
@@ -193,7 +209,7 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
     if isinstance(decode_inputs, DenseDecodeInputs):
         graph_paged_qsa(query, key, value, self.kv_cache, output, decode_inputs, self.impl.scale)
         return
-    if self._long_qsa_310:
+    if self._requires_sparse_qsa_310 or self._native_qsa_decode_310:
         from .qsa_long import sparse_paged_qsa
 
         compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]

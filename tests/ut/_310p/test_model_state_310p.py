@@ -141,6 +141,23 @@ def test_qwen4_long_graph_uses_context_resolved_after_model_load():
     assert state._graph_group_columns[-1].item() == 2367
 
 
+def test_qwen4_native_decode_allocates_sparse_inputs_below_budget():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024))
+    state._graph_arange = torch.arange(2048)
+    state._graph_qsa = (torch.zeros(1, dtype=torch.long),)
+    state._graph_long_qsa = None
+    state._qsa_compress_ratio = 4
+
+    state._init_long_qsa_graph_inputs()
+    assert state._graph_long_qsa is None
+
+    state._use_native_qsa_decode = True
+    state._init_long_qsa_graph_inputs()
+    assert state._graph_long_qsa[3].shape == (2048,)
+    assert state._graph_long_qsa[4].shape == (512,)
+
+
 def test_qwen4_commits_only_gdn_state_when_a_verified_request_returns_to_plain_decode(monkeypatch):
     monkeypatch.setattr(Ascend310PMambaHybridModelState, "preprocess_state", lambda *args: None)
     monkeypatch.setattr(Ascend310PMambaHybridModelState, "mamba_prefix_caching", property(lambda _: False))

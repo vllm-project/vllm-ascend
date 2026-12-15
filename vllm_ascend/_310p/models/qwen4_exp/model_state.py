@@ -9,6 +9,7 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
+from .qsa import use_native_qsa_decode
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch, SparseDecodeInputs
 
 
@@ -36,10 +37,11 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         self._decode_graph = not vllm_config.model_config.enforce_eager
         if not self._decode_graph:
             return
+        self._use_native_qsa_decode = use_native_qsa_decode(vllm_config)
         self._native_single_replay = (
             vllm_config.scheduler_config.max_num_seqs == 1
             and not vllm_config.num_speculative_tokens
-            and get_ascend_config().enable_native_sparse_attention
+            and self._use_native_qsa_decode
         )
         budget = vllm_config.model_config.hf_text_config.indexer_budget
         self._graph_arange = torch.arange(budget, device=device, dtype=torch.int64)
@@ -52,7 +54,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             torch.ones((capacity, budget), device=device, dtype=torch.bool),
         )
         self._graph_long_qsa = None
-        self._requires_exact_qsa_graph = vllm_config.model_config.max_model_len > budget
+        self._requires_exact_qsa_graph = self._use_native_qsa_decode or vllm_config.model_config.max_model_len > budget
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
         self._graph_ple = (
             torch.zeros(max_requests, device=device, dtype=torch.int64),
@@ -77,7 +79,10 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         # Use that final value at graph capture and keep the buffers for replay.
         max_len = self.vllm_config.model_config.max_model_len
         if max_len <= self._graph_arange.numel():
-            return
+            if not getattr(self, "_use_native_qsa_decode", False):
+                return
+            # Keep a full TopK input extent for the native operator at short lengths.
+            max_len = self._graph_arange.numel()
         capacity = self._graph_qsa[0].numel()
         if getattr(self, "_graph_query_len", 1) != 1:
             raise ValueError("310P long QSA graph requires one query per request")
