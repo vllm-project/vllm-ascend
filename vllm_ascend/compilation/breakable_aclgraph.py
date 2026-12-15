@@ -30,7 +30,7 @@ from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.models.runtime_hooks import get_model_graph_replay_context
+from vllm_ascend.model_executor.runtime_hooks import get_model_graph_replay_context
 
 
 class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
