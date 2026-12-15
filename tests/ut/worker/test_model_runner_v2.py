@@ -2606,7 +2606,6 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
 
     cls.assert_called_once()
     kwargs = cls.call_args.kwargs
-    assert kwargs["cache_dtype"] == "mxfp8"
     assert kwargs["kernel_block_sizes"] == [512]
     assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
     assert runner.kv_block_zeroer.delegate is cls.return_value

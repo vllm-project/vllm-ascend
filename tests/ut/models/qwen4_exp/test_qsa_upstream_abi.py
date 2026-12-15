@@ -1009,6 +1009,7 @@ def test_target_topk_sharing_respects_parallel_modes(
         torch.nn.Module.__init__(self)
         assert vllm_config.parallel_config.prefill_context_parallel_size == 1
         assert vllm_config.parallel_config.decode_context_parallel_size == 1
+        self.attn_output_gate = True
         self.indexer = SimpleNamespace(
             configure_pcp_cache_backends=Mock(), configure_cache_format=Mock(), compress_ratio=4
         )
