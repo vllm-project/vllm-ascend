@@ -55,6 +55,6 @@ def build_replay_swa_slots(
 
     positions = replay_start[:, None] + torch.arange(capacity, device=replay_start.device)
     positions = torch.minimum(positions, original_seq_lens[:, None] - 1).clamp_min(0)
-    blocks = block_table.gather(1, positions.div(block_size, rounding_mode="floor"))
+    blocks = block_table.gather(1, positions // block_size).to(torch.int64)
     # Scheduler block IDs are nonnegative, including the null block at ID zero.
-    return torch.add(positions.remainder(block_size), blocks, alpha=block_size).flatten()
+    return (blocks * block_size + positions % block_size).flatten()

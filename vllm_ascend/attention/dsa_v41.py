@@ -197,7 +197,7 @@ def gather_replay_swa_cache(cache: torch.Tensor, slots: torch.Tensor) -> torch.T
         gathered = cache.flatten(0, 1).index_select(0, slots)
     else:
         # A view with padding between pages cannot flatten without copying the pool.
-        gathered = cache[slots.div(block_size, rounding_mode="floor"), slots.remainder(block_size)]
+        gathered = cache[slots // block_size, slots % block_size]
     return gathered.reshape(-1, block_size, 1, cache.shape[-1])
 
 
