@@ -1,0 +1,4 @@
+pr: 25995
+entries:
+  - category: bugfix
+    text: Fixed an unnecessary one-block prefix cache miss on dedicated prefill servers using MTP with a single full-attention KV cache group.
