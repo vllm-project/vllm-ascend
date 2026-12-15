@@ -25,7 +25,12 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
+from vllm_ascend.ascend_config import (
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+    is_mega_moe_supported,
+    is_optimized_deepgemm_mega_moe_requested,
+)
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -49,7 +54,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithAllGather,
     TokenDispatcherWithMC2,
 )
-from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.quant_type import DEEPGEMM_MEGA_MOE_MMA_TYPES, QuantType
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
 
@@ -74,11 +79,16 @@ def setup_moe_comm_method(
 ):
     moe_config.deepgemm_packed_weights = packed_weights
     # The weight loader and the model's communication snapshot must agree per layer.
+    # POD (`deep_gemm_mega_moe_opt`) targets W4A8 checkpoints via `deep_gemm_pod`
+    # and must not accept native W4A4 checkpoints.
+    is_supported_quant = quant_type == QuantType.W4A8MXFP or (
+        quant_type in DEEPGEMM_MEGA_MOE_MMA_TYPES and not is_optimized_deepgemm_mega_moe_requested()
+    )
     moe_config.deepgemm_mega_moe = (
         moe_config.ep_size > 1
-        and quant_type == QuantType.W4A8MXFP
         and packed_weights is not None
         and is_deepgemm_mega_moe_requested()
+        and is_supported_quant
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )

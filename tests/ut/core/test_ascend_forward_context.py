@@ -879,3 +879,33 @@ def test_prefill_mc2_capacity_keeps_per_rank_operator_limit(monkeypatch, fused, 
     config.speculative_config = None
     afc.set_mc2_tokens_capacity(config, 500, 1)
     assert afc.get_mc2_tokens_capacity() == expected
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "draft_quant", "expected"),
+    [
+        ("deep_gemm_mega_moe", QuantType.W4A8MXFP, MoECommType.FUSED_MC2),
+        ("deep_gemm_mega_moe", QuantType.W4A4MXFP, MoECommType.FUSED_MC2),
+        ("deep_gemm_mega_moe", QuantType.W8A8MXFP, MoECommType.ALLTOALL),
+        ("deep_gemm_mega_moe", QuantType.NONE, MoECommType.ALLTOALL),
+        ("deep_gemm_mega_moe_opt", QuantType.W4A8MXFP, MoECommType.FUSED_MC2),
+        ("deep_gemm_mega_moe_opt", QuantType.W4A4MXFP, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_moe_comm_method_deepgemm_draft_isolates_opt_from_w4a4(monkeypatch, moe_backend, draft_quant, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=128,
+        ep_world_size=8,
+        deepgemm_mega_moe=True,
+    )
+    monkeypatch.setattr(afc, "is_deepgemm_mega_moe_requested", lambda _cfg=None: True)
+    monkeypatch.setattr(
+        afc,
+        "is_optimized_deepgemm_mega_moe_requested",
+        lambda _cfg=None: moe_backend == "deep_gemm_mega_moe_opt",
+    )
+    config = _make_vllm_config(world_size=8, top_k_experts=4)
+    config.kernel_config = SimpleNamespace(moe_backend=moe_backend)
+    assert afc.select_moe_comm_method(256, config, is_draft_model=True, draft_moe_quant_type=draft_quant) == expected

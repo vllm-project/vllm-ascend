@@ -10,14 +10,23 @@ from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parall
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
+from vllm_ascend.ascend_config import (
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+    is_mega_moe_supported,
+    is_optimized_deepgemm_mega_moe_requested,
+)
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     MoECommPolicy,
     get_current_hardware_profile,
 )
-from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
+from vllm_ascend.quantization.quant_type import (
+    A5_SUPPORT_MEGA_MOE_QUANT_TYPES,
+    DEEPGEMM_MEGA_MOE_MMA_TYPES,
+    QuantType,
+)
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
     has_layer_idx,
@@ -432,7 +441,11 @@ def _select_capacity_and_world_size_moe_comm_method(
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
     if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
-        if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
+        draft_supported = draft_moe_quant_type == QuantType.W4A8MXFP or (
+            draft_moe_quant_type in DEEPGEMM_MEGA_MOE_MMA_TYPES
+            and not is_optimized_deepgemm_mega_moe_requested(vllm_config)
+        )
+        if not is_draft_model or draft_supported:
             return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1:
         if is_mega_moe_supported():

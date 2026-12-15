@@ -762,3 +762,63 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         self.assertEqual(out_scale_2d.shape, (4, 2, 2))
         self.assertIs(out_x_3d, existing_x)
         self.assertIs(out_scale_3d, existing_scale_3d)
+
+    def test_glm5_next_declares_deepgemm_packed_weights(self):
+        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
+
+        cases = [
+            ("glm5_next", 32, 1, DeepGemmPackedWeights(1, "fp4xfp4")),
+            ("glm5_next_text", 32, 0, DeepGemmPackedWeights(0, "fp4xfp4")),
+            ("deepseek_v41", 32, 1, None),
+            ("qwen3_moe", 32, 1, None),
+            ("glm5_next_text", 64, 1, None),
+        ]
+        for model_type, group_size, shared, expected in cases:
+            with self.subTest(model_type=model_type, group_size=group_size):
+                config = create_mock_vllm_config()
+                config.quant_config.quant_description = {"group_size": group_size}
+                config.model_config = SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type=model_type, n_shared_experts=shared)
+                )
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config",
+                        return_value=config,
+                    ),
+                    patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.require_mx_weight_format"),
+                ):
+                    scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
+                self.assertEqual(scheme.deepgemm_packed_weights, expected)
+
+    def test_process_weights_delegates_to_deepgemm_without_cann_reshape(self):
+        layer = nn.Module()
+        layer.moe_config = SimpleNamespace(deepgemm_mega_moe=True)
+        w13 = torch.randint(
+            0, 255, (self.num_experts, 2 * self.intermediate_size, self.hidden_size // 2), dtype=torch.uint8
+        )
+        w2 = torch.randint(0, 255, (self.num_experts, self.hidden_size, self.intermediate_size // 2), dtype=torch.uint8)
+        s13 = torch.randint(0, 255, (self.num_experts, 2 * self.intermediate_size, 4), dtype=torch.uint8)
+        s2 = torch.randint(0, 255, (self.num_experts, self.hidden_size, 8), dtype=torch.uint8)
+        layer.w13_weight_packed = nn.Parameter(w13, requires_grad=False)
+        layer.w2_weight_packed = nn.Parameter(w2, requires_grad=False)
+        layer.w13_weight_scale = nn.Parameter(s13, requires_grad=False)
+        layer.w2_weight_scale = nn.Parameter(s2, requires_grad=False)
+
+        fake_adapter = object()
+        with patch(
+            "vllm_ascend.ops.fused_moe.deepgemm_mega_moe.DeepGemmExperts",
+            return_value=fake_adapter,
+        ) as mock_experts:
+            self.scheme.process_weights_after_loading(layer)
+
+        mock_experts.assert_called_once_with(layer)
+        self.assertIs(layer._deepgemm_mega_moe, fake_adapter)
+        self.assertFalse(hasattr(layer, "w13_weight_packed"))
+        self.assertFalse(hasattr(layer, "w2_weight_packed"))
+        self.assertEqual(layer.w13_weight_scale.shape, (self.num_experts, 2 * self.intermediate_size, 4))
+        self.assertEqual(layer.w2_weight_scale.shape, (self.num_experts, self.hidden_size, 8))
+        views = self.scheme.get_eplb_weight_views(layer)
+        self.assertEqual(
+            views,
+            [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale],
+        )
