@@ -152,7 +152,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_ji
 pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py
 ```
 
-- For production operators, follow the [TileLang testing guidance](../contribution/contributing_tilelang_operators.md#testing) and place single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/`. Verify cold compilation and second-process persistent-cache reuse when changing compiler integration or dependencies.
+- For production operators, follow the [TileLang testing guidance](../contribution/contributing_tilelang_operators.md#testing) for single-card accuracy tests, nightly collection, and device guards. Verify cold compilation and second-process persistent-cache reuse when changing compiler integration or dependencies.
 
 ## Configuration and troubleshooting
 

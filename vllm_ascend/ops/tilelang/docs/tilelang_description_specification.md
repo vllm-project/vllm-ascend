@@ -45,20 +45,21 @@
 > [!NOTE]
 > **Test Case Instructions**
 >
-> - Place single-operator accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`, outside the shared `singlecard_ops/` suite.
-> - Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture.
+> - For nightly coverage, place new accuracy tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`. Both A3 and A5 collect this suite.
+> - Guard each module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`. Import `tilelang` and any modules that require it inside the test or a fixture.
+> - Give the exact test command for your operator. The single-card jobs do not collect the sibling `ops/tilelang/` directory. Run tests there explicitly, as in the Kimi example below.
 > - For inference scenarios, use the actual shapes and parameter combinations adopted by target models rather than arbitrarily constructed ones.
 > - Specify the reference implementation and apply the [reference accuracy criteria](../../../../docs/source/developer_guide/contribution/contributing_tilelang_operators.md#reference-accuracy-criteria).
-
-```bash
-pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py
-```
 
 ## Example
 
 See [KDA RecoverSSM Verify](kda_recoverssm.md) for a production operator document and
 [its single-card accuracy test](../../../../tests/e2e/nightly/single_node/ops/tilelang/test_kda_recoverssm.py)
 for reference comparisons and ACL Graph replay.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_kda_recoverssm.py
+```
 
 For JIT integration, see [TileLang JIT warmup on Ascend](../../../../docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md)
 and the [CopyKernel and MatmulKernel smoke tests](../../../../tests/e2e/pull_request/one_card/test_tilelang_a5.py).

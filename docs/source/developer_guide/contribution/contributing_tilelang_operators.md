@@ -7,9 +7,9 @@ for the TileLang integration roadmap.
 ## Deliverables checklist
 
 - [ ] PR description covering the changes, integration path and validation results.
-- [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`.
-- [ ] Markdown operator document: `vllm_ascend/ops/tilelang/docs/<operator>.md`, covering functionality, algorithm, parameters, constraints, origin and test entry points.
-- [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend the operator's existing test file for additional cases.
+- [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`. Update the [operator inventory](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/vllm_ascend/ops/tilelang/README.md).
+- [ ] Operator document at `vllm_ascend/ops/tilelang/docs/<operator>.md` following the [operator template](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md).
+- [ ] Single-card NPU accuracy tests. For nightly coverage, place new tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/`. See [Testing](#testing) for collection and device guards.
 - [ ] CPU unit tests, when applicable: `tests/ut/ops/tilelang/test_<operator>.py` for host-side wrapper or dispatch logic and `tests/ut/model_executor/warmup/` for warmup logic. Name warmup test files after the component they exercise.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
@@ -32,7 +32,7 @@ Contributors must provide the following content in the deliverables before merge
     - [ ] Functionality, inputs and outputs, production callers, and whether the operator is framework-wide or model-specific.
     - [ ] Motivation, such as model support, a bug fix, performance optimization, or temporary compatibility. Temporary implementations include a replacement and removal plan.
     - [ ] Cross-device compatibility and actual validation results. Device-specific optimization preserves functionality and correctness on other applicable devices through supported dispatch or an existing fallback.
-- [ ] The Markdown document follows `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`, describing functionality, algorithm, parameters, constraints, origin and differences, and test entry points.
+- [ ] The document follows the [operator template](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md) and describes functionality, algorithm, parameters, constraints, origin and differences, and test entry points.
 - [ ] The implementation matches the documented inputs, outputs and behavior, including dispatch conditions for hardware, dtype, shape, strides and configuration.
 - [ ] The operator is integrated into the corresponding model or shared operator call path through an existing CustomOp or attention entry point.
 - [ ] The integration provides the operator schema, FakeTensor implementation and mutation declarations (`mutates_args`) required by `torch.compile` when applicable.
@@ -66,7 +66,7 @@ For non-performance PRs, avoid unjustified performance regressions. New function
 
 - [ ] Source files meet these requirements:
     - [ ] Clear responsibility boundaries, reasonable reuse, and comments explaining important design choices. See [coding guidelines](#tilelang-operator-coding-guidelines).
-    - [ ] Clear naming consistent with surrounding code. Operator documents are named after the operator and follow the layout and inventory in `vllm_ascend/ops/tilelang/README.md`.
+    - [ ] Clear naming consistent with surrounding code. Name each operator document after the operator and follow the [package layout](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/vllm_ascend/ops/tilelang/README.md).
     - [ ] No silent changes to caller-visible dtype, layout, contents or external state. Permitted in-place behavior is documented and tested.
     - [ ] Compilation and execution errors retain their diagnostics.
 - [ ] The PR description includes a recompilation risk assessment based on [JIT specialization and recompilation](#jit-specialization-and-recompilation):
@@ -221,4 +221,14 @@ pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py
 
 These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests and the model coverage described above.
 
-Keep TileLang accuracy tests in `tests/e2e/nightly/single_node/ops/tilelang/`, outside the shared `singlecard_ops/` directory collected by both A3 and A5 jobs. Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture so pytest can collect the module when the package is unavailable. See [Testing](testing.md) for PR coverage requirements and runner selection.
+The [A3 and A5 single-card nightly jobs](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/.github/workflows/configs/nightly_config.yaml) both collect `tests/e2e/nightly/single_node/ops/singlecard_ops/`. For scheduled coverage, add new tests under `singlecard_ops/tilelang/test_<operator>.py`.
+
+Guard each module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`. Import `tilelang` and any modules that require it inside the test or a fixture so pytest can collect the module even when TileLang is unavailable.
+
+Extend existing tests in place. The sibling `ops/tilelang/` directory is outside both jobs. Run those tests explicitly on Ascend 950, as in this Kimi RecoverSSM example.
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_kda_recoverssm.py
+```
+
+See [Testing](testing.md) for PR coverage requirements and runner selection.
