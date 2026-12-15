@@ -228,9 +228,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if not self.is_prefill:
             return False
         if self._use_triton_lora:
-            # A graph captured with alternating slots can replay with one
-            # long segment. Schedule by token so it still uses all tiles.
-            return not _lora_is_capturing()
+            # Standalone TP projections and embeddings may be traced before
+            # capture. A fixed segment count can miss new segments on replay.
+            return not (torch.compiler.is_compiling() or _lora_is_capturing())
         # Torch SGMV uses repeat_interleave without output_size, which needs
         # synchronization to determine the output shape. During capture, use
         # Torch BGMV with the existing per-token indices. Eager still uses SGMV.
@@ -627,7 +627,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         x2d = x.view(-1, x.shape[-1])
         y2d = y.view(-1, y.shape[-1])
         expert_idx = expert_ids.view(-1).to(torch.long)
-        num_experts = lora_a_stacked[0].shape[1]
+        experts_a = lora_a_stacked[0].shape[1]
+        experts_b = lora_b_stacked[0].shape[1]
+        num_experts = max(experts_a, experts_b)
 
         lora_idx_safe = token_lora_mapping.clamp(min=0)
         enabled = (token_lora_mapping >= 0) & adapter_enabled[lora_idx_safe].bool()
@@ -636,6 +638,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             lora_idx_safe * num_experts + expert_idx,
             torch.full_like(token_lora_mapping, -1),
         ).contiguous()
+        shrink_idx = expand_idx = combined_idx
+        if experts_a != experts_b:
+            # Shared W13 A or W2 B stores one matrix per adapter, while
+            # the other factor still uses the flattened expert index.
+            shared_idx = torch.where(enabled, lora_idx_safe, -1).contiguous()
+            if experts_a == 1:
+                shrink_idx = shared_idx
+            else:
+                expand_idx = shared_idx
 
         # bgmv_shrink writes fp32 (its Y_T); bgmv_expand reads fp32 (its X_T),
         # so the shrink buffer is fp32.
@@ -653,13 +664,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             a_flat = a.view(-1, rank, a.shape[-1])
             b_flat = b.view(-1, out_size, rank)
 
-            self.bgmv_shrink(x2d, a_flat, shrink_out, combined_idx, 1.0)
+            self.bgmv_shrink(x2d, a_flat, shrink_out, shrink_idx, 1.0)
 
             delta = shrink_out
             if mul_routed_weight and topk_weights is not None:
                 delta = shrink_out * topk_weights.view(-1, 1)
 
-            self.bgmv_expand_slice(delta, b_flat, y2d, combined_idx, cur_offset, out_size, add_inputs=True)
+            self.bgmv_expand_slice(delta, b_flat, y2d, expand_idx, cur_offset, out_size, add_inputs=True)
             cur_offset += out_size
 
     def add_lora_logits(
