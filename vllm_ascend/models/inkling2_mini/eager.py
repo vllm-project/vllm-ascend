@@ -266,6 +266,7 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, ta
             output,
         )
         return
+    output[md.starts[-1] :].zero_()
     repeats = self.num_heads // self.num_kv_heads
     for req, (start, end) in enumerate(zip(md.starts, md.starts[1:])):
         if start == end:
