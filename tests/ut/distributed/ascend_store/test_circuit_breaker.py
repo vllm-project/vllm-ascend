@@ -94,6 +94,7 @@ class TestStoreCircuitBreaker(unittest.TestCase):
 
         self.assertEqual(breaker.state, CircuitState.OPEN)
         self.assertEqual(breaker.open_reason, "metadata")
+        self.assertEqual(breaker.pending_recovery, frozenset({"metadata"}))
         self.assertIsNone(breaker.acquire("metadata"))
         self.assertIsNone(breaker.acquire("transfer"))
 
@@ -226,6 +227,77 @@ class TestStoreCircuitBreaker(unittest.TestCase):
         self.assertEqual(len(probes), 1)
         self.assertTrue(probes[0].is_probe)
 
+    def test_failed_metadata_probe_preserves_pending_transfer_recovery(self):
+        clock = _FakeClock()
+        breaker = StoreCircuitBreaker(CircuitBreakerConfig(failure_threshold=2, cooldown_s=10.0), clock=clock)
+
+        for _ in range(2):
+            tok = breaker.acquire("transfer")
+            assert tok is not None
+            breaker.record_failure(tok)
+        self.assertEqual(breaker.state, CircuitState.OPEN)
+        self.assertEqual(breaker.pending_recovery, frozenset({"transfer"}))
+
+        # Transient master outage during metadata probe must not erase pending transfer recovery.
+        clock.advance(10.0)
+        meta_probe_fail = breaker.acquire("metadata")
+        assert meta_probe_fail is not None and meta_probe_fail.is_probe
+        breaker.record_failure(meta_probe_fail)
+        self.assertEqual(breaker.state, CircuitState.OPEN)
+        self.assertEqual(breaker.pending_recovery, frozenset({"metadata", "transfer"}))
+        self.assertIsNone(breaker.acquire("transfer"))
+
+        # Master recovers on next probe, but circuit must stay open until transfer also passes.
+        clock.advance(10.0)
+        meta_probe_ok = breaker.acquire("metadata")
+        assert meta_probe_ok is not None and meta_probe_ok.is_probe
+        breaker.record_success(meta_probe_ok)
+        self.assertEqual(breaker.state, CircuitState.OPEN)
+        self.assertEqual(breaker.pending_recovery, frozenset({"transfer"}))
+        self.assertIsNone(breaker.acquire("metadata"))
+
+        # Transfer probe still failing keeps circuit open.
+        xfer_probe_fail = breaker.acquire("transfer")
+        assert xfer_probe_fail is not None and xfer_probe_fail.is_probe
+        breaker.record_failure(xfer_probe_fail)
+        self.assertEqual(breaker.state, CircuitState.OPEN)
+        self.assertEqual(breaker.pending_recovery, frozenset({"transfer"}))
+
+        # Next cooldown: metadata probe + transfer probe both succeed -> closes circuit.
+        clock.advance(10.0)
+        meta_probe_ok2 = breaker.acquire("metadata")
+        assert meta_probe_ok2 is not None
+        breaker.record_success(meta_probe_ok2)
+        xfer_probe_ok = breaker.acquire("transfer")
+        assert xfer_probe_ok is not None and xfer_probe_ok.is_probe
+        breaker.record_success(xfer_probe_ok)
+        self.assertEqual(breaker.state, CircuitState.CLOSED)
+        self.assertEqual(breaker.pending_recovery, frozenset())
+
+    def test_transfer_probe_success_arms_metadata_probe_when_metadata_still_pending(self):
+        clock = _FakeClock()
+        breaker = StoreCircuitBreaker(CircuitBreakerConfig(failure_threshold=1, cooldown_s=10.0), clock=clock)
+
+        tok = breaker.acquire("metadata")
+        assert tok is not None
+        breaker.record_failure(tok)
+        self.assertEqual(breaker.pending_recovery, frozenset({"metadata"}))
+
+        # A transfer probe arriving first clears transfer but still requires metadata recovery.
+        clock.advance(10.0)
+        xfer_probe = breaker.acquire("transfer")
+        assert xfer_probe is not None and xfer_probe.is_probe
+        breaker.record_success(xfer_probe)
+        self.assertEqual(breaker.state, CircuitState.OPEN)
+        self.assertEqual(breaker.pending_recovery, frozenset({"metadata"}))
+
+        # Armed metadata probe runs immediately without waiting another cooldown.
+        meta_probe = breaker.acquire("metadata")
+        assert meta_probe is not None and meta_probe.is_probe
+        breaker.record_success(meta_probe)
+        self.assertEqual(breaker.state, CircuitState.CLOSED)
+        self.assertEqual(breaker.pending_recovery, frozenset())
+
 
 class TestMooncakeBackendCircuitBreaker(unittest.TestCase):
     @staticmethod
@@ -328,6 +400,88 @@ class TestMooncakeBackendCircuitBreaker(unittest.TestCase):
         backend.store.batch_get_into_multi_buffers.return_value = [-704]
         for _ in range(4):
             self.assertEqual(backend.get(["k1"], [[1]], [[8]]), [-704])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.CLOSED)
+
+    def test_layerwise_session_start_does_not_mask_range_transfer_failures_or_close_circuit(self):
+        backend, clock = self._make_backend(threshold=3, cooldown_s=10.0)
+        backend.store.batch_is_exist.return_value = [1]
+        backend.store.batch_get_session_start.return_value = [0]
+        backend.store.batch_get_into_multi_buffer_ranges.return_value = [-800]
+        backend.store.batch_get_session_end.return_value = 0
+
+        # Each request succeeds in batch_get_start, then fails batch_copy_get once
+        # (remaining layers drop the row). Session-start success must NOT reset
+        # the transfer failure streak, so the 3rd request opens the breaker.
+        for _ in range(3):
+            self.assertEqual(backend.batch_get_start(["k1"]), [0])
+            self.assertEqual(backend.batch_copy_get(["k1"], [[100]], [[64]], [[0]]), [-800])
+
+        assert backend._circuit_breaker is not None
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        self.assertEqual(backend._circuit_breaker.pending_recovery, frozenset({"transfer"}))
+        self.assertEqual(backend.batch_get_start(["k1"]), [-900])
+        self.assertEqual(backend.batch_copy_get(["k1"], [[100]], [[64]], [[0]]), [-900])
+        self.assertEqual(backend.batch_get_end(["k1"]), 0)
+
+        # After cooldown: exists() probe succeeds -> allows at most one session_start
+        # prelude (second session_start short-circuits) -> session_start success does
+        # NOT close the circuit -> range copy failing keeps circuit open.
+        clock.advance(10.0)
+        self.assertEqual(backend.exists(["k1"]), [1])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        self.assertEqual(backend.batch_get_start(["k1"]), [0])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        self.assertEqual(backend.batch_get_start(["k2"]), [-900])
+        self.assertEqual(backend.batch_copy_get(["k1"], [[100]], [[64]], [[0]]), [-800])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+
+        # Direct layerwise probe (without exists): neutral range result (-704)
+        # keeps circuit open without wedging future probes.
+        clock.advance(10.0)
+        backend.store.batch_get_into_multi_buffer_ranges.return_value = [-704]
+        self.assertEqual(backend.batch_get_start(["k1"]), [0])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        self.assertEqual(backend.batch_copy_get(["k1"], [[100]], [[64]], [[0]]), [-704])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+
+        # Actual byte transfer succeeds -> closes the breaker.
+        clock.advance(10.0)
+        backend.store.batch_get_into_multi_buffer_ranges.return_value = [64]
+        self.assertEqual(backend.batch_get_start(["k1"]), [0])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        self.assertEqual(backend.batch_copy_get(["k1"], [[100]], [[64]], [[0]]), [64])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.CLOSED)
+
+    def test_session_start_outage_requires_transfer_probe_and_empty_batch_is_neutral(self):
+        backend, clock = self._make_backend(threshold=2, cooldown_s=10.0)
+        backend.store.batch_is_exist.return_value = [1]
+        backend.store.batch_put_session_start.return_value = [-900]
+        backend.store.batch_put_from_multi_buffer_ranges.return_value = []
+
+        # Empty range result is neutral and does not reset transfer failure streak.
+        self.assertEqual(backend.batch_put_start(["k1"], [64]), [-900])
+        self.assertEqual(backend.batch_copy_put([], [], [], []), [])
+        self.assertEqual(backend.batch_put_start(["k1"], [64]), [-900])
+
+        assert backend._circuit_breaker is not None
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        self.assertEqual(backend._circuit_breaker.pending_recovery, frozenset({"transfer"}))
+
+        # Healthy exists() alone must NOT close a circuit opened by session_start failures.
+        clock.advance(10.0)
+        self.assertEqual(backend.exists(["k1"]), [1])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        # Empty range copy probe is neutral -> still OPEN.
+        self.assertEqual(backend.batch_copy_put([], [], [], []), [])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+
+        # Full put session_start + non-empty byte copy closes circuit.
+        clock.advance(10.0)
+        backend.store.batch_put_session_start.return_value = [0]
+        backend.store.batch_put_from_multi_buffer_ranges.return_value = [0]
+        self.assertEqual(backend.batch_put_start(["k1"], [64]), [0])
+        self.assertEqual(backend._circuit_breaker.state, CircuitState.OPEN)
+        self.assertEqual(backend.batch_copy_put(["k1"], [[100]], [[64]], [[0]]), [0])
         self.assertEqual(backend._circuit_breaker.state, CircuitState.CLOSED)
 
     def test_inject_store_rpc_timeout(self):
