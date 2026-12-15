@@ -525,8 +525,7 @@ class NPUPlatform(Platform):
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
 
-        # PCP keeps its distributed backend; eligible local draft layers use CANN FlashAttn.
-        if not attn_selector_config.use_pcp and _validate_flash_attn_backend(backend_key, attn_selector_config):
+        if _validate_flash_attn_backend(backend_key, attn_selector_config):
             # vLLM resolves this import path to the backend class.
             return "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
 
@@ -918,7 +917,7 @@ class NPUPlatform(Platform):
         cls._validate_indexer_pp_config(vllm_config)
 
         _validate_target_dcp_config(vllm_config)
-        _validate_deepseek_v41_adaptive_config(vllm_config)
+        _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
@@ -2220,12 +2219,16 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
     if spec is None or spec.draft_model_config is None:
         return False
     model_tag = getattr(backends, "model_tag", None)
+    if model_tag == "backbone" and getattr(getattr(config, "quant_config", None), "enable_c8_quant", False):
+        return False
     if model_tag == "dspark_head" and {
         "MiniMaxM31FlashA3DSparkModel",
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if not _is_supported_flash_attn_draft(spec, model_tag):
+    if "Qwen3ForCausalLM" not in (
+        config.model_config.hf_config.architectures or ()
+    ) and not _is_supported_flash_attn_draft(spec, model_tag):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -2668,20 +2671,19 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     return None
 
 
-def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:
+def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is None or not spec.enable_adaptive_verification:
         return
-    if _get_deepseek_v4_variant(vllm_config.model_config) != "V4.1":
-        return
+
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
-    # CP partitions from host boundaries, which do not describe the per-request
-    # draft budgets allocated on device by adaptive verification.
+    # Adaptive verification can change query boundaries on device after
+    # the host has computed the lengths used for context parallelism.
     if pcp_size > 1 or dcp_size > 1:
         raise ValueError(
-            "DeepSeek V4.1 adaptive verification on Ascend does not support "
+            "Adaptive verification on Ascend does not support "
             f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
             "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
             "or set enable_adaptive_verification=false in --speculative-config."

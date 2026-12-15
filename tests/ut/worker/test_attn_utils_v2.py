@@ -1150,6 +1150,7 @@ def test_build_attn_metadata_factory_applies_state(monkeypatch, state_kwargs, fa
         is_prefilling=is_prefilling,
         attn_state=factory_state,
         offload_kwargs={"copy_sfa_draft_index": 2},
+        draft_index=1,
     ):
         metadata = attn_utils._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(**state_kwargs)
 
@@ -1158,6 +1159,7 @@ def test_build_attn_metadata_factory_applies_state(monkeypatch, state_kwargs, fa
     assert captured_kwargs["is_prefilling"] is is_prefilling
     assert captured_kwargs["attn_state"] == factory_state
     assert captured_kwargs["copy_sfa_draft_index"] == 2
+    assert captured_kwargs["draft_index"] == 1
 
 
 def test_gqa_pcp_cache_keeps_tp_local_kv_heads(monkeypatch):
@@ -2527,6 +2529,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
         seq_lens_np=np.array([1], dtype=np.int32),
         positions=torch.tensor([0], dtype=torch.int64),
         for_cudagraph_capture=for_cudagraph_capture,
+        draft_index=1,
     )
 
     assert metadata["layer.0"] is is_prefilling
@@ -2534,6 +2537,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     assert builder.common_attn_metadata is not None
     assert builder.common_attn_metadata.pcp_context is pcp_context
     assert builder.common_attn_metadata.pcp_cache_group_idx == 0
+    assert builder.common_attn_metadata.draft_index == 1
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["mla", "sfa-c8"])
