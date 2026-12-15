@@ -138,7 +138,6 @@ from vllm_ascend.worker.v2.aclgraph_recapture import (
     get_runner_aclgraph_state,
     recapture_runner_aclgraphs,
     release_runner_aclgraphs,
-    validate_recapture_scope,
 )
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -797,18 +796,6 @@ class NPUModelRunner(GPUModelRunner):
             self._zero_null_block()
         return size
 
-    def _validate_main_model_aclgraph_recapture(
-        self,
-    ) -> tuple[ModelAclGraphManager, list[BatchExecutionDescriptor]]:
-        """Validate weight-resident FULL_DECODE_ONLY main-model ACLGraph recapture."""
-        scope = validate_recapture_scope(
-            self,
-            include_target=True,
-            include_speculator=False,
-        )
-        assert scope.target_manager is not None
-        return scope.target_manager, scope.target_descriptors
-
     def get_acl_graph_state(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of target and speculator ACLGraph state."""
         return get_runner_aclgraph_state(self)
@@ -842,23 +829,6 @@ class NPUModelRunner(GPUModelRunner):
             reset_global_pool=reset_global_pool,
             include_target=include_target,
             include_speculator=include_speculator,
-        )
-
-    def release_main_model_aclgraphs(self, *, reset_global_pool: bool = True) -> dict[str, Any]:
-        """Synchronize device, drop main-model ACLGraphs, and optionally regenerate the global pool."""
-        return self.release_aclgraphs(
-            reset_global_pool=reset_global_pool,
-            include_target=True,
-            include_speculator=False,
-        )
-
-    @torch.inference_mode()
-    def recapture_main_model_aclgraphs(self, *, reset_global_pool: bool = True) -> dict[str, Any]:
-        """Release and recapture FULL_DECODE_ONLY main-model ACLGraphs without weight reload."""
-        return self.recapture_aclgraphs(
-            reset_global_pool=reset_global_pool,
-            include_target=True,
-            include_speculator=False,
         )
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the

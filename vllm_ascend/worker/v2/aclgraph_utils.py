@@ -262,22 +262,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             wrapper.graph_pool = fresh_pool
         return fresh_pool
 
-    def validate_main_model_recapture(self) -> list[BatchExecutionDescriptor]:
-        """Validate narrow PR #1 scope: main-model FULL_DECODE_ONLY recapture."""
-        if self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
-            raise NotImplementedError(
-                f"Main-model ACLGraph recapture currently supports FULL_DECODE_ONLY only, got {self.cudagraph_mode}."
-            )
-        descriptors = [desc for descs in self._capture_descs.values() for desc in descs]
-        if not descriptors:
-            raise RuntimeError("No captured graph descriptors configured for main-model recapture.")
-        non_full = [desc for desc in descriptors if desc.cg_mode != CUDAGraphMode.FULL]
-        if non_full:
-            raise NotImplementedError(
-                "Main-model ACLGraph recapture only supports FULL decode descriptors in this initial PR."
-            )
-        return descriptors
-
 
 class ModelWithContext(nn.Module):
     """Define a wrapper model to inject forward context.
