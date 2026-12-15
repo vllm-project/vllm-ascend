@@ -22,6 +22,32 @@ def release_pcp_kwargs(**kwargs: bool) -> dict[str, Any]:
     return {}
 
 
+def make_scheduler_kv_cache_config(worker_config: Any) -> KVCacheConfig:
+    """Build a scheduler KVCacheConfig across pre- and post-#71176 vLLM."""
+    from vllm.v1.core import kv_cache_utils
+
+    if hasattr(kv_cache_utils, "generate_scheduler_kv_cache_config"):
+        return kv_cache_utils.generate_scheduler_kv_cache_config([worker_config])
+    return KVCacheConfig(
+        num_blocks=worker_config.num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=list(worker_config.kv_cache_groups),
+        hisparse_host_num_blocks=getattr(worker_config, "hisparse_host_num_blocks", None),
+        hisparse_host_block_stride=getattr(worker_config, "hisparse_host_block_stride", None),
+        hisparse_shared_host_pool=getattr(worker_config, "hisparse_shared_host_pool", False),
+        needs_kv_cache_zeroing=getattr(worker_config, "needs_kv_cache_zeroing", False),
+    )
+
+
+def project_kv_cache_groups(global_groups: list[Any], local_layers: Any) -> list[Any]:
+    """Project global KV cache groups onto a stage's layers across vLLM revisions."""
+    from vllm.v1.core import kv_cache_planning
+
+    if hasattr(kv_cache_planning, "_project_kv_cache_groups_to_worker"):
+        return kv_cache_planning._project_kv_cache_groups_to_worker(global_groups, local_layers)
+    return [group.for_layers(local_layers) for group in global_groups]
+
+
 def layer_name(index):
     return f"model.layers.{index}.self_attn.attn"
 

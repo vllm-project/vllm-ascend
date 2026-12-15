@@ -14,6 +14,8 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     UniformTypeKVCacheSpecs,
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
@@ -145,7 +147,7 @@ def _get_layer_compress_ratio(
 def _get_group_spec_ratios(group: object) -> set[int | None]:
     if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
         # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
+        return {getattr(spec, "compress_ratio", None) for spec in get_group_distinct_specs(group)}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()
@@ -227,7 +229,7 @@ def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[in
     if kv_cache_config is None:
         return set()
     group_ids: set[int] = set()
-    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+    for group_id, group in enumerate(get_global_kv_cache_groups(kv_cache_config)):
         for name in group.layer_names:
             spec = get_group_layout(group)
             if isinstance(spec, UniformTypeKVCacheSpecs):

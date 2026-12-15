@@ -1,5 +1,5 @@
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -55,6 +55,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_wor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyServer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendStoreHandshakeMetadata,
     AscendStoreKVConnectorWorkerMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
@@ -356,12 +357,28 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return tuple(groups["prefix_groups"])
         return super().get_loaded_kv_cache_group_ids(request)
 
+    def _apply_handshake_metadata(
+        self,
+        metadata: Mapping[Any, "KVConnectorHandshakeMetadata"],
+    ) -> None:
+        if isinstance(self.connector_scheduler, LayerwiseKVPoolScheduler) and any(
+            isinstance(item, AscendStoreHandshakeMetadata) and item.has_layer_reuse for item in metadata.values()
+        ):
+            self.connector_scheduler.layerwise_offload = True
+
+    def set_xfer_handshake_metadata(
+        self,
+        metadata: dict[int, "KVConnectorHandshakeMetadata"],
+    ) -> None:
+        """Apply worker handshake facts while ignoring unrelated P/D metadata."""
+        self._apply_handshake_metadata(metadata)
+
     def set_xfer_handshake_metadata_pp_aware(
         self,
         metadata: dict[tuple[int, int], "KVConnectorHandshakeMetadata"],
     ) -> None:
-        """Ignore P/D handshake metadata because AscendStore handles PP via pool keys."""
-        pass
+        """Apply worker handshake facts while ignoring unrelated P/D metadata."""
+        self._apply_handshake_metadata(metadata)
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
@@ -438,6 +455,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Worker Side Methods
     ############################################################
+    def get_handshake_metadata(self) -> "KVConnectorHandshakeMetadata | None":
+        if self.connector_worker is None or not getattr(self.connector_worker, "layerwise_offload", False):
+            return None
+        return AscendStoreHandshakeMetadata(has_layer_reuse=True)
+
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
         """Pure forwarder: the layerwise transfer gate is evaluated by the worker.
 

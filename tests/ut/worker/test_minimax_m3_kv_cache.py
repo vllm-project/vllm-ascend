@@ -5,10 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.kvpp_utils import make_scheduler_kv_cache_config
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     SlidingWindowSpec,
@@ -169,7 +170,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
             assert layouts["main.index_cache"].block_size == 256 * shards
             assert layouts["main"].page_size_bytes == layouts["main.index_cache"].page_size_bytes == 2 * page_bytes
     built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
-    scheduler_cache = generate_scheduler_kv_cache_config([built])
+    scheduler_cache = make_scheduler_kv_cache_config(built)
     assert scheduler_cache.num_blocks == built.num_blocks == 5
     config.cache_config.block_size = min(spec.block_size for spec in layouts.values())
     assert get_indexer_cp_size(config) == shards  # Final scheduling spans may exceed the initial 128-token page.
@@ -187,7 +188,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
 def test_minimax_group_admission_prefix_reuse_and_recycling(tp):
     config = _config(tp, 512)
     plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, _minimax_groups(config, tp), 8)
-    plan = generate_scheduler_kv_cache_config([plan])
+    plan = make_scheduler_kv_cache_config(plan)
     block_size = 128 * tp
     coordinator = get_kv_cache_coordinator(
         kv_cache_config=plan,

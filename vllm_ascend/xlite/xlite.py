@@ -52,6 +52,7 @@ from xlite._C import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.core.kv_cache_compat import get_global_kv_cache_groups, get_group_distinct_specs
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.utils import vllm_version_is
@@ -75,12 +76,6 @@ if TYPE_CHECKING:
     from vllm_ascend.xlite.xlite_model_runner import XliteModelRunnerV2
 
     XliteModelRunner: TypeAlias = XliteModelRunnerV2
-
-
-def _legacy_group_specs(group: Any) -> tuple[Any, ...]:
-    group_spec = group.kv_cache_spec
-    per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
-    return tuple(per_layer_specs.values()) if per_layer_specs is not None else (group_spec,)
 
 
 XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
@@ -856,8 +851,7 @@ class HybridXliteBase(StandardXliteModel):
         groups = list(enumerate(kv_cache_groups))
 
         def is_mamba(group: Any) -> bool:
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
-            return any(isinstance(spec, MambaSpec) for spec in specs)
+            return any(isinstance(spec, MambaSpec) for spec in get_group_distinct_specs(group))
 
         main_gid = next(
             (gid for gid, group in groups if not is_mamba(group)),
@@ -1493,7 +1487,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         tail_gid: int | None = None
 
         for gid, group in enumerate(kv_cache_groups):
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = get_group_distinct_specs(group)
             if any(isinstance(spec, MambaSpec) for spec in specs):
                 mamba_gids.append(gid)
             elif any(
@@ -1771,7 +1765,7 @@ class XliteWrapper:
 
     def _kv_cache_groups(self) -> list[Any]:
         config = getattr(self.npu_runner, "kv_cache_config", None)
-        return list(config.kv_cache_groups) if config is not None else []
+        return list(get_global_kv_cache_groups(config)) if config is not None else []
 
     def _select_main_common_group(self, by_group: dict[int, Any], kv_cache_groups: Sequence[Any]) -> Any:
         """Return the main group's common metadata (default: group 0)."""
@@ -1855,7 +1849,7 @@ class XliteWrapper:
                 f"xlite hybrid: extra group {gid} gained a kernel block expansion; its table needs mapping"
             )
             group = kv_cache_groups[gid]
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = get_group_distinct_specs(group)
             mamba_spec = next((spec for spec in specs if isinstance(spec, MambaSpec)), None)
             if mamba_spec is not None:
                 if vllm_version_is("0.34.0"):

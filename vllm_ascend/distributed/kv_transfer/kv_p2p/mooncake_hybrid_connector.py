@@ -54,6 +54,8 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    get_global_kv_cache_groups,
+    get_group_distinct_specs,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
@@ -580,8 +582,8 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
         self.kv_cache_specs = [
-            next(iter(group.distinct_specs), None) if not vllm_version_is("0.34.0") else group.kv_cache_spec
-            for group in kv_cache_config.kv_cache_groups
+            next(iter(get_group_distinct_specs(group)), None) if not vllm_version_is("0.34.0") else group.kv_cache_spec
+            for group in get_global_kv_cache_groups(kv_cache_config)
         ]
         self.block_size = self.vllm_config.cache_config.block_size
         self.num_layers = self.model_config.hf_text_config.num_hidden_layers
@@ -1463,9 +1465,9 @@ class MooncakeConnectorScheduler:
         self.need_truncate = self.use_compress
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
-        for group in kv_cache_config.kv_cache_groups:
+        for group in get_global_kv_cache_groups(kv_cache_config):
             if not vllm_version_is("0.34.0"):
-                specs = list(group.distinct_specs)
+                specs = list(get_group_distinct_specs(group))
                 block_size = group.block_size
                 window = group.sliding_window_reach
             else:

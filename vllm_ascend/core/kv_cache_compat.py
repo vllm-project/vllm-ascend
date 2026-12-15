@@ -6,9 +6,9 @@ Remove this bridge after Ascend's native manager-config migration lands.
 """
 
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1 import kv_cache_interface as kvi
 
@@ -486,11 +486,34 @@ def get_group_layer_layouts(group, *, excluded_layers: Collection[str] = ()) -> 
     }
 
 
+def get_global_kv_cache_groups(kv_cache_config: kvi.KVCacheConfig | None) -> Sequence[Any]:
+    """Return whole-model KV cache groups when exposed by vLLM PR #71176."""
+    if kv_cache_config is None:
+        return ()
+    return getattr(kv_cache_config, "global_kv_cache_groups", None) or kv_cache_config.kv_cache_groups
+
+
+def get_group_distinct_specs(group: Any) -> tuple[kvi.KVCacheSpec, ...]:
+    """Return distinct physical layouts for a KV cache group across vLLM revisions."""
+    distinct = getattr(group, "distinct_specs", None)
+    if distinct is not None:
+        return distinct
+    kv_cache_specs = getattr(group, "kv_cache_specs", None)
+    if kv_cache_specs is not None:
+        return tuple(dict.fromkeys(kv_cache_specs.values()))
+    kv_cache_spec = getattr(group, "kv_cache_spec", None)
+    if kv_cache_spec is None:
+        return ()
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        return tuple(dict.fromkeys(kv_cache_spec.kv_cache_specs.values()))
+    return (kv_cache_spec,)
+
+
 def get_group_layout(group) -> kvi.KVCacheSpec:
     """Present a legacy layout to Ascend code that plans physical storage."""
     if vllm_version_is("0.34.0") or not isinstance(group, kvi.KVCacheGroup):
         return group.kv_cache_spec
-    distinct = group.distinct_specs
+    distinct = get_group_distinct_specs(group)
     if len(distinct) == 1:
         return _legacy_group_spec(group, distinct[0])
     return UniformTypeKVCacheSpecs(

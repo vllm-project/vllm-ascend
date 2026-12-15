@@ -99,10 +99,16 @@ class PreemptOffloadScheduler:
             vllm_config.kv_events_config is not None and vllm_config.kv_events_config.enable_kv_cache_events
         )
 
+        pipeline_stages = getattr(kv_cache_config, "pipeline_stages", ())
+        cpu_total_bytes = (
+            self.num_cpu_blocks * max(stage.bytes_per_block for stage in pipeline_stages)
+            if pipeline_stages
+            else sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors)
+        )
         logger.info(
             "PreemptOffloadScheduler: allocating %d CPU blocks (%.2f GB) for preempt offload, prefix caching=%s",
             self.num_cpu_blocks,
-            sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors) / (1024**3),
+            cpu_total_bytes / (1024**3),
             self.enable_offload_prefix_caching,
         )
 
@@ -195,16 +201,17 @@ class PreemptOffloadScheduler:
         from vllm.v1.kv_cache_interface import KVCacheConfig as KVCacheConfigCls
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
-        assert gpu_config.kv_cache_tensors
-        gpu_kv_cache_tensors = []
-        for t in gpu_config.kv_cache_tensors:
-            if get_kv_cache_tensor_layers(t):
-                gpu_kv_cache_tensors.append(t)
-        gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
+        pipeline_stages = getattr(gpu_config, "pipeline_stages", ())
+        gpu_kv_cache_tensors = [t for t in gpu_config.kv_cache_tensors if get_kv_cache_tensor_layers(t)]
         num_gpu_blocks = gpu_config.num_blocks
         if cpu_capacity_bytes is None:
             num_cpu_blocks = max(1, int(offload_host_memory_ratio * num_gpu_blocks))
+        elif pipeline_stages:
+            bytes_per_block = max(stage.bytes_per_block for stage in pipeline_stages)
+            num_cpu_blocks = max(1, cpu_capacity_bytes // bytes_per_block)
         else:
+            assert gpu_kv_cache_tensors
+            gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
             num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes)
         cpu_tensors = [
             KVCacheTensor(

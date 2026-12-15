@@ -263,8 +263,7 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
 def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp_layer_names(
     draft_first, non_causal, empty_pp_layers
 ):
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
+    from tests.ut.kvpp_utils import make_scheduler_kv_cache_config
     from vllm_ascend.utils import vllm_version_is
 
     target = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -284,12 +283,13 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     else:
         result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
     assert result.dspark_draft_only_group_ids == (0, 3)
-    scheduler_config = generate_scheduler_kv_cache_config([result])
-    assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
+    scheduler_config = make_scheduler_kv_cache_config(result)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
     if vllm_version_is("0.34.0"):
+        assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
         assert scheduler_config.kv_cache_groups[1].kv_cache_spec == next(iter(layer_specs.values()))
     else:
+        assert tuple(i for i, g in enumerate(scheduler_config.kv_cache_groups) if g.draft_prefix_only) == (0, 3)
         assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
     assert result.kv_cache_groups == original_groups
 
@@ -304,7 +304,10 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     scheduler.num_mamba_speculative_blocks_by_group = {}
     scheduler._finished_partial_tail_metas = {}
     scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4)
-    scheduler.dspark_draft_only_group_ids = frozenset(scheduler_config.dspark_draft_only_group_ids)
+    scheduler.dspark_draft_only_group_ids = LayerwiseKVPoolScheduler._resolve_dspark_draft_only_group_ids(
+        scheduler_config
+    )
+    assert scheduler.dspark_draft_only_group_ids == frozenset({0, 3})
     draft_keys = scheduler.dspark_prefix_keys.make_hit_check_keys("block-hash")
     for group_id in (0, 3):
         assert scheduler._make_layerwise_hit_check_keys(group_id, "block-hash") == draft_keys
@@ -346,10 +349,10 @@ def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_
 
 
 def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers):
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _project_kv_cache_groups_to_worker
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
-    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from tests.ut.kvpp_utils import make_layer_cache_configs, project_kv_cache_groups
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     layer_configs = make_layer_cache_configs(
@@ -365,12 +368,36 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=groups):
         annotated = builder.get_kv_cache_groups(config, layer_configs)
     worker_names = {"target-only"} if empty_pp_layers else {"target-only", *layer_specs}
-    projected = _project_kv_cache_groups_to_worker(annotated, {name: layer_configs[name] for name in worker_names})
+    projected = project_kv_cache_groups(annotated, {name: layer_configs[name] for name in worker_names})
     before = copy.deepcopy(projected)
     planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
         result = builder.get_kv_cache_config_from_groups(config, projected, 4)
     return result, before
+
+
+def test_ascend_store_connector_handshake_propagates_layer_reuse():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendStoreHandshakeMetadata
+
+    worker_connector = AscendStoreConnector.__new__(AscendStoreConnector)
+    worker_connector.connector_worker = SimpleNamespace(layerwise_offload=False)
+    assert worker_connector.get_handshake_metadata() is None
+
+    worker_connector.connector_worker.layerwise_offload = True
+    handshake = worker_connector.get_handshake_metadata()
+    assert handshake == AscendStoreHandshakeMetadata(has_layer_reuse=True)
+
+    scheduler_connector = AscendStoreConnector.__new__(AscendStoreConnector)
+    scheduler_connector.connector_scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    scheduler_connector.connector_scheduler.layerwise_offload = False
+
+    # Unrelated P/D handshake payloads must not flip layerwise_offload.
+    scheduler_connector.set_xfer_handshake_metadata_pp_aware({(0, 0): SimpleNamespace(has_layer_reuse=True)})
+    assert scheduler_connector.connector_scheduler.layerwise_offload is False
+
+    scheduler_connector.set_xfer_handshake_metadata_pp_aware({(0, 0): handshake})
+    assert scheduler_connector.connector_scheduler.layerwise_offload is True
 
 
 def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
