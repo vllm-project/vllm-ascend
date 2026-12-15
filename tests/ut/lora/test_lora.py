@@ -10,10 +10,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.config import set_current_vllm_config
+from vllm.config import LoRAConfig, set_current_vllm_config
+from vllm.lora.layers import LoRAMapping
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+from vllm.model_executor.custom_op import maybe_get_oot_by_class
+from vllm.model_executor.layers.fused_moe import MoERunner
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
@@ -21,25 +24,35 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
+    AscendMoELoRAContext,
     _assert_ascend_moe_lora_supported,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
     all2all_lora_indices,
+    assert_moe_lora_dp1_supported,
+    has_collective_moe_lora,
     has_lora,
+    has_moe_lora,
     moe_lora_apply_w2,
     moe_lora_apply_w13,
     postprocess_lora_indices,
     prepare_lora_indices,
     preprocess_lora_indices,
     reset_lora_indices,
+    should_exchange_all2all_lora_indices,
+    should_gather_allgather_lora_indices,
+    should_use_unfused_quant_moe_for_lora,
+    slice_local_lora_indices,
     sync_lora_context,
 )
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+from vllm_ascend.quantization.quant_type import QuantType
 
 
-def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False):
+def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False, dp_size=1):
     return SimpleNamespace(
         moe_config=SimpleNamespace(
+            dp_size=dp_size,
             hidden_dim=4096,
             num_local_experts=num_local_experts,
             num_experts=num_local_experts,
@@ -103,18 +116,30 @@ def test_set_mapping_publishes_context_on_base_layer() -> None:
     base_layer.set_lora_context.assert_called_once_with(context)
 
 
+def _make_upstream_lora_context() -> MoELoRAContext:
+    return MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
+
+
 def test_build_lora_context_propagates_ep_flag() -> None:
+    base_layer = _make_base_layer(use_ep=True)
+    base_layer.moe_config.moe_parallel_config.ep_rank = 3
     with (
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
     ):
-        wrapper = AscendFusedMoEWithLoRA(_make_base_layer(use_ep=True))
-    context = MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
+        wrapper = AscendFusedMoEWithLoRA(base_layer)
+    context = _make_upstream_lora_context()
     with patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=context):
         out = wrapper._build_lora_context()
-    assert isinstance(out, MoELoRAContext)
+    assert isinstance(out, AscendMoELoRAContext)
     assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
-    assert out.use_ep is True
+    assert out.use_ep is True and out.ep_rank == 3 and out.replicated_batch is True
+    assert out.layer_lora_slots is wrapper._lora_slots and out.ep_lora_slots is wrapper._ep_lora_slots
+    idx_fields = ("split_lora_indices", "permuted_lora_indices", "exchanged_lora_indices", "gathered_lora_indices")
+    for field in idx_fields:
+        setattr(out, field, torch.tensor([0]))
+    reset_lora_indices(out)
+    assert all(not hasattr(out, field) for field in idx_fields)
 
 
 @pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
@@ -264,10 +289,11 @@ def test_has_lora_follows_batch_metadata() -> None:
 
 
 def test_reset_lora_indices_drops_only_present_fields() -> None:
-    context = SimpleNamespace(split_lora_indices=1, extra=2)
+    context = SimpleNamespace(split_lora_indices=1, gathered_lora_indices=2, extra=3)
     reset_lora_indices(context)
     assert not hasattr(context, "split_lora_indices")
-    assert context.extra == 2
+    assert not hasattr(context, "gathered_lora_indices")
+    assert context.extra == 3
 
 
 def test_prepare_lora_indices_pads_inactive_slots() -> None:
@@ -685,3 +711,259 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
     """
     result = _run_fresh_python(code)
     assert result.returncode == 0, f"Deferred-import transition failed:\n{result.stderr}"
+
+
+_FM = "vllm_ascend.lora.fused_moe"
+
+
+def _lctx(no_lora=False, active=None, loaded=None, ep_slots=None, use_ep=True, rep=True, **kw):
+    pw = SimpleNamespace(no_lora=no_lora, active_lora_slots=set() if active is None else active)
+    if "token_lora_indices" in kw:
+        pw.token_lora_indices = kw.pop("token_lora_indices")
+    return SimpleNamespace(
+        punica_wrapper=pw,
+        layer_lora_slots=set() if loaded is None else loaded,
+        ep_lora_slots=ep_slots,
+        use_ep=use_ep,
+        replicated_batch=rep,
+        **kw,
+    )
+
+
+def test_moe_lora_predicates_dp_guards_and_can_replace_layer() -> None:
+    for act, load, exp in (({0}, {0}, True), ({1}, {0}, False), ({1}, set(), False)):
+        assert has_moe_lora(_lctx(False, act, load)) is exp
+    assert not has_moe_lora(_lctx(True, set(), {0}))
+    assert_moe_lora_dp1_supported(1)
+    with (
+        patch(f"{_FM}.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
+        pytest.raises(NotImplementedError, match="data_parallel_size > 1"),
+    ):
+        AscendFusedMoEWithLoRA(_make_base_layer(dp_size=2, use_ep=True))
+
+    t1 = torch.tensor([0])
+    dp2 = _lctx(
+        False,
+        {0},
+        {0},
+        rep=False,
+        top_k=1,
+        local_num_experts=1,
+        token_lora_indices=t1,
+        gathered_lora_indices=t1,
+        exchanged_lora_indices=t1,
+    )
+    for fn, args in (
+        (has_moe_lora, (dp2,)),
+        (should_exchange_all2all_lora_indices, (dp2, QuantType.W8A8)),
+        (should_gather_allgather_lora_indices, (dp2,)),
+        (should_use_unfused_quant_moe_for_lora, (dp2, QuantType.W4A8)),
+        (lambda c: slice_local_lora_indices(c, num_tokens=2), (dp2,)),
+        (_recover_moe_lora_routing_allgather, (dp2, t1, torch.tensor([[0]]))),
+        (_recover_moe_lora_routing_all2all, (dp2, torch.tensor([1]))),
+    ):
+        with pytest.raises(NotImplementedError, match="data_parallel_size > 1"):
+            fn(*args)
+
+    moe_cls, cfg = (
+        maybe_get_oot_by_class(MoERunner),
+        LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16),
+    )
+    for dp_size, expected in ((1, True), (2, False)):
+        layer = object.__new__(moe_cls)
+        torch.nn.Module.__init__(layer)
+        layer.moe_config = SimpleNamespace(dp_size=dp_size)
+        assert AscendFusedMoEWithLoRA.can_replace_layer(layer, cfg, ["w1", "w3"], None) is expected
+        assert AscendFusedMoE3DWithLoRA.can_replace_layer(layer, cfg, ["w13"], None) is expected
+
+
+def test_all2all_unfused_allgather_slicing_and_ep_routing() -> None:
+    for ctx, qt, ee, eu, eg in (
+        (None, None, False, False, False),
+        (_lctx(True, set(), set()), QuantType.W4A8, False, False, False),
+        (_lctx(True, set(), {0}), QuantType.W4A8, False, True, True),
+        (_lctx(True, set(), {0}), QuantType.W4A8MXFP, False, False, True),
+        (_lctx(False, {0}, {0}), QuantType.W8A8, True, True, True),
+    ):
+        assert should_exchange_all2all_lora_indices(ctx, quant_type=qt) is ee
+        assert should_gather_allgather_lora_indices(ctx) is eg
+        if qt is not None:
+            assert should_use_unfused_quant_moe_for_lora(ctx, qt) is eu
+    with (
+        patch(f"{_FM}.is_forward_context_available", return_value=True),
+        patch(f"{_FM}.get_forward_context", return_value=SimpleNamespace(capturing=True)),
+    ):
+        empty_c = _lctx(True, set(), set())
+        assert should_use_unfused_quant_moe_for_lora(empty_c, QuantType.W4A8)
+        assert should_gather_allgather_lora_indices(empty_c)
+
+    z = torch.empty((0,), dtype=torch.long)
+    e_ctx = SimpleNamespace(
+        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0])),
+        split_lora_indices=z,
+        exchanged_lora_indices=z,
+    )
+    prepare_lora_indices(e_ctx, num_tokens=3, pad_size=1, tp_size=1, tp_rank=0)
+    assert e_ctx.split_lora_indices.tolist() == [0, -1, -1, -1]
+    e_ctx.split_lora_indices = z
+    with patch(f"{_FM}.torch.argsort") as m_sort:
+        preprocess_lora_indices(e_ctx, topk_ids=torch.empty((0, 2), dtype=torch.long), reversed_permutation_mapping=z)
+        postprocess_lora_indices(e_ctx, reversed_permutation_mapping=z)
+    m_sort.assert_not_called()
+    w2_ctx = SimpleNamespace(punica_wrapper=Mock(), split_lora_indices=torch.tensor([0]))
+    moe_lora_apply_w2(w2_ctx, down_out=torch.empty((0, 4)), silu_out=torch.empty((0, 4)), lora_routing=(z, z))
+    assert not hasattr(w2_ctx, "split_lora_indices") and not w2_ctx.punica_wrapper.add_lora_fused_moe.called
+
+    ep_e, ep_l = _recover_moe_lora_routing_allgather(
+        _lctx(ep_rank=1, local_num_experts=2, top_k=2, gathered_lora_indices=torch.tensor([-1, -1, 0, 1])),
+        torch.tensor([-1, 0, 1, -1, 2, -1, 3, 4], dtype=torch.int32),
+        torch.tensor([[0, 2], [3, 1], [2, 0], [3, 2]]),
+    )
+    assert ep_e[:5].tolist() == [0, 1, 0, 1, 0] and ep_l.tolist() == [-1, -1, 0, 1, 1, -1, -1, -1]
+
+
+def _ep_slot_wrappers() -> list[AscendFusedMoEWithLoRA]:
+    wrappers = []
+    with (
+        patch(f"{_FM}._assert_ascend_moe_lora_supported"),
+        patch(f"{_FM}._get_lora_device", return_value=torch.device("cpu")),
+    ):
+        for rank in (0, 1):
+            base = _make_base_layer(use_ep=True)
+            base.moe_config.moe_parallel_config.ep_rank = rank
+            base.set_lora_context = Mock()
+            wrappers.append(AscendFusedMoEWithLoRA(base))
+    return wrappers
+
+
+def test_ep_partial_expert_lora_sync_and_punica_bounds() -> None:
+    w0, w1 = _ep_slot_wrappers()
+    reduced: list[list[int]] = []
+
+    def _ar(t, op=None, group=None):
+        reduced.append(t.tolist())
+        t[0] = 1 if len(reduced) <= 2 else 0
+        t[1] = 0
+
+    with (
+        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True),
+        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=lambda s, i, _a, _b: s.reset_lora(i)),
+        patch(f"{_FM}.torch.distributed.is_initialized", return_value=True),
+        patch(f"{_FM}.get_ep_group", return_value=SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)),
+        patch(f"{_FM}.torch.distributed.all_reduce", side_effect=_ar) as m_ar,
+    ):
+        w0.set_lora(0, [], [])
+        w1.reset_lora(0)
+        assert (
+            m_ar.call_count == 2
+            and reduced[:2] == [[1, 0], [0, 0]]
+            and w0._lora_slots == {0}
+            and not w1._lora_slots
+            and w0._ep_lora_slots == w1._ep_lora_slots == {0}
+        )
+        w0.reset_lora(0)
+        w1.reset_lora(0)
+        assert m_ar.call_count == 4 and not w0._ep_lora_slots and not w1._ep_lora_slots
+
+    r1 = _lctx(False, {0}, set(), {0}, token_lora_indices=torch.tensor([0, -1], dtype=torch.long))
+    assert (
+        not has_moe_lora(r1)
+        and has_collective_moe_lora(r1)
+        and should_use_unfused_quant_moe_for_lora(r1, QuantType.W4A8)
+    )
+    assert slice_local_lora_indices(r1, num_tokens=2).tolist() == [0, -1]
+
+    pw = object.__new__(PunicaWrapperNPU)
+    PunicaWrapperBase.__init__(pw, 8, 4, torch.device("cpu"))
+    pw._single_lora_mask, pw.bgmv_shrink, pw.bgmv_expand_slice = None, Mock(), Mock()
+    pw.update_metadata(LoRAMapping((0, 7, 0), (0, 7, 0), is_prefill=False), [7, 11], 2, 100)
+    assert pw.active_lora_slots == {0} and not pw.no_lora
+    pw.add_lora_fused_moe(
+        torch.zeros(4, 1),
+        torch.ones(4, 1),
+        (torch.ones(2, 4, 1, 1),),
+        (torch.ones(2, 4, 1, 1),),
+        expert_ids=torch.tensor([4, -1, 3, 0]),
+        token_lora_mapping=torch.tensor([0, 1, 1, 2]),
+        adapter_enabled=torch.ones(2, dtype=torch.bool),
+    )
+    assert pw.bgmv_shrink.call_args.args[3].tolist() == [-1, -1, 7, -1]
+
+
+def test_ep_lora_slot_sync_rolls_back_without_deadlock_on_single_rank_error() -> None:
+    import threading
+
+    wrappers = _ep_slot_wrappers()
+    for w in wrappers:
+        w._mock_weight_slot = {0: 0}
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    pending: list[torch.Tensor] = []
+    lock = threading.Lock()
+    collective_calls = 0
+
+    def _two_rank_max(tensor: torch.Tensor, op=None, group=None) -> None:
+        nonlocal collective_calls
+        with lock:
+            pending.append(tensor)
+            collective_calls += 1
+        leader = barrier.wait()
+        if leader == 0:
+            merged = torch.maximum(pending[0], pending[1])
+            pending[0].copy_(merged)
+            pending[1].copy_(merged)
+            pending.clear()
+        barrier.wait()
+
+    def _fake_reset(self, index: int) -> None:
+        self._mock_weight_slot[index] = 0
+
+    def _fake_set(self, index: int, lora_a, lora_b) -> None:
+        self.reset_lora(index)
+        self._mock_weight_slot[index] = 1
+        if lora_a == "corrupt":
+            raise ValueError("malformed local expert tensor")
+
+    def _run_pair(fn0, fn1) -> list[Exception | None]:
+        errors: list[Exception | None] = [None, None]
+
+        def _worker(idx: int, fn) -> None:
+            try:
+                fn()
+            except Exception as exc:
+                errors[idx] = exc
+
+        t0 = threading.Thread(target=_worker, args=(0, fn0))
+        t1 = threading.Thread(target=_worker, args=(1, fn1))
+        t0.start()
+        t1.start()
+        t0.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        assert not t0.is_alive() and not t1.is_alive(), "EP collective deadlocked"
+        return errors
+
+    with (
+        patch.object(FusedMoEWithLoRA, "reset_lora", autospec=True, side_effect=_fake_reset),
+        patch.object(FusedMoEWithLoRA, "set_lora", autospec=True, side_effect=_fake_set),
+        patch(f"{_FM}.torch.distributed.is_initialized", return_value=True),
+        patch(f"{_FM}.get_ep_group", return_value=SimpleNamespace(world_size=2, cpu_group="ep_cpu", device_group=None)),
+        patch(f"{_FM}.torch.distributed.all_reduce", side_effect=_two_rank_max),
+    ):
+        # A corrupt local set must roll back both a peer reset and a successful peer set.
+        for peer_op, expected_calls in (
+            (lambda: wrappers[1].reset_lora(0), 2),
+            (lambda: wrappers[1].set_lora(0, "ok", []), 4),
+        ):
+            errs = _run_pair(lambda: wrappers[0].set_lora(0, "corrupt", []), peer_op)
+            assert isinstance(errs[0], ValueError) and isinstance(errs[1], RuntimeError)
+            assert collective_calls == expected_calls
+            for w in wrappers:
+                assert not w._lora_slots and not w._ep_lora_slots and not w._in_set_lora and w._mock_weight_slot[0] == 0
+
+        # Subsequent valid partial-expert reload succeeds cleanly.
+        errs = _run_pair(lambda: wrappers[0].set_lora(0, "ok", []), lambda: wrappers[1].reset_lora(0))
+        assert errs == [None, None] and collective_calls == 6
+        assert wrappers[0]._lora_slots == {0} and not wrappers[1]._lora_slots
+        assert wrappers[0]._ep_lora_slots == wrappers[1]._ep_lora_slots == {0}
+        assert wrappers[0]._mock_weight_slot[0] == 1 and wrappers[1]._mock_weight_slot[0] == 0

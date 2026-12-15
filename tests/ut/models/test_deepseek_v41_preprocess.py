@@ -9,6 +9,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch_npu
+from vllm.config import LoRAConfig
+from vllm.lora.layers.base import BaseLayerWithLoRA
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -16,7 +18,9 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 
-@pytest.mark.parametrize("case", ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"])
+@pytest.mark.parametrize(
+    "case", ["mxfp8", "no_lora", "lora", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"]
+)
 def test_indexer_qw_selection(monkeypatch, case):
     from vllm_ascend.models.deepseek_v41 import indexer
 
@@ -32,8 +36,14 @@ def test_indexer_qw_selection(monkeypatch, case):
     main_q = CVLinearWrapper(
         SimpleNamespace(quant_method=None if case in ("bf16", "main_bf16") else mx, gather_output=case == "gather")
     )
-    index_q = SimpleNamespace(quant_method=None if case in ("bf16", "index_bf16") else SimpleNamespace(quant_method=mx))
-    weights_proj = SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16))
+    index_q = SimpleNamespace(
+        quant_method=None if case in ("bf16", "index_bf16") else SimpleNamespace(quant_method=mx),
+        weight=torch.nn.Parameter(torch.zeros(1280, 32 * 128), requires_grad=False),
+        weight_scale=torch.nn.Parameter(torch.zeros(40, 32 * 128), requires_grad=False),
+    )
+    weights_proj = SimpleNamespace(
+        weight=torch.nn.Parameter(torch.zeros(32, 5120, dtype=torch.bfloat16), requires_grad=False)
+    )
     monkeypatch.setattr(indexer, "ReplicatedLinear", Mock(side_effect=[index_q, weights_proj]))
     monkeypatch.setattr(
         indexer.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None if case == "unpacked" else True
@@ -41,25 +51,47 @@ def test_indexer_qw_selection(monkeypatch, case):
     monkeypatch.setattr(indexer, "register_indexer_warmup", Mock())
     monkeypatch.setattr(indexer._QUANTIZE_INDEXER_QUERY_KERNEL, "register_warmup", Mock())
     kernel = Mock()
-    module = SimpleNamespace(indexer_prologue_qw=kernel) if case == "mxfp8" else None
+    module = SimpleNamespace(indexer_prologue_qw=kernel) if case in ("mxfp8", "no_lora", "lora") else None
     monkeypatch.setitem(sys.modules, "ops.indexer_prologue_qw_vllm", module)
+    model_config = SimpleNamespace(max_model_len=16384)
+    vllm_config = (
+        SimpleNamespace(model_config=model_config, lora_config=LoRAConfig(max_lora_rank=8, max_loras=1))
+        if case == "lora"
+        else SimpleNamespace(model_config=model_config, lora_config=None)
+        if case == "no_lora"
+        else SimpleNamespace(model_config=model_config)
+    )
 
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
     layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
-    assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
+    assert layer.fused_prologue_qw is (kernel if case in ("mxfp8", "no_lora") else None)
+    if case == "lora":
+        # Load-time finalization must leave standard [K, N] MXFP8 weights untouched for LoRA fallback.
+        format_cast = Mock(side_effect=AssertionError("must not format-cast weights when LoRA is enabled"))
+        monkeypatch.setattr(torch_npu, "npu_format_cast", format_cast, raising=False)
+        layer.process_weights_after_loading()
+        assert index_q.weight.shape == (1280, 32 * 128)
+        assert index_q.weight_scale.shape == (40, 32 * 128)
+        format_cast.assert_not_called()
 
 
 def test_dsa_v41_custom_op_forwards_its_output_buffer(monkeypatch):
     hidden = torch.zeros(1, 8)
     output = torch.empty_like(hidden)
     impl = Mock()
-    attn = SimpleNamespace(v41_impl=impl)
+    projector = Mock()
+    attn = SimpleNamespace(
+        v41_impl=impl,
+        dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=projector)),
+    )
     monkeypatch.setattr(
         dsa_v41,
         "get_forward_context",
         lambda: SimpleNamespace(no_compile_layers={"layer": attn}),
     )
     dsa_v41.dsa_v41_forward(hidden, output, "layer")
+    # LoRA swaps the linears after the impl is built; the custom op must hand
+    # the live modules back before the projection runs.
+    projector.sync_projection_layers.assert_called_once_with(attn)
     impl.forward.assert_called_once_with(attn, None, hidden, output)
 
 
@@ -275,3 +307,129 @@ def test_preprocess_equivalence_and_stream_dependencies(
     store = trace.index(("main" if cache_on_main else "aux", "cache", "scatter"))
     assert (join < store) == cache_on_main
     assert join < trace.index(("main", "rope", "apply"))
+
+
+class _LoRAWrapper(BaseLayerWithLoRA):
+    def __init__(self, base: torch.nn.Module, delta: float):
+        torch.nn.Module.__init__(self)
+        self.base_layer = base
+        self.delta = delta
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        return self.base_layer(value) + self.delta
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("lora_target", ["wq_a", "wq_b", "wkv", "indexer.wq_b", "indexer.weights_proj", "none"])
+@torch.inference_mode()
+def test_fused_prologue_qw_respects_lora_in_preprocess_and_indexer(monkeypatch, overlap, lora_target):
+    """LoRA on prolog or indexer projections must disable overlap, cv_wq_b, and project_fused."""
+    from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+
+    noop_stream = SimpleNamespace(record_event=lambda: object(), wait_event=lambda _: None, wait_stream=lambda _: None)
+
+    @contextmanager
+    def _switch(_stream):
+        yield
+
+    def _rope(value, cos, sin, **kwargs):
+        start, end = kwargs["partial_slice"]
+        value[..., start:end].mul_(cos).add_(sin)
+
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: noop_stream)
+    monkeypatch.setattr(torch.npu, "stream", _switch)
+    monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", lambda: noop_stream)
+    monkeypatch.setattr(dsa_v41, "scatter_cache_sk", lambda *args: None)
+    monkeypatch.setattr(torch.ops._C_ascend, "inplace_partial_rotary_mul", _rope, raising=False)
+
+    torch.manual_seed(11)
+    wq_a_b, wq_b_b, wkv_b = torch.nn.Linear(8, 6, False), torch.nn.Linear(6, 8, False), torch.nn.Linear(8, 4, False)
+    idx_qb_b, idx_w_b = torch.nn.Linear(6, 8, False), torch.nn.Linear(8, 2, False)
+    idx_qb_b.weight_scale = torch.ones(8, 1)
+
+    def _wrap(mod: torch.nn.Module, name: str, delta: float) -> torch.nn.Module:
+        return _LoRAWrapper(mod, delta) if lora_target == name else mod
+
+    cv_calls: list[str] = []
+    fused_calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    def _cv(name: str, lin: torch.nn.Module):
+        def _q(x):
+            cv_calls.append(f"{name}.q")
+            return x, torch.ones(x.shape[0], 1)
+
+        def _m(qx, _s, bias=None):
+            cv_calls.append(f"{name}.m")
+            return lin(qx)
+
+        return SimpleNamespace(_quant_method=None, _has_communication=False, quantize=_q, matmul=_m)
+
+    def _fake_qw(hs, q_qr, _wb, _ww, qr_s, _ws, _sin, _cos, *, softmax_scale):
+        fused_calls.append((hs, q_qr, qr_s))
+        return (
+            torch.full((hs.shape[0], 2, 4), 11.0),
+            torch.ones(hs.shape[0], 2, 4),
+            torch.full((hs.shape[0], 2), float(softmax_scale)),
+        )
+
+    indexer = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.__dict__.update(n_heads=2, width=4, rope_width=2, weights_scale=0.5, packed_cache_ops=None)
+    indexer.wq_b = _wrap(idx_qb_b, "indexer.wq_b", 5.0)
+    indexer.weights_proj = _wrap(idx_w_b, "indexer.weights_proj", 7.0)
+    indexer.fused_prologue_qw = _fake_qw
+    attn = SimpleNamespace(
+        wq_a=_wrap(wq_a_b, "wq_a", 2.0),
+        wq_b=_wrap(wq_b_b, "wq_b", 3.0),
+        wkv=_wrap(wkv_b, "wkv", 1.0),
+        q_norm=lambda x: x,
+        kv_norm=lambda x: x,
+        head_dim=4,
+        nope_head_dim=2,
+        packed_cache_ops=None,
+        rotary_emb=SimpleNamespace(layername="layer"),
+        indexer=indexer,
+        dsa_attn=SimpleNamespace(
+            swa_cache_layer=SimpleNamespace(kv_cache=torch.zeros(2, 3, 4)),
+            dsa_attn=SimpleNamespace(
+                impl=SimpleNamespace(cv_wq_a=_cv("qa", wq_a_b), cv_wq_b=_cv("qb", wq_b_b), cv_wkv=_cv("kv", wkv_b))
+            ),
+        ),
+    )
+    hidden, cos, sin = torch.randn(3, 8), torch.full((3, 1, 1, 2), 2.0), torch.full((3, 1, 1, 2), 0.25)
+    metadata = SimpleNamespace(
+        swa=SimpleNamespace(
+            num_actual_tokens=3,
+            global_metadata=None,
+            slot_mapping=torch.tensor([[0, 0], [0, 1], [0, 2]]),
+            flat_slot_mapping=torch.tensor([0, 1, 2]),
+            num_prefills=1,
+            num_decodes=0,
+            num_reqs=1,
+        ),
+        indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=0)),
+        rope=lambda *args: (cos, sin),
+    )
+    impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+    impl.multistream_dsv4_dsa_overlap = overlap
+    impl.role = SimpleNamespace(is_kv_source=False, is_index_source=True, has_long_context=True)
+
+    assert impl._overlap_enabled(attn) is (overlap and lora_target == "none")
+    q, prepared = impl._preprocess(attn, hidden, metadata, metadata)
+    assert prepared is not None
+    if lora_target == "none":
+        assert (
+            "qb.q" in cv_calls and "qb.m" in cv_calls and len(fused_calls) == 1 and prepared.quantized_query is not None
+        )
+        return
+
+    assert cv_calls == [] and fused_calls == [] and prepared.quantized_query is None and prepared.query_scale is None
+    expected_qr = wq_a_b(hidden) + (2.0 if lora_target == "wq_a" else 0.0)
+    expected_q = (wq_b_b(expected_qr) + (3.0 if lora_target == "wq_b" else 0.0)).unflatten(-1, (2, 4))
+    _rope(expected_q.unsqueeze(1), cos, sin, partial_slice=[2, 4])
+    expected_idx_q = (idx_qb_b(expected_qr) + (5.0 if lora_target == "indexer.wq_b" else 0.0)).unflatten(-1, (2, 4))
+    _rope(expected_idx_q.unsqueeze(1), cos, sin, partial_slice=[2, 4])
+    expected_idx_w = (idx_w_b(hidden) + (7.0 if lora_target == "indexer.weights_proj" else 0.0)).float() * 0.5
+    torch.testing.assert_close(q, expected_q)
+    torch.testing.assert_close(prepared.query, expected_idx_q)
+    torch.testing.assert_close(prepared.weights, expected_idx_w)
