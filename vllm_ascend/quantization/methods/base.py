@@ -287,6 +287,9 @@ class AscendMoEScheme(ABC):
     # Activations that this method implements through a fused gmm1+act+quant
     # path (``apply_gmm1_act_quant``). Stored as activation string values.
     fused_activations: frozenset[str] = frozenset()
+    # Complete-MLP kernels cannot expose the usual before-GMM2 milestone.
+    # Query the executing scheme rather than caching this on a shared comm object.
+    shared_activation_overlap_before_mlp: bool = False
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         """Validate the partition shapes before allocating expert weights."""
@@ -405,6 +408,14 @@ class AscendMoEScheme(ABC):
         """Whether this method provides a fused gmm1+act+quant path for
         ``activation`` (an ``MoEActivation`` member or its string value)."""
         return getattr(activation, "value", activation) in self.fused_activations
+
+    def supports_fused_mlp(self, activation) -> bool:
+        """Whether this scheme implements the complete expert MLP in one call."""
+        return False
+
+    def apply_fused_mlp(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
+        """Run a complete expert MLP without the separate GMM stage hooks."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement apply_fused_mlp().")
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         """gate/up projection (gmm1), returns the pre-activation output."""

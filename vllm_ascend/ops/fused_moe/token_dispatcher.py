@@ -59,9 +59,12 @@ EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
-    # grouped_matmul_swiglu_quant_v2 consumes per-expert counts; existing
-    # MC2 grouped-matmul paths consume prefix sums.
-    if token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu:
+    # W2A8 and grouped_matmul_swiglu_quant_v2 consume per-expert counts;
+    # other MC2 grouped-matmul paths retain prefix sums.
+    if (
+        token_dispatch_input.quant.quant_type == QuantType.W2A8
+        or token_dispatch_input.quant.use_w4a8_per_channel_gmm_swiglu
+    ):
         return EXPERT_TOKEN_NUMS_TYPE_COUNT
     return EXPERT_TOKEN_NUMS_TYPE_CUMSUM
 
@@ -177,7 +180,9 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         # NOTE: quant_mode differs by quant feature:
         # - Legacy int communication quantization uses quant_mode=2.
         # - A5 MXFP communication uses quant_mode=4.
-        if comm_quant_mode is not None:
+        if token_dispatch_input.quant.quant_type == QuantType.W2A8:
+            quant_mode = 4
+        elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
         elif token_dispatch_input.quant.dispatch_with_quant:
             quant_mode = 4 if self.need_shared_expert_args and token_dispatch_input.quant.is_mxfp else 2
@@ -216,10 +221,12 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
                 }
             )
         # Only dispatch-enabled MXFP paths pass y_dtype through MC2.
-        if (
-            self.need_shared_expert_args
-            and (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
-            and token_dispatch_input.quant.dispatch_with_quant
+        if self.need_shared_expert_args and (
+            token_dispatch_input.quant.quant_type == QuantType.W2A8
+            or (
+                (token_dispatch_input.quant.is_mxfp or token_dispatch_input.quant.is_fp8)
+                and token_dispatch_input.quant.dispatch_with_quant
+            )
         ):
             y_dtype = torch.float8_e4m3fn
             if (
@@ -304,7 +311,10 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         #   to that value regardless of quant_type
         # - A5 MXFP communication uses quant_mode=4 only for W8A8MXFP currently.
         combine_quant_mode = get_ascend_config().combine_quant_mode
-        if combine_quant_mode:
+        if quant_type == QuantType.W2A8:
+            # W2A8 writes BF16 even when dispatch used MXFP8.
+            quant_mode = 0
+        elif combine_quant_mode:
             quant_mode = combine_quant_mode
         elif comm_quant_mode is not None:
             quant_mode = comm_quant_mode
@@ -330,7 +340,7 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         if self.global_bs == 0:
             kwargs_mc2["x_active_mask"] = combine_metadata.mc2_mask
 
-        if combine_metadata.quant.dispatch_with_quant:
+        if combine_metadata.quant.dispatch_with_quant or quant_type == QuantType.W2A8:
             tp_recv_counts = torch.empty(1, dtype=torch.int32, device=hidden_states.device)
 
         stage3_kwargs = {
@@ -384,7 +394,8 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
         # Without prepare-stage scales, MXFP4 stays unquantized in dispatch and
         # is quantized again inside the MLP path.
-        with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
+        is_w2a8 = quant_type == QuantType.W2A8
+        with_quant = is_w2a8 or (token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP)
         with_quant = with_quant and not unquantized_mxfp4_dispatch
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
             validate_quant_moe_lora_activation_input(
@@ -424,7 +435,14 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             )
         # Fuse the first dynamic quant of moe_mlp into initrouting when
         # dispatch_with_quant is on but got a None dynamic_scale.
-        if with_quant and dynamic_scale is None:
+        if is_w2a8:
+            if hidden_states.dtype != torch.bfloat16 or dynamic_scale is not None:
+                raise ValueError("W2A8 AllGather routing requires unquantized BF16 input.")
+            # init_routing mode 3 produces E4M3 and K32 E8M0 scales.
+            # These mode numbers differ from MC2 dispatch (MXFP mode 4).
+            quant_mode = 3
+            act_quant_type = None
+        elif with_quant and dynamic_scale is None:
             if quant_type == QuantType.W4A4MXFP:
                 quant_mode = 9
             else:

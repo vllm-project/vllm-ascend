@@ -44,6 +44,9 @@ class RoutedMoEMilestones:
     ``shared_activation_overlap_start``, after routed GMM1 and its activation/
     quantization have finished. Shared activation and quantization therefore
     overlap GMM2 without competing with the earlier routed Vector work.
+    Whole-FFN schemes without a separate GMM2 boundary may instead expose
+    a post-dispatch event through their per-invocation capability. This does
+    not change the staged policy for other schemes sharing the communicator.
     """
 
     shared_input_ready: torch.npu.Event | None = None

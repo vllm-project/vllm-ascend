@@ -85,13 +85,14 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache as VllmDeepseekV4SWACache
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.dsa_attn_kv_plan import get_dsv4_attn_kv_dtype
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -104,6 +105,7 @@ from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
+from vllm_ascend.quantization.utils import is_w2a8_quant
 from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     extract_dsv4_layer_index,
@@ -321,6 +323,7 @@ class DeepseekV4MoE(nn.Module):
             output_size=self.n_routed_experts,
             bias=False,
             out_dtype=torch.float32,
+            params_dtype=None,
             force_fp32_compute=torch.get_default_dtype() != torch.bfloat16,
             prefix=f"{prefix}.gate",
             return_bias=False,
@@ -408,6 +411,7 @@ class DeepseekV4MoE(nn.Module):
             # DeepSeek V4: normalize top-k weights, then scale routed output.
             # AITER applies routed_scaling_factor internally.
             routed_scaling_factor=self.routed_scaling_factor,
+            apply_routed_scale_to_output=False,
             swiglu_limit=self.swiglu_limit,
             e_score_correction_bias=self.gate.e_score_correction_bias,
             bias_vl=self.gate.bias_vl,
@@ -632,9 +636,10 @@ class DeepseekV4Attention(nn.Module):
                     topk_indices_buffer=topk_indices_buffer,
                 )
 
-        kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
         if is_turboquant(vllm_config):
             kv_cache_dtype = torch.bfloat16
+        else:
+            kv_cache_dtype = get_dsv4_attn_kv_dtype(vllm_config)
         swa_cache_layer = AscendDeepseekV4SWACache(
             head_dim=self.head_dim,
             window_size=self.window_size,
@@ -1076,6 +1081,37 @@ class DeepseekV2MixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+def _load_w2a8_expert_weight(
+    name: str,
+    weight: torch.Tensor,
+    projections: dict[str, tuple[str, int, str]],
+    modules: dict[str, nn.Module],
+    params: dict[str, nn.Parameter],
+) -> str | None:
+    """Return the parameter actually written, or None for a nonresident expert."""
+    prefix, _, suffix = name.partition(".experts.")
+    projection, _, field = suffix.rpartition(".")
+    mapping = projections.get(f"experts.{projection}.")
+    if mapping is None or field not in ("packed_indices", "codebooks", "out_dim_scale", "weight", "weight_scale"):
+        raise ValueError(f"Invalid W2A8 expert tensor: {name}")
+    target, expert_id, shard_id = mapping
+    mapped = f"{prefix}.{target}{field}"
+    owner = modules.get(mapped.rpartition(".")[0])
+    if owner is None:
+        raise ValueError(f"Missing W2A8 expert module for {name}: {mapped}")
+    # An entire precision can be absent on this rank. Check ownership before
+    # looking for its storage, even if a different expert uses that storage.
+    if not owner.quant_method.quant_method.is_local_expert(expert_id):
+        return None
+    param = params.get(mapped)
+    if param is None:
+        raise ValueError(f"Missing local W2A8 parameter for {name}: {mapped}")
+    loader = typing.cast(Callable[..., bool], param.weight_loader)
+    if not loader(param, weight, mapped, shard_id=shard_id, expert_id=expert_id, return_success=True):
+        raise ValueError(f"Failed to load local W2A8 expert tensor: {name}")
+    return mapped
+
+
 class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -1108,6 +1144,15 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         quant_config = vllm_config.quant_config
         self.config = config
         self.quant_config = quant_config
+        if is_w2a8_quant(quant_config) or get_current_hardware_profile().supports(
+            HardwareCapability.DSV4_COMPRESSED_CACHE
+        ):
+            # A5 disables generic custom-op replacements; this model still
+            # needs its HC/attention bindings in each executing worker,
+            # including original checkpoints without W2A8 quantization.
+            from vllm_ascend.models.deepseek_v4.native_ops import require_deepseek_v4_native_ops
+
+            require_deepseek_v4_native_ops()
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         if get_pp_group().is_last_rank:
@@ -1128,7 +1173,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     def set_moe_parameters(self):
         self.expert_weights = []
 
-        self.num_expert_groups = getattr(self.config, "n_group", 1)
+        num_expert_groups = getattr(self.config, "n_group", None)
+        self.num_expert_groups = 1 if num_expert_groups is None else num_expert_groups
 
         self.moe_layers = []
         self.moe_mlp_layers = []
@@ -1195,6 +1241,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.model._set_aux_hidden_state_layers(layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Map checkpoint tensors to local parameters, recording successful writes."""
         rocm_aiter_moe_shared_expert_enabled = rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
         rocm_aiter_moe_shared_expert_enabled = getattr(get_ascend_config(), "mix_placement", False)
         stacked_params_mapping = [
@@ -1216,6 +1263,14 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        w2a8 = is_w2a8_quant(getattr(self, "quant_config", None))
+        if w2a8:
+            # W2A8 excludes redundant experts and mixed placement, so each
+            # checkpoint projection has a single destination.
+            modules = dict(self.named_modules())
+            projections = {
+                source: (target, expert_id, shard_id) for target, source, expert_id, shard_id in expert_params_mapping
+            }
 
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
@@ -1233,6 +1288,12 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             if mapped_name is None:
                 continue  # mapper-declared drop (none today; parity with AutoWeightsLoader)
             name = mapped_name
+
+            if w2a8 and ".experts." in name:
+                written = _load_w2a8_expert_weight(name, loaded_weight, projections, modules, params_dict)
+                if written is not None:
+                    loaded_params.add(written)
+                continue
 
             if "rotary_emb.inv_freq" in name:
                 continue

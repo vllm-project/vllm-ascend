@@ -55,6 +55,10 @@ def apply_moe_mlp(
     Quant path is dispatched by each FusedMoEMethod with explicit typed kernel flags.
     """
 
+    supports_fused_mlp = getattr(quant_method, "supports_fused_mlp", None)
+    if supports_fused_mlp is not None and supports_fused_mlp(mlp_compute_input.activation):
+        return quant_method.apply_fused_mlp(mlp_compute_input), None
+
     # When LoRA adapter is used in quantized weight, use individual lora impl.
     if mlp_compute_input.quant.is_quant and mlp_compute_input.lora_context is not None:
         from vllm_ascend.lora.fused_moe import has_lora

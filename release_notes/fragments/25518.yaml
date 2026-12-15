@@ -1,0 +1,8 @@
+pr: 25518
+entries:
+  - category: feature
+    text: >-
+      Added experimental ModelSlim W2A8 inference for DeepSeek-V4-Flash on
+      Ascend 950. Use --quantization ascend with compatible codebook W2/MXFP4
+      checkpoints and a matching, separately installed FlashInfer Ascend
+      operator package.

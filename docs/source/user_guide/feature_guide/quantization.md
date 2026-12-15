@@ -60,6 +60,125 @@ After quantization completes, the output directory will contain the quantized mo
 
 For more examples, refer to the [official examples](https://gitcode.com/Ascend/msmodelslim/tree/master/example).
 
+#### Experimental W2A8 Inference
+
+DeepSeek-V4-Flash on Ascend 950 uses mixed W2 and MXFP4 expert weights with
+dynamic MXFP8 activations. Both eager and graph execution require a separately
+installed FlashInfer Ascend grouped feed-forward network (FFN) operator.
+
+##### Check the ModelSlim checkpoint
+
+Use a converted `deepseek_v4` directory with `config.json`, the tokenizer,
+`quant_model_weights.safetensors.index.json` and all indexed shards.
+`quant_model_description.json` must declare `model_quant_type` as `W2A8`.
+Non-expert `W8A8_FP8` layers require `group_size=128`.
+
+Each `layers.{layer}.ffn.experts.{expert}` needs separate `w1` (gate), `w3` (up)
+and `w2` (down) projections without permutation tensors. Gate and up must share
+a precision. The supported gate/up and down pairs are W2/W2, W2/MXFP4 and
+MXFP4/MXFP4. Label each field in the quantization description as follows.
+
+| Label | Fields per projection |
+| --- | --- |
+| `W2A8` | `packed_indices` (uint8), `codebooks` (E4M3) and `out_dim_scale` (uint64) |
+| `W4A8_MXFP` | `weight` (packed uint8) and `scale` (E8M0) |
+
+Each `out_dim_scale` word stores a positive finite FP32 value in its lower
+32 bits. The upper 32 bits and the lowest 13 FP32 bits must be zero.
+
+##### Build and check the Ascend 950 operator
+
+Use [FlashInfer Ascend PR 32](https://gitcode.com/Ascend/flashinfer-ascend/pull/32)
+at the revision below. It supports padded capacity, zero live rows and graph
+capture for `mixed_quant_group_matmul_activation_quant_down`. The package
+version alone does not identify these capabilities.
+
+Build the A5 wheel in a clean vLLM Ascend environment with the serving versions
+of CANN, PyTorch and `torch_npu`, the CANN development tools, CMake and a C++17
+compiler. PR 32 documents a PyTorch 2.10 environment. Compatibility with the
+PyTorch 2.13 stack needs verification on Ascend 950. Install only one package
+providing the `flashinfer` module in each worker environment.
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+git clone --no-checkout https://gitcode.com/Ascend/flashinfer-ascend.git
+cd flashinfer-ascend
+git fetch origin refs/merge-requests/32/head
+git checkout --detach 414bf05983a9b58bd60fbc06edf088cf2ee2a75f
+git submodule update --init --recursive
+export FLASHINFER_CATLASS_ROOT="$PWD/3rdparty/catlass"
+python3 -m pip install 'setuptools>=64,<81' wheel ninja pyyaml 'pytest>=8.3.2,<9'
+python3 -m flashinfer.operators generate
+python3 -m flashinfer.operators check
+python3 -m flashinfer.aot.wheels --soc Ascend950 --output-dir dist
+python3 -m pip install --no-deps dist/flashinfer_ascend_a5-*.whl
+cd ..
+```
+
+Run the installed wheel checks outside the FlashInfer checkout. The vLLM Ascend
+loader registers the Torch operator and checks its schema, `PrivateUse1` and
+`Meta` kernels. The capability query checks the declaration. The self-test
+executes the installed operator on an NPU.
+
+```bash
+python3 - <<'PY'
+import torch
+import torch_npu
+from flashinfer.npu import GraphCapability, graph_requirements
+from vllm_ascend.quantization.methods.w2a8.w2a8_runtime import FLASHINFER_KERNEL_ID, load_grouped_operator
+
+load_grouped_operator(torch)
+capability, _ = graph_requirements(FLASHINFER_KERNEL_ID)
+assert capability == GraphCapability.CAPTURE_SAFE, capability
+print(FLASHINFER_KERNEL_ID, capability)
+PY
+python3 -m flashinfer selftest --kernel-id ascendc/gemm/mixed_quant_group_matmul_activation_quant_down/native/Ascend950
+```
+
+Start fresh workers after installation. If you preload other custom operators,
+include the wheel's `flashinfer/data/op_packages/*/packages/vendors/flashinfer_mixed_quant_group_matmul_activation_quant_down`
+directory in `ASCEND_CUSTOM_OPP_PATH` before the first custom operation.
+CANN caches the vendor registry at first use.
+
+##### Run an eager smoke test
+
+Use four visible Ascend 950 devices with sufficient free memory for TP4, DP1
+and EP4. Set `MODEL` to the converted checkpoint.
+
+```bash
+MODEL=/models/DeepSeek-V4-Flash-ModelSlim-W2A8
+VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL" \
+    --host 127.0.0.1 --port 8000 --served-model-name dsv4-w2a8 \
+    --quantization ascend --dtype bfloat16 --tokenizer-mode deepseek_v4 \
+    --tensor-parallel-size 4 --data-parallel-size 1 \
+    --enable-expert-parallel --expert-placement-strategy linear \
+    --max-model-len 8192 --max-num-batched-tokens 4096 --max-num-seqs 8 \
+    --enable-chunked-prefill --block-size 32 --kv-cache-dtype fp8 \
+    --attention-config '{"indexer_kv_dtype":"fp8"}' \
+    --enforce-eager --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}' \
+    --additional-config '{"enable_flashcomm1":false,"mix_placement":false,"enable_shared_expert_dp":false}'
+```
+
+From another terminal, check for a nonempty completion and inspect the worker logs.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"dsv4-w2a8","prompt":"The capital of France is","temperature":0,"max_tokens":32}'
+```
+
+Use BF16 model activations and linear placement of complete experts across
+1, 2, 4 or 8 ranks. PCP2/4 requires eager prefill with TP1/DP1. Combined TP
+and DP, shared-expert DP, FlashComm, DCP, EPLB, speculative decoding, LoRA,
+pipeline parallelism, weight offload and sleep mode are unsupported.
+`FULL_DECODE_ONLY` graphs require `enable_static_kernel=false` under
+`ascend_compilation_config`.
+
+On Ascend 950, run `python3 -m pytest -q tests/operators/mixed_quant_group_matmul_activation_quant_down/`
+from the pinned FlashInfer checkout to check precision, padding and graph replay.
+Before deployment, verify model accuracy, memory use and throughput, and compare
+decode replay with eager output as live row counts change, including empty ranks.
+
 ### 2. LLM-Compressor
 
 [LLM-Compressor](https://github.com/vllm-project/llm-compressor) is a unified compressed model library for faster vLLM inference.
