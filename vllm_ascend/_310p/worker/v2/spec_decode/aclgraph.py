@@ -19,6 +19,7 @@ the host between steps, then ``run_fullgraph`` per step.
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -98,6 +99,9 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                 progress_bar_desc=progress_bar_desc,
             )
             return
+
+        if getattr(self.speculator, "_all_runtime_drafts_disabled", False):
+            forward_fn = partial(forward_fn, skip_sample=True)
 
         if not self.cudagraph_mode.has_full_cudagraphs():
             return super().capture(

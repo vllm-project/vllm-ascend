@@ -17,6 +17,22 @@ from vllm_ascend._310p.worker.v2.spec_decode import aclgraph as aclgraph_module
 from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import AutoRegressiveAclGraphManager310
 
 
+@pytest.mark.parametrize("all_zero", [False, True])
+def test_draft_prefill_capture_skips_sampling_only_for_all_zero_schedule(all_zero):
+    manager = object.__new__(AutoRegressiveAclGraphManager310)
+    manager.is_draft_model_prefill = True
+    manager.cudagraph_mode = CUDAGraphMode.NONE
+    manager.speculator = SimpleNamespace(_all_runtime_drafts_disabled=all_zero)
+    forward = MagicMock()
+
+    with patch.object(aclgraph_module.AutoRegressiveAclGraphManager, "capture") as capture:
+        manager.capture(forward, object(), object(), object(), [], object())
+
+    capture.call_args.args[0](CUDAGraphMode.NONE)
+    expected_kwargs = {"skip_sample": True} if all_zero else {}
+    forward.assert_called_once_with(CUDAGraphMode.NONE, **expected_kwargs)
+
+
 @pytest.mark.parametrize(
     ("is_vllm_034", "warmup_kwargs", "capture_kwargs", "capture_mode"),
     [

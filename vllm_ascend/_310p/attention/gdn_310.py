@@ -266,20 +266,38 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
 
             # 2.2: Process the remaining part
             if attn_metadata.num_prefills > 0:
-                initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
-                initial_state.masked_fill_(~has_initial_state.view(-1, 1, 1, 1), 0)
+                # Ordinary decode rows form a one-token prefix of an MTP-off
+                # mixed batch. Keep their recurrence independent of prefill scheduling.
+                num_decodes = attn_metadata.num_decodes if spec_sequence_masks is None else 0
+                prefill_indices = non_spec_state_indices_tensor[num_decodes:]
+                prefill_starts = non_spec_query_start_loc
+                initial_state = ssm_state[prefill_indices].contiguous()
+                initial_state.masked_fill_(~has_initial_state[num_decodes:].view(-1, 1, 1, 1), 0)
+                if num_decodes:
+                    prefill_starts = prefill_starts[num_decodes:] - num_decodes
+                    decode_output = npu_recurrent_gated_delta_rule_310(
+                        q=query_non_spec[:, :num_decodes],
+                        k=key_non_spec[:, :num_decodes],
+                        v=value_non_spec[:, :num_decodes],
+                        g=g_non_spec[:, :num_decodes],
+                        beta=beta_non_spec[:, :num_decodes],
+                        state=ssm_state,
+                        cu_seqlens=non_spec_query_start_loc[: num_decodes + 1],
+                        ssm_state_indices=non_spec_state_indices_tensor[:num_decodes],
+                        use_qk_l2norm_in_kernel=True,
+                    )
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
                 ) = chunk_gated_delta_rule_310(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
+                    q=query_non_spec[:, num_decodes:],
+                    k=key_non_spec[:, num_decodes:],
+                    v=value_non_spec[:, num_decodes:],
+                    g=g_non_spec[:, num_decodes:],
+                    beta=beta_non_spec[:, num_decodes:],
                     initial_state=initial_state,
                     output_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc,
+                    cu_seqlens=prefill_starts,
                     head_first=False,
                     use_qk_l2norm_in_kernel=True,
                 )
@@ -287,9 +305,11 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 state_rows = ssm_state.view(ssm_state.shape[0], -1)
                 state_rows.index_copy_(
                     0,
-                    non_spec_state_indices_tensor,
+                    prefill_indices,
                     last_recurrent_state.to(ssm_state.dtype).view(-1, state_rows.shape[1]),
                 )
+                if num_decodes:
+                    core_attn_out_non_spec = torch.cat((decode_output, core_attn_out_non_spec), dim=1)
             elif attn_metadata.num_decodes > 0:
                 num_decodes = attn_metadata.num_decodes
                 core_attn_out_non_spec = npu_recurrent_gated_delta_rule_310(

@@ -142,3 +142,52 @@ def test_fused_recurrent_gated_delta_rule_310(batch_size, mtp, headnum, headdim_
         atol=1e-2,
         equal_nan=True,
     )
+
+
+@pytest.mark.skipif(
+    get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES),
+    reason="Tested separately on a 310P machine.",
+)
+def test_recurrent_gated_delta_rule_310_verify_partition_is_invariant():
+    assert enable_custom_op()
+    generator = torch.Generator().manual_seed(23496)
+    tokens, key_heads, value_heads, dim = 4, 4, 8, 128
+
+    query = (torch.randn((tokens, key_heads, dim), generator=generator) * 0.09).half().npu()
+    key = (torch.randn((tokens, key_heads, dim), generator=generator) * 0.09).half().npu()
+    value = (torch.randn((tokens, value_heads, dim), generator=generator) * 0.2).half().npu()
+    gates = (-0.1 * torch.rand((tokens, value_heads), generator=generator)).npu()
+    beta = torch.rand((tokens, value_heads), generator=generator).half().npu()
+    initial = (torch.randn((value_heads, dim, dim), generator=generator) * 0.04).half().npu()
+    indices = torch.arange(tokens, dtype=torch.int32, device="npu")
+
+    def run(partition):
+        state = torch.zeros((tokens, value_heads, dim, dim), dtype=torch.float16, device="npu")
+        state[0].copy_(initial)
+        output = []
+        start = 0
+        for length in partition:
+            stop = start + length
+            if start:
+                # The operator loads from the first slot of this launch.
+                state[start].copy_(state[start - 1])
+            output.append(
+                npu_recurrent_gated_delta_rule_310(
+                    query[start:stop].clone(),
+                    key[start:stop].clone(),
+                    value[start:stop].clone(),
+                    beta[start:stop].clone(),
+                    state,
+                    torch.tensor([length], dtype=torch.int32, device="npu"),
+                    indices[start:stop].clone(),
+                    g=gates[start:stop].clone(),
+                )
+            )
+            start = stop
+        return torch.cat(output).cpu(), state.cpu()
+
+    full_output, full_state = run((4,))
+    for partition in ((1, 3), (2, 2), (1, 1, 1, 1)):
+        output, state = run(partition)
+        torch.testing.assert_close(output, full_output, rtol=0, atol=0)
+        torch.testing.assert_close(state, full_state, rtol=0, atol=0)
