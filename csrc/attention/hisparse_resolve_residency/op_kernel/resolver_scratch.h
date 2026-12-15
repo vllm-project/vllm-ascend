@@ -4,6 +4,9 @@
 #include <cstdint>
 
 namespace vllm_ascend::hisparse {
+// A per-request int32 pending counter occupies one DMA block.
+inline constexpr int32_t kPendingAgeStride = 8;
+inline constexpr int32_t kAgeAlignment = 16;  // int16 slots per 32-byte block
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as scatter_nd_update_sk on this target).
@@ -68,12 +71,15 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_perm_words(uint64_t hot) {
     return (hot + 15) / 16 * 8;
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_words(uint64_t hot) {
-    return resolver_arch22_perm_words(hot) + kResolverArch22OrderScratchWords;
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_words(uint64_t hot, bool with_age = false) {
+    const uint64_t words = resolver_arch22_perm_words(hot) + kResolverArch22OrderScratchWords;
+    // RPLRU stores two int16 slot lists and an int32 tag row. The tag row
+    // becomes the int16 ages and output queue after the refill pass.
+    return with_age && 2 * hot > words ? 2 * hot : words;
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_bytes(uint64_t hot) {
-    return resolver_arch22_order_words(hot) * sizeof(int32_t);
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_bytes(uint64_t hot, bool with_age = false) {
+    return resolver_arch22_order_words(hot, with_age) * sizeof(int32_t);
 }
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_values_bytes(uint64_t hot, uint64_t hash_size) {
@@ -85,15 +91,17 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_values_bytes(uint64_t hot, uint6
     return resolver_arch22_align(slots_bytes > resident_bytes ? slots_bytes : resident_bytes);
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size) {
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size,
+                                                        bool with_age = false) {
     return resolver_arch22_align(hash_size * sizeof(int32_t)) +
            resolver_arch22_values_bytes(hot, hash_size) +
-           resolver_arch22_order_bytes(hot) +
+           resolver_arch22_order_bytes(hot, with_age) +
            2 * kResolverArch22Tile * sizeof(int32_t) +
            kResolverDescriptorBytes;
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows, uint64_t ub_budget) {
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows,
+                                                        uint64_t ub_budget, bool with_age = false) {
     uint64_t lower = union_rows + 1;
     uint64_t upper = 1;
     while (upper <= union_rows) upper <<= 1;
@@ -103,13 +111,13 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint
     constexpr uint64_t kPreferredExtraBytes = 36 * 1024;
     constexpr uint64_t kMaxAutoPow2Hash = 16384;
     while (upper < kMaxAutoPow2Hash &&
-           resolver_arch22_scratch_bytes(hot, upper << 1) + kPreferredExtraBytes <= ub_budget) {
+           resolver_arch22_scratch_bytes(hot, upper << 1, with_age) + kPreferredExtraBytes <= ub_budget) {
         upper <<= 1;
     }
     // The caller already validated that lower fits; keep the largest usable hash.
     while (lower < upper) {
         const uint64_t middle = (lower + upper + 1) / 2;
-        if (resolver_arch22_scratch_bytes(hot, middle) <= ub_budget) {
+        if (resolver_arch22_scratch_bytes(hot, middle, with_age) <= ub_budget) {
             lower = middle;
         } else {
             upper = middle - 1;

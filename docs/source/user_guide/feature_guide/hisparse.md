@@ -189,6 +189,27 @@ page size without block-size scaling.
    Prefill DCP ranks. You can also query the Decode `/metrics` endpoint on port `8002` for
    `vllm:hisparse_cache_misses_total` as shown in [Verifying the Feature](#verifying-the-feature).
 
+### Hot KV eviction policy
+
+HiSparse defaults to `lru`. On A2/A3, enable experimental reuse-prioritized
+eviction in addition to the usual INT8 HiSparse options:
+
+```bash
+--additional-config '{"hisparse_eviction_config":{"policy":"reuse_prioritized_lru","probation_age":4}}'
+```
+
+Hot hits reset their age to zero. Each valid Decode resolver step increments
+the age of untouched Hot rows. A refill starts at `probation_age` (an integer
+from 0 to 32767, default 4). The policy fills empty slots first, then evicts the
+oldest unselected Hot rows by age. This can retain frequently selected rows
+while a request scans other parts of its context.
+
+The Hot capacity must be a multiple of 16 slots. Each request state uses
+two extra bytes per Hot slot and a 32-byte pending counter row per index
+group. This policy uses one core per request group and needs more on-core
+memory than standard LRU for large Hot caches. If the workspace check fails,
+reduce the Hot capacity or the number of speculative tokens.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse

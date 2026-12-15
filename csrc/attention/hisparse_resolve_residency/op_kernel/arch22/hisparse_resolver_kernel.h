@@ -18,6 +18,9 @@
 struct HiSparseArch22Descriptor {
     uint64_t pointers[20];
     uint64_t geometry[28];
+    uint64_t ages;
+    uint64_t pendingAge;
+    uint32_t probationAge;
 };
 
 namespace {
@@ -109,7 +112,7 @@ public:
         hot = d.geometry[2];
         hashSize = d.geometry[22];
         permWords = int32_t(resolver_arch22_perm_words(uint64_t(hot)));
-        uint64_t orderWordsU64 = resolver_arch22_order_words(uint64_t(hot));
+        uint64_t orderWordsU64 = resolver_arch22_order_words(uint64_t(hot), d.ages != 0);
         if (d.geometry[25] != 0) {
             constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;
             if (orderWordsU64 < kCoopMinOrderWords) orderWordsU64 = kCoopMinOrderWords;
@@ -4502,6 +4505,140 @@ public:
         }
     }
 
+    // A Resident-only group defers its uniform increment until the next Hot access.
+    __aicore__ inline void DeferAgeIncrement()
+    {
+        int64_t offset = int64_t(state) * vllm_ascend::hisparse::kPendingAgeStride;
+        int32_t pending = Read<int32_t>(d.pendingAge, offset);
+        if (pending < INT16_MAX) Scalar(d.pendingAge, offset, pending + 1);
+    }
+
+    __aicore__ inline void CommitAgeOrder(int32_t hits, int32_t occupied, int32_t empty)
+    {
+        // Tags are already published. Reuse their UB storage for ages and the new queue.
+        auto ages = order[hot].ReinterpretCast<int16_t>();
+        auto queue = ages[hot];
+        auto slots = order.ReinterpretCast<int16_t>();
+        auto freeSlots = slots[hot];
+        GlobalTensor<int16_t> globalAges;
+        globalAges.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.ages));
+        Sync<HardEvent::S_MTE2>();
+        DataCopyPad(ages, globalAges[int64_t(state) * hot],
+                    DataCopyExtParams{1, uint32_t(hot * sizeof(int16_t)), 0, 0, 0},
+                    DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_S>();
+
+        const int64_t pendingOffset = int64_t(state) * vllm_ascend::hisparse::kPendingAgeStride;
+        const int32_t pending = Read<int32_t>(d.pendingAge, pendingOffset);
+        const int32_t steps = pending < INT16_MAX ? pending + 1 : INT16_MAX;
+        const int16_t probation = int16_t(d.probationAge);
+        const int32_t usedFree = misses < empty ? misses : empty;
+        const int32_t usedOccupied = misses - usedFree;
+        // Survivors stay in descending age order. Locate the insertion point
+        // before advancing ages; ties keep existing survivors before refills.
+        int32_t split = occupied;
+        const int32_t threshold = probation - steps;
+        if (misses && threshold > 0) {
+            int32_t lo = usedOccupied;
+            while (lo < split) {
+                int32_t mid = lo + (split - lo) / 2;
+                if (ages.GetValue(slots.GetValue(hot - 1 - mid)) >= threshold) lo = mid + 1;
+                else split = mid;
+            }
+        }
+        Sync<HardEvent::S_V>();
+        Mins(ages, ages, int16_t(INT16_MAX - steps), hot);
+        PipeBarrier<PIPE_V>();
+        Adds(ages, ages, int16_t(steps), hot);
+        Sync<HardEvent::V_S>();
+
+        int32_t out = 0;
+        for (int32_t i = usedFree; i < empty; ++i) queue.SetValue(out++, freeSlots.GetValue(i));
+        for (int32_t i = usedOccupied; i < split; ++i) queue.SetValue(out++, slots.GetValue(hot - 1 - i));
+        for (int32_t i = 0; i < usedFree; ++i) {
+            int16_t slot = freeSlots.GetValue(i);
+            ages.SetValue(slot, probation);
+            queue.SetValue(out++, slot);
+        }
+        for (int32_t i = 0; i < usedOccupied; ++i) {
+            int16_t slot = slots.GetValue(hot - 1 - i);
+            ages.SetValue(slot, probation);
+            queue.SetValue(out++, slot);
+        }
+        for (int32_t i = split; i < occupied; ++i) queue.SetValue(out++, slots.GetValue(hot - 1 - i));
+        for (int32_t i = 0; i < hits; ++i) {
+            int16_t slot = slots.GetValue(i);
+            ages.SetValue(slot, int16_t(0));
+            queue.SetValue(out++, slot);
+        }
+        Store(d.pointers[7], int64_t(state) * hot, queue, hot);
+        Store(d.ages, int64_t(state) * hot, ages, hot);
+        if (pending) Scalar(d.pendingAge, pendingOffset, 0);
+    }
+
+    // The union pass staged cold host IDs in physical. One owner handles
+    // each request so a group of speculative rows advances the age only once.
+    __aicore__ __attribute__((noinline)) void ResolveWithAge()
+    {
+        auto tags = order[hot];
+        GlobalTensor<int32_t> globalTags;
+        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
+        Sync<HardEvent::S_MTE2>();
+        DataCopyPad(tags, globalTags[int64_t(state) * hot],
+                    DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Sync<HardEvent::MTE2_S>();
+
+        int32_t hits = 0, occupied = 0, empty = 0;
+        auto slots = order.ReinterpretCast<int16_t>();
+        auto freeSlots = slots[hot];
+        misses = uniqueCold;
+        for (int32_t p = 0; p < hot; ++p) {
+            const int32_t slot = Read<int16_t>(d.pointers[7], int64_t(state) * hot + p);
+            if (slot < 0 || slot >= hot) { error = -1; break; }
+            const int32_t host = tags.GetValue(slot);
+            if (host < 0) {
+                freeSlots.SetValue(empty++, int16_t(slot));
+                continue;
+            }
+            const int32_t h = Lookup(host);
+            if (h >= 0) {
+                const int32_t previous = values.GetValue(h);
+                if (previous < 0) --misses;
+                if (previous < 0 || slot < previous) values.SetValue(h, int16_t(slot));
+                slots.SetValue(hits++, int16_t(slot));
+            } else {
+                slots.SetValue(hot - 1 - occupied++, int16_t(slot));
+            }
+        }
+        if (hits + misses > d.geometry[21] || hits + misses > hot) error = hits + misses;
+        if (error) { Publish(true); return; }
+
+        int32_t rank = 0, buffered = 0;
+        const int64_t swapBase = int64_t(first) * topk;
+        for (int64_t pos = swapBase; rank < misses && pos < int64_t(end) * topk; ++pos) {
+            const int32_t host = Read<int32_t>(d.pointers[8], pos);
+            if (host < 0) continue;
+            const int32_t h = Lookup(host);
+            if (h < 0 || values.GetValue(h) >= 0) continue;
+            const int32_t slot = rank < empty ? freeSlots.GetValue(rank) : slots.GetValue(hot - 1 - (rank - empty));
+            values.SetValue(h, int16_t(slot));
+            keys.SetValue(h, kMissKey | host);
+            tags.SetValue(slot, host);
+            io.SetValue(buffered, host);
+            io.SetValue(kTile + buffered, Physical(slot));
+            ++rank;
+            if (++buffered == kTile || rank == misses) {
+                Store(d.pointers[12], swapBase + rank - buffered, io, buffered);
+                Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
+                buffered = 0;
+            }
+        }
+        if (misses) Store(d.pointers[6], int64_t(state) * hot, tags, hot);
+        CommitAgeOrder(hits, occupied, empty);
+        Publish(true);
+    }
+
     __aicore__ inline void ProcessLegacyEntry()
     {
         int32_t validRows = rows;
@@ -4514,13 +4651,20 @@ public:
         end = first + 1;
         bool valid = BindRow(first, validRows);
         if (!grouped) {
-            if (valid && PublishResident()) return;
-            if (first < validRows && first && d.pointers[1] && Request(first - 1) == request) return;
+            const bool follower = first < validRows && first && d.pointers[1] && Request(first - 1) == request;
+            if (valid && PublishResident()) {
+                if (d.ages && !follower) DeferAgeIncrement();
+                return;
+            }
+            if (follower) return;
             while (d.pointers[1] && end < validRows && Request(end) == request) ++end;
         } else {
             if (!SelectGroup(validRows)) return;
             valid = BindRow(first, validRows);
-            if (valid && PublishResident()) return;
+            if (valid && PublishResident()) {
+                if (d.ages) DeferAgeIncrement();
+                return;
+            }
         }
         if (!valid) {
             Publish(false);
@@ -4534,7 +4678,10 @@ public:
     // + first/end + BindRow(first, validRows) already completed for a valid group.
     __aicore__ __attribute__((noinline)) void ProcessSingleGroup()
     {
-        if (PublishResident(true)) return;
+        if (PublishResident(true)) {
+            if (d.ages) DeferAgeIncrement();
+            return;
+        }
         // One vector Duplicate replaces the scalar clear; the hash must be
         // ready before the first Lookup insert.
         Duplicate(keys, int32_t(-1), hashSize);
@@ -4589,7 +4736,7 @@ public:
         // resolved is allocated rows x top-k.
         // The scalar union stages in order[0 .. kTile] and order[kTile .. 2 * kTile],
         // so handoff checks orderWords covers both tiles.
-        const bool handoff = !d.pointers[15] && d.pointers[9] && d.pointers[10] &&
+        const bool handoff = !d.ages && !d.pointers[15] && d.pointers[9] && d.pointers[10] &&
             d.geometry[16] == 128 &&
             d.geometry[18] >= topk && d.geometry[19] <= int64_t(INT32_MAX) &&
             orderWords >= 2 * kTile;
@@ -4636,7 +4783,12 @@ public:
             }
         }
         if (!references || error) {
+            if (d.ages && !error) DeferAgeIncrement();
             Publish(true);
+            return;
+        }
+        if (d.ages) {
+            ResolveWithAge();
             return;
         }
         // Stream hot tags with Ping-Pong double buffering (up to 2 x 8 KiB in

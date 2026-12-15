@@ -778,6 +778,71 @@ def test_hisparse_resolve_residency_int64_stats_carry(capture, request_count, in
 
 
 @_arch22_only
+def test_rplru_grouped_refill_and_deferred_age():
+    hot = 16
+
+    def tensor(data, dtype=torch.int32):
+        return torch.tensor(data, dtype=dtype, device="npu")
+
+    requests = tensor([0, 0])
+    hot_table, source, resident = tensor([[10]]), tensor([[1, 2, 3]]), tensor([[2, 0, 0]])
+    tags = tensor([list(range(32, 47)) + [-1]])
+    order = tensor([list(range(hot))], torch.int16)
+    ages = tensor([[32767, 32766, 32766, 2] + [0] * 12], torch.int16)
+    pending = torch.zeros((1, 8), dtype=torch.int32, device="npu")
+    errors = torch.empty((2, 8), dtype=torch.int32, device="npu")
+
+    def resolve(tokens):
+        logical = tensor(tokens)
+        out = torch.empty_like(logical)
+        torch.ops._C_ascend.hisparse_resolve_residency(
+            logical,
+            hot_table,
+            requests,
+            None,
+            source,
+            resident,
+            None,
+            tags,
+            order,
+            out,
+            torch.empty_like(logical),
+            errors,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            64,
+            hot,
+            hot,
+            hot,
+            0,
+            hot,
+            hot,
+            0,
+            ages,
+            4,
+            pending,
+        )
+        return out.cpu().tolist()
+
+    # Two Resident-only queries advance a shared request by one step.
+    assert resolve([[0, 1], [1, 0]]) == [[32, 33], [33, 32]]
+    assert pending[0, 0].item() == 1
+    # Fill the empty slot before evicting slot 1. Keep the equal-age
+    # survivor (slot 3) ahead of both refills and move the hit to the tail.
+    assert resolve([[16, 32], [33, 32]]) == [[160, 175], [161, 175]]
+    assert errors[:, :3].cpu().tolist() == [[0, 2, 2], [0, 0, 0]]
+    assert order[0].cpu().tolist() == [2, 3, 15, 1, *range(4, 15), 0]
+    assert ages[0].cpu().tolist() == [0, 4, 32767, 4, *([2] * 11), 4]
+    assert tags[0].cpu().tolist() == [32, 49, *range(34, 47), 48]
+    assert pending[0, 0].item() == 0
+
+
+@_arch22_only
 def test_hisparse_resolve_residency_empty_state_tables():
     logical = torch.zeros((1, 4), dtype=torch.int32, device="npu")
     table = torch.empty((0, 1), dtype=torch.int32, device="npu")
