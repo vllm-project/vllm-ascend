@@ -709,6 +709,7 @@ public:
             return contiguous ? ColdRows<true, true>(logicalBase, stride, cols, firstHost, shift)
                               : ColdRows<false, true>(logicalBase, stride, cols, firstHost, shift);
         }
+        if (hot < 2048) return false;
         return contiguous ? ColdRows<true>(logicalBase, stride, cols, firstHost, 0, shared)
                           : ColdRows<false>(logicalBase, stride, cols, firstHost, 0, shared);
     }
@@ -720,6 +721,14 @@ public:
         GlobalTensor<int32_t> logicalRows;
         if constexpr (!window) logicalRows.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(logicalBase));
         for (int32_t row = first; row < end; ++row) {
+            if constexpr (!window) {
+                // Tags are populated only after the union. Reuse the buffer for a row.
+                Sync<HardEvent::S_MTE2>();
+                DataCopyPad(tags, logicalRows[int64_t(row) * stride],
+                            DataCopyExtParams{1, uint32_t(2048 * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                Sync<HardEvent::MTE2_S>();
+            }
             for (int32_t base = window && row != first ? 2048 - shift : 0; base < 2048; base += width) {
                 int32_t pos = (row-first)*2048 + base;
                 int32_t weight = 1;
@@ -731,24 +740,16 @@ public:
                     weight = 4;
                 }
                 const int64_t offset = int64_t(row)*stride + base;
-                // Stage a full logical tile in the upper half of io. The lower half holds lookup results.
-                if constexpr (!window) {
-                    Sync<HardEvent::S_MTE2>();
-                    DataCopyPad(io[kTile], logicalRows[offset],
-                                DataCopyExtParams{1, uint32_t(width * sizeof(int32_t)), 0, 0, 0},
-                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-                    Sync<HardEvent::MTE2_S>();
-                }
                 int32_t tileRefs = 0;
                 for (int32_t i = 0; i < width; i += 4, pos += 4) {
                     const uint32_t t0 = uint32_t(window ? Read<int32_t>(logicalBase, offset + i + 0)
-                            : io.GetValue(kTile + i + 0));
+                            : tags.GetValue(base + i + 0));
                     const uint32_t t1 = uint32_t(window ? Read<int32_t>(logicalBase, offset + i + 1)
-                            : io.GetValue(kTile + i + 1));
+                            : tags.GetValue(base + i + 1));
                     const uint32_t t2 = uint32_t(window ? Read<int32_t>(logicalBase, offset + i + 2)
-                            : io.GetValue(kTile + i + 2));
+                            : tags.GetValue(base + i + 2));
                     const uint32_t t3 = uint32_t(window ? Read<int32_t>(logicalBase, offset + i + 3)
-                            : io.GetValue(kTile + i + 3));
+                            : tags.GetValue(base + i + 3));
                     const bool valid0 = (t0 >> 7) < uint32_t(cols);
                     const bool valid1 = (t1 >> 7) < uint32_t(cols);
                     const bool valid2 = (t2 >> 7) < uint32_t(cols);
@@ -756,7 +757,7 @@ public:
                     if (!linear && !(valid0 && valid1 && valid2 && valid3)) {
                         for (int32_t lane = 0; lane < 4; ++lane) {
                             const uint32_t token = uint32_t(window ? Read<int32_t>(logicalBase, offset + i + lane)
-                                    : io.GetValue(kTile + i + lane));
+                                    : tags.GetValue(base + i + lane));
                             int32_t ref = INT32_MAX;
                             if ((token >> 7) < uint32_t(cols)) {
                                 ref = Lookup(order.GetValue(token >> 7) + int32_t(token & 127), true, pos+lane);
