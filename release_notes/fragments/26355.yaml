@@ -1,0 +1,7 @@
+pr: 26355
+entries:
+  - category: performance
+    text: >-
+      Users can opt into InternalCheckpointScheduler for local APC prefill
+      on Ascend. With BF16 SSM state and a compatible FLA operator, GDN can
+      save an intermediate checkpoint without splitting an eligible prompt.
