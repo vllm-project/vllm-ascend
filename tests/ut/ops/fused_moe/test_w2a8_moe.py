@@ -55,6 +55,7 @@ class TestW2A8MoEIntegration(TestBase):
         ascend_cfg = NS(mc2_comm_alg=None, combine_quant_mode=0, enable_fused_mc2=False)
         hw = NS(supports=lambda cap: True, moe_comm_policy=None)
         with (
+            patch("vllm_ascend.ascend_forward_context.is_moe_model", return_value=True),
             patch("vllm_ascend.ascend_forward_context.get_ascend_config", return_value=ascend_cfg),
             patch("vllm_ascend.ascend_forward_context.get_current_hardware_profile", return_value=hw),
             patch("vllm_ascend.ascend_forward_context.get_mc2_tokens_capacity", return_value=512),

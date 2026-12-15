@@ -64,8 +64,8 @@ def verify_registered_operator(torch_module):
         schema = str(torch_module._C._dispatch_find_schema_or_throw(OPERATOR_NAME, "").schema())
     except RuntimeError as error:
         raise RuntimeError(
-            "flashinfer grouped W2A8 FFN is not registered; install flashinfer-ascend-private "
-            "(with mixed_quant_group_matmul_activation_quant_down) and call flashinfer.aclnn._ops.ensure_registered()."
+            f"{OPERATOR_NAME} is not registered. Install the Ascend 950 AOT build from "
+            "https://gitcode.com/Ascend/flashinfer-ascend/pull/32 and check flashinfer.aclnn._ops.ensure_registered()."
         ) from error
     if _normalize_schema(schema) != _normalize_schema(OPERATOR_SCHEMA):
         raise RuntimeError(f"Grouped W2A8 operator schema mismatch: {schema}")
@@ -80,7 +80,10 @@ def load_grouped_operator(torch_module):
     try:
         ops_module = importlib.import_module(EXTENSION_MODULE)
     except ImportError as error:
-        raise RuntimeError("flashinfer is required for W2A8 grouped FFN; install flashinfer-ascend-private.") from error
+        raise RuntimeError(
+            f"Cannot import {EXTENSION_MODULE}. W2A8 requires a FlashInfer Ascend 950 AOT build "
+            "with the grouped FFN from https://gitcode.com/Ascend/flashinfer-ascend/pull/32."
+        ) from error
     ensure_registered = getattr(ops_module, "ensure_registered", None)
     if callable(ensure_registered):
         ensure_registered()

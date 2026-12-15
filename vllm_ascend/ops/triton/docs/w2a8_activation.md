@@ -101,18 +101,15 @@ Optional arguments retain their wrapper defaults.
 
 ## Test Cases
 
-This internal-review branch retains the following CPU tests under
-`tests/ut/quantization/`:
+These CPU tests cover the surrounding W2A8 integration.
 
-| Test file | Coverage and limits |
+| Test file | Coverage |
 | --- | --- |
-| `test_w2a8_device_routes.py` | Wrapper arguments, metadata ownership, counts and overflow handling, and route arithmetic checked against a Python reference. Host evaluation of kernel expressions does not execute compiled Triton kernels. |
-| `test_w2a8_full_ffn_runtime.py` | Routing, padding contracts, prequantized input reuse, and capture-buffer ownership using CPU test doubles. Capture flags in these tests do not establish NPU graph capture or replay correctness. |
-| `test_w2a8_grouped_operator.py` | Operator schema and dispatch checks, tensor reinterpretation, and public-operator fallback using mocked native bindings. These checks do not execute the FlashInfer NPU operator. |
-| `test_w2a8_triton_jit_globals.py` | Static detection of unsupported module-global references in JIT bodies. It does not compile device code. |
+| `tests/ut/ops/fused_moe/test_w2a8_moe.py` | Communication selection, fused MLP dispatch and router behavior. |
+| `tests/ut/quantization/methods/w2a8/test_w2a8_runtime.py` | Torch operator registration checks, byte views, eager fallback and graph dispatch with test doubles. |
 
-This branch does not include W2A8 NPU acceptance test entry points or hardware
-validation evidence. The retained CPU tests do not establish activation-byte
-accuracy on device, compiled-kernel memory behavior, model accuracy, NPU graph
-replay correctness, or performance. Those checks remain required on the target
-hardware before upstream merge.
+These tests do not compile or execute the Triton kernels. On Ascend 950,
+validate the public wrappers against a reference for live and padded rows,
+including empty expert groups. Check activation bytes, scales, validity flags
+and output padding in eager execution and graph replay. Device memory use
+and performance also require hardware measurements.

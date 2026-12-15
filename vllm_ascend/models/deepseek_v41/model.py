@@ -162,6 +162,8 @@ from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
+    from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
+
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
 
 if TYPE_CHECKING or not vllm_version_is("0.34.0"):
@@ -679,13 +681,15 @@ class DeepseekV41SharedAttentionState:
     """Per-forward handoff between index sources and their consumer layers."""
 
     def __init__(self, topk_indices, candidates, candidate_lengths=None, topk_lengths=None):
+        self.flashmla_c1_plan = None
         self.topk_indices = topk_indices
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
         self.flashmla_prefill_epoch = object()
         self.flashmla_prefill_last_group: tuple | None = None
-        self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
+        self.flashmla_prefill_plans: dict[tuple, PrefillPlan] = {}
+        self.flashmla_prefill_positions: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         self.flashmla_decode_long_slots: dict[tuple, torch.Tensor] = {}
 
     def begin_flashmla_forward(self) -> None:
@@ -694,8 +698,8 @@ class DeepseekV41SharedAttentionState:
 
     def reset(self):
         self.flashmla_prefill_last_group = None
-        for segments in self.flashmla_prefill_segments:
-            segments.clear()
+        self.flashmla_prefill_plans.clear()
+        self.flashmla_prefill_positions.clear()
         self.flashmla_decode_long_slots.clear()
         # Source layers overwrite the active rows before any consumer reads
         # them. Keeping the storage intact avoids replay depending on Python
@@ -922,6 +926,7 @@ class DeepseekV41SWAAttention(nn.Module):
         *,
         use_yarn=False,
         use_flashmla=False,
+        register_inner_attention=True,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -992,6 +997,7 @@ class DeepseekV41SWAAttention(nn.Module):
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
+            register_inner_attention=register_inner_attention,
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
@@ -1042,6 +1048,8 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
             use_flashmla=use_flashmla,
+            # Producer DCP uses the nested DSA impl for projections; v41_attn executes attention.
+            register_inner_attention=vllm_config.parallel_config.decode_context_parallel_size == 1,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role
@@ -2565,9 +2573,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
+        hidden_states = self.norm(hidden_states)
         if use_sequence_parallel and self._mtp_hidden_buffer is None:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-        hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

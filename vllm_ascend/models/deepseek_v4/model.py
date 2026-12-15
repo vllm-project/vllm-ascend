@@ -1081,6 +1081,37 @@ class DeepseekV2MixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+def _load_w2a8_expert_weight(
+    name: str,
+    weight: torch.Tensor,
+    projections: dict[str, tuple[str, int, str]],
+    modules: dict[str, nn.Module],
+    params: dict[str, nn.Parameter],
+) -> str | None:
+    """Return the parameter actually written, or None for a nonresident expert."""
+    prefix, _, suffix = name.partition(".experts.")
+    projection, _, field = suffix.rpartition(".")
+    mapping = projections.get(f"experts.{projection}.")
+    if mapping is None or field not in ("packed_indices", "codebooks", "out_dim_scale", "weight", "weight_scale"):
+        raise ValueError(f"Invalid W2A8 expert tensor: {name}")
+    target, expert_id, shard_id = mapping
+    mapped = f"{prefix}.{target}{field}"
+    owner = modules.get(mapped.rpartition(".")[0])
+    if owner is None:
+        raise ValueError(f"Missing W2A8 expert module for {name}: {mapped}")
+    # An entire precision can be absent on this rank. Check ownership before
+    # looking for its storage, even if a different expert uses that storage.
+    if not owner.quant_method.quant_method.is_local_expert(expert_id):
+        return None
+    param = params.get(mapped)
+    if param is None:
+        raise ValueError(f"Missing local W2A8 parameter for {name}: {mapped}")
+    loader = typing.cast(Callable[..., bool], param.weight_loader)
+    if not loader(param, weight, mapped, shard_id=shard_id, expert_id=expert_id, return_success=True):
+        raise ValueError(f"Failed to load local W2A8 expert tensor: {name}")
+    return mapped
+
+
 class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExperts, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -1210,6 +1241,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.model._set_aux_hidden_state_layers(layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Map checkpoint tensors to local parameters, recording successful writes."""
         rocm_aiter_moe_shared_expert_enabled = rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
         rocm_aiter_moe_shared_expert_enabled = getattr(get_ascend_config(), "mix_placement", False)
         stacked_params_mapping = [
@@ -1231,6 +1263,14 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        w2a8 = is_w2a8_quant(getattr(self, "quant_config", None))
+        if w2a8:
+            # W2A8 excludes redundant experts and mixed placement, so each
+            # checkpoint projection has a single destination.
+            modules = dict(self.named_modules())
+            projections = {
+                source: (target, expert_id, shard_id) for target, source, expert_id, shard_id in expert_params_mapping
+            }
 
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
@@ -1248,6 +1288,12 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             if mapped_name is None:
                 continue  # mapper-declared drop (none today; parity with AutoWeightsLoader)
             name = mapped_name
+
+            if w2a8 and ".experts." in name:
+                written = _load_w2a8_expert_weight(name, loaded_weight, projections, modules, params_dict)
+                if written is not None:
+                    loaded_params.add(written)
+                continue
 
             if "rotary_emb.inv_freq" in name:
                 continue
@@ -1376,10 +1422,6 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
                         name_mapped = chunk_name.replace(weight_name, param_name)
 
                         if is_pp_missing_parameter(name_mapped, self):
-                            continue
-                        if name_mapped not in params_dict and is_w2a8_quant(self.quant_config):
-                            # A rank allocates only its resident expert precisions.
-                            # The scheme validates every required local shard.
                             continue
 
                         param = params_dict[name_mapped]

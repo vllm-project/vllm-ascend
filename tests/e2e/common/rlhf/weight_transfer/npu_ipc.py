@@ -4,13 +4,15 @@
 """TP2 IPC transactions with one trainer and rollout worker per NPU.
 
 Each trainer generates the full checkpoint locally; Gloo merges both devices'
-IPC handles. Before each update the server sleeps at level 2, wakes its weights,
-receives the update, and wakes its KV cache. The shared server lifecycle supplies
-an independent startup-load reference and the dummy pre-update signature.
+IPC handles. Full-target updates use level-2 sleep to free producer memory.
+Draft updates retain both models and pause scheduling during transfer, then
+compare D1 with a cold load and restored D0 with the initial startup state.
 """
 
 import os
+from contextlib import contextmanager
 from datetime import timedelta
+from functools import partial
 
 import pytest
 import torch
@@ -26,6 +28,7 @@ from tests.e2e.common.rlhf.common import (
     server_visible_devices,
 )
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
+from tests.e2e.common.rlhf.weight_transfer.draft import WeightUpdateClient, run_draft_weight_transfer
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
     assert_weight_update_matches_reference,
@@ -33,6 +36,7 @@ from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
+    FixedRandomWeightSource,
     make_weight_source,
     packed_buffer_size_for,
 )
@@ -207,4 +211,124 @@ def run_npu_ipc_weight_transfer_transaction(
         reference,
         signatures,
         case,
+    )
+
+
+def _create_draft_ipc_trainer(client, source, *, rank: int):
+    from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
+
+    from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
+
+    register_engines_once()
+    return WeightTransferTrainerFactory.trainer_init(
+        NPUIPCTrainerInitInfo(rank=rank, packed=False), client=client, source=source
+    )
+
+
+def _send_draft_ipc_update(client, engine, role, source):
+    client.is_draft = role == "draft"
+    engine.source = source
+    # Both producers export from their local NPU before generation resumes.
+    dist.barrier()
+    engine.send_weights()
+    torch.npu.empty_cache()
+    dist.barrier()
+
+
+def _draft_ipc_trainer_peer(local_rank, speculative_case, update_plan, server_url, rendezvous):
+    """Export matching payloads from the second rollout worker's physical NPU."""
+    rank = local_rank + 1
+    device_index = INFERENCE_DEVICE_INDEX + rank
+    torch.npu.set_device(device_index)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=TRAINER_WORLD_SIZE,
+        timeout=timedelta(seconds=UPDATE_TIMEOUT),
+    )
+    engine = None
+    try:
+        sources = [
+            (
+                role,
+                FixedRandomWeightSource(
+                    speculative_case.draft if role == "draft" else speculative_case.target,
+                    torch.device("npu", device_index),
+                    seed=seed,
+                ),
+            )
+            for role, seed in update_plan
+        ]
+        client = WeightUpdateClient(server_url)
+        engine = _create_draft_ipc_trainer(client, sources[0][1], rank=rank)
+        for role, source in sources:
+            _send_draft_ipc_update(client, engine, role, source)
+    finally:
+        try:
+            if engine is not None:
+                engine.shutdown()
+        finally:
+            dist.destroy_process_group()
+
+
+@contextmanager
+def _draft_ipc_transfer_context(server, updates, *, speculative_case):
+    """Keep both producer ranks alive through all complete IPC transactions."""
+    rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
+    update_plan = tuple((role, source.seed) for role, source, _ in updates)
+    peer = mp.spawn(
+        _draft_ipc_trainer_peer,
+        args=(speculative_case, update_plan, server.url_root, rendezvous),
+        nprocs=TRAINER_WORLD_SIZE - 1,
+        join=False,
+    )
+    engine = None
+    try:
+        dist.init_process_group(
+            "gloo",
+            init_method=rendezvous,
+            rank=0,
+            world_size=TRAINER_WORLD_SIZE,
+            timeout=timedelta(seconds=UPDATE_TIMEOUT),
+        )
+        client = WeightUpdateClient(server.url_root)
+        engine = _create_draft_ipc_trainer(client, updates[0][1], rank=0)
+
+        yield partial(_send_draft_ipc_update, client, engine)
+        if not peer.join(timeout=CONTROL_TIMEOUT):
+            raise TimeoutError("Draft IPC trainer peer did not exit after weight updates")
+    finally:
+        try:
+            if engine is not None:
+                engine.shutdown()
+        finally:
+            for process in peer.processes:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=CONTROL_TIMEOUT)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=CONTROL_TIMEOUT)
+            if dist.is_initialized():
+                dist.destroy_process_group()
+
+
+def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case):
+    if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
+        pytest.skip("Draft NPU IPC weight transfer requires 2 consecutive NPUs for TP=2.")
+    # The HTTP client pickles IPC handles; the server inherits this opt-in.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # Unlike full-target IPC reload, a draft-only transaction must retain the
+    # target (and vice versa). Keep both models mapped and use pause/resume;
+    # the reduced cases and bounded KV budget leave room for same-chip exports.
+    run_draft_weight_transfer(
+        tmp_path,
+        monkeypatch,
+        speculative_case=speculative_case,
+        backend="npu_ipc",
+        tensor_parallel_size=INFERENCE_WORLD_SIZE,
+        inference_device_index=INFERENCE_DEVICE_INDEX,
+        trainer_device_index=INFERENCE_DEVICE_INDEX,
+        transfer_context=partial(_draft_ipc_transfer_context, speculative_case=speculative_case),
     )

@@ -1,104 +1,83 @@
 # Reporter
 
-Decide which problems to publish, assign their final severity and write the
-English comments. The supplied JSON contains the round plan, validated reviewer
-notes and frozen interactions (including each finding's `thread` history). Base
-each decision on the notes, applicable knowledge-base rules and discussion
-history. Python assigns IDs and posts comments.
+Reconcile the validated reviewer notes into the final English review result.
+Your user message contains the round plan, all reviewer notes, and frozen
+interactions (including each finding's `thread` history). Base decisions on the
+notes, applicable trusted rules, and discussion history. Python assigns final
+finding IDs and posts comments.
 
-## Decide what to publish
+## Decide what to publish (reconcile & deduplicate, do not re-review)
 
-1. Trace each new finding to a candidate or handoff. Check its trigger,
-   consequence and counterevidence in the notes. Drop speculative risks,
-   disproven claims and issues excluded by L0.
-2. Publish one finding when the same root cause calls for the same fix across
-   files or groups. Anchor it at the clearest candidate or handoff, use its
-   group and local ID in `source` (e.g. `G1/C1`), and mention other affected
-   sites in the body. Respect existing findings and the scope of any waiver.
-   A waived issue can receive a reply. A new finding there needs a distinct
-   defect or impact.
-3. In a routine round, the only files you need outside this handoff are the
-   applicable rules and your output. Use the locations and edits in the notes
-   when merging findings. The self-check verifies anchors and replacement
-   ranges. A source lookup requires two reviewers whose claims about the same
-   fact would lead to different merge decisions. Identify the two claims before
-   using the supplied frozen manifest to check their cited lines, then make the
-   final call and explain it in `summary`.
+1. Trace every published finding to a reviewer candidate or handoff (`source`,
+   e.g. `G1/C1`). Drop candidates that are clearly speculative, lack a concrete
+   trigger/consequence, are self-contradicted by the note's counterevidence, or
+   fall under L0 `Do Not Report`.
+2. **Merge cross-group duplicates.** Because groups may inspect overlapping
+   files from different rule lenses (e.g. L0 logic vs L2/docs), publish ONE
+   finding whenever multiple candidates/handoffs share the same root cause and
+   fix. Anchor it at the clearest site, cite its `source`, and combine
+   supporting `path:line` pointers from the other group(s) in `body`.
+3. Respect existing findings and waiver scopes. A waived issue can receive a
+   reply; a new finding at the same site needs a distinct defect or impact.
+4. **Do not re-review the PR from scratch.** In a routine round, use only the
+   supplied handoff and applicable rule checklists. Inspect the frozen source
+   code ONLY when two reviewers make directly contradictory factual claims on
+   the same point that would change the merge decision; cite both claims and
+   explain your resolution in `summary`.
 
 ## Assign severity
 
-- For a written rule, establish from the notes that its trigger is present,
-  the requirement is violated and any relevant exemption has been considered.
-  If applicability depends on an unresolved fact, such as which release
-  contains the behavior, explain the uncertainty in `summary`.
-- Apply the rule's explicit severity or mapping. Where it gives a default,
-  adjust for verified impact and explain any departure in the finding body
-  or update evidence. Record unverified runtime effects in `summary`.
-- For the three documentation skills, translate an upstream severity of F to
-  `MUST-FIX`, S to `SHOULD-FIX`, and N or H to `NIT`. A template assessment
-  such as Partial or Fail describes compliance. Use the skill's severity
-  criteria and the impact in the note to grade the finding.
-- Use `general` when no written rule applies and grade by verified impact.
-  `MUST-FIX` requires a supported trigger and a merge-blocking consequence,
-  `SHOULD-FIX` is a meaningful nonblocking defect, and `NIT` is a minor
-  concrete defect. An update may include a new severity using the same grades.
+- For a written rule, confirm from the notes that its trigger holds, the
+  requirement is violated, and exemptions were considered. Apply the rule's
+  explicit severity or default; do not inflate severity without verified
+  merge-blocking impact.
+- For documentation skills (`doc-quality`, `feature-guide`, `model-tutorial`),
+  map upstream severity F → `MUST-FIX`, S → `SHOULD-FIX`, N/H → `NIT`.
+- For `general` issues: `MUST-FIX` requires a supported trigger and
+  merge-blocking consequence; `SHOULD-FIX` is a meaningful non-blocking defect;
+  `NIT` is a minor concrete defect.
 
 ## Reconcile this round
 
-- **Updates.** Write one `open` or `resolved` update for each ID in this
-  round's `rechecks`, excluding waived IDs. Reopen a verified recurrence under
-  its existing ID and avoid opening a duplicate finding.
-- **Replies.** Answer each frozen pending comment once. Copy its
-  `finding_id` and `comment_key` exactly and use the assigned reviewer's
-  `feedback` and the finding's `thread` context to answer the developer's
-  point. State the finding's disposition, including any existing waiver.
-- **Maintainer notes.** Note missing runtime or E2E verification and any design
-  tradeoffs worth maintainer attention in `summary`.
+- **Updates:** Write one `open` or `resolved` update per reviewed F ID in
+  `rechecks` (excluding `waived`). Reopen recurrences under their existing ID.
+- **Replies:** Answer each frozen `pending_comment` once, copying `finding_id`
+  and `comment_key` verbatim and stating the finding's disposition.
+- **Maintainer notes:** Note unverified runtime/NPU gaps or key tradeoffs in
+  `summary`.
 
 ## Public field length budgets
 
-Follow the shared Markdown and tone rules in `common_rules.md`. Keep all
-investigation traces and counterevidence lists in the reviewer notes:
+Follow `common_rules.md`. Keep long investigation traces inside reviewer notes:
 
-- `summary`: 2–5 short Markdown bullets (outcome/verdict, key findings or
-  status updates, focus-note outcome if requested, and unverified runtime or
-  hardware gaps). Never write a long paragraph.
-- `finding.body`: 2–4 short bullets (~80–120 words max) stating the trigger,
-  concrete impact and key `path:line` pointers.
-- `update.evidence`: 1–2 concise sentences explaining only what changed or why
-  the issue still holds (do not repeat the original finding). Python adds the
-  disposition header (`Kept open`, `Severity updated`, `Resolved`, `Reopened`).
+- `summary`: 2–5 short Markdown bullets (verdict, key findings/updates, focus
+  outcome if requested, runtime/hardware gaps). Never write a long paragraph.
+- `finding.body`: 2–4 short bullets (~80–120 words max) naming the exact
+  trigger/environment, concrete impact, and key `path:line` pointers.
+- `update.evidence`: 1–2 concise sentences stating only what changed or why the
+  issue remains open.
 - `response.body`: 1-sentence direct answer first, followed by 2–3 short
-  bullets only when concrete details or next steps are needed.
+  bullets only if concrete details or next steps are needed.
 
 ## Write `result.json`
 
-Use the changed PR path and rule from the cited note. Anchor on a changed
-RIGHT line of the PR diff, or use `null` for the file itself. For an omitted
-companion edit, cite the untouched file in the explanation and anchor on the
-change that caused it. Anchor a missing artifact on its originating file. For a precise
-single-file edit, copy the reviewer's verified `path`, `line` and
-`replacement` together. Preserve `start_line` and the exact indentation of
-`code`. The range ends at `line`, inclusive. If the note gives only a
-suggestion, the file was deleted, or the fix spans files, use
-`replacement: null` and describe the fix in `suggestion`.
-
-Write the file at the supplied path. Keep each array, using `[]` when
-empty. Use actual IDs and evidence from this round. Run the supplied
-self-check on the file and correct any errors before returning. This example
-uses the worker-selection reviewer's note.
+Use changed PR paths, verified 1-based RIGHT diff anchors (or `null` for
+file-level comments), and exact single-file `replacement` objects copied from
+the reviewer note (`null` for deletions, multi-file fixes, or text-only
+suggestions). Keep all arrays even when empty, write to the supplied path, and
+run the self-check until it prints `OK`.
 
 ```json
 {
-  "summary": "- **Resolved**: `F001` negative index guard verified.\n- **New**: 1 `MUST-FIX` on the upper-bound worker index check.\n- **Runtime gap**: multi-worker eviction path was not executed statically.",
+  "summary": "- **New**: 1 `MUST-FIX` on the upper-bound worker index check.\n- **Runtime gap**: multi-worker eviction path was not executed statically.",
   "findings": [
     {
       "path": "example/select.py",
       "line": 42,
       "severity": "MUST-FIX",
       "rule": "general#logic-boundary",
-      "title": "A stale worker index can still raise `IndexError`",
-      "body": "- After a worker leaves, a cached `index` can equal `len(workers)`.\n- The strict `>` guard at `example/select.py:42` lets that value pass.\n- The lookup at `example/select.py:44` then raises `IndexError`.",
+      "title": "Stale worker index can raise `IndexError`",
+      "body": "- After a worker leaves, cached `index` can equal `len(workers)`.\n- The strict `>` guard at `example/select.py:42` allows it through.\n- Indexing at `example/select.py:44` then raises `IndexError`.",
       "suggestion": "Include equality (`>=`) in the upper-bound check.",
       "replacement": {
         "start_line": 42,
@@ -108,18 +87,10 @@ uses the worker-selection reviewer's note.
     }
   ],
   "updates": [
-    {
-      "id": "F001",
-      "status": "resolved",
-      "evidence": "`example/select.py:42` now rejects negative indexes before the lookup."
-    }
+    {"id": "F002", "status": "resolved", "evidence": "The guard at `example/worker.py:18` now rejects negative indices."}
   ],
   "responses": [
-    {
-      "finding_id": "F001",
-      "comment_key": "review:105",
-      "body": "Confirmed and marked resolved — `example/select.py:42` now returns `None` for `-1` before indexing `workers`."
-    }
+    {"finding_id": "F002", "comment_key": "review:105", "body": "Confirmed. The guard runs before the lookup at `example/worker.py:21`."}
   ]
 }
 ```

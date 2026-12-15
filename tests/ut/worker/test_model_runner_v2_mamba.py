@@ -50,6 +50,7 @@ class _MetadataState(SimpleNamespace):
     _check_finegrained_tp_idle_graph_step = AscendMambaHybridModelState._check_finegrained_tp_idle_graph_step
     _uses_global_mamba_pcp = AscendMambaHybridModelState._uses_global_mamba_pcp
     mamba_prefix_caching = AscendMambaHybridModelState.mamba_prefix_caching
+    with_idle_dp_attn_metadata = AscendMambaHybridModelState.with_idle_dp_attn_metadata
 
 
 class _FakeAttentionBackend:
@@ -743,7 +744,7 @@ def test_glm_kpool_pcp_builds_mamba_metadata_from_global_requests(recover, for_c
         global_slot_mappings="global_slots",
     )
     pcp_manager = SimpleNamespace(
-        is_decode_sharded=True,
+        shard_decode_requests=True,
         is_target_attn_groups=MagicMock(return_value=True),
         build_attention_context=MagicMock(return_value=pcp_context),
     )
@@ -858,7 +859,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(_mock_config):
         kv_cache_config=kv_cache_config,
     )
     state_tensors = caches["linear_attn"]
-    assert isinstance(state_tensors, list)
+    assert isinstance(state_tensors, tuple)
     assert len(state_tensors) == len(spec.shapes)
 
     conv_state, ssm_state = state_tensors
@@ -972,7 +973,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
     key_cache, value_cache = caches["full_attn"]
     mtp_key_cache, mtp_value_cache = caches["mtp_attn"]
     mamba_states = caches["linear_attn"]
-    assert isinstance(mamba_states, list)
+    assert isinstance(mamba_states, tuple)
     conv_state, ssm_state = mamba_states
     assert conv_state.shape == (2, 2)
     assert ssm_state.shape == (2, 4)

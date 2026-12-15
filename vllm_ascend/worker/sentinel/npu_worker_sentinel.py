@@ -366,7 +366,8 @@ class WorkerSentinel(GPUWorkerSentinel):
 
         self._check_comm_method_supports_scale_down(raise_on_error=True)
 
-        if use_cann_megamoe(config):
+        use_megamoe = use_cann_megamoe(config)
+        if use_megamoe:
             if not get_ep_all2all_manager().has_mega_moe_buffer:
                 raise ValueError("[FT] MegaMoe fault-tolerance buffer was not initialized during warmup.")
         else:
@@ -386,16 +387,29 @@ class WorkerSentinel(GPUWorkerSentinel):
                 )
 
         drafter_info = self._get_drafter_reload_info()
-        target_model = self._eplb_model_state().model
+        target_state = self._eplb_model_state()
+        target_model = target_state.model
         validate_expert_reload_methods(target_model.moe_layers)
         if drafter_info is not None:
             draft_state, _, _ = drafter_info
+            if not use_megamoe:
+                # MC2 shares elastic_info across models, so both need the same expert slots per EP rank.
+                draft_num_physical_experts = draft_state.physical_to_logical_map.shape[1]
+                target_num_physical_experts = target_state.physical_to_logical_map.shape[1]
+                if draft_num_physical_experts != target_num_physical_experts:
+                    raise ValueError(
+                        f"[FT] MC2 scale_down requires the drafter's physical expert count "
+                        f"({draft_num_physical_experts}) to match the target's ({target_num_physical_experts})."
+                    )
             validate_expert_reload_methods(draft_state.model.moe_layers)
         validate_expert_checkpoint_layout(
             target_model,
             config.model_config,
             config.load_config,
         )
+        if drafter_info is not None:
+            draft_state, draft_model_config, draft_load_config = drafter_info
+            validate_expert_checkpoint_layout(draft_state.model, draft_model_config, draft_load_config)
 
     def _max_reachable_num_tokens(self) -> int:
         """Largest batch in tokens: max_num_batched_tokens or the largest graph capture size."""
@@ -451,15 +465,6 @@ class WorkerSentinel(GPUWorkerSentinel):
         drafter_info = self._get_drafter_reload_info()
         if drafter_info is not None:
             drafter_state, draft_model_config, draft_load_config = drafter_info
-            draft_layer = drafter_state.model.moe_layers[0]
-            draft_ep_size = getattr(draft_layer, "routed_experts", draft_layer).moe_config.ep_size
-            target_ep_size = get_ep_group().world_size
-            if draft_ep_size != target_ep_size:
-                raise ValueError(
-                    f"[FT] scale_down requires the drafter's EP size ({draft_ep_size}) to match the "
-                    f"target's ({target_ep_size}); otherwise expert weights are reloaded into the "
-                    f"wrong physical slots."
-                )
             models.append((drafter_state.model, drafter_state, draft_model_config, draft_load_config))
 
         for model, model_state, model_config, load_config in models:
@@ -508,7 +513,11 @@ class WorkerSentinel(GPUWorkerSentinel):
             )
 
     def _get_drafter_reload_info(self) -> tuple[EplbModelState, ModelConfig, LoadConfig] | None:
-        """Return the drafter's EPLB state and draft checkpoint config; reject an unregistered drafter."""
+        """Return the MoE drafter's EPLB state and checkpoint configs, or None if there is no MoE drafter.
+
+        Raise ValueError if the drafter is missing EPLB registration or a draft model config.
+        MC2 checks physical expert counts in _validate_scale_down_preconditions before recovery starts.
+        """
         model_runner = self.worker.model_runner
         drafter = getattr(getattr(model_runner, "speculator", None), "model", None)
         draft_moe = get_mixture_of_experts_model(drafter)

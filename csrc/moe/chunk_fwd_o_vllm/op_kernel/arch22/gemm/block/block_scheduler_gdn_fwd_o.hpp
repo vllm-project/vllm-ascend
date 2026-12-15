@@ -33,10 +33,10 @@ namespace Catlass::Gemm::Block {
 
 
 struct GDNFwdOOffsets {
-    uint64_t qkOffset;
-    uint64_t ovOffset;
-    uint64_t hOffset;
-    uint64_t gOffset;
+    uint32_t qkOffset;
+    uint32_t ovOffset;
+    uint32_t hOffset;
+    uint32_t gOffset;
     uint32_t attnWorkOffset;
     uint32_t hvWorkOffset;
     bool isFinalState;
@@ -159,22 +159,10 @@ struct BlockSchedulerGdnFwdO {
         
         vHeadIdx = baseHeadIdx + headInnerIdx;
         kHeadIdx = vHeadIdx / headGroups;
-        uint64_t qkSeqBase = static_cast<uint64_t>(shapeBatchIdx) * kNumHead * seqlen
-            + static_cast<uint64_t>(kHeadIdx) * seqlen
-            + tokenOffset
-            + static_cast<uint64_t>(batchChunkIdx) * chunkSize;
-        uint64_t ovSeqBase = static_cast<uint64_t>(shapeBatchIdx) * vNumHead * seqlen
-            + static_cast<uint64_t>(vHeadIdx) * seqlen
-            + tokenOffset
-            + static_cast<uint64_t>(batchChunkIdx) * chunkSize;
-        offsets[currStage].qkOffset = qkSeqBase * kHeadDim;
-        offsets[currStage].ovOffset = ovSeqBase * vHeadDim;
-        offsets[currStage].hOffset = (
-            static_cast<uint64_t>(shapeBatchIdx) * vNumHead * numChunks
-            + static_cast<uint64_t>(vHeadIdx) * numChunks
-            + chunkIdx
-        ) * kHeadDim * vHeadDim;
-        offsets[currStage].gOffset = ovSeqBase;
+        offsets[currStage].qkOffset = (shapeBatchIdx * kNumHead * seqlen + kHeadIdx * seqlen + tokenOffset + batchChunkIdx * chunkSize) * kHeadDim;
+        offsets[currStage].ovOffset = (shapeBatchIdx * vNumHead * seqlen + vHeadIdx * seqlen + tokenOffset + batchChunkIdx * chunkSize) * vHeadDim;
+        offsets[currStage].hOffset = (shapeBatchIdx * vNumHead * numChunks + vHeadIdx * numChunks + chunkIdx) * kHeadDim * vHeadDim;
+        offsets[currStage].gOffset = shapeBatchIdx * vNumHead * seqlen + vHeadIdx * seqlen + tokenOffset + batchChunkIdx * chunkSize;
         offsets[currStage].attnWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * chunkSize * chunkSize;
         offsets[currStage].hvWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * chunkSize * vHeadDim;
         offsets[currStage].isFinalState = chunkIdx == (numChunks - 1) || (isVariedLen && gmChunkOffsets.GetValue(2 * chunkIdx + 3) == 0);

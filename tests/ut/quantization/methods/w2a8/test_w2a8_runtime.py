@@ -23,26 +23,24 @@ class TestW2A8Runtime(TestBase):
     def test_verify_registered_operator_valid_and_faults(self):
         for fault in (None, "missing", "schema_mismatch", "missing_device", "missing_meta"):
             with self.subTest(fault=fault):
-                def find_schema(name, overload):
-                    self.assertEqual((name, overload), (OPERATOR_NAME, ""))
-                    if fault == "missing":
-                        raise RuntimeError("Operator not registered")
-                    value = OPERATOR_SCHEMA
-                    if fault == "schema_mismatch":
-                        value = value.rsplit(" -> ", 1)[0] + " -> (Tensor, Tensor)"
-                    return NS(schema=lambda: value)
-
-                def has_kernel(name, key):
-                    if fault == "missing_device" and key == "PrivateUse1":
-                        return False
-                    if fault == "missing_meta" and key == "Meta":
-                        return False
-                    return True
+                schema = OPERATOR_SCHEMA
+                if fault == "schema_mismatch":
+                    schema = schema.rsplit(" -> ", 1)[0] + " -> (Tensor, Tensor)"
+                find_schema = Mock()
+                if fault == "missing":
+                    find_schema.side_effect = RuntimeError("Operator not registered")
+                else:
+                    find_schema.return_value.schema.return_value = schema
+                kernels = {"PrivateUse1", "Meta"}
+                if fault == "missing_device":
+                    kernels.remove("PrivateUse1")
+                if fault == "missing_meta":
+                    kernels.remove("Meta")
 
                 torch_stub = NS(
                     _C=NS(
                         _dispatch_find_schema_or_throw=find_schema,
-                        _dispatch_has_kernel_for_dispatch_key=has_kernel,
+                        _dispatch_has_kernel_for_dispatch_key=lambda name, key, available=kernels: key in available,
                     )
                 )
                 if fault is None:
@@ -50,6 +48,7 @@ class TestW2A8Runtime(TestBase):
                 else:
                     with self.assertRaises(RuntimeError):
                         verify_registered_operator(torch_stub)
+                find_schema.assert_called_once_with(OPERATOR_NAME, "")
 
     def test_grouped_ops_adapter_preserves_byte_views(self):
         rows = 4

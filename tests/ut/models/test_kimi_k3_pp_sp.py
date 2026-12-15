@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -238,6 +238,7 @@ def runtime(monkeypatch):
     context.pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
     # BaseModel above models the release's cumulative aux protocol.
     # Native main's centralized relay is covered separately with its real mixin/PPHandler.
+    AscendDeviceType = Enum("AscendDeviceType", ("A2", "A3", "A5"))
 
     namespace = {
         "torch": torch,
@@ -247,7 +248,10 @@ def runtime(monkeypatch):
         "BaseDecoder": BaseDecoder,
         "BaseMLP": BaseMLP,
         "AscendKimiK3DeltaAttention": KDAAttention,
+        "AscendDeviceType": AscendDeviceType,
         "bisect_left": bisect_left,
+        "cast": cast,
+        "get_ascend_device_type": lambda: AscendDeviceType.A2,
         "model_parallel_is_initialized": lambda: True,
         "IntermediateTensors": IntermediateTensors,
         "Enum": Enum,
@@ -343,6 +347,7 @@ def make_model(namespace, context, start, end, block_size, sp, materialized):
     model.config = SimpleNamespace(attn_res_block_size=block_size, hidden_size=3)
     model.start_layer, model.end_layer = start, end
     model.use_sequence_parallel = sp
+    model._can_defer_shared_add = False
     model.dspark_aux_capture_materialized = materialized
     model.aux_hidden_state_layers = (0, 1, 2, 3, 4, 5)
     model.layers = nn.ModuleList()
@@ -640,10 +645,14 @@ def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, dra
 )
 def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream, share_embed, materialized, owns_embed):
     from vllm.distributed import parallel_state
+    from vllm.model_executor.model_loader import utils as model_loader_utils
     from vllm.model_executor.models.utils import spec_decode_needs_target_embed
 
     namespace, context = runtime
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: context.pp)
+    monkeypatch.setattr(
+        model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=not share_embed)
+    )
     namespace["spec_decode_needs_target_embed"] = spec_decode_needs_target_embed
     draft_hf = SimpleNamespace()
     if stream is not None:

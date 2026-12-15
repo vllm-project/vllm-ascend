@@ -141,7 +141,12 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         for i, builder in enumerate(builders)
     ]
     # The test supplies the per-group tables directly instead of gathering them from a live runner.
-    state = SimpleNamespace(vllm_config=config, max_model_len=1024, mamba_prefix_caching=False)
+    state = SimpleNamespace(
+        vllm_config=config,
+        max_model_len=1024,
+        mamba_prefix_caching=False,
+        with_idle_dp_attn_metadata=lambda metadata: metadata,
+    )
     slot_mappings = torch.empty((len(groups), graph_reqs * width), dtype=torch.int64, device="npu")
     kv_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)] * len(groups))
 

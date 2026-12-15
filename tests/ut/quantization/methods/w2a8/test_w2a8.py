@@ -4,12 +4,14 @@
 
 import struct
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn as nn
+from vllm.model_executor.layers.linear import LinearBase
 
 from tests.ut.base import TestBase
+from vllm_ascend.quantization.configs import modelslim_config
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.w2a8.w2a8 import (
     AscendW2A8FusedMoEMethod,
@@ -91,6 +93,33 @@ class TestW2A8Quantization(TestBase):
         self.assertEqual(cfg.quant_description["layers.0.ffn.experts.0.w1.packed_indices"], "W2A8")
         self.assertNotIn("mapped.model_quant_type", cfg.quant_description)
 
+    def test_modelslim_resolves_mixed_expert_and_fp8_linear_adapters(self):
+        hf = NS(
+            model_type="deepseek_v4", n_routed_experts=2, num_hidden_layers=1, hidden_size=128, moe_intermediate_size=64
+        )
+        config = NS(model_config=NS(hf_config=hf))
+        quant = AscendModelSlimConfig(_make_w2a8_description())
+        experts = NS(expert_map_manager=NS(expert_map=None), moe_config=object())
+        with (
+            patch.object(modelslim_config, "get_current_vllm_config", return_value=config),
+            patch.object(modelslim_config, "is_fused_moe_layer", side_effect=lambda layer: layer is experts),
+            patch.object(modelslim_config, "w2a8_runtime_options", return_value={"graph_enabled": False}),
+            patch.object(modelslim_config, "get_scheme_class") as get_scheme,
+            patch("vllm_ascend.quantization.method_adapters.AscendFusedMoEMethod") as moe_adapter,
+            patch("vllm_ascend.quantization.method_adapters.AscendLinearMethod") as linear_adapter,
+        ):
+            scheme = get_scheme.return_value
+            result = quant.get_quant_method(experts, "model.layers.0.mlp.experts")
+            get_scheme.assert_called_with("W2A8", "moe")
+            moe_adapter.assert_called_once_with(scheme.return_value, experts.moe_config)
+            self.assertIs(result, moe_adapter.return_value)
+
+            result = quant.get_quant_method(Mock(spec=LinearBase), "model.layers.0.self_attn.wq_a")
+            get_scheme.assert_called_with(modelslim_config.FP8_METHOD, "ds_linear")
+            scheme.assert_called_with([128, 128])
+            linear_adapter.assert_called_once_with(scheme.return_value)
+            self.assertIs(result, linear_adapter.return_value)
+
     def test_build_w2a8_layer_spec_valid_and_invalid(self):
         hf = NS(n_routed_experts=2, num_hidden_layers=1, hidden_size=128, moe_intermediate_size=64)
         spec = build_w2a8_layer_spec(_make_w2a8_description(), 0, hf)
@@ -163,13 +192,19 @@ class TestW2A8Quantization(TestBase):
                 cb_val = torch.zeros((2, 4, 16, 2), dtype=torch.uint8).view(torch.float8_e4m3fn)
                 sc_val = _u64_fp32_scale(1.0, 64)
                 self.assertTrue(
-                    scheme.weight_loader(layer.w13_packed_indices, idx_val, shard_id=shard_id, expert_id=eid, return_success=True)
+                    scheme.weight_loader(
+                        layer.w13_packed_indices, idx_val, shard_id=shard_id, expert_id=eid, return_success=True
+                    )
                 )
                 self.assertTrue(
-                    scheme.weight_loader(layer.w13_codebooks, cb_val, shard_id=shard_id, expert_id=eid, return_success=True)
+                    scheme.weight_loader(
+                        layer.w13_codebooks, cb_val, shard_id=shard_id, expert_id=eid, return_success=True
+                    )
                 )
                 self.assertTrue(
-                    scheme.weight_loader(layer.w13_out_dim_scale, sc_val, shard_id=shard_id, expert_id=eid, return_success=True)
+                    scheme.weight_loader(
+                        layer.w13_out_dim_scale, sc_val, shard_id=shard_id, expert_id=eid, return_success=True
+                    )
                 )
 
         # Incomplete before w2 is loaded.
@@ -187,11 +222,23 @@ class TestW2A8Quantization(TestBase):
             )
 
         # Load w2 for expert 0 (w2) and expert 1 (mxfp4).
-        scheme.weight_loader(layer.w2_packed_indices, torch.zeros((4, 4, 16, 8), dtype=torch.uint8), shard_id="w2", expert_id=0)
-        scheme.weight_loader(layer.w2_codebooks, torch.zeros((4, 2, 16, 2), dtype=torch.uint8).view(torch.float8_e4m3fn), shard_id="w2", expert_id=0)
+        scheme.weight_loader(
+            layer.w2_packed_indices, torch.zeros((4, 4, 16, 8), dtype=torch.uint8), shard_id="w2", expert_id=0
+        )
+        scheme.weight_loader(
+            layer.w2_codebooks,
+            torch.zeros((4, 2, 16, 2), dtype=torch.uint8).view(torch.float8_e4m3fn),
+            shard_id="w2",
+            expert_id=0,
+        )
         scheme.weight_loader(layer.w2_out_dim_scale, _u64_fp32_scale(1.0, 128), shard_id="w2", expert_id=0)
         scheme.weight_loader(layer.w2_weight, torch.zeros((128, 32), dtype=torch.uint8), shard_id="w2", expert_id=1)
-        scheme.weight_loader(layer.w2_weight_scale, torch.full((128, 2), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu), shard_id="w2", expert_id=1)
+        scheme.weight_loader(
+            layer.w2_weight_scale,
+            torch.full((128, 2), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+            shard_id="w2",
+            expert_id=1,
+        )
 
         scheme.validate_loaded()
         layer.register_buffer("w2a8_anchor", torch.empty(0, dtype=torch.bfloat16), persistent=False)

@@ -19,6 +19,11 @@ from vllm_ascend.models.deepseek_v41.model import DeepseekV41MoE
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     select_deepseek_v4_vision_experts,
 )
+from vllm_ascend.quantization.methods.w2a8.w2a8 import (
+    AscendW2A8FusedMoEMethod,
+    W2A8LayerSpec,
+    W2A8ProjectionSpec,
+)
 
 
 class _FakeGate(nn.Module):
@@ -302,20 +307,9 @@ def _make_gate_owner(with_correction_bias: bool, num_experts: int) -> nn.Module:
     return layer
 
 
-def test_hash_layer_router_bias_is_skipped_when_unused(monkeypatch):
-    """Hash-router layers ship a router bias the Ascend model does not own.
-
-    ``DeepseekV4MoE`` gives hash layers ``tid2eid`` and leaves
-    ``e_score_correction_bias`` unset, while native DeepSeek-V4 checkpoints
-    still store ``gate.bias`` for those layers. Loading it must be skipped
-    rather than raising ``KeyError``.
-    """
-    num_experts = 4
-    hash_layer = _make_gate_owner(with_correction_bias=False, num_experts=num_experts)
-    dense_layer = _make_gate_owner(with_correction_bias=True, num_experts=num_experts)
-
+def _make_loader_model(monkeypatch, layers, num_experts):
     inner = nn.Module()
-    inner.layers = nn.ModuleList([hash_layer, dense_layer])
+    inner.layers = nn.ModuleList(layers)
 
     model = deepseek_v4_module.AscendDeepseekV4ForCausalLM.__new__(deepseek_v4_module.AscendDeepseekV4ForCausalLM)
     nn.Module.__init__(model)
@@ -327,8 +321,6 @@ def test_hash_layer_router_bias_is_skipped_when_unused(monkeypatch):
     )
     model.num_redundant_experts = 0
 
-    monkeypatch.setattr(deepseek_v4_module, "fused_moe_make_expert_params_mapping", lambda *a, **k: [])
-    monkeypatch.setattr(deepseek_v4_module, "get_spec_layer_idx_from_weight_name", lambda *a, **k: None)
     monkeypatch.setattr(deepseek_v4_module, "is_pp_missing_parameter", lambda *a, **k: False)
     monkeypatch.setattr(deepseek_v4_module, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(deepseek_v4_module, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -342,6 +334,22 @@ def test_hash_layer_router_bias_is_skipped_when_unused(monkeypatch):
         "is_fusion_moe_shared_experts_enabled",
         lambda: False,
     )
+    return model
+
+
+def test_hash_layer_router_bias_is_skipped_when_unused(monkeypatch):
+    """Hash-router layers ship a router bias the Ascend model does not own.
+
+    ``DeepseekV4MoE`` gives hash layers ``tid2eid`` and leaves
+    ``e_score_correction_bias`` unset, while native DeepSeek-V4 checkpoints
+    still store ``gate.bias`` for those layers. Loading it must be skipped
+    rather than raising ``KeyError``.
+    """
+    num_experts = 4
+    hash_layer = _make_gate_owner(with_correction_bias=False, num_experts=num_experts)
+    dense_layer = _make_gate_owner(with_correction_bias=True, num_experts=num_experts)
+    model = _make_loader_model(monkeypatch, [hash_layer, dense_layer], num_experts)
+    monkeypatch.setattr(deepseek_v4_module, "fused_moe_make_expert_params_mapping", lambda *a, **k: [])
 
     dense_bias = torch.full((num_experts,), 2.0)
     loaded_params = model.load_weights(
@@ -354,3 +362,76 @@ def test_hash_layer_router_bias_is_skipped_when_unused(monkeypatch):
     assert "model.layers.0.mlp.gate.e_score_correction_bias" not in loaded_params
     assert "model.layers.1.mlp.gate.e_score_correction_bias" in loaded_params
     assert torch.allclose(dense_layer.mlp.gate.e_score_correction_bias, dense_bias)
+
+
+@pytest.fixture
+def w2a8_loader(monkeypatch):
+    # Rank 1 owns experts 2 and 3. Neither has MXFP4 Gate/Up, but expert 3
+    # does have an MXFP4 Down, so both missing and shared storage are exercised.
+    spec = W2A8LayerSpec(
+        layer_index=0,
+        expert_ids=(0, 1, 2, 3),
+        specs={"gate_up": W2A8ProjectionSpec(128, 64), "down": W2A8ProjectionSpec(64, 64)},
+        quant_types={
+            "gate_up": {0: "mxfp4", 1: "w2", 2: "w2", 3: "w2"},
+            "down": {0: "mxfp4", 1: "w2", 2: "w2", 3: "mxfp4"},
+        },
+    )
+    scheme = AscendW2A8FusedMoEMethod(
+        spec, expert_map=torch.tensor([-1, -1, 0, 1]), moe_config=SimpleNamespace(num_experts=4, ep_size=2)
+    )
+    owner = nn.Module()
+    owner.quant_method = SimpleNamespace(quant_method=scheme)
+    for name, tensor in scheme.get_weight(2, 64, 64, torch.bfloat16).items():
+        param = nn.Parameter(tensor, requires_grad=False)
+        for attr, value in scheme.get_weight_attrs(name).items():
+            setattr(param, attr, value)
+        owner.register_parameter(name, param)
+    layer = _make_gate_owner(with_correction_bias=False, num_experts=4)
+    layer.mlp.experts = nn.Module()
+    layer.mlp.experts.routed_experts = owner
+    model = _make_loader_model(monkeypatch, [layer], num_experts=4)
+    model.quant_config = SimpleNamespace(quant_description={"model_quant_type": "W2A8"})
+    return model, owner
+
+
+def test_w2a8_loader_reports_only_local_writes(w2a8_loader):
+    model, owner = w2a8_loader
+    gate = torch.ones((2, 4, 16, 8), dtype=torch.uint8)
+    scale = torch.full((64, 2), 127, dtype=torch.uint8)
+    loaded = model.load_weights(
+        [
+            ("layers.0.ffn.experts.0.w1.weight", torch.zeros((64, 32), dtype=torch.uint8)),
+            ("layers.0.ffn.experts.1.w1.packed_indices", gate),
+            ("layers.0.ffn.experts.2.w1.packed_indices", gate),
+            ("layers.0.ffn.experts.2.w3.packed_indices", gate + 1),
+            ("layers.0.ffn.experts.3.w2.scale", scale.view(torch.float8_e8m0fnu)),
+        ]
+    )
+    prefix = "model.layers.0.mlp.experts.routed_experts."
+    assert loaded == {prefix + "w13_packed_indices", prefix + "w2_weight_scale"}
+    assert torch.equal(owner.w13_packed_indices[0], torch.cat((gate, gate + 1)))
+    assert torch.equal(owner.w2_weight_scale[0], scale)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "error"),
+    [
+        ("2.w1.perm", "Invalid W2A8 expert tensor"),
+        ("2.w1.unknown", "Invalid W2A8 expert tensor"),
+        ("2.w13.weight", "Invalid W2A8 expert tensor"),
+        ("2.w1.weight", "Missing local W2A8 parameter"),
+        ("2.w2.weight", "different quantization type"),
+    ],
+)
+def test_w2a8_loader_rejects_unexpected_fields(w2a8_loader, suffix, error):
+    model, _ = w2a8_loader
+    with pytest.raises(ValueError, match=error):
+        model.load_weights([(f"layers.0.ffn.experts.{suffix}", torch.empty(0))])
+
+
+def test_w2a8_loader_rejects_failed_local_write(w2a8_loader):
+    model, owner = w2a8_loader
+    owner.w13_packed_indices.weight_loader = lambda *args, **kwargs: False
+    with pytest.raises(ValueError, match="Failed to load local W2A8 expert tensor"):
+        model.load_weights([("layers.0.ffn.experts.2.w1.packed_indices", torch.empty(0))])

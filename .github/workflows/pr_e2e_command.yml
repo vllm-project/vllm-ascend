@@ -110,11 +110,31 @@ jobs:
         if: steps.auth.outputs.authorized == 'false'
         run: exit 1
 
-      - name: Checkout repo
+      - name: Checkout base config tree
+        # This job runs privileged selection logic, so every script and
+        # config it executes comes from the base commit. The PR tree is
+        # checked out separately (below) and used only as test-path data;
+        # the tests themselves run later in the sandboxed pull_request
+        # workflow. persist-credentials keeps the job token out of both
+        # trees.
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.client_payload.pull_request.base.sha }}
+          sparse-checkout: .github
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout the PR tree as selection data
+        # Test files added by the PR must be enumerable for routing. Data
+        # only: nothing under this tree is executed here.
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.client_payload.pull_request.head.sha }}
           fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            tests/e2e/pull_request
+          path: pr-tree
 
       - name: Read verified vLLM refs
         id: vllm
@@ -186,11 +206,14 @@ jobs:
 
       - name: Categorize tests by runner
         id: groups
+        # Resolve the PR-supplied paths against the PR tree (data), while
+        # the script and its routing configs come from the base checkout.
+        working-directory: ${{ github.workspace }}/pr-tree
         run: |
           pip install regex pyyaml
           TESTS=$(echo "${{ steps.validate.outputs.tests }}" | tr '\n' ' ')
           read -ra TEST_ARRAY <<< "$TESTS"
-          python3 .github/workflows/scripts/select_tests.py \
+          python3 "$GITHUB_WORKSPACE/.github/workflows/scripts/select_tests.py" \
             --explicit-e2e-tests "${TEST_ARRAY[@]}"
 
       - name: Fail if no valid tests

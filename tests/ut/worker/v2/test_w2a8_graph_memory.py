@@ -68,7 +68,9 @@ class TestW2A8WorkerAndAuxiliary(TestBase):
                 ),
             )
 
-        with patch("vllm_ascend.worker.v2.graph_memory.breakable_cudagraph.is_breakable_cudagraph_enabled", return_value=False):
+        with patch(
+            "vllm_ascend.worker.v2.graph_memory.breakable_cudagraph.is_breakable_cudagraph_enabled", return_value=False
+        ):
             self.assertTrue(supports_w2a8_graph_memory_profile(make_runner()))
             self.assertFalse(supports_w2a8_graph_memory_profile(make_runner(w2a8=False)))
             self.assertFalse(supports_w2a8_graph_memory_profile(make_runner(eager=True)))
@@ -78,7 +80,9 @@ class TestW2A8WorkerAndAuxiliary(TestBase):
 
         self.assertTrue(uses_w2a8_decode_graph_reserve(make_runner(kv_transfer=object())))
         self.assertFalse(uses_w2a8_decode_graph_reserve(make_runner(w2a8=False)))
-        self.assertEqual(estimate_w2a8_decode_graph_reserve(make_runner(capture_sizes=())), W2A8_MIN_GRAPH_MEMORY_RESERVE_BYTES)
+        self.assertEqual(
+            estimate_w2a8_decode_graph_reserve(make_runner(capture_sizes=())), W2A8_MIN_GRAPH_MEMORY_RESERVE_BYTES
+        )
         self.assertEqual(
             estimate_w2a8_decode_graph_reserve(make_runner(capture_sizes=tuple(range(100)))),
             W2A8_MAX_GRAPH_MEMORY_RESERVE_BYTES,
