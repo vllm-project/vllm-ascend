@@ -20,7 +20,6 @@ These tests require an upstream Mistral Large 4 package that can be imported
 on the active platform.
 """
 
-import abc
 from collections.abc import Callable
 from datetime import timedelta
 from types import SimpleNamespace
@@ -48,77 +47,15 @@ from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention  # noqa: E402
 
 
 def _spec(layer_idx: int, kv_source_layer: int, has_indexer: bool = True):
-    return SimpleNamespace(
+    return ml4.MistralLayerSpec(
         layer_idx=layer_idx,
         kv_source_layer=kv_source_layer,
-        shares_kv=kv_source_layer != layer_idx,
         use_rope=layer_idx % 4 != 3,
         use_sparse=True,
         has_indexer=has_indexer,
         indexer_use_rope=True,
         is_moe=layer_idx > 0,
     )
-
-
-# B024: an ABC with no abstract methods is the point. The stand-in has to
-# inherit from abc.ABC to get the layout AscendSFAImpl has -- a metaclass=
-# ABCMeta class does not reproduce it, and neither does a plain class -- and
-# it has to be instantiable.
-class _Impl(abc.ABC):  # noqa: B024
-    """Stand-in for AscendSFAImpl, with its object layout.
-
-    The base matters. ``AscendSFAImpl`` descends from ``MLAAttentionImpl`` and
-    ``AttentionImplBase(ABC, Generic[T])``, none of which declare
-    ``__slots__``, so ``AttentionImplBase`` is the class that adds the instance
-    dict. Putting a mixin in front of that layout is refused by CPython, which
-    is why the write skip is installed on the instance instead. A stand-in
-    without the ABC accepts the class switch and would let that regression
-    back in; ``Generic`` is left out because it declares empty slots and so
-    does not change the layout.
-    """
-
-    def _get_sfa_kv_slot_mapping(self, attn_metadata):
-        return attn_metadata.slot_mapping
-
-
-class _ImplWithTopkHook(_Impl):
-    """An impl that defines the top-k hook AscendSFAImpl does not."""
-
-    def __init__(self, calls: list[str]):
-        self._calls = calls
-
-    def record_logical_topk_ready(self) -> None:
-        self._calls.append("topk_ready")
-
-
-class _Attn:
-    """Stand-in for the outer Ascend MLA wrapper."""
-
-    def __init__(self, impl: _Impl | None = None, on_call=None):
-        self.impl = impl if impl is not None else _Impl()
-        self.mla_attn = SimpleNamespace(impl=self.impl)
-        self._on_call = on_call
-
-    def __call__(self, *_args, **_kwargs):
-        if self._on_call is not None:
-            self._on_call()
-        return torch.zeros(3, 8)
-
-
-def _attn(spec):
-    module = ml4.MistralMLAAttention.__new__(ml4.MistralMLAAttention)
-    torch.nn.Module.__init__(module)
-    module.spec = spec
-    module.attn = _Attn()
-    module.indexer_stream = object()
-    module.indexer_events = [object(), object()]
-    return module
-
-
-class _Model(torch.nn.Module):
-    def __init__(self, specs):
-        super().__init__()
-        self.layers = torch.nn.ModuleList(_attn(spec) for spec in specs)
 
 
 @pytest.mark.parametrize("tensor_order", ["weight_first", "scale_first"])
@@ -165,38 +102,46 @@ def test_restore_modelslim_mxfp8_kv_projection_checks_scale_shape():
         )
 
 
-# -------------------------------------------------------------- CUDA paths
-
-
-def test_adopt_switches_the_attention_class_and_drops_the_cuda_stream():
-    model = _Model([_spec(0, 0), _spec(39, 35)])
-
-    ml4.adopt_ascend_modules(model)
-
-    for layer in model.layers:
-        assert isinstance(layer, ml4.AscendMistralMLAAttention)
-        # Built by upstream's constructor for the aux-stream overlap; unused
-        # once the forward is serial, and torch.cuda has no NPU counterpart.
-        assert layer.indexer_stream is None
-        assert layer.indexer_events == []
+def _attn(layer_idx: int, kv_source_layer: int):
+    attn = ml4.AscendMistralMLAAttention.__new__(ml4.AscendMistralMLAAttention)
+    torch.nn.Module.__init__(attn)
+    attn.spec = _spec(layer_idx, kv_source_layer)
+    return attn
 
 
 def test_forward_delegates_hidden_states_to_the_outer_ascend_mla():
-    calls: list[str] = []
-    attn = _attn(_spec(0, 0))
-    attn.__class__ = ml4.AscendMistralMLAAttention
-    attn.num_local_heads = 2
-    attn.v_head_dim = 4
-    # Driving the indexer is AscendSFAImpl's job, not this module's.
-    attn.indexer = lambda *a, **k: pytest.fail("the model must not run the indexer")
+    attn = _attn(0, 0)
+    attn.attn = Mock(return_value=torch.zeros(3, 8))
+    positions = torch.arange(3)
+    hidden = torch.randn(3, 16)
+    log_positions = torch.log1p(positions.float())
 
-    attn._project_qkv = lambda *_a: pytest.fail("the outer Ascend MLA owns projection")
-    attn.attn = _Attn(impl=_ImplWithTopkHook(calls), on_call=lambda: calls.append("attn"))
-    attn.o_proj = lambda *_a: pytest.fail("the outer Ascend MLA owns o_proj")
+    output = attn(positions, hidden, log_positions, None)
 
-    attn.forward(torch.zeros(3), torch.zeros(3, 16), torch.zeros(3), None)
+    assert output is attn.attn.return_value
+    attn.attn.assert_called_once_with(positions, hidden, log_positions=log_positions)
+    attn.attn.impl.record_logical_topk_ready.assert_not_called()
 
-    assert calls == ["attn"]
+
+@pytest.mark.parametrize("layer_idx", [35, 39], ids=["owner", "borrower"])
+def test_native_inputs_only_project_owned_kv(layer_idx):
+    hidden = torch.randn(3, 16)
+    latent = torch.randn(3, 512)
+    project = Mock(return_value=(latent, None))
+    attn = _attn(layer_idx, 35)
+    attn.kv_a_proj_with_mqa = project
+    attn.qk_rope_head_dim = 64
+
+    query, kv = attn._prepare_sfa_inputs(hidden)
+
+    assert query is hidden
+    if layer_idx == 39:
+        project.assert_not_called()
+        assert kv is None
+    else:
+        assert kv.shape == (3, 576)
+        torch.testing.assert_close(kv[:, :512], latent)
+        assert torch.count_nonzero(kv[:, 512:]) == 0
 
 
 # ------------------------------------------------------------- rejections
@@ -398,7 +343,25 @@ def _check_flashcomm_distributed_layout(rank, world_size, rendezvous):
         dist.destroy_process_group()
 
 
-def test_pp_35_37_matches_full_target_and_dspark_taps():
+def test_pp_stage_keeps_kv_and_indexer_dependencies_local():
+    specs = [_spec(i, 35 if i in range(39, 72, 4) else i, has_indexer=i != 38) for i in range(72)]
+    ml4._validate_mistral_pp_stage(specs, 0, 35)
+    ml4._validate_mistral_pp_stage(specs, 35, 72)
+
+    with pytest.raises(ValueError, match="crosses a shared KV dependency"):
+        ml4._validate_mistral_pp_stage(specs, 36, 72)
+    with pytest.raises(ValueError, match="must start with a local attention/indexer"):
+        ml4._validate_mistral_pp_stage(specs, 38, 39)
+    with pytest.raises(ValueError, match="must start with a local attention/indexer"):
+        ml4._validate_mistral_pp_stage(specs, 35, 35)
+
+
+def test_pp_35_37_matches_full_target_and_dspark_taps(monkeypatch):
+    from vllm.distributed import parallel_state
+    from vllm.v1.worker.gpu.pp_utils import PPHandler
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+
     # A boundary tap exercises ownership even though the production taps skip 35.
     taps = (2, 19, 35, 37, 55, 72)
     hidden = torch.arange(12, dtype=torch.float64).reshape(3, 4) * 0.01
@@ -413,17 +376,25 @@ def test_pp_35_37_matches_full_target_and_dspark_taps():
         target.start_layer, target.end_layer = start, end
         target.norm = _FlashCommNorm()
         target.rotary_emb = None
-        target.aux_hidden_state_layers = taps
-        target._aux_upstream_total_cached = sum(i <= start for i in taps)
+        pp = SimpleNamespace(world_size=1 if end - start == 72 else 2, is_first_rank=start == 0, is_last_rank=end == 72)
+        monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp)
+        target._set_aux_hidden_state_layers(taps)
         return target
 
     full, full_taps = model(0, 72)(None, positions, inputs_embeds=hidden)
     intermediate = model(0, 35)(None, positions, inputs_embeds=hidden)
     assert set(intermediate.tensors) == {"hidden_states", "residual", *(f"aux_hidden_states_{i}" for i in range(3))}
-    split, split_taps = model(35, 72)(None, positions, intermediate_tensors=intermediate)
+    last_stage = model(35, 72)
+    output = last_stage(None, positions, intermediate_tensors=intermediate)
+    # v0.34 collects earlier taps in forward. Newer runners prepend them on the last stage.
+    if hasattr(PPHandler, "add_upstream_aux_hidden_states"):
+        handler = PPHandler.__new__(PPHandler)
+        handler.configure_aux_hidden_state_relay(SimpleNamespace(model=last_stage))
+        output = handler.add_upstream_aux_hidden_states(intermediate, output)
+    split, split_taps = output
     torch.testing.assert_close(split, full)
-    assert len(split_taps) == len(taps)
-    for actual, expected in zip(split_taps, full_taps):
+    assert len(split_taps) == len(full_taps) == len(taps)
+    for actual, expected in zip(split_taps, full_taps, strict=True):
         torch.testing.assert_close(actual, expected)
 
 

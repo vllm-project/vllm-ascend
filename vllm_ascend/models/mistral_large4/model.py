@@ -16,8 +16,8 @@
 #
 """Ascend adapter for Mistral Large 4.
 
-Upstream builds the model for CUDA and ROCm. Two groups of things do not
-carry over to NPU, and this module replaces both.
+The adapter selects Ascend attention during construction of the target
+and DSpARK decoder layers.
 
 **The hand-fused Triton kernels need no work.** Upstream gates every one of
 them on ``current_platform.is_rocm()``
@@ -27,15 +27,12 @@ them on ``current_platform.is_rocm()``
 particular ``SSMaxScaling.forward`` falls back to ``q * (log_pos * s + b)``,
 so scalable softmax is correct here without a new kernel.
 
-What this module does replace:
+The Ascend execution paths cover the following differences.
 
 * **The indexer / QKV stream overlap.** Upstream forks the indexer onto an aux
   CUDA stream and joins it with ``torch.cuda.Event``s. Neither exists on NPU,
   so :class:`AscendMistralMLAAttention` runs the two serially. The math is
   identical; only the overlap is lost.
-* **``record_logical_topk_ready``.** Upstream calls it on the attention impl
-  for sparse layers. The Ascend SFA impl has no such method, so the call is
-  made only where it exists.
 * **FlashComm1.** Keep residual, normalization and MoE token rows sharded,
   gathering attention inputs and reduce-scattering its output projection.
   Model outputs and DSpARK taps retain their original full-token layout.
@@ -606,23 +603,6 @@ def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:
     return indexer
 
 
-def adopt_ascend_modules(model: nn.Module) -> None:
-    """Switch every attention module to the Ascend subclass, in place.
-
-    The subclass adds no state, so switching ``__class__`` after construction
-    leaves parameters and buffers alone. The aux stream and its events are
-    dropped here as well: they are built in upstream's constructor and are
-    never used once the forward is serial.
-    """
-    for module in model.modules():
-        if not isinstance(module, MistralMLAAttention):
-            continue
-        if not isinstance(module, AscendMistralMLAAttention):
-            module.__class__ = AscendMistralMLAAttention
-        module.indexer_stream = None
-        module.indexer_events = []
-
-
 def _reject_unsupported(vllm_config: VllmConfig) -> None:
     """Refuse the deployments this adapter has not been built for.
 
@@ -769,6 +749,15 @@ class AscendMistralFlashCommModel(MistralLarge4Model):
         return (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
 
 
+def _validate_mistral_pp_stage(layer_specs: Sequence[MistralLayerSpec], start_layer: int, end_layer: int) -> None:
+    """Keep indexer and shared KV dependencies within the local PP stage."""
+    local_specs = layer_specs[start_layer:end_layer]
+    if not local_specs or (local_specs[0].use_sparse and not local_specs[0].has_indexer):
+        raise ValueError(f"Mistral PP stage at {start_layer} must start with a local attention/indexer.")
+    if any(not start_layer <= spec.kv_source_layer < end_layer for spec in local_specs):
+        raise ValueError("Mistral PP stage crosses a shared KV dependency. Use VLLM_PP_LAYER_PARTITION=35,37 for ML4.")
+
+
 class AscendMistralPipelineModel(AscendMistralFlashCommModel):
     """Build only this PP rank's decoder layers, retaining checkpoint indices."""
 
@@ -798,13 +787,7 @@ class AscendMistralPipelineModel(AscendMistralFlashCommModel):
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs), make_layer, prefix=f"{prefix}.layers"
         )
-        local_specs = self.layer_specs[self.start_layer : self.end_layer]
-        if not local_specs or (local_specs[0].use_sparse and not local_specs[0].has_indexer):
-            raise ValueError(f"Mistral PP stage at {self.start_layer} must start with a local attention/indexer.")
-        if any(not self.start_layer <= spec.kv_source_layer < self.end_layer for spec in local_specs):
-            raise ValueError(
-                "Mistral PP stage crosses a shared KV dependency. Use VLLM_PP_LAYER_PARTITION=35,37 for ML4."
-            )
+        _validate_mistral_pp_stage(self.layer_specs, self.start_layer, self.end_layer)
         self.norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if get_pp_group().is_last_rank else PPMissingLayer()
         )
@@ -1009,11 +992,7 @@ def _restore_mxfp8_kv_projections(weights):
 
 @support_torch_compile
 class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4MixtureOfExperts):
-    """Mistral Large 4 with the Ascend paths adopted after construction.
-
-    Upstream builds the attention modules inside its own constructors and
-    offers no hook for the attention class, so they are switched afterwards.
-    """
+    """Build both full and pipeline-partitioned targets with Ascend attention."""
 
     supports_pp = True
 
@@ -1050,8 +1029,6 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         self.model.specialized_decode_config = None
         self.model.specialized_decode = None
         _adopt_flashcomm1(self.model, vllm_config)
-
-        adopt_ascend_modules(self)
 
         self.extract_moe_parameters(vllm_config)
         # Mistral enables the eligible block-FP8 fusion on its own shared experts.
