@@ -1,4 +1,4 @@
 pr: 26218
 entries:
   - category: bugfix
-    text: Standalone Qwen DFlash drafts using a QuaRot target now align their auxiliary hidden-state inputs while retaining their trained embeddings, output heads and token mappings. No configuration change is needed.
+    text: Qwen DFlash drafts now align their auxiliary projection with QuaRot targets whether they share vocabulary layers or supply their own. Draft-specific weights and token mappings are preserved.

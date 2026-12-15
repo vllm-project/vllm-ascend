@@ -70,15 +70,13 @@ def test_standalone_alignment_once(standalone_draft, monkeypatch, width, blocks)
     assert draft.draft_id_to_target_id is layers[2]
 
 
-@pytest.mark.parametrize("case", ["shared_embedding", "shared_head", "no_rotation", "no_fc", "quantized", "hook"])
+@pytest.mark.parametrize("case", ["no_rotation", "no_fc", "no_weight", "quantized", "hook"])
 def test_skip_alignment(standalone_draft, monkeypatch, case):
     draft, runner = standalone_draft
     if case != "no_fc":
         draft.model.fc = nn.Linear(10, 2, bias=False)
-    if case == "shared_embedding":
-        draft.has_own_embed_tokens = False
-    elif case == "shared_head":
-        draft.has_own_lm_head = False
+    if case == "no_weight":
+        draft.model.fc = nn.Identity()
     elif case == "no_rotation":
         runner.vllm_config.quant_config = None
     elif case == "quantized":

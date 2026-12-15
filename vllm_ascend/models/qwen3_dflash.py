@@ -10,10 +10,7 @@ from vllm_ascend.utils import get_rotation_path
 
 class AscendDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def post_process(self, vllm_config: VllmConfig) -> None:
-        """Align the auxiliary projection after vLLM resolves vocabulary sharing."""
-        if not (getattr(self, "has_own_embed_tokens", False) and getattr(self, "has_own_lm_head", False)):
-            return
-
+        """Align the auxiliary projection and rebuild any shared vocabulary layers."""
         fc = getattr(self.model, "fc", None)
         weight = getattr(fc, "weight", None)
         if weight is None or not weight.is_floating_point():
