@@ -6,6 +6,7 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 from vllm_ascend.patch.worker import patch_bind_kv_cache
+from vllm_ascend.utils import vllm_version_is
 
 
 class _TestMambaLayer(MambaBase):
@@ -97,6 +98,22 @@ def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> Non
     assert recorded == [unpacking_cache]
     assert plain_layer.bind_called is False
     assert plain_layer.kv_cache is plain_cache
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 Flash requires the paired vLLM main revision")
+def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
+    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+
+    layer = AscendHYV4FlashAttention.__new__(AscendHYV4FlashAttention)
+    cache = torch.zeros(2, 1, 4, 8)
+    layer_name = "model.layers.0.self_attn"
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {layer_name: (cache,)},
+        {layer_name: layer},
+    )
+
+    assert layer.kv_cache is cache
 
 
 def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
