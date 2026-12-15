@@ -2664,20 +2664,20 @@ def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is None or not spec.enable_adaptive_verification:
         return
-    parallel = vllm_config.parallel_config
-    pcp_size = parallel.prefill_context_parallel_size
-    dcp_size = parallel.decode_context_parallel_size
-    if max(pcp_size, dcp_size) <= 1:
-        return
 
-    # These CP paths partition from host boundaries, while adaptive
-    # verification allocates each request's draft budget on device.
     model_config = vllm_config.model_config
     text_config = getattr(model_config, "hf_text_config", None)
     is_v41 = _get_deepseek_v4_variant(model_config) == "V4.1"
     is_glm5_next = getattr(text_config, "model_type", None) in ("glm5_next", "glm5_next_text")
+    if not (is_v41 or is_glm5_next):
+        return
 
-    if is_v41 or is_glm5_next:
+    # These CP paths partition from host boundaries, while adaptive
+    # verification allocates each request's draft budget on device.
+    parallel = vllm_config.parallel_config
+    pcp_size = parallel.prefill_context_parallel_size
+    dcp_size = parallel.decode_context_parallel_size
+    if pcp_size > 1 or dcp_size > 1:
         model_name = "DeepSeek V4.1" if is_v41 else "GLM"
         raise ValueError(
             f"{model_name} adaptive verification on Ascend does not support "
