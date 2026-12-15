@@ -106,6 +106,9 @@ on:
       SYNC_TOOLS_TOKEN:
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   build-base:
     name: Build base image (${{ inputs.suffix || 'a2' }}-${{ inputs.os }})

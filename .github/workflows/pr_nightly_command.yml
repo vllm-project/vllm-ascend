@@ -239,6 +239,8 @@ jobs:
           ALL_ARGS: ${{ github.event.client_payload.slash_command.args.all }}
           PR_URL: ${{ github.event.client_payload.github.payload.issue.pull_request.url }}
           COMMAND: ${{ github.event.action }}
+          REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          ISSUE_NUMBER: ${{ github.event.client_payload.github.payload.issue.number }}
         run: |
           # Derive command type from repository_dispatch action (e.g. nightly-command -> nightly)
           COMMAND="${COMMAND%-command}"
@@ -246,7 +248,7 @@ jobs:
 
           ALL_ARGS=$(echo "$ALL_ARGS" | xargs)
           if [ -z "$ALL_ARGS" ]; then
-            gh api "repos/${{ github.event.client_payload.github.payload.repository.full_name }}/issues/${{ github.event.client_payload.github.payload.issue.number }}/comments" \
+            gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
               -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
               --silent
             exit 1
@@ -503,7 +505,7 @@ jobs:
           fi
 
           if [ -z "$TEST_CASES" ]; then
-            gh api "repos/${{ github.event.client_payload.github.payload.repository.full_name }}/issues/${{ github.event.client_payload.github.payload.issue.number }}/comments" \
+            gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
               -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
               --silent
             exit 1
@@ -571,7 +573,7 @@ jobs:
                     CHIP_LIST="$CHIP_LIST $CHIP"
                     ;;
                   *)
-                    gh api "repos/${{ github.event.client_payload.github.payload.repository.full_name }}/issues/${{ github.event.client_payload.github.payload.issue.number }}/comments" \
+                    gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
                       -f body="[Bot]: \`/presmoke\` accepts chip names only: a2, a3, 310p, a5 (or \`all\`). Got: \`$CHIP\`." \
                       --silent
                     exit 1
@@ -605,7 +607,6 @@ jobs:
           # which is accessible through the base repo without fork access permission.
           # Nightly and presmoke read nightly_config.yaml; weekly reads
           # weekly_config.yaml. resolve_nightly_tests.py picks the non-empty one.
-          REPO='${{ github.event.client_payload.github.payload.repository.full_name }}'
           case "$COMMAND" in
             nightly|presmoke)
               NIGHTLY_MATRIX=$(gh api "repos/$REPO/contents/.github/workflows/configs/nightly_config.yaml?ref=pull/$PR_NUMBER/head" --jq '.content' 2>/dev/null || echo "")
@@ -716,6 +717,7 @@ jobs:
         include: ${{ fromJSON(needs.authorize.outputs.dispatch_matrix) }}
     env:
       GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+      REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
       BISECT_ARGS_JSON: ${{ needs.authorize.outputs.bisect_args_json }}
       DOWNLOAD_PATH: ${{ needs.authorize.outputs.download_path }}
       PROFILE_OPTIONS_JSON: ${{ needs.authorize.outputs.profile_options_json }}
@@ -732,7 +734,6 @@ jobs:
 
       - name: Dispatch target workflow
         run: |
-          REPO='${{ github.event.client_payload.github.payload.repository.full_name }}'
           TARGET='${{ matrix.target }}'
           WORKFLOW='${{ matrix.workflow }}'
           # Module name from --module: /presmoke appends it to the published
