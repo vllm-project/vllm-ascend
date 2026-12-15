@@ -67,6 +67,31 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
     )
 
 
+@pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_memfabric_hisparse_pd_async_restore(layerwise, role):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config = _hisparse_store_multi_config()
+    child = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": layerwise},
+    }
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][1] = child
+    cls = MooncakeConnectorV2._get_connector_cls(KVTransferConfig(**child), use_hisparse=True)
+    source = HiSparseConnector.__new__(HiSparseConnector)
+    source.connector_worker = SimpleNamespace(async_restore=False) if role == KVConnectorRole.WORKER else None
+    children = [source, cls.__new__(cls)]
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        AscendMultiConnector(config, role, None)
+    if role == KVConnectorRole.WORKER:
+        assert source.connector_worker is not None and source.connector_worker.async_restore
+    else:
+        assert source._restoring == set()
+
+
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
 def test_hisparse_rejects_duplicate_children_and_legacy_store_alias(child):
     config = _hisparse_store_multi_config()
