@@ -12,12 +12,14 @@ from vllm.ir.ops import rms_norm
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 
 from .attention import AscendInkling2Attention, shard_attention_weight
 from .moe import AscendInkling2MoE, unpack_inkling2_experts
 from .sconv import AscendInklingConvState
+from .weights import layer_weights, shared_weights
 
 
 class AscendInkling2AttentionBackend(AscendAttentionBackend):
@@ -31,9 +33,9 @@ class AscendInkling2AttentionBackend(AscendAttentionBackend):
 class AscendInkling2DecoderLayer(nn.Module):
     def __init__(self, cfg, layer_id, quant_config):
         super().__init__()
-        self.weights = {}
         self.is_local = layer_id in cfg["local_layer_ids"]
         self.attn = AscendInkling2Attention(cfg, self.is_local)
+        self.weights = layer_weights(cfg, layer_id, self.attn)
         self.mlp = AscendInkling2MoE(cfg, quant_config, layer_id)
         self.conv_states = nn.ModuleList()
 
@@ -68,8 +70,7 @@ class AscendInkling2Model(nn.Module):
     def __init__(self, config, quant_config):
         super().__init__()
         self.cfg = config.to_dict()
-        self.common = {}
-        self.dense_weights = nn.ParameterDict()
+        self.common = shared_weights(config)
         self.embed_tokens = VocabParallelEmbedding(config.padded_vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             AscendInkling2DecoderLayer(self.cfg, i, quant_config) for i in range(config.num_hidden_layers)
@@ -111,7 +112,8 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
     def load_weights(self, weights):
         seen = set()
         tp = get_tp_group()
-        device = self.model.embed_tokens.weight.device
+        names = {id(param): name for name, param in self.named_parameters()}
+        loaded = set()
 
         def text_weights():
             for key, tensor in weights:
@@ -133,15 +135,19 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
                         expected += 1
                         yield name.partition(".mlp.experts.")[2], tensor
 
-                loaded = sum(1 for _ in layer.load_weights(expert_weights()))
-                if loaded != expected:
-                    raise ValueError(f"Loaded {loaded} of {expected} expert tensors for {key}")
+                count = 0
+                for param_name in layer.load_weights(expert_weights()):
+                    loaded.add(names[id(layer.get_parameter(param_name))])
+                    count += 1
+                if count != expected:
+                    raise ValueError(f"Loaded {count} of {expected} expert tensors for {key}")
                 continue
             _, tensor = next(group)
             name = key.removeprefix("model.llm.")
             if name in ("embed.weight", "unembed.weight"):
                 param = self.model.embed_tokens.weight if name == "embed.weight" else self.lm_head.weight
                 param.weight_loader(param, tensor)
+                loaded.add(names[id(param)])
                 continue
             target = self.model.common
             if name.startswith("layers."):
@@ -149,10 +155,10 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
                 target = self.model.layers[int(layer)].weights
                 if tp.world_size > 1 and name.startswith("attn."):
                     tensor = shard_attention_weight(name, tensor, tp.rank_in_group, tp.world_size)
-            value = nn.Parameter(tensor.to(device), requires_grad=False)
-            self.model.dense_weights[key.replace(".", "__")] = value
-            target[name] = value
+            param = target[name]
+            default_weight_loader(param, tensor)
+            loaded.add(names[id(param)])
         missing = self.required_keys - seen
         if missing:
             raise ValueError(f"Missing text weights: {sorted(missing)[:6]}")
-        return set(dict(self.named_parameters()))
+        return loaded
