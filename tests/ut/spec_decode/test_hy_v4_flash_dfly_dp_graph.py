@@ -22,7 +22,6 @@ if not vllm_version_is("0.34.0"):
 
     from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft, FlashDFlyQueryAdapter
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-    from vllm_ascend.worker.v2.aclgraph_utils import ModelWithContext
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
     from vllm_ascend.worker.v2.spec_decode.dfly import attention_metadata, target_reuse
@@ -261,8 +260,7 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
     query_model = spec.query_model = torch.nn.Identity()
 
     def model(count, attention, slots, mode):
-        assert isinstance(spec.query_model, ModelWithContext)
-        assert spec.query_model.get_original_model() is query_model
+        assert spec.query_model is query_model
         assert state["switched"] and state["in_graph"] == (mode == CUDAGraphMode.FULL)
         assert count == 18 and attention["draft.0"].indices.eq(-1).all()
         assert spec.input_buffers.is_padding[:count].all()
