@@ -1600,11 +1600,14 @@ def get_potential_max_tokens() -> int:
     return _potential_max_tokens
 
 
-def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
+def can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
     from vllm.config import CUDAGraphMode
 
     from vllm_ascend.ascend_forward_context import use_deepgemm_megamoe
 
+    kv = vllm_config.kv_transfer_config
+    if kv is not None and kv.is_kv_consumer:
+        return False  # Consumers use the existing full coordination policy.
     if not (
         vllm_config.model_config.enforce_eager
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
@@ -1612,20 +1615,19 @@ def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
     ):
         return False
 
-    # Only fixed-K DSpark producers can defer the draft vote to replay.
     spec = vllm_config.speculative_config
     if spec is None:
         return True
-    kv = vllm_config.kv_transfer_config
+    if kv is None or not kv.is_kv_producer:
+        return False
+
+    # Built-in fixed-width parallel drafters rebuild their uniform DP batch
+    # from the maximum request count. Other drafters may reuse target token counts.
     parallel = vllm_config.parallel_config
     return (
-        kv is not None
-        and kv.is_kv_producer
-        and not kv.is_kv_consumer
-        and spec.method == "dspark"
+        spec.custom_method is None
+        and spec.speculator_config.parallel_drafting
         and spec.enforce_eager is True
-        # Dynamic K and adaptive verification can consume rank-dependent
-        # scheduling information before the replay vote is available.
         and not spec.uses_dynamic_speculative_decoding()
         and not spec.enable_adaptive_verification
         and parallel.data_parallel_size > 1
@@ -1639,7 +1641,7 @@ def should_skip_allreduce_across_dp_group(
     is_draft_model: bool = False,
     *,
     includes_draft_vote: bool = False,
-    allow_local_batch: bool = False,
+    local_batch: bool = False,
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
@@ -1649,9 +1651,9 @@ def should_skip_allreduce_across_dp_group(
     ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
     respectively: the target step decides whether all ranks can skip the
     subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
-    Eager DSpark producers can carry this vote in the replay reduction.
+    KV producers with eager parallel drafting can carry this vote in the replay reduction.
 
-    Only MRv2 sets ``allow_local_batch`` for non-profile batch metadata.
+    MRv2 sets ``local_batch`` only after checking ``can_use_local_dp_batch``.
     Replay lengths and MC2 capacity retain the KV consumer requirement.
     We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
@@ -1668,7 +1670,6 @@ def should_skip_allreduce_across_dp_group(
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
-    local_batch = allow_local_batch and _can_use_local_dp_batch(vllm_config)
     # MRV2 target dispatch carries upstream's skip_drafts vote in the DP
     # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
     if (

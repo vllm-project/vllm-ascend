@@ -353,24 +353,10 @@ def make_state(model, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize(
-    "dp_size, shared, row_sharded, across_dp, expected",
-    [
-        (1, False, False, False, True),
-        (4, False, False, False, False),
-        (4, True, False, False, True),
-        (4, False, True, False, True),
-        (4, False, True, True, False),
-    ],
-)
-def test_local_dp_batch_requires_replay_without_collective_lookup(
-    monkeypatch, dp_size, shared, row_sharded, across_dp, expected
-):
-    monkeypatch.setattr(model_mod, "get_engram_dp_size", lambda: dp_size)
+def test_local_dp_batch_requires_replay_without_collective_lookup(monkeypatch):
+    monkeypatch.setattr(model_mod, "get_engram_dp_size", lambda: 4)
     model = make_model()
     model.engram_hash = object()
-    model.engram_dp_shared_memory = shared
-    model._engram_edp_buffer = object() if row_sharded else None
     language_model = object.__new__(model_mod.AscendDeepseekV41LLMForCausalLM)
     torch.nn.Module.__init__(language_model)
     language_model.model = model
@@ -378,10 +364,16 @@ def test_local_dp_batch_requires_replay_without_collective_lookup(
     torch.nn.Module.__init__(wrapper)
     wrapper.language_model = language_model
     state = make_state(wrapper, monkeypatch)
-    state.vllm_config.engram_config = SimpleNamespace(embedding_across_dp=across_dp)
+    state.vllm_config.engram_config = SimpleNamespace(embedding_across_dp=False)
     assert not state.supports_local_dp_batch
     state.decoder_replay_state = object()
-    assert state.supports_local_dp_batch is expected
+    assert state.supports_local_dp_batch  # Shared host table.
+    model.engram_dp_shared_memory = False
+    assert not state.supports_local_dp_batch  # Collective lookup.
+    model._engram_edp_buffer = object()
+    assert state.supports_local_dp_batch  # One-sided fetch.
+    state.vllm_config.engram_config.embedding_across_dp = True
+    assert not state.supports_local_dp_batch
 
 
 def test_state_gathers_lookback_and_overlaps_engram(runtime, monkeypatch):

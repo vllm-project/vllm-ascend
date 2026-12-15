@@ -123,6 +123,7 @@ from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
+    can_use_local_dp_batch,
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
@@ -171,18 +172,41 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
-def _dp_coordination_context(
-    vllm_config: VllmConfig, scheduler_output: SchedulerOutput, *, allow_local_batch: bool
-) -> AbstractContextManager:
+@contextmanager
+def _dp_coordination_context(runner: "NPUModelRunner", scheduler_output: SchedulerOutput, *, is_profile: bool):
+    config = runner.vllm_config
+    local_batch = (
+        not is_profile
+        and getattr(runner.model_state, "supports_local_dp_batch", False)
+        and not get_mrv2_in_profile_run()
+        and can_use_local_dp_batch(config)
+    )
     # Reduced LMHead padding needs synchronized token buckets even with MC2.
     if not should_skip_allreduce_across_dp_group(
-        vllm_config, includes_draft_vote=True, allow_local_batch=allow_local_batch
-    ) or requires_lmhead_dp_sync(vllm_config):
-        return nullcontext()
-    kv = vllm_config.kv_transfer_config
-    if not allow_local_batch or (kv is not None and kv.is_kv_consumer):
-        return skip_dp_coordination()
-    return skip_dp_batch_metadata(scheduler_output.skip_drafts if vllm_config.speculative_config is not None else None)
+        config, includes_draft_vote=True, local_batch=local_batch
+    ) or requires_lmhead_dp_sync(config):
+        yield
+        return
+    if not local_batch:
+        with skip_dp_coordination():
+            yield
+        return
+
+    skip_drafts = scheduler_output.skip_drafts if config.speculative_config is not None else None
+    with skip_dp_batch_metadata(skip_drafts) as vote:
+        yield
+
+    # Replay completes the upstream DP vote before sampling.
+    state = runner.execute_model_state
+    if vote is None or state is None:
+        return
+    sync = state.dp_sync_state
+    assert sync is not None and vote.skip_drafts is not None and vote.num_reqs is not None
+    if sync.skip_drafts != vote.skip_drafts or sync.num_reqs != vote.num_reqs:
+        runner.execute_model_state = state._replace(
+            dp_sync_state=replace(sync, skip_drafts=vote.skip_drafts, num_reqs=vote.num_reqs),
+            num_spec_tokens_to_schedule=0 if vote.skip_drafts else scheduler_output.num_spec_tokens_to_schedule,
+        )
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -968,14 +992,9 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        allow_local_batch = (
-            not is_profile
-            and getattr(self.model_state, "supports_local_dp_batch", False)
-            and not get_mrv2_in_profile_run()
-        )
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with _dp_coordination_context(self.vllm_config, scheduler_output, allow_local_batch=allow_local_batch) as vote:
+        with _dp_coordination_context(self, scheduler_output, is_profile=is_profile):
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
@@ -1000,10 +1019,6 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
-                if vote is not None and self.execute_model_state is not None:
-                    self.execute_model_state = vote.apply(
-                        self.execute_model_state, scheduler_output.num_spec_tokens_to_schedule
-                    )
                 forward_failed = False
             finally:
                 if dummy_buffers is not None:

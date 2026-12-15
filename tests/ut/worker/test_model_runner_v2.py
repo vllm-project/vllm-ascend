@@ -40,7 +40,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner, _dp_coordination_context
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
@@ -119,45 +119,41 @@ _SKIP_SCOPES_FULL_TUPLES = [
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
-    runner.model_state.supports_local_dp_batch = True
-    runner.vllm_config.speculative_config = SimpleNamespace(method="dspark")
-    scheduler_output = SimpleNamespace(
-        total_num_scheduled_tokens=0, num_scheduled_tokens={}, skip_drafts=True, num_spec_tokens_to_schedule=5
-    )
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+    active = set()
     events: list[str | tuple[str, bool]] = []
+
+    @contextmanager
+    def scope(name):
+        active.add(name)
+        try:
+            yield
+        finally:
+            active.remove(name)
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    should_skip = Mock(return_value=base_can_skip)
-    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", should_skip)
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config, **kwargs: base_can_skip)
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
+    monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
     runner.model_state.finish_execution.side_effect = lambda *, failed: events.append(("finish", failed))
 
     def send_draft_kv(_output):
-        assert not should_skip_dp_coordination()
+        assert active == set()
         events.append("draft")
 
     draft_sender = Mock(side_effect=send_draft_kv)
     monkeypatch.setattr(runner, "_maybe_send_draft_kv", draft_sender)
 
-    expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
-
     def forward(_self, _output, **kwargs):
-        assert should_skip_dp_coordination() is expected_skip
-        assert should_skip_dp_execution_sync() is (expected_skip and profile)
+        expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
+        assert active == ({"dp_skip"} if expected_skip else set())
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")
         if fail:
             raise ValueError("forward failed")
-        if expected_skip and not profile:
-            # A peer needs drafts even though the local scheduler voted to skip.
-            vote = get_dp_draft_vote()
-            assert vote.skip_drafts
-            vote.skip_drafts, vote.num_reqs = False, 3
-            sync = DPSyncState(torch.tensor([1]), None, None, eager=True, num_reqs=1, skip_drafts=True)
-            _self.execute_model_state = ExecuteModelState(None, None, None, None, None, sync, set(), None, None, 0)
         return "output"
 
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
@@ -166,13 +162,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
             runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile)
     else:
         assert runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile) == "output"
-        if expected_skip and not profile:
-            state = runner.execute_model_state
-            assert not state.dp_sync_state.skip_drafts and state.dp_sync_state.num_reqs == 3
-            assert state.num_spec_tokens_to_schedule == 5
-    assert get_dp_draft_vote() is None
-    assert not should_skip_dp_coordination()
-    should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True, allow_local_batch=not profile)
+    assert active == set()
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
 
     expected = ["forward", ("finish", fail)]
@@ -542,20 +532,29 @@ def test_pd_recompute_preserves_decode_graph_eligible_prefill(prefill_runs_as_de
     assert uniform == expected_uniform
 
 
-def test_kv_consumer_keeps_full_dp_skip(monkeypatch):
+def test_replay_vote_restores_scheduled_drafts(monkeypatch):
     runner = _make_runner()
     runner.model_state.supports_local_dp_batch = True
-    runner.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group", Mock(return_value=True)
-    )
+    runner.vllm_config.speculative_config = SimpleNamespace()
+    module = "vllm_ascend.worker.v2.model_runner."
+    monkeypatch.setattr(module + "can_use_local_dp_batch", lambda _: True)
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _, **kw: kw["local_batch"])
+    monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _: False)
+    output = SimpleNamespace(skip_drafts=True, num_spec_tokens_to_schedule=5)
+    with _dp_coordination_context(runner, output, is_profile=False):
+        assert should_skip_dp_coordination() and not should_skip_dp_execution_sync()
+        vote = get_dp_draft_vote()
+        assert vote.skip_drafts
+        vote.skip_drafts, vote.num_reqs = False, 3  # A peer needs drafts.
+        sync = DPSyncState(torch.tensor([1]), None, None, eager=True, num_reqs=1, skip_drafts=True)
+        fields = dict.fromkeys(ExecuteModelState._fields)
+        fields.update(dp_sync_state=sync, num_spec_tokens_to_schedule=0)
+        runner.execute_model_state = ExecuteModelState(**fields)
 
-    def forward(*args, **kwargs):
-        assert should_skip_dp_execution_sync()
-
-    monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
-    runner.execute_model(SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={}))
-    assert not should_skip_dp_coordination()
+    state = runner.execute_model_state
+    assert not state.dp_sync_state.skip_drafts and state.dp_sync_state.num_reqs == 3
+    assert state.num_spec_tokens_to_schedule == 5
+    assert not should_skip_dp_coordination() and get_dp_draft_vote() is None
 
 
 def test_full_decode_only_keeps_graph_descriptor_request_count():
