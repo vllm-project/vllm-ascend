@@ -5,5 +5,6 @@ entries:
       Users can now enable PCP and DCP with the experimental MemCache
       `LayerwisePoolConnector` and compatible shared `AscendStoreConnector` deployments.
       Keep PP at 1 and enable PCP only on Prefill for disaggregated serving.
+      Use `kv_consumer` with `save_decode_cache=false` for read-only Decode.
       For different MLA DCP widths, set `decode_dcp_size` on Prefill and
       `prefill_dcp_size` on Decode and match the logical page and hash sizes.

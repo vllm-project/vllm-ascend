@@ -75,7 +75,17 @@ def mla_worker(backend, tp, pcp, dcp, rank, source, *, interleave=4):
             kv[block] = torch.arange(8).view(4, 1, 2) + shard * 10 + block * 100
             if dcp > 1:
                 index[block] = torch.arange(8 * dcp).view(-1, 1, 2) + block * 1000
-    return bind(backend, tp, pcp, dcp, rank, spec, caches, interleave=interleave), caches
+    return bind(
+        backend,
+        tp,
+        pcp,
+        dcp,
+        rank,
+        spec,
+        caches,
+        interleave=interleave,
+        role="kv_producer" if source else "kv_consumer",
+    ), caches
 
 
 @pytest.mark.parametrize(("tp", "pcp", "dcp", "decode_tp"), [(2, 2, 1, 2), (4, 1, 2, 2), (2, 2, 2, 4), (2, 2, 4, 4)])
@@ -84,7 +94,9 @@ def test_pd_cp_full_tail_and_missing_shard(tp, pcp, dcp, decode_tp):
     page = 4 * dcp
     tail = page - 2 if dcp == 1 else 6
     request = PoolPDRequest("r", page + tail, "prompt", [[1, 2]], [b"hash"], store_tp=tp * pcp)
-    writes, pins, releases = Counter(), Counter(), Counter()
+    writes: Counter[str] = Counter()
+    pins: Counter[str] = Counter()
+    releases: Counter[str] = Counter()
     schemas = set()
     for rank in range(tp * pcp):
         producer, _ = mla_worker(backend, tp, pcp, dcp, rank, True)
@@ -162,12 +174,13 @@ def test_cross_dcp_rejects_incompatible_pages(peer, interleave):
 
 
 @pytest.mark.parametrize(("prefill", "decode"), [(1, 4), (4, 1), (2, 4), (4, 2)])
-def test_cross_dcp_reuses_complete_objects_in_both_directions(prefill, decode):
+def test_cross_dcp_restores_prefill_pages_and_tail(prefill, decode):
     # Four workers on each side. The same 16-token logical page is
     # physically wider on the side with fewer sequence partitions.
     backend = MemoryBackend()
     request = PoolPDRequest("r", 23, "prompt", [[1, 2]], [b"hash"], store_tp=4)
-    pins, releases = Counter(), Counter()
+    pins: Counter[str] = Counter()
+    releases: Counter[str] = Counter()
     expected = torch.arange(64, dtype=torch.float32).reshape(2, 16, 1, 2)
     schemas = set()
     for source, local, peer in [(True, prefill, decode), (False, decode, prefill)]:
@@ -203,33 +216,13 @@ def test_cross_dcp_reuses_complete_objects_in_both_directions(prefill, decode):
                 torch.testing.assert_close(value[1], wanted[0])
                 torch.testing.assert_close(value[2, :rows], wanted[1, :rows])
                 assert torch.all(value[2, rows:] == -1)
-                value[2].copy_(wanted[1])
-                writeback = ReqMeta(
-                    "r",
-                    block_ids_by_group=[[1, 2]],
-                    block_hashes=[b"hash", b"next"],
-                    can_save=True,
-                    save_end_token=32,
-                    published_prompt_end=23,
-                    store_tp=4,
-                )
-                copy_modes(pd.transfer.io, pd.transfer._plans(writeback, writing=True), True, False)
             pd.transfer.close()
     assert pins == releases and len(pins) == 6
     assert len(schemas) == 1
-    assert len(backend.readable) == 10
-    for rank in range(prefill):
-        width = 16 // prefill
-        spec = MLAAttentionSpec(block_size=width, num_kv_heads=1, head_size=2, dtype=torch.float32)
-        value = torch.zeros((3, width, 1, 2))
-        pd = bind(backend, 4, 1, prefill, rank, spec, {"model.layers.0.attn": (value,)}, interleave=width, peer=decode)
-        assert pd.transfer.lookup(32, [b"hash", b"next"]) == 32
-        pd._restore(PoolPDRequest("warm", 32, "next", [[1, 2]], [b"hash", b"next"], store_tp=4))
-        torch.testing.assert_close(value[1:], expected[:, rank * width : (rank + 1) * width])
-        pd.transfer.close()
+    assert backend.readable == set(pins)
 
 
-def test_pcp_state_heads_and_decode_writeback(monkeypatch):
+def test_pcp_state_heads_restore_on_decode(monkeypatch):
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD")
     get_conv_state_layout.cache_clear()
     backend = MemoryBackend()
@@ -239,17 +232,16 @@ def test_pcp_state_heads_and_decode_writeback(monkeypatch):
                 head_rank = rank % tp * pcp + rank // tp
                 layout, tensors, _ = state(tp * pcp, head_rank, source, "SD")
                 name, spec = next(iter(layout.specs.items()))
-                pd = bind(backend, tp, pcp, 1, rank, spec, {name: tensors})
+                pd = bind(
+                    backend, tp, pcp, 1, rank, spec, {name: tensors}, role="kv_producer" if source else "kv_consumer"
+                )
                 group = next(pd.transfer.prefix_layouts(4))[1]
                 copy_modes(pd.transfer.io, group.objects(0, 1, "checkpoint"), source, False)
                 if not source:
                     _, expected, _ = state(tp, rank, True, "SD")
                     for actual, target in zip(tensors, expected, strict=True):
                         torch.testing.assert_close(actual[1], target[1])
-                    copy_modes(pd.transfer.io, group.objects(0, 1, "continuation"), True, False)
                 pd.transfer.close()
-        assert len(backend.readable) == 8
-        for key in backend.readable:
-            assert bytes(backend.objects[key]) == bytes(backend.objects[key.replace("checkpoint", "continuation")])
+        assert len(backend.readable) == 4
     finally:
         get_conv_state_layout.cache_clear()

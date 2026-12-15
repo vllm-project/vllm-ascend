@@ -132,9 +132,8 @@ class PoolPDScheduler:
             self.receives[request.request_id] = receive
         else:
             self.releases[request.request_id] = receive
-        # The validated handoff covers P's computed prompt, including locally
-        # matched blocks. A failed restore clears this hint before recompute.
-        if not receive.load_error:
+        # Read-only consumers need the topology only for receive and release.
+        if self.pool.can_put and not receive.load_error:
             self.published_prompt_ends[request.request_id] = self._cache_tokens(len(request.prompt_token_ids))
         self.pool.update_state_after_alloc(request, blocks, 0)
         request.kv_transfer_params["do_remote_prefill"] = False

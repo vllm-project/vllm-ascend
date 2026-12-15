@@ -201,7 +201,7 @@ These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disagg
 
 #### Experimental shared MemCache pool
 
-`LayerwisePoolConnector` can exchange full prefix blocks with `AscendStoreConnector` when both use `backend="memcache"`, the same `cache_prefix` and compatible Store layouts. Use PP=1 and keep PCP=1 on Decode. The model itself must support the requested parallelism. In particular, the GLM-Next KPool sparse indexer requires DCP=1.
+`LayerwisePoolConnector` can exchange full prefix blocks with `AscendStoreConnector` when both use `backend="memcache"`, the same `cache_prefix` and compatible Store layouts. Use PP=1 and keep PCP=1 on Decode. Configure Decode as `kv_consumer` and leave `save_decode_cache` unset (default `false`) for read-only operation. The model itself must support the requested parallelism. In particular, the GLM-Next KPool sparse indexer requires DCP=1.
 
 - **PCP.** The producer's `store_tp_size` defaults to TP × PCP. Omit it on both PD endpoints unless Decode needs a particular ordinary lookup layout. Decode TP must divide the producer's Store width. For ordinary pooling, set `store_tp_size` explicitly to that width. For example, P with TP4/PCP2 and D with TP4/PCP1 share eight recurrent head shards. Each D worker restores two.
 - **DCP.** Start with the same DCP width, resolved KV interleave and block size on both sides. MLA sequence shards and replicated SFA indexer pages use separate objects. A prefix hit requires all shards. A deployment using independent indexer CP is unsupported.

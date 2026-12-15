@@ -585,8 +585,9 @@ def test_finished_decode_clears_pending_receive_and_request_identity():
 
 
 @pytest.mark.parametrize("external_tokens", [0, 31])
-def test_decode_writeback_inherits_only_validated_producer_prompt(external_tokens):
-    pool = MagicMock()
+@pytest.mark.parametrize("can_put", [False, True])
+def test_decode_tracks_published_prompt_only_when_saving(external_tokens, can_put):
+    pool = MagicMock(can_put=can_put)
     pool.build_connector_meta.return_value = step()
     scheduler = PoolPDScheduler(pool, need_truncate=True)
     req = request(
@@ -598,8 +599,10 @@ def test_decode_writeback_inherits_only_validated_producer_prompt(external_token
     scheduler.update_state_after_alloc(req, blocks, external_tokens)
 
     output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={})
-    scheduler.build_connector_meta(output)
-    assert pool.build_connector_meta.call_args.kwargs["writeback_starts"] == {"r": 31}
+    metadata = scheduler.build_connector_meta(output)
+    handoffs = metadata.receives if external_tokens else metadata.releases
+    assert [item.request_id for item in handoffs] == ["r"]
+    assert pool.build_connector_meta.call_args.kwargs["writeback_starts"] == ({"r": 31} if can_put else {})
 
     scheduler.update_connector_output(SimpleNamespace(failed_recving={"r"}))
     scheduler.build_connector_meta(output)
