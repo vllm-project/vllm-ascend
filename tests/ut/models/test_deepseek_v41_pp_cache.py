@@ -141,7 +141,11 @@ def _stage(monkeypatch, partitions: tuple[tuple[int, int], ...], rank: int, shar
     config = _config()
     runtime = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=4),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=len(partitions), prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=len(partitions),
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=1,
+        ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(v41_model, "get_pp_indices", lambda layers, r, size: partitions[r])
