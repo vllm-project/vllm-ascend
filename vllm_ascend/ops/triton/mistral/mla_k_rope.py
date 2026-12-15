@@ -28,7 +28,7 @@ def try_slice_k_rope(kv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> 
     """Rotate a [T, 1, 1, 576] KV view using the worker's RoPE tables."""
     tokens = kv.shape[0]
     if (
-        not 0 < tokens <= 16
+        not 0 < tokens <= 128
         or kv.dtype != torch.bfloat16
         or not kv.is_contiguous()
         or any(table.shape[0] != tokens or table.dtype != kv.dtype for table in (cos, sin))

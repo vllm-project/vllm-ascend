@@ -89,7 +89,7 @@ MLA_CASES = [
 ]
 
 
-@pytest.mark.parametrize("tokens", [1, 16, 17])
+@pytest.mark.parametrize("tokens", [1, 16, 17, 128])
 def test_mistral_mla_decode_fusions_match_reference(tokens):
     ssmax = pytest.importorskip("vllm.models.mistral.amd.ssmax")
     torch.manual_seed(1024)
@@ -107,19 +107,19 @@ def test_mistral_mla_decode_fusions_match_reference(tokens):
 
     actual_query = try_ssmax_split_rope(query, log_positions, scaling.s, scaling.b, cos, sin)
     actual_key = try_slice_k_rope(kv, cos, sin)
-    if tokens == 17:
+    expected_key = torch_npu.npu_interleave_rope(kv[..., 512:], cos, sin)
+    assert actual_key is not None
+    torch.testing.assert_close(actual_key, expected_key, rtol=0, atol=0)
+    if tokens > 16:
         assert actual_query is None
-        assert actual_key is None
         return
 
     expected_query = query.clone()
     expected_query[..., 64:] = torch_npu.npu_interleave_rope(query[..., 64:].unsqueeze(2), cos, sin).squeeze(2)
     expected_nope, expected_query_pe = scaling(expected_query, log_positions).split(64, dim=-1)
-    expected_key = torch_npu.npu_interleave_rope(kv[..., 512:], cos, sin)
-    assert actual_query is not None and actual_key is not None
+    assert actual_query is not None
     torch.testing.assert_close(actual_query[0], expected_nope, rtol=0, atol=0)
     torch.testing.assert_close(actual_query[1], expected_query_pe, rtol=0, atol=0)
-    torch.testing.assert_close(actual_key, expected_key, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("tokens,heads,scalar_dtype,padded", MLA_CASES)
@@ -184,7 +184,7 @@ def test_mla_query_fallback_preserves_inputs(kind):
 
 @pytest.mark.parametrize("kind", ["empty", "too_many_tokens", "dtype", "kv_layout", "rope_dtype"])
 def test_mla_key_fallback_preserves_inputs(kind):
-    _, kv, _, _, _, cosine, sine = mla_inputs(17 if kind == "too_many_tokens" else 3, 8, torch.float32, False)
+    _, kv, _, _, _, cosine, sine = mla_inputs(129 if kind == "too_many_tokens" else 3, 8, torch.float32, False)
     if kind == "empty":
         kv = kv[:0]
     elif kind == "dtype":
@@ -200,7 +200,7 @@ def test_mla_key_fallback_preserves_inputs(kind):
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [12, 16])
+@pytest.mark.parametrize("tokens", [12, 16, 128])
 def test_query_and_key_graph_replay_reads_updated_inputs(tokens):
     args = mla_inputs(tokens, 8, torch.float32, False)
     query, kv, logs, slope, bias, cosine, sine = args
@@ -212,15 +212,19 @@ def test_query_and_key_graph_replay_reads_updated_inputs(tokens):
     with torch.npu.graph(graph):
         actual_query = try_ssmax_split_rope(query, logs, slope, bias, cosine, sine)
         actual_key = try_slice_k_rope(kv, cosine, sine)
-    assert actual_query is not None and actual_key is not None
+    assert (actual_query is not None) == (tokens <= 16)
+    assert actual_key is not None
     for delta in (0.25, -0.5):
         query.add_(delta)
         kv.add_(delta)
         logs.add_(delta)
         graph.replay()
         torch.npu.synchronize()
-        for actual, expected in zip((*actual_query, actual_key), mla_reference(*args)):
-            assert_bf16_accuracy(actual, expected)
+        expected_nope, expected_query_pe, expected_key = mla_reference(*args)
+        if actual_query is not None:
+            assert_bf16_accuracy(actual_query[0], expected_nope)
+            assert_bf16_accuracy(actual_query[1], expected_query_pe)
+        assert_bf16_accuracy(actual_key, expected_key)
 
 
 # 32 local indexer heads, width 128, RoPE 64: the production FP8-indexer layout.

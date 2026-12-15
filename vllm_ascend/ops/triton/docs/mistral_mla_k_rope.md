@@ -9,7 +9,7 @@
   round-to-nearest, ties-to-even.
 - **Algorithm flow**: one program per token loads the last 64 values of a
   576-value row and writes the rotated split-half layout.
-- **Supported modes**: NPU BF16, 1–16 tokens. The wrapper has no chip-specific
+- **Supported modes**: NPU BF16, 1–128 tokens. The wrapper has no chip-specific
   restriction; production availability follows the Mistral SFA backend.
   This model is deployed on Ascend 950 (A5), where the arithmetic is validated.
   Production requires Triton and a FULL decode graph.
@@ -53,11 +53,11 @@
 
 ## Test Cases
 
-The test covers 1/4/8/9/12/16-token decode, the 17-token fallback, padded table row
-strides, invalid dtype/layout and read-only inputs. Arithmetic uses the BF16
+The test covers 1/16/17/128-token decode, fallback at 129 tokens, padded table
+row strides, invalid dtype/layout and read-only inputs. Arithmetic uses the BF16
 criteria: at least 99% of elements satisfy `atol=rtol=2**-6`, and maximum
 absolute error is at most 1. The retained original cases require exact equality.
-Graph replay checks updated query/key inputs at 1, 8, 12 and 16 tokens.
+Graph replay checks updated key inputs at 12, 16 and 128 tokens.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_decode_fusions.py
