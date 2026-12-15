@@ -22,6 +22,7 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dp_group, get_tensor_model_parallel_world_size
+from vllm.forward_context import is_forward_context_available
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
@@ -531,6 +532,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return (
             self._has_dp_sharded_experts
             and activation == MoEActivation.SILU
+            and is_forward_context_available()
             and _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER
         )
 

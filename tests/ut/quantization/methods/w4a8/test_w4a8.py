@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import regex as re
 import torch
+from vllm.forward_context import override_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
@@ -71,7 +72,9 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
                 group.all_gather.return_value = torch.cat((left.abs().amax(dim=-1), right.abs().amax(dim=-1)))
                 inputs = SimpleNamespace(activation=MoEActivation.SILU, expanded_row_idx=order)
                 with (
-                    patch.object(w4a8, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+                    override_forward_context(
+                        SimpleNamespace(additional_kwargs={"moe_comm_type": MoECommType.ALLGATHER})
+                    ),
                     patch.object(w4a8, "get_dp_group", return_value=group),
                     patch.object(w4a8.torch_npu, "npu_dynamic_quant", side_effect=dynamic_quant),
                 ):
@@ -99,7 +102,7 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
             quant_method = self._create_quant_method(**parallel)
             with (
                 self.subTest(parallel=parallel, comm_type=comm_type, rows=rows),
-                patch.object(w4a8, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm_type)),
+                override_forward_context(SimpleNamespace(additional_kwargs={"moe_comm_type": comm_type})),
                 patch.object(w4a8, "get_dp_group") as get_group,
                 patch.object(w4a8.torch_npu, "npu_dynamic_quant") as quant,
             ):
@@ -109,6 +112,21 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
                 self.assertIs(quant_method.apply_act_quant(inputs, hidden_states), quant.return_value)
                 quant.assert_called_once_with(hidden_states, dst_type=torch.int8)
                 get_group.assert_not_called()
+
+    def test_shared_scale_skips_collective_without_forward_context(self):
+        quant_method = self._create_quant_method(enable_expert_parallel=False)
+        inputs = SimpleNamespace(activation=MoEActivation.SILU)
+        hidden_states = torch.zeros(2, 2)
+
+        with (
+            override_forward_context(None),
+            patch.object(w4a8, "get_dp_group") as get_group,
+            patch.object(w4a8.torch_npu, "npu_dynamic_quant") as quant,
+        ):
+            self.assertTrue(quant_method.supports_fused_activation(MoEActivation.SILU))
+            self.assertIs(quant_method.apply_act_quant(inputs, hidden_states), quant.return_value)
+            quant.assert_called_once_with(hidden_states, dst_type=torch.int8)
+            get_group.assert_not_called()
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
