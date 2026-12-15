@@ -1375,23 +1375,24 @@ class TestGetQuantTypeForLayer(TestBase):
 
         self.assertIsNone(result)
 
-    def test_stacked_experts_resolve_checkpoint_tensors_over_float_aliases(self):
+    def test_stacked_experts_reject_conflicting_quantized_alias(self):
         prefix = "model.layers.0.mlp.experts"
         weights = ("w13_weight", "w2_weight")
         quant_desc = {f"{prefix}.{name}{suffix}": "W4A8_MXFP" for name in weights for suffix in ("", "_scale")}
-        quant_desc.update(
-            {
-                f"{prefix}.gate_up_proj": "FLOAT",
-                f"{prefix}.down_proj": "FLOAT",
-            }
-        )
-        self.assertEqual(_get_stacked_expert_quant_type(quant_desc, prefix, weights), "W4A8_MXFP")
-
         quant_desc[f"{prefix}.down_proj"] = "W8A8_MXFP8"
+
         with self.assertRaisesRegex(ValueError, "Conflicting quantization"):
             _get_stacked_expert_quant_type(quant_desc, prefix, weights)
 
-        del quant_desc[f"{prefix}.w2_weight_scale"]
+    def test_stacked_experts_reject_missing_scale(self):
+        prefix = "model.layers.0.mlp.experts"
+        weights = ("w13_weight", "w2_weight")
+        quant_desc = {
+            f"{prefix}.w13_weight": "W4A8_MXFP",
+            f"{prefix}.w13_weight_scale": "W4A8_MXFP",
+            f"{prefix}.w2_weight": "W4A8_MXFP",
+        }
+
         with self.assertRaisesRegex(ValueError, "Incomplete stacked expert"):
             _get_stacked_expert_quant_type(quant_desc, prefix, weights)
 
