@@ -45,17 +45,40 @@ from types import SimpleNamespace
 
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 import pytest
 
 import torch
 
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
 
+from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
+
 from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
 
 from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
 
+from vllm_ascend.observability.runtime_guard.report import dumps_report_json
+
 from vllm_ascend.observability.runtime_guard.state import WaveTracker
+
+
+def test_v2_report_json_tolerates_non_json_scalars():
+    out = dumps_report_json(
+        {
+            "incident_type": "token_repeat",
+            "detail": {
+                "np_int": np.int64(5),
+                "torch_scalar": torch.tensor(7),
+                "nan_float": float("nan"),
+            },
+        }
+    )
+    parsed = json.loads(out)
+    assert parsed["incident_type"] == "token_repeat"
+    assert "np_int" in parsed["detail"]
+    assert "torch_scalar" in parsed["detail"]
 
 
 def test_v4_defaults_bootstrap_loads_and_validates(tmp_path: Path):
@@ -172,6 +195,57 @@ def test_v8a2_wave_tracker_lock_record_take_concurrent():
     for t in threads:
         t.join(timeout=2.0)
     assert errs == []
+
+
+def test_v9a_full_queue_drops_heavy_job():
+    q = ActionQueue(maxsize=1, name="ut-heavy-drop")
+    q.start()
+    gate = threading.Event()
+    try:
+        q.submit(lambda: gate.wait(2.0))
+        time.sleep(0.05)
+        ran: list[int] = []
+        q.submit(lambda: ran.append(1), heavy=True)
+        assert ran == []
+    finally:
+        gate.set()
+        q.stop()
+
+
+def test_v9b_stop_with_full_queue_still_stops_worker():
+    q = ActionQueue(maxsize=2, name="ut-stop-full")
+    q.start()
+    gate = threading.Event()
+    q.submit(lambda: gate.wait(3.0))
+    q.submit(lambda: None)
+    q.submit(lambda: None)  # pending queue now full
+    t = q._thread
+    assert t is not None
+    q.stop()  # queue full: sentinel must still be delivered
+    gate.set()  # let the in-flight job finish
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+
+
+def test_v9c_submit_during_stop_is_dropped():
+    q = ActionQueue(maxsize=4, name="ut-stop-submit")
+    q.start()
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def _block() -> None:
+        entered.set()
+        gate.wait(timeout=2.0)
+
+    q.submit(_block)
+    assert entered.wait(timeout=1.0)
+    stopper = threading.Thread(target=lambda: q.stop(timeout=2.0))
+    stopper.start()
+    time.sleep(0.05)
+    assert q.submit(lambda: None, heavy=True) is False
+    gate.set()
+    stopper.join(timeout=2.0)
+    assert not q.started
 
 
 def test_v10_unknown_detector_key_rejected_on_reload(tmp_path: Path):
@@ -424,6 +498,42 @@ def test_v14c_refund_clears_cooldown_without_prior_count():
     q._total_count = 0  # simulate torn state; cooldown stamp remains
     q.refund()
     assert q.try_consume() is True
+
+
+def test_v15_report_writer_dedupes_same_pair(tmp_path: Path):
+    from vllm_ascend.observability.runtime_guard.report import ReportWriter
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    store = RequestGuardStore.get()
+    store.get_or_create("r1")
+    store.get_or_create("r2")
+    w = ReportWriter(tmp_path / "report", max_per_req=1)
+    kw = dict(incident_type="token_repeat", req_id="r1", detail={"x": 1}, dump_arm_wave=10)
+    assert w.write(**kw) is not None
+    assert store.get_state("r1").detection_stopped is True
+    assert w.write(**kw) is None  # max_per_req=1
+    assert w.write(incident_type="token_repeat", req_id="r2", detail={"x": 1}, dump_arm_wave=10) is not None
+
+
+def test_v15b_report_writer_wave_backoff(tmp_path: Path):
+    from vllm_ascend.observability.runtime_guard.report import SAME_PAIR_BACKOFF_BASE_WAVES, ReportWriter
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    store = RequestGuardStore.get()
+    store.get_or_create("r1")
+    w = ReportWriter(tmp_path / "report", max_per_req=3)
+    kw = dict(incident_type="token_repeat", req_id="r1", detail={"x": 1})
+    assert w.write(**kw, dump_arm_wave=100) is not None
+    assert store.get_state("r1").detection_stopped is False
+    assert w.write(**kw, dump_arm_wave=100 + SAME_PAIR_BACKOFF_BASE_WAVES - 1) is None
+    assert w.write(**kw, dump_arm_wave=100 + SAME_PAIR_BACKOFF_BASE_WAVES) is not None
+    # Next gap doubles: 128 waves from the 2nd write's wave.
+    second_wave = 100 + SAME_PAIR_BACKOFF_BASE_WAVES
+    assert w.write(**kw, dump_arm_wave=second_wave + 2 * SAME_PAIR_BACKOFF_BASE_WAVES - 1) is None
+    assert w.write(**kw, dump_arm_wave=second_wave + 2 * SAME_PAIR_BACKOFF_BASE_WAVES) is not None
+    assert store.get_state("r1").detection_stopped is True
 
 
 def test_v15c_stop_detect_after_reap_does_not_resurrect():
@@ -685,6 +795,175 @@ def test_v18h_apply_config_payload_bumps_follower_reload_ts(tmp_path: Path):
     assert cfg.config_due_local() is False
 
 
+class _ConsumeRecorder:
+    """runtime_config stand-in recording consume_manual_dump calls."""
+
+    def __init__(self, remaining: int = 2) -> None:
+        self.remaining = remaining
+        self.done = 0
+        self.target = remaining
+        self.consume_calls = 0
+
+    def consume_manual_dump(self) -> bool:
+        self.consume_calls += 1
+        if self.remaining > 0:
+            self.remaining -= 1
+            self.done += 1
+            return True
+        return False
+
+    def manual_dump_remaining(self) -> int:
+        return self.remaining
+
+    def manual_dumps_done(self) -> int:
+        return self.done
+
+    def manual_dump_target(self) -> int:
+        return self.target
+
+    def manual_dump_continuous(self) -> bool:
+        return False
+
+    def dump_root(self):
+        return "/tmp/ut-rg-report/kv_cache"
+
+    def report_save_sensitive_info(self) -> bool:
+        return False
+
+    def report_decode_token_ids(self) -> bool:
+        return self.report_save_sensitive_info()
+
+    def report_max_prompt_token_ids(self) -> int:
+        return 1000
+
+    def report_max_output_token_ids(self) -> int:
+        return 1000
+
+    @property
+    def report_dir(self):
+        return "/tmp/ut-rg-report"
+
+
+def _dump_ctx(incident, runtime_config, kv_reader, quota, *, req_ids=None) -> SimpleNamespace:
+    # estimate_dump_bytes used for free-space gate; MagicMock must return int.
+    if isinstance(kv_reader, MagicMock):
+        kv_reader.estimate_dump_bytes.return_value = 0
+    guard = MagicMock()
+    # prepare only queues; without a truthy return, _queue_kv_dumps refunds and
+    # skips arm (same contract as test_v19d).
+    guard.queue_kv_dump.return_value = True
+    runner_kw: dict = {
+        "tp_rank": 0,
+        "dp_rank": 0,
+        "dcp_rank": 0,
+        "dcp_size": 1,
+        "runtime_guard": guard,
+    }
+    if req_ids is not None:
+        runner_kw["input_batch"] = SimpleNamespace(req_ids=list(req_ids))
+    return SimpleNamespace(
+        incident=incident,
+        runner=SimpleNamespace(**runner_kw),
+        runtime_config=runtime_config,
+        report_writer=MagicMock(),
+        kv_reader=kv_reader,
+        quota=quota,
+        rank_tag="TP0",
+        tokenizer=None,
+        detail={},
+        action_overrides={},
+        submit_async=lambda job: None,
+    )
+
+
+def _quota_stub(ok: bool = True):
+    q = MagicMock()
+    q.try_consume.return_value = ok
+    return q
+
+
+def test_v19b_non_manual_incident_does_not_consume():
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import Incident
+
+    rc = _ConsumeRecorder(remaining=2)
+    kv_reader = MagicMock()
+    ctx = _dump_ctx(
+        Incident(
+            incident_type="token_repeat",
+            req_id="r1",
+            consume_quota=True,
+            block_ids=[0],
+        ),
+        rc,
+        kv_reader,
+        _quota_stub(),
+    )
+    DumpKvAction().run(ctx)
+    assert rc.consume_calls == 0
+
+
+def test_v19d_dump_kv_queues_jobs_on_leader():
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import Incident
+
+    guard = MagicMock()
+    rc = _ConsumeRecorder(remaining=2)
+    kv_reader = MagicMock()
+    ctx = _dump_ctx(
+        Incident(
+            incident_type="token_repeat",
+            req_id="r1",
+            consume_quota=True,
+            block_ids=[0],
+        ),
+        rc,
+        kv_reader,
+        _quota_stub(),
+    )
+    ctx.runner.runtime_guard = guard
+    with patch(
+        "vllm_ascend.observability.runtime_guard.action.actions.runner_tp_rank",
+        return_value=0,
+    ):
+        DumpKvAction().run(ctx)
+    guard.queue_kv_dump.assert_called_once()
+    job = guard.queue_kv_dump.call_args[0][0]
+    assert job["req_id"] == "r1"
+    assert job["incident_type"] == "token_repeat"
+    # Arm freezes block_ids so end-of-wave D2H still works after finish/reap.
+    assert job["block_ids"] == [0]
+
+
+def test_v19e_queue_fail_refunds_quota():
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import Incident
+
+    rc = _ConsumeRecorder(remaining=2)
+    kv_reader = MagicMock()
+    quota = _quota_stub()
+    ctx = _dump_ctx(
+        Incident(
+            incident_type="token_repeat",
+            req_id="r1",
+            consume_quota=True,
+            block_ids=[0],
+        ),
+        rc,
+        kv_reader,
+        quota,
+    )
+    # queue_kv_dump returns False after try_consume → refund.
+    ctx.runner.runtime_guard = SimpleNamespace(queue_kv_dump=lambda *_a, **_k: False)
+    with patch(
+        "vllm_ascend.observability.runtime_guard.action.actions.runner_tp_rank",
+        return_value=0,
+    ):
+        DumpKvAction().run(ctx)
+    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.refund.assert_called_once_with(consume_quota=True)
+
+
 def test_v21_bootstrap_overwrites_existing_file_with_defaults(tmp_path: Path, monkeypatch):
     import vllm_ascend.observability.runtime_config.config as cfg
 
@@ -790,6 +1069,75 @@ def test_v23_dump_root_default_json_and_startup_seed(tmp_path: Path, monkeypatch
     assert seeded.dump_root() == seeded.report_dir / "kv_cache"
 
 
+def test_v23b_report_writer_dump_dir_follows_provider(tmp_path: Path):
+    from vllm_ascend.observability.runtime_guard.report import ReportWriter
+
+    root = tmp_path / "kv_root"
+
+    def provider() -> str:
+        return str(root)
+
+    w = ReportWriter(tmp_path / "reports", dump_root_provider=provider)
+    path = w.write(incident_type="token_repeat", req_id="r-1", detail={"x": 1})
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["dump_dir"] == str(root / "token_repeat" / "r-1")
+    w2 = ReportWriter(tmp_path / "reports")
+    path2 = w2.write(incident_type="token_repeat", req_id="r-1", detail={"x": 1}, dump_arm_wave=12)
+    rec2 = json.loads(path2.read_text(encoding="utf-8"))
+    assert rec2["dump_dir"] == str(tmp_path / "reports" / "kv_cache" / "token_repeat" / "r-1")
+    assert rec2["dump_arm_wave"] == 12
+
+
+def test_v23c_manual_trigger_report_dump_dir_uses_real_req_ids(tmp_path: Path):
+    """Per-req manual reports: top-level req_id/dump_dir align (W3-2 / K-13)."""
+    from vllm_ascend.observability.runtime_guard.report import ReportWriter
+    from vllm_ascend.observability.runtime_guard.state import (
+        MANUAL_TRIGGER_REQ_ID,
+        MANUAL_TRIGGER_TYPE,
+    )
+
+    root = tmp_path / "kv"
+    w = ReportWriter(tmp_path / "reports", dump_root_provider=lambda: str(root))
+    # One write per real req (as ``_handle_manual_trigger`` does now).
+    path_a = w.write(
+        incident_type=MANUAL_TRIGGER_TYPE,
+        req_id="cmpl-a",
+        dump_arm_wave=1,
+        dump_attempted=True,
+        detail={
+            "trigger_req_id": MANUAL_TRIGGER_REQ_ID,
+            "num_requests_in_batch": 2,
+            "req_id": "cmpl-a",
+            "prompt_token_count": 1,
+            "block_ids": [1, 2],
+        },
+    )
+    path_b = w.write(
+        incident_type=MANUAL_TRIGGER_TYPE,
+        req_id="cmpl-b",
+        dump_arm_wave=1,
+        dump_attempted=True,
+        detail={
+            "trigger_req_id": MANUAL_TRIGGER_REQ_ID,
+            "num_requests_in_batch": 2,
+            "req_id": "cmpl-b",
+            "prompt_token_count": 2,
+            "block_ids": [3],
+        },
+    )
+    assert path_a is not None and path_b is not None
+    rec_a = json.loads(path_a.read_text(encoding="utf-8"))
+    rec_b = json.loads(path_b.read_text(encoding="utf-8"))
+    assert rec_a["req_id"] == "cmpl-a"
+    assert rec_a["dump_dir"] == str(root / MANUAL_TRIGGER_TYPE / "cmpl-a")
+    assert rec_a["block_ids"] == [1, 2]
+    assert "dump_dirs" not in rec_a
+    assert rec_a["detail"]["trigger_req_id"] == MANUAL_TRIGGER_REQ_ID
+    assert rec_b["req_id"] == "cmpl-b"
+    assert rec_b["dump_dir"] == str(root / MANUAL_TRIGGER_TYPE / "cmpl-b")
+    assert rec_b["block_ids"] == [3]
+
+
 def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
     """External multi-DP: get_dp_group().rank_in_group is 0; use runner.dp_rank."""
     import vllm_ascend.observability.runtime_guard.rank_gate as rank_gate
@@ -845,6 +1193,59 @@ def test_v25b_manager_skips_when_gated(tmp_path, monkeypatch):
     open_mgr._logits_finite_det.check_all = _boom
     assert open_mgr.check_before_sample(logits=None, input_batch=None) == []
     assert calls["n"] == 1
+
+
+def test_v26b_cpu_detect_dropped_not_inline():
+    q = ActionQueue(maxsize=1, name="ut-cpu-drop")
+    q.start()
+    gate = threading.Event()
+    started = threading.Event()
+    try:
+
+        def _block() -> None:
+            started.set()
+            gate.wait(timeout=2.0)
+
+        q.submit(_block)
+        assert started.wait(timeout=1.0)
+        q.submit(lambda: None)  # occupies the only queue slot
+        ran: list[int] = []
+        assert q.submit(lambda: ran.append(1), heavy=True) is False
+        assert ran == []
+    finally:
+        gate.set()
+        q.stop()
+
+
+def test_v27b_dump_prepare_exception_refunds_quota():
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+    from vllm_ascend.observability.runtime_guard.state import Incident
+
+    rc = _ConsumeRecorder(remaining=2)
+    kv_reader = MagicMock()
+    quota = _quota_stub()
+    ctx = _dump_ctx(
+        Incident(
+            incident_type="token_repeat",
+            req_id="r1",
+            consume_quota=True,
+            block_ids=[0],
+        ),
+        rc,
+        kv_reader,
+        quota,
+    )
+    ctx.runner.runtime_guard.queue_kv_dump.side_effect = RuntimeError("boom")
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.action.actions.runner_tp_rank",
+            return_value=0,
+        ),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        DumpKvAction().prepare(ctx)
+    quota.try_consume.assert_called_once_with(consume_quota=True)
+    quota.refund.assert_called_once_with(consume_quota=True)
 
 
 def test_v27c_zombie_with_stuck_cpu_jobs_force_reaps():
