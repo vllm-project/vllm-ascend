@@ -724,11 +724,14 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         frame_token = hf_processor.image_token_id
         tokenizer = self.get_tokenizer()
         placeholder = [config.video_start_token_id]
+        timestamp_tokens: dict[int, list[int]] = {}
         for timestamp in timestamps:
             placeholder.append(config.image_start_token_id)
             placeholder.extend([frame_token] * tokens_per_frame)
             placeholder.append(config.image_end_token_id)
-            placeholder.extend(tokenizer.encode(f"{timestamp:.1f} seconds", add_special_tokens=False))
+            if timestamp not in timestamp_tokens:
+                timestamp_tokens[timestamp] = tokenizer.encode(f"{timestamp:.1f} seconds", add_special_tokens=False)
+            placeholder.extend(timestamp_tokens[timestamp])
         placeholder.append(config.video_end_token_id)
         return placeholder
 

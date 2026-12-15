@@ -13,6 +13,8 @@ Sections and links without a translation keep their configured labels.
 
 import os
 
+# ``TITLES`` is a path-keyed lookup: entry order is not significant and does
+# not mirror the nav order in ``mkdocs.yml``.
 TITLES = {
     "community/contributors.md": {"en": "Contributors", "zh": "贡献者"},
     "community/governance.md": {"en": "Governance", "zh": "治理"},
@@ -48,22 +50,37 @@ TITLES = {
     "developer_guide/Design_Documents/npugraph_ex.md": {"en": "NPUGraph Ex", "zh": "NPUGraph 扩展"},
     "developer_guide/Design_Documents/patch.md": {"en": "Patch", "zh": "补丁"},
     "developer_guide/Design_Documents/quantization.md": {"en": "Quantization", "zh": "量化"},
-    "developer_guide/contribution/doc_writing.md": {"en": "Doc Writing", "zh": "文档编写"},
-    "developer_guide/contribution/e2e_ci_test.md": {"en": "E2E CI Test", "zh": "端到端 CI 测试"},
-    "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
-    "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
-    "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
-    "developer_guide/Design_Documents/tilelang_jit_warmup.md": {
-        "en": "TileLang JIT warmup on Ascend",
-        "zh": "昇腾 TileLang JIT 预热",
-    },
+    "developer_guide/contribution/code_style.md": {"en": "Code style", "zh": "代码风格"},
     "developer_guide/contribution/contributing_tilelang_operators.md": {
         "en": "Contributing TileLang operators",
         "zh": "TileLang 算子贡献指南",
     },
+    "developer_guide/contribution/ci.md": {"en": "How CI works", "zh": "CI 工作原理"},
+    "developer_guide/contribution/ci_profiling.md": {
+        "en": "Profile from a PR comment",
+        "zh": "通过 PR 评论采集性能数据",
+    },
     "developer_guide/contribution/dependency_version_management.md": {
-        "en": "Dependency Version Management",
+        "en": "Dependency version management",
         "zh": "依赖版本管理",
+    },
+    "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
+    "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
+    "developer_guide/contribution/nightly_ci_test.md": {
+        "en": "Nightly and weekly CI tests",
+        "zh": "夜间与每周 CI 测试",
+    },
+    "developer_guide/contribution/operator_quality_bar.md": {
+        "en": "Operator contribution quality bar",
+        "zh": "算子贡献质量标准",
+    },
+    "developer_guide/contribution/pull_requests.md": {"en": "Submit a pull request", "zh": "提交 Pull Request"},
+    "developer_guide/contribution/setup.md": {"en": "Set up a development environment", "zh": "搭建开发环境"},
+    "developer_guide/contribution/testing.md": {"en": "Write and run tests", "zh": "编写与运行测试"},
+    "developer_guide/Design_Documents/tilelang_jit_warmup.md": {
+        "en": "TileLang JIT warmup on Ascend",
+        "zh": "昇腾 TileLang JIT 预热",
     },
     "developer_guide/evaluation/using_ais_bench.md": {"en": "Using AISBench", "zh": "使用 AISBench"},
     "developer_guide/evaluation/using_evalscope.md": {"en": "Using EvalScope", "zh": "使用 EvalScope"},
@@ -223,9 +240,9 @@ TITLES = {
         "zh": "DyntraLB：解码内动态 DP 负载均衡",
     },
     "user_guide/feature_guide/epd_disaggregation.md": {"en": "EPD Disaggregation", "zh": "EPD 分离"},
-    "user_guide/feature_guide/encoder_cache_cpu_offload.md": {
-        "en": "Encoder Cache CPU Offload",
-        "zh": "编码器缓存 CPU 卸载",
+    "user_guide/feature_guide/encoder_cache_offload.md": {
+        "en": "Encoder Cache Offload",
+        "zh": "编码器缓存卸载",
     },
     "user_guide/feature_guide/expert_parallelism_load_balancer.md": {
         "en": "Expert Parallelism Load Balancer",

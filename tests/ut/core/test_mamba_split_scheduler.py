@@ -13,7 +13,11 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.kv_offload.utils import create_model_runner_output, create_request, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    create_model_runner_output,
+    create_request,
+    create_vllm_config,
+)
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -64,7 +68,7 @@ def _make_scheduler(
         }
         return VllmConfig(**kwargs)
 
-    with patch("tests.ut.kv_offload.utils.VllmConfig", new=finalize_config):
+    with patch("tests.ut.distributed.kv_transfer.kv_connector_utils.VllmConfig", new=finalize_config):
         config = create_vllm_config(
             max_num_batched_tokens=128,
             block_size=16,

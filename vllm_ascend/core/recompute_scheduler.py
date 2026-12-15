@@ -137,14 +137,7 @@ class RecomputeScheduler(Scheduler):
             # Mirror the config gate: only a real split (size > 1) forbids the return to P.
             ftpc = get_ascend_config().finegrained_tp_config
             if ftpc.requires_graph(self.vllm_config):
-                logger.error(
-                    "KV offload failed with fine-grained TP enabled; aborting the request instead "
-                    "of returning it to P for recomputation: request_id=%s, "
-                    "num_computed_tokens=%d",
-                    request.request_id,
-                    request.num_computed_tokens,
-                )
-                self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+                self._abort_request_for_fine_grained_tp(request)
                 return False
             if not offload_raised:
                 logger.warning(
@@ -163,6 +156,24 @@ class RecomputeScheduler(Scheduler):
             drop_stale_output=drop_stale_output,
         )
         return True
+
+    def _abort_request_for_fine_grained_tp(self, request: Request) -> None:
+        """Abort a request that cannot be preempted while fine-grained TP is on.
+
+        Fine-grained TP forbids the return to P for recomputation, so the
+        request is aborted instead of being preempted. The abort is a
+        preemption outcome of its own: the request never reaches
+        ``Scheduler._preempt_request``, so the framework counter does not see
+        it.
+        """
+        logger.error(
+            "KV offload failed with fine-grained TP enabled; aborting the request instead "
+            "of returning it to P for recomputation: request_id=%s, "
+            "num_computed_tokens=%d",
+            request.request_id,
+            request.num_computed_tokens,
+        )
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
 
     def _finish_recomputed_request(self, request: Request) -> None:
         self._recomputed_reqs.append(
@@ -348,9 +359,10 @@ class RecomputeScheduler(Scheduler):
                         publication_inputs=publication_inputs,
                     )
 
-            # Multi-module MTP: avoid ending a prefill chunk within
-            # num_prefill_lookahead of the prefill end.
-            num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
+            if vllm_version_is("0.34.0"):
+                num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
+            else:
+                num_new_tokens = self._clip_prefill_chunk_end(request, request.num_computed_tokens, num_new_tokens)
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -602,12 +614,16 @@ class RecomputeScheduler(Scheduler):
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
+                    max_cache_hit_length = None
+                    if not vllm_version_is("0.34.0") and self.prefill_chunk_alignment > 1:
+                        # A one-token tail would run on the decode kernel.
+                        max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
                         request.shared_prefix_boundary,
                         hit_diverged,
-                    ) = self._get_local_prefix_cache_hit(request)
+                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -655,7 +671,7 @@ class RecomputeScheduler(Scheduler):
                                 new_computed_blocks,
                                 num_new_local_computed_tokens,
                                 request.shared_prefix_boundary,
-                            ) = self.kv_cache_manager.get_computed_blocks(request)
+                            ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
 
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens
@@ -805,9 +821,10 @@ class RecomputeScheduler(Scheduler):
                                 publication_inputs=publication_inputs,
                             )
 
-                    # Multi-module MTP: avoid ending a prefill chunk within
-                    # num_prefill_lookahead of the prefill end.
-                    num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    if vllm_version_is("0.34.0"):
+                        num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    else:
+                        num_new_tokens = self._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
                     if (
                         request.has_encoder_inputs
                         and not self.scheduler_config.enable_chunked_prefill
@@ -850,6 +867,14 @@ class RecomputeScheduler(Scheduler):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
+                skip_zeroing_group_ids: tuple[int, ...] = ()
+                if load_kv_async and self.connector is not None:
+                    if vllm_version_is("0.34.0"):
+                        skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids(request)
+                    else:
+                        skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+                            request, num_computed_tokens
+                        )
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens,
@@ -858,11 +883,7 @@ class RecomputeScheduler(Scheduler):
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
+                    skip_zeroing_group_ids=skip_zeroing_group_ids,
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,

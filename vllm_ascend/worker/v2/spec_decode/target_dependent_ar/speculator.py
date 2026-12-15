@@ -45,6 +45,7 @@ from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
@@ -406,18 +407,25 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.attn_architecture = "SFA"
         elif issubclass(self.attn_backend, AscendQSABackend):
             self.attn_architecture = "QSA"
+        elif self.attn_backend is AscendFlashAttentionBackend:
+            self.attn_architecture = "CANN_FLASH_ATTN"
         elif issubclass(self.attn_backend, AscendAttentionBackend):
             self.attn_architecture = "GQA"
+        elif self.attn_backend.full_cls_name() == (
+            "vllm_ascend.attention.flash_attention_v3",
+            "AscendFlashAttentionBackend",
+        ):
+            self.attn_architecture = "FA3"
         else:
             raise ValueError(f"Unsupported attention backend: {self.attn_backend}")
 
     def capture(self) -> None:
         self._eplb_dummy_run = True
         logger.info("Capturing model for speculator...")
-        # Reset indices to zeros to prevent stale values from prior
-        # dummy runs to cause out-of-bounds indexing during capture.
+        # Keep dummy hidden-state indexing in bounds.
         self.last_token_indices.zero_()
-        self.idx_mapping.zero_()
+        # Dummy draft steps must not write KV through stale request block IDs.
+        self.idx_mapping.fill_(-1)
 
         # Capture the prefill routine (model forward + compute_logits +
         # sample).
@@ -443,7 +451,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             )
         self.on_prefill_end(self.max_num_reqs)
 
-        if self.num_speculative_steps == 1:
+        # A prefill producer can keep a multi-step drafter but verify no drafts.
+        verification_width = (
+            self.num_speculative_steps
+            if vllm_version_is("0.34.0")
+            else self.vllm_config.num_spec_tokens_for_verification
+        )
+        if verification_width <= 1:
             return
 
         # Capture all decode draft generation steps as a single graph.
@@ -616,6 +630,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             batch_desc.num_tokens,
             is_prefilling,
             seq_lens_cpu=seq_lens_cpu,
+            draft_index=step,
             parallel_config=self.draft_vllm_config.parallel_config,
             offload_kwargs=offload_kwargs,
         ):
@@ -670,9 +685,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if attn_metadata is None:
             return
 
-        # DSA and SFA own their per-step sparse-attention state in their
-        # metadata builders and do not use draft graph metadata updates.
-        if self.attn_architecture in ("DSA", "SFA"):
+        # These backends build their own per-step metadata during draft decode.
+        if self.attn_architecture in ("DSA", "SFA", "FA3", "CANN_FLASH_ATTN"):
             return []
 
         # TODO: _build_attn_metadata pulls data (seq_lens, block_table,
@@ -724,9 +738,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if attn_metadata is None:
             return
 
-        # DSA/SFA manage draft state in their metadata builders; QSA has no
-        # host-side FIA fields to patch here.
-        if self.attn_architecture in ("DSA", "SFA", "QSA"):
+        # These backends have no host-side FIA lengths to patch.
+        if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3", "CANN_FLASH_ATTN"):
             return
 
         attn_meta = next(iter(attn_metadata.values()))

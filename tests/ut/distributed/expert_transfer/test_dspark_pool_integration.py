@@ -344,7 +344,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
         {
             "expert_offload": expert_offload,
             "has_kv_transfer_group": lambda: False,
-            "should_skip_allreduce_across_dp_group": lambda _: False,
+            "should_skip_allreduce_across_dp_group": lambda _, *, includes_draft_vote: False,
             "nullcontext": nullcontext,
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             # This isolated runner owns no delayed-D2H buffers.
