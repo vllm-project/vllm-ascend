@@ -17,7 +17,6 @@ _MIN_ROWS_FOR_WIDE_TILE = 2048
 _MAX_REQUESTS_FOR_WIDE_TILE = 8
 _MAX_REQUESTS_FOR_ROW_TILE = 64
 _SWA_WIDTH = 128
-_LONG_WIDTH = 512
 
 
 class PrefillRequestRange(NamedTuple):
@@ -328,17 +327,17 @@ def combine_prefill_indices(
     num_reqs = plan.geometry.shape[0]
     rows, width = output.shape
     block_q, block_k = _DEFAULT_QUERY_TILE, _DEFAULT_INDEX_TILE
+    long_width = 0 if long is None else long.shape[1]
     whole_rows = (
         num_reqs <= _MAX_REQUESTS_FOR_ROW_TILE
-        and swa.dtype == torch.int32
         and swa.shape[1] == _SWA_WIDTH
-        and (long is None or (long.dtype == torch.int32 and long.shape[1] == _LONG_WIDTH))
-        and width == (_SWA_WIDTH if long is None else _SWA_WIDTH + _LONG_WIDTH)
+        and long_width % _SWA_WIDTH == 0
+        and width == _SWA_WIDTH + long_width
     )
     # Wider tiles amortize the owner lookup for large chunks with a small
     # number of requests. INT64 inputs use fewer query rows per tile.
     if whole_rows:
-        block_q, block_k = (64 if long is None else 16), _SWA_WIDTH
+        block_q, block_k = (64 if long is None and swa.dtype == torch.int32 else 16), _SWA_WIDTH
     elif long is not None and rows >= _MIN_ROWS_FOR_WIDE_TILE and 2 <= num_reqs <= _MAX_REQUESTS_FOR_WIDE_TILE:
         block_q = 8 if swa.dtype == torch.int64 or long.dtype == torch.int64 else 16
         block_k = _WIDE_INDEX_TILE
@@ -356,7 +355,7 @@ def combine_prefill_indices(
         first_row,
         rows,
         swa.shape[1],
-        long.shape[1] if long is not None else 0,
+        long_width,
         width,
         *swa.stride(),
         swa_lens.stride(0) if swa_lens is not None else 0,
