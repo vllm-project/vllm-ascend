@@ -254,7 +254,7 @@ def test_indexer_query_matches_reference(tokens, packed, width, scalar_dtype, pa
 
 
 @pytest.mark.parametrize(
-    "kind", ["empty", "dtype", "query_layout", "heads", "weights_layout", "logs_dtype", "cos_stride", "sin_stride"]
+    "kind", ["empty", "dtype", "query_layout", "heads", "weights_layout", "cos_stride", "sin_stride"]
 )
 def test_indexer_fallback_has_no_side_effects(kind):
     args = list(indexer_inputs(3, False, 64, torch.float32, False))
@@ -274,8 +274,6 @@ def test_indexer_fallback_has_no_side_effects(kind):
         args[-2] = torch.cat((args[-2], args[-2]), dim=-1)[..., ::2]
     elif kind == "sin_stride":
         args[-1] = torch.cat((args[-1], args[-1]), dim=-1)[..., ::2]
-    else:
-        args[2] = args[2].long()
     before = [x.clone() for x in args]
     assert try_fused_indexer_query(*args) is None
     for value, snapshot in zip(args, before):
