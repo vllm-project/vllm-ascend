@@ -607,27 +607,30 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if not self._uses_shared_activation_scale(mlp_compute_input.activation) or hidden_states.shape[0] == 0:
             return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
 
-        # The EP-off ALLGATHER dispatcher routes the same rows on both DP ranks.
-        # Match the flattened token/expert assignments even if the two permutations differ.
-        row_indices = mlp_compute_input.expanded_row_idx
-        assert row_indices is not None
-        row_indices = row_indices.reshape(-1)
+        # The dispatcher maps each original token/expert assignment to its sorted row.
+        # Both DP ranks exchange maxima in the original assignment order.
+        router_to_sorted = mlp_compute_input.expanded_row_idx
+        assert router_to_sorted is not None
+        router_to_sorted = router_to_sorted.reshape(-1).long()
         local_max = hidden_states.abs().amax(dim=-1)
-        if local_max.numel() <= _MAX_SORTED_ROUTING_ROWS:
-            # Invert the dispatch permutation on AI Core. FP32 represents every
-            # index in this range exactly, while integer argsort can run on AI CPU.
-            inverse_order = torch.argsort(row_indices.float())
-            in_router_order = local_max.gather(0, inverse_order)
-        else:
-            in_router_order = torch.zeros_like(local_max).scatter_(0, row_indices.long(), local_max)
+        in_router_order = local_max.gather(0, router_to_sorted)
 
         # DP2 produces two contiguous vectors. Avoid transposing to [rows, 2]
         # and reducing the short dimension for every expert assignment.
         left, right = get_dp_group().all_gather(in_router_order, dim=0).chunk(2)
-        full_max = torch.maximum(left, right).gather(0, row_indices.long()).unsqueeze(-1)
+        full_max = torch.maximum(left, right)
+        if full_max.numel() <= _MAX_SORTED_ROUTING_ROWS:
+            # Invert the dispatch permutation on AI Core. FP32 represents every
+            # index in this range exactly, while integer argsort can run on AI CPU.
+            sorted_to_router = torch.argsort(router_to_sorted.float())
+            in_sorted_order = full_max.gather(0, sorted_to_router)
+        else:
+            in_sorted_order = torch.zeros_like(full_max).scatter_(0, router_to_sorted, full_max)
 
         # Aligned padding supplies the full-row maximum to the native INT8 quantizer.
-        quant_input = torch.cat((hidden_states, full_max.expand(-1, _DYNAMIC_QUANT_PADDING_LANES)), dim=-1)
+        quant_input = torch.cat(
+            (hidden_states, in_sorted_order.unsqueeze(-1).expand(-1, _DYNAMIC_QUANT_PADDING_LANES)), dim=-1
+        )
         quantized, scale = torch_npu.npu_dynamic_quant(quant_input, dst_type=torch.int8)
         return quantized[:, : hidden_states.shape[-1]].contiguous(), scale
 

@@ -64,13 +64,15 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         right = torch.tensor([[-8.0, 9.0], [2.0, 8.0], [20.0, 0.0], [0.0, 0.0]])
         reference, reference_scale = dynamic_quant(torch.cat((left, right), dim=-1), torch.int8)
 
-        for rank, order in enumerate((torch.tensor([2, 0, 3, 1]), torch.tensor([1, 3, 2, 0]))):
+        for rank, sorted_rows in enumerate((torch.tensor([2, 3, 1, 0]), torch.tensor([3, 2, 0, 1]))):
             with self.subTest(rank=rank):
                 local = (left, right)[rank]
                 group = Mock()
                 local_max = local.abs().amax(dim=-1)
                 group.all_gather.return_value = torch.cat((left.abs().amax(dim=-1), right.abs().amax(dim=-1)))
-                inputs = SimpleNamespace(activation=MoEActivation.SILU, expanded_row_idx=order)
+                # The dispatcher records the sorted position of each original assignment.
+                router_to_sorted = sorted_rows.argsort().to(torch.int32)
+                inputs = SimpleNamespace(activation=MoEActivation.SILU, expanded_row_idx=router_to_sorted)
                 with (
                     override_forward_context(
                         SimpleNamespace(additional_kwargs={"moe_comm_type": MoECommType.ALLGATHER})
@@ -79,13 +81,13 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
                     patch.object(w4a8.torch_npu, "npu_dynamic_quant", side_effect=dynamic_quant),
                 ):
                     self.assertFalse(quant_method.supports_fused_activation(MoEActivation.SILU))
-                    for limit in (len(order), len(order) - 1):
+                    for limit in (len(sorted_rows), len(sorted_rows) - 1):
                         with self.subTest(limit=limit), patch.object(w4a8, "_MAX_SORTED_ROUTING_ROWS", limit):
-                            quantized, scale = quant_method.apply_act_quant(inputs, local[order])
+                            quantized, scale = quant_method.apply_act_quant(inputs, local[sorted_rows])
                             torch.testing.assert_close(group.all_gather.call_args.args[0], local_max)
                             self.assertEqual(group.all_gather.call_args.kwargs, {"dim": 0})
-                            torch.testing.assert_close(quantized, reference.chunk(2, dim=-1)[rank][order])
-                            torch.testing.assert_close(scale, reference_scale[order])
+                            torch.testing.assert_close(quantized, reference.chunk(2, dim=-1)[rank][sorted_rows])
+                            torch.testing.assert_close(scale, reference_scale[sorted_rows])
                             self.assertTrue(quantized.is_contiguous())
 
     def test_shared_scale_skips_collective_outside_supported_layout_or_when_empty(self):
