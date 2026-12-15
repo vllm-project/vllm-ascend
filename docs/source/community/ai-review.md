@@ -48,22 +48,26 @@ one guard can share a reviewer. Independent questions can go to different
 reviewers even when the round contains only replies. A single group goes
 directly to a reviewer. Multiple groups go to native reviewers, with up to
 five active by default and the remaining groups dispatched as slots open.
-The reporter reconciles the reviewers' evidence and assigns final severities. The review reads source, tests and
+The reporter reconciles the review agents' evidence and assigns final severities. The review reads source, tests and
 workflow files statically. It does not run tests or wait for CI results.
 
 ### Documentation changes
 
 When the current PR diff changes either root README (`README.md` or `README.zh.md`), Markdown in `docs/`, `vllm_ascend/ops/triton/docs/`, or `vllm_ascend/ops/tilelang/docs/`, or Chinese translations in `docs/source/locale/zh_CN/LC_MESSAGES/`, the agent reviews the documentation against internal standards and reports documentation findings alongside code findings in the same round.
 
-If you withdraw a documentation change, reply with the reason in the finding discussion. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the issue persists, the finding stays open.
+If you withdraw a documentation change, reply with the reason in the finding discussion. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the problem persists, the finding stays open.
 
 ### Multi-round interaction and termination
 
 The first summary appears after inference and before the first review threads.
 The bot posts each round's new findings together in a single review. Later
 rounds update the same summary. Open findings are visible immediately.
-Resolved findings, waivers and round history are available in expandable
-tables. During a run or after a failure, the board shows a status message
+Resolved findings, waivers and round history normally appear in expandable
+tables. Long summaries switch to a compact view with open blockers first.
+The review threads retain the details. Keep the bot's comments intact so
+the next round can restore its history. If a required comment is missing,
+an allowlisted operator can start over with `/ai-review-restart`.
+During a run or after a failure, the board shows a status message
 and retains the last published review. The Actions artifact contains stage
 outputs. **Review passed** means no `MUST-FIX` remains open.
 
@@ -74,9 +78,19 @@ outputs. **Review passed** means no `MUST-FIX` remains open.
 | PR author or allowlisted operator comments `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive one or all open finding IDs (reason required), resolve their threads and update the summary and gate without running AI. |
 | Allowlisted operator comments `/ai-review-restart [focus note]` | Ignore prior state, run a fresh full review from Round 1 and publish a new summary comment. |
 | Allowlisted operator comments `/ai-review-clean` | Remove all AI review comments and threads on this PR and clear `ai-review-passed`. |
-| Someone removes `ai-review` | Remove `ai-review-passed` and reset commit status. |
+| Someone removes `ai-review` | Remove `ai-review-passed` and preserve the existing commit status and history. |
 | No `MUST-FIX` remains open | Apply `ai-review-passed` and set commit status to `success`. |
 | Round quota exhausted (15 rounds) | An allowlisted reviewer can remove and reapply `ai-review` to reset the quota without running AI or losing existing findings. |
+
+A plain `/ai-review` skips inference and preserves the quota when the source revisions and PR text are unchanged and there are no pending replies. Add a focus note to request another check.
+
+To waive several open findings with different reasons, put the command on its own line. The bot validates all IDs and reasons before posting any replies.
+
+```text
+/ai-review-waive
+F001 The caller already checks this condition.
+F004 This version is outside the supported range.
+```
 
 Waived IDs stay archived in the PR summary after a push. Before reporting a new problem, the agent consults the waiver list to avoid repeating a behavior and impact the reviewer already accepted. A distinct defect or an impact outside the waiver can receive a new ID, even on the same line.
 
@@ -105,6 +119,7 @@ The review rules live in `.github/agent-review/` and follow the project's owners
 ```text
 .github/agent-review/
 ├── prompts/               # shared rules and four role contracts
+├── context/architecture.md # module map and inheritance contracts
 ├── L0/general.md          # general defect and evidence criteria
 ├── allowlist.txt          # operators who can start reviews and use bot commands
 ├── domains.yaml           # coarse path-glob → domain registry (maintainers)
@@ -126,6 +141,6 @@ During the gray release, maintainer feedback on the agent's inline comments (agr
 |---|---|
 | `.github/workflows/ai_review.yml` | trigger orchestration (label / comment / push), gates, agent job on the self-hosted CPU pool |
 | `.github/workflows/scripts/ai_review.py` | authorization, source collection, agent stages, publication and artifact files |
-| `.github/workflows/dockerfiles/Dockerfile.ai-review` | preinstalled agent image (Node + dsh CLI) |
+| `.github/workflows/dockerfiles/Dockerfile.ai-review` | preinstalled agent image (Node + dsh CLI + uv/Serena/Pyright) |
 | `.github/workflows/_schedule_ai_review_image_build.yaml` | image build workflow (Dockerfile changes or manual dispatch) |
 | `.github/agent-review/` | instructions, knowledge base, allowlist, domain registry |

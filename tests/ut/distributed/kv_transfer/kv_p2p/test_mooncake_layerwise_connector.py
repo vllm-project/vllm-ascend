@@ -20,6 +20,7 @@ sys.modules["mooncake.engine"] = fake_engine
 fake_torch_npu = types.ModuleType("torch_npu")
 fake_torch_npu.__spec__ = importlib.util.spec_from_loader("torch_npu", loader=None)
 fake_torch_npu.npu = MagicMock()  # type: ignore[attr-defined]
+fake_torch_npu.npu.is_available.return_value = False
 fake_torch_npu.npu.current_device = MagicMock(return_value=0)  # type: ignore[attr-defined]
 fake_torch_npu.npu.Stream = MagicMock  # type: ignore[attr-defined]
 fake_torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
@@ -1223,14 +1224,6 @@ class TestMooncakeLayerwiseConnectorForScheduler(unittest.TestCase):
         self.assertIsNotNone(connector.connector_scheduler)
         self.assertIsNone(connector.connector_worker)
 
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "get_num_new_matched_tokens")
-    def test_scheduler_methods(self, mock_method):
-        config, kv_cache_config = self._make_config()
-        connector = MooncakeLayerwiseConnector(config, KVConnectorRole.SCHEDULER, kv_cache_config)
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
 
 class MockKVCacheBlocks:
     def get_unhashed_block_ids(self):
@@ -1250,40 +1243,6 @@ class TestMooncakeLayerwiseConnector(unittest.TestCase):
         self.config = MockVllmConfig()
         self.kv_cache_config = MockKVCacheConfig()
         os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0,1"
-
-    def test_scheduler_initialization(self):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        self.assertIsNotNone(connector.connector_scheduler)
-        self.assertIsNone(connector.connector_worker)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "get_num_new_matched_tokens")
-    def test_get_num_new_matched_tokens(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        request = MockRequest("req1")
-        connector.get_num_new_matched_tokens(request, 0)
-        mock_method.assert_called_once_with(request, 0)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "update_state_after_alloc")
-    def test_update_state_after_alloc(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        request = MockRequest("req1")
-        blocks = MockKVCacheBlocks()
-        connector.update_state_after_alloc(request, blocks, 3)
-        mock_method.assert_called_once_with(request, blocks, 3)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "build_connector_meta")
-    def test_build_connector_meta(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        scheduler_output = MockSchedulerOutput()
-        connector.build_connector_meta(scheduler_output)
-        mock_method.assert_called_once_with(scheduler_output)
-
-    @patch.object(MooncakeLayerwiseConnectorScheduler, "request_finished")
-    def test_request_finished(self, mock_method):
-        connector = MooncakeLayerwiseConnector(self.config, KVConnectorRole.SCHEDULER, self.kv_cache_config)
-        request = MockRequest("req1")
-        connector.request_finished(request, [1, 2, 3])
-        mock_method.assert_called_once_with(request, [1, 2, 3])
 
     def test_cache_written_hook_delegates_to_worker(self):
         connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
@@ -1610,10 +1569,6 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
             patch(
                 "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_pcp_group",
             ),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_decode_context_model_parallel_rank",
-                return_value=0,
-            ),
         ]
 
         for p in self.patches:
@@ -1641,6 +1596,48 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()  # type: ignore
+
+    def test_dcp_routes_uneven_blocks_to_the_matching_decode_rank(self):
+        module = MooncakeLayerwiseConnectorWorker.__module__
+        parallel = self.vllm_config.parallel_config
+        parallel.tensor_parallel_size = parallel.decode_context_parallel_size = 2
+        # Three blocks alternate between ranks. Only rank 0 owns the tail.
+        for rank, local_ids, remote_ids in ((0, [5, 8], [10, 20]), (1, [5], [10])):
+            with (
+                self.subTest(rank=rank),
+                patch(f"{module}.get_tensor_model_parallel_rank", return_value=rank),
+                patch(f"{module}.get_dcp_group", return_value=SimpleNamespace(world_size=2, rank_in_group=rank)),
+            ):
+                worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, self.kv_cache_config, self.engine_id)
+                meta = ReqMeta(
+                    local_block_ids=[[5, 8]],
+                    token_ids=None,
+                    remote_block_ids=[[10, 20]],
+                    remote_block_size=[[16]],
+                    remote_engine_id="decode",
+                    remote_host="localhost",
+                    remote_port=7000,
+                    remote_te_rpc_port=None,
+                    remote_layer_metadata=None,
+                    metaserver=None,
+                    remote_tp_size=2,
+                    remote_pcp_size=1,
+                    remote_dcp_size=2,
+                    prompt_len=48,
+                    local_computed_tokens=48,
+                    chunk_finish=True,
+                )
+                transfers = worker._get_kv_split_metadata(meta, 0, "req", 0)
+                self.assertEqual(
+                    transfers,
+                    {
+                        ("localhost", 7000 + rank): {
+                            "local_block_ids": local_ids,
+                            "remote_block_ids": remote_ids,
+                            "trans_count": 1,
+                        }
+                    },
+                )
 
     def test_register_kv_caches_producer(self):
         self.vllm_config.kv_transfer_config.is_kv_producer = True

@@ -56,6 +56,7 @@ def descriptor(layer_name="model.layers.0.attn"):
         cp_kv_cache_interleave_size=4,
         num_blocks=100,
         layer_names=[layer_name],
+        layer_dcp_sizes=[1],
         layer_block_sizes=[4],
         group_indices=[0],
         kv_caches_base_addr=[[1000]],
@@ -84,6 +85,7 @@ def remote_metadata(pcp_size=1, tp_size=1, heads=2, *, layer_name="model.layers.
                 cp_kv_cache_interleave_size=4,
                 num_blocks=100,
                 layer_names=[layer_name],
+                layer_dcp_sizes=[1],
                 layer_block_sizes=[4],
                 group_indices=[0],
                 block_strides=[[heads * 16]],
@@ -207,6 +209,7 @@ def worker(monkeypatch, request):
             self.transfer_metadata = replace(
                 self.transfer_metadata,
                 layer_names=names,
+                layer_dcp_sizes=[1] * len(names),
                 layer_block_sizes=[4, 4, 4],
                 group_indices=[0, 1, 0],
                 kv_caches_base_addr=[[1000], [2000], [3000]],
@@ -1019,6 +1022,7 @@ def multi_cache_remote(worker):
     remote.metadata_by_pp_rank[0] = replace(
         pp,
         layer_names=worker.transfer_metadata.layer_names,
+        layer_dcp_sizes=[1] * len(worker.transfer_metadata.layer_names),
         layer_block_sizes=[4, 4, 4],
         group_indices=[1, 0, 1],
         block_strides=[[32], [32], [32]],
@@ -2052,6 +2056,7 @@ def test_push_block_mapping_tracks_layer_progress_and_metadata(worker, monkeypat
     # Effective D sharding is per layer, even within the same destination.
     dest.metadata_future = Future()
     dest.metadata_future.set_result(replace(remote, dcp_size=2))
+    pp.layer_dcp_sizes[0] = 2
     pp.dcp_sharded[2] = False
     sharded = worker._build_layer_transfer_request("d-request", state, dest, names[0])[0]
     unsharded = worker._build_layer_transfer_request("d-request", state, dest, names[2])[0]

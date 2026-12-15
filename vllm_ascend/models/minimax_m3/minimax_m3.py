@@ -132,12 +132,14 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _get_minimax_m3_dense_backend,
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
+    _validate_indexer_cp_config,
+    get_indexer_cp_size,
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import (
     insert_mxfp4_index_cache,
     pack_mxfp4_query_and_insert_cache,
 )
-from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
+from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quantize_index_int8
 from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
@@ -284,7 +286,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         assert self.total_idx_heads == self.total_num_kv_heads, (
             "MiniMax M3 sparse attention requires sparse_num_index_heads == num_key_value_heads"
         )
-        self.num_idx_heads = self.num_kv_heads
+        vllm_config = get_current_vllm_config()
+        replicate_index_query = get_indexer_cp_size(vllm_config) > 1
+        self.num_idx_heads = self.total_idx_heads if replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
         self._use_fused_qkv_indexer = _use_fused_qkv_indexer(quant_config, prefix)
         _register_m3_sparse_packed_modules(quant_config, self._use_fused_qkv_indexer)
@@ -300,6 +304,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
+                replicate_index_query=replicate_index_query,
             )
             self.indexer_proj = None
         else:
@@ -319,6 +324,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.indexer_proj",
+                replicate_index_query=replicate_index_query,
             )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -343,7 +349,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
 
-        vllm_config = get_current_vllm_config()
         self.layer_name = f"{prefix}.attn"
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_layer_kv_cache_dtypes(
             cache_config,
@@ -416,7 +421,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             scale_slots.reshape(-1, 1),
             scale.reshape(-1, 1),
         )
-        value_int8 = (value / self.int8_v_scale.to(value.dtype)).round().clamp(-127, 127).to(torch.int8)
+        # Divide in FP32 (bf16/fp32 promotion): the operator restores with the
+        # same unrounded FP32 table, so the division must see it unrounded —
+        # a bf16 downcast would bias dequantized V once calibrated scales
+        # dock, and the fused kernel divides in FP32 too.
+        value_int8 = (value / self.int8_v_scale).round().clamp(-127, 127).to(torch.int8)
         return key_int8.view_as(key), value_int8
 
     def get_attn_backend(self) -> type[AscendMiniMaxM3SparseBackend]:
@@ -431,9 +440,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        block_size = vllm_config.cache_config.block_size
+        indexer_cp = get_indexer_cp_size(vllm_config)
+        if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            # Match Index K's logical span in the native unified cache.
+            block_size *= indexer_cp
         spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else FullAttentionSpec
         return spec_cls(
-            block_size=vllm_config.cache_config.block_size,
+            block_size=block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             head_size_v=self.head_dim,
@@ -566,7 +580,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return (
             HAS_TRITON
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
-            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and (
@@ -603,8 +617,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         metadata = get_forward_context().attn_metadata
         main_meta = metadata[self.layer_name]
         index_meta = metadata[self.indexer.index_cache.prefix]
-        key_cache, value_cache = self.kv_cache
-        index_cache = self.indexer.index_cache.kv_cache
+        key_cache, value_cache = self.kv_cache[:2]
+        index_pair = self.indexer.index_cache.kv_cache
+        index_cache = index_pair[0] if isinstance(index_pair, (tuple, list)) else index_pair
+        # INT8 C8 caches: quantize K/V/index K in-kernel and write the FP32
+        # ledgers in the same launch, replacing the separate dynamic-quant +
+        # scatter chain of _insert_kv.
+        kv_int8 = key_cache.dtype == torch.int8
+        index_int8 = index_cache.dtype == torch.int8
         index_key = None
         index_query_out = None
         index_qk_out = None
@@ -616,8 +636,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             index_query_out = index_qk_out[:query_rows].view(qkv.shape[0], self.num_idx_heads * self.idx_head_dim)
             index_key = index_qk_out[query_rows:]
             fused_index_cache = None
-        elif isinstance(index_cache, (tuple, list)):
-            fused_index_cache = index_cache[0]
         else:
             fused_index_cache = index_cache
         wait_for_kv_layer_from_connector(self.layer_name)
@@ -644,13 +662,21 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # backends retain their existing BF16 query contract.
             query_fp8=key_cache.dtype == torch.float8_e4m3fn
             and (main_meta.num_prefills == 0 or getattr(self.impl, "use_union_attention", False)),
+            # _index_key_scale raises a clear error on a bare int8 tensor
+            # (which has no scale companion) instead of failing the kernel
+            # wrapper's paired-mode assertion downstream.
+            index_scale=_index_key_scale(index_pair) if index_int8 else None,
+            # the packed scale lane view from get_packed_cache_layout keeps a
+            # trailing singleton dim; the kernel asserts a strict 3D scale
+            k_scale=self.kv_cache[2].squeeze(-1) if kv_int8 else None,
+            v_scale=self.int8_v_scale if kv_int8 else None,
             index_key_out=index_key,
             index_query_out=index_query_out,
         )
         with attention_transfer_window():
             if index_qk_out is not None:
                 packed_query = pack_mxfp4_query_and_insert_cache(
-                    index_cache,
+                    index_pair,
                     index_qk_out,
                     self.num_idx_heads,
                     index_meta.slot_mapping[: index_meta.num_actual_tokens],
@@ -1693,6 +1719,7 @@ class MiniMaxM3SparseForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        _validate_indexer_cp_config(vllm_config)
         self.model = MiniMaxM3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         config = self.model.config
         quant_config = vllm_config.quant_config

@@ -448,7 +448,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 or (
                     pcp_manager is not None
                     and model_uses_kpool_indexer(self.vllm_config.model_config)
-                    and pcp_manager.is_decode_sharded
+                    and pcp_manager.shard_decode_requests
                 )
             ):
                 # Recurrent state uses global request order; SFA keeps local queries.
@@ -659,7 +659,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             seq_lens_np=input_batch.seq_lens_np,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
-            model_specific_attn_metadata=model_specific_metadata,
+            model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_metadata),
             pcp_context=pcp_context,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             for_cudagraph_capture=for_capture,
