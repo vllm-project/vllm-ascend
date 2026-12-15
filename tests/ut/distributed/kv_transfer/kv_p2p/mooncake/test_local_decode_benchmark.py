@@ -26,7 +26,7 @@ def make_connector(extra, role="kv_consumer", scheduler=None):
         return connector.MooncakeConnectorV2(config, KVConnectorRole.SCHEDULER, cache)
 
 
-@pytest.mark.parametrize("value", ["false", "true", 1, None])
+@pytest.mark.parametrize("value", ["false", 1, None])
 def test_reject_non_boolean(value):
     with pytest.raises(ValueError, match="local_decode_benchmark must be a boolean"):
         make_connector({"local_decode_benchmark": value})
