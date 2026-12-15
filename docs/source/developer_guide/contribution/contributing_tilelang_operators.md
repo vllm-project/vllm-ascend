@@ -19,7 +19,7 @@ everything the PR description must state — is in the
 - [ ] PR description, stating everything required by
     [What your PR must include](operator_quality_bar.md#what-your-pr-must-include).
 - [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`. Update the [operator inventory](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/README.md) with the production caller and operator document.
-- [ ] As the operator author, add or update `vllm_ascend/ops/tilelang/docs/<operator>.md` in the same PR. Follow the [operator documentation template](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md) to describe the algorithm, interface, constraints, origin and tests.
+- [ ] Operator document: add or update `vllm_ascend/ops/tilelang/docs/<operator>.md` in the same PR, following the [operator documentation template](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md) to describe the algorithm, interface, constraints, origin, and tests.
 - [ ] Single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/`. See [Testing](#testing) for placement, collection and guards.
 - [ ] CPU tests for operator logic under `tests/ut/ops/tilelang/` and for shared warmup behavior under `tests/ut/model_executor/warmup/`, as applicable. Cover dispatch at the model or attention entry point that selects the implementation.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
@@ -37,9 +37,11 @@ applies. In addition:
 
 ### Public interface and integration
 
-Keep the algorithm, communication and fallback in the model layer or attention backend. For example, an attention backend can choose packed sparse attention and supply a logical cache view and a block table. The TileLang implementation owns its supported head counts, packed widths, strides and tiling choices. Adding support for another head count should normally change only the operator and its tests.
+Model layers and attention backends call the operator's public Python wrapper. The wrapper handles input validation, output allocation, compile-key construction and tiling. Callers must not compile a `PrimFunc` or launch the compiled kernel directly.
 
-Keep batch preparation with the component that owns the data. When removing empty requests, use the same row mapping for offsets, state indices and initial-state flags. Refresh the contents of persistent buffers for each batch.
+The caller chooses the algorithm and coordinates communication and state management. For example, an attention backend can choose packed sparse attention and supply a logical cache view and a block table. The TileLang operator owns the supported head counts, packed widths, strides and tiling choices. Adding support for a new head count should normally change only the operator and its tests.
+
+Keep batch preparation with the component that owns the data. For example, when filtering out empty requests, apply the same row mapping to offsets, state indices, and initial-state flags. Refresh batch-dependent metadata in persistent buffers before each execution.
 
 ### Operator eligibility
 
@@ -52,9 +54,11 @@ Evaluate a condition when its inputs become available. Give each rule one owner.
 | Batch preparation | Which requests are active and how are they laid out? | The metadata builder prepares facts shared across layers. The operator decides whether it supports that batch and whether to use the fast path. |
 | Launch | Are the actual views, offsets, devices, execution mode and selected specialization usable? | The public wrapper. Check the actual operands before copying, allocating temporary outputs or writing state. Use host metadata without reading device tensor values back to the CPU. |
 
-For an optional implementation, the initializer can return a callable or `None`. On a valid but unsupported batch the callable can decline before changing caller-visible state. The caller then invokes the existing implementation once with compatible inputs. Use an unambiguous status if `None` already means a successful in-place update. Invalid public inputs and unexpected compilation or execution failures must retain their diagnostics.
+Give each fallback one owner. If switching implementations changes input preparation, communication or state management, the model layer or attention backend selects the path before that work begins. When both implementations accept the same inputs and preserve the same output and state semantics, the public wrapper can call the fallback directly. Keep selection among compatible TileLang specializations inside the operator.
 
-The following pseudocode illustrates the call site after binding. The caller resolves the logical cache and any block-table override for both implementations.
+For caller-managed fallback, the initializer can return a callable or `None`. The callable can decline a valid but unsupported batch before changing caller-visible state. The caller then invokes the existing implementation exactly once. Use an explicit status if `None` already means a successful in-place update. If the wrapper has already performed the fallback, return success to the caller. Preserve diagnostics for invalid public inputs and unexpected compilation or execution failures.
+
+In this example the attention backend owns the fallback. It resolves the logical cache and any block-table override for both implementations.
 
 ```python
 if self.fast_attention is not None:
@@ -102,15 +106,20 @@ See [TileLang JIT warmup on Ascend](../Design_Documents/tilelang_jit_warmup.md) 
 
 ### Implement the JIT wrapper
 
-For a new `@tilelang.jit` operator, subclass `AscendTileLangJitKernel` from `vllm_ascend.ops.tilelang.ascend_jit_warmup`. Implement `dispatch`, `get_warmup_keys`, `warmup_inputs`, `kernel` and a `__call__` decorated with `@kernel_launcher`. Follow the [launcher examples](../Design_Documents/tilelang_jit_warmup.md#launcher-forms) for tensor arguments and kernel factories. Reuse the inherited compile and warmup methods.
+For registry warmup, subclass `AscendTileLangJitKernel` from `vllm_ascend.ops.tilelang.ascend_jit_warmup`. The worker drops TileLang registrations that do not use this base class, even if the wrapper compiles a `PrimFunc` directly. Use `tilelang.ascend.language`, `target="ascend"` and `execution_backend="tvm_ffi"`. Keep warmup free of tensor-data access, device allocations and kernel execution.
 
-Use upstream TileLang's `tilelang.ascend.language` dialect. Configure the JIT implementation with `target="ascend"` and `execution_backend="tvm_ffi"`, together with the operator's compiler options. Keep the warmup path free of tensor-data access, device allocations and kernel execution.
+- **Standard launcher.** For both eager `@tilelang.jit` functions and lazy factories that return a `PrimFunc`, implement `dispatch`, `get_warmup_keys`, `warmup_inputs`, `kernel` and a `__call__` decorated with `@kernel_launcher`. Reuse the inherited compile and warmup methods. See the [launcher examples](../Design_Documents/tilelang_jit_warmup.md#launcher-forms).
+- **Explicit compilation.** If the wrapper calls `tilelang.compile(prim_func, ...)` directly, implement `compile(key)` to prepare and retain the executable that runtime dispatch will use. See [Custom launchers and caches](../Design_Documents/tilelang_jit_warmup.md#custom-launchers-and-caches).
 
 ### Register warmup and reuse the wrapper
 
-Share a wrapper across equivalent layers on one worker device. Use separate wrappers for incompatible immutable layouts or roles. Register the selected wrapper inside an active `JitWarmupRegistry` window once the inputs to dispatch are known. For strides determined by the allocated cache, register at cache binding. Registration outside a window is a no-op.
+Share a wrapper across equivalent layers on one worker device. Use separate wrappers for incompatible immutable layouts or roles.
 
-Cover the distinct keys reachable from all graph buckets. Reuse the same wrapper and JIT object at runtime. Define what happens when the key is absent. An optional path may select a compatible fallback before launch. The Ascend launcher rejects a miss during capture.
+For `@tilelang.jit`, reuse one JIT object per implementation within the wrapper and let TileLang cache its specializations. If a key selects among different algorithms, return the existing JIT object for the selected algorithm. Document why any additional objects are needed.
+
+Register the selected wrapper inside an active `JitWarmupRegistry` window once the inputs to dispatch are known. For strides determined by the allocated cache, register at cache binding. Registration outside a window is a no-op.
+
+Verify that runtime dispatch reuses the executable prepared for each warmed key. Cover every reachable graph bucket with a warmed specialization or a compatible fallback. During capture, select the fallback before changing state. The default Ascend launcher raises an error on a cache miss.
 
 ### Integrate execution
 
@@ -144,4 +153,9 @@ For new single-card accuracy tests, use `tests/e2e/nightly/single_node/ops/tilel
 
 Before claiming scheduled coverage, check [nightly test selection](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/nightly_config.yaml) and the test's skip guards. A job selecting `singlecard_ops/` does not collect tests in its sibling `tilelang/` directory. Report which tests actually ran.
 
-Check that a statically unsupported layer registers no keys. Exercise an accepted call, a declined batch and a missing specialization. Verify which implementation ran, that fallback ran at most once and that the declined path left inputs and state intact. Check padding and untouched state slots as well as valid outputs. During graph replay, vary input data and metadata, verify which backend ran and check that no new compilation occurred. Report cold compilation, persistent-cache loading and steady execution separately.
+In addition, verify the following behaviors:
+
+- **Registration and dispatch**: A statically unsupported layer registers no keys. Exercise an accepted call, a declined batch, and a missing specialization. Use call counts or a trace to verify which implementation ran. When fallback is expected, check that it ran exactly once. See the [CopyKernel example](../Design_Documents/tilelang_jit_warmup.md#example-copykernel).
+- **State and boundary integrity**: A declined path leaves inputs and state intact. Verify valid outputs and padding against the operator contract. Confirm that state slots outside the write range remain unchanged.
+- **Graph replay**: Vary input data and metadata across replays, confirming which backend ran and that no new compilation occurred.
+- **Performance reporting**: Report cold compilation, persistent-cache loading, and steady execution separately.

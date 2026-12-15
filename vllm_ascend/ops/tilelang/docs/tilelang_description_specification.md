@@ -30,12 +30,13 @@
 ## Constraints
 
 - Shape, dtype, stride, alignment, and value-range constraints of each input and output parameter
-- On-chip buffer/UB limits, persistent workspace requirements, graph-mode (`ACL Graph`) and `torch.compile` support
-- Which conditions are checked at initialization, cache binding, batch preparation and launch
-- Which thresholds select among valid implementations and the workloads that justify them
-- When keys are registered and which device and layouts share a wrapper
-- Compile-key fields, dynamic arguments, reachable variants and the source of compiled executables
-- Fallback for valid unsupported inputs, how a declined call preserves state, and behavior on disabled warmup or cache misses inside and outside capture
+- On-chip buffer/UB limits, persistent workspace requirements, graph-mode (`ACL Graph`), and `torch.compile` support
+- Eligibility conditions checked at initialization, cache binding, batch preparation, and launch
+- Performance thresholds that select among valid implementations and the workloads justifying them
+- Warmup registration timing and wrapper-sharing scope across devices and layouts
+- Implementation selection, JIT object lifetime, and specializations shared by each object
+- Compile-key fields, dynamic arguments, reachable variants, and the source of compiled executables
+- Fallback ownership for valid but unsupported inputs, state preservation on a declined call, and behavior when warmup is disabled or a cache miss occurs inside or outside capture
 
 ## Origin and Differences
 
@@ -53,7 +54,7 @@
 > - Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture.
 > - For inference scenarios, use the actual shapes and parameter combinations adopted by target models rather than arbitrarily constructed ones.
 > - Specify the reference implementation and apply the [reference accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). Check copied data, indices and untouched state exactly.
-> - For an optional implementation, identify a case that runs the kernel and one that takes the fallback. Show how the test distinguishes the two paths.
+> - For an optional implementation, show one kernel hit and one fallback. Link a test assertion or trace that distinguishes the two paths and checks that the fallback runs only once when selected.
 > - For stateful updates, check the next call using the state written by the first call. Resetting the state between calls only tests independent executions.
 
 ```bash
