@@ -38,6 +38,7 @@ def _make_wrapper(
     wrapper.is_prefill = is_prefill
     wrapper.no_lora = no_lora
     wrapper.ascend_device_type = device_type
+    wrapper._use_native_lora_ops = True
     wrapper._in_graph_mode = Mock(return_value=capturing)
     wrapper.bgmv_shrink = Mock()
     wrapper.bgmv_expand = Mock()
@@ -146,6 +147,27 @@ def test_lora_linear_falls_back_to_matmul_when_rank_exceeds_slice() -> None:
 
     wrapper._lora_linear_kernel.assert_not_called()
     wrapper._lora_linear_matmul.assert_called_once()
+
+
+def test_native_narrow_expand_computes_lora_delta() -> None:
+    wrapper = _make_wrapper()
+    wrapper._token_lora_indices = torch.tensor([0, -1, 1])
+    rank, width, offset = 8, 4, 4
+    inputs = torch.arange(3 * rank, dtype=torch.float32).reshape(3, rank) / 8
+    weights = torch.arange(2 * width * rank, dtype=torch.bfloat16).reshape(2, 1, width, rank) / 16
+    output = torch.arange(3 * 12, dtype=torch.bfloat16).reshape(3, 12)
+    expected = output.clone()
+    # Independent per-token reference; the middle row has no adapter.
+    for row, slot in enumerate((0, -1, 1)):
+        if slot >= 0:
+            delta = inputs[row].double() @ weights[slot, 0].double().T
+            expected[row, offset : offset + width] = expected[row, offset : offset + width].double() + delta
+
+    wrapper._apply_expand(output, inputs, weights, offset, width, add_inputs=True)
+
+    wrapper.bgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 def test_prefill_calls_sgmv_when_lora_active() -> None:
