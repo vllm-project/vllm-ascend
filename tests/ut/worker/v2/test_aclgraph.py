@@ -12,7 +12,6 @@ from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend import ascend_forward_context as afc
-from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation import breakable_aclgraph
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.quantization.quant_type import QuantType
@@ -225,19 +224,6 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         desc = manager.dispatch(reqs, tokens, uniform_token_count=query_len, num_active_loras=0)
         assert desc.cg_mode == (CUDAGraphMode.FULL if tokens in full_tokens else CUDAGraphMode.NONE)
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
-
-
-def test_run_fullgraph_cann_flash_attn_replays_without_host_metadata():
-    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.is_draft_model_prefill = False
-    manager.speculator = SimpleNamespace(
-        attn_backend=AscendFlashAttentionBackend, build_draft_attn_metadatas=MagicMock()
-    )
-    desc = SimpleNamespace(num_tokens=8, num_reqs=2)
-    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value="result") as replay:
-        assert manager.run_fullgraph(desc) == "result"
-    replay.assert_called_once_with(desc)
-    manager.speculator.build_draft_attn_metadatas.assert_not_called()
 
 
 @pytest.mark.parametrize("warmup", [False, True])

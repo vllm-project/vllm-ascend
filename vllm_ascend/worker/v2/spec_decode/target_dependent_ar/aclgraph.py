@@ -24,7 +24,6 @@ from vllm_ascend.ascend_forward_context import (
     get_mrv2_draft_routing_config,
     select_draft_moe_comm_routes,
 )
-from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.utils import is_drafter_moe_model
 from vllm_ascend.worker.v2.aclgraph_utils import (
@@ -195,11 +194,6 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
-        attn_backend = self.speculator.attn_backend
-        if attn_backend is AscendFlashAttentionBackend:
-            # The draft graph prepares lengths and the FlashAttn plan on device.
-            return super().run_fullgraph(desc)
-
         assert self.update_stream is not None
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
