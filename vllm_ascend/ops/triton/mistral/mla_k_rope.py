@@ -24,7 +24,7 @@ def _slice_k_rope(kv, cos, sin, output, COS_STRIDE: tl.constexpr, SIN_STRIDE: tl
     tl.store(row + 32 + pair, _round_bf16(odd * c + even * s))
 
 
-def try_slice_k_rope(kv, cos, sin):
+def try_slice_k_rope(kv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor | None:
     """Rotate a [T, 1, 1, 576] KV view using the worker's RoPE tables."""
     tokens = kv.shape[0]
     if (

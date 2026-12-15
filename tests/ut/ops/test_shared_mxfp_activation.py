@@ -239,6 +239,46 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.assertEqual(self.run_mlp(), 7)
         self.fused.assert_not_called()
 
+    def test_mixed_shared_quantization_selects_its_own_path(self):
+        scheme = self.executor.layer.down_proj.quant_method.quant_method
+        scheme.quant_type = self.quant.W8A8MXFP
+        self.executor.layer.gate_up_proj.quant_method = SimpleNamespace(quant_method=scheme)
+        self.executor.quant_type = self.quant.W4A8MXFP
+        self.executor.swiglu_limit = 10.0
+        self.assertIs(self.executor._select_mlp_path(), self.paths.W8A8_MXFP_LINEAR)
+        self.assertEqual(self.run_mlp(), 7)
+        self.fused.assert_not_called()
+        self.executor.apply_activation.assert_called_once_with(self.gate_up)
+        self.executor.layer.down_proj.assert_called_once_with("original_activation")
+        self.assertIs(self.executor.quant_type, self.quant.W4A8MXFP)
+
+    def test_opted_in_block_fp8_keeps_shared_activation_fusion(self):
+        self.executor.quant_type = self.quant.W8A8FP
+        self.executor.enable_block_fp8_swiglu_mx = True
+        down = self.executor.layer.down_proj
+        block = self.block_scheme_cls()
+        block.use_mxfp8 = True
+        block.mxfp8_method = down.quant_method.quant_method
+        down.quant_method.quant_method = block
+
+        self.gate_up.shape = (8, self.gate_up.shape[1])
+        self.assertIs(self.executor._select_mlp_path(), self.paths.W8A8_MXFP_LINEAR)
+        self.assertTrue(self.executor._can_fuse_w8a8_mxfp_activation(self.gate_up))
+
+        self.executor.enable_block_fp8_swiglu_mx = False
+        self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
+        self.assertFalse(self.executor._can_fuse_w8a8_mxfp_activation(self.gate_up))
+
+    def test_mixed_gate_up_and_down_schemes_keep_linear_wrappers(self):
+        scheme = self.executor.layer.down_proj.quant_method.quant_method
+        scheme.quant_type = self.quant.W8A8MXFP
+        self.executor.layer.gate_up_proj.quant_method = SimpleNamespace(
+            quant_method=SimpleNamespace(quant_type=self.quant.W4A8MXFP)
+        )
+        self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
+        self.assertEqual(self.run_mlp(), 7)
+        self.fused.assert_not_called()
+
     def test_other_fused_paths_keep_their_finishers(self):
         self.executor._run_a8_int_mlp = Mock(return_value="int_output")
         self.executor._run_a8_mxfp_mlp = Mock(return_value="mxfp_output")

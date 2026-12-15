@@ -302,6 +302,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # Keep the upstream length bound and leave the attention state unset.
             seq_lens_cpu = None
             attn_state = None
+        transform_model_metadata = getattr(getattr(self, "model_state", None), "with_idle_dp_attn_metadata", None)
         with (
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -310,6 +311,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 seq_lens_cpu=seq_lens_cpu,
                 attn_state=attn_state,
                 parallel_config=self.attn_vllm_config.parallel_config,
+                transform_model_metadata=transform_model_metadata,
             ),
         ):
             attn_metadata = super()._build_attn_metadata(

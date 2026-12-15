@@ -82,6 +82,7 @@ _HIF8_C8_LAYER_QUANT_TYPE = "QK_HIF8_PER_TENSOR"
 # is the generic "int8"; the scheme is weight-driven.
 _QFA_INT8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8"
 _QFA_INT8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
+_QSA_INT8_C8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
 
 
 def _map_modelslim_moe_weight_name(weight_name: str) -> str:
@@ -1374,6 +1375,16 @@ class AscendModelSlimConfig(QuantizationConfig):
         if self.hif8_quant_layers and self.enable_fa_quant:
             logger.info_once(
                 "[quantization] fa_quant_type=%s is declared alongside HIF8 layer recipes; ignoring FAKQuant.",
+                fa_quant_type,
+            )
+            self.enable_fa_quant = False
+        if self.enable_fa_quant and any(
+            key.endswith(".self_attn.quant_type") and value == _QSA_INT8_C8_LAYER_QUANT_TYPE
+            for key, value in self.quant_description.items()
+        ):
+            logger.info_once(
+                "[quantization] fa_quant_type=%s is declared alongside QSA INT8 C8 recipes; "
+                "ignoring legacy MLA FAKQuant.",
                 fa_quant_type,
             )
             self.enable_fa_quant = False

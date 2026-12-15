@@ -32,7 +32,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
-def test_int8_recipe_is_recognized_but_rejected_before_allocation():
+def test_int8_recipe_is_recognized():
     prefix = "model.layers.0.self_attn"
     quant = SimpleNamespace(
         quant_description={
@@ -40,16 +40,13 @@ def test_int8_recipe_is_recognized_but_rejected_before_allocation():
             f"{prefix}.indexer.quant_type": "QK_INT8_DYNAMIC",
         }
     )
-    config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]))
     fmt = resolve_qsa_kv_cache_format(quant, prefix, effective_cache_dtype="auto")
     indexer = resolve_qsa_indexer_format(quant, prefix, main_format=fmt)
     assert fmt is QSAKVCacheFormat.INT8_C8
     assert indexer is QSAIndexerFormat.INT8_DYNAMIC
-    with pytest.raises(NotImplementedError, match="A2/A3 INT8"):
-        qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
 
 
-def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
+def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1, compress_ratio=4):
     prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
     quant = SimpleNamespace(
         quant_description={
@@ -62,13 +59,14 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
             cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if cache_dtype == "mxfp8" else []
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=dcp_size, decode_context_parallel_size=dcp_size),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
     )
 
     def init_indexer(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.index_head_dim = 128
+        self.compress_ratio = compress_ratio
         self.raw_key_cache = SimpleNamespace()
         self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
 
@@ -87,6 +85,13 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
     monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
     layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
     return layer, config
+
+
+def test_dcp_rejects_mxfp8_and_mismatched_compression_ratio(monkeypatch):
+    with pytest.raises(NotImplementedError, match="separate MXFP8 K/V scale caches"):
+        _make_qsa(monkeypatch, dcp_size=4)
+    with pytest.raises(ValueError, match="compression ratio 4"):
+        _make_qsa(monkeypatch, cache_dtype="auto", dcp_size=4, compress_ratio=8)
 
 
 def test_bf16_qsa_cache_planning(monkeypatch):
@@ -274,10 +279,8 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
     layer, config = _make_qsa(monkeypatch)
     builder.kv_cache_spec = layer.get_kv_cache_spec(config)
-    builder.vllm_config = SimpleNamespace(
-        attention_config=config.attention_config,
-        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
-    )
+    config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
+    builder.vllm_config = config
     monkeypatch.setattr(
         qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
         "build",

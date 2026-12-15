@@ -140,7 +140,7 @@ from .engram import (
     engram_enabled,
 )
 from .engram.common import load_engram_rotation_block
-from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup
+from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup, should_use_deep_ep_host_offload
 from .engram.embedding import (
     AscendParallelEngramEmbedding,
     EngramSharedLoadError,
@@ -162,6 +162,8 @@ from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
 if TYPE_CHECKING:
+    from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
+
     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
 
 if TYPE_CHECKING or not vllm_version_is("0.34.0"):
@@ -686,7 +688,8 @@ class DeepseekV41SharedAttentionState:
         self.topk_lengths = topk_lengths
         self.flashmla_prefill_epoch = object()
         self.flashmla_prefill_last_group: tuple | None = None
-        self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
+        self.flashmla_prefill_plans: dict[tuple, PrefillPlan] = {}
+        self.flashmla_prefill_positions: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         self.flashmla_decode_long_slots: dict[tuple, torch.Tensor] = {}
 
     def begin_flashmla_forward(self) -> None:
@@ -695,8 +698,8 @@ class DeepseekV41SharedAttentionState:
 
     def reset(self):
         self.flashmla_prefill_last_group = None
-        for segments in self.flashmla_prefill_segments:
-            segments.clear()
+        self.flashmla_prefill_plans.clear()
+        self.flashmla_prefill_positions.clear()
         self.flashmla_decode_long_slots.clear()
         # Source layers overwrite the active rows before any consumer reads
         # them. Keeping the storage intact avoids replay depending on Python
@@ -923,6 +926,7 @@ class DeepseekV41SWAAttention(nn.Module):
         *,
         use_yarn=False,
         use_flashmla=False,
+        register_inner_attention=True,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -993,6 +997,7 @@ class DeepseekV41SWAAttention(nn.Module):
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
+            register_inner_attention=register_inner_attention,
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
@@ -1043,6 +1048,8 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
             use_flashmla=use_flashmla,
+            # Producer DCP uses the nested DSA impl for projections; v41_attn executes attention.
+            register_inner_attention=vllm_config.parallel_config.decode_context_parallel_size == 1,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role
@@ -1630,6 +1637,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         torch.device("npu", torch.npu.current_device()),
                     )
                     self.engram_dp_shared_memory = True
+                deep_ep_offload = should_use_deep_ep_host_offload(
+                    vllm_config,
+                    cpu_offload=cpu_offload,
+                    dp_shared_memory=self.engram_dp_shared_memory,
+                    storage_dtypes=tuple(storage_dtypes.values()),
+                    has_shared_pool=shared_config is not None or offload_config is not None,
+                )
                 for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
                     if layer_id not in self.local_engram_layer_ids:
                         continue
@@ -1644,6 +1658,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             checkpoint_layer_id=layer_id,
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
+                            deep_ep_offload=deep_ep_offload,
                             dp_shared_memory=self.engram_dp_shared_memory,
                             # Mapped storage requires an explicit pool backend.
                             local_vmm=False,
@@ -1719,12 +1734,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def validate_weight_reload(self) -> None:
         if self._engram_edp_buffer is not None:
-            raise RuntimeError(
-                "Cross-DP HBM Engram does not support weight reload; restart the model to load new weights"
-            )
+            raise RuntimeError("Cross-DP Engram does not support weight reload; restart the model to load new weights")
 
     def process_weights_after_loading(self) -> None:
-        """Publish row-sharded Engram tables into the EDP HBM buffer."""
+        """Publish row-sharded Engram tables into the DeepEP buffer."""
         if self._engram_edp_buffer is not None or not self.has_engram:
             return
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)

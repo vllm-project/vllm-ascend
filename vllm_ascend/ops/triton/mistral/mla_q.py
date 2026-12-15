@@ -54,7 +54,14 @@ def _ssmax_split_rope(
     tl.store(pe + row * 64 + 32 + pair, _round_bf16(rotated_odd * scale))
 
 
-def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
+def try_ssmax_split_rope(
+    query: torch.Tensor,
+    log_positions: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fuse an A5 MLA query with 64 NoPE and 64 RoPE lanes, or fall back."""
     tokens, heads, _ = query.shape
     if (
@@ -65,12 +72,10 @@ def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
         or not all(
             x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16) for x in (log_positions, weight, bias)
         )
+        or cos is None
+        or sin is None
         or not all(
-            x is not None
-            and x.shape[0] == tokens
-            and x.shape[-1] == 64
-            and x.stride(-1) == 1
-            and x.dtype == query.dtype
+            x.shape[0] == tokens and x.shape[-1] == 64 and x.stride(-1) == 1 and x.dtype == query.dtype
             for x in (cos, sin)
         )
     ):

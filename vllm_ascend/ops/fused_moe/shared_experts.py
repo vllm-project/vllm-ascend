@@ -278,8 +278,8 @@ class AscendSharedExperts:
         # token accumulator with no cross-rank reduction, so fusion is only
         # correct when every rank holds the full shared weights. That holds
         # when the physical TP group is trivial (weights are inherently full)
-        # or when enable_shared_expert_dp replicates them; sharded layouts —
-        # plain TP, or SP without SEDP — rely on split/gather reductions that
+        # or when enable_shared_expert_dp replicates them; sharded layouts â€”
+        # plain TP, or SP without SEDP â€” rely on split/gather reductions that
         # the fused operator does not reproduce. Fall back to the separate
         # shared-expert forward.
         if self.moe_config.tp_group.world_size > 1 and not self.weights_replicated:
@@ -318,7 +318,7 @@ class AscendSharedExperts:
 
         Mirrors :func:`select_mega_moe_activation_kwargs`: whatever kwargs this
         builds are the ones actually bound into the CANN MegaMoe call, so this
-        — not the raw ``FusedMoEConfig.activation`` tag — is the function the
+        â€” not the raw ``FusedMoEConfig.activation`` tag â€” is the function the
         shared experts must equal. ``None`` marks an activation the operator
         cannot represent (GELU variants, swiglustep, ...), which always keeps
         the separate shared-expert forward.
@@ -594,7 +594,7 @@ class AscendSharedExperts:
             return
         if packed_fp4:
             # Mirror the routed-expert weight rebuild: gate/up (w1) is cast to
-            # FRACTAL_NZ directly, down (w2) goes through the packed-FP4 →
+            # FRACTAL_NZ directly, down (w2) goes through the packed-FP4 â†’
             # fp8-carrier FRACTAL_NZ_C0_32 conversion.
             if slot == "w1":
                 weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
@@ -1265,9 +1265,8 @@ class AscendSharedExperts:
         return scheme.mxfp8_method if type(scheme) is AscendFp8BlockLinearMethod and scheme.use_mxfp8 else None
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if has_lora(self.lora_context) or (
-            self.quant_type != QuantType.W8A8MXFP and self._block_fp8_down_mx_scheme() is None
-        ):
+        # Use the shared linears' recipe and include the opted-in block-FP8 path.
+        if self._select_mlp_path() is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
@@ -1408,32 +1407,47 @@ class AscendSharedExperts:
         Only schemes with a proven split activation-quant pipeline bypass the
         registered linear wrappers. W8A8/W4A8 non-SiTU falls back when the
         local gate_up width does not satisfy dequant_swiglu_quant requirements.
-        W8A8MXFP keeps both linears and selects a path that checks
-        activation-fusion compatibility after Gate-Up. W8A8FP, W4A4MXFP and
-        other schemes use the generic wrapper path. Active LoRA always uses
-        that generic path to preserve its adapters.
+        W8A8MXFP and opted-in block FP8 keep both linears and check
+        activation-fusion compatibility after Gate-Up. Other schemes use
+        the generic wrapper path. Active LoRA uses the wrapper path to
+        preserve its adapters.
         """
         has_quantized_shared_without_lora = (
             not has_lora(self.lora_context)
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
+        # self.quant_type belongs to routed experts and also gates MegaMoe.
+        # HY4 checkpoints can use W4A8MXFP/W4A4MXFP routed experts but W8A8MXFP
+        # shared linears, so dispatch the shared MLP using its own recipe.
+        # Legacy schemes without a declaration retain the routed type.
+        # Keep self.quant_type unchanged for routed/MegaMoe dispatch; only the
+        # shared MLP branches below use this locally resolved quantization type.
+        shared_types = []
+        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
+            method = getattr(linear, "quant_method", None)
+            scheme = getattr(method, "quant_method", method)
+            declared = getattr(scheme, "quant_type", None)
+            shared_types.append(declared if isinstance(declared, QuantType) else self.quant_type)
+        # A fused pipeline requires matching Gate-Up and Down recipes. If they
+        # differ, keep each registered linear's own quantization via its wrapper.
+        quant_type = shared_types[0] if shared_types[0] == shared_types[1] else QuantType.NONE
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
         if (
             has_quantized_shared_without_lora
-            and self.quant_type in (QuantType.W8A8, QuantType.W4A8)
+            and quant_type in (QuantType.W8A8, QuantType.W4A8)
             and self._supports_a8_int_fused_activation()
         ):
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
-        if has_quantized_shared_without_lora and self.quant_type == QuantType.W4A8MXFP:
+        if has_quantized_shared_without_lora and quant_type == QuantType.W4A8MXFP:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
         if not has_lora(self.lora_context) and (
-            self.quant_type == QuantType.W8A8MXFP or self._block_fp8_down_mx_scheme() is not None
+            quant_type == QuantType.W8A8MXFP or self._block_fp8_down_mx_scheme() is not None
         ):
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
