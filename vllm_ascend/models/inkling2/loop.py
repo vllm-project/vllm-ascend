@@ -9,7 +9,7 @@ from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
 
 from .model import AscendInkling2ForConditionalGeneration, AscendInkling2Model
-from .sconv import SplitVisitCache, static_conv
+from .sconv import SplitVisitCache, request_write_indices, static_conv
 
 
 def block_mix(blocks, query):
@@ -45,6 +45,11 @@ class AscendInkling2LoopModel(AscendInkling2Model):
 
         for visit_id, (layer_id, _) in enumerate(self.layer_visits):
             self.layers[layer_id].register_visit(config, visit_id)
+        self.cache_names = tuple(
+            name
+            for i, p in self.layer_visits
+            for name in (self.layers[i].attn.cache_layers[p].layer_name, self.layers[i].conv_states[p].prefix)
+        )
 
     def _run_layer(self, i, blocks, bank, cache, offset):
         layer = self.layers[i]
@@ -94,6 +99,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         meta = get_forward_context().attn_metadata
         first = self.layers[0].attn.cache_layers[0]
         md = meta.get(first.layer_name) if meta else None
+        mappings = [meta[name].slot_mapping for name in self.cache_names] if md is not None else []
         boundaries = md.actual_seq_lengths_q if md is not None else [len(inputs_embeds)]
         outputs = []
         start = 0
@@ -104,12 +110,14 @@ class AscendInkling2LoopModel(AscendInkling2Model):
                 continue
             offset = md.seq_lens_list[request] - (end - start) if md else 0
 
-            def visit_cache(i, p, request=request, start=start, end=end, offset=offset):
+            indices = request_write_indices(mappings, start, end) if mappings else {}
+
+            def visit_cache(i, p, request=request, indices=indices, offset=offset):
                 layer = self.layers[i]
                 owner, state = layer.attn.cache_layers[p], layer.conv_states[p]
                 attn_md = meta[owner.layer_name] if md else None
                 conv_md = meta[state.prefix] if md else None
-                return SplitVisitCache(owner, attn_md, state, conv_md, request, start, end, offset)
+                return SplitVisitCache(owner, attn_md, state, conv_md, request, indices, offset)
 
             outputs.append(self._run_visits(inputs_embeds[start:end], visit_cache, offset))
             start = end

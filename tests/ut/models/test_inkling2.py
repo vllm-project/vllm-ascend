@@ -50,7 +50,18 @@ class TestInkling2(unittest.TestCase):
             num_kv_heads=1,
         )
         conv_md = SimpleNamespace(block_table=torch.tensor([[99, 1, 3, 2]]), slot_mapping=torch.tensor([4]))
-        cache = sconv.SplitVisitCache(owner, md, state, conv_md, request=0, start=0, end=1, offset=6)
+        indices = sconv.request_write_indices([md.slot_mapping, conv_md.slot_mapping], 0, 1)
+        cache = sconv.SplitVisitCache(owner, md, state, conv_md, request=0, indices=indices, offset=6)
         self.assertEqual(cache["key"].flatten().tolist(), [4, 5])
         self.assertEqual(cache["value"].flatten().tolist(), [14, 15])
         self.assertEqual(cache["attn.k_sconv"].flatten().tolist(), [12, 24, 28])
+
+    def test_write_indices_preserve_per_group_slots_and_skip_padding(self):
+        kv = torch.tensor([99, 2, -1, 5, 99])
+        conv = torch.tensor([99, -1, 6, 0, 99])
+        empty = torch.full_like(kv, -1)
+        indices = sconv.request_write_indices([kv, conv, kv, empty], 1, 4)
+        self.assertEqual(len(indices), 3)
+        for mapping, rows, slots in ((kv, [0, 2], [2, 5]), (conv, [1, 2], [6, 0]), (empty, [], [])):
+            self.assertEqual(indices[mapping][0].tolist(), rows)
+            self.assertEqual(indices[mapping][1].tolist(), slots)

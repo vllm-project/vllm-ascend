@@ -43,10 +43,21 @@ class AscendInklingConvState(InklingConvState):
 STREAMS = ("attn.k_sconv", "attn.v_sconv", "attention_output", "moe_output")
 
 
+def request_write_indices(mappings, start, end):
+    unique = list(dict.fromkeys(mappings))
+    slots = torch.stack([mapping[start:end] for mapping in unique])
+    valid = slots >= 0
+    groups, rows = torch.where(valid)
+    counts = valid.sum(dim=1).tolist()
+    active = rows.split(counts)
+    targets = slots[groups, rows].split(counts)
+    return dict(zip(unique, zip(active, targets, strict=True), strict=True))
+
+
 class SplitVisitCache(dict):
     """Attention and short convolution each address their own manager's pages."""
 
-    def __init__(self, owner, md, state, conv_md, request, start, end, offset):
+    def __init__(self, owner, md, state, conv_md, request, indices, offset):
         super().__init__()
         self.state = state
         self.attention = owner.kv_cache if md is not None else None
@@ -56,8 +67,8 @@ class SplitVisitCache(dict):
             # Keep token-major views so reads and writes use the same slot arithmetic.
             self.attention = tuple(tensor.transpose(1, 2) for tensor in self.attention)
         key, value = self.attention
-        self.kv_indices = self._write_indices(md.slot_mapping[start:end], key.shape[1])
-        self.conv_indices = self._write_indices(conv_md.slot_mapping[start:end], state.cache_block_size)
+        self.kv_indices = self._write_indices(indices[md.slot_mapping], key.shape[1])
+        self.conv_indices = self._write_indices(indices[conv_md.slot_mapping], state.cache_block_size)
         if offset:
             window = owner.sliding_window
             first = max(0, offset - window + 1) if window is not None else 0
@@ -79,10 +90,8 @@ class SplitVisitCache(dict):
                     self[name] = F.pad(rows, (0, 0, taps - count, 0))
 
     @staticmethod
-    def _write_indices(slots, block_size):
-        # Padding and skipped sliding-window tokens must never index the last physical page.
-        active = torch.where(slots >= 0)[0]
-        slots = slots[active]
+    def _write_indices(indices, block_size):
+        active, slots = indices
         return active, slots // block_size, slots % block_size
 
     def write_kv(self, k, v):
