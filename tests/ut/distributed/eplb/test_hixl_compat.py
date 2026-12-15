@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import ctypes
+import json
 import struct
 import sys
 from types import SimpleNamespace
@@ -68,14 +69,18 @@ def test_resolve_prefers_the_official_hixl_package(monkeypatch):
     official = SimpleNamespace(SUCCESS=0)
     monkeypatch.setitem(sys.modules, "hixl", official)
 
-    assert eplb_communicator._resolve_hixl_module() is official
+    module, binding = eplb_communicator._resolve_hixl_module()
+    assert module is official
+    assert binding == "official"
 
 
 def test_resolve_falls_back_to_hixl_compat(monkeypatch):
     monkeypatch.setitem(sys.modules, "hixl", None)
     monkeypatch.setattr(hixl_compat, "ensure_available", MagicMock())
 
-    assert eplb_communicator._resolve_hixl_module() is hixl_compat
+    module, binding = eplb_communicator._resolve_hixl_module()
+    assert module is hixl_compat
+    assert binding == "ctypes"
 
 
 def test_resolve_raises_when_both_hixl_paths_are_unavailable(monkeypatch):
@@ -88,6 +93,34 @@ def test_resolve_raises_when_both_hixl_paths_are_unavailable(monkeypatch):
 
     with pytest.raises(RuntimeError, match="HIXL EPLB requires"):
         eplb_communicator._resolve_hixl_module()
+
+
+def test_derive_init_options_prefers_peer2peer_on_950(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.device.device_config.is_950", lambda: True)
+
+    options = eplb_communicator._derive_hixl_init_options(0, "official")
+    assert options == {"GlobalResourceConfig": json.dumps({"comm_resource_config.link_priority": "PEER2PEER"})}
+
+
+def test_derive_init_options_keeps_defaults_off_950(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.device.device_config.is_950", lambda: False)
+
+    assert eplb_communicator._derive_hixl_init_options(0, "official") == {}
+
+
+def test_derive_init_options_keeps_defaults_for_ctypes_binding(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.device.device_config.is_950", lambda: True)
+
+    assert eplb_communicator._derive_hixl_init_options(0, "ctypes") == {}
+
+
+def test_derive_init_options_tolerates_device_probe_failure(monkeypatch):
+    def _broken():
+        raise RuntimeError("device probe failed")
+
+    monkeypatch.setattr("vllm_ascend.device.device_config.is_950", _broken)
+
+    assert eplb_communicator._derive_hixl_init_options(0, "official") == {}
 
 
 def test_hixl_communicator_reads_through_hixl_compat(monkeypatch):
