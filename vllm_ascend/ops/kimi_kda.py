@@ -1027,6 +1027,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         num_actual_tokens = attn_metadata.num_actual_tokens
         use_recoverssm = self.use_recoverssm
         conv_state, recurrent_state = self.kv_cache
+        if packed_qkv_beta is not None and num_actual_tokens > 0 and conv_state is None:
+            raise RuntimeError(f"Missing KDA convolution state for active packed inputs in {self.prefix}.")
         conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
         spec_masks = attn_metadata.spec_sequence_masks
         spec_token_indices = attn_metadata.spec_token_indx

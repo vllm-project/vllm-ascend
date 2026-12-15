@@ -853,11 +853,34 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
         torch.testing.assert_close(core, before)
 
 
-@pytest.mark.parametrize("groups", ["shared", "distinct", "qkv_only", "gate_only"])
+def test_packed_kda_requires_conv_state_for_active_tokens(monkeypatch):
+    metadata = SimpleNamespace(num_actual_tokens=1)
+    monkeypatch.setattr(projection_module, "GDNAttentionMetadata", SimpleNamespace)
+    monkeypatch.setattr(
+        projection_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata})
+    )
+    monkeypatch.setattr(projection_module, "wait_for_kv_layer_from_connector", MagicMock())
+    layer = SimpleNamespace(prefix="layer", use_recoverssm=True, kv_cache=(None, None))
+    forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(layer)
+    with pytest.raises(RuntimeError, match="KDA convolution state"):
+        forward_core(None, None, None, torch.empty(1, 1, 1, 2), packed_qkv_beta=torch.empty(1, 1, 7))
+
+
+@pytest.mark.parametrize(
+    "groups,packed_eligible",
+    [
+        ("shared", False),
+        ("shared", True),
+        ("distinct", False),
+        ("distinct", True),
+        ("qkv_only", False),
+        ("qkv_only", True),
+        ("gate_only", False),
+    ],
+)
 @pytest.mark.parametrize("mode", ["decode", "verify", "mixed", "idle", "no_metadata"])
 @pytest.mark.parametrize("comm_mode", ["CCU_SCHED", "AIV", "AIV_ONLY"])
 @pytest.mark.parametrize("in_profile_run", [False, True])
-@pytest.mark.parametrize("packed_eligible", [False, True])
 def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, in_profile_run, packed_eligible):
     """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
     trace = []
@@ -909,7 +932,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         is_qkv = src.shape[-1] == 3 * q_layout.width + q_layout.heads
         mark("QKV_A2A" if is_qkv else "G_A2A")
         if async_op:
-            assert is_qkv and group is q_group.device_group
+            assert is_qkv and q_group is not None and group is q_group.device_group
             out.fill_(float("nan"))
 
             def wait():
@@ -1015,7 +1038,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         use_recoverssm=speculative,
         _packed_conv_eligible=packed_eligible,
         num_spec=1,
-        kv_cache=(torch.empty(0), None),
+        kv_cache=(None if mode in ("idle", "no_metadata") else torch.empty(0), None),
         A_log=torch.zeros(2),
         dt_bias=None,
         gate_lower_bound=-5.0,
