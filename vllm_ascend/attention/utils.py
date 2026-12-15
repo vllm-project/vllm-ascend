@@ -492,6 +492,10 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
 
+    # Preserve the exact, post-rejection lengths across the dataclasses.replace
+    # used for kernel block tables. Never reuse them for a different length tensor.
+    dflash_target_lengths: tuple[torch.Tensor, list[int]] | None = field(default=None, repr=False, compare=False)
+
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
         # This only use to eagle now. It will be use to enforce_eager in future.
