@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.read_thread import C
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import SFAPDRD2HScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker import SFAPDRD2HConsumerWorker
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaTopkSlotAllocator
+from vllm_ascend.utils import vllm_version_is
 
 
 class _TransferEngine:
@@ -141,6 +142,8 @@ def _fixture(names=("cancel",), *, admit=True):
     connector.is_consumer = True
     connector.is_producer = False
     upstream = Scheduler.__new__(Scheduler)
+    if not vllm_version_is("0.34.0"):
+        upstream.kv_checksum = None
     upstream._pending_encoder_input_ids = {}
     upstream.requests = {request.request_id: request for request in requests.values()}
     upstream.running = []

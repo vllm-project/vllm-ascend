@@ -11,6 +11,7 @@ import pytest
 import torch
 import vllm.v1.kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
@@ -315,7 +316,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
             "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
         },
     )
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128])
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
@@ -859,6 +860,8 @@ def patch_worker_runtime(
     monkeypatch: pytest.MonkeyPatch,
     *,
     pcp_size: int = 1,
+    tp_rank: int = 2,
+    dcp_size: int = 1,
 ) -> tuple[MagicMock, object]:
     monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", "original")
     tp_group = object()
@@ -870,12 +873,11 @@ def patch_worker_runtime(
         "init_ascend_config": MagicMock(),
         "get_ascend_config": MagicMock(return_value=object()),
         "get_transfer_timeout_value": MagicMock(return_value=30),
-        "get_tensor_model_parallel_rank": MagicMock(return_value=2),
+        "get_tensor_model_parallel_rank": MagicMock(return_value=tp_rank),
         "get_tp_group": MagicMock(return_value=tp_group),
         "get_pp_group": MagicMock(return_value=SimpleNamespace(rank_in_group=1)),
         "get_pcp_group": MagicMock(return_value=SimpleNamespace(rank_in_group=0, world_size=pcp_size)),
-        "get_decode_context_model_parallel_world_size": MagicMock(return_value=2),
-        "get_decode_context_model_parallel_rank": MagicMock(return_value=1),
+        "get_dcp_group": MagicMock(return_value=SimpleNamespace(world_size=dcp_size, rank_in_group=tp_rank % dcp_size)),
         "get_ip": MagicMock(return_value="10.0.0.2"),
         "global_te": global_te,
     }
@@ -926,9 +928,7 @@ def test_dp_workers_publish_distinct_handshake_ports(monkeypatch, independent_dp
 
 @pytest.mark.parametrize("tp", [2, 4])
 def test_indexer_cp_keeps_connector_dcp_rank_and_size_ordinary(monkeypatch, tp):
-    patch_worker_runtime(monkeypatch)
-    monkeypatch.setattr(base_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(base_worker, "get_tensor_model_parallel_rank", lambda: tp - 1)
+    patch_worker_runtime(monkeypatch, tp_rank=tp - 1)
     config = make_worker_config()
     config.parallel_config.tensor_parallel_size = tp
     spec = AscendSFAIndexerCacheSpec(
@@ -946,14 +946,14 @@ def test_base_worker_initializes_parallel_ranks_and_handshake_port(
 ) -> None:
     config = make_worker_config()
     kv_cache_config = SimpleNamespace(num_blocks=32)
-    global_te, tp_group = patch_worker_runtime(monkeypatch)
+    global_te, tp_group = patch_worker_runtime(monkeypatch, tp_rank=3, dcp_size=2)
 
     worker = MooncakeBaseConnectorWorker(config, "engine-d", kv_cache_config)  # type: ignore[arg-type]
 
     assert worker.engine_id == "engine-d"
     assert worker.block_size == 16
     assert worker.num_blocks == 32
-    assert worker.tp_rank == 2
+    assert worker.tp_rank == 3
     assert worker.tp_size == 4
     assert worker.tp_group is tp_group
     assert worker.pp_rank == 1
@@ -967,7 +967,7 @@ def test_base_worker_initializes_parallel_ranks_and_handshake_port(
     assert worker.max_device_id == 24
     assert worker.side_channel_host == "10.0.0.2"
     assert worker.side_channel_port == 6016
-    assert worker.handshake_port == 6022
+    assert worker.handshake_port == 6023
     assert worker.te_rpc_port == 9000
     assert worker.xfer_handshake_metadata is None
     assert worker.xfer_stats.is_empty()

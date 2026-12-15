@@ -659,7 +659,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             seq_lens_np=input_batch.seq_lens_np,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
-            model_specific_attn_metadata=model_specific_metadata,
+            model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_metadata),
             pcp_context=pcp_context,
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
             for_cudagraph_capture=for_capture,

@@ -153,6 +153,12 @@ class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
     ):
         req = self._new_req_metadata(common, num_actual_reqs)
+        # The draft query block is non-causal and never carries prefill rows, but
+        # the shared counters stay zero because only ``build()`` counts requests.
+        # Publish the real classification so ``_pure_decode`` drives both the
+        # fused projection and the packed attention input without per-lane rules.
+        req.num_prefills = 0
+        req.num_decodes = req.num_reqs
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)

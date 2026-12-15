@@ -5,6 +5,8 @@ on:
   issue_comment:
     types: [created]
 
+permissions: {}
+
 jobs:
   remove-wait-feedback-on-comment:
     if: ${{ github.event_name == 'issue_comment' && contains(github.event.issue.labels.*.name, 'wait-feedback') }}

@@ -217,7 +217,7 @@ def _build_kv_cache(self, forward_context):
         state_cache = self.compressor.state_cache.kv_cache
         compress_kv_cache = self.dsa_attn.kv_cache
         virtual_engine = getattr(forward_context, "virtual_engine", None)
-        if virtual_engine is not None and isinstance(compress_kv_cache, (list, tuple)):
+        if virtual_engine is not None and isinstance(compress_kv_cache, tuple):
             compress_kv_cache = compress_kv_cache[virtual_engine]
     if self.compress_ratio == 4:
         indexer_state_cache = self.indexer.compressor.state_cache.kv_cache
@@ -237,6 +237,6 @@ def _build_kv_cache(self, forward_context):
 
 
 def unfold_kvcache(kvcache):
-    while isinstance(kvcache, list) and len(kvcache) == 1:
+    while isinstance(kvcache, tuple) and len(kvcache) == 1:
         kvcache = kvcache[0]
     return kvcache
