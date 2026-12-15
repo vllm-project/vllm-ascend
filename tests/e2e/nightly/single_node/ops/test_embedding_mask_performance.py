@@ -20,7 +20,8 @@ def _baseline(weight, ids, mask):
 
 def _where(weight, ids, mask):
     output = torch.nn.functional.embedding(ids, weight)
-    return torch.where(mask.unsqueeze(-1), 0, output)
+    torch.where(mask.unsqueeze(-1), output.new_zeros(()), output, out=output)
+    return output
 
 
 def _capture(fn, *inputs):
