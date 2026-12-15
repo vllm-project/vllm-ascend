@@ -12,6 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     supports_hma,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
@@ -190,6 +191,12 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self._configure_layerwise_reuse_completion()
         uses_shared_buffers = role == KVConnectorRole.WORKER and get_layerwise_reuse_layout(kv_cache_config) is not None
         if uses_shared_buffers and len(self._connectors) > 1:
+            if any(isinstance(c, OffloadingConnector) for c in self._non_slot_release_connectors):
+                raise ValueError(
+                    "Layerwise shared-buffer reuse (layerwise_num_shared_buffers) cannot be combined with "
+                    "step-level OffloadingConnector because rotating buffers overwrite earlier layers before "
+                    "step-end offload completes. Keep use_layerwise=True without layerwise_num_shared_buffers."
+                )
             all_pd_fenced = len(self._non_slot_release_connectors) == 1
             if not (all_pd_fenced and self._external_slot_release_sink_configured):
                 raise ValueError("Layerwise offload requires a slot-release fence for every PD connector.")

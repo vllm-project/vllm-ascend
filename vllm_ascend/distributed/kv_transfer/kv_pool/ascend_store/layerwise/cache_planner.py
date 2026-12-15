@@ -34,17 +34,19 @@ CACHE_REUSE_POLICIES = MappingProxyType(
         "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_CACHE_REUSE_POLICY",
         "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
         "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
+        "kimi_k31": "vllm_ascend.models.kimi_k3.cache_reuse.KIMI_K31_CACHE_REUSE_POLICY",
     }
 )
 
 
 def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:
     text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    model_type = getattr(text_config, "model_type", None)
-    if not isinstance(model_type, str):
-        return None
-    path = CACHE_REUSE_POLICIES.get(model_type)
-    return resolve_obj_by_qualname(path) if path is not None else None
+    hf_config = getattr(vllm_config.model_config, "hf_config", None)
+    for config in (text_config, hf_config):
+        model_type = getattr(config, "model_type", None)
+        if isinstance(model_type, str) and (path := CACHE_REUSE_POLICIES.get(model_type)) is not None:
+            return resolve_obj_by_qualname(path)
+    return None
 
 
 def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any] | None:

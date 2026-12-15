@@ -8,7 +8,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
@@ -18,6 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
@@ -603,3 +604,182 @@ def test_push_keeps_adjacent_requests_separate(push_layer):
         [base + 40, base + 48],
         [8, 8],
     )
+
+
+def test_memfabric_layout_validation_allows_hybrid_mamba_groups():
+    mamba_spec = MambaSpec(
+        shapes=((4, 2), (2, 4)),
+        dtypes=(torch.float16, torch.float16),
+        block_size=16,
+    )
+    cache = NS(
+        hisparse_host_num_blocks=32,
+        kv_cache_groups=[
+            NS(enable_kv_transfer=True, host_resident=True, role="hisparse_source"),
+            NS(enable_kv_transfer=True, host_resident=False, role="hisparse_indexer"),
+            KVCacheGroupSpec(["kda.0"], mamba_spec),
+        ],
+    )
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+
+    cache.kv_cache_groups.append(KVCacheGroupSpec(["unexpected"], make_full_spec()))
+    with pytest.raises(ValueError, match="transfer groups"):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+
+
+@pytest.mark.parametrize("tp_rank,expected_groups", [(0, [0, 1, 2]), (1, [1, 2])])
+def test_hisparse_pd_worker_unpacks_raw_mamba_pages_and_keeps_kda_on_all_tp_ranks(
+    monkeypatch, tp_rank, expected_groups
+):
+    source = torch.zeros((5, 1, 16, 8), dtype=torch.float16)
+    indexer = torch.zeros((2, 1, 16, 8), dtype=torch.float16)
+    mamba_spec = MambaSpec(
+        shapes=((2, 4), (4, 4)),
+        dtypes=(torch.float16, torch.float16),
+        block_size=16,
+    )
+    # Simulate a HiSparse strided raw device slab where stride > state bytes.
+    slab = torch.zeros((2, 64), dtype=torch.uint8)
+    raw_kda = slab[:, : mamba_spec.page_size_bytes].view(2, 1, 1, mamba_spec.page_size_bytes)
+    spec = make_full_spec()
+
+    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
+    worker.kv_transfer_config = NS(is_kv_consumer=True)
+    worker.tp_rank, worker.tp_size, worker.pcp_rank = tp_rank, 2, 0
+    worker.dcp_size = 1
+    worker.vllm_config = NS(
+        parallel_config=NS(cp_kv_cache_interleave_size=16),
+        compilation_config=NS(static_forward_context={"indexer": NS(), "kda.0": NS(state_alignment=1)}),
+    )
+    worker.ascend_config = NS(kvpp_config=NS(size=1))
+    worker.engine_id, worker.te_rpc_port = "consumer", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
+    config = KVCacheConfig(
+        num_blocks=2,
+        hisparse_host_num_blocks=5,
+        hisparse_shared_host_pool=True,
+        kv_cache_tensors=[
+            KVCacheTensor(source.nbytes, ["source"], source.nbytes, spec.page_size_bytes, host_resident=True),
+            KVCacheTensor(indexer.nbytes, ["indexer"], indexer.nbytes, spec.page_size_bytes),
+            KVCacheTensor(slab.nbytes, ["kda.0"], slab.nbytes, 64),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["source"], spec, host_resident=True),
+            KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
+            KVCacheGroupSpec(["kda.0"], mamba_spec),
+        ],
+    )
+    worker.kv_cache_config = config
+    engine, thread = MagicMock(), MagicMock()
+    monkeypatch.setattr(transport, "global_memfabric_te", engine)
+
+    def build_thread(thread_cls, ready_event):
+        thread.start.side_effect = ready_event.set
+        return thread
+
+    monkeypatch.setattr(worker, "_build_recving_thread", build_thread)
+    worker.register_kv_caches({"source": source, "indexer": indexer, "kda.0": raw_kda})
+    assert worker.xfer_handshake_metadata.group_indices == expected_groups
+    kda_idx = worker.xfer_handshake_metadata.layer_names.index("kda.0")
+    assert len(worker.xfer_handshake_metadata.kv_caches_base_addr[kda_idx]) == 2
+    assert worker.xfer_handshake_metadata.block_strides[kda_idx] == [64, 64]
+    assert worker.xfer_handshake_metadata.block_lens[kda_idx] == [16, 32]
+
+
+def test_layerwise_push_allows_prefill_dcp_to_hisparse_decode(monkeypatch):
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 2, 1, 2, 2
+    worker._layer_indices = {"layer0": 0}
+    worker.transfer_metadata = NS(layer_block_sizes=[128], block_size_scales=[[1]])
+    pp = NS(
+        hisparse_host_layers=("layer0", "layer1"),
+        layer_names=("layer0", "layer1"),
+        layer_name_to_index={"layer0": 0, "layer1": 1},
+        layer_block_sizes=[128, 128],
+        block_size_scales=[[1], [1]],
+    )
+    remote = NS(tp_size=2, pcp_size=1, pp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+    assert worker._get_remote_metadata({}) is remote
+
+    pp.block_size_scales[0] = [2]
+    with pytest.raises(ValueError, match="Host Source scale == 1"):
+        worker._get_remote_metadata({})
+
+    pp.block_size_scales[0] = [1]
+    worker.transfer_metadata.layer_block_sizes = [64]
+    with pytest.raises(ValueError, match="local kernel block size"):
+        worker._get_remote_metadata({})
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_push_dcp_interleaved_partial_pages(packed):
+    """P(DCP=2) ranks own alternating kernel blocks and must clip only true head/tail pages."""
+    tokens, width = 4, 3
+    # 3 global blocks (12 token slots), valid prompt range is tokens [2, 10).
+    # Global block 0 -> tokens [0..3], valid [2..3] (owned by DCP rank 0)
+    # Global block 1 -> tokens [4..7], valid [0..3] (owned by DCP rank 1)
+    # Global block 2 -> tokens [8..11], valid [0..1] (owned by DCP rank 0)
+    nope = bytes(range(1, 25))
+    rope = bytes(range(101, 113))
+    rows = [nope[2 * i : 2 * i + 2] + rope[i : i + 1] for i in range(12)]
+    target = ctypes.create_string_buffer(bytes([255]) * 48)
+    dest = NS(kv_caches_base_addr=[[ctypes.addressof(target)]])
+    pp = NS(layer_names=["main"], hisparse_host_layers=("main",), block_lens=[[12]], block_strides=[[16]])
+
+    def make_worker(block_rows):
+        w = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+        if packed:
+            bufs = [ctypes.create_string_buffer(b"".join(block_rows))]
+        else:
+            p_nope = b"".join(r[:2] for r in block_rows)
+            p_rope = b"".join(r[2:] for r in block_rows)
+            bufs = [ctypes.create_string_buffer(p_nope), ctypes.create_string_buffer(p_rope)]
+        w._layer_indices = {"main": 0}
+        w.layer_name_to_spec_index = {"main": 0}
+        w.kv_cache_specs = [NS(block_size=tokens)]
+        w.vllm_config = NS(model_config=NS())
+        w.transfer_metadata = NS(
+            kv_caches_base_addr=[[ctypes.addressof(buf) for buf in bufs]],
+            block_lens=[[12] if packed else [8, 4]],
+            block_strides=[[12] if packed else [8, 4]],
+            block_shapes=[[(4, 3)] if packed else [(4, 2), (4, 1)]],
+            layer_block_sizes=[tokens],
+            block_size_scales=[[1]],
+        )
+        return w, bufs
+
+    # Rank 0 owns global blocks 0 and 2 stored in local blocks [0, 1] -> D blocks [2, 0].
+    w0, _bufs0 = make_worker(rows[0:4] + rows[8:12])
+    req0 = NS(
+        local_block_ids=np.asarray([0, 1], dtype=np.uint64),
+        remote_block_ids=np.asarray([2, 0], dtype=np.uint64),
+        start_token=2,
+        end_token=10,
+        owned_block_indices=np.asarray([0, 2], dtype=np.int64),
+    )
+    # Rank 1 owns global block 1 stored in local block [0] -> D block [1].
+    w1, _bufs1 = make_worker(rows[4:8])
+    req1 = NS(
+        local_block_ids=np.asarray([0], dtype=np.uint64),
+        remote_block_ids=np.asarray([1], dtype=np.uint64),
+        start_token=2,
+        end_token=10,
+        owned_block_indices=np.asarray([1], dtype=np.int64),
+    )
+
+    for worker, req in ((w0, req0), (w1, req1)):
+        addresses = worker._build_attention_transfer_arrays(
+            NS(layer_name="main", requests=[req]), 0, 0, pp, dest, worker.kv_cache_specs[0]
+        )
+        for src, dst, size in zip(*addresses, strict=True):
+            ctypes.memmove(int(dst), int(src), int(size))
+
+    expected = bytearray([255] * 48)
+    # Global block 0 -> D block 2 (offset 32), rows 2..3
+    expected[32 + 2 * width : 32 + 4 * width] = rows[2] + rows[3]
+    # Global block 1 -> D block 1 (offset 16), rows 0..3 (full page!)
+    expected[16 : 16 + 4 * width] = b"".join(rows[4:8])
+    # Global block 2 -> D block 0 (offset 0), rows 0..1
+    expected[0 : 2 * width] = rows[8] + rows[9]
+    assert target.raw[:48] == expected

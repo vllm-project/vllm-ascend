@@ -3,6 +3,7 @@
 """Adapt Mooncake transfers to HiSparse Host Source and NPU Indexer groups."""
 
 import ctypes
+import math
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
@@ -14,8 +15,14 @@ import numpy.typing as npt
 import torch
 from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.utils.math_utils import round_up
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import (
+    LegacyMambaSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+)
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
@@ -42,6 +49,45 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_a
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 WriteAddresses = tuple[list[int], list[int], list[int]]
+
+
+def _is_mamba_transfer_group(group: Any) -> bool:
+    """Return whether a device-resident transfer group holds only Mamba/KDA states."""
+    if getattr(group, "host_resident", False):
+        return False
+    spec = getattr(group, "kv_cache_spec", None)
+    if spec is None:
+        distinct = getattr(group, "distinct_specs", None)
+        if distinct:
+            return all(isinstance(s, (MambaSpec, LegacyMambaSpec)) for s in distinct)
+        return False
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return bool(spec.kv_cache_specs) and all(
+            isinstance(s, (MambaSpec, LegacyMambaSpec)) for s in spec.kv_cache_specs.values()
+        )
+    return isinstance(spec, (MambaSpec, LegacyMambaSpec))
+
+
+def _unpack_raw_mamba_cache(raw: torch.Tensor, spec: MambaSpec, layer: Any | None) -> list[torch.Tensor]:
+    """Unpack a HiSparse raw ``[B, 1, 1, C]`` Mamba/KDA page view into per-state views."""
+    bound = getattr(layer, "kv_cache", None) if layer is not None else None
+    if (
+        isinstance(bound, (list, tuple))
+        and len(bound) == len(spec.dtypes)
+        and all(isinstance(t, torch.Tensor) for t in bound)
+        and bound[0].untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
+    ):
+        return list(bound)
+    pages = raw.squeeze(dim=(1, 2)) if raw.ndim == 4 else raw
+    state_alignment = getattr(layer, "state_alignment", 1) if layer is not None else 1
+    states: list[torch.Tensor] = []
+    offset = 0
+    for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True):
+        nbytes = math.prod(shape) * dtype.itemsize
+        state = pages[:, offset : offset + nbytes].view(dtype)
+        states.append(state.view(-1, *shape))
+        offset += round_up(nbytes, state_alignment)
+    return states
 
 
 def _contiguous_page_ranges(
@@ -400,6 +446,12 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                     stride = getattr(context[name], "hisparse_block_stride", 1)
                     if stride > 1:
                         caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
+            elif _is_mamba_transfer_group(group):
+                layer_specs = get_group_layer_layouts(group)
+                for name in group.layer_names:
+                    cache = caches[name]
+                    if isinstance(cache, torch.Tensor):
+                        caches[name] = _unpack_raw_mamba_cache(cache, layer_specs[name], context.get(name))
 
     def _set_host_handshake_layout(self) -> None:
         metadata = self.xfer_handshake_metadata
@@ -433,18 +485,48 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
 
+    def _check_p_dcp_d_hisparse_push_constraint(self, remote_pp: MooncakePPTransferMetadata) -> None:
+        """Ensure P DCP kernel block size == D HiSparse Host Source page size."""
+        local = getattr(self, "transfer_metadata", None)
+        if local is None:
+            return
+        for layer_name in self._layer_indices:
+            if layer_name not in remote_pp.hisparse_host_layers:
+                continue
+            local_index = self._layer_indices[layer_name]
+            remote_index = remote_pp.layer_name_to_index[layer_name]
+            remote_scale = remote_pp.block_size_scales[remote_index][0]
+            if remote_scale != 1:
+                raise ValueError(
+                    "HiSparse DCP Push requires D Host Source scale == 1 "
+                    f"(got remote_scale={remote_scale} for layer {layer_name!r})"
+                )
+            host_source_page_size = remote_pp.layer_block_sizes[remote_index]
+            local_scale = local.block_size_scales[local_index][0]
+            local_layer_block_size = local.layer_block_sizes[local_index]
+            if local_scale <= 0 or local_layer_block_size != host_source_page_size * local_scale:
+                raise ValueError(
+                    "HiSparse DCP Push requires local kernel block size "
+                    "(local_layer_block_size / local_scale) == Host Source page size "
+                    f"(local_layer_block_size={local_layer_block_size}, local_scale={local_scale}, "
+                    f"host_source_page_size={host_source_page_size})"
+                )
+
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
-            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
-                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PP/PCP stage")
+            if remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
+                raise ValueError("Layerwise HiSparse Push requires D DCP=1 and a single D PP/PCP stage")
             # The base Push worker selects an owning P replica for each D cache
             # and resolves its destination by global layer name. A P pipeline
             # stage contributes only the transfer layers registered on that stage.
-            layers = set(remote.metadata_by_pp_rank[0].layer_names)
+            remote_pp = remote.metadata_by_pp_rank[0]
+            layers = set(remote_pp.layer_names)
             local_layers = set(self._layer_indices)
             if not local_layers.issubset(layers) or (self.pp_size == 1 and layers != local_layers):
                 raise ValueError("P and D layerwise HiSparse transfer layers differ")
+            if self.dcp_size > 1:
+                self._check_p_dcp_d_hisparse_push_constraint(remote_pp)
         return remote
 
     def _build_attention_transfer_arrays(
@@ -554,6 +636,19 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
 
 
 def _push_pages(req: LayerTransferRequest, tokens: int) -> Iterator[tuple[int, int, int, int]]:
+    owned_indices = getattr(req, "owned_block_indices", None)
+    if owned_indices is not None:
+        for local_id, remote_id, global_idx in zip(
+            req.local_block_ids, req.remote_block_ids, owned_indices, strict=True
+        ):
+            page_start = int(global_idx) * tokens
+            yield (
+                int(local_id),
+                int(remote_id),
+                max(0, req.start_token - page_start),
+                min(tokens, req.end_token - page_start),
+            )
+        return
     page_start = req.start_token // tokens * tokens
     for local_id, remote_id in zip(req.local_block_ids, req.remote_block_ids, strict=True):
         yield (
@@ -624,8 +719,17 @@ def _append_page_writes(
         raise ValueError("HiSparse Push requires matching local and remote block counts")
     if not count:
         return
-    head = req.start_token % tokens
-    tail = (req.end_token - 1) % tokens + 1
+    owned_indices = getattr(req, "owned_block_indices", None)
+    if owned_indices is not None:
+        if len(owned_indices) != count:
+            raise ValueError("HiSparse Push owned_block_indices length must match block counts")
+        first_global = req.start_token // tokens
+        last_global = (req.end_token - 1) // tokens
+        head = (req.start_token % tokens) if int(owned_indices[0]) == first_global else 0
+        tail = ((req.end_token - 1) % tokens + 1) if int(owned_indices[-1]) == last_global else tokens
+    else:
+        head = req.start_token % tokens
+        tail = (req.end_token - 1) % tokens + 1
     if count == 1:
         append_page(0, head, tail)
         return
@@ -661,7 +765,12 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
+        if (
+            len(transferable) < 2
+            or not transferable[0].host_resident
+            or transferable[1].role != "hisparse_indexer"
+            or not all(_is_mamba_transfer_group(group) for group in transferable[2:])
+        ):
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
