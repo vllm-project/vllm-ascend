@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
@@ -66,9 +67,7 @@ class PackedSlidingWindowSpec(MLAAttentionSpec, SlidingWindowSpec):
 
 
 def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
-    from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-
-    return isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and spec.cache_dtype_str == PACKED_CACHE_FORMAT
+    return isinstance(spec, MLAAttentionSpec) and spec.cache_dtype_str == PACKED_CACHE_FORMAT
 
 
 def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
@@ -83,8 +82,8 @@ def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCac
     sliding = [name for name, config in configs.items() if config.manager_cls is SlidingWindowManager]
     if len(full) + len(sliding) != len(configs):
         raise ValueError("HY4 packed cache requires full or sliding attention managers.")
-    # Mooncake uses these group indices across P/D and PP. Keep contiguous
-    # equally sized groups, with full-attention layers before sliding layers.
+    # Mooncake uses these group indices across P/D. Keep contiguous equally
+    # sized groups, with full-attention layers before sliding layers.
     group_size = gcd(len(full), len(sliding))
     groups = []
     for names in (full, sliding):
@@ -94,3 +93,45 @@ def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCac
                 raise ValueError("HY4 packed cache layers in a group must have identical specs.")
             groups.append(KVCacheGroup.from_layers(layers))
     return groups
+
+
+def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None:
+    """Return the device bytes per block for HY4's overlaid pool and decode pages."""
+    if not kv_cache_groups:
+        return None
+    groups = [
+        (group, get_group_layer_layouts(group))
+        for group in kv_cache_groups
+        if not getattr(group, "host_resident", False)
+    ]
+    if not groups or not all(is_hy4_packed_cache(spec) for _, layouts in groups for spec in layouts.values()):
+        return None
+    # HY4 overlays equally sized groups on one shared backing; the largest
+    # group determines the physical page bytes per block.
+    pool_bytes = max(sum(spec.page_size_bytes for spec in layouts.values()) for _, layouts in groups)
+    return pool_bytes + _get_hy4_decode_index_bytes_per_block(vllm_config, groups)
+
+
+def _get_hy4_decode_index_bytes_per_block(vllm_config, groups) -> int:
+    """Return the per-block memory of decode-only index pages allocated off-pool."""
+    layers = getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None) or {}
+    # Full-attention groups overlay by layer position, so two groups of six
+    # full layers need six physical decode-page slots, not twelve.
+    slots: dict[int, int] = {}
+    for group, layouts in groups:
+        block_size = group.block_size
+        for position, name in enumerate(layouts):
+            layer = layers.get(name)
+            geometry = getattr(layer, "decode_index_cache_geometry", None)
+            if geometry is None:
+                continue
+            resolved = geometry(block_size)
+            if resolved is None:
+                continue
+            pages_dtype, ratio, scales_dtype = resolved
+            page_bytes = block_size // ratio
+            slot_bytes = page_bytes * INDEX_DIM * pages_dtype.itemsize
+            if scales_dtype is not None:
+                slot_bytes += page_bytes * scales_dtype.itemsize
+            slots[position] = max(slots.get(position, 0), slot_bytes)
+    return sum(slots.values())

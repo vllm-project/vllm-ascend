@@ -1592,8 +1592,7 @@ def create_kv_cache_runtime_views(
                         )
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
-            wrap_views = getattr(group.backend, "wrap_kv_cache_views", None)
-            caches[name] = wrap_views(components) if wrap_views is not None else components
+            caches[name] = components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
@@ -1638,7 +1637,16 @@ def can_use_unified_kv_cache(
         if layer is None or getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is not True:
             return False
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    return layout.is_layer_compact and layout.is_block_compact
+    if not layout.is_layer_compact or not layout.is_block_compact or getattr(layout, "is_block_outermost", False):
+        return False
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
+        return False
+    return not any(
+        getattr(spec, "store_on_host", False)
+        for group in kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+    )
 
 
 def unified_allocate_kv_cache(
@@ -1693,7 +1701,7 @@ def _can_use_unified_kv_cache(
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES:
-        return False
+        return can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups)
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
@@ -1742,11 +1750,6 @@ def allocate_kv_cache_main(
     attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
         vllm_config, kv_cache_config, kernel_block_sizes
     )
-
-    # A backend opts into shared placement through the same capability checked
-    # by the worker budget gate; the allocator still validates every descriptor.
-    if can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups, attn_layers=attn_layers):
-        return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,

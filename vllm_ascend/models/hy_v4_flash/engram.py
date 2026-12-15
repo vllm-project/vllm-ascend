@@ -33,6 +33,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
 from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
     MAX_FUSED_QUERY_LEN,
     fused_engram_hashes,
@@ -1249,19 +1250,32 @@ class FlashModelState(AscendModelState):
 
     def initialize_kv_cache(self, kv_cache_config, block_tables):
         super().initialize_kv_cache(kv_cache_config, block_tables)
-        from vllm_ascend.worker.v2.attn_utils import KV_CACHE_BUFFER_ALIGNMENT, _allocate_int8_cache_tensor
-
-        def allocate(size):
-            return _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, self.device)
-
-        # The upstream hook runs after binding and before connector registration
-        # or graph capture, so draft scratch uses the final target cache geometry.
         layers = self.vllm_config.compilation_config.static_forward_context
-        for tensor in kv_cache_config.kv_cache_tensors:
-            for name in tensor.layers:
-                layer = layers.get(name)
-                if (allocate_draft := getattr(layer, "allocate_dfly_c8_cache", None)) is not None:
-                    allocate_draft(layer.kv_cache, allocate)
+        group_layers = [layers.get(name) for group in kv_cache_config.kv_cache_groups for name in group.layer_names]
+        for layer in group_layers:
+            if layer is not None and hasattr(layer, "decode_index_pages"):
+                layer.decode_index_pages = None
+                layer.decode_index_scales = None
+        shared: dict[tuple, tuple[torch.Tensor, torch.Tensor | None]] = {}
+        for layer in group_layers:
+            geometry_fn = getattr(layer, "decode_index_cache_geometry", None)
+            cache = getattr(layer, "kv_cache", None)
+            if geometry_fn is None or not isinstance(cache, torch.Tensor) or cache.numel() == 0:
+                continue
+            block_size = cache.shape[2]
+            geometry = geometry_fn(block_size)
+            if geometry is None:
+                continue
+            pages_dtype, ratio, scales_dtype = geometry
+            key = (cache.data_ptr(), cache.device, tuple(cache.shape), pages_dtype, ratio, scales_dtype)
+            if key not in shared:
+                rows = cache.view(-1, layer.cache_width).shape[0] // block_size
+                shape = (rows, block_size // ratio, 1)
+                shared[key] = (
+                    torch.zeros((*shape, INDEX_DIM), dtype=pages_dtype, device=cache.device),
+                    torch.ones(shape, dtype=scales_dtype, device=cache.device) if scales_dtype is not None else None,
+                )
+            layer.decode_index_pages, layer.decode_index_scales = shared[key]
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Use the common runner's global device-length policy for DFly."""

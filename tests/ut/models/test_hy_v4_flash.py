@@ -36,7 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import M
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash import attention, attention_backend
-from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT
+from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec
 from vllm_ascend.models.hy_v4_flash.engram import FlashNgramHashState, hash_ngrams
 from vllm_ascend.models.hy_v4_flash.model import (
     AscendHYV4FlashForCausalLM,
@@ -319,81 +319,6 @@ class TestHYV4Flash(unittest.TestCase):
                     ):
                         actual, _ = apply_moe_mlp(inputs, scheme)
                     torch.testing.assert_close(actual, expected)
-
-
-@pytest.mark.parametrize("scratch_pages", [0, 8])
-def test_draft_c8_mirror_is_zeroed_and_uses_the_target_writer(scratch_pages, monkeypatch):
-    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
-    torch.nn.Module.__init__(layer)
-    layer.dfly_c8_scratch_pages = scratch_pages
-    layer.kv_storage_width = C8_ROW_BYTES
-    # Reinitialization must discard a previous mirror when the plan is disabled.
-    layer.dfly_c8_cache = torch.ones(1)
-    allocations = []
-
-    from vllm_ascend.models.hy_v4_flash.engram import FlashModelState
-    from vllm_ascend.worker.v2 import attn_utils
-
-    allocate_buffer = attn_utils._allocate_int8_cache_tensor
-
-    def allocate(size, alignment, device):
-        allocations.append(size)
-        return allocate_buffer(size, alignment, device)
-
-    layer.kv_cache = torch.empty(3, 1, 64, 688)
-    runtime = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context={"attn": layer, "unused": object()}),
-        kv_transfer_config=SimpleNamespace(),
-    )
-    state = FlashModelState.__new__(FlashModelState)
-    state.vllm_config, state.device = runtime, torch.device("cpu")
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    state.initialize_kv_cache(SimpleNamespace(kv_cache_tensors=[SimpleNamespace(layers=["attn"])]), None)
-    if not scratch_pages:
-        assert layer.dfly_c8_cache is None and not allocations
-        return
-    assert allocations == [(3 + 8) * 64 * C8_ROW_BYTES]
-    mirror = layer.dfly_c8_cache
-    assert mirror.shape == ((3 + 8) * 64, C8_ROW_BYTES)
-    assert mirror.dtype == torch.uint8 and not mirror.any()
-    assert mirror.data_ptr() % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
-    history = mirror[: 3 * 64].clone()
-
-    def write(cache, slots, payload, rope, scales):
-        assert cache is mirror
-        cache.index_copy_(0, slots, payload)
-
-    layer.ops = SimpleNamespace(write_c8_rows=write)
-    slots = torch.tensor([3 * 64, 4 * 64 + 1])
-    payload = torch.full((2, C8_ROW_BYTES), 7, dtype=torch.uint8)
-    layer.write_dfly_c8_cache(slots, payload, None, None)
-    assert torch.equal(mirror[slots], payload)
-    torch.testing.assert_close(mirror[: 3 * 64], history, rtol=0, atol=0)
-
-
-def test_target_writes_populate_identical_c8_history_in_the_mirror(monkeypatch):
-    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
-    torch.nn.Module.__init__(layer)
-    layer.fuse_c8_write = False
-    layer.indexer = None
-    layer.dfly_c8_cache = torch.zeros(8, C8_ROW_BYTES, dtype=torch.uint8)
-    packed = torch.arange(2 * C8_ROW_BYTES).remainder(256).to(torch.uint8).view(2, C8_ROW_BYTES)
-    monkeypatch.setattr(layer, "_pack_kv", lambda *_: packed)
-    cache = torch.zeros(8, 688, dtype=torch.uint8)
-    slots = torch.tensor([1, 5])
-    layer._write_cache_rows(
-        cache,
-        SimpleNamespace(slot_mapping=slots),
-        None,
-        torch.empty(2, 512),
-        torch.empty(2, 64),
-        torch.arange(2),
-        2,
-        full_graph=False,
-    )
-    torch.testing.assert_close(layer.dfly_c8_cache[slots], packed, rtol=0, atol=0)
-    torch.testing.assert_close(cache[:, :C8_ROW_BYTES], layer.dfly_c8_cache, rtol=0, atol=0)
 
 
 def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
@@ -841,12 +766,11 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
     from vllm_ascend.worker.v2 import attn_utils
 
     geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
     full = MLAAttentionSpec(**geometry)
-    sliding = SlidingWindowMLASpec(**geometry, sliding_window=8)
+    sliding = PackedSlidingWindowSpec(**geometry, sliding_window=8)
     groups = [
         KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(full) for name in ("a", "b")}),
         KVCacheGroup.from_layers({"c": SlidingWindowManager.layer_config(sliding, sliding_window=8)}),
@@ -867,6 +791,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
         compilation_config=SimpleNamespace(static_forward_context=layers),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
+        additional_config={},
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     # Retain the Ascend allocator's nonzero aligned slice offset.
@@ -892,23 +817,25 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         raise AssertionError("Packed cache allocation must produce final shared runtime views")
 
     monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reject_legacy_reshape)
-    views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [kernel_size] * 2)
+    views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [kernel_size] * 2)
     assert views["alias"] is views["a"]
+    for name in ("a", "b", "c"):
+        layers[name].bind_kv_cache(views[name])
     shape = (2 * (4 // kernel_size), 1, kernel_size, 8)
     for name, offset in (("a", 0), ("b", region), ("c", 0)):
-        view = views[name]
+        view = layers[name].kv_cache
         assert view.shape == shape and view.dtype == dtype and view.is_contiguous()
         assert view.stride() == torch.empty(shape).stride()
         assert view.data_ptr() == storage.data_ptr() + 16 + offset
-    views["c"][1].fill_(2)
-    assert torch.all(views["a"][1] == 2) and not torch.any(views["b"])
+    layers["c"].kv_cache[1].fill_(2)
+    assert torch.all(layers["a"].kv_cache[1] == 2) and not torch.any(layers["b"].kv_cache)
 
     # The common contiguous-component contract rejects a padded physical stride.
     for descriptor in descriptors:
         descriptor.size = 4 * region
     descriptors[0].block_stride = 2 * page
     with pytest.raises(ValueError, match="require dense unpadded layer blocks"):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [kernel_size] * 2)
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [kernel_size] * 2)
 
 
 @pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
@@ -949,6 +876,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
             prefix_cache_retention_interval=retention,
         ),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+        additional_config={},
     )
     configs, layers = {}, {}
     for index in range(42):
@@ -986,15 +914,17 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [64] * 7)
-    base = caches["layer.0"].data_ptr()
-    assert len(caches) == 42 and len({cache.data_ptr() for cache in caches.values()}) == 6
+    for name, cache in caches.items():
+        layers[name].bind_kv_cache(cache)
+    base = layers["layer.0"].kv_cache.data_ptr()
+    assert len(caches) == 42 and len({layers[name].kv_cache.data_ptr() for name in caches}) == 6
     for index in range(42):
-        cache = caches[f"layer.{index}"]
+        cache = layers[f"layer.{index}"].kv_cache
         assert cache.shape == (2, 1, 64, 1000) and cache.dtype == dtype and cache.is_contiguous()
         assert cache.data_ptr() == base + (index % 6) * 2 * full.page_size_bytes
-    caches["layer.0"][0].fill_(9)
-    assert all(torch.all(caches[f"layer.{index}"][0] == 9) for index in range(0, 42, 6))
-    assert not caches["layer.1"].any()
+    layers["layer.0"].kv_cache[0].fill_(9)
+    assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
+    assert not layers["layer.1"].kv_cache.any()
 
     # Architecture names cannot establish budget eligibility: the backend
     # declaration, resolved layout and runner must all permit shared backing.
@@ -1035,6 +965,117 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
     ):
         assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
+    runtime.parallel_config = SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=1)
+    runtime.additional_config = {"enable_kvpp": True}
+    with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
+        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
+
+
+def _decode_index_layer(cache, *, c8: bool):
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    nn.Module.__init__(layer)
+    layer.cache_width = cache.shape[-1]
+    layer.use_pd_decode = True
+    layer.indexer = SimpleNamespace(ratio=4, num_heads=16, budget=511)
+    layer.incremental_index_pool = True
+    layer.use_c8_decode_li = c8
+    layer.use_fp8_cache = True
+    layer.fuse_indexpool_select = True
+    layer.kv_cache = cache
+    layer.decode_index_pages = None
+    layer.decode_index_scales = None
+    return layer
+
+
+def test_flash_backend_runtime_layout_contract():
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    spec = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    shapes, dtypes = attention_backend.FlashAttentionBackend.get_runtime_shapes_and_dtypes(spec, 2, KVCacheLayout.LBNHC)
+    assert shapes == ((2, 1, 4, 8),)
+    assert dtypes == (torch.bfloat16,)
+    assert attention_backend.FlashAttentionBackend.supported_kv_cache_layouts() == (
+        KVCacheLayout.LBNHC,
+        KVCacheLayout.LBHNC,
+    )
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    cache = torch.empty(2, 1, 4, 8)
+    layer.bind_kv_cache((cache,))
+    assert layer.kv_cache is cache
+
+
+@pytest.mark.parametrize("c8", [False, True])
+def test_decode_index_pages_are_shared_by_physical_cache(c8):
+    from vllm_ascend.models.hy_v4_flash.engram import FlashModelState
+
+    first = torch.zeros(2, 1, 64, 1000, dtype=torch.uint8)
+    second = torch.zeros_like(first)
+    aliases = (first.view_as(first), second.view_as(second))
+    layers = {
+        "a": _decode_index_layer(first, c8=c8),
+        "b": _decode_index_layer(second, c8=c8),
+        "c": _decode_index_layer(aliases[0], c8=c8),
+        "d": _decode_index_layer(aliases[1], c8=c8),
+    }
+    state = FlashModelState.__new__(FlashModelState)
+    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    state.device = torch.device("cpu")
+    state.initialize_kv_cache(
+        SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a", "b"]),
+                SimpleNamespace(layer_names=["c", "d"]),
+            ]
+        ),
+        None,
+    )
+
+    assert layers["a"].decode_index_pages is layers["c"].decode_index_pages
+    assert layers["b"].decode_index_pages is layers["d"].decode_index_pages
+    assert layers["a"].decode_index_pages is not layers["b"].decode_index_pages
+    pages = layers["a"].decode_index_pages
+    assert pages.shape == (2, 16, 1, 128)
+    assert pages.dtype == (torch.float8_e4m3fn if c8 else torch.bfloat16)
+    if c8:
+        scales = layers["a"].decode_index_scales
+        assert scales is layers["c"].decode_index_scales
+        assert scales.shape == (2, 16, 1) and scales.dtype == torch.float32
+    else:
+        assert layers["a"].decode_index_scales is None
+        assert layers["b"].decode_index_scales is None
+
+
+@pytest.mark.parametrize("c8", [False, True])
+def test_decode_index_pages_overlay_in_kv_budget(c8):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
+
+    cache = torch.zeros(2, 1, 64, 1000, dtype=torch.uint8)
+    names = [f"layer.{index}" for index in range(12)]
+    layers = {name: _decode_index_layer(cache, c8=c8) for name in names}
+    spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=1000,
+        dtype=torch.uint8,
+        cache_dtype_str=PACKED_CACHE_FORMAT,
+    )
+    groups = [
+        KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names[start : start + 6]})
+        for start in (0, 6)
+    ]
+    runtime = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash")),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+    )
+    per_slot = (64 // 4) * (128 * (1 if c8 else 2) + (4 if c8 else 0))
+    expected = 6 * spec.page_size_bytes + 6 * per_slot
+    assert get_hy4_kv_cache_bytes_per_block(runtime, groups) == expected
+    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == expected
 
 
 def test_flash_backend_uses_public_full_graph_replay():

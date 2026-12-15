@@ -18,6 +18,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -49,7 +50,6 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
     supports_c8_qk_heads,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
-from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import supports_c8_page_layout
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
@@ -178,13 +178,12 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
         del layout
         blocks, heads, tokens, content_bytes = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
         dtype = spec.dtype
-        return ((blocks, tokens, heads, content_bytes // get_dtype_size(dtype)),), (dtype,)
+        return ((blocks, heads, tokens, content_bytes // get_dtype_size(dtype)),), (dtype,)
 
-    @staticmethod
-    def wrap_kv_cache_views(components: list[torch.Tensor]) -> torch.Tensor:
-        # HY4 has one KV head. Keep its packed [B, H, N, C] view without a copy.
-        cache = components[0]
-        return cache.view(cache.shape[0], cache.shape[2], cache.shape[1], cache.shape[3])
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # HY4 has one KV head, so LBNHC and LBHNC are byte-identical.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
 
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
@@ -259,33 +258,6 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 out[:num_tokens].copy_(value)
                 return out
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
-        use_c8_index_pages = layer.use_c8_decode_li and supports_c8_page_layout(block_size, layer.indexer.ratio)
-        if layer.use_c8_decode_li and not use_c8_index_pages:
-            logger.info_once(
-                "HYV4 Flash falls back from paged LIC8 for page size %d and compression ratio %d.",
-                block_size,
-                layer.indexer.ratio,
-            )
-        if (
-            layer.use_pd_decode
-            and layer.indexer is not None
-            and layer.incremental_index_pool
-            and (
-                use_c8_index_pages
-                or (
-                    block_size == 64
-                    and layer.use_fp8_cache
-                    and layer.fuse_indexpool_select
-                    and (layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == (16, 4, 511)
-                )
-            )
-            and layer.decode_index_pages is None
-        ):
-            shape = (cache.shape[0] // block_size, block_size // layer.indexer.ratio, 1)
-            dtype = torch.float8_e4m3fn if use_c8_index_pages else torch.bfloat16
-            layer.decode_index_pages = torch.zeros((*shape, INDEX_DIM), dtype=dtype, device=cache.device)
-            if use_c8_index_pages:
-                layer.decode_index_scales = torch.ones(shape, dtype=torch.float32, device=cache.device)
         if full_graph:
             _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)
             return out
