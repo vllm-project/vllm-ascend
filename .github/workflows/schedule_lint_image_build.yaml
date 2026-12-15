@@ -68,7 +68,7 @@ jobs:
         password: ${{ secrets.QUAY_CI_PASSWORD }}
 
     - name: Build and push
-      if: ${{ github.event_name != 'workflow_dispatch' }}
+      if: ${{ github.event_name != 'workflow_dispatch' && github.repository_owner == 'vllm-project' }}
       uses: docker/build-push-action@v7
       with:
         # For now, we only build amd64 lint image
@@ -83,7 +83,7 @@ jobs:
         provenance: false
 
     - name: Build and push
-      if: ${{ github.event_name == 'workflow_dispatch' }}
+      if: ${{ github.event_name == 'workflow_dispatch' && github.repository_owner == 'vllm-project' }}
       uses: docker/build-push-action@v7
       with:
         # For now, we only build amd64 lint image
