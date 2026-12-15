@@ -1471,14 +1471,23 @@ public:
                     compactCount += extent;
                 } else if (attentionOut) {
                     int32_t kept = 0;
-                    for (int32_t i = 0; i < extent; ++i) {
-                        int32_t device = io.GetValue(i);
-                        int64_t mapped = device < 0 ? -1 :
-                            int64_t(device / blockSpan) * attentionGap + device % blockSpan;
-                        if (!compact) io.SetValue(i, mapped);
-                        else if (mapped >= 0 && mapped < attentionCapacity) {
+                    if (allowSwitch && compact && attentionGap == blockSpan) {
+                        for (int32_t i = 0; i < extent; ++i) {
+                            const int32_t device = io.GetValue(i);
+                            if (device < 0 || device >= attentionCapacity) continue;
                             if (overlap) io.SetValue(kTile + kept, io.GetValue(kTile + i));
-                            io.SetValue(kept++, mapped);
+                            io.SetValue(kept++, device);
+                        }
+                    } else {
+                        for (int32_t i = 0; i < extent; ++i) {
+                            int32_t device = io.GetValue(i);
+                            int64_t mapped = device < 0 ? -1 :
+                                int64_t(device / blockSpan) * attentionGap + device % blockSpan;
+                            if (!compact) io.SetValue(i, mapped);
+                            else if (mapped >= 0 && mapped < attentionCapacity) {
+                                if (overlap) io.SetValue(kTile + kept, io.GetValue(kTile + i));
+                                io.SetValue(kept++, mapped);
+                            }
                         }
                     }
                     if (compact) {
