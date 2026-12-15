@@ -16,8 +16,8 @@
 #
 """Ascend adapter for Mistral Large 4.
 
-The adapter selects Ascend attention during construction of the target
-and DSpARK decoder layers.
+Upstream builds the model for CUDA and ROCm. Two groups of things do not
+carry over to NPU, and this module replaces both.
 
 **The hand-fused Triton kernels need no work.** Upstream gates every one of
 them on ``current_platform.is_rocm()``
@@ -27,12 +27,15 @@ them on ``current_platform.is_rocm()``
 particular ``SSMaxScaling.forward`` falls back to ``q * (log_pos * s + b)``,
 so scalable softmax is correct here without a new kernel.
 
-The Ascend execution paths cover the following differences.
+What this module does replace:
 
 * **The indexer / QKV stream overlap.** Upstream forks the indexer onto an aux
   CUDA stream and joins it with ``torch.cuda.Event``s. Neither exists on NPU,
   so :class:`AscendMistralMLAAttention` runs the two serially. The math is
   identical; only the overlap is lost.
+* **``record_logical_topk_ready``.** Upstream calls it on the attention impl
+  for sparse layers. The Ascend SFA impl has no such method, so the call is
+  made only where it exists.
 * **FlashComm1.** Keep residual, normalization and MoE token rows sharded,
   gathering attention inputs and reduce-scattering its output projection.
   Model outputs and DSpARK taps retain their original full-token layout.

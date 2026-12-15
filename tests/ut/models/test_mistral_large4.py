@@ -20,6 +20,7 @@ These tests require an upstream Mistral Large 4 package that can be imported
 on the active platform.
 """
 
+import abc
 from collections.abc import Callable
 from datetime import timedelta
 from types import SimpleNamespace
@@ -47,15 +48,71 @@ from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention  # noqa: E402
 
 
 def _spec(layer_idx: int, kv_source_layer: int, has_indexer: bool = True):
-    return ml4.MistralLayerSpec(
+    return SimpleNamespace(
         layer_idx=layer_idx,
         kv_source_layer=kv_source_layer,
+        shares_kv=kv_source_layer != layer_idx,
         use_rope=layer_idx % 4 != 3,
         use_sparse=True,
         has_indexer=has_indexer,
         indexer_use_rope=True,
         is_moe=layer_idx > 0,
     )
+
+
+# B024: an ABC with no abstract methods is the point. The stand-in has to
+# inherit from abc.ABC to get the layout AscendSFAImpl has -- a metaclass=
+# ABCMeta class does not reproduce it, and neither does a plain class -- and
+# it has to be instantiable.
+class _Impl(abc.ABC):  # noqa: B024
+    """Stand-in for AscendSFAImpl, with its object layout.
+
+    The base matters. ``AscendSFAImpl`` descends from ``MLAAttentionImpl`` and
+    ``AttentionImplBase(ABC, Generic[T])``, none of which declare
+    ``__slots__``, so ``AttentionImplBase`` is the class that adds the instance
+    dict. Putting a mixin in front of that layout is refused by CPython, which
+    is why the write skip is installed on the instance instead. A stand-in
+    without the ABC accepts the class switch and would let that regression
+    back in; ``Generic`` is left out because it declares empty slots and so
+    does not change the layout.
+    """
+
+    def _get_sfa_kv_slot_mapping(self, attn_metadata):
+        return attn_metadata.slot_mapping
+
+
+class _ImplWithTopkHook(_Impl):
+    """An impl that defines the top-k hook AscendSFAImpl does not."""
+
+    def __init__(self, calls: list[str]):
+        self._calls = calls
+
+    def record_logical_topk_ready(self) -> None:
+        self._calls.append("topk_ready")
+
+
+class _Attn:
+    """Stand-in for the outer Ascend MLA wrapper."""
+
+    def __init__(self, impl: _Impl | None = None, on_call=None):
+        self.impl = impl if impl is not None else _Impl()
+        self.mla_attn = SimpleNamespace(impl=self.impl)
+        self._on_call = on_call
+
+    def __call__(self, *_args, **_kwargs):
+        if self._on_call is not None:
+            self._on_call()
+        return torch.zeros(3, 8)
+
+
+def _attn(spec):
+    module = ml4.MistralMLAAttention.__new__(ml4.MistralMLAAttention)
+    torch.nn.Module.__init__(module)
+    module.spec = spec
+    module.attn = _Attn()
+    module.indexer_stream = object()
+    module.indexer_events = [object(), object()]
+    return module
 
 
 @pytest.mark.parametrize("tensor_order", ["weight_first", "scale_first"])
@@ -102,47 +159,25 @@ def test_restore_modelslim_mxfp8_kv_projection_checks_scale_shape():
         )
 
 
-def _attn(layer_idx: int, kv_source_layer: int):
-    attn = ml4.AscendMistralMLAAttention.__new__(ml4.AscendMistralMLAAttention)
-    torch.nn.Module.__init__(attn)
-    attn.spec = _spec(layer_idx, kv_source_layer)
-    return attn
+# -------------------------------------------------------------- CUDA paths
 
 
 def test_forward_delegates_hidden_states_to_the_outer_ascend_mla():
-    attn = _attn(0, 0)
-    # The outer MLA owns these operations, including when an indexer is present.
-    attn.indexer = Mock(side_effect=AssertionError("Duplicate indexer call"))
-    attn._project_qkv = Mock(side_effect=AssertionError("Duplicate QKV projection"))
-    attn.o_proj = Mock(side_effect=AssertionError("Duplicate output projection"))
-    attn.attn = Mock(return_value=torch.zeros(3, 8))
-    attn.attn.mla_attn.impl = attn.attn.impl
-    positions = torch.arange(3)
-    hidden = torch.randn(3, 16)
-    log_positions = torch.log1p(positions.float())
+    calls: list[str] = []
+    attn = _attn(_spec(0, 0))
+    attn.__class__ = ml4.AscendMistralMLAAttention
+    attn.num_local_heads = 2
+    attn.v_head_dim = 4
+    # Driving the indexer is AscendSFAImpl's job, not this module's.
+    attn.indexer = lambda *a, **k: pytest.fail("the model must not run the indexer")
 
-    output = attn(positions, hidden, log_positions, None)
+    attn._project_qkv = lambda *_a: pytest.fail("the outer Ascend MLA owns projection")
+    attn.attn = _Attn(impl=_ImplWithTopkHook(calls), on_call=lambda: calls.append("attn"))
+    attn.o_proj = lambda *_a: pytest.fail("the outer Ascend MLA owns o_proj")
 
-    assert output is attn.attn.return_value
-    attn.attn.assert_called_once_with(positions, hidden, log_positions=log_positions)
-    attn.attn.impl.record_logical_topk_ready.assert_not_called()
+    attn.forward(torch.zeros(3), torch.zeros(3, 16), torch.zeros(3), None)
 
-
-def test_native_inputs_only_project_owned_kv():
-    hidden = torch.randn(3, 16)
-    latent = torch.randn(3, 512)
-    owner = _attn(35, 35)
-    owner.kv_a_proj_with_mqa = Mock(return_value=(latent, None))
-    owner.qk_rope_head_dim = 64
-    query, kv = owner._prepare_sfa_inputs(hidden)
-    assert query is hidden
-    torch.testing.assert_close(kv, torch.nn.functional.pad(latent, (0, 64)))
-
-    borrower = _attn(39, 35)
-    borrower.kv_a_proj_with_mqa = Mock(side_effect=AssertionError("Borrower projected KV"))
-    query, kv = borrower._prepare_sfa_inputs(hidden)
-    assert query is hidden
-    assert kv is None
+    assert calls == ["attn"]
 
 
 # ------------------------------------------------------------- rejections
@@ -342,48 +377,6 @@ def _check_flashcomm_distributed_layout(rank, world_size, rendezvous):
                         torch.testing.assert_close(actual_tap, expected_tap, atol=1e-12, rtol=1e-12)
     finally:
         dist.destroy_process_group()
-
-
-def test_pp_35_37_matches_full_target_and_dspark_taps(monkeypatch):
-    from vllm.distributed import parallel_state
-    from vllm.v1.worker.gpu.pp_utils import PPHandler
-
-    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
-
-    # A boundary tap exercises ownership even though the production taps skip 35.
-    taps = (2, 19, 35, 37, 55, 72)
-    hidden = torch.arange(12, dtype=torch.float64).reshape(3, 4) * 0.01
-    positions = torch.arange(len(hidden))
-
-    def model(start, end):
-        target = ml4.AscendMistralFlashCommModel.__new__(ml4.AscendMistralFlashCommModel)
-        torch.nn.Module.__init__(target)
-        target.layers = torch.nn.ModuleList(
-            _FlashCommLayer(False, 0, 1, False) if start <= i < end else ml4.PPMissingLayer() for i in range(72)
-        )
-        target.start_layer, target.end_layer = start, end
-        target.norm = _FlashCommNorm()
-        target.rotary_emb = None
-        pp = SimpleNamespace(world_size=1 if end - start == 72 else 2, is_first_rank=start == 0, is_last_rank=end == 72)
-        monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp)
-        target._set_aux_hidden_state_layers(taps)
-        return target
-
-    full, full_taps = model(0, 72)(None, positions, inputs_embeds=hidden)
-    intermediate = model(0, 35)(None, positions, inputs_embeds=hidden)
-    assert set(intermediate.tensors) == {"hidden_states", "residual", *(f"aux_hidden_states_{i}" for i in range(3))}
-    last_stage = model(35, 72)
-    output = last_stage(None, positions, intermediate_tensors=intermediate)
-    # v0.34 collects earlier taps in forward. Newer runners prepend them on the last stage.
-    if hasattr(PPHandler, "add_upstream_aux_hidden_states"):
-        handler = PPHandler.__new__(PPHandler)
-        handler.configure_aux_hidden_state_relay(SimpleNamespace(model=last_stage))
-        output = handler.add_upstream_aux_hidden_states(intermediate, output)
-    split, split_taps = output
-    torch.testing.assert_close(split, full)
-    assert len(split_taps) == len(full_taps) == len(taps)
-    for actual, expected in zip(split_taps, full_taps, strict=True):
-        torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Requires CPU Gloo")

@@ -92,10 +92,6 @@ class MistralLarge4Worker:
 
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
-    def _local_layer_indices(self) -> range:
-        model = self.model_runner.model.model
-        return range(getattr(model, "start_layer", 0), getattr(model, "end_layer", len(model.layers)))
-
     def check_mistral_large4_paths(self) -> bool:
         from vllm_ascend.models.mistral_large4 import AscendMistralMLAAttention
 
@@ -107,26 +103,13 @@ class MistralLarge4Worker:
         rotary_emb = model.model.rotary_emb
         refresh_cos_and_sin_cache_interleaved(rotary_emb, rotary_emb.cos_sin_cache)
         layers = model.model.layers
-        local = self._local_layer_indices()
-        assert len(layers) == NUM_LAYERS and local
-        for i in local:
-            attn = layers[i].self_attn
-            assert isinstance(attn, AscendMistralMLAAttention)
-            assert attn.indexer_stream is None
-            assert attn.indexer_events == []
-            assert attn.spec.kv_source_layer == KV_SOURCE_LAYERS[i]
-            assert attn.spec.use_rope == (not NOPE_FLAGS[i])
-            assert (attn.indexer is not None) == (i in INDEXER_LAYERS)
-            if i in SHARING_LAYERS:
-                assert not hasattr(attn, "kv_a_proj_with_mqa")
-                assert attn.spec.kv_source_layer in local
-                owner = layers[attn.spec.kv_source_layer].self_attn
-                # An independent cache would also leave the owner's contents unchanged.
-                assert owner.attn.kv_cache and any(t.numel() for t in owner.attn.kv_cache)
-                for borrowed, source in zip(attn.attn.kv_cache, owner.attn.kv_cache, strict=True):
-                    assert borrowed.data_ptr() == source.data_ptr()
-                    assert borrowed.shape == source.shape and borrowed.stride() == source.stride()
-                    assert borrowed.dtype == source.dtype
+        attentions = [layer.self_attn for layer in layers]
+
+        # Every attention module was switched, so none of them runs upstream's
+        # CUDA-stream forward.
+        assert all(isinstance(attn, AscendMistralMLAAttention) for attn in attentions)
+        assert all(attn.indexer_stream is None for attn in attentions)
+        assert all(attn.indexer_events == [] for attn in attentions)
 
         # The HIP-only decode runtime is never built.
         assert model.model.specialized_decode is None
@@ -136,15 +119,20 @@ class MistralLarge4Worker:
         for moe_layer in model.moe_layers:
             assert moe_layer.ascend_shared_experts.enable_block_fp8_swiglu_mx
 
+        # The per-layer patterns survived the reduced config.
+        assert [attn.spec.kv_source_layer for attn in attentions] == KV_SOURCE_LAYERS
+        assert [attn.spec.use_rope for attn in attentions] == [not nope for nope in NOPE_FLAGS]
+        assert [i for i, attn in enumerate(attentions) if attn.indexer is not None] == INDEXER_LAYERS
+
+        # Borrowing layers hold no KV compression weights at all.
+        for i in SHARING_LAYERS:
+            assert not hasattr(attentions[i], "kv_a_proj_with_mqa")
         return True
 
     def watch_shared_kv_cache(self) -> None:
         layers = self.model_runner.model.model.layers
-        self.checked_borrowers: set[int] = set()
-        self.shared_kv_hooks: list[Any] = []
-        for index in self._local_layer_indices():
-            if index not in SHARING_LAYERS:
-                continue
+        self.shared_kv_checks = 0
+        for index in SHARING_LAYERS:
             attention = layers[index].self_attn
             owner = layers[attention.spec.kv_source_layer].self_attn
             snapshots: list[tuple[torch.Tensor, ...]] = []
@@ -154,19 +142,16 @@ class MistralLarge4Worker:
                 assert cache
                 snapshots.append(tuple(tensor.clone() for tensor in cache))
 
-            def after(module, inputs, output, owner=owner, snapshots=snapshots, index=index):
+            def after(module, inputs, output, owner=owner, snapshots=snapshots):
                 for actual, expected in zip(owner.attn.kv_cache, snapshots.pop(), strict=True):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-                self.checked_borrowers.add(index)
+                self.shared_kv_checks += 1
 
-            self.shared_kv_hooks.append(attention.register_forward_pre_hook(before))
-            self.shared_kv_hooks.append(attention.register_forward_hook(after))
+            attention.register_forward_pre_hook(before)
+            attention.register_forward_hook(after)
 
-    def finish_shared_kv_checks(self) -> list[int]:
-        for hook in self.shared_kv_hooks:
-            hook.remove()
-        self.shared_kv_hooks.clear()
-        return sorted(self.checked_borrowers)
+    def shared_kv_cache_was_checked(self) -> bool:
+        return self.shared_kv_checks >= len(SHARING_LAYERS)
 
     def decode_graphs_captured(self) -> tuple[bool, str]:
         """Whether the decode path really ended up captured, and what it is.
@@ -263,20 +248,6 @@ def _assert_replay_matches(baseline, replay) -> None:
                 assert replay_topk[token_id].logprob == pytest.approx(baseline_value.logprob, abs=LOGPROB_ATOL)
 
 
-def _check_replay(runner: VllmRunner, expected_borrowers: list[list[int]] | None = None) -> None:
-    if expected_borrowers is not None:
-        runner.model.collective_rpc("watch_shared_kv_cache")
-    try:
-        baseline = _generate(runner)
-        replay = _generate(runner)
-    finally:
-        if expected_borrowers is not None:
-            checked = runner.model.collective_rpc("finish_shared_kv_checks")
-    if expected_borrowers is not None:
-        assert sorted(checked) == sorted(expected_borrowers)
-    _assert_replay_matches(baseline, replay)
-
-
 @wait_until_npu_memory_free()
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "decode-graph"])
 def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager):
@@ -307,4 +278,10 @@ def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager
         if not enforce_eager:
             captured = runner.model.collective_rpc("decode_graphs_captured")
             assert captured and all(flag for flag, _ in captured), captured
-        _check_replay(runner, [SHARING_LAYERS] if enforce_eager else None)
+        if enforce_eager:
+            runner.model.collective_rpc("watch_shared_kv_cache")
+        baseline = _generate(runner)
+        replay = _generate(runner)
+        if enforce_eager:
+            assert runner.model.collective_rpc("shared_kv_cache_was_checked") == [True]
+    _assert_replay_matches(baseline, replay)

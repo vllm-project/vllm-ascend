@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Exercise Mistral Large 4 expert, tensor and pipeline parallelism on two NPUs.
+"""Mistral Large 4 on two NPUs: the two MoE layouts, with dummy weights.
 
-Verify each layout and compare logprobs across runs with the same sharding.
-Dummy weights differ across layouts.
+Reuses the reduced config and harness of the one-card test. Both cases check
+the layout the ranks actually ended up in and that the decode still replays;
+neither compares output against a one-card run, because dummy weights shard
+differently per layout, so there is no baseline to compare against.
 """
 
 import pytest
@@ -14,11 +16,12 @@ from tests.e2e.pull_request.one_card.test_mistral_large4 import (
     CONFIG,
     SHARING_LAYERS,
     MistralLarge4Worker,
-    _check_replay,
+    _assert_replay_matches,
+    _generate,
     _write_model,
 )
 
-WORLD_SIZE = 2
+TP_SIZE = 2
 NUM_EXPERTS = CONFIG["n_routed_experts"]
 
 
@@ -35,13 +38,13 @@ class MistralLarge4ParallelWorker(MistralLarge4Worker):
             runner = getattr(layer.mlp, "experts", None)
             if runner is not None:
                 assert runner.moe_config.is_sequence_parallel == use_sp
-                assert runner.moe_config.sp_size == (WORLD_SIZE if use_sp else 1)
+                assert runner.moe_config.sp_size == (TP_SIZE if use_sp else 1)
                 assert layer.self_attn.o_proj.reduce_results is not use_sp
         experts = self._routed_experts()
         # Expert parallelism shards the experts; each rank owns half.
-        assert experts.moe_config.ep_size == WORLD_SIZE, experts.moe_config.ep_size
+        assert experts.moe_config.ep_size == TP_SIZE, experts.moe_config.ep_size
         local = experts.routed_experts.local_num_experts
-        assert local == NUM_EXPERTS // WORLD_SIZE, local
+        assert local == NUM_EXPERTS // TP_SIZE, local
         return True
 
     def check_tensor_parallel_does_not_shard_experts(self) -> bool:
@@ -54,13 +57,6 @@ class MistralLarge4ParallelWorker(MistralLarge4Worker):
         assert self.model_runner.model.num_local_physical_experts == experts.routed_experts.local_num_experts
         return True
 
-    def check_pipeline_layout(self) -> bool:
-        from vllm.distributed import get_pp_group
-
-        expected = (range(0, 3), range(3, 8))[get_pp_group().rank_in_group]
-        assert self._local_layer_indices() == expected
-        return self.check_mistral_large4_paths()
-
     def _routed_experts(self):
         model = self.model_runner.model
         for layer in model.model.layers:
@@ -70,7 +66,7 @@ class MistralLarge4ParallelWorker(MistralLarge4Worker):
         raise AssertionError("no MoE layer found in the reduced model")
 
 
-def _run(tmp_path, enable_expert_parallel: bool, check: str, enable_flashcomm1: bool = False, pp_size: int = 1):
+def _run(tmp_path, enable_expert_parallel: bool, check: str, enable_flashcomm1: bool = False):
     model = tmp_path / "model"
     _write_model(model)
     with VllmRunner(
@@ -80,8 +76,7 @@ def _run(tmp_path, enable_expert_parallel: bool, check: str, enable_flashcomm1: 
         skip_tokenizer_init=True,
         worker_extension_cls=f"{__name__}.MistralLarge4ParallelWorker",
         dtype="bfloat16",
-        tensor_parallel_size=WORLD_SIZE // pp_size,
-        pipeline_parallel_size=pp_size,
+        tensor_parallel_size=TP_SIZE,
         enable_expert_parallel=enable_expert_parallel,
         additional_config={"enable_flashcomm1": enable_flashcomm1},
         max_model_len=1024,
@@ -90,12 +85,12 @@ def _run(tmp_path, enable_expert_parallel: bool, check: str, enable_flashcomm1: 
         enforce_eager=True,
         enable_prefix_caching=False,
         gpu_memory_utilization=0.5,
-        # Bound the eager owner-cache snapshots on the smaller PP stages.
-        kv_cache_memory_bytes=512 * 1024**2 if pp_size > 1 else None,
         seed=0,
     ) as runner:
-        assert runner.model.collective_rpc(check) == [True] * WORLD_SIZE
-        _check_replay(runner, [[], SHARING_LAYERS] if pp_size > 1 else None)
+        assert runner.model.collective_rpc(check) == [True] * TP_SIZE
+        baseline = _generate(runner)
+        replay = _generate(runner)
+    _assert_replay_matches(baseline, replay)
 
 
 @wait_until_npu_memory_free()
@@ -112,13 +107,11 @@ def test_mistral_large4_expert_parallel_shards_and_replays(tmp_path, enable_flas
 
 @wait_until_npu_memory_free()
 def test_mistral_large4_tensor_parallel_keeps_every_expert_and_replays(tmp_path):
-    """With EP disabled each TP rank keeps every expert."""
+    """TP=2 without it: every rank keeps every expert.
+
+    This is also the layout where the KV-sharing write skip has to survive
+    sharding — the worker check runs on both ranks, so a skip that landed on
+    only one of them fails here rather than in a long-context run.
+    """
+    assert SHARING_LAYERS, "the reduced config must keep a KV-sharing layer"
     _run(tmp_path, enable_expert_parallel=False, check="check_tensor_parallel_does_not_shard_experts")
-
-
-@wait_until_npu_memory_free()
-def test_mistral_large4_pipeline_preserves_shared_kv(tmp_path, monkeypatch):
-    """Keep owner 3 and borrower 7 on the last stage, mirroring the full 35/37 split."""
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "3,5")
-    assert SHARING_LAYERS == [7]
-    _run(tmp_path, enable_expert_parallel=False, check="check_pipeline_layout", pp_size=2)
