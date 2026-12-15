@@ -15,6 +15,7 @@ pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly mode
 
 if not vllm_version_is("0.34.0"):
     from vllm.models.hy_v4.common import dfly_speculator as upstream_dfly
+    from vllm.v1.worker.dp_utils import skip_dp_coordination
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
@@ -439,6 +440,9 @@ def test_shared_vocab_skip_and_local_warmup_do_not_launch_queries():
     sync = SimpleNamespace(num_reqs=2, skip_drafts=True)
     assert run_propose(spec, batch, dp_sync_state=sync).eq(-1).all()
     assert run_propose(spec, batch, dummy_run=True).eq(-1).all()
+    with skip_dp_coordination():
+        local = SimpleNamespace(num_reqs=batch.num_reqs, skip_drafts=False)
+        assert run_propose(spec, batch, dummy_run=True, dp_sync_state=local).eq(-1).all()
     with pytest.raises(RuntimeError, match="requires DP coordination"):
         run_propose(spec, batch)
     spec.query_model.assert_not_called()

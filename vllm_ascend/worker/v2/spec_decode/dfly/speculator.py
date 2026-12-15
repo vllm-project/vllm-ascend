@@ -13,6 +13,7 @@ from vllm.model_executor.model_loader.utils import get_draft_load_config, proces
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs, HYV4DFlyQueryModel, HYV4DFlySpeculator
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype, set_default_torch_dtype
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -24,7 +25,7 @@ from vllm_ascend.models.hy_v4_flash.dfly import (
     FlashDFlyDraft,
     FlashDFlyQueryAdapter,
 )
-from vllm_ascend.ops.vocab_parallel_embedding import requires_draft_vocab_dp_sync
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, requires_draft_vocab_dp_sync
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
 from .aclgraph import DFlyAclGraphManager
@@ -112,6 +113,14 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self.reuse = AscendDFlyTargetReuse(target_model, draft, self.max_num_tokens, self.query_capacity, self.device)
         self.target = self.reuse.target
         draft.bind_lm_head(self.target.lm_head)
+        # Reuse the shard-local projection for target verification without sharing sampling state.
+        processor = self.target.logits_processor
+        if (
+            isinstance(processor, AscendLogitsProcessor)
+            and processor.projection_hook is None
+            and getattr(self.target.lm_head, "projection_hook", None) is None
+        ):
+            processor.projection_hook = draft.logits_processor.projection_hook
         self.query_model = HYV4DFlyQueryModel(
             FlashDFlyQueryAdapter(draft, self.target), self.draft_tokens, self._sample_step
         )
@@ -300,7 +309,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
 
         local_reqs = 0 if dummy_run or num_speculative_tokens == 0 else num_reqs
         if shared_vocab:
-            if dp_sync_state is None:
+            # Local warmup can return rank-local counts in a DPSyncState.
+            if dp_sync_state is None or should_skip_dp_coordination():
                 if dummy_run:
                     return result.fill_(-1)
                 raise RuntimeError("DFly with shared vocabulary requires DP coordination during inference")

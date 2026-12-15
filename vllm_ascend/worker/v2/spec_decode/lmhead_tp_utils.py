@@ -13,10 +13,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-def requires_draft_dp_sync(speculator: object) -> bool:
-    return isinstance(speculator, LmheadTPDraftSamplingMixin) and speculator.requires_dp_vocab_sync()
-
-
 class LmheadTPDraftSamplingMixin:
     """Align draft LM-head collectives without exposing padding to sampling.
 
@@ -37,9 +33,6 @@ class LmheadTPDraftSamplingMixin:
     # alignment (DSpark wraps compute_draft_logits; DFlash2 aligns rows in
     # compute_candidates). Paths without such alignment opt out, e.g. LiLiCorr.
     _lmhead_tp_sample_draft_supported = True
-
-    def requires_dp_vocab_sync(self) -> bool:
-        return False
 
     def _lmhead_tp_max_num_logits(self) -> int:
         return lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps + 1)

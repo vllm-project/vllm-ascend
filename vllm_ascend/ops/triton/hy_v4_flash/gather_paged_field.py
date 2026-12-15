@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 _WORD_BYTES = torch.int32.itemsize
@@ -144,6 +145,7 @@ def supports_paged_cache_copy(cache, table, block_size):
     return (
         HAS_TRITON
         and cache.device.type == "npu"
+        and is_950()
         and cache.dtype == torch.uint8
         and cache.ndim == 2
         and cache.is_contiguous()

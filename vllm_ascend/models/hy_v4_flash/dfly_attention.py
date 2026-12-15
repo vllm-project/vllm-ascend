@@ -16,6 +16,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.triton_utils import HAS_TRITON, triton
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
@@ -99,6 +100,7 @@ def get_mxfp8_scale_alg(linear: nn.Module, x: torch.Tensor) -> int | None:
         and scheme.use_mxfp8
         and scheme.mxfp8_method.group_size == 32
         and not any(getattr(linear, "mxfp8_tp_padding", (0, 0)))
+        and is_950()
         and x.device.type == "npu"
         and x.dtype == torch.bfloat16
         and x.ndim == 2
@@ -165,7 +167,7 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         self.register_buffer("_decode_key_projection", None, persistent=False)
         self.register_buffer("_decode_value_projection", None, persistent=False)
         self.fuse_q_norm = hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
-        self.fuse_output_gate = HAS_TRITON and vllm_config.model_config.dtype == torch.bfloat16
+        self.fuse_output_gate = is_950() and HAS_TRITON and vllm_config.model_config.dtype == torch.bfloat16
         if self.fuse_output_gate:
             register_flash_attention_gate_warmup(vllm_config.model_config.dtype, self.local_heads * self.v_dim)
         self.target_attention: ref[DFlyTargetAttention] | None = None
@@ -243,7 +245,8 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         query, wv = self._absorb_query(q_nope, q_pe)
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         share_history = (
-            query.device.type == "npu"
+            is_950()
+            and query.device.type == "npu"
             and self.use_fp8_cache
             and cache.dtype == torch.uint8
             and source.kv_storage_width == query_kv.shape[-1] == C8_ROW_BYTES
