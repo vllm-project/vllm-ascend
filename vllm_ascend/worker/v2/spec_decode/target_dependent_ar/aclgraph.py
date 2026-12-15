@@ -186,7 +186,19 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     *(self.speculator.num_speculative_steps,),
                 )
 
-            CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
+            if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+                super().capture(
+                    forward_fn,
+                    model_state,
+                    input_buffers,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    progress_bar_desc=progress_bar_desc,
+                    specialize_spec_tokens=self.speculator.speculative_config.uses_dynamic_speculative_decoding(),
+                )
+            else:
+                CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
@@ -194,6 +206,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
+        if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+            return super().run_fullgraph(desc)
         assert self.update_stream is not None
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
