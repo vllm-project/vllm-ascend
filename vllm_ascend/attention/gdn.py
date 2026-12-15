@@ -576,6 +576,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
+        *,
+        projected_qkvz: torch.Tensor | None = None,
     ):
         """
         Forward pass with three parts:
@@ -610,7 +612,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
+                if projected_qkvz is not None:
+                    packed_qkvz = projected_qkvz
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                elif torch.compiler.is_compiling():
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -629,7 +634,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     main_stream.wait_event(ba_ready)
                 num_tokens = packed_qkvz.size(0)
             elif not self.gqa_interleaved_layout:
-                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                if projected_qkvz is None:
+                    mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                else:
+                    mixed_qkvz = projected_qkvz
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
