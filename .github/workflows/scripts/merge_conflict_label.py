@@ -2,13 +2,13 @@
 # Licensed under the Apache License, Version 2.0.
 """Maintain the merge-conflicts label without checking out PR code."""
 
-import http.client
 import json
 import os
 import time
 import urllib.error
 import urllib.request
-from collections import Counter
+from http.client import IncompleteRead
+from itertools import count
 from pathlib import Path
 
 LABEL = "merge-conflicts"
@@ -16,7 +16,7 @@ COMMENT = "This pull request has conflicts, please resolve those before we can e
 PAGE_SIZE = 100
 WRITE_BATCH_SIZE = 20
 RETRY_DELAYS = (10, 10, 10)
-REQUEST_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead)
+REQUEST_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead, json.JSONDecodeError)
 
 PR_FIELDS = """
 fragment ConflictStatus on PullRequest {
@@ -52,100 +52,118 @@ query($owner: String!, $repo: String!, $label: String!, $ids: [ID!]!) {
 )
 
 
-def github(method, path, body=None):
-    request = urllib.request.Request(
-        f"https://api.github.com/{path}",
-        method=method,
-        headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Content-Type": "application/json"},
-        data=json.dumps(body).encode() if body is not None else None,
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+class QueryError(Exception):
+    """The GraphQL response cannot be used to decide label changes."""
 
 
-def github_read(*args):
-    """Retry reads only. A failed response to a write may hide a successful mutation or comment."""
-    for attempt, delay in enumerate((1, 2, 4), start=1):
-        try:
-            return github(*args)
-        except urllib.error.HTTPError as error:
-            if error.code not in (408, 429, 500, 502, 503, 504):
-                raise
-            if error.code == 429:
-                delay = int(error.headers.get("Retry-After", 60))
-            reason = f"HTTP {error.code}"
-        except REQUEST_ERRORS as error:
-            reason = str(error)
-        print(f"GitHub read failed ({reason}). Retry {attempt}/3 in {delay}s")
-        time.sleep(delay)
-    return github(*args)
+READ_ERRORS = REQUEST_ERRORS + (QueryError,)
 
 
-def graphql(repo, query, **variables):
-    owner, name = repo.split("/")
-    variables.update(owner=owner, repo=name, label=LABEL)
-    result = github_read("POST", "graphql", {"query": query, "variables": variables})
-    if result.get("errors"):
-        raise RuntimeError(result["errors"])
-    return result["data"]
+class GitHub:
+    def __init__(self, repo):
+        self.repo = repo
+
+    def request(self, method, path, body=None):
+        """Send one request. Never replay writes after an ambiguous failure."""
+        request = urllib.request.Request(
+            f"https://api.github.com/{path}",
+            method=method,
+            headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Content-Type": "application/json"},
+            data=json.dumps(body).encode() if body is not None else None,
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+
+    def read(self, *args):
+        """Retry transient read failures independently of GitHub's UNKNOWN mergeability."""
+        for attempt, delay in enumerate((1, 2, 4), start=1):
+            try:
+                return self.request(*args)
+            except urllib.error.HTTPError as error:
+                retry_after = error.headers.get("Retry-After")
+                if error.headers.get("X-RateLimit-Remaining") == "0":
+                    raise
+                if error.code == 429 or (error.code == 403 and retry_after):
+                    delay = int(retry_after) if retry_after else 60 * delay
+                elif error.code not in (408, 500, 502, 503, 504):
+                    raise
+                reason = f"HTTP {error.code}"
+            except REQUEST_ERRORS as error:
+                reason = type(error).__name__
+            print(f"GitHub read failed ({reason}). Retry {attempt}/3 in {delay}s")
+            time.sleep(delay)
+        return self.request(*args)
+
+    def query(self, query, **variables):
+        owner, name = self.repo.split("/")
+        variables.update(owner=owner, repo=name, label=LABEL)
+        result = self.read("POST", "graphql", {"query": query, "variables": variables})
+        if result.get("errors"):
+            raise QueryError("GraphQL query failed")
+        data = result["data"]
+        label = data["repository"]["label"]
+        if label is None:
+            raise QueryError(f"Missing label {LABEL}")
+        return data, label["id"]
 
 
-def open_pr_pages(repo, base):
-    cursor = None
-    while True:
-        data = graphql(repo, OPEN_PRS, base=base, after=cursor, first=PAGE_SIZE)
-        page = data["repository"]["pullRequests"]
-        yield page["nodes"], data["repository"]["label"]["id"]
-        if not page["pageInfo"]["hasNextPage"]:
-            return
-        cursor = page["pageInfo"]["endCursor"]
+def has_conflict_label(labels):
+    return any(label["name"] == LABEL for label in labels)
 
 
-def post_reminder(repo, number, changes):
+def on_label_change(api, number, added):
+    """Report confirmed changes only. A failed comment does not undo the label."""
+    if not added:
+        print(f"PR #{number}: removed {LABEL}")
+        return
+    print(f"PR #{number}: added {LABEL}")
     try:
-        github("POST", f"repos/{repo}/issues/{number}/comments", {"body": COMMENT})
+        api.request("POST", f"repos/{api.repo}/issues/{number}/comments", {"body": COMMENT})
     except REQUEST_ERRORS as error:
-        changes["comments_failed"] += 1
         print(f"::error::Failed to post conflict reminder on #{number}: {error!r}")
-        return
-    print(f"Posted conflict reminder on #{number}")
-
-
-def reconcile(repo, number, changes):
-    """Handle a single PR event directly, without a repository scan."""
-    pr = github_read("GET", f"repos/{repo}/pulls/{number}")
-    if pr["state"] != "open":
-        print(f"PR #{number} is closed. Skipping.")
-        return
-    if pr["mergeable"] is None:
-        print(f"PR #{number}: mergeability unknown. Deferring.")
-        return pr["node_id"]
-
-    labeled = any(label["name"] == LABEL for label in pr["labels"])
-    status = "MERGEABLE" if pr["mergeable"] else "CONFLICTING"
-    print(f"PR #{number}: live status={status}, {LABEL}={'present' if labeled else 'absent'}")
-    issue = f"repos/{repo}/issues/{number}"
-    if not pr["mergeable"] and not labeled:
-        github("POST", f"{issue}/labels", {"labels": [LABEL]})
-        changes["added"] += 1
-        print(f"Added {LABEL} to #{number}")
-        post_reminder(repo, number, changes)
-    elif pr["mergeable"] and labeled:
-        try:
-            github("DELETE", f"{issue}/labels/{LABEL}")
-            changes["removed"] += 1
-            print(f"Removed {LABEL} from #{number}")
-        except urllib.error.HTTPError as error:
-            # A concurrent PR update may already have removed the label.
-            if error.code != 404:
-                raise
-            print(f"PR #{number}: {LABEL} already absent.")
     else:
-        print(f"PR #{number}: label already matches. No change needed.")
+        print(f"PR #{number}: posted conflict reminder")
 
 
-def update_labels(repo, prs, label_id, changes):
-    """Use one mutation per batch, with an independent result for each PR."""
+def reconcile_pr(api, number):
+    """Check only the PR that triggered this run. Defer an unknown result to the batch query."""
+    try:
+        pr = api.read("GET", f"repos/{api.repo}/pulls/{number}")
+    except REQUEST_ERRORS as error:
+        print(f"::error::Could not read PR #{number}: {error!r}")
+        return {}
+    if pr["state"] != "open":
+        print(f"PR #{number}: closed, skipped")
+        return {}
+    if pr["mergeable"] is None:
+        print(f"PR #{number}: UNKNOWN, deferring label check")
+        return {pr["node_id"]: number}
+
+    needs_label = not pr["mergeable"]
+    if needs_label == has_conflict_label(pr["labels"]):
+        status = "CONFLICTING" if needs_label else "MERGEABLE"
+        print(f"PR #{number}: {status}, {LABEL} {'present' if needs_label else 'absent'}, unchanged")
+        return {}
+
+    labels = f"repos/{api.repo}/issues/{number}/labels"
+    try:
+        if needs_label:
+            api.request("POST", labels, {"labels": [LABEL]})
+        else:
+            api.request("DELETE", f"{labels}/{LABEL}")
+    except REQUEST_ERRORS as error:
+        # A concurrent scan may already have removed the label.
+        if not needs_label and isinstance(error, urllib.error.HTTPError) and error.code == 404:
+            print(f"PR #{number}: {LABEL} already absent")
+            return {}
+        print(f"::error::Failed to update {LABEL} on #{number}: {error!r}")
+    else:
+        on_label_change(api, number, needs_label)
+    return {}
+
+
+def update_labels(api, prs, label_id):
+    """Send one mutation and notify only PRs whose addition succeeded."""
     inputs = ["$label: ID!"]
     fields = []
     variables = {"label": label_id}
@@ -157,35 +175,28 @@ def update_labels(repo, prs, label_id, changes):
         variables[alias] = pr["id"]
 
     query = f"mutation({', '.join(inputs)}) {{ {' '.join(fields)} }}"
-    # GraphQL can return both data and errors. Keep successful writes even when a sibling failed.
     try:
-        result = github("POST", "graphql", {"query": query, "variables": variables})
+        result = api.request("POST", "graphql", {"query": query, "variables": variables})
     except REQUEST_ERRORS as error:
-        changes["labels_failed"] += len(prs)
-        print(f"::error::Could not confirm label updates for {len(prs)} PRs: {error!r}")
+        print(f"::error::Could not confirm label updates for PRs {[pr['number'] for pr in prs]}: {error!r}")
         return
-    for error in result.get("errors", []):
-        print(f"::error::{error['message']}")
-    if not result.get("data"):
-        changes["labels_failed"] += len(prs)
-        print(f"::error::No mutation results for {len(prs)} PRs")
-        return
+
+    # A partial GraphQL failure can leave successful sibling mutations in data.
+    data = result.get("data") or {}
     for pr in prs:
         number = pr["number"]
-        if result["data"].get(f"pr{number}") is None:
+        if data.get(f"pr{number}") is None:
             print(f"::error::Failed to update {LABEL} on #{number}")
-            changes["labels_failed"] += 1
-        elif pr["mergeable"] == "CONFLICTING":
-            changes["added"] += 1
-            print(f"Added {LABEL} to #{number}")
-            post_reminder(repo, number, changes)
         else:
-            changes["removed"] += 1
-            print(f"Removed {LABEL} from #{number}")
+            on_label_change(api, number, pr["mergeable"] == "CONFLICTING")
 
 
-def scan(repo, prs, label_id, changes):
-    """Apply each page's differences directly. Only unknown PRs need another query."""
+def batches(items, size):
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def process_page(api, prs, label_id, source):
     pending = {}
     updates = []
     for pr in prs:
@@ -194,61 +205,64 @@ def scan(repo, prs, label_id, changes):
         if pr["mergeable"] == "UNKNOWN":
             pending[pr["id"]] = pr["number"]
             continue
-        labeled = any(label["name"] == LABEL for label in pr["labels"]["nodes"])
+        labeled = has_conflict_label(pr["labels"]["nodes"])
         if labeled != (pr["mergeable"] == "CONFLICTING"):
             updates.append(pr)
 
-    for start in range(0, len(updates), WRITE_BATCH_SIZE):
-        batch = updates[start : start + WRITE_BATCH_SIZE]
-        print(f"Updating {LABEL} on {len(batch)} PRs: {[pr['number'] for pr in batch]}")
-        update_labels(repo, batch, label_id, changes)
+    print(f"{source}: {len(prs)} PRs, {len(updates)} to update, {len(pending)} UNKNOWN")
+    for batch in batches(updates, WRITE_BATCH_SIZE):
+        update_labels(api, batch, label_id)
     return pending
 
 
-def main():
-    repo = os.environ["GITHUB_REPOSITORY"]
-    event = os.environ["GITHUB_EVENT_NAME"]
-    changes = Counter()
-    if event == "pull_request_target":
-        payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        number = payload["number"]
-        print(f"{event}.{payload['action']}: checking {repo} PR #{number}")
-        scanned = 1
-        node_id = reconcile(repo, number, changes)
-        pending = {node_id: number} if node_id else {}
-    else:
-        base = os.environ["GITHUB_REF_NAME"] if event == "push" else None
-        print(f"{event}: scanning open PRs in {repo} (base={base or 'all branches'})")
-        scanned = 0
-        pending = {}
-        for page, (prs, label_id) in enumerate(open_pr_pages(repo, base), start=1):
-            scanned += len(prs)
-            states = Counter(pr["mergeable"] for pr in prs)
-            print(
-                f"Page {page}: {len(prs)} PRs, mergeable={states['MERGEABLE']}, "
-                f"conflicting={states['CONFLICTING']}, unknown={states['UNKNOWN']}"
-            )
-            pending.update(scan(repo, prs, label_id, changes))
+def scan_open_prs(api, base):
+    """Apply each page before fetching the next. Keep pending PRs if pagination fails."""
+    pending = {}
+    cursor = None
+    for page_number in count(1):
+        try:
+            data, label_id = api.query(OPEN_PRS, base=base, after=cursor, first=PAGE_SIZE)
+        except READ_ERRORS as error:
+            print(f"::error::Could not read the next page of PRs: {error!r}")
+            break
+        page = data["repository"]["pullRequests"]
+        pending.update(process_page(api, page["nodes"], label_id, f"Page {page_number}"))
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        cursor = page["pageInfo"]["endCursor"]
+    return pending
 
-    # Finish every page before waiting. Retry only unresolved PRs, in batches.
+
+def retry_unknown(api, pending):
+    """Only a fresh UNKNOWN result qualifies for another mergeability check."""
     for attempt, delay in enumerate(RETRY_DELAYS, start=1):
         if not pending:
-            break
-        print(f"Retry {attempt}/{len(RETRY_DELAYS)}: checking {len(pending)} unresolved PRs in {delay}s")
+            return
+        print(f"Retry {attempt}/{len(RETRY_DELAYS)}: rechecking {len(pending)} unresolved PRs in {delay}s")
         time.sleep(delay)
-        ids = list(pending)
-        pending = {}
-        for start in range(0, len(ids), PAGE_SIZE):
-            data = graphql(repo, PENDING_PRS, ids=ids[start : start + PAGE_SIZE])
-            pending.update(scan(repo, data["nodes"], data["repository"]["label"]["id"], changes))
+        next_pending = {}
+        for ids in batches(list(pending), PAGE_SIZE):
+            try:
+                data, label_id = api.query(PENDING_PRS, ids=ids)
+            except READ_ERRORS as error:
+                print(f"::error::Could not recheck PRs {[pending[i] for i in ids]}: {error!r}")
+                continue
+            next_pending.update(process_page(api, data["nodes"], label_id, "Recheck"))
+        pending = next_pending
     if pending:
         print(f"::warning::Mergeability still unknown for PRs {list(pending.values())}. Labels left unchanged.")
-    print(
-        f"Summary: scanned={scanned}, added={changes['added']}, removed={changes['removed']}, unknown={len(pending)}, "
-        f"labels_failed={changes['labels_failed']}, comments_failed={changes['comments_failed']}"
-    )
-    if changes["labels_failed"] or changes["comments_failed"]:
-        raise SystemExit(1)
+
+
+def main():
+    event = os.environ["GITHUB_EVENT_NAME"]
+    api = GitHub(os.environ["GITHUB_REPOSITORY"])
+    if event == "pull_request_target":
+        payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        pending = reconcile_pr(api, payload["number"])
+    else:
+        base = os.environ["GITHUB_REF_NAME"] if event == "push" else None
+        pending = scan_open_prs(api, base)
+    retry_unknown(api, pending)
 
 
 if __name__ == "__main__":

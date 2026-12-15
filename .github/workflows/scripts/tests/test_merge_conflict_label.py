@@ -2,8 +2,9 @@
 # Licensed under the Apache License, Version 2.0.
 """Regression tests for the merge conflict workflow."""
 
+import json
 import urllib.error
-from collections import Counter
+from io import BytesIO
 from unittest.mock import Mock
 
 import merge_conflict_label as bot
@@ -43,14 +44,42 @@ def success(prs):
 
 
 @pytest.fixture
-def api(monkeypatch):
+def delays(monkeypatch):
+    waits = []
+    monkeypatch.setattr(bot.time, "sleep", waits.append)
+    return waits
+
+
+@pytest.fixture
+def api(monkeypatch, delays):
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
     monkeypatch.setenv("GITHUB_REF_NAME", "releases/v1")
-    monkeypatch.setattr(bot.time, "sleep", lambda _: None)
     client = Mock()
-    monkeypatch.setattr(bot, "github", client)
+    monkeypatch.setattr(bot.GitHub, "request", client)
     return client
+
+
+@pytest.fixture
+def pr_event(monkeypatch, tmp_path):
+    event = tmp_path / "event.json"
+    event.write_text('{"number": 42}')
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+
+
+def test_single_pr_logs_only_the_label_decision(monkeypatch, pr_event, capsys):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("GH_TOKEN", "test-secret")
+    pr = {
+        "state": "open",
+        "mergeable": False,
+        "labels": [{"name": bot.LABEL}, {"name": "unrelated"}],
+        "body": "中文\n::warning::example",
+    }
+    monkeypatch.setattr(bot.urllib.request, "urlopen", lambda *a, **kw: BytesIO(json.dumps(pr).encode()))
+    bot.main()
+    assert capsys.readouterr().out.strip() == "PR #42: CONFLICTING, merge-conflicts present, unchanged"
 
 
 @pytest.mark.parametrize(
@@ -62,11 +91,7 @@ def api(monkeypatch):
         (True, False, []),
     ],
 )
-def test_pr_update_only_checks_itself(api, monkeypatch, tmp_path, capsys, mergeable, labeled, expected):
-    event = tmp_path / "event.json"
-    event.write_text('{"number": 42, "action": "synchronize"}')
-    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+def test_pr_update_only_checks_itself(api, pr_event, mergeable, labeled, expected):
     api.return_value = {
         "state": "open",
         "mergeable": mergeable,
@@ -77,11 +102,6 @@ def test_pr_update_only_checks_itself(api, monkeypatch, tmp_path, capsys, mergea
     assert [c.args for c in api.call_args_list[1:]] == [
         (method, f"repos/o/r/issues/42/{path}", *body) for method, path, *body in expected
     ]
-    log = capsys.readouterr().out
-    assert "pull_request_target.synchronize: checking o/r PR #42" in log
-    if not expected:
-        assert "No change needed" in log
-        assert "scanned=1, added=0, removed=0, unknown=0" in log
 
 
 def test_unknown_does_not_block_later_pages_or_clear_existing_label(api, capsys):
@@ -102,12 +122,11 @@ def test_unknown_does_not_block_later_pages_or_clear_existing_label(api, capsys)
     assert "pr3: removeLabelsFromLabelable" in calls[2][2]["query"]
     assert [c[2]["variables"]["ids"] for c in calls[3:]] == [["PR_1"]] * len(bot.RETRY_DELAYS)
     log = capsys.readouterr().out
-    assert "Page 1: 2 PRs, mergeable=1, conflicting=0, unknown=1" in log
-    assert "Page 2:" in log and "::warning::" in log
-    assert "scanned=3, added=0, removed=1, unknown=1" in log
+    assert log.splitlines()[:2] == ["Page 1: 2 PRs, 0 to update, 1 UNKNOWN", "Page 2: 1 PRs, 1 to update, 0 UNKNOWN"]
+    assert "::warning::Mergeability still unknown for PRs [1]" in log
 
 
-def test_retry_writes_resolved_conflict_directly_and_skips_closed_pr(api, capsys):
+def test_retry_writes_resolved_conflict_directly_and_skips_closed_pr(api):
     conflict = snapshot(3, "CONFLICTING")
     api.side_effect = [
         page([snapshot(1, "CONFLICTING", True), snapshot(2, "UNKNOWN"), snapshot(3, "UNKNOWN")]),
@@ -120,10 +139,27 @@ def test_retry_writes_resolved_conflict_directly_and_skips_closed_pr(api, capsys
     assert calls[1][2]["variables"]["ids"] == ["PR_2", "PR_3"]
     assert calls[2][2]["variables"] == {"label": "conflict-label", "pr3": "PR_3"}
     assert calls[3] == ("POST", "repos/o/r/issues/3/comments", {"body": bot.COMMENT})
-    assert "scanned=3, added=1, removed=0, unknown=0" in capsys.readouterr().out
 
 
-def test_write_in_batches_of_twenty_without_requerying(api, capsys):
+def test_read_failures_preserve_pending_prs_without_restarting_network_retries(api, delays, capsys):
+    pending = [snapshot(i, "UNKNOWN") for i in range(1, 102)]
+    stale = snapshot(101, "MERGEABLE", True)
+    api.side_effect = [
+        page(pending[:100], "second"),
+        page(pending[100:], "third"),
+        {"errors": [{"message": "Page unavailable"}]},
+        *[TimeoutError() for _ in range(4)],
+        retry_page([stale]),
+        success([stale]),
+    ]
+    bot.main()
+    assert delays == [10, 1, 2, 4]
+    log = capsys.readouterr().out
+    assert "GraphQL query failed" in log and "Could not recheck" in log
+    assert "pr101: removeLabelsFromLabelable" in api.call_args.args[2]["query"]
+
+
+def test_write_in_batches_of_twenty_without_requerying(api):
     prs = [snapshot(i, "MERGEABLE", True) for i in range(1, 22)]
     api.side_effect = [page(prs), success(prs[:20]), success(prs[20:])]
     bot.main()
@@ -131,32 +167,29 @@ def test_write_in_batches_of_twenty_without_requerying(api, capsys):
     for write, group in [(first, prs[:20]), (last, prs[20:])]:
         assert write["query"].count("removeLabelsFromLabelable") == len(group)
         assert write["variables"] == {"label": "conflict-label", **{f"pr{p['number']}": p["id"] for p in group}}
-    assert "scanned=21, added=0, removed=21, unknown=0" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("failure", [ConnectionResetError(), {"data": None, "errors": [{"message": "Unavailable"}]}])
-def test_failed_batch_does_not_block_next_batch_or_page(api, capsys, failure):
+def test_failed_batch_does_not_block_next_batch_or_page(api, capsys, failure, delays):
     prs = [snapshot(i, "MERGEABLE", True) for i in range(1, 23)]
     api.side_effect = [page(prs[:21], "next"), failure, success(prs[20:21]), page(prs[21:]), success(prs[21:])]
-    with pytest.raises(SystemExit) as exc:
-        bot.main()
-    assert exc.value.code == 1
+    bot.main()
+    assert not delays
+    assert sum("pr1" in c.args[2]["variables"] for c in api.call_args_list) == 1
     log = capsys.readouterr().out
     assert "::error::" in log
-    assert "Removed merge-conflicts from #21" in log and "Removed merge-conflicts from #22" in log
-    assert "scanned=22, added=0, removed=2, unknown=0, labels_failed=20" in log
+    assert "pr21: removeLabelsFromLabelable" in api.call_args_list[2].args[2]["query"]
+    assert "pr22: removeLabelsFromLabelable" in api.call_args.args[2]["query"]
 
 
-def test_failed_reminder_does_not_skip_other_results_in_batch(api, capsys):
+def test_failed_reminder_does_not_skip_other_results_in_batch(api, capsys, delays):
     prs = [snapshot(1, "CONFLICTING"), snapshot(2, "CONFLICTING"), snapshot(3, "MERGEABLE", True)]
     api.side_effect = [page(prs), success(prs), urllib.error.HTTPError("", 503, "Unavailable", {}, None), {}]
-    with pytest.raises(SystemExit) as exc:
-        bot.main()
-    assert exc.value.code == 1
+    bot.main()
+    assert not delays
     assert [c.args[1] for c in api.call_args_list[2:]] == ["repos/o/r/issues/1/comments", "repos/o/r/issues/2/comments"]
     log = capsys.readouterr().out
     assert "::error::Failed to post conflict reminder on #1" in log
-    assert "added=2, removed=1, unknown=0, labels_failed=0, comments_failed=1" in log
 
 
 def test_partial_mutation_failure_only_notifies_successful_additions(api, capsys):
@@ -165,8 +198,7 @@ def test_partial_mutation_failure_only_notifies_successful_additions(api, capsys
     result["data"]["pr1"] = None
     result["errors"] = [{"path": ["pr1"], "message": "Forbidden"}]
     api.side_effect = [page(prs), result, {}]
-    with pytest.raises(SystemExit):
-        bot.main()
+    bot.main()
     mutation = api.call_args_list[1].args[2]["query"]
     assert "pr1: addLabelsToLabelable" in mutation
     assert "pr2: removeLabelsFromLabelable" in mutation
@@ -174,23 +206,26 @@ def test_partial_mutation_failure_only_notifies_successful_additions(api, capsys
     assert api.call_args_list[2].args == ("POST", "repos/o/r/issues/3/comments", {"body": bot.COMMENT})
     log = capsys.readouterr().out
     assert "Failed to update merge-conflicts on #1" in log
-    assert "scanned=3, added=1, removed=1, unknown=0, labels_failed=1" in log
+    assert "PR #1: added" not in log
+    assert "PR #2: removed merge-conflicts" in log
+    assert "PR #3: added merge-conflicts" in log and "PR #3: posted conflict reminder" in log
 
 
-def test_concurrent_remove_does_not_hide_other_api_failures(api):
-    pr = {"state": "open", "mergeable": True, "labels": [{"name": bot.LABEL}]}
-    api.side_effect = [pr, urllib.error.HTTPError("", 404, "Already removed", {}, None)]
-    changes = Counter()
-    bot.reconcile("o/r", 1, changes)
-    assert not changes
-    api.side_effect = [pr, urllib.error.HTTPError("", 403, "Forbidden", {}, None)]
-    with pytest.raises(urllib.error.HTTPError, match="Forbidden"):
-        bot.reconcile("o/r", 1, changes)
+@pytest.mark.parametrize(
+    "method,code,failed", [("POST", 503, 1), ("POST", 404, 1), ("DELETE", 403, 1), ("DELETE", 404, 0)]
+)
+def test_single_write_is_attempted_once(api, pr_event, capsys, delays, method, code, failed):
+    removing = method == "DELETE"
+    pr = {"state": "open", "mergeable": removing, "labels": [{"name": bot.LABEL}] if removing else []}
+    api.side_effect = [pr, urllib.error.HTTPError("", code, "Failed", {}, None)]
+    bot.main()
+    assert not delays
+    assert [c.args[0] for c in api.call_args_list] == ["GET", method]
+    log = capsys.readouterr().out
+    assert log.count("::error::Failed to update merge-conflicts on #42") == failed
 
 
-def test_read_retries_back_off(api, monkeypatch):
-    delays = []
-    monkeypatch.setattr(bot.time, "sleep", delays.append)
+def test_read_retries_back_off(api, delays):
     api.side_effect = [
         urllib.error.URLError(ConnectionResetError()),
         TimeoutError(),
@@ -202,13 +237,13 @@ def test_read_retries_back_off(api, monkeypatch):
     assert api.call_args_list == [api.call_args_list[0]] * 4
 
 
-def test_pr_read_respects_rate_limit_and_stops_on_forbidden(api, monkeypatch):
-    delays = []
-    monkeypatch.setattr(bot.time, "sleep", delays.append)
+@pytest.mark.parametrize("status", [403, 429])
+def test_pr_read_respects_rate_limit_and_stops_on_forbidden(api, pr_event, delays, capsys, status):
     api.side_effect = [
-        urllib.error.HTTPError("", 429, "Too Many Requests", {"Retry-After": "15"}, None),
+        urllib.error.HTTPError("", status, "Rate limited", {"Retry-After": "15"}, None),
         urllib.error.HTTPError("", 403, "Forbidden", {}, None),
     ]
-    with pytest.raises(urllib.error.HTTPError, match="Forbidden"):
-        bot.reconcile("o/r", 1, Counter())
+    bot.main()
     assert delays == [15]
+    log = capsys.readouterr().out
+    assert "::error::" in log and "Forbidden" in log
