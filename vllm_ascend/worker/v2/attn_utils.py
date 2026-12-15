@@ -1592,7 +1592,8 @@ def create_kv_cache_runtime_views(
                         )
                     block_stride //= ratio
                 components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
-            caches[name] = components
+            wrap_views = getattr(group.backend, "wrap_kv_cache_views", None)
+            caches[name] = wrap_views(components) if wrap_views is not None else components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
