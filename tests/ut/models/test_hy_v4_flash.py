@@ -907,7 +907,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     for descriptor in descriptors:
         descriptor.size = 4 * region
     descriptors[0].block_stride = 2 * page
-    with pytest.raises(ValueError, match="require dense layer blocks"):
+    with pytest.raises(ValueError, match="require dense unpadded layer blocks"):
         attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [kernel_size] * 2)
 
 
