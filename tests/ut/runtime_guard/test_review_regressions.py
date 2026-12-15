@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import json
 
+import logging
+
 import os
 
 import threading
@@ -59,9 +61,13 @@ from vllm_ascend.observability.runtime_guard.detector.logits_finite import Logit
 
 from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
 
+from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
 from vllm_ascend.observability.runtime_guard.report import dumps_report_json
 
 from vllm_ascend.observability.runtime_guard.state import WaveTracker
+
+from ._helpers import bare_processor as _bare_processor
 
 
 def test_v2_report_json_tolerates_non_json_scalars():
@@ -79,6 +85,50 @@ def test_v2_report_json_tolerates_non_json_scalars():
     assert parsed["incident_type"] == "token_repeat"
     assert "np_int" in parsed["detail"]
     assert "torch_scalar" in parsed["detail"]
+
+
+def test_v3a_check_after_sample_soft_fail():
+    p = _bare_processor(boom_detectors=True)
+    p.check_after_sample(sampled_token_ids=[1], req_ids=["r1"])
+
+
+def test_v3b_check_before_sample_soft_fail():
+    p = _bare_processor(boom_detectors=True)
+    p.check_before_sample(logits=torch.randn(2, 8))
+
+
+def test_v3d_run_sample_phase_hook_failure_does_not_block_sampling():
+    p = _bare_processor()
+
+    sampled: list[int] = []
+
+    def sample_fn():
+        sampled.append(1)
+        return SimpleNamespace(
+            scheduler_output=None,
+            input_batch=None,
+            finished_req_ids=None,
+            req_ids_output_copy=["r1"],
+            valid_sampled_token_ids=[1],
+            sampler_output=SimpleNamespace(sampled_token_ids=[1]),
+        )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("hook boom")
+
+    p.mark_finished = boom
+    p.record_sample_waves = boom
+    p.check_after_spec = boom
+    p.check_after_sample = boom
+    p.should_check_after_spec = lambda: False
+
+    result = p.run_sample_phase(
+        sample_fn=sample_fn,
+        speculative_config=None,
+        use_async=False,
+    )
+    assert sampled == [1]
+    assert result.req_ids_output_copy == ["r1"]
 
 
 def test_v4_defaults_bootstrap_loads_and_validates(tmp_path: Path):
@@ -197,6 +247,71 @@ def test_v8a2_wave_tracker_lock_record_take_concurrent():
     assert errs == []
 
 
+def test_v8b_reap_discards_wave_stamps():
+    p = _bare_processor()
+    wt = WaveTracker()
+    wt.advance(has_scheduled_tokens=True)
+    wt.record_sample_waves(["r1", "r2"])
+    p.wave_tracker = wt
+    p.runtime_config = MagicMock()
+    store = MagicMock()
+    store.list_reapable.return_value = ["r1", "r2"]
+    with patch("vllm_ascend.observability.runtime_guard.processor.RequestGuardStore") as store_cls:
+        store_cls.get.return_value = store
+        # Call the real method (the bare processor mocks the instance attr).
+        RuntimeGuardProcessor._reap_finished_requests(p)
+    assert wt._sample_waves == {}
+    assert store.clear_many.called
+
+
+def test_v8c_async_skips_sample_wave_stamp_on_non_tp0():
+    """Async non-TP0 must not record stamps (no AscendAsync take on that rank)."""
+    from vllm_ascend.observability.runtime_guard.processor import SamplePhaseResult
+
+    p = _bare_processor()
+    wt = WaveTracker()
+    wt.advance(has_scheduled_tokens=True)
+    p.wave_tracker = wt
+    p.runner = SimpleNamespace(tp_rank=1)
+    p.needs_sample_phase_hooks = lambda: True  # type: ignore[method-assign]
+    p.should_check_after_spec = lambda: False  # type: ignore[method-assign]
+    p.mark_finished = lambda *a, **k: None  # type: ignore[method-assign]
+
+    def sample_fn():
+        return SamplePhaseResult(
+            scheduler_output=None,
+            input_batch=None,
+            model_runner_output=None,
+            sampler_output=SimpleNamespace(sampled_token_ids=[1]),
+            valid_sampled_token_ids=[1],
+            req_ids_output_copy=["r1"],
+            finished_req_ids=None,
+        )
+
+    with patch(
+        "vllm_ascend.observability.runtime_guard.processor.runner_tp_rank",
+        return_value=1,
+    ):
+        p.run_sample_phase(
+            sample_fn=sample_fn,
+            speculative_config=None,
+            use_async=True,
+        )
+    assert wt._sample_waves == {}
+    assert wt.pending("r1") is False
+
+    with patch(
+        "vllm_ascend.observability.runtime_guard.processor.runner_tp_rank",
+        return_value=0,
+    ):
+        p.run_sample_phase(
+            sample_fn=sample_fn,
+            speculative_config=None,
+            use_async=True,
+        )
+    assert wt.take_sample_wave("r1") == 1
+
+
 def test_v9a_full_queue_drops_heavy_job():
     q = ActionQueue(maxsize=1, name="ut-heavy-drop")
     q.start()
@@ -248,6 +363,31 @@ def test_v9c_submit_during_stop_is_dropped():
     assert not q.started
 
 
+def test_v9d_dedupe_key_skips_second_submit_same_key():
+    from ._helpers import capture_logger_text
+
+    q = ActionQueue(maxsize=8, name="ut-dedupe")
+    q.start()
+    gate = threading.Event()
+    ran: list[int] = []
+    try:
+        with capture_logger_text("vllm_ascend.observability.runtime_guard.action.queue") as buf:
+            assert q.submit(lambda: gate.wait(2.0), dedupe_key=("report", 1, "r1")) is True
+            time.sleep(0.05)
+            assert q.submit(lambda: ran.append(1), dedupe_key=("report", 1, "r1")) is False
+        assert "duplicate key" in buf.getvalue()
+        assert q.submit(lambda: ran.append(2), dedupe_key=("report", 2, "r1")) is True
+        assert ran == []
+        gate.set()
+        deadline = time.time() + 2.0
+        while time.time() < deadline and ran != [2]:
+            time.sleep(0.01)
+        assert ran == [2]
+    finally:
+        gate.set()
+        q.stop()
+
+
 def test_v10_unknown_detector_key_rejected_on_reload(tmp_path: Path):
     cfg_path = tmp_path / "runtime_config.json"
     cfg_path.write_text(json.dumps({"detector": {"token_repeat": {"enabled": False}}}), encoding="utf-8")
@@ -267,6 +407,42 @@ def test_v10_unknown_detector_key_rejected_on_reload(tmp_path: Path):
     assert cfg.detector_get("token_repeat", "enabled") is False
 
 
+def test_v10b_unknown_top_level_key_rejected_on_reload(tmp_path: Path):
+    """W2-1 / F-07: typo top-level keys (e.g. windw) must not be silently persisted."""
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    from ._helpers import capture_logger_text
+
+    with pytest.raises(ValueError, match="unknown top-level key"):
+        validate_runtime_config(
+            {
+                "windw": 10,
+                "dump": {},
+                "report": {},
+                "ascend_log": {},
+                "detector": {},
+                "actions": {},
+            }
+        )
+
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg_path.write_text(json.dumps({"detector": {"token_repeat": {"enabled": False}}}), encoding="utf-8")
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    assert cfg.detector_get("token_repeat", "enabled") is False
+    cfg_path.write_text(json.dumps({"windw": 10, "detector": {"token_repeat": {"enabled": True}}}), encoding="utf-8")
+    os.utime(cfg_path, (time.time() + 10, time.time() + 10))
+    with capture_logger_text("vllm_ascend.observability.runtime_config.config", level=logging.ERROR) as buf:
+        assert cfg.reload(force=True) is False
+    assert "unknown top-level key" in buf.getvalue()
+    assert cfg.detector_get("token_repeat", "enabled") is False
+    assert "windw" not in cfg._data
+
+
 def test_req_index_for_flat_token_short_qsl():
     import numpy as np
 
@@ -275,6 +451,31 @@ def test_req_index_for_flat_token_short_qsl():
     qsl = np.asarray([0, 3], dtype=np.int64)  # only one interval, but num_reqs=3
     assert req_index_for_flat_token(1, qsl, num_reqs=3) == 0
     assert req_index_for_flat_token(5, qsl, num_reqs=3) is None
+
+
+def test_v12_logits_finite_unattributable_row_warns_not_misattributes():
+    from ._helpers import capture_logger_text
+
+    section = {"enabled": True}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["a", "b"])
+    runner = SimpleNamespace(input_batch=input_batch)  # no query_start_loc
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    logits = torch.randn(16, 8)
+    logits[5, :] = float("nan")  # chunked-prefill row; indices without qsl → unresolved
+    idx = torch.arange(16)
+
+    with capture_logger_text(
+        "vllm_ascend.observability.runtime_guard.detector.logits_finite",
+        level=logging.WARNING,
+    ) as buf:
+        det.check_all(logits=logits, logits_indices=idx, input_batch=input_batch)
+        assert det.check_deferred() == []  # no guessed req_id, no null-req incident
+    assert "cannot attribute" in buf.getvalue()
 
 
 def test_v12b_logits_finite_decode_rows_still_attributed():
@@ -835,6 +1036,88 @@ def test_v18d_list_kv_caches_fallback_start_layer(tmp_path: Path):
     assert snaps[0].payload["layer"] == "layer_14"
 
 
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int):
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
+
+    cache = torch.randn(2, 4, 1, 8)
+    runner = SimpleNamespace(
+        kv_caches={"L0": cache},
+        tp_rank=tp_rank,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    proc = SimpleNamespace(
+        runner=runner,
+        runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path / "kv_cache")),
+        action_executor=SimpleNamespace(
+            _kv_reader=KvCacheReader(runner),
+            submit_heavy=None,
+        ),
+        quota=MagicMock(),
+    )
+    jobs = [
+        {
+            "req_id": "r1",
+            "incident_type": "token_repeat",
+        }
+    ]
+    with patch(
+        "vllm_ascend.observability.runtime_guard.processor_dump.block_ids_for_request",
+        return_value=[0],
+    ):
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
+    shard = tmp_path / "kv_cache" / "token_repeat" / "r1" / "wave_unknown" / dump_rank_tag(runner)
+    assert shard.is_dir()
+    assert list(shard.glob("*.pt"))
+
+
+def test_v18e_local_stash_drops_when_dump_inactive():
+    """dump_enabled=False: local stash drops pending jobs (no TP collective)."""
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+    proc = _bare_processor()
+    proc.runner = SimpleNamespace()
+    proc.runtime_config = SimpleNamespace(dump_enabled=lambda: False)
+    proc._kv_dump_jobs = [{"req_id": "stray", "consume_quota": False}]
+    proc._deferred_kv_dump_jobs = []
+    proc.quota = MagicMock()
+    with patch(
+        "vllm_ascend.observability.runtime_guard.processor_dump.should_dump_kv_on_rank",
+        return_value=True,
+    ):
+        RuntimeGuardProcessor._stash_local_dump_jobs_to_deferred(proc)
+    assert proc._kv_dump_jobs == []
+    assert proc._deferred_kv_dump_jobs == []
+
+
+def test_v18e2_local_stash_moves_jobs_when_dump_on():
+    """dump_enabled=True: local stash moves jobs into deferred with no collective."""
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+    job = {"req_id": "r1", "consume_quota": False}
+    proc = SimpleNamespace(
+        runner=SimpleNamespace(),
+        runtime_config=SimpleNamespace(dump_enabled=lambda: True),
+        _kv_dump_jobs=[job],
+        _deferred_kv_dump_jobs=[],
+    )
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor_dump.should_dump_kv_on_rank",
+            return_value=True,
+        ),
+        patch("torch.distributed.all_reduce") as ar,
+    ):
+        RuntimeGuardProcessor._stash_local_dump_jobs_to_deferred(proc)
+    ar.assert_not_called()
+    assert proc._kv_dump_jobs == []
+    assert proc._deferred_kv_dump_jobs == [job]
+
+
 def test_v18h_apply_config_payload_bumps_follower_reload_ts(tmp_path: Path):
     """Followers must advance _last_reload_ts even when data is None."""
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
@@ -857,6 +1140,138 @@ def test_v18h_apply_config_payload_bumps_follower_reload_ts(tmp_path: Path):
     assert changed is False
     assert cfg._last_reload_ts >= before
     assert cfg.config_due_local() is False
+
+
+def test_v18e_wave_head_uses_merged_bus_when_hot_reload_off():
+    """last-PP TP>1 uses merged due bus even with hot-reload off (config_due stays false)."""
+    from vllm_ascend.observability.runtime_guard.processor_bus import RuntimeGuardBusMixin
+
+    cfg = MagicMock()
+    cfg.hot_reload_enabled = False
+    group = MagicMock()
+    group.world_size = 2
+    proc = SimpleNamespace(
+        runtime_config=cfg,
+        _wave_head_merged_bus=MagicMock(return_value=False),
+        _stash_local_dump_jobs_to_deferred=MagicMock(),
+        _apply_config_cascade=MagicMock(),
+        needs_sample_phase_hooks=lambda: False,
+    )
+    with patch(
+        "vllm_ascend.observability.runtime_guard.processor_bus._runtime_config_sync_group_or_none",
+        return_value=group,
+    ):
+        assert RuntimeGuardBusMixin._wave_head_task_bus(proc) is False
+    proc._wave_head_merged_bus.assert_called_once_with(group)
+    proc._stash_local_dump_jobs_to_deferred.assert_not_called()
+    cfg.sync_runtime_config.assert_not_called()
+
+
+def test_v18f_merged_bus_idle_one_bcast_zero_obj():
+    """Wave-head submit + drain: neither lane due → one due broadcast, no broadcast_object."""
+    import time
+
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+    from ._helpers import attach_bus_worker
+
+    cfg = MagicMock()
+    cfg.hot_reload_enabled = True
+    cfg.config_due_local.return_value = False
+    group = MagicMock()
+    group.world_size = 2
+    group.cpu_group = object()
+    group.is_first_rank = True
+    group.rank_in_group = 0
+    group.broadcast_object = MagicMock()
+    proc = SimpleNamespace(
+        runner=SimpleNamespace(),
+        runtime_config=cfg,
+        _kv_dump_jobs=[],
+        _deferred_kv_dump_jobs=[],
+        _apply_config_cascade=MagicMock(),
+        needs_sample_phase_hooks=lambda: False,
+        _refund_dropped_dump_arms=MagicMock(),
+        _drop_pending_dump_jobs=MagicMock(),
+    )
+    worker = attach_bus_worker(proc, name="ut-v18f")
+    try:
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=True,
+            ),
+            patch("torch.distributed.all_reduce") as ar,
+            patch("torch.distributed.broadcast") as bc,
+            patch("torch.distributed.get_process_group_ranks", return_value=[7, 8]),
+        ):
+            assert RuntimeGuardProcessor._wave_head_merged_bus(proc, group) is False
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not worker.poll_ready():
+                time.sleep(0.01)
+            assert RuntimeGuardProcessor._drain_merged_bus(proc) is False
+        bc.assert_called_once()
+        ar.assert_not_called()
+        group.broadcast_object.assert_not_called()
+        assert proc._deferred_kv_dump_jobs == []
+    finally:
+        worker.stop()
+
+
+def test_v18g_merged_bus_both_lanes_two_bcasts():
+    """When both due: one due bcast + config bcast + dump bcast (dump stashed on drain)."""
+    import time
+
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+
+    from ._helpers import attach_bus_worker
+
+    jobs = [{"req_id": "r1", "incident_type": "token_repeat"}]
+    cfg = MagicMock()
+    cfg.hot_reload_enabled = True
+    cfg.config_due_local.return_value = True
+    cfg.build_config_sync_payload.return_value = (
+        {"version": 1.0, "data": {"x": 1}},
+        True,
+    )
+    cfg.apply_config_sync_payload.return_value = True
+    group = MagicMock()
+    group.world_size = 2
+    group.cpu_group = object()
+    group.is_first_rank = True
+    group.rank_in_group = 0
+    group.broadcast_object = MagicMock(side_effect=lambda obj, src=0: obj)
+    proc = SimpleNamespace(
+        runner=SimpleNamespace(),
+        runtime_config=cfg,
+        _kv_dump_jobs=list(jobs),
+        _deferred_kv_dump_jobs=[],
+        _apply_config_cascade=MagicMock(),
+        needs_sample_phase_hooks=lambda: False,
+        _refund_dropped_dump_arms=MagicMock(),
+        _drop_pending_dump_jobs=MagicMock(),
+    )
+    worker = attach_bus_worker(proc, name="ut-v18g")
+    try:
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=True,
+            ),
+            patch("torch.distributed.all_reduce"),
+            patch("torch.distributed.broadcast"),
+            patch("torch.distributed.get_process_group_ranks", return_value=[7, 8]),
+        ):
+            assert RuntimeGuardProcessor._wave_head_merged_bus(proc, group) is False
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not worker.poll_ready():
+                time.sleep(0.01)
+            assert RuntimeGuardProcessor._drain_merged_bus(proc) is True
+        assert group.broadcast_object.call_count == 2
+        assert proc._deferred_kv_dump_jobs == jobs
+        proc._apply_config_cascade.assert_called_once()
+    finally:
+        worker.stop()
 
 
 class _ConsumeRecorder:
@@ -1006,6 +1421,96 @@ def test_v19a_manual_dump_forces_all_requests_no_consume_in_prepare(monkeypatch)
     assert queued == ["r1", "r2"]
 
 
+def test_v19a2_manual_trigger_handle_consumes_one_count():
+    from vllm_ascend.observability.runtime_guard.state import (
+        MANUAL_TRIGGER_REQ_ID,
+        MANUAL_TRIGGER_TYPE,
+        TriggerEvent,
+    )
+
+    p = _bare_processor()
+    rc = _ConsumeRecorder(remaining=2)
+    p.runtime_config = rc
+    p._kv_dump_jobs = []
+
+    def _handle_and_queue(*_a, **_k):
+        p.queue_kv_dump(
+            {
+                "req_id": "r1",
+                "incident_type": MANUAL_TRIGGER_TYPE,
+                "consume_quota": False,
+                "arm_id": "t",
+                "wave": 3,
+            }
+        )
+
+    p.action_executor = MagicMock()
+    p.action_executor.handle.side_effect = _handle_and_queue
+    p._get_report_tokenizer = MagicMock(return_value=None)
+    p._batch_request_io_rows = MagicMock(return_value=[("r1", 0)])
+    p.wave_tracker = MagicMock()
+    p.wave_tracker.current_wave.return_value = 3
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor_report.is_action_leader_rank",
+            return_value=True,
+        ),
+        patch("vllm_ascend.observability.runtime_guard.processor_report.RequestIoSnapshotManager") as io_cls,
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor_report.block_ids_for_request",
+            return_value=[0],
+        ),
+    ):
+        io = MagicMock()
+        snap = MagicMock()
+        snap.as_detail_fields.return_value = {}
+        io.snapshot.return_value = snap
+        io_cls.get.return_value = io
+        p._handle_manual_trigger(TriggerEvent(trigger_type=MANUAL_TRIGGER_TYPE, req_id=MANUAL_TRIGGER_REQ_ID))
+    assert p.action_executor.handle.called
+    assert rc.consume_calls == 1
+    assert rc.remaining == 1
+
+
+def test_v19a3_manual_trigger_consumes_even_when_dump_not_armed():
+    """Arm failure still burns manual_dump; DumpKvAction writes dump_skipped."""
+    from vllm_ascend.observability.runtime_guard.state import (
+        MANUAL_TRIGGER_REQ_ID,
+        MANUAL_TRIGGER_TYPE,
+        TriggerEvent,
+    )
+
+    p = _bare_processor()
+    rc = _ConsumeRecorder(remaining=2)
+    p.runtime_config = rc
+    p._kv_dump_jobs = []
+    p.action_executor = MagicMock()  # handle does not queue
+    p._get_report_tokenizer = MagicMock(return_value=None)
+    p._batch_request_io_rows = MagicMock(return_value=[("r1", 0)])
+    p.wave_tracker = MagicMock()
+    p.wave_tracker.current_wave.return_value = 1
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor_report.is_action_leader_rank",
+            return_value=True,
+        ),
+        patch("vllm_ascend.observability.runtime_guard.processor_report.RequestIoSnapshotManager") as io_cls,
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor_report.block_ids_for_request",
+            return_value=[],
+        ),
+    ):
+        io = MagicMock()
+        snap = MagicMock()
+        snap.as_detail_fields.return_value = {}
+        io.snapshot.return_value = snap
+        io_cls.get.return_value = io
+        p._handle_manual_trigger(TriggerEvent(trigger_type=MANUAL_TRIGGER_TYPE, req_id=MANUAL_TRIGGER_REQ_ID))
+    assert p.action_executor.handle.called
+    assert rc.consume_calls == 1
+    assert rc.remaining == 1
+
+
 def test_v19b_non_manual_incident_does_not_consume():
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import Incident
@@ -1111,6 +1616,43 @@ def test_v19e_queue_fail_refunds_quota():
         DumpKvAction().run(ctx)
     quota.try_consume.assert_called_once_with(consume_quota=True)
     quota.refund.assert_called_once_with(consume_quota=True)
+
+
+def test_v19f_multi_job_arm_refunds_once_when_all_fail(tmp_path: Path):
+    """Same arm_id + consume_quota: all skips → single refund (not N)."""
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        RequestGuardStore.get().mark_finished(["r1", "r2"], wave=0)
+        quota = MagicMock()
+        runner = SimpleNamespace(tp_rank=0, dp_rank=0, dcp_rank=0, dcp_size=1)
+        proc = SimpleNamespace(
+            runner=runner,
+            runtime_config=SimpleNamespace(dump_root=lambda: str(tmp_path)),
+            action_executor=SimpleNamespace(_kv_reader=MagicMock(), submit_heavy=None),
+            quota=quota,
+        )
+        arm = "arm-shared"
+        jobs = [
+            {
+                "req_id": "r1",
+                "incident_type": "token_repeat",
+                "consume_quota": True,
+                "arm_id": arm,
+            },
+            {
+                "req_id": "r2",
+                "incident_type": "token_repeat",
+                "consume_quota": True,
+                "arm_id": arm,
+            },
+        ]
+        RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
+        quota.refund.assert_called_once_with(consume_quota=True)
+    finally:
+        RequestGuardStore.reset_for_tests()
 
 
 def test_v21_bootstrap_overwrites_existing_file_with_defaults(tmp_path: Path, monkeypatch):
@@ -1287,6 +1829,52 @@ def test_v23c_manual_trigger_report_dump_dir_uses_real_req_ids(tmp_path: Path):
     assert rec_b["block_ids"] == [3]
 
 
+def test_v23d_manual_handle_writes_one_report_per_req(tmp_path: Path):
+    """``_handle_manual_trigger`` one ActionExecutor.handle(report) per batch row."""
+    from vllm_ascend.observability.runtime_guard.state import (
+        MANUAL_TRIGGER_REQ_ID,
+        MANUAL_TRIGGER_TYPE,
+        TriggerEvent,
+    )
+
+    p = _bare_processor()
+    rc = _ConsumeRecorder(remaining=1)
+    p.runtime_config = rc
+    p.action_executor = MagicMock()
+    p._get_report_tokenizer = MagicMock(return_value=None)
+    p._batch_request_io_rows = MagicMock(return_value=[("cmpl-a", 0), ("cmpl-b", 1)])
+    p.wave_tracker = MagicMock()
+    p.wave_tracker.current_wave.return_value = 5
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor_report.is_action_leader_rank",
+            return_value=True,
+        ),
+        patch("vllm_ascend.observability.runtime_guard.processor_report.RequestIoSnapshotManager") as io_cls,
+        patch(
+            "vllm_ascend.observability.runtime_guard.processor_report.block_ids_for_request",
+            side_effect=lambda _r, rid, *_a, **_k: [10] if rid == "cmpl-a" else [20],
+        ),
+    ):
+        io = MagicMock()
+        snap = MagicMock()
+        snap.as_detail_fields.return_value = {"prompt_token_count": 1}
+        io.snapshot.return_value = snap
+        io_cls.get.return_value = io
+        p._handle_manual_trigger(
+            TriggerEvent(trigger_type=MANUAL_TRIGGER_TYPE, req_id=MANUAL_TRIGGER_REQ_ID),
+            inject_dump_kv=False,
+            consume=False,
+        )
+    assert p.action_executor.handle.call_count == 2
+    req_ids = [c.args[0].req_id for c in p.action_executor.handle.call_args_list]
+    assert req_ids == ["cmpl-a", "cmpl-b"]
+    for c in p.action_executor.handle.call_args_list:
+        assert c.kwargs.get("action_override") == ["report"]
+        assert c.kwargs.get("inject_manual_dump_kv") is False
+        assert c.kwargs.get("write_report") is True
+
+
 def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
     """External multi-DP: get_dp_group().rank_in_group is 0; use runner.dp_rank."""
     import vllm_ascend.observability.runtime_guard.rank_gate as rank_gate
@@ -1342,6 +1930,43 @@ def test_v25b_manager_skips_when_gated(tmp_path, monkeypatch):
     open_mgr._logits_finite_det.check_all = _boom
     assert open_mgr.check_before_sample(logits=None, input_batch=None) == []
     assert calls["n"] == 1
+
+
+def test_v26a_after_sample_cpu_does_not_block_return():
+    from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot
+    from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    p = _bare_processor()
+    snap = AfterSampleCpuSnapshot(
+        req_ids=["r1"],
+        has_nonempty_sampled=True,
+        skip_req_ids=None,
+    )
+    logits = Incident(incident_type="logits_finite", req_id="r1")
+    p.detectors.after_sample_hot_path.return_value = ([logits], snap)
+    started = threading.Event()
+    release = threading.Event()
+
+    def _cpu(_snap):
+        started.set()
+        release.wait(timeout=2.0)
+        return []
+
+    p.detectors.run_after_sample_cpu.side_effect = _cpu
+    q = ActionQueue(maxsize=8, name="ut-cpu-detect")
+    p.action_executor = SimpleNamespace(action_queue=q)
+    q.start()
+    try:
+        p.check_after_sample(sampled_token_ids=[[1]], req_ids=["r1"])
+        handled = p._handle_alert.call_args[0][0]
+        assert handled.incident_type == "logits_finite"
+        assert started.wait(timeout=1.0)
+        assert not release.is_set()
+    finally:
+        release.set()
+        q.stop()
+        RequestGuardStore.reset_for_tests()
 
 
 def test_v26b_cpu_detect_dropped_not_inline():
@@ -1421,6 +2046,172 @@ def test_v27c_zombie_with_stuck_cpu_jobs_force_reaps():
         RequestGuardStore.reset_for_tests()
 
 
+def _stash_drop_processor(*, dump_enabled: bool, tp_rank: int, jobs: list) -> RuntimeGuardProcessor:
+    p = _bare_processor()
+    p.runner = SimpleNamespace()
+    p.runtime_config = MagicMock()
+    p.runtime_config.dump_enabled.return_value = dump_enabled
+    p._kv_dump_jobs = jobs
+    p._deferred_kv_dump_jobs = []
+    p.quota = MagicMock()
+    p._tp_rank = tp_rank
+    return p
+
+
+def test_v28a_dump_disabled_drop_refunds_once_per_arm(monkeypatch):
+    from vllm_ascend.observability.runtime_guard import processor_dump
+
+    monkeypatch.setattr(processor_dump, "should_dump_kv_on_rank", lambda: True)
+    monkeypatch.setattr(processor_dump, "runner_tp_rank", lambda _r: 0)
+
+    p = _stash_drop_processor(
+        dump_enabled=False,
+        tp_rank=0,
+        jobs=[
+            {"req_id": "r1", "consume_quota": True, "arm_id": "arm-1", "wave": 3},
+            {"req_id": "r2", "consume_quota": True, "arm_id": "arm-1", "wave": 3},
+            {"req_id": "r3", "consume_quota": False, "arm_id": "arm-2", "wave": 3},
+        ],
+    )
+    RuntimeGuardProcessor._stash_local_dump_jobs_to_deferred(p)
+    # One arm = one try_consume → exactly one refund (not per job, not for free jobs).
+    p.quota.refund.assert_called_once_with(consume_quota=True)
+    assert p._kv_dump_jobs == []
+    assert p._deferred_kv_dump_jobs == []
+
+
+def test_v28b_dump_disabled_non_tp0_drops_without_refund(monkeypatch):
+    """Quota lives on the arming rank (TP0); peers must not double-refund."""
+    from vllm_ascend.observability.runtime_guard import processor_dump
+
+    monkeypatch.setattr(processor_dump, "should_dump_kv_on_rank", lambda: True)
+    monkeypatch.setattr(processor_dump, "runner_tp_rank", lambda _r: 1)
+
+    p = _stash_drop_processor(
+        dump_enabled=False,
+        tp_rank=1,
+        jobs=[{"req_id": "r1", "consume_quota": True, "arm_id": "arm-1"}],
+    )
+    RuntimeGuardProcessor._stash_local_dump_jobs_to_deferred(p)
+    p.quota.refund.assert_not_called()
+    assert p._kv_dump_jobs == []
+
+
+def test_v28c_local_stash_when_dump_on_keeps_jobs(monkeypatch):
+    """tp<=1 fallback: dump on moves jobs to deferred (no TP collective to fail)."""
+    from vllm_ascend.observability.runtime_guard import processor_dump
+
+    monkeypatch.setattr(processor_dump, "should_dump_kv_on_rank", lambda: True)
+    monkeypatch.setattr(processor_dump, "runner_tp_rank", lambda _r: 0)
+
+    job = {"req_id": "r1", "consume_quota": True, "arm_id": "arm-1"}
+    p = _stash_drop_processor(dump_enabled=True, tp_rank=0, jobs=[job])
+    RuntimeGuardProcessor._stash_local_dump_jobs_to_deferred(p)
+    p.quota.refund.assert_not_called()
+    assert p._kv_dump_jobs == []
+    assert p._deferred_kv_dump_jobs == [job]
+
+
+def test_v28d_merged_bus_collective_failure_refunds_handed_off_jobs():
+    import time
+
+    from vllm_ascend.observability.runtime_guard.processor_bus import RuntimeGuardBusMixin
+
+    from ._helpers import attach_bus_worker
+
+    refunded: list[list] = []
+    cfg = MagicMock()
+    cfg.hot_reload_enabled = False
+    proc = SimpleNamespace(
+        runner=SimpleNamespace(),
+        runtime_config=cfg,
+        _kv_dump_jobs=[{"req_id": "r1", "consume_quota": True, "arm_id": "arm-1"}],
+        _deferred_kv_dump_jobs=[],
+        _apply_config_cascade=MagicMock(),
+        _refund_dropped_dump_arms=lambda jobs: refunded.append(list(jobs)),
+        _drop_pending_dump_jobs=MagicMock(),
+        # Snapshot before submit (soft-purge True→False path).
+        needs_sample_phase_hooks=lambda: False,
+    )
+    group = SimpleNamespace(world_size=2, cpu_group=object(), is_first_rank=True, rank_in_group=0)
+    worker = attach_bus_worker(proc, name="ut-v28d")
+    try:
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=True,
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
+                side_effect=RuntimeError("bus down"),
+            ),
+        ):
+            assert RuntimeGuardBusMixin._wave_head_merged_bus(proc, group) is False
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not worker.poll_ready():
+                time.sleep(0.01)
+            with pytest.raises(RuntimeError, match="bus down"):
+                RuntimeGuardBusMixin._drain_merged_bus(proc)
+        # Jobs were cleared for the bus; the collective failed → refund their arms.
+        assert refunded == [[{"req_id": "r1", "consume_quota": True, "arm_id": "arm-1"}]]
+        assert proc._kv_dump_jobs == []
+        assert proc._deferred_kv_dump_jobs == []
+    finally:
+        worker.stop()
+
+
+def test_v28e_dump_inactive_skip_wave_head_drops_pending(monkeypatch):
+    """skip_wave_head_bus (dump off) refunds unclaimed arms."""
+    from vllm_ascend.observability.runtime_guard import processor_dump
+
+    monkeypatch.setattr(processor_dump, "runner_tp_rank", lambda _r: 0)
+
+    p = _bare_processor()
+    p.runner = SimpleNamespace()
+    p.wave_tracker = MagicMock()
+    p.runtime_config = MagicMock()
+    # Sync enters skip_wave_head_bus (no detectors, no manual, no dump, hot-reload off).
+    p.runtime_config.manual_trigger.return_value = False
+    p.runtime_config.needs_sample_phase_hooks.return_value = False
+    p.runtime_config.hot_reload_enabled = False
+    p.runtime_config.dump_enabled.return_value = False
+    p.quota = MagicMock()
+    p._kv_dump_jobs = [{"req_id": "r1", "consume_quota": True, "arm_id": "arm-1"}]
+    p._deferred_kv_dump_jobs = []
+    p._end_of_wave_if_no_sample = MagicMock()
+
+    RuntimeGuardProcessor.begin_wave(p, has_scheduled_tokens=True)
+    p.wave_tracker.advance.assert_called_once_with(has_scheduled_tokens=True)
+    p.quota.refund.assert_called_once_with(consume_quota=True)
+    assert p._kv_dump_jobs == []
+
+
+def test_v28f_non_last_pp_skips_wave_sync_and_end_of_wave(monkeypatch):
+    """Early PP: begin_wave / end_of_wave return at the entrance gate."""
+    from vllm_ascend.observability.runtime_guard import processor as processor_mod
+    from vllm_ascend.observability.runtime_guard import processor_dump
+
+    monkeypatch.setattr(processor_mod, "should_run_wave_sync_on_rank", lambda: False)
+    monkeypatch.setattr(processor_dump, "should_run_wave_sync_on_rank", lambda: False)
+
+    p = _bare_processor()
+    p.wave_tracker = MagicMock()
+    p.runtime_config = MagicMock()
+    p.wave_head_sync = MagicMock()  # type: ignore[method-assign]
+    p._drain_merged_bus = MagicMock()  # type: ignore[method-assign]
+    p._maybe_fire_manual_local = MagicMock()  # type: ignore[method-assign]
+    # Restore real end_of_wave (bare_processor stubs it).
+    p.end_of_wave = RuntimeGuardProcessor.end_of_wave.__get__(p)  # type: ignore[method-assign]
+
+    RuntimeGuardProcessor.begin_wave(p, has_scheduled_tokens=True)
+    p.wave_tracker.advance.assert_not_called()
+    p.wave_head_sync.assert_not_called()
+
+    RuntimeGuardProcessor.end_of_wave(p, has_scheduled_tokens=True)
+    p._drain_merged_bus.assert_not_called()
+    p._maybe_fire_manual_local.assert_not_called()
+
+
 def test_v29a_reap_scans_finished_index_only():
     """Live reqs must not be visited by the reap sweep (O(finished) index)."""
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
@@ -1463,6 +2254,100 @@ def test_v29b_finished_index_survives_reuse_cycle():
         assert store.list_reapable(current_wave=5) == ["r1"]
         store.clear("r1")
         assert store.list_reapable(current_wave=9) == []
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v30_cascade_soft_purges_outputs_keeps_prompts_when_all_detectors_disabled():
+    """All-detectors-off clears outputs/waves; keeps Store rows + prompts + deferred dumps."""
+    from vllm_ascend.observability.runtime_guard.processor_bus import RuntimeGuardBusMixin
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore, WaveTracker
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("r1")
+        store.set_prompt_token_ids("r1", [10, 20, 30])
+        store.append_output_ids("r1", [1, 2])
+        store.mark_finished(["r2"], wave=1)
+        store.set_prompt_token_ids("r2", [7, 8])
+
+        wt = WaveTracker()
+        wt.advance(has_scheduled_tokens=True)
+        wt.record_sample_waves(["r1", "r2"])
+
+        p = _bare_processor()
+        p.wave_tracker = wt
+        p.detectors = MagicMock()
+        p.action_executor = MagicMock()
+        p.report_writer = MagicMock()
+        p.runtime_config = MagicMock()
+        p.runtime_config.needs_sample_phase_hooks.return_value = False
+        p.runtime_config.report_save_sensitive_info.return_value = False
+        p.runtime_config.report_max_prompt_token_ids.return_value = 0
+        p.runtime_config.report_max_output_token_ids.return_value = 0
+        p.runtime_config.report_decode_token_ids.return_value = False
+        p.runtime_config.report_max_per_req.return_value = 0
+        p.quota = MagicMock()
+        p._kv_dump_jobs = [{"req_id": "r1", "consume_quota": True, "arm_id": "a1"}]
+        p._deferred_kv_dump_jobs = [{"req_id": "kept", "arm_id": "a0"}]
+        p.needs_sample_phase_hooks = p.runtime_config.needs_sample_phase_hooks  # type: ignore[method-assign]
+
+        with patch(
+            "vllm_ascend.observability.runtime_guard.processor_dump.runner_tp_rank",
+            return_value=0,
+        ):
+            RuntimeGuardBusMixin._apply_config_cascade(p, prev_needs_sample_hooks=True)
+
+        assert sorted(store.list_req_ids()) == ["r1", "r2"]
+        st1 = store.get_state("r1")
+        assert st1 is not None
+        assert st1.prompt_token_ids == [10, 20, 30]
+        assert st1.output_token_ids == []
+        st2 = store.get_state("r2")
+        assert st2 is not None
+        assert st2.prompt_token_ids == [7, 8]
+        assert wt._sample_waves == {}
+        assert p._kv_dump_jobs == []
+        assert p._deferred_kv_dump_jobs == [{"req_id": "kept", "arm_id": "a0"}]
+        p.quota.refund.assert_called_once_with(consume_quota=True)
+        p.detectors.disable_all.assert_called_once()
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v30b_cascade_skips_purge_when_hooks_stay_on():
+    from vllm_ascend.observability.runtime_guard.processor_bus import RuntimeGuardBusMixin
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("r1")
+        store.append_output_ids("r1", [9])
+
+        p = _bare_processor()
+        p.wave_tracker = MagicMock()
+        p.detectors = MagicMock()
+        p.action_executor = MagicMock()
+        p.report_writer = MagicMock()
+        p.runtime_config = MagicMock()
+        p.runtime_config.needs_sample_phase_hooks.return_value = True
+        p.runtime_config.report_save_sensitive_info.return_value = False
+        p.runtime_config.report_max_prompt_token_ids.return_value = 0
+        p.runtime_config.report_max_output_token_ids.return_value = 0
+        p.runtime_config.report_decode_token_ids.return_value = False
+        p.runtime_config.report_max_per_req.return_value = 0
+        p._kv_dump_jobs = [{"req_id": "r1"}]
+        p.needs_sample_phase_hooks = p.runtime_config.needs_sample_phase_hooks  # type: ignore[method-assign]
+
+        RuntimeGuardBusMixin._apply_config_cascade(p, prev_needs_sample_hooks=True)
+
+        assert store.list_req_ids() == ["r1"]
+        assert store.get_state("r1").output_token_ids == [9]  # type: ignore[union-attr]
+        assert p._kv_dump_jobs == [{"req_id": "r1"}]
+        p.wave_tracker.discard_many.assert_not_called()
+        p.detectors.disable_all.assert_not_called()
     finally:
         RequestGuardStore.reset_for_tests()
 
