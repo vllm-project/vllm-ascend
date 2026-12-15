@@ -25,7 +25,14 @@ public:
     using Y_T = float;
 
     static constexpr uint64_t BUFFER_NUM = 1;
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+    // 7680 keeps the total UB footprint (inQueueX + inQueueW + tmpBufferX +
+    // tmpBufferW + ReduceSum work + out) at ~120 KB so it also fits Atlas
+    // 310P. A single tile still covers the common hidden sizes (e.g. 2560).
+    static constexpr uint64_t TILE_LENGTH = 7680;
+#else
     static constexpr uint64_t TILE_LENGTH = 11776;  // optimal performance tile length
+#endif
 
 public:
     __aicore__ inline SGMVShrink(AscendC::TPipe *pipe) : pipe_(pipe) {}
@@ -52,7 +59,12 @@ public:
         pipe_->InitBuffer(inQueueW_, BUFFER_NUM, TILE_LENGTH * sizeof(W_T));
         pipe_->InitBuffer(tmpBufferX_, TILE_LENGTH * sizeof(float));
         pipe_->InitBuffer(tmpBufferW_, TILE_LENGTH * sizeof(float));
-        
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // ReduceSum needs a temporary buffer that must not overlap its source.
+        pipe_->InitBuffer(tmpBufferWork_, TILE_LENGTH * sizeof(float));
+        pipe_->InitBuffer(tmpBufferAcc_, 8 * sizeof(float));
+#endif
+
         pipe_->InitBuffer(outQueueY_, 1, maxLoRARank_ * sizeof(Y_T));
         pipe_->InitBuffer(outBufferY_, maxLoRARank_ * sizeof(float));
     }
@@ -148,6 +160,10 @@ private:
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.DeQue<W_T>();
         AscendC::LocalTensor<float> xTmpTensor = tmpBufferX_.Get<float>();
         AscendC::LocalTensor<float> wTmpTensor = tmpBufferW_.Get<float>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        AscendC::LocalTensor<float> workTensor = tmpBufferWork_.Get<float>();
+        AscendC::LocalTensor<float> accTensor = tmpBufferAcc_.Get<float>();
+#endif
 
         if constexpr (INCREMENTAL_MODE) {
             AscendC::LocalTensor<X_T> xLocal = inQueueX_.DeQue<X_T>();
@@ -164,11 +180,21 @@ private:
         // dot product of the one tile of X and W 
         Mul(wTmpTensor, xTmpTensor, wTmpTensor, numElements);
         AscendC::PipeBarrier<PIPE_V>();
-        // reduce sum generate one number, which is the summation of all the dot product
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // dst/src/shared-tmp must be three distinct buffers: on arch 200
+        // (310P) ReduceSum accumulates as a tree per repeat and keeps
+        // intermediates in the shared buffer, so aliasing src corrupts it.
+        ReduceSum<float>(accTensor, wTmpTensor, workTensor, numElements);
+        AscendC::PipeBarrier<PIPE_V>();
+        // The scalar unit must not read the result before the vector unit has
+        // produced it.
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
+        acc += accTensor.GetValue(0);
+#else
         ReduceSum<float>(wTmpTensor, wTmpTensor, wTmpTensor, numElements);
         AscendC::PipeBarrier<PIPE_V>();
-
         acc += wTmpTensor.GetValue(0);
+#endif
     }
 
     template <bool INCREMENTAL_MODE>
@@ -191,6 +217,10 @@ private:
         AscendC::LocalTensor<float> yLocal = outBufferY_.Get<float>();
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.AllocTensor<Y_T>();
 
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // outBufferY_ is filled by SetValue (scalar); order it before Muls.
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
+#endif
         Muls(yOutLocal, yLocal, scale_, maxLoRARank_);
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -200,8 +230,15 @@ private:
     __aicore__ inline void CopyOut(const int64_t idx)
     {
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.DeQue<Y_T>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // Plain DataCopy is used on Atlas 310P, where DataCopyPad is not
+        // supported and this store is the only way the LoRA delta reaches GM.
+        uint16_t blockLen = static_cast<uint16_t>(maxLoRARank_ * sizeof(Y_T) / 32);
+        DataCopy(yOutGm_[maxLoRARank_ * idx], yOutLocal, {1, blockLen, 0, 0});
+#else
         uint16_t blockLen = static_cast<uint16_t>(maxLoRARank_ * sizeof(Y_T));
         DataCopyPad(yOutGm_[maxLoRARank_ * idx], yOutLocal, {1, blockLen, 0, 0});
+#endif
         outQueueY_.FreeTensor(yOutLocal);
     }
 
@@ -209,7 +246,7 @@ private:
     AscendC::TPipe *pipe_;
     AscendC::TQue<AscendC::QuePosition::VECIN, BUFFER_NUM> inQueueX_, inQueueW_;
     AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outQueueY_;
-    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpBufferX_, tmpBufferW_, outBufferY_;
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpBufferX_, tmpBufferW_, tmpBufferWork_, tmpBufferAcc_, outBufferY_;
     AscendC::GlobalTensor<X_T> xGm_;
     AscendC::GlobalTensor<W_T> wGm_;
     AscendC::GlobalTensor<int64_t> loraIndicesGm_;
@@ -243,7 +280,9 @@ private:
 
 // declare all dtype kernel
 SGMV_SHRINK_TYPE_DECLARE(half)
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if defined(ASCEND_PLATFORM_310P)
+    // skip bf16 on 310P
+#elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
     SGMV_SHRINK_TYPE_DECLARE(bfloat16_t)
 #endif
 
@@ -261,7 +300,9 @@ extern void sgmv_shrink_impl(AscendType type, void* stream, void* x, void* weigh
                                                         numTokensPerCore, inputHiddenDim, maxLoRARank,
                                                         scale);
     } else if (type == AscendType::BF16) {
-        #if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+        #if defined(ASCEND_PLATFORM_310P)
+        // skip bf16 on 310P
+        #elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
         sgmv_shrink_bfloat16_t<<<blockDim, nullptr, stream>>>(x, weight, loraIndices, loraIndicesSize, 
                                                                   seqLen, seqLenSize, 
                                                                   y, batchSize,

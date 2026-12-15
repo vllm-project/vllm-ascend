@@ -23,6 +23,7 @@ import torch_npu
 from vllm import envs as vllm_envs
 from vllm.distributed.parallel_state import (
     get_dp_group,
+    get_ep_group,
     get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -34,12 +35,13 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
@@ -272,6 +274,17 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         if is_padding is None or _EXTRA_CTX.in_profile_run or self.moe_config.pcp_size > 1:
             return mc2_mask
 
+        # Ascend 950 (A5) MegaMoe takes x_active_mask=None, so a fused-MC2
+        # step would compute this mask only for the operator call to drop it.
+        # A2/A3 MegaMoe and the plain dispatch_ffn_combine path still consume
+        # the mask, so the skip is limited to the A5 fused-MC2 combination.
+        if (
+            _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+            and _EXTRA_CTX.use_mega_moe
+            and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        ):
+            return mc2_mask
+
         cache = forward_context.additional_kwargs.setdefault(_MC2_RUNNER_PADDING_MASK_KEY, {})
         key = (dbo_current_ubatch_id(), self.replace_allreduce, mc2_mask.shape[0])
         if key in cache:
@@ -430,6 +443,54 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     TP AG → Attn → TP RS → EP AG → MoE → EP RS
     """
 
+    flat_ep: bool = False
+
+    def can_use_flat_ep(self) -> bool:
+        return (
+            getattr(self.moe_config, "tp_size", 0) == 1
+            and getattr(self.moe_config, "dp_size", 0) > 1
+            and getattr(self.moe_config, "pcp_size", 0) > 1
+            and getattr(self.moe_config, "ep_size", 0) == self.moe_config.dp_size * self.moe_config.pcp_size
+            and self.lora_context is None
+            and _EXTRA_CTX.max_tokens_across_pcp <= _EXTRA_CTX.max_tokens_across_dp * self.moe_config.dp_size
+        )
+
+    def prepare_owner_routes(
+        self,
+        hidden_states: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize and gather owner-computed routes and hidden states."""
+        self.flat_ep = True
+        self.num_tokens = hidden_states.shape[0]
+        pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
+        if pad_size > 0:
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+        count = hidden_states.shape[0]
+        # Reuse init-routing's quantizer to preserve its BF16 rounding.
+        hidden_states, _, _, pertoken_scale = torch_npu.npu_moe_init_routing_v2(
+            hidden_states,
+            torch.zeros((count, 1), dtype=torch.int32, device=hidden_states.device),
+            active_num=count,
+            expert_num=1,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[0, 1],
+            quant_mode=1,
+        )
+        top_k = weights.shape[-1]
+        # The guarded logical IDs are below 2**24, so FP32 preserves them.
+        packed = torch.cat((weights, ids.to(torch.float32), pertoken_scale[:, None]), dim=-1)
+        gathered_hidden = get_ep_group().all_gather(hidden_states, dim=0)
+        gathered_routes = get_ep_group().all_gather(packed, dim=0)
+        return (
+            gathered_hidden,
+            gathered_routes[:, :top_k].contiguous(),
+            gathered_routes[:, top_k:-1].to(torch.int32),
+            gathered_routes[:, -1].contiguous(),
+        )
+
     def _use_ep_sequence_parallel(self) -> bool:
         """Whether MoE itself must use the EP sequence-parallel path.
 
@@ -456,7 +517,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         if self._use_ep_sequence_parallel():
             return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
-        return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce)
+        return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
 
     def _prepare_with_ep_group(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
@@ -509,6 +570,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        # With TP=1, DP and PCP together partition the EP group. Gather in
+        # EP rank order and reduce-scatter in that same order, avoiding two
+        # serial collectives. IDs and masks must use this layout as well.
+        # Keep the hierarchical path when PCP requires additional padding or
+        # LoRA owns metadata aligned with the hierarchical layout.
+        # Preserve PCP pre-gather quantization for the existing 8-bit paths.
+        self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
@@ -518,11 +586,12 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
-            # All-gather across DP group
-            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
-            router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
+            group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
+            hidden_states = group.all_gather(hidden_states, 0)
+            router_logits = group.all_gather(router_logits, 0)
 
-        if self.moe_config.pcp_size > 1:
+        pertoken_scale = None
+        if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
 
             self.num_tokens_pcp = hidden_states.shape[0]
@@ -531,6 +600,18 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
+            # Quantize each token on its owner before replicating it across
+            # PCP. Dispatch reuses the INT8 per-token or MXFP8 block scales.
+            # LoRA needs the original floating-point activations.
+            if self.lora_context is None and hidden_states.shape[0] > 0:
+                if quant_type == QuantType.W8A8:
+                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
+                elif quant_type == QuantType.W8A8MXFP:
+                    # Match both A5 dispatch paths: fused init_routing (quant_mode=3)
+                    # and the explicit CEIL quantizer used for MiniMax.
+                    hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
+                        hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+                    )
             hidden_states = get_pcp_group().all_gather(
                 hidden_states,
                 dim=0,
@@ -539,13 +620,15 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 router_logits,
                 dim=0,
             )
+            if pertoken_scale is not None:
+                pertoken_scale = get_pcp_group().all_gather(pertoken_scale, dim=0)
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,
             router_logits=router_logits,
             mc2_mask=None,
             padded_hidden_states_shape=None,
-            pertoken_scale=None,
+            pertoken_scale=pertoken_scale,
         )
 
     def all_gather_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -565,9 +648,10 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             if pad_size > 0:
                 input_ids = nn.functional.pad(input_ids, (0, pad_size))
 
-            input_ids = self.moe_config.dp_group.all_gather(input_ids, 0)
+            group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
+            input_ids = group.all_gather(input_ids, 0)
 
-        if self.moe_config.pcp_size > 1:
+        if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
             pad_size = max_tokens_across_pcp - self.num_tokens_pcp
             if pad_size > 0:
@@ -623,6 +707,9 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             Tensor with shape [original_local_num_tokens, hidden_size]
         """
+        if self.flat_ep:
+            return get_ep_group().reduce_scatter(hidden_states, dim=0)[: self.num_tokens]
+
         if self.moe_config.pcp_size > 1:
             hidden_states = get_pcp_group().reduce_scatter(hidden_states, dim=0)
             hidden_states = hidden_states[: self.num_tokens_pcp]

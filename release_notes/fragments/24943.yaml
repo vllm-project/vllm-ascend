@@ -1,0 +1,5 @@
+pr: 24943
+entries:
+  - category: performance
+    text: Kimi K3.1 DFlash2 can avoid a CPU sequence-length synchronization when the target uses decode context parallelism and the sliding-window draft runs with draft DCP set to 1. Supported configurations include MooncakeConnectorV2 decode consumers.
+    model: Kimi-K3.1

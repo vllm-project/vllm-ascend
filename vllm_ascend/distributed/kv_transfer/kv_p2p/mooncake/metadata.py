@@ -4,6 +4,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -11,6 +12,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+
+
+def _validate_layer_dcp_sizes(layer_names: list[str], layer_dcp_sizes: list[int]) -> None:
+    if len(layer_dcp_sizes) != len(layer_names) or any(type(size) is not int or size < 1 for size in layer_dcp_sizes):
+        raise ValueError("Mooncake layer_dcp_sizes must contain one positive integer per layer.")
 
 
 @dataclass(frozen=True)
@@ -28,6 +34,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     cp_kv_cache_interleave_size: int
     num_blocks: int
     layer_names: list[str]
+    # Effective sequence sharding for each layer, independent of global DCP.
+    layer_dcp_sizes: list[int]
     layer_block_sizes: list[int]
     group_indices: list[int]
     kv_caches_base_addr: list[list[int]]
@@ -41,8 +49,11 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     dcp_sharded: list[bool]
     local_ip: str = ""
     handshake_port: int = 0
+    hisparse_host_layers: tuple[str, ...] = ()
+    hisparse_shared_host: bool = False
 
     def __post_init__(self) -> None:
+        _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
         if self.cp_kv_cache_interleave_size <= 0:
             raise ValueError("Mooncake CP interleave size must be positive.")
         num_layers = len(self.layer_names)
@@ -113,6 +124,7 @@ class MooncakePPTransferMetadata:
     cp_kv_cache_interleave_size: int
     num_blocks: int
     layer_names: list[str]
+    layer_dcp_sizes: list[int]
     layer_block_sizes: list[int]
     group_indices: list[int]
     block_strides: list[list[int]]
@@ -122,6 +134,15 @@ class MooncakePPTransferMetadata:
     dcp_sharded: list[bool]
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
     indexer_replication_sizes: list[int]
+    hisparse_host_layers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
+
+    @cached_property
+    def layer_name_to_index(self) -> dict[str, int]:
+        """Local lookup cache for this immutable metadata snapshot; not a wire field."""
+        return {name: index for index, name in enumerate(self.layer_names)}
 
 
 @dataclass(frozen=True)
@@ -154,6 +175,7 @@ class ReqMeta:
     remote_request_id: str
     remote_num_prompt_tokens: int
     local_full_block_ids: BlockIds
+    do_virtual: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,6 +186,7 @@ class PushReqMeta:
     local_block_ids: tuple[tuple[int, ...], ...]
     num_computed_tokens: int
     num_external_tokens: int
+    do_virtual: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,6 +249,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_request_id=kv_transfer_params["remote_request_id"],
             remote_num_prompt_tokens=kv_transfer_params["remote_num_prompt_tokens"],
             local_full_block_ids=local_full_block_ids or tuple(),
+            do_virtual=kv_transfer_params.get("do_virtual", False),
         )
 
     def add_new_push_req(
@@ -240,6 +264,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             local_block_ids=tuple(tuple(group) for group in local_block_ids),
             num_computed_tokens=kv_transfer_params["num_computed_tokens"],
             num_external_tokens=num_external_tokens,
+            do_virtual=kv_transfer_params.get("do_virtual", False),
         )
 
     def add_new_push_send_req(

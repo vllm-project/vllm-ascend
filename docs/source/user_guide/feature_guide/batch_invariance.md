@@ -10,7 +10,7 @@
     To install the batch invariance custom operator library, set `VLLM_BATCH_INVARIANT=1` before building vllm-ascend.
     For installation instructions, see [installing in an existing CANN environment](../../getting_started/installation.md#installation-existing-cann-install).
 
-This document shows how to enable batch invariance in vLLM-Ascend. Batch invariance ensures that the output of a model is deterministic and independent of the batch size or the order of requests in a batch.
+This document shows how to enable batch invariance in vLLM Ascend. Batch invariance ensures that the output of a model is deterministic and independent of the batch size or the order of requests in a batch.
 
 ## Motivation
 
@@ -31,7 +31,7 @@ Batch invariance requires custom operators for Atlas A2, A3, and 950PR&950DT Pro
 
 The `batch_invariant_ops` build and installation process consists of two stages as in the [build_batch_invariant_ops.sh](https://github.com/vllm-project/vllm-ascend/blob/main/csrc/build_batch_invariant_ops.sh), which must run in order:
 
-1. Install the operator run package. It provides the device-side batch-invariant operators implemented with AscendC.
+1. Install the operator run package. It provides the device-side batch-invariant operators implemented with Ascend C.
 2. Build and install the `batch_invariant_ops` wheel. It provides the PyTorch extension interfaces that invoke the AscendC operators.
 
 !!! note
@@ -193,7 +193,7 @@ Request preemption is triggered when the KV cache runs out: the preempted reques
 - Set `--max-model-len` to the smallest value your workload needs, and cap the per-request output length (`max_tokens`).
 - Increase `--gpu-memory-utilization` to leave more memory for the KV cache.
 
-Use the startup logs (`GPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `GPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
+Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `NPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
 
 ## Tested Models
 
@@ -230,4 +230,4 @@ The batch invariance feature is under active development. Planned improvements i
 - Performance optimizations
 - Additional testing and validation
 
-For the latest status and to contribute ideas, see the [tracking issue](https://github.com/vllm-project/vllm-ascend/issues/5487).
+For the latest status and to contribute ideas, see the [tracking issue #5487](https://github.com/vllm-project/vllm-ascend/issues/5487).

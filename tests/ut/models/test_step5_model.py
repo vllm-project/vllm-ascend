@@ -13,9 +13,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.model_executor.models.utils import PPMissingLayer
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 import vllm_ascend.models.step5.model as step5_model
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
@@ -214,7 +214,7 @@ def dsa_env(monkeypatch):
 
     def fake_qkv_indexer_linear(*args, **kwargs):
         built["qkv_indexer"] = dict(args=args, kwargs=kwargs)
-        return SimpleNamespace(params_dtype=torch.float32)
+        return SimpleNamespace(params_dtype=torch.float32, qkv_size=192, indexer_size=192, local_gate_size=192)
 
     def fake_indexer_w(*args, **kwargs):
         built["indexer_w"] = dict(args=args, kwargs=kwargs)

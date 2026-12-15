@@ -14,7 +14,7 @@
 
 // #include "chunk_fwd_o_vllm.h"
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-#include "arch20/compat_310p.h"
+#include "kernel_utils/arch20/compat_310p.h"
 #include "arch20/gemm/kernel/gdn_fwd_o_kernel.hpp"
 #else
 #include "arch22/gemm/kernel/gdn_fwd_o_kernel.hpp"
