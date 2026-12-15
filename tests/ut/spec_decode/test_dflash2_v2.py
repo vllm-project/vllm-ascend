@@ -194,7 +194,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         select.cache_clear()
 
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
 
     def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
         from vllm.config import AttentionConfig
