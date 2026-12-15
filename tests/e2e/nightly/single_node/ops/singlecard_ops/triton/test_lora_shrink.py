@@ -16,6 +16,7 @@ from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
         (8, 1024, 8, 576, False),  # two adapters and 288 experts
         (33, 4096, 32, 2, False),  # two-slot dot with a partial tile
         (4, 1024, 8, 2, True),
+        (32, 1024, 8, 2, True),  # A5 segmented dot with a masked length prefix
         (128, 4096, 16, 2, True),
     ],
 )
