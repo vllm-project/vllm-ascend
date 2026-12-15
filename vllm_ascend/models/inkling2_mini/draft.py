@@ -45,6 +45,11 @@ class DraftCacheBackend(FlashAttentionBackend):
         return DraftCacheImpl
 
 
+def silu_and_mul(x):
+    gate, up = x.float().chunk(2, -1)
+    return (F.silu(gate) * up).to(x.dtype)
+
+
 def draft_norm(self, x, residual=None):
     if residual is None:
         return rms(x, self.weight, self.eps)

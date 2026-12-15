@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Torch Ascend adapters for the upstream vision encoder's CUDA operations."""
 
+from functools import cache
+
 import torch
 import torch.nn.functional as F
+from vllm.models.inkling2.nvidia.ops.vision import _rope_inv_freq
+
+
+@cache
+def _channel_values(values, device):
+    return torch.tensor(values, dtype=torch.float32, device=device)
 
 
 def gather_patches(pixels, offsets, patch_size, mean, clip_std, std):
@@ -15,7 +23,7 @@ def gather_patches(pixels, offsets, patch_size, mean, clip_std, std):
         + channels
     )
     values = pixels.flatten().index_select(0, gather.flatten()).view_as(gather).float()
-    mean, clip_std, std = (torch.tensor(t, device=pixels.device) for t in (mean, clip_std, std))
+    mean, clip_std, std = (_channel_values(t, pixels.device) for t in (mean, clip_std, std))
     normalized = ((values / 255 - mean) / clip_std).to(pixels.dtype)
     return (2 * (normalized.float() * std + mean) - 1).to(pixels.dtype).flatten(1)
 
@@ -62,8 +70,7 @@ def residual_norm(hidden, update, gamma, norm):
 def vision_attention(self, hidden, metadata):
     qkv = self.qkv_proj(hidden)
     q, k, v = qkv.reshape(-1, 3, self.num_heads, self.head_dim).unbind(1)
-    exponents = [10000.0 ** (-dim / self.head_dim) for dim in range(0, self.head_dim, 4)]
-    freq = torch.tensor(exponents, device=hidden.device)
+    freq = _rope_inv_freq(self.head_dim, hidden.device)
     angles = (metadata.meta[:, [1, 0]].float() + 1).unsqueeze(-1) * freq
     cos, sin = angles.flatten(1).cos()[:, None], angles.flatten(1).sin()[:, None]
 

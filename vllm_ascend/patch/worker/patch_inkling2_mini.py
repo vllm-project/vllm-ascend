@@ -43,7 +43,6 @@ def _install():
 @cache
 def _install_draft():
     import torch
-    import torch.nn.functional as F
     from vllm.models.inkling2.nvidia import dspark
 
     from vllm_ascend.models.inkling2_mini import draft, eager
@@ -55,7 +54,7 @@ def _install_draft():
     dspark.mix_rmsnorm = lambda targets, alpha, weight, eps: eager.rms(
         (targets.float() * alpha[None, :, None]).sum(1), weight, eps, targets.dtype
     )
-    dspark.silu_and_mul = lambda x: (F.silu(x.float().chunk(2, -1)[0]) * x.float().chunk(2, -1)[1]).to(x.dtype)
+    dspark.silu_and_mul = draft.silu_and_mul
     dspark.add_softcap = lambda a, b, limit: (
         limit * (((a.float() + b.float()).to(a.dtype).float()) / limit).tanh()
     ).to(a.dtype)
