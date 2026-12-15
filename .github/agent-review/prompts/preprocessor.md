@@ -44,6 +44,13 @@ code plus 300 lines of repetitive unit tests is still one compact change that
 does not need splitting. Avoid over-splitting — fewer, cohesive, balanced
 groups beat many fragmented reviewers that repeatedly read the same core files.
 
+**Mandatory checklist pairing for speculative decoding and ReplaySSM.**
+For each path under review matching `speculative-decoding` or `replay-ssm`,
+assign `L2/speculative-decoding-common/checklist.md` first and the full
+matching domain checklist to the same reviewer. Use whole checklist paths
+in `rules`. For a group covering both domains, include the shared workflow
+once and both domain checklists. Keep these together when splitting other rules.
+
 1. **Compact / single-focus PRs stay as 1 group.** When the substantive
    production change is small or forms one tight fix, put all required paths
    into **1 single group** with `rules` covering `L0/general.md`,
@@ -131,10 +138,6 @@ groups beat many fragmented reviewers that repeatedly read the same core files.
     unspecified defects outside all written rules on its `paths`.
 - **Automatic checks:**
   1. Every path in `required_paths` is covered by at least one group.
-     For each such file in `code.pr.changed_files`, assign all of its
-     `required_checklists` as whole files to one group covering that path.
-     Put the shared workflow first, then the matching domain checks. Keep
-     this set together even when splitting other rules across groups.
   2. Every entry in `rules` is a known checklist path or rule ID from
      `rule_index`. When `required_paths` contains core `code` paths, the union
      of all groups' `rules` must cover every rule ID in `L0/general.md`.

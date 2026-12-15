@@ -913,13 +913,9 @@ def diff_artifacts(repo, context, name, old, new, registry, gaps):
         )
     write_structural_diff(repo, old, new, directory / "structural.diff")
     files = changed_files(repo, old, new)
-    required_domains = {domain["name"] for domain in registry if domain.get("required")}
     for entry in files:
         paths = [entry[key] for key in ("path", "old_path") if key in entry]
         entry["domains"] = matching_domains(registry, paths) or ["general"]
-        entry["required_checklists"] = [
-            f"L2/{name}/checklist.md" for name in entry["domains"] if name in required_domains
-        ]
     dump_json(directory / "symbols.json", extract_python_symbols(repo, files, old, new, gaps))
     return {
         "raw_diff": f"{name}/raw.diff",
@@ -1916,11 +1912,6 @@ def check_plan(plan, manifest, interactions):
     code_paths = {entry["path"] for entry in pr_files if entry.get("kind", file_kind(entry["path"])) == "code"}
     required_paths = set(manifest["required_paths"])
     required_code_paths = required_paths & code_paths
-    pending_checklists = {
-        entry["path"]: set(entry["required_checklists"])
-        for entry in pr_files
-        if entry["path"] in required_paths and entry.get("required_checklists")
-    }
 
     all_covered_paths: set[str] = set()
     open_ended_counts: Counter = Counter()
@@ -1944,18 +1935,12 @@ def check_plan(plan, manifest, interactions):
         if unknown := set(g_paths) - pr_paths:
             raise ValueError(f"Primary paths outside the current PR diff: {sorted(unknown)}")
         all_covered_paths.update(g_paths)
-        for path in g_paths:
-            if path in pending_checklists and pending_checklists[path].issubset(raw_rules):
-                del pending_checklists[path]
         if group["open_ended"]:
             open_ended_counts.update(g_paths)
         all_l0_covered.update(rid for rid in expanded_ids if rid in l0_rules)
 
     if missing_paths := sorted(required_paths - all_covered_paths):
         raise ValueError(f"Required paths not covered by any group: {missing_paths}")
-    if pending_checklists:
-        path, checklists = next(iter(pending_checklists.items()))
-        raise ValueError(f"Assign {path} and its full checklists together in one group: {sorted(checklists)}")
     if dup_open := sorted(p for p, count in open_ended_counts.items() if count > 1):
         raise ValueError(f"Paths assigned to more than one open_ended=true group: {dup_open}")
     if missing_open := sorted(p for p in required_code_paths if open_ended_counts[p] != 1):

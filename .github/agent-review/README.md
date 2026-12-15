@@ -69,10 +69,8 @@ Each run goes through three stages using the `dsh` agent CLI:
    `repo_base`), the pinned upstream `vllm` commit, the trusted knowledge base,
    and all finding threads. It saves the Git patch, Difftastic structural diff,
    and changed Python symbols, then writes `agents/preprocessor/plan.json` to group
-   related files, findings, and replies. For each required path, the plan must
-   assign the whole checklists of all matching `required: true` domains in
-   `domains.yaml` to one reviewer covering that path. Other matches are
-   suggestions. The preprocessor can also pull in other indexed L2 checklists
+   related files, findings, and replies. `domains.yaml` suggests L2 checklists
+   by path, and the preprocessor can also pull in other indexed L2 checklists
    (such as `release-note`) or lesson cards when relevant. If nothing needs a
    fresh look, CI reuses the previous summary and skips the next two stages.
 2. **Static review (high effort):** Checks the assigned source, tests,

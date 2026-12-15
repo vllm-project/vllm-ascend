@@ -60,7 +60,6 @@ domains:
       - "vllm_ascend/attention/**"
       - "vllm_ascend/compilation/**"
   - name: speculative-decoding
-    required: true
     description: draft dispatch, target verification, and speculative state and parallelism
     paths:
       - "vllm_ascend/worker/v2/spec_decode/**"
@@ -90,7 +89,6 @@ domains:
       - "tests/e2e/nightly/single_node/ops/tilelang/**"
   # Keep these paths in sync with the speculative-decoding and replay-ssm domains.
   - name: speculative-decoding-common
-    required: true
     description: shared implementation and test checks for speculative decoding and ReplaySSM
     paths:
       - "vllm_ascend/worker/v2/spec_decode/**"

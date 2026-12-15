@@ -1185,28 +1185,6 @@ def test_check_plan_rules():
     }
     ai.check_plan(valid_plan, manifest, interactions)
 
-    # A reviewer may only read assigned files. Keep a required workflow and
-    # its domain rules together on the same path, including in split plans.
-    required = deepcopy(manifest)
-    shared = "L2/shared/checklist.md"
-    domain = "L2/core/checklist.md"
-    required["knowledge_base"]["rule_index"].extend(
-        [{"path": shared, "rules": ["shared#baseline"]}, {"path": domain, "rules": ["core#dispatch"]}]
-    )
-    required["code"]["pr"]["changed_files"][0]["required_checklists"] = [shared, domain]
-    split = deepcopy(valid_plan)
-    split["groups"][0]["rules"].append(domain)
-    with pytest.raises(ValueError, match="full checklists"):
-        ai.check_plan(split, required, interactions)
-    split["groups"].append(
-        dict(scope="Shared", paths=["a.py"], rules=[shared], open_ended=False, finding_ids=[], comment_keys=[])
-    )
-    with pytest.raises(ValueError, match="full checklists"):
-        ai.check_plan(split, required, interactions)
-    split["groups"][1]["rules"].append(domain)
-    split["groups"][0]["rules"].remove(domain)
-    ai.check_plan(split, required, interactions)
-
     # Missing focus_reply when operator_note present
     bad = deepcopy(valid_plan)
     bad["focus_reply"] = " "
