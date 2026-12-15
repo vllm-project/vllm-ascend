@@ -22,13 +22,11 @@ payload as an artifact: ``GITHUB_TOKEN`` is read-only for every run tied to a
 fork PR regardless of the triggering event (#22134), so the rerun API calls
 must happen here, in the ``workflow_run`` context.
 
-Input boundaries: the payload is read from a file and schema-validated
-(``load_review_payload``); it never enters this job's environment. The head
-SHA and PR number that drive the rerun come from the ``workflow_run`` event
-context. The validated review metadata only filters whether a re-run is
-worth firing; the verdict itself is always re-derived from live API state
-below. Instead of producing a second, review-event verdict, this re-runs
-the gate jobs inside the original ``pull_request`` run
+The script reads the review payload as data from a file. GitHub supplies
+the branch and SHA that identify the open PR. The validated review
+metadata only filters whether a re-run is worth firing. The gate derives
+its verdict from live API state. Instead of producing a second, review-event
+verdict, this re-runs the gate jobs inside the original ``pull_request`` run
 so the required ``E2E / ci-gate (pull_request)`` check itself updates in
 place. The job is always fast: it never waits for an in-flight CI run,
 because the CODEOWNERS gate lives inside the ``ci-gate`` job, which runs
@@ -186,42 +184,40 @@ def rerun_run(repo: str, token: str, run_id: int) -> None:
     _post(f"{API_ROOT}/repos/{repo}/actions/runs/{run_id}/rerun", token)
 
 
-def pr_number_from_head_branch(head_branch: str | None) -> int | None:
-    """The PR number when ``head_branch`` is a pull ref like refs/pull/7/merge.
-
-    For a pull_request_review-triggered relay run, GitHub executes the run on
-    the PR merge branch, so the ``workflow_run`` event carries the PR number
-    inside a GitHub-generated string - the trusted way to learn which PR was
-    reviewed.
+def resolve_review_pull(repo: str, token: str, sha: str, branch: str) -> dict | None:
+    """Fork review runs may list no PRs and name the base repository as the head."""
+    owner, name = repo.split("/")
+    query = """
+        query($owner: String!, $repo: String!, $branch: String!, $after: String) {
+          repository(owner: $owner, name: $repo) {
+            pullRequests(headRefName: $branch, states: OPEN, first: 100, after: $after) {
+              nodes { number headRefOid baseRefName author { login } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
     """
-    if not head_branch:
-        return None
-    prefix = "refs/pull/"
-    for suffix in ("/merge", "/head"):
-        if head_branch.startswith(prefix) and head_branch.endswith(suffix):
-            number = head_branch[len(prefix) : -len(suffix)]
-            if number.isdigit():
-                return int(number)
-    return None
-
-
-def resolve_pr_number(repo: str, token: str, sha: str, head_branch: str | None) -> int | None:
-    """Which PR the triggering relay run belongs to, from trusted sources."""
-    number = pr_number_from_head_branch(head_branch)
-    if number is not None:
-        return number
-    # Not a pull ref: ask the API which PR carries this commit. Only
-    # reachable if GitHub changes the head_branch shape; kept as a safety
-    # net. An unusable answer (network error, empty list) fails closed.
-    try:
-        data = _get_json(f"{API_ROOT}/repos/{repo}/commits/{sha}/pulls?per_page=1", token)
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-    if isinstance(data, list):
-        for item in data:
-            if isinstance(item.get("number"), int):
-                return item["number"]
-    return None
+    variables = {"owner": owner, "repo": name, "branch": branch}
+    match = None
+    while True:
+        request = urllib.request.Request(
+            f"{API_ROOT}/graphql",
+            data=json.dumps({"query": query, "variables": variables}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.load(response)
+        if result.get("errors"):
+            raise ValueError("GitHub could not query open pull requests")
+        pulls = result["data"]["repository"]["pullRequests"]
+        for pull in pulls["nodes"]:
+            if pull["headRefOid"] == sha:
+                if match is not None:
+                    return None
+                match = pull
+        if not pulls["pageInfo"]["hasNextPage"]:
+            return match
+        variables["after"] = pulls["pageInfo"]["endCursor"]
 
 
 def load_review_payload(path: str, trusted_sha: str, trusted_pr: int) -> dict | None:
@@ -263,10 +259,9 @@ def load_review_payload(path: str, trusted_sha: str, trusted_pr: int) -> dict | 
     if payload.get("head_sha") not in (None, trusted_sha):
         print("::notice::Review payload names a different commit than the triggering run; ignoring the review.")
         return None
+    # The relay reads PR_NUMBER from os.environ, so its JSON value is a string.
     shipped_pr = payload.get("pr_number")
-    if shipped_pr is not None and (
-        isinstance(shipped_pr, bool) or not isinstance(shipped_pr, int) or shipped_pr != trusted_pr
-    ):
+    if shipped_pr is not None and str(shipped_pr) != str(trusted_pr):
         print("::notice::Review payload names a different PR than the triggering run; ignoring the review.")
         return None
     # Event payloads carry lowercase states ("approved"), while the REST API
@@ -329,20 +324,20 @@ def main() -> int:
         with open(output_path, "a", encoding="utf-8") as f:
             f.write(text)
 
-    def emit_base_outputs() -> None:
-        # Identifying facts for the Package gate result step.
-        emit_step_outputs(f"pr_number={pr_number}\nhead_sha={sha}\n")
-
-    # The head SHA and PR number come from the event context; malformed
-    # trusted input is infra breakage, so fail closed with a red run.
-    if not _sha_ok(sha):
-        print("::error::HEAD_SHA from the triggering workflow run is missing or malformed.")
+    branch = os.environ.get("HEAD_BRANCH")
+    if not _sha_ok(sha) or not branch:
+        print("::error::Missing or malformed head metadata on the triggering run.")
         return 1
-    pr_number = resolve_pr_number(repo, token, sha, os.environ.get("HEAD_BRANCH", ""))
-    if pr_number is None:
-        print("::error::Could not resolve the pull request number of the triggering workflow run.")
+    try:
+        pull = resolve_review_pull(repo, token, sha, branch)
+    except (OSError, ValueError):
+        print("::error::Could not query the pull request for the triggering run.")
         return 1
-    emit_base_outputs()
+    if pull is None:
+        print("::notice::No unique open PR matches the reviewed branch and commit. Skipping.")
+        return 0
+    pr_number = pull["number"]
+    emit_step_outputs(f"pr_number={pr_number}\nhead_sha={sha}\n")
 
     payload = load_review_payload(os.environ.get("PAYLOAD_FILE") or PAYLOAD_PATH, sha, pr_number)
     if payload is None:
@@ -386,12 +381,9 @@ def main() -> int:
     # widely-commented PRs. Fail open when ownership cannot be determined: a
     # harmless no-op re-run is better than a suppressed rescue. The author
     # and base branch come from the API, never from the payload.
-    pull: dict = {}
+    pr_author = (pull["author"] or {}).get("login", "")
     try:
-        pull = owners_gate.gh_api("repos/{owner}/{repo}/pulls/{pr}", pr=pr_number)
-        pr_author = (pull.get("user") or {}).get("login") or ""
-        base_ref = (pull.get("base") or {}).get("ref") or ""
-        relevant = reviewer_in_owner_pool(pr_number, pr_author, reviewer, base_ref)
+        relevant = reviewer_in_owner_pool(pr_number, pr_author, reviewer, pull["baseRefName"])
     except Exception as error:
         print(
             f"::notice::Could not determine CODEOWNERS ownership "
@@ -409,6 +401,9 @@ def main() -> int:
         run = latest_pull_request_run(repo, token, sha)
         if run is None:
             return notify("no-ci")
+        if run.get("head_sha") != sha:
+            print("The CI run no longer matches the reviewed head. Skipping.")
+            return 0
 
         def try_rerun(rerun) -> bool:
             # Another retrigger may already have started the re-run: a conflict
@@ -421,17 +416,6 @@ def main() -> int:
                     print("A re-run is already in flight; nothing else to do.")
                     return True
                 raise
-
-        # A push that landed while CI ran re-runs everything on a new head
-        # anyway; re-running the stale head would only churn runners.
-        # (``pull`` was fetched above for the author/base-ref facts; if that
-        # fetch failed, the empty dict simply skips this comparison.)
-        current_head = (pull.get("head") or {}).get("sha")
-        if current_head and current_head != run.get("head_sha"):
-            print(
-                "A new commit was pushed while waiting for CI; the fresh pull_request run covers it. Nothing to re-run."
-            )
-            return 0
 
         # Never wait for an in-flight run: the CODEOWNERS gate lives inside
         # the ci-gate job, which runs last in the workflow, so reviews
