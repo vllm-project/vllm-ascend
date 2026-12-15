@@ -144,6 +144,8 @@ def test_mla_layouts_and_input_immutability(tokens, heads, scalar_dtype, padded)
         "query_dtype",
         "query_layout",
         "rope_shape",
+        "cos_stride",
+        "sin_stride",
         "logs_dtype",
         "slope_dtype",
         "bias_dtype",
@@ -163,6 +165,10 @@ def test_mla_query_fallback_preserves_inputs(kind):
         assert query.shape == shape and not query.is_contiguous()
     elif kind == "rope_shape":
         cosine = cosine[..., :32]
+    elif kind == "cos_stride":
+        cosine = torch.cat((cosine, cosine), dim=-1)[..., ::2]
+    elif kind == "sin_stride":
+        sine = torch.cat((sine, sine), dim=-1)[..., ::2]
     elif kind == "logs_dtype":
         logs = logs.half()
     elif kind == "slope_dtype":
@@ -247,7 +253,9 @@ def test_indexer_query_matches_reference(tokens, packed, width, scalar_dtype, pa
     torch.testing.assert_close(args, before, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("kind", ["empty", "dtype", "query_layout", "heads", "weights_layout", "logs_dtype"])
+@pytest.mark.parametrize(
+    "kind", ["empty", "dtype", "query_layout", "heads", "weights_layout", "logs_dtype", "cos_stride", "sin_stride"]
+)
 def test_indexer_fallback_has_no_side_effects(kind):
     args = list(indexer_inputs(3, False, 64, torch.float32, False))
     if kind == "empty":
@@ -262,6 +270,10 @@ def test_indexer_fallback_has_no_side_effects(kind):
         args[0] = args[0][:, :16]
     elif kind == "weights_layout":
         args[1] = torch.zeros((3, 33), dtype=torch.bfloat16, device="npu")[:, :32]
+    elif kind == "cos_stride":
+        args[-2] = torch.cat((args[-2], args[-2]), dim=-1)[..., ::2]
+    elif kind == "sin_stride":
+        args[-1] = torch.cat((args[-1], args[-1]), dim=-1)[..., ::2]
     else:
         args[2] = args[2].long()
     before = [x.clone() for x in args]

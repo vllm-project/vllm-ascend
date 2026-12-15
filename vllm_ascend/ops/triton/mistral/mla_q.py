@@ -66,7 +66,12 @@ def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
             x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16) for x in (log_positions, weight, bias)
         )
         or not all(
-            x is not None and x.shape[0] == tokens and x.shape[-1] == 64 and x.dtype == query.dtype for x in (cos, sin)
+            x is not None
+            and x.shape[0] == tokens
+            and x.shape[-1] == 64
+            and x.stride(-1) == 1
+            and x.dtype == query.dtype
+            for x in (cos, sin)
         )
     ):
         return None

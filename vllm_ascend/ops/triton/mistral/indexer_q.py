@@ -94,7 +94,10 @@ def try_fused_indexer_query(
             t.is_contiguous() and t.dtype in (torch.float32, torch.bfloat16) for t in (log_positions, slope, bias)
         )
         or not all(
-            t.shape[0] == tokens and t.shape[-1] in (_ROPE_DIM // 2, _ROPE_DIM) and t.dtype == torch.bfloat16
+            t.shape[0] == tokens
+            and t.shape[-1] in (_ROPE_DIM // 2, _ROPE_DIM)
+            and t.stride(-1) == 1
+            and t.dtype == torch.bfloat16
             for t in (cos, sin)
         )
     ):
