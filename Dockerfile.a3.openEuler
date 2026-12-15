@@ -241,7 +241,23 @@ ENV CC=/usr/local/bin/gcc \
     CXX=/usr/local/bin/g++
 
 # 2) 源码编译 Python 3.12（麒麟 V10 自带 3.7，不满足 torch 2.10 / vLLM 0.23 要求）
-RUN curl -fsSL https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tgz -o /tmp/Python.tgz && \
+#    python.org 直连偶发长连接中断（curl 18），按镜像源逐个重试并校验压缩包完整性
+RUN PYTHON_OK=0; \
+    for base in \
+        "https://mirrors.huaweicloud.com/python" \
+        "https://registry.npmmirror.com/-/binary/python" \
+        "https://mirrors.tuna.tsinghua.edu.cn/python" \
+        "https://www.python.org/ftp/python"; do \
+        url="${base}/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tgz"; \
+        echo "INFO: downloading Python from ${url}"; \
+        rm -f /tmp/Python.tgz; \
+        if curl -fL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+                --max-time 600 -o /tmp/Python.tgz "${url}" && \
+           tar -tzf /tmp/Python.tgz >/dev/null 2>&1; then \
+            PYTHON_OK=1; break; \
+        fi; \
+    done; \
+    [ "${PYTHON_OK}" = "1" ] || { echo "ERROR: Python 源码包下载失败或压缩包不完整"; exit 1; } && \
     mkdir -p /tmp/pybuild && tar -xzf /tmp/Python.tgz -C /tmp/pybuild --strip-components=1 && \
     cd /tmp/pybuild && \
     ./configure --prefix=/usr/local --enable-shared --with-ensurepip=install && \
