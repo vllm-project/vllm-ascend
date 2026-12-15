@@ -46,6 +46,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
     _selector_walk_kernel_ascend,
 )
+from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
 try:
     from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
@@ -64,6 +65,19 @@ else:
     HAS_LILICORR = True
 
 REQUIRES_LILICORR = pytest.mark.skipif(not HAS_LILICORR, reason="LiLiCorr is not supported by the paired vLLM version")
+
+
+@pytest.mark.parametrize("block_size_kwargs", [{}, {"kernel_block_sizes": [128]}])
+def test_tree_speculator_passes_kernel_block_sizes_to_parent(block_size_kwargs):
+    speculator = AscendDFlash2TreeSpeculator.__new__(AscendDFlash2TreeSpeculator)
+    target_args = tuple(object() for _ in range(5))
+    with patch.object(AscendDFlashSpeculator, "set_attn", autospec=True) as set_attn:
+        speculator.set_attn(*target_args, **block_size_kwargs)
+
+    set_attn.assert_called_once_with(
+        speculator, *target_args, kernel_block_sizes=block_size_kwargs.get("kernel_block_sizes")
+    )
+    assert speculator.supports_decode_metadata_update is False
 
 
 @pytest.mark.parametrize(
@@ -375,7 +389,10 @@ def test_patch_swaps_upstream_selector_walk_kernel():
     assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
 
 
-def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
+    monkeypatch, tmp_path, use_replayssm
+):
     """Registered Ascend DFlash2 model resolves DFlash2SpeculatorConfig and routes to AscendDFlash2Speculator."""
     from vllm import ModelRegistry
     from vllm import envs as vllm_envs
@@ -426,7 +443,9 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
     )
 
-    cfg = SimpleNamespace(speculative_config=speculative)
+    cfg = SimpleNamespace(
+        speculative_config=speculative, cache_config=SimpleNamespace(use_replayssm=use_replayssm)
+    )
     with (
         patch("vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator") as d2,
         patch("vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator") as d1,

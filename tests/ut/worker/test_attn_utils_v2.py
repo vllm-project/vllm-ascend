@@ -10,6 +10,7 @@ from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -73,6 +74,7 @@ from vllm_ascend.worker.v2.model_states import default as model_state_module
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
+from vllm_ascend.worker.v2.spec_decode.tree import state_rollback
 from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
 
 
@@ -83,7 +85,50 @@ class SparseAttentionBackend(AscendAttentionBackend):
 
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.model_executor.layers.mamba.mamba_utils import create_conv_temporal_state_spec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="This release stores Mamba state reservations in the spec.")
+@pytest.mark.parametrize("dim_first", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_first, recover):
+    draft_depth = 15
+    budget = 32
+    conv_shape = (128, draft_depth + 3) if dim_first else (draft_depth + 3, 128)
+    spec = MambaSpec(
+        block_size=128,
+        shapes=(conv_shape, (1, 16, 16)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    spec = create_conv_temporal_state_spec(spec, {"q": 32, "k": 32, "v": 64}, dim_first=dim_first)
+    layer_config = MambaManager.layer_config(spec, num_speculative_blocks=draft_depth)
+    layer = SimpleNamespace(is_draft_layer=False, get_kv_cache_config=lambda _: layer_config)
+    config = SimpleNamespace(
+        additional_config={"tree_spec_config": {"budget": budget}},
+        cache_config=SimpleNamespace(block_size=128, enable_prefix_caching=False, use_replayssm=recover),
+        speculative_config=SimpleNamespace(num_speculative_tokens=draft_depth),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"gdn": layer})
+    monkeypatch.setattr(state_rollback, "is_conv_state_dim_first", lambda: dim_first)
+
+    updated = attn_utils.get_kv_cache_layer_configs(config)["gdn"]
+    assert isinstance(updated.spec, MambaSpec)
+    backing = torch.zeros(2 * updated.spec.page_size_bytes, dtype=torch.int8)
+    conv, temporal = attn_utils._reshape_mamba_kv_cache(backing, updated.spec)
+
+    assert updated.manager_config.params.num_speculative_blocks == (2 if recover else budget)
+    expected_columns = budget + 1 + 3
+    expected_shape = (2, 128, expected_columns) if dim_first else (2, expected_columns, 128)
+    assert conv.shape == expected_shape
+    assert temporal.shape == (2, 1, 16, 16)
+    conv.fill_(1)
+    assert torch.count_nonzero(temporal) == 0
+    assert layer_config.manager_config.params.num_speculative_blocks == draft_depth
+    config.additional_config = {}
+    assert attn_utils.get_kv_cache_layer_configs(config)["gdn"] == layer_config
 
 
 def _mock_full_cache(spec, *, is_draft=False):

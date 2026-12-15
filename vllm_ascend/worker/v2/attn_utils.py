@@ -59,7 +59,7 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, gdn_tree_recoverssm_enabled, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
@@ -73,6 +73,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -83,6 +84,7 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     EncoderOnlyAttentionSpec,
     FullAttentionSpec,
+    LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
@@ -124,6 +126,11 @@ from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
+    RECOVERSSM_STATE_RING_BLOCKS,
+    tree_state_slot_count,
+    widen_mamba_spec_for_tree,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -133,7 +140,7 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
     from vllm.v1.worker.utils import customize_layer_config
 
@@ -240,6 +247,28 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
         if isinstance(spec, MambaSpec):
+            tree_slots = tree_state_slot_count(vllm_config)
+            if tree_slots is not None:
+                # The root uses the running-state page. Reserve the remaining
+                # pages for the RecoverSSM ring or for all non-root nodes.
+                tree_blocks = (
+                    RECOVERSSM_STATE_RING_BLOCKS if gdn_tree_recoverssm_enabled(vllm_config) else tree_slots
+                ) - 1
+                if vllm_version_is("0.34.0"):
+                    assert isinstance(spec, LegacyMambaSpec)
+                    if spec.num_speculative_blocks != tree_blocks:
+                        spec = replace(spec, num_speculative_blocks=tree_blocks)
+                else:
+                    layer_config = configs[layer_name]
+                    manager = layer_config.manager_config
+                    params = manager.params
+                    assert isinstance(params, MambaManager.Params)
+                    if params.num_speculative_blocks != tree_blocks:
+                        configs[layer_name] = replace(
+                            layer_config,
+                            manager_config=manager.replace_params(num_speculative_blocks=tree_blocks),
+                        )
+                spec = widen_mamba_spec_for_tree(spec, vllm_config, tree_slots)
             # Keep Mamba groups after attention groups. Ascend graph parameter
             # updates rely on this stable backend ordering.
             mamba_specs[layer_name] = spec
@@ -408,6 +437,9 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    tree_visibility: torch.Tensor | None = None,
+    seq_lens_host_exact: bool = False,
+    refresh_tree_group: Callable[[int, torch.Tensor], Any] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if seq_lens_np is None:
@@ -512,6 +544,12 @@ def build_attn_metadata(
         if not attn_groups[i]:
             continue
         block_table = block_tables[i]
+        if refresh_tree_group is not None and common_metadata_callback is None:
+            cached = refresh_tree_group(i, block_table)
+            if cached is not None:
+                for layer_name in attn_groups[i][0].layer_names:
+                    attn_metadata[layer_name] = cached
+                continue
         slot_mapping = group_slot_mappings[i]
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
@@ -559,6 +597,9 @@ def build_attn_metadata(
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             pcp_cache_group_idx=i if pcp_context is not None else None,
+            tree_visibility=tree_visibility,
+            for_cudagraph_capture=for_cudagraph_capture,
+            seq_lens_host_exact=seq_lens_host_exact,
             **common_attn_metadata_extra_kwargs,
         )
         if common_metadata_callback is not None:
@@ -1336,6 +1377,10 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                    # Tree verification uses FIA BSND with a custom mask.
+                    # That ABI requires contiguous K/V on Ascend 910B;
+                    # interleaving K and V within each page violates it.
+                    and not tree_spec_enabled(vllm_config)
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
