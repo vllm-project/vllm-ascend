@@ -500,7 +500,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.core.kv_cache_utils import BlockHash
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
-    from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs, get_hisparse_source_layers
+    from vllm.v1.hisparse.layout import get_hisparse_layers, get_hisparse_page_layer_configs
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole, prefix_lookup_groups
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -565,7 +565,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     layers.update(dict.fromkeys(draft_names, draft))
 
     builder = AscendKVCacheConfigBuilder()
-    on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_source_layers(layers))}
+    on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_layers(layers))}
     baseline = restore_c8_indexer_pages(DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, on_layers), on_layers)
     groups = builder.get_kv_cache_groups(config, on_layers, resolve_dcp_interleave=False)
     baseline_target = [group for group in baseline if set(group.layer_names).isdisjoint(draft_names)]

@@ -8,6 +8,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSp
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
 
+def _has_pending_restore(coordinator, state) -> bool:
+    if hasattr(state, "in_flight_transfers"):
+        return any(coordinator.pending_transfers[i].is_restore for i in state.in_flight_transfers.values())
+    # vLLM 0.34.0
+    return any(coordinator.pending_spills[i].restore for i in state.pending_pages.values())
+
+
 class HiSparseConnector(CoreHiSparseConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
         if role != KVConnectorRole.WORKER:
@@ -18,3 +25,31 @@ class HiSparseConnector(CoreHiSparseConnector):
             raise ValueError("HiSparseConnector requires a HiSparse host pool")
         self.connector_scheduler = None
         self.connector_worker = AscendHiSparseConnectorWorker(vllm_config, kv_cache_config)
+
+    _restoring: set[str] | None = None
+
+    def enable_async_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.async_restore = True
+        else:
+            self._restoring = set()
+
+    def filter_restoring_requests(self, connector_output, metadata) -> None:
+        waiting = self._restoring
+        if waiting is None or not (waiting or connector_output.finished_recving):
+            return
+        if not connector_output.finished_recving and not (
+            metadata and (metadata.completed_transfer_counts or metadata.enqueued_transfer_counts)
+        ):
+            return
+        assert self.connector_scheduler is not None
+        coordinator = self.connector_scheduler.coordinator
+        waiting.update(connector_output.finished_recving or ())
+        ready = set()
+        for request_id in waiting:
+            state = coordinator.request_states.get(request_id)
+            # Ordinary spills do not block decode.
+            if state is None or not _has_pending_restore(coordinator, state):
+                ready.add(request_id)
+        waiting.difference_update(ready)
+        connector_output.finished_recving = ready or None

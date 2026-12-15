@@ -58,6 +58,25 @@ Run staging after checkout and use the same `if` condition as the action call.
 For a subdirectory checkout, set staging `working-directory` to that directory
 and pass `.` to the script; adjust the action's `source-root` accordingly.
 
+## Lint Images
+
+Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci`.
+
+- Main/development branches: `lint-main`.
+- Release branches: `lint-releases-v*`, selected from the PR target branch or
+  cache workflow branch.
+
+**Image Build Lint** publishes `lint-main` daily and when build inputs change
+on `main`. Creating a `releases/v*` branch publishes its own AMD64 lint image.
+Wait for the tag to sync to SWR before opening the first PR. To rebuild an
+image, run the workflow manually on the target branch. PRs that change build
+inputs only validate the build.
+
+Both image builders publish to `quay.io/atlas-ci/vllm-ascend-ci` using the
+repository variable `QUAY_ASCEND_CI_USERNAME` and secret `QUAY_ASCEND_CI_PASSWORD`.
+Other CI helper jobs use the [lightweight tools image](../docs/source/developer_guide/contribution/ci.md#lightweight-ci-images).
+
 ## Selective Testing System
 
 When a PR changes source files, the precision-testing pipeline

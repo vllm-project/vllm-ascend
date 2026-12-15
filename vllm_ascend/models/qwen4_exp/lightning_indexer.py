@@ -296,6 +296,7 @@ def qsa_select_paged_tokens_lightning_v2(
     out: torch.Tensor | None = None,
     *,
     indexer_format: QSAIndexerFormat | None = None,
+    out_prefilled: bool = False,
     main_key: torch.Tensor | None = None,
     main_value: torch.Tensor | None = None,
     main_key_cache: torch.Tensor | None = None,
@@ -320,7 +321,8 @@ def qsa_select_paged_tokens_lightning_v2(
 
     A3 uses a compact INT32 output buffer. Other profiles preserve the
     established wide layout and clear unused columns before packing. Later MTP
-    steps continue to reuse the buffer without invoking selection.
+    steps continue to reuse the buffer without invoking selection. DCP can
+    pass slices of a buffer prefilled with -1 once for the entire plan.
     """
     rows = query.shape[0]
     hotpath = use_qsa_hotpath()
@@ -328,9 +330,10 @@ def qsa_select_paged_tokens_lightning_v2(
     output_width = packed_width if hotpath else token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=query.device)
+        out_prefilled = False
     elif out.ndim != 2 or out.shape[0] < rows or out.shape[1] != output_width:
         raise ValueError("QSA selection output does not match the hardware buffer layout")
-    if not hotpath:
+    if not hotpath and not out_prefilled:
         out.fill_(-1)
     if not rows:
         return out
