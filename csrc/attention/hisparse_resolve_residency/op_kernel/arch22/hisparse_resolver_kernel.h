@@ -773,7 +773,7 @@ public:
                     const bool valid1 = (t1 >> 7) < uint32_t(cols);
                     const bool valid2 = (t2 >> 7) < uint32_t(cols);
                     const bool valid3 = (t3 >> 7) < uint32_t(cols);
-                    if (!linear && !(valid0 && valid1 && valid2 && valid3)) {
+                    if (!linear && window && !(valid0 && valid1 && valid2 && valid3)) {
                         for (int32_t lane = 0; lane < 4; ++lane) {
                             const uint32_t token = uint32_t(window ? Read<int32_t>(logicalBase, offset + i + lane)
                                     : tags.GetValue(base + i + lane));
@@ -799,12 +799,12 @@ public:
                     const int32_t h3 = linear ? int32_t(uint32_t(firstHost)*128U + t3)
                             : (window ? order.GetValue(t3 >> 7) + int32_t(t3)
                                       : tags.GetValue(4096 + base + i + 3));
-                    const int32_t ref0 = !linear || valid0 ? Lookup(h0, true, pos + 0) : INT32_MAX;
-                    const int32_t ref1 = !linear || valid1 ? Lookup(h1, true, pos + 1) : INT32_MAX;
-                    const int32_t ref2 = !linear || valid2 ? Lookup(h2, true, pos + 2) : INT32_MAX;
-                    const int32_t ref3 = !linear || valid3 ? Lookup(h3, true, pos + 3) : INT32_MAX;
+                    const int32_t ref0 = (!linear && window) || valid0 ? Lookup(h0, true, pos + 0) : INT32_MAX;
+                    const int32_t ref1 = (!linear && window) || valid1 ? Lookup(h1, true, pos + 1) : INT32_MAX;
+                    const int32_t ref2 = (!linear && window) || valid2 ? Lookup(h2, true, pos + 2) : INT32_MAX;
+                    const int32_t ref3 = (!linear && window) || valid3 ? Lookup(h3, true, pos + 3) : INT32_MAX;
                     if ((ref0 | ref1 | ref2 | ref3) < 0) error = -1;
-                    tileRefs += (linear ? int32_t(valid0) + int32_t(valid1) + int32_t(valid2) + int32_t(valid3) : 4);
+                    tileRefs += ((linear || !window) ? int32_t(valid0) + int32_t(valid1) + int32_t(valid2) + int32_t(valid3) : 4);
                     io.SetValue(i + 0, ref0);
                     io.SetValue(i + 1, ref1);
                     io.SetValue(i + 2, ref2);
