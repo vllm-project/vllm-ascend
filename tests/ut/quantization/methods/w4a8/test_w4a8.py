@@ -23,21 +23,37 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     input_size = 16
     output_size = 56
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_mc2_group")
-    @patch("torch.distributed.get_rank", return_value=0)
-    def setUp(self, mock_get_rank, mock_get_mc2_group, get_current_vllm_config):
+    def setUp(self):
+        self.quant_method = self._create_quant_method()
+
+    def _create_quant_method(self, **parallel_overrides):
+        parallel = dict(
+            enable_expert_parallel=True,
+            enable_eplb=False,
+            tensor_parallel_size=1,
+            data_parallel_size=2,
+            prefill_context_parallel_size=1,
+        )
+        parallel.update(parallel_overrides)
         mock_vllm_config = Mock()
         mock_vllm_config.quant_config = Mock(quant_description={"group_size": 0})
         mock_vllm_config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
-        mock_vllm_config.parallel_config = Mock(enable_expert_parallel=True, enable_eplb=False)
+        mock_vllm_config.parallel_config = SimpleNamespace(**parallel)
+        mock_vllm_config.additional_config = {}
         mock_vllm_config.scheduler_config = Mock(
             max_num_batched_tokens=2048, max_model_len=2048, enable_chunked_prefill=False
         )
-        get_current_vllm_config.return_value = mock_vllm_config
-        self.quant_method = AscendW4A8DynamicFusedMoEMethod()
+        with (
+            patch.object(w4a8, "get_current_vllm_config", return_value=mock_vllm_config),
+            patch.object(w4a8, "get_tensor_model_parallel_world_size", return_value=parallel["tensor_parallel_size"]),
+            patch.object(w4a8, "get_mc2_group"),
+            patch("torch.distributed.get_rank", return_value=0),
+        ):
+            return AscendW4A8DynamicFusedMoEMethod()
 
     def test_shared_scale_matches_unsharded_activation_with_different_routing_orders(self):
+        quant_method = self._create_quant_method(enable_expert_parallel=False)
+
         def dynamic_quant(hidden_states, dst_type):
             scale = hidden_states.abs().amax(dim=-1, keepdim=True) / 127
             quantized = (hidden_states / scale.clamp_min(torch.finfo(hidden_states.dtype).tiny)).round()
@@ -49,43 +65,48 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
 
         for rank, order in enumerate((torch.tensor([2, 0, 3, 1]), torch.tensor([1, 3, 2, 0]))):
             with self.subTest(rank=rank):
-                local, peer = (left, right) if rank == 0 else (right, left)
+                local = (left, right)[rank]
                 group = Mock()
-                local_max = local.abs().amax(dim=-1, keepdim=True)
-                peer_max = peer.abs().amax(dim=-1, keepdim=True)
-                group.all_gather.return_value = torch.cat((local_max, peer_max), dim=-1)
+                local_max = local.abs().amax(dim=-1)
+                group.all_gather.return_value = torch.cat((left.abs().amax(dim=-1), right.abs().amax(dim=-1)))
                 inputs = SimpleNamespace(activation=MoEActivation.SILU, expanded_row_idx=order)
                 with (
-                    patch.object(
-                        w4a8, "get_ascend_config", return_value=SimpleNamespace(enable_w4a8_moe_shared_scale=True)
-                    ),
                     patch.object(w4a8, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
                     patch.object(w4a8, "get_dp_group", return_value=group),
                     patch.object(w4a8.torch_npu, "npu_dynamic_quant", side_effect=dynamic_quant),
                 ):
-                    self.assertFalse(self.quant_method.supports_fused_activation(MoEActivation.SILU))
-                    quantized, scale = self.quant_method.apply_act_quant(inputs, local[order])
-                torch.testing.assert_close(group.all_gather.call_args.args[0], local_max)
-                self.assertEqual(group.all_gather.call_args.kwargs, {"dim": -1})
-                torch.testing.assert_close(quantized, reference.chunk(2, dim=-1)[rank][order])
-                torch.testing.assert_close(scale, reference_scale[order])
-                self.assertTrue(quantized.is_contiguous())
+                    self.assertFalse(quant_method.supports_fused_activation(MoEActivation.SILU))
+                    for limit in (len(order), len(order) - 1):
+                        with self.subTest(limit=limit), patch.object(w4a8, "_MAX_SORTED_ROUTING_ROWS", limit):
+                            quantized, scale = quant_method.apply_act_quant(inputs, local[order])
+                            torch.testing.assert_close(group.all_gather.call_args.args[0], local_max)
+                            self.assertEqual(group.all_gather.call_args.kwargs, {"dim": 0})
+                            torch.testing.assert_close(quantized, reference.chunk(2, dim=-1)[rank][order])
+                            torch.testing.assert_close(scale, reference_scale[order])
+                            self.assertTrue(quantized.is_contiguous())
 
-    def test_shared_scale_skips_collective_when_disabled_or_empty(self):
-        for enabled, rows in ((False, 2), (True, 0)):
+    def test_shared_scale_skips_collective_outside_supported_layout_or_when_empty(self):
+        for overrides, comm_type, rows, uses_fused in (
+            ({"enable_expert_parallel": True}, MoECommType.ALLGATHER, 2, True),
+            ({"tensor_parallel_size": 2}, MoECommType.ALLGATHER, 2, True),
+            ({"data_parallel_size": 1}, MoECommType.ALLGATHER, 2, True),
+            ({"data_parallel_size": 4}, MoECommType.ALLGATHER, 2, True),
+            ({"prefill_context_parallel_size": 2}, MoECommType.ALLGATHER, 2, True),
+            ({}, MoECommType.ALLTOALL, 2, True),
+            ({}, MoECommType.ALLGATHER, 0, False),
+        ):
+            parallel = {"enable_expert_parallel": False} | overrides
+            quant_method = self._create_quant_method(**parallel)
             with (
-                self.subTest(enabled=enabled, rows=rows),
-                patch.object(
-                    w4a8, "get_ascend_config", return_value=SimpleNamespace(enable_w4a8_moe_shared_scale=enabled)
-                ),
-                patch.object(w4a8, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER)),
+                self.subTest(parallel=parallel, comm_type=comm_type, rows=rows),
+                patch.object(w4a8, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm_type)),
                 patch.object(w4a8, "get_dp_group") as get_group,
                 patch.object(w4a8.torch_npu, "npu_dynamic_quant") as quant,
             ):
                 hidden_states = torch.zeros(rows, 2)
                 inputs = SimpleNamespace(activation=MoEActivation.SILU)
-                self.assertEqual(self.quant_method.supports_fused_activation(MoEActivation.SILU), not enabled)
-                self.assertIs(self.quant_method.apply_act_quant(inputs, hidden_states), quant.return_value)
+                self.assertEqual(quant_method.supports_fused_activation(MoEActivation.SILU), uses_fused)
+                self.assertIs(quant_method.apply_act_quant(inputs, hidden_states), quant.return_value)
                 quant.assert_called_once_with(hidden_states, dst_type=torch.int8)
                 get_group.assert_not_called()
 

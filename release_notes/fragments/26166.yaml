@@ -1,7 +1,0 @@
-pr: 26166
-entries:
-  - category: feature
-    text: >-
-      Added the opt-in `enable_w4a8_moe_shared_scale` additional configuration option to align W4A8 MoE
-      output with full-width activation quantization when running with expert parallelism disabled,
-      TP=1, DP=2, and PCP=1. It defaults to off because sharing the scale adds communication.

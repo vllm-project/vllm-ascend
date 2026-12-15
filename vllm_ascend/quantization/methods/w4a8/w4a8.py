@@ -24,7 +24,6 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -50,6 +49,7 @@ _INT4_VALUES_PER_INT32 = 8
 _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
 _DYNAMIC_QUANT_PADDING_LANES = 32
+_MAX_SORTED_ROUTING_ROWS = 8192
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -140,10 +140,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
         self.quant_method = vllm_config.quant_config.get_name()
-        self.tp_size = (
-            1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
+        parallel_config = vllm_config.parallel_config
+        self.tp_size = 1 if parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
+        # This layout shards every expert across the two DP ranks, which can
+        # align their routed rows and share the full-width activation scale.
+        self._has_dp_sharded_experts = (
+            not parallel_config.enable_expert_parallel
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.data_parallel_size == 2
+            and parallel_config.prefill_context_parallel_size == 1
         )
-        self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        self.use_expert_weight_list = parallel_config.enable_eplb is True
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
 
@@ -520,11 +527,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
         return not self._uses_shared_activation_scale(activation)
 
-    @staticmethod
-    def _uses_shared_activation_scale(activation: MoEActivation) -> bool:
+    def _uses_shared_activation_scale(self, activation: MoEActivation) -> bool:
         return (
-            activation == MoEActivation.SILU
-            and get_ascend_config().enable_w4a8_moe_shared_scale
+            self._has_dp_sharded_experts
+            and activation == MoEActivation.SILU
             and _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER
         )
 
@@ -603,11 +609,20 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Match the flattened token/expert assignments even if the two permutations differ.
         row_indices = mlp_compute_input.expanded_row_idx
         assert row_indices is not None
-        row_indices = row_indices.reshape(-1, 1).to(torch.int64)
-        local_max = hidden_states.abs().amax(dim=-1, keepdim=True)
-        in_router_order = torch.zeros_like(local_max).scatter(0, row_indices, local_max)
-        shard_maxima = get_dp_group().all_gather(in_router_order, dim=-1)
-        full_max = shard_maxima.amax(dim=-1, keepdim=True).gather(0, row_indices)
+        row_indices = row_indices.reshape(-1)
+        local_max = hidden_states.abs().amax(dim=-1)
+        if local_max.numel() <= _MAX_SORTED_ROUTING_ROWS:
+            # Invert the dispatch permutation on AI Core. FP32 represents every
+            # index in this range exactly, while integer argsort can run on AI CPU.
+            inverse_order = torch.argsort(row_indices.float())
+            in_router_order = local_max.gather(0, inverse_order)
+        else:
+            in_router_order = torch.zeros_like(local_max).scatter_(0, row_indices.long(), local_max)
+
+        # DP2 produces two contiguous vectors. Avoid transposing to [rows, 2]
+        # and reducing the short dimension for every expert assignment.
+        left, right = get_dp_group().all_gather(in_router_order, dim=0).chunk(2)
+        full_max = torch.maximum(left, right).gather(0, row_indices.long()).unsqueeze(-1)
 
         # Aligned padding supplies the full-row maximum to the native INT8 quantizer.
         quant_input = torch.cat((hidden_states, full_max.expand(-1, _DYNAMIC_QUANT_PADDING_LANES)), dim=-1)
