@@ -23,6 +23,7 @@ must not trigger ``adapt_patch`` so the table is validated in isolation.
 import importlib
 import inspect
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -94,17 +95,22 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
 
     import vllm_ascend.triton_kernel_overrides as overrides
 
-    seen = {}
-    monkeypatch.setattr(dispatcher, "register_kernels", lambda table: seen.update(table))
+    register = MagicMock()
+    monkeypatch.setattr(dispatcher, "register_kernels", register)
     # Reset the cached registration: the helper may already have run in
     # this session, and the test must observe the handover itself.
     overrides.register_triton_kernels.cache_clear()
     try:
         register_triton_kernels()
-        expected = TRITON_KERNEL_OVERRIDES.copy()
-        if not vllm_version_is("0.34.0"):
-            expected["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = topk_topp_impl_module.apply_top_k_top_p
-        assert seen == expected
+        register.assert_called_once_with(TRITON_KERNEL_OVERRIDES)
+        registered = register.call_args.args[0]
+        assert registered is TRITON_KERNEL_OVERRIDES
+        expected_key = (
+            "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
+            if vllm_version_is("0.35.0")
+            else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
+        )
+        assert registered[expected_key] is topk_topp_impl_module.apply_top_k_top_p
     finally:
         overrides.register_triton_kernels.cache_clear()
 

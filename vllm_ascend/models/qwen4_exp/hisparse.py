@@ -228,7 +228,7 @@ def run_qsa_hisparse(
         logical = group.logical_topk_indices[decode]
         logical.copy_(_expand_decode_indices(compact[decode]))
         group.set_logical_topk_ready(0)
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             resolve_residency = cache.swap_in
             host_block_table = cache.source_block_table
         else:
