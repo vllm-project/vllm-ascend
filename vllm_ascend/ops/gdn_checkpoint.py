@@ -99,7 +99,7 @@ def prepare_fla_checkpoint_selection(
     start_chunk = 0
     for length, offset in zip(query_lens, offsets, strict=True):
         indices.append(min(start_chunk + offset // chunk_size, chunk_count - 1))
-        is_final.append(offset == length)
+        is_final.append(0 < offset == length)
         start_chunk += (length + chunk_size - 1) // chunk_size
     return FlaCheckpointSelection(
         chunk_count,
@@ -132,7 +132,8 @@ def select_fla_checkpoint_states(
     # FLA emits the state before each chunk, concatenating chunks across
     # sequences. Empty sequences contribute no chunks. A checkpoint at the
     # end of a sequence uses its final state, not the next sequence's h.
-    lengths = cu_seqlens.diff()
+    lengths = cu_seqlens.diff().to(device=chunk_states.device)
+    offsets = offsets.to(device=chunk_states.device)
     num_chunks = (lengths + chunk_size - 1) // chunk_size
     first_chunk = num_chunks.cumsum(0) - num_chunks
     chunk_index = first_chunk + offsets // chunk_size

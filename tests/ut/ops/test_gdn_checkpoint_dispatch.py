@@ -285,3 +285,9 @@ def test_fla_export_recurrent_rows(monkeypatch, chunk_size, direct, at_end, tran
         assert "recurrent_rows" not in args
     torch.testing.assert_close(states[0], h[0, 1])
     torch.testing.assert_close(states[1], final[1] if at_end else h[0, 4])
+
+
+def test_empty_row_does_not_disable_direct_fla_export():
+    sel = gdn_checkpoint.prepare_fla_checkpoint_selection([0, 96, 0], [0, 64, 0], 32, torch.device("cpu"))
+    assert sel.is_final is None
+    assert sel.indices.tolist() == [0, 2, 2]

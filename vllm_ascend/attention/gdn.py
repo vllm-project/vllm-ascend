@@ -89,14 +89,19 @@ def _get_fla_gdn_prefill_op():
         from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd  # type: ignore[import-not-found]
     except ImportError:
         return None
-    if (
-        get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-        and "output_beta_eff" in signature(chunk_gated_delta_rule_fwd).parameters
-    ):
-        return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
+    if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
+        try:
+            parameters = signature(chunk_gated_delta_rule_fwd).parameters
+        except (TypeError, ValueError):
+            # Keep the existing callable for ordinary prefill. Checkpoint
+            # dispatch requires an explicit intermediate-state parameter.
+            return chunk_gated_delta_rule_fwd
+        if "output_beta_eff" in parameters:
+            return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
     return chunk_gated_delta_rule_fwd
 
 
+@lru_cache(maxsize=4)
 def _fla_prefill_exports_checkpoints(fused_fwd, state_dtype: torch.dtype) -> bool:
     """BF16 FLA states match a BF16 cache. Wider caches keep the Triton recurrence."""
     if fused_fwd is None or state_dtype != torch.bfloat16:
