@@ -59,7 +59,9 @@ class SplitVisitCache(dict):
         self.kv_indices = self._write_indices(md.slot_mapping[start:end], key.shape[1])
         self.conv_indices = self._write_indices(conv_md.slot_mapping[start:end], state.cache_block_size)
         if offset:
-            pos = torch.arange(offset, device=key.device)
+            window = owner.sliding_window
+            first = max(0, offset - window + 1) if window is not None else 0
+            pos = torch.arange(first, offset, device=key.device)
             block_size = key.shape[1]
             blocks = md.block_tables[request, pos // block_size]
             for name, tensor in (("key", key), ("value", value)):
@@ -68,7 +70,7 @@ class SplitVisitCache(dict):
             taps = state.sliding_window - 1
             count = min(offset, taps)
             if count:
-                pos = pos[-count:]
+                pos = torch.arange(offset - count, offset, device=key.device)
                 block_size = state.cache_block_size
                 blocks = conv_md.block_table[request, pos // block_size]
                 previous = state.kv_cache[blocks, :, pos % block_size]

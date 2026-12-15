@@ -59,6 +59,7 @@ class AscendInkling2DecoderLayer(nn.Module):
                 num_kv_heads=self.attn.num_kv_heads,
                 head_size=head_dim,
                 scale=head_dim**-0.5,
+                per_layer_sliding_window=config.sliding_window_size if self.is_local else None,
                 prefix=f"{name}.attn",
                 attn_backend=AscendInkling2AttentionBackend,
             )
