@@ -71,6 +71,19 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
     return settings
 
 
+def memcache_ssd_enabled(extra_config: dict[str, Any]) -> bool:
+    # Standalone providers can use SSD even when the worker contributes no storage.
+    if "memcache_ssd_enabled" in extra_config:
+        enabled = extra_config["memcache_ssd_enabled"]
+        if not isinstance(enabled, bool):
+            raise ValueError("memcache_ssd_enabled must be a boolean")
+        return enabled
+    if not os.getenv("MMC_LOCAL_CONFIG_PATH"):
+        return False
+    settings = read_memcache_local_settings(_MEMCACHE_STORAGE_ENABLED)
+    return settings.get(_MEMCACHE_STORAGE_ENABLED, "false").lower() == "true"
+
+
 def validate_standalone_memcache_worker_config() -> None:
     error = (
         "AscendStore on A3 requires standalone MemCache. The worker's MemCache DRAM and HBM contributions "

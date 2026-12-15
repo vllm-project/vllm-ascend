@@ -1,0 +1,8 @@
+pr: 26307
+entries:
+  - category: config
+    text: >-
+      MemCache layerwise GVA prefix lookups now run synchronously for DRAM-only pools
+      and asynchronously when `ock.mmc.local_service.storage.enabled` is true.
+      For a standalone SSD provider with storage disabled on workers, set
+      `"memcache_ssd_enabled": true` in `kv_connector_extra_config` to retain asynchronous lookup.
