@@ -1151,14 +1151,14 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
     )
 
 
-
 def _align_final_prefill_skip_layers(vllm_config) -> None:
     """final-prefill export requires identical P/D logical layouts.
 
     TurboQuant boundary protection (first/last N attention layers kept at the
     native dtype) creates a mixed-dtype page pool that the export ABI cannot
-    represent. When final-prefill export is enabled, clear the skip list so the
-    decode side keeps a single dtype and layouts match the producer.
+    represent. When final-prefill export is enabled, reject unsupported
+    connectors before touching the skip list, then clear it so the decode side
+    keeps a single dtype and layouts match the producer.
     """
     cc = getattr(vllm_config, "cache_config", None)
     tc = getattr(vllm_config, "kv_transfer_config", None)
@@ -1167,6 +1167,9 @@ def _align_final_prefill_skip_layers(vllm_config) -> None:
     extra = getattr(tc, "kv_connector_extra_config", None) or {}
     if not isinstance(extra, dict) or not extra.get("final_prefill_export"):
         return
+    connector = getattr(tc, "kv_connector", None)
+    if connector != "MooncakeConnectorV1":
+        raise ValueError(f"Final-prefill export requires MooncakeConnectorV1; got {connector!r}")
     if not str(getattr(cc, "cache_dtype", "")).startswith("turboquant_"):
         return
     skip = list(getattr(cc, "kv_cache_dtype_skip_layers", None) or [])
@@ -1174,7 +1177,7 @@ def _align_final_prefill_skip_layers(vllm_config) -> None:
         cc.kv_cache_dtype_skip_layers = []
         logger.warning(
             "final-prefill export: cleared %d turboquant boundary skip layers "
-            "so P/D layouts match (accuracy impact expected; verify with C-Eval)",
+            "so P/D layouts match (accuracy impact expected; verify with an accuracy run)",
             len(skip),
         )
 
