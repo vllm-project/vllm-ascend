@@ -437,19 +437,13 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
 
 def _can_project_context_kv_only(attn: AscendKimiMLAAttention) -> bool:
     """Check the loaded, unsharded [Q, KV] layout before graph capture."""
-    if attn.q_lora_rank is None or attn.use_output_gate:
-        return False
+    # The MLA constructor fixes the [Q, KV] layout, disables TP and omits bias.
+    # A direct weight slice must still respect the loaded format and any hooks.
     proj = attn.fused_qkv_a_proj
-    sizes = [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim]
     return (
         type(proj) is AscendMergedColumnParallelLinear
         and type(proj.quant_method) is AscendUnquantizedLinearMethod
-        and proj.custom_op is None
-        and proj.tp_size == 1
-        and not proj.gather_output
-        and proj.bias is None
-        and proj.output_sizes == sizes
-        and proj.weight.shape == (sum(sizes), attn.hidden_size)
+        and proj.weight.shape == (sum(proj.output_sizes), attn.hidden_size)
         and proj.weight.dtype == torch.bfloat16
         and proj.weight.is_contiguous()
         and not is_internal_npu_format(proj.weight)
@@ -549,8 +543,7 @@ class DFlash2Qwen3ForCausalLM(UpstreamDFlash2Qwen3ForCausalLM):
             align_draft_weights(self, self.model.fc, vllm_config)
         if isinstance(self.model, DFlash2Qwen3MLAModel):
             self.model._project_kv_only = (
-                self.model.quant_config is None
-                and vllm_config.lora_config is None
+                vllm_config.lora_config is None
                 and isinstance(get_offloader(), NoopOffloader)
                 and not nn.modules.module._global_forward_hooks
                 and not nn.modules.module._global_forward_pre_hooks

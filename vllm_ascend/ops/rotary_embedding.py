@@ -162,12 +162,9 @@ def try_gather_mla_rope_into(positions: torch.Tensor, cos: torch.Tensor, sin: to
         (_cos_mla is not None and _cos_mla.shape[-1] == 0)
         or cos_table is None
         or sin_table is None
-        or not (cos_table.dtype == sin_table.dtype == cos.dtype == sin.dtype)
-        or not (cos_table.device == sin_table.device == positions.device == cos.device == sin.device)
-        or not (cos_table.shape[1:] == sin_table.shape[1:] == (cos.shape[-1],))
-        or not (cos.shape == sin.shape == (positions.numel(), 1, 1, cos.shape[-1]))
-        or not cos_table.is_contiguous()
-        or not sin_table.is_contiguous()
+        or cos_table.dtype != cos.dtype
+        or cos_table.device != cos.device
+        or cos_table.shape[1:] != (cos.shape[-1],)
     ):
         return False
     cos_rows = positions if flat is None else positions * 2

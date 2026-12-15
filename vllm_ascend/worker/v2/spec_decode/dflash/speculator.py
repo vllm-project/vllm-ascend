@@ -219,9 +219,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 use_band
                 and self.use_a3_mla_sink
                 and batch_desc.cg_mode == CUDAGraphMode.FULL
-                and self.draft_max_seq_len < self.max_model_len
                 and num_reqs == num_reqs_padded
-                and num_tokens == num_reqs * step
             ):
                 # prepare_dflash_inputs writes a full query block per request.
                 # Below the model limit every row owns a visible causal key.
