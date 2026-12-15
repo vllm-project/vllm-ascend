@@ -93,7 +93,7 @@ def test_key_fusion_dispatch(overrides, eligible):
     )
     kv = torch.zeros(1, latent_dim + rope_dim)
     assert caller(impl, kv, None, None, (), torch.zeros(1), metadata) == ("key", "content")
-    assert prepare_kv.call_args.kwargs["try_fused_k_rope"] is (fuse_rope if eligible else None)
+    assert prepare_kv.call_args.kwargs["fused_k_rope"] is (fuse_rope if eligible else None)
 
 
 @pytest.mark.parametrize("use_rope,shares_kv", [(True, False), (False, False), (True, True)])
@@ -170,7 +170,7 @@ def test_indexer_default_preserves_existing_eligibility(dcp, pcp, sparse, cache_
 
 
 def test_indexer_falls_back_when_device_declines_fusion():
-    fused = Mock(return_value=None)
+    fused = Mock(side_effect=lambda *args: args[-1]())
     relative = "vllm_ascend/models/mistral_large4/model.py"
     project = load_method(
         relative,
@@ -217,16 +217,22 @@ def test_indexer_falls_back_when_device_declines_fusion():
 )
 def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, arg_count):
     args = tuple(object() for _ in range(arg_count))
+    fallback = Mock(return_value=object())
     for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
         with pytest.raises(NotImplementedError, match="requires an Ascend 950"):
-            getattr(adaptor, method)(*args)
+            getattr(adaptor, method)(*args, fallback)
 
     fused = object()
-    kernel = Mock(side_effect=[fused, None])
+    kernel = Mock(side_effect=[fused, None, RuntimeError("kernel failed")])
     monkeypatch.setattr(device_op, "HAS_TRITON", False)
     monkeypatch.setitem(sys.modules, f"vllm_ascend.ops.triton.mistral.{module}", SimpleNamespace(**{wrapper: kernel}))
 
     execute = getattr(device_op.A5DeviceAdaptor, method)
-    assert execute(*args) is fused
+    assert execute(*args, fallback) is fused
+    fallback.assert_not_called()
     kernel.assert_called_once_with(*args)
-    assert execute(*args) is None
+    assert execute(*args, fallback) is fallback.return_value
+    fallback.assert_called_once_with()
+    with pytest.raises(RuntimeError, match="kernel failed"):
+        execute(*args, fallback)
+    fallback.assert_called_once_with()

@@ -354,6 +354,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         use_rope = self.spec.use_rope
         q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
         ssmax = self.ssmax
+        log_positions = None
         if ssmax is not None:
             log_positions = self._query_log_positions
             if log_positions is None:
@@ -366,26 +367,32 @@ class AscendMistralMLAAttention(MistralMLAAttention):
                 )
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
-            if decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-                fused = DeviceOperator.mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
-                if fused is not None:
-                    return fused
 
-        # RoPE precedes SSMax to preserve the upstream intermediate rounding.
-        if use_rope and cos is not None and sin is not None:
-            rope = q[..., self.qk_nope_head_dim :]
-            q[..., self.qk_nope_head_dim :] = self.attn.mla_attn.impl.rope_single(rope, cos, sin)
-        if ssmax is not None:
-            if use_rope:
-                q = ssmax(q, log_positions)
-            else:
-                q = ssmax(q, log_positions, out_head_dim=self.qk_nope_head_dim + self.qk_rope_head_dim)
-        elif not use_rope:
-            q = torch.nn.functional.pad(q, (0, self.qk_rope_head_dim))
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        if use_rope and cos is not None and sin is not None:
-            q_pe = q_pe.contiguous()
-        return q_nope, q_pe
+        def native_query() -> tuple[torch.Tensor, torch.Tensor]:
+            native_q = q
+            # RoPE precedes SSMax to preserve the upstream intermediate rounding.
+            if use_rope and cos is not None and sin is not None:
+                rope = native_q[..., self.qk_nope_head_dim :]
+                native_q[..., self.qk_nope_head_dim :] = self.attn.mla_attn.impl.rope_single(rope, cos, sin)
+            if ssmax is not None:
+                assert log_positions is not None
+                if use_rope:
+                    native_q = ssmax(native_q, log_positions)
+                else:
+                    native_q = ssmax(
+                        native_q, log_positions, out_head_dim=self.qk_nope_head_dim + self.qk_rope_head_dim
+                    )
+            elif not use_rope:
+                native_q = torch.nn.functional.pad(native_q, (0, self.qk_rope_head_dim))
+            q_nope, q_pe = native_q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+            if use_rope and cos is not None and sin is not None:
+                q_pe = q_pe.contiguous()
+            return q_nope, q_pe
+
+        if ssmax is not None and decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
+            assert log_positions is not None
+            return DeviceOperator.mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin, native_query)
+        return native_query()
 
     def forward(
         self,
@@ -577,12 +584,16 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
 
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         log_positions = self._step_log_positions(q.shape[0])
-        fused = DeviceOperator.mistral_indexer_query(
-            q, weights, log_positions, self.ssmax.s, self.ssmax.b, cos, sin
+        return DeviceOperator.mistral_indexer_query(
+            q,
+            weights,
+            log_positions,
+            self.ssmax.s,
+            self.ssmax.b,
+            cos,
+            sin,
+            lambda: (self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights),
         )
-        if fused is not None:
-            return fused
-        return self.apply_indexer_rope(self._scale_indexer_query(q), cos, sin), weights
 
 
 def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:
