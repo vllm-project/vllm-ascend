@@ -821,10 +821,12 @@ public:
     }
 
     // Keep the union loop out of line for the repeated-query specialization.
-    __aicore__ __attribute__((noinline)) void GeneralUnion(uint64_t logicalBase, int64_t logicalStride)
+    // Only ColdUnion guarantees no negative resident references.
+    __aicore__ __attribute__((noinline)) bool GeneralUnion(uint64_t logicalBase, int64_t logicalStride)
     {
-        if (ColdUnion(logicalBase, logicalStride)) return;
+        if (ColdUnion(logicalBase, logicalStride)) return true;
         BuildUnion(logicalBase, logicalStride);
+        return false;
     }
 
     __aicore__ inline void BuildUnion(uint64_t logicalBase, int64_t logicalStride)
@@ -915,10 +917,11 @@ public:
         const bool reuse = d.geometry[25] && !d.pointers[12];
         const uint32_t shared = checkRepeated && reuse && end - first == 4
             ? SharedTiles(logicalBase, logicalStride) : 0;
+        bool coldOnly = false;
         if (shared) {
             TileUnion(logicalBase, logicalStride, shared);
         } else if (checkRepeated) {
-            GeneralUnion(logicalBase, logicalStride);
+            coldOnly = GeneralUnion(logicalBase, logicalStride);
         } else {
             BuildUnion(logicalBase, logicalStride);
         }
@@ -988,6 +991,9 @@ public:
         if (inlineAssign) {
             if (checkRepeated && misses > 0 && end - first > 1) {
                 tagsStored = PublishMixed(hits);
+            } else if (checkRepeated && !misses && coldOnly && hot >= 7 * kTile && d.geometry[25] && d.geometry[16] == 128 &&
+                       int64_t(references) != int64_t(end - first) * topk) {
+                PublishPartialHits();
             } else {
                 Publish(true, true);
             }
@@ -1204,7 +1210,12 @@ public:
         return result;
     }
 
-    template <bool recoverHost = false, bool allowSwitch = false>
+    __aicore__ __attribute__((noinline)) void PublishPartialHits()
+    {
+        Publish<false, false, true>(true, true);
+    }
+
+    template <bool recoverHost = false, bool allowSwitch = false, bool holes = false>
     __aicore__ inline bool Publish(bool valid, bool inlineAssign = false, bool noHits = false, int32_t spare = 0)
     {
         // Recompute translations; never read another program's output or
@@ -1239,7 +1250,7 @@ public:
         bool vectorHit = inlineAssign && assignedSlots && blockSpan == 128 && compact &&
                          attentionGap == 128 && hot >= 5 * kTile &&
                          hot % 128 == 0 && pages <= kTile && pages <= d.geometry[17] &&
-                         topk % kTile == 0 && int64_t(references) == int64_t(end - first) * topk;
+                         topk % kTile == 0 && (holes || int64_t(references) == int64_t(end - first) * topk);
         bool tagsStored = false;
         const bool canSwitch = allowSwitch && !recoverHost && inlineAssign && overlap && misses > 0 &&
             compact && blockSpan == 128 && attentionGap == 128 && hot >= 5 * kTile &&
@@ -1321,6 +1332,20 @@ public:
                     auto offset = tags[3 * kTile];
                     auto bases = tags[4 * kTile];
                     Sync<HardEvent::S_V>();
+                    if (holes) {
+                        auto flag = tags[5 * kTile];
+                        auto keep = tags[6 * kTile];
+                        // Cold rows contain only bounded hash indices and INT32_MAX.
+                        ShiftRight(flag.ReinterpretCast<uint32_t>(), io.ReinterpretCast<uint32_t>(), uint32_t(30), kTile);
+                        Duplicate(bases, int32_t(1), kTile);
+                        PipeBarrier<PIPE_V>();
+                        // Invalid lanes gather from index zero and must also use page zero.
+                        Sub(keep, flag, bases, kTile);
+                        PipeBarrier<PIPE_V>();
+                        And(io.ReinterpretCast<uint16_t>(), io.ReinterpretCast<uint16_t>(),
+                            keep.ReinterpretCast<uint16_t>(), 2 * kTile);
+                        PipeBarrier<PIPE_V>();
+                    }
                     ShiftLeft(indices, io.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
                     PipeBarrier<PIPE_V>();
                     if (!overlap || tagsStored) {
@@ -1356,6 +1381,17 @@ public:
                         Or(planBits, planBits, bases.ReinterpretCast<uint16_t>(), 2 * kTile);
                         PipeBarrier<PIPE_V>();
                     }
+                    if (holes) {
+                        auto flag = tags[5 * kTile];
+                        auto keep = tags[6 * kTile];
+                        And(slots.ReinterpretCast<uint16_t>(), slots.ReinterpretCast<uint16_t>(),
+                            keep.ReinterpretCast<uint16_t>(), 2 * kTile);
+                        Duplicate(bases, int32_t(0), kTile);
+                        PipeBarrier<PIPE_V>();
+                        // Invert the mask to restore -1 after the page gather.
+                        Sub(keep, bases, flag, kTile);
+                        PipeBarrier<PIPE_V>();
+                    }
                     ShiftLeft(slots, slots, uint32_t(16), kTile);
                     PipeBarrier<PIPE_V>();
                     // Discard entry flags and split the low 16 slot bits into page and offset.
@@ -1369,6 +1405,14 @@ public:
                     PipeBarrier<PIPE_V>();
                     Add(io, bases, offset, kTile);
                     PipeBarrier<PIPE_V>();
+                    if (holes) {
+                        auto keep = tags[6 * kTile];
+                        Or(io.ReinterpretCast<uint16_t>(), io.ReinterpretCast<uint16_t>(),
+                           keep.ReinterpretCast<uint16_t>(), 2 * kTile);
+                        PipeBarrier<PIPE_V>();
+                        // Force compaction even if all valid physical rows fit.
+                        maxRow = UINT32_MAX;
+                    }
                     Sync<HardEvent::V_S>();
                 } else if (allHit) {
                     for (int32_t i = 0; i < extent; ++i) {
@@ -1471,11 +1515,11 @@ public:
                     compactCount += extent;
                 } else if (attentionOut) {
                     int32_t kept = 0;
-                    if (allowSwitch && compact && attentionGap == blockSpan) {
+                    if ((allowSwitch || holes) && compact && attentionGap == blockSpan) {
                         for (int32_t i = 0; i < extent; ++i) {
                             const int32_t device = io.GetValue(i);
                             if (device < 0 || device >= attentionCapacity) continue;
-                            if (overlap) io.SetValue(kTile + kept, io.GetValue(kTile + i));
+                            if (allowSwitch && overlap) io.SetValue(kTile + kept, io.GetValue(kTile + i));
                             io.SetValue(kept++, device);
                         }
                     } else {

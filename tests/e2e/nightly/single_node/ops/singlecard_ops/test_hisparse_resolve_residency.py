@@ -964,3 +964,79 @@ def test_arch22_shuffled_lru(topk):
     assert actual[3][0, 2].item() == topk - 2
     assert actual[0][0, 0].item() == 1
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not IS_A3, reason="Arch22 MTP3 all-hit compaction")
+def test_arch22_all_hit_holes():
+    topk = 2048
+    hot = 10240
+    kw = {"device": "npu:0", "dtype": torch.int32}
+    # Each row has a different order and no shared tiles.
+    logical = (torch.arange(topk, **kw)[None, :] + torch.arange(4, **kw)[:, None]) % topk
+    logical[0, :256] = -1
+    logical[1, ::3] = 2**31 - 1
+    logical[2, 255:257] = -(2**31)
+    logical[3, 2047] = -1
+    table = torch.arange(hot // 128, **kw).view(1, -1)
+    source = torch.arange(1, 2049, **kw).view(1, -1)
+    resident = torch.zeros_like(source)
+    requests = torch.zeros(4, **kw)
+    states = torch.zeros(1, **kw)
+    valid = torch.tensor([4], **kw)
+
+    initial_lru = torch.arange(hot, dtype=torch.int16).to("npu:0").view(1, -1)
+
+    tags = torch.full((1, hot), -1, **kw)
+    tags[0, :topk] = torch.arange(topk, **kw) + 128
+    lru = initial_lru.flip(1)
+    physical = torch.empty_like(logical)
+    attention = torch.empty_like(logical)
+    plan = torch.zeros((4, topk + 8), **kw)
+    errors = torch.zeros((4, 8), **kw)
+    counts = torch.zeros(4, **kw)
+    resolve(
+        logical,
+        table,
+        requests,
+        states,
+        source,
+        resident,
+        valid,
+        tags,
+        lru,
+        physical,
+        plan,
+        errors,
+        attention,
+        counts,
+        None,
+        None,
+        None,
+        None,
+        None,
+        2049 * 128,
+        128,
+        128,
+        128,
+        0,
+        128,
+        4 * topk,
+        hot,
+        emit_overlap_plan=True,
+    )
+    torch.testing.assert_close(tags[0, :topk], torch.arange(topk, **kw) + 128)
+    assert (tags[0, topk:] == -1).all()
+    # The union covers every hot token. The hit slots already form the LRU suffix.
+    torch.testing.assert_close(lru, initial_lru.flip(1))
+    assert not errors[:, 0].any()
+    assert not errors[:, 2].any()
+    assert errors[:, 1].sum().item() == counts.sum().item()
+    assert (plan[:, :topk] == -1).all()
+    assert not plan[:, topk:].any()
+    for row, tokens in enumerate(logical.cpu()):
+        kept = tokens[(tokens >= 0) & (tokens < topk)]
+        assert counts[row].item() == kept.numel()
+        expected = torch.full_like(tokens, -1)
+        expected[: kept.numel()] = kept
+        torch.testing.assert_close(attention[row].cpu(), expected)
+        torch.testing.assert_close(physical[row].cpu(), torch.where((tokens >= 0) & (tokens < topk), tokens, -1))
