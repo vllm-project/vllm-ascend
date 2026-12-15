@@ -15,11 +15,10 @@ from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
-from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
+from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run, should_skip_dp_execution_sync
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -64,7 +63,6 @@ class DecoderReplayState:
     def __init__(self, config: VllmConfig, layers: AscendDecoderReplayLayers, device: torch.device) -> None:
         self.config = config
         self.layers = layers
-        self.local_batch_dp_only = False
         num_reqs = config.scheduler_config.max_num_seqs
         local_reqs = num_reqs * (2 if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1 else 1)
         capacity = round_up(config.scheduler_config.max_num_batched_tokens, config.parallel_config.tensor_parallel_size)
@@ -264,9 +262,7 @@ class DecoderReplayState:
         # Compaction requires coordinated execution lengths across DP replicas.
         parallel = self.config.parallel_config
         if parallel.data_parallel_size > 1 and (
-            should_skip_allreduce_across_dp_group(self.config)
-            # Local batch metadata skips only the runner exchange. Replay lengths still need agreement.
-            or (should_skip_dp_coordination() and not self.local_batch_dp_only)
+            should_skip_allreduce_across_dp_group(self.config) or should_skip_dp_execution_sync()
         ):
             return
 

@@ -1600,7 +1600,7 @@ def get_potential_max_tokens() -> int:
     return _potential_max_tokens
 
 
-def _can_use_local_replay_batch(vllm_config: VllmConfig) -> bool:
+def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
     """Eager MegaMoE can dispatch unequal local batches unless Engram exchanges embeddings across DP."""
     from vllm.config import CUDAGraphMode
 
@@ -1621,7 +1621,7 @@ def should_skip_allreduce_across_dp_group(
     is_draft_model: bool = False,
     *,
     includes_draft_vote: bool = False,
-    replay_batch: bool = False,
+    allow_local_batch: bool = False,
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
@@ -1633,7 +1633,7 @@ def should_skip_allreduce_across_dp_group(
     subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
     MC2 capacity selection and decoder replay do not carry it.
 
-    Only MRv2 sets ``replay_batch`` for non-profile batch metadata.
+    Only MRv2 sets ``allow_local_batch`` for non-profile batch metadata.
     Replay lengths and MC2 capacity retain the KV consumer requirement.
     We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
@@ -1681,7 +1681,7 @@ def should_skip_allreduce_across_dp_group(
         return False
 
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
-    if not is_kv_consumer and not (replay_batch and _can_use_local_replay_batch(vllm_config)):
+    if not is_kv_consumer and not (allow_local_batch and _can_use_local_dp_batch(vllm_config)):
         return False
 
     # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.

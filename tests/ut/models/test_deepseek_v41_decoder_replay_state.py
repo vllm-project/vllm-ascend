@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.v1.worker.dp_utils import skip_dp_coordination
 
+from vllm_ascend.ascend_forward_context import skip_dp_batch_metadata
 from vllm_ascend.attention.utils import uses_pcp_sharded_layout
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
@@ -487,19 +489,26 @@ def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, 
     state._gather.assert_not_called()
 
 
+def test_local_dp_batch_requires_decoder_replay(state):
+    model_state = EngramModelState.__new__(EngramModelState)
+    model_state.decoder_replay_state = None
+    assert not model_state.supports_local_dp_batch
+    model_state.decoder_replay_state = state
+    assert model_state.supports_local_dp_batch
+
+
 @pytest.mark.parametrize("local_batch", [False, True])
 def test_idle_dp_rank_participates_when_peer_trims(state, monkeypatch, local_batch):
-    state.local_batch_dp_only = local_batch
     state.config.parallel_config.data_parallel_size = 2
     monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: False)
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: local_batch)
     monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
 
     def agree(values, group):
         values[:, 1] = torch.tensor([1, 2])
 
     monkeypatch.setattr(replay_mod.dist, "all_reduce", agree)
-    state.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
+    with skip_dp_batch_metadata() if local_batch else nullcontext():
+        state.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
     assert state.layers.rows is None
     assert state.layers.context_factory is not None
     assert state.dp_tokens.tolist() == [16, 2]
@@ -520,7 +529,6 @@ def test_unsynchronized_dp_does_not_trim(state, monkeypatch):
 def synchronized_dp(state, monkeypatch):
     state.config.parallel_config.data_parallel_size = 2
     monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: False)
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
     monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
 
     def agree(values, group):
@@ -573,10 +581,10 @@ def test_dummy_pcp_does_not_need_ownership_indices(synchronized_dp):
 
 
 def test_skipped_dp_coordination_never_publishes_partial_counts(synchronized_dp, monkeypatch):
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: True)
     reduce = Mock()
     monkeypatch.setattr(replay_mod.dist, "all_reduce", reduce)
-    synchronized_dp.prepare(inputs(), CUDAGraphMode.NONE)
+    with skip_dp_coordination(), skip_dp_batch_metadata():
+        synchronized_dp.prepare(inputs(), CUDAGraphMode.NONE)
     reduce.assert_not_called()
     assert synchronized_dp.dp_tokens is None
     assert synchronized_dp.layers.context_factory is None

@@ -861,26 +861,21 @@ def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, prod
 
 
 @pytest.fixture
-def eager_megamoe_producer(monkeypatch):
+def megamoe_producer(monkeypatch):
     ascend = SimpleNamespace(
         get_mc2_comm_alg=lambda: "fullmesh",
         scheduler_config=SimpleNamespace(recompute_scheduler_enable=False),
         finegrained_tp_config=FinegrainedTPConfig(),
     )
-    ep_group = SimpleNamespace(world_size=8, _deepgemm_supported=True)
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(ascend_forward_context, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(ascend_forward_context, "get_ep_group", lambda: ep_group)
-    monkeypatch.setattr(ascend_forward_context, "get_standard_mc2_capacity", lambda _: 128)
-    monkeypatch.setattr(
-        ascend_forward_context, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
+    monkeypatch.setattr(ascend_forward_context, "get_ep_group", lambda: SimpleNamespace(_deepgemm_supported=True))
+    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
     return SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=True),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
-        parallel_config=SimpleNamespace(enable_expert_parallel=True, data_parallel_size=8, tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(enable_expert_parallel=True, data_parallel_size=8),
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         kv_transfer_config=SimpleNamespace(is_kv_consumer=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
@@ -889,13 +884,16 @@ def eager_megamoe_producer(monkeypatch):
     )
 
 
+def _skip_batch_metadata(config):
+    return utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, allow_local_batch=True)
+
+
 @pytest.mark.parametrize("kv_transfer", [None, SimpleNamespace(is_kv_consumer=False)], ids=["standalone", "producer"])
-def test_eager_megamoe_skips_only_runner_batch_metadata(eager_megamoe_producer, kv_transfer):
-    config = eager_megamoe_producer
+def test_eager_megamoe_skips_only_runner_batch_metadata(megamoe_producer, kv_transfer):
+    config = megamoe_producer
     config.kv_transfer_config = kv_transfer
-    assert utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, replay_batch=True)
+    assert _skip_batch_metadata(config)
     assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True)
-    # Replay lengths and MC2 capacity are coordinated independently.
     assert not utils.should_skip_allreduce_across_dp_group(config)
 
 
@@ -905,40 +903,29 @@ def test_eager_megamoe_skips_only_runner_batch_metadata(eager_megamoe_producer, 
         ("model_config", "enforce_eager", False),
         ("compilation_config", "cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE),
         ("parallel_config", "enable_expert_parallel", False),
-        ("parallel_config", "enable_fault_tolerance", True),
         ("kernel_config", "moe_backend", "auto"),
         ("engram_config", "embedding_across_dp", True),
     ],
 )
-def test_replay_batch_requires_safe_dispatch(eager_megamoe_producer, monkeypatch, section, field, value):
-    config = eager_megamoe_producer
-    setattr(getattr(config, section), field, value)
-    # A fused route alone does not establish that the DeepGEMM backend is active.
-    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
-    assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, replay_batch=True)
+def test_local_dp_batch_requires_safe_dispatch(megamoe_producer, section, field, value):
+    setattr(getattr(megamoe_producer, section), field, value)
+    assert not _skip_batch_metadata(megamoe_producer)
 
 
-def test_replay_batch_requires_ep_support(eager_megamoe_producer, monkeypatch):
-    monkeypatch.setattr(ascend_forward_context, "get_ep_group", lambda: SimpleNamespace(world_size=8))
-    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
-    assert not utils.should_skip_allreduce_across_dp_group(
-        eager_megamoe_producer, includes_draft_vote=True, replay_batch=True
-    )
+def test_local_dp_batch_requires_ep_support(megamoe_producer, monkeypatch):
+    monkeypatch.setattr(ascend_forward_context, "get_ep_group", lambda: SimpleNamespace())
+    assert not _skip_batch_metadata(megamoe_producer)
 
 
-def test_replay_batch_preserves_moe_draft_vote(eager_megamoe_producer, monkeypatch):
-    config = eager_megamoe_producer
-    config.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace())
+def test_local_dp_batch_preserves_moe_draft_vote(megamoe_producer, monkeypatch):
+    megamoe_producer.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace())
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
-    assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True, replay_batch=True)
+    assert not _skip_batch_metadata(megamoe_producer)
 
 
-def test_replay_batch_keeps_coordination_for_lora(eager_megamoe_producer):
-    # LoRA forces all-to-all even when the EP group supports MegaMoE.
-    eager_megamoe_producer.lora_config = SimpleNamespace()
-    assert not utils.should_skip_allreduce_across_dp_group(
-        eager_megamoe_producer, includes_draft_vote=True, replay_batch=True
-    )
+def test_local_dp_batch_requires_mc2(megamoe_producer, monkeypatch):
+    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.ALLTOALL)
+    assert not _skip_batch_metadata(megamoe_producer)
 
 
 @pytest.mark.parametrize("lmhead", [False, True])

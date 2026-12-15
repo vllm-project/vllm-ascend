@@ -70,6 +70,7 @@ from vllm_ascend.ascend_forward_context import (
     select_moe_comm_method,
     set_mc2_mask,
     set_mc2_tokens_capacity,
+    skip_dp_batch_metadata,
 )
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -957,11 +958,13 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        replay = None if is_profile else getattr(self.model_state, "decoder_replay_state", None)
+        allow_local_batch = not is_profile and getattr(self.model_state, "supports_local_dp_batch", False)
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
-            self.vllm_config, includes_draft_vote=True, replay_batch=replay is not None
+            self.vllm_config, includes_draft_vote=True, allow_local_batch=allow_local_batch
         ) and not requires_lmhead_dp_sync(self.vllm_config)
-        dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
+        dp_coordination_context = nullcontext()
+        if skip_dp_metadata_sync:
+            dp_coordination_context = skip_dp_batch_metadata() if allow_local_batch else skip_dp_coordination()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
         with dp_coordination_context:
@@ -970,8 +973,6 @@ class NPUModelRunner(GPUModelRunner):
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
             previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
             try:
-                if replay is not None:
-                    replay.local_batch_dp_only = skip_dp_metadata_sync
                 if dummy_buffers is not None:
                     # Nested dummy forwards outside this path must not inherit a logical shape.
                     if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
@@ -993,8 +994,6 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
-                if replay is not None:
-                    replay.local_batch_dp_only = False
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)

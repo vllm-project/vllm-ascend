@@ -9,6 +9,7 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import logger
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination, skip_dp_coordination
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
 from vllm_ascend.device.hardware_profile import (
@@ -32,6 +33,7 @@ class MoECommType(Enum):
     FUSED_MC2 = 3
 
 
+_DP_BATCH_ONLY: ContextVar[bool] = ContextVar("_DP_BATCH_ONLY", default=False)
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DRAFT_ROUTING_CONFIG", default=None)
 
@@ -64,6 +66,26 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
     # preempted KV through offload; if that fails, the request is sent back to
     # P to redo prefill instead of running prefill locally on D.
     return bool(getattr(scheduler_config, "recompute_scheduler_enable", False))
+
+
+@contextmanager
+def skip_dp_batch_metadata():
+    """Skip MRv2 dispatch metadata while preserving model collectives."""
+    if should_skip_dp_coordination():
+        # Respect an enclosing scope that already disabled coordination.
+        yield
+        return
+
+    token = _DP_BATCH_ONLY.set(True)
+    try:
+        with skip_dp_coordination():
+            yield
+    finally:
+        _DP_BATCH_ONLY.reset(token)
+
+
+def should_skip_dp_execution_sync() -> bool:
+    return should_skip_dp_coordination() and not _DP_BATCH_ONLY.get()
 
 
 @contextmanager

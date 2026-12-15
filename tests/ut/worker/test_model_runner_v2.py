@@ -19,13 +19,14 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.ascend_config import FinegrainedTPConfig
-from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.ascend_forward_context import MoECommType, should_skip_dp_execution_sync
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     fill_mxfp_v_scale_cache,
@@ -117,19 +118,9 @@ _SKIP_SCOPES_FULL_TUPLES = [
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
-    replay = SimpleNamespace(local_batch_dp_only=False)
-    runner.model_state.decoder_replay_state = replay
+    runner.model_state.supports_local_dp_batch = True
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
-    active = set()
     events: list[str | tuple[str, bool]] = []
-
-    @contextmanager
-    def scope(name):
-        active.add(name)
-        try:
-            yield
-        finally:
-            active.remove(name)
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
@@ -137,11 +128,10 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", should_skip)
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
-    monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
     runner.model_state.finish_execution.side_effect = lambda *, failed: events.append(("finish", failed))
 
     def send_draft_kv(_output):
-        assert active == set()
+        assert not should_skip_dp_coordination()
         events.append("draft")
 
     draft_sender = Mock(side_effect=send_draft_kv)
@@ -149,8 +139,8 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     def forward(_self, _output, **kwargs):
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
-        assert active == ({"dp_skip"} if expected_skip else set())
-        assert replay.local_batch_dp_only is (expected_skip and not profile)
+        assert should_skip_dp_coordination() is expected_skip
+        assert should_skip_dp_execution_sync() is (expected_skip and profile)
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")
@@ -164,9 +154,8 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
             runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile)
     else:
         assert runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile) == "output"
-    assert active == set()
-    should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True, replay_batch=not profile)
-    assert replay.local_batch_dp_only is False
+    assert not should_skip_dp_coordination()
+    should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True, allow_local_batch=not profile)
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
 
     expected = ["forward", ("finish", fail)]
@@ -556,7 +545,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True, replay_batch=False)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True, allow_local_batch=False)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -741,7 +730,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote, replay_batch: False,
+        lambda _config, **kwargs: False,
     )
 
 
@@ -1371,7 +1360,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote, replay_batch: False,
+        lambda _config, **kwargs: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
