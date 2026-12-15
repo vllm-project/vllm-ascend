@@ -237,9 +237,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if self.enable_sparse_sfa_turboquant:
             raise ValueError("Ascend HiSparse does not support TurboQuant")
         if self.enable_sparse_sfa_fp4:
-            # The resident slab is scattered at the latent/RoPE row width
-            # computed below; a packed FP4 row would land at the wrong
-            # stride in a cache the SFA operator reads as i4-packed bytes.
             raise ValueError("Ascend HiSparse does not support the packed FP4 main KV cache")
         if self.enable_sparse_sfa_c8:
             if (

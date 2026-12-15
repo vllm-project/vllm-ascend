@@ -348,9 +348,6 @@ def sparse_mla(
                 # N2 = 1 compressed head: (T, K) -> (T, 1, K).
                 cmp_indices = cmp_indices.unsqueeze(1)
             if cmp_indices.dtype is not torch.int32:
-                # Every producer creates the buffer as int32 (GLM, DSv4,
-                # DSv4.1) and the KPool indexer rejects anything else, so
-                # a cast here would only hide a broken producer.
                 raise ValueError(
                     f"The packed FP4 sparse MLA reads the top-k buffer as an int32 operand, got {cmp_indices.dtype}."
                 )
@@ -470,8 +467,6 @@ class SparseMLAMetadataState:
             self.use_smla = not (config.enable_sparse_sfa_c8 or config.enable_sparse_sfa_turboquant)
         self.use_fp4 = bool(getattr(get_ascend_config(), "enable_sparse_sfa_fp4", False))
         if self.use_fp4:
-            # The CMP-only path reuses the length/valid buffers below but not
-            # the BF16 operator plan or its sinks.
             self.use_smla = True
         self.block_size = kernel_block_size
         self.table_stride = 1
@@ -1209,8 +1204,6 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         self.enable_sparse_sfa_fp4 = bool(getattr(ascend_config, "enable_sparse_sfa_fp4", False))
         if self.enable_sparse_sfa_fp4:
-            if self.qk_rope_head_dim != 0 or self.kv_lora_rank != 512:
-                raise ValueError("FP4 sparse MLA requires NoPE and a 512-wide latent cache.")
             self.sfa_fp4_kv_row_bytes = get_sfa_fp4_packed_head_dim(self.kv_lora_rank, FP4_KV_QUANT_GROUP_SIZE)
 
         if self.enable_sparse_sfa_turboquant:

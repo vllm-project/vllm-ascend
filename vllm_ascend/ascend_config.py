@@ -828,7 +828,14 @@ class AscendConfig:
       options consumed by the factory before schema validation.
     - ``refresh`` forces reconstruction of the cached singleton config.
     - Pure-derived fields computed automatically and not user-settable:
-      ``pd_tp_ratio``, ``pd_head_ratio``, ``num_head_replica``.
+      ``pd_tp_ratio``, ``pd_head_ratio``, ``num_head_replica``, and the
+      four sparse-cache switches (``enable_sparse_sfa_c8``,
+      ``enable_sparse_sfa_fp4``, ``enable_sparse_li_c8``,
+      ``enable_sparse_li_c4``).
+      The SFA switches follow ``--kv-cache-dtype`` and the LI switches
+      follow ``--indexer-kv-dtype``; a value set here is overwritten
+      during derivation, so set the CLI flag instead. They are listed in
+      the example above only to show their resulting defaults.
     - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
       ``recompute_scheduler_enable``, ``short_request_first_config``,
       ``batch_job_sched_config``) still resolve,
@@ -1238,10 +1245,6 @@ class AscendConfig:
             raise ValueError(
                 "--kv-cache-dtype fp4 stores the packed FP4 SFA main cache and requires an SFA/kpool-indexer model."
             )
-        if sum((self.enable_sparse_sfa_fp4, self.enable_sparse_sfa_c8, self.enable_sparse_sfa_turboquant)) > 1:
-            raise ValueError(
-                "enable_sparse_sfa_fp4, enable_sparse_sfa_c8 and enable_sparse_sfa_turboquant are mutually exclusive."
-            )
         indexer_kv_dtype = vc.attention_config.indexer_kv_dtype
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
@@ -1291,9 +1294,9 @@ class AscendConfig:
         # mix_placement mutex
         self._check_mix_placement()
 
-        # packed SFA main cache: offload mutex and FP4 hardware support
+        # packed SFA main cache: offload mutex plus FP4 hardware and layout support
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
-        self._validate_sparse_sfa_fp4_hardware()
+        self._validate_sparse_sfa_fp4_cache(vllm_config)
         if fallback_for_swiglu_limits or fallback_for_unsupported_megamoe:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
@@ -1421,7 +1424,7 @@ class AscendConfig:
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
 
-    def _validate_sparse_sfa_fp4_hardware(self) -> None:
+    def _validate_sparse_sfa_fp4_cache(self, vllm_config: VllmConfig) -> None:
         if not self.enable_sparse_sfa_fp4:
             return
         from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -1431,6 +1434,14 @@ class AscendConfig:
                 "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
                 "the current hardware profile."
             )
+
+        hf_text_config = vllm_config.model_config.hf_text_config
+        kv_lora_rank = getattr(hf_text_config, "kv_lora_rank", None)
+        if kv_lora_rank != 512:
+            raise ValueError(f"--kv-cache-dtype fp4 requires kv_lora_rank=512, but got {kv_lora_rank}")
+        rope_head_dim = getattr(hf_text_config, "qk_rope_head_dim", None)
+        if rope_head_dim != 0:
+            raise ValueError(f"--kv-cache-dtype fp4 requires NoPE (qk_rope_head_dim=0), but got {rope_head_dim}")
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:

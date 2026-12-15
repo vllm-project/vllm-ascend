@@ -2074,20 +2074,25 @@ class TestSparseSfaFp4HardwareValidation(TestBase):
             enable_sparse_sfa_fp4=enabled,
         )
 
+    @staticmethod
+    def _vllm_config(kv_lora_rank=512, qk_rope_head_dim=0):
+        hf_text_config = SimpleNamespace(kv_lora_rank=kv_lora_rank, qk_rope_head_dim=qk_rope_head_dim)
+        return SimpleNamespace(model_config=SimpleNamespace(hf_text_config=hf_text_config))
+
     def test_disabled_accepts_any_hardware(self):
         # A3 has no packed FP4 operator, but the check must stay inert.
         with patch(
             "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A3),
         ):
-            self._config(False)._validate_sparse_sfa_fp4_hardware()
+            self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config())
 
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
     def test_a5_accepts_packed_fp4(self, _mock_profile):
-        self._config(True)._validate_sparse_sfa_fp4_hardware()
+        self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config())
 
     def test_non_a5_hardware_rejects_packed_fp4(self):
         for device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P):
@@ -2099,7 +2104,7 @@ class TestSparseSfaFp4HardwareValidation(TestBase):
                 ),
                 self.assertRaisesRegex(NotImplementedError, "not supported by the current hardware profile"),
             ):
-                self._config(True)._validate_sparse_sfa_fp4_hardware()
+                self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config())
 
 
 class TestTopLevelSwitchTypeValidation(TestBase):
