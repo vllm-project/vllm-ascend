@@ -9,6 +9,7 @@ import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole, SupportsHMA
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
+from vllm.v1.hisparse.types import SparseKVResidencyUpdate
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
@@ -19,10 +20,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
+    AscendOffloadingConnector,
     _canonicalize_split_cache,
 )
 from vllm_ascend.models.kimi_k3.cache_reuse import KIMI_K31_CACHE_REUSE_POLICY
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
+from vllm_ascend.patch.worker.patch_hisparse_runtime import update_hisparse_residency
 from vllm_ascend.worker.v2 import utils as v2_utils
 
 
@@ -197,3 +200,27 @@ def test_ascend_v2_kv_block_zeroer_slices_hisparse_strided_indexer(monkeypatch):
     assert len(captured) == 1
     assert captured[0][0].shape[0] == num_blocks
     assert captured[0][0].stride(0) == dense_indexer.stride(0) * stride
+
+
+def test_patch_hisparse_residency_updates_contiguously():
+    residency = torch.zeros((2, 4, 6), dtype=torch.int32)
+    request_state_indices = torch.tensor([3, 1], dtype=torch.int32)
+    updates = {
+        "req-a": SparseKVResidencyUpdate(pages=(0, 2), block_ids=((11, 12), (21, 22))),
+        "req-b": SparseKVResidencyUpdate(pages=(4,), block_ids=((13,), (23,))),
+    }
+
+    update_hisparse_residency(residency, updates, ["req-a", "req-b"], request_state_indices)
+
+    assert residency[0, 3, 0].item() == 11
+    assert residency[0, 3, 2].item() == 12
+    assert residency[1, 3, 0].item() == 21
+    assert residency[1, 3, 2].item() == 22
+    assert residency[0, 1, 4].item() == 13
+    assert residency[1, 1, 4].item() == 23
+    assert residency.sum().item() == 11 + 12 + 21 + 22 + 13 + 23
+
+
+def test_ascend_offloading_connector_ignores_pp_handshake_metadata():
+    connector = AscendOffloadingConnector.__new__(AscendOffloadingConnector)
+    connector.set_xfer_handshake_metadata_pp_aware({(0, 0): NS(), (1, 0): NS()})

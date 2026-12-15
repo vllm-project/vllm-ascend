@@ -11,6 +11,7 @@ from dataclasses import replace
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     derive_canonical_mappings,
 )
@@ -405,3 +406,10 @@ class AscendOffloadingConnector(OffloadingConnector):
                 vllm_config,
                 kv_cache_config,
             )
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self,
+        metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata],
+    ) -> None:
+        """Ignore P/D handshake metadata because CPU offloading is worker-local."""
+        pass

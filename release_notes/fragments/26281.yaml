@@ -12,7 +12,9 @@ entries:
   - category: bugfix
     text: >-
       Fixed a startup AssertionError in Model Runner V2 KV block zeroing when
-      HiSparse is enabled on models with strided indexer caches such as
-      Kimi K3.1.
+      HiSparse is enabled on models with strided indexer caches, a concurrent
+      multi-request `aclnnIndexPutImpl` SIGSEGV in HiSparse residency updates,
+      and a PP handshake metadata rejection when `OffloadingConnector` is
+      stacked with PP-disaggregated connectors in `MultiConnector`.
     model: kimi-k3.1
     hardware: [A3, A5]

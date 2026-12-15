@@ -58,6 +58,7 @@ import vllm_ascend.patch.worker.patch_model_runner  # noqa
 import vllm_ascend.patch.worker.patch_eagle_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
+import vllm_ascend.patch.worker.patch_hisparse_runtime  # noqa
 
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
