@@ -18,7 +18,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ParallelConfig
+    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 
 
 def supports_dcp(model_config: "ModelConfig") -> bool:
@@ -41,6 +41,17 @@ def validate_topology(parallel: "ParallelConfig") -> None:
             "QSA DCP can only shard the PCP axis "
             f"(PCP={parallel.prefill_context_parallel_size}, DCP={parallel.decode_context_parallel_size})."
         )
+
+
+def validate_producer_dcp_cache_layout(config: "VllmConfig") -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+        get_layerwise_ascend_store_config,
+    )
+
+    pool = get_layerwise_ascend_store_config(config.kv_transfer_config)
+    pool_backend = pool.get("backend") if pool is not None else None
+    if not isinstance(pool_backend, str) or pool_backend.lower() != "memcache":
+        raise ValueError(f'QSA DCP requires backend="memcache" for layerwise KV pooling, got {pool_backend!r}.')
 
 
 def _check_interleave_ratio(interleave: int, ratio: int) -> int:

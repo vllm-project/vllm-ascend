@@ -692,6 +692,14 @@ def test_qsa_dcp_requires_pooled_pd_producer_with_pcp(pcp, connectors):
         _validate_target_dcp_config(config)
 
 
+@pytest.mark.parametrize("backend", [{}, {"backend": "mooncake"}], ids=["omitted", "mooncake"])
+def test_qsa_dcp_requires_memcache_pool(backend):
+    pool = {**_LAYERWISE_POOL, "kv_connector_extra_config": {"use_layerwise": True, **backend}}
+    config = _qsa_dcp_config(connectors=(_PD_PRODUCER, pool))
+    with pytest.raises(ValueError, match='backend="memcache"'):
+        _validate_target_dcp_config(config)
+
+
 def test_qsa_validates_auto_interleave_after_kv_grouping():
     config = _qsa_dcp_config()
     parallel = config.parallel_config
