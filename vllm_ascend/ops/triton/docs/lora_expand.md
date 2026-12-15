@@ -14,7 +14,7 @@
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | z | Input | Contiguous projected activations | FP32 | [T, R] |
-| b | Input | Contiguous B weights | FP16 or BF16 | [S, V, R] |
+| b | Input | Contiguous B weights | FP16 or BF16 | [S, V, R] or [S, 1, V, R] |
 | y | Input/Output | Unit inner stride, non-overlapping rows | FP16, BF16 or FP32 | [T, W] |
 | ids | Input | Slot per row or segment | int64 | [T] or [segments] |
 | offset | Attribute | First destination column | int | Scalar |
@@ -28,6 +28,18 @@
 - All tensors share an NPU. The output does not overlap the inputs. R is 8, 16, 32 or 64. Width may be smaller than R. The slice must fit the destination and span at most V columns. The full form uses the common prefix of V and W to handle vocabulary padding.
 - A negative ID leaves the row unchanged, including in replacement mode. Valid slots are less than S. Routing tensors are contiguous. The [Shrink metadata contract](lora_shrink.md) applies to replay. Empty projections are no-ops.
 - Rank, width, dtype, tile sizes, accumulation mode and the small dot kernel's slot count specialize the JIT. The token count, row stride, slice offset and segment count feed runtime arithmetic or the launch grid. Changing slot values needs no recompilation.
+
+## Small Eager batches
+
+With one to four tokens and rank 8, Punica can combine both projections in one
+Triton launch per slice. Each program computes eight FP32 values and reuses
+them for up to 512 output columns. The fused call requires contiguous input,
+output and stacked weights of the same FP16 or BF16 dtype, H and W per slice
+at most 8192, and additive output. It validates every slice before writing.
+For a single prefill segment of 5 to 256 tokens the same layout checks
+are shared across both projections. Shrink and Expand still run separately
+with the live device length, reusing one FP32 scratch slice. Graph capture,
+explicit intermediate buffers and unsupported layouts keep the general paths.
 
 ## Origin and Differences
 

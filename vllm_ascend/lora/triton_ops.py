@@ -33,6 +33,20 @@ def _torch_project(x, weight, out, ids, lengths, scale, add_inputs):
 
 
 def _project(x, weight, y, ids, offset, width, *, lengths=None, max_len=0, scale=None, add_inputs=False):
+    # The Triton entry points validate the full layout before launching.
+    # Only redo the generic shape checks when using the Torch implementation.
+    if HAS_TRITON and x.device.type == "npu" and x.numel() and width and ids.numel():
+        if scale is not None:
+            from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
+
+            if try_lora_shrink(x, weight, y, ids, scale, lengths, max_len):
+                return
+        else:
+            from vllm_ascend.ops.triton.lora_expand import try_lora_expand
+
+            if try_lora_expand(x, weight, y, ids, offset, width, add_inputs, lengths, max_len):
+                return
+
     if weight.ndim == 4 and weight.size(1) == 1:
         weight = weight.squeeze(1)
     if (
@@ -66,17 +80,6 @@ def _project(x, weight, y, ids, offset, width, *, lengths=None, max_len=0, scale
         raise ValueError("Invalid LoRA routing metadata")
     if not width or not x.size(0) or not ids.numel():
         return
-    if HAS_TRITON and x.device.type == "npu":
-        if scale is not None:
-            from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
-
-            if try_lora_shrink(x, weight, y, ids, scale, lengths, max_len):
-                return
-        else:
-            from vllm_ascend.ops.triton.lora_expand import try_lora_expand
-
-            if try_lora_expand(x, weight, y, ids, offset, width, add_inputs, lengths, max_len):
-                return
     _torch_project(
         x, weight[:, :width], y[:, offset : offset + width], ids, lengths, 1.0 if scale is None else scale, add_inputs
     )

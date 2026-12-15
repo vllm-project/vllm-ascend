@@ -29,6 +29,15 @@ The Python entry point is [try_lora_shrink](../lora_shrink.py). It returns wheth
 - Launch dimensions are capped at 65535 programs. Vector BGMV uses a grid-stride loop. Unsupported layouts or grid sizes return false before launch and use the bounded Torch fallback. No host read of device routing data is required.
 - Hidden size, rank, tile dimensions and the small BGMV dot slot count specialize the kernels. A new combination can incur JIT compilation on first use. Token counts, strides and segment counts are runtime inputs or grid dimensions.
 
+## Eager dispatch
+
+The linear operation keeps its graph boundary under Dynamo. Eager calls
+use vLLM's direct Python entry point. A single segment starts at zero, so
+only its current length and slot need to be read on device. The projection
+launchers cache up to 256 compiled launch configurations across both
+projections. Each call supplies the current tensors and uses the active
+stream. Dynamo tracing skips the launcher cache.
+
 ## Origin and Differences
 
 - **Origin**. New Triton implementations of the direct Punica Shrink operations. [Punica bindings](../../../lora/triton_ops.py) use a static-shape Torch fallback when Triton is unavailable or a layout is unsupported.

@@ -429,6 +429,38 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         slices = tuple(output_slices)
 
         r = lora_b[0].size(-1)
+        if self._use_triton_lora:
+            # Shared metadata and one routing decision for all slices.
+            from vllm.triton_utils import HAS_TRITON
+
+            x = x.view(-1, x.shape[-1])
+            y = y.view(-1, y.shape[-1])
+            if HAS_TRITON and r == 8 and x.size(0) <= 4 and add_inputs and not _lora_is_capturing():
+                from vllm_ascend.ops.triton.lora_expand import try_bgmv_linear
+
+                if try_bgmv_linear(x, lora_a, lora_b, y, self._get_token_lora_indices(x), scale, slices):
+                    return
+
+            buffer = self._get_shrink_buffer(len(slices), x.size(0), r, x.device)
+            if self._use_sgmv():
+                shrink, expand = self.sgmv_shrink, self.sgmv_expand_slice
+                routing = self.prefill_metadata
+                if HAS_TRITON and r == 8 and 4 < x.size(0) <= 256 and add_inputs and self.batch_size == 1:
+                    from vllm_ascend.ops.triton.lora_expand import try_sgmv_linear
+
+                    if try_sgmv_linear(x, lora_a, lora_b, y, routing[2], routing[1], scale, slices, buffer[0]):
+                        return
+            else:
+                shrink, expand = self.bgmv_shrink, self.bgmv_expand_slice
+                routing = (self._get_token_lora_indices(x),)
+            for a, z in zip(lora_a, buffer):
+                shrink(x, a, z, *routing, scale)
+            offset = 0
+            for b, z, width in zip(lora_b, buffer, slices):
+                expand(z, b, y, *routing, offset, width, add_inputs)
+                offset += width
+            return
+
         buffer = self._get_shrink_buffer(len(slices), x.size(0), r, x.device)
         self.add_shrink(buffer, x, lora_a, scale)
         self.add_expand(y, buffer, lora_b, slices, add_inputs=add_inputs)
@@ -475,6 +507,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 device=device,
             )
             self._lora_shrink_buffers[key] = buf
+        if self._use_triton_lora:
+            return buf[:, :num_tokens].unbind(0)
         return tuple(buf[i][:num_tokens] for i in range(n_slices))
 
     def _lora_linear_matmul(

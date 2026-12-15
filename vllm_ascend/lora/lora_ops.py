@@ -20,6 +20,7 @@ from typing import Any
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
@@ -478,8 +479,7 @@ _LORA_WRAPPERS: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDiction
 _LORA_WRAPPER_IDS = itertools.count()
 
 
-@torch.library.custom_op("_vllm_ascend_lora::lora_linear", mutates_args={"y"})
-def lora_linear(
+def _lora_linear_impl(
     wrapper_id: int,
     y: torch.Tensor,
     x: torch.Tensor,
@@ -547,7 +547,6 @@ def lora_linear(
         )
 
 
-@lora_linear.register_fake
 def _lora_linear_fake(
     wrapper_id,
     y,
@@ -561,3 +560,17 @@ def _lora_linear_fake(
     add_inputs,
 ) -> None:
     pass
+
+
+# Retain the graph boundary and the mutation schema. In eager inference vLLM
+# can invoke the Python implementation without a dispatcher round trip.
+_LORA_LIB = torch.library.Library("_vllm_ascend_lora", "FRAGMENT")
+direct_register_custom_op(
+    op_name="lora_linear",
+    op_func=_lora_linear_impl,
+    mutates_args=["y"],
+    fake_impl=_lora_linear_fake,
+    target_lib=_LORA_LIB,
+    dispatch_key="PrivateUse1",
+)
+lora_linear = eager_bypass_custom_op("lora_linear", _lora_linear_impl, target_lib=_LORA_LIB)
