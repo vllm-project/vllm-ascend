@@ -61,6 +61,15 @@ class MambaCopyKVConnector(KVConnector):
         self._connector = connector
         self._copy_mamba_state = copy_mamba_state
 
+    @property
+    def requires_step_completion(self) -> bool:
+        return bool(getattr(self._connector, "requires_step_completion", False))
+
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        handler = getattr(self._connector, "handle_preemptions", None)
+        if handler is not None:
+            handler(scheduler_output)
+
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
         self._connector.pre_forward(scheduler_output, *args, **kwargs)
         self._copy_mamba_state()
@@ -74,9 +83,31 @@ class MambaCopyKVConnector(KVConnector):
     def post_forward(self, finished_req_ids: set[str], *args: Any, **kwargs: Any) -> "KVConnectorOutput | None":
         return self._connector.post_forward(finished_req_ids, *args, **kwargs)
 
+    def record_mrope_position_delta(self, req_id: str, delta: int) -> None:
+        recorder = getattr(self._connector, "record_mrope_position_delta", None)
+        if recorder is not None:
+            recorder(req_id, delta)
+
+    def add_kv_checksums(self, output: "ModelRunnerOutput") -> "ModelRunnerOutput":
+        adder = getattr(self._connector, "add_kv_checksums", None)
+        return adder(output) if adder is not None else output
+
     def no_forward(self, scheduler_output: "SchedulerOutput") -> "ModelRunnerOutput":
         # No state preprocessing or model execution on this path.
         return self._connector.no_forward(scheduler_output)
+
+    def next_poll_time(self) -> float | None:
+        fn = getattr(self._connector, "next_poll_time", None)
+        return fn() if fn is not None else None
+
+    def poll(self) -> None:
+        fn = getattr(self._connector, "poll", None)
+        if fn is not None:
+            fn()
+
+    def transfer_results_taker(self) -> Callable[["ModelRunnerOutput"], None] | None:
+        fn = getattr(self._connector, "transfer_results_taker", None)
+        return fn() if fn is not None else None
 
     def set_disabled(self, disabled: bool) -> None:
         self._connector.set_disabled(disabled)

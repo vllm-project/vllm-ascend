@@ -1,0 +1,5 @@
+pr: 20755
+entries:
+  - category: feature
+    text: Added cross-TP shared Mooncake Store pool support in AscendStoreConnector for hybrid Full-Attention/MLA (including chunk-aligned compressed indexers) and Mamba/GDN/KDA models with speculative decoding (MTP) and decode-history reuse, configured via `store_tp_size`, `save_decode_cache`, `load_async`, `cache_prefix`, and matching `--prefix-match-unit` without requiring upstream vLLM changes.
+    hardware: [A3]

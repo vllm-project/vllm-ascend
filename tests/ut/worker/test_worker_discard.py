@@ -181,6 +181,7 @@ def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, call
     assert names(calls) == [
         "synchronize_device",
         "synchronize_device",
+        "connector.drain_queued_saves",
         "global_te.unregister_buffer",
         "connector.unregister_kv_caches",
         "backend.suspend",
@@ -212,6 +213,7 @@ def test_discard_and_kv_wake_align_mooncake_and_kv_connector_order(monkeypatch, 
     worker.discard(("kv_cache",))
     assert names(calls) == [
         "synchronize_device",
+        "connector.drain_queued_saves",
         "global_te.unregister_buffer",
         "connector.unregister_kv_caches",
         "backend.discard",

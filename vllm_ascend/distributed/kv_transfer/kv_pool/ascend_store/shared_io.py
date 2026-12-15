@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MemCache object sessions shared by bulk and layerwise Store execution."""
 
+import threading
 from bisect import bisect_right
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -10,6 +11,10 @@ from heapq import merge
 import numpy as np
 from vllm.logger import logger
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    StoreCapacityError,
+    TransferCompletionUnknown,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 
 
@@ -317,3 +322,116 @@ class MemcacheStoreLayoutIO:
             keys = tuple(self._pending_release)
             self.release_keys(keys)
             self._pending_release.difference_update(keys)
+
+
+class MooncakeStoreLayoutIO:
+    """Execute SharedPoolLayout objects directly through Mooncake multi-buffer RPCs."""
+
+    def __init__(self, backend, *, tp_rank: int = 0) -> None:
+        self.backend = backend
+        self.tp_rank = tp_rank
+        self._stats_lock = threading.Lock()
+        self._stats: dict[str, int] = {
+            "get_calls": 0,
+            "get_bytes": 0,
+            "get_failed": 0,
+            "put_calls": 0,
+            "put_bytes": 0,
+            "put_failed": 0,
+        }
+
+    def get_stats(self) -> dict[str, int]:
+        with self._stats_lock:
+            return dict(self._stats)
+
+    def check_health(self) -> None:
+        if getattr(self.backend, "_completion_unknown", False):
+            raise TransferCompletionUnknown("Mooncake backend is in completion-unknown state")
+
+    def batch_is_exist(self, keys: list[str]) -> list[int]:
+        if not keys:
+            return []
+        values = self.backend.batch_is_readable(keys)
+        if len(values) != len(keys):
+            raise RuntimeError("Mooncake returned an incomplete readability response")
+        return [int(value) for value in values]
+
+    def _build_vectors(
+        self, plans: Sequence[PoolObject]
+    ) -> tuple[list[str], list[list[int]], list[list[int]], list[int], int]:
+        keys = [plan.key for plan in plans]
+        if len(set(keys)) != len(keys):
+            raise ValueError("One Mooncake batch must contain unique object keys")
+        addrs: list[list[int]] = []
+        sizes: list[list[int]] = []
+        expected: list[int] = []
+        for plan in plans:
+            part_addrs = [part.address_at(plan.block_id) for part in plan.segments]
+            part_sizes = [part.size for part in plan.segments]
+            total = sum(part_sizes)
+            if not part_addrs or total != plan.size or plan.size <= 0:
+                raise ValueError(
+                    f"Invalid Mooncake PoolObject plan key={plan.key}: sum(sizes)={total} != plan.size={plan.size}"
+                )
+            addrs.append(part_addrs)
+            sizes.append(part_sizes)
+            expected.append(plan.size)
+        shift = self.tp_rank % len(plans)
+        if shift:
+            keys = keys[shift:] + keys[:shift]
+            addrs = addrs[shift:] + addrs[:shift]
+            sizes = sizes[shift:] + sizes[:shift]
+            expected = expected[shift:] + expected[:shift]
+        return keys, addrs, sizes, expected, shift
+
+    def put_objects(self, plans: Sequence[PoolObject]) -> tuple[int, int]:
+        if not plans:
+            return 0, 0
+        deduped: list[PoolObject] = []
+        seen: set[str] = set()
+        for plan in plans:
+            if plan.key not in seen:
+                seen.add(plan.key)
+                deduped.append(plan)
+        exists = self.batch_is_exist([plan.key for plan in deduped])
+        missing = [plan for plan, hit in zip(deduped, exists, strict=True) if not hit]
+        if not missing:
+            return len(deduped), len(deduped)
+        keys, addrs, sizes, expected, _ = self._build_vectors(missing)
+        try:
+            self.backend.put_checked(keys, addrs, sizes)
+        except StoreCapacityError as exc:
+            succeeded_missing = sum(code == 0 for code in exc.results)
+            failed_missing = len(missing) - succeeded_missing
+            written_bytes = sum(size for size, code in zip(expected, exc.results, strict=True) if code == 0)
+            with self._stats_lock:
+                self._stats["put_calls"] += 1
+                self._stats["put_bytes"] += written_bytes
+                self._stats["put_failed"] += failed_missing
+            logger.warning("Mooncake shared PUT hit store capacity: %s", exc)
+            return len(deduped) - failed_missing, len(deduped)
+        with self._stats_lock:
+            self._stats["put_calls"] += 1
+            self._stats["put_bytes"] += sum(expected)
+        return len(deduped), len(deduped)
+
+    def get_objects(self, plans: Sequence[PoolObject]) -> tuple[set[str], int]:
+        if not plans:
+            return set(), 0
+        keys, addrs, sizes, expected, shift = self._build_vectors(plans)
+        counts = self.backend.get_checked(keys, addrs, sizes)
+        if shift:
+            unshift = len(plans) - shift
+            counts = counts[unshift:] + counts[:unshift]
+        failed_keys: set[str] = set()
+        bytes_read = 0
+        for plan, count in zip(plans, counts, strict=True):
+            if count == plan.size:
+                bytes_read += count
+            else:
+                failed_keys.add(plan.key)
+        with self._stats_lock:
+            self._stats["get_calls"] += 1
+            self._stats["get_bytes"] += bytes_read
+            self._stats["get_failed"] += len(failed_keys)
+        return failed_keys, bytes_read

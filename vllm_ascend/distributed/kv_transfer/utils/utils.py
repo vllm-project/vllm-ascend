@@ -414,8 +414,20 @@ def tensor_storage_key(tensor: torch.Tensor) -> int:
             return tensor.data_ptr()
 
 
+def align_register_start(start: int, storage_key: int, alignment: int) -> int:
+    """Round a register start down to ``alignment`` without crossing below its storage base."""
+    if alignment <= 0:
+        raise ValueError(f"alignment must be positive, got {alignment}")
+    aligned = start - (start % alignment)
+    if storage_key <= start:
+        return max(aligned, storage_key)
+    return aligned
+
+
 def collect_storage_merged_register_regions(
     kv_caches: dict[str, Any],
+    *,
+    alignment: int | None = None,
 ) -> RegisterRegions:
     """Collect HCCL/Mooncake register regions with storage-aware merging.
 
@@ -439,6 +451,8 @@ def collect_storage_merged_register_regions(
         )
         end = start + span_bytes
         storage_key = tensor_storage_key(tensor)
+        if alignment is not None:
+            start = align_register_start(start, storage_key, alignment)
 
         logical_tensor_count += 1
         logical_total_bytes += nbytes
