@@ -1097,6 +1097,16 @@ def oproj_tp_enable() -> bool:
     return get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
 
 
+def dspark_mlp_tp_enable(vllm_config: VllmConfig) -> bool:
+    """Qwen3-based DSpark dense MLPs share the O-projection TP group."""
+    speculative = getattr(vllm_config, "speculative_config", None)
+    if speculative is None or speculative.method != "dspark" or not oproj_tp_enable():
+        return False
+    draft = getattr(speculative, "draft_model_config", None)
+    architectures = getattr(getattr(draft, "hf_config", None), "architectures", None) or ()
+    return any(name in ("Qwen3DSparkModel", "Qwen3OmniDSparkModel") for name in architectures)
+
+
 def shared_expert_tp_enable() -> bool:
     return get_ascend_config().finegrained_tp_config.shared_expert_tensor_parallel_size > 1
 
@@ -1482,6 +1492,9 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
     ascend_config = get_ascend_config()
+    if is_draft_model and dspark_mlp_tp_enable(vllm_config):
+        # The draft now has AG/RS collectives even though its backbone is dense.
+        return False
     # 1. When mc2_comm_alg == "hierarchy", dispatch/combine op don't support dynamic bs;
     # 2. When use mega_moe, op don't support dynamic global_bs;
     # we need to do allreduce and pad token across dp every step.

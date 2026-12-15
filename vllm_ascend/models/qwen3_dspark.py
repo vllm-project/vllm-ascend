@@ -3,11 +3,15 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 
 from vllm_ascend.models.quarot_utils import align_draft_weights
+from vllm_ascend.ops.linear_op import dspark_mlp_tp_context
 
 
 class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Draft layer IDs follow the target's layers. Do not classify these
+        # dense MLPs using the target's MoE layer-index rules.
+        with dspark_mlp_tp_context():
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
 
         config = self.config
         self.enable_confidence_head = bool(getattr(config, "enable_confidence_head", False))

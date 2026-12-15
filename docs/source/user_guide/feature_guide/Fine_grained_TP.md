@@ -63,6 +63,33 @@ The restriction comes from the sharding axis: fine-grained TP shards weights acr
 
 Within a qualifying MoE model, `mlp_tensor_parallel_size` shards the dense MLP layers — for example, the first three dense layers of DeepSeek-R1; the routed experts of the MoE layers are sharded by expert parallelism instead, and shared experts stay replicated.
 
+#### Qwen3-based DSpark Draft MLP
+
+For `Qwen3DSparkModel` and `Qwen3OmniDSparkModel` drafts, including GQA drafts
+used with Kimi K3.1, the dense draft MLP follows the existing
+`oproj_tensor_parallel_size` setting. For example, setting it to `16` shards
+both draft attention output projections and draft MLPs over the same 16-rank
+DP-axis group. No separate draft MLP option is required. Setting it to `0` or
+`1` disables both draft projection layouts; `mlp_tensor_parallel_size` still
+controls the target model's dense MLP independently.
+
+Each draft MLP gathers the group’s token rows, applies its gate/up intermediate
+channel shards and down-projection shard, then reduce-scatters results back to
+the original request owners. Gate and up weights are sharded separately before
+SwiGLU. Draft layer IDs are not classified using the target's MoE layer rules.
+
+The existing [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp)
+apply. The intermediate size must be divisible by the configured TP size.
+Draft DP metadata and query-pass decisions remain synchronized, including
+idle owners and local `K=0`, so all peers join the same collectives. This
+support applies to the Qwen3-based dense DSpark adapter, not to routed or
+shared-expert projections in other draft architectures.
+
+Weight memory per device decreases with the configured size, but latency does
+not scale by that factor: gathering other owners' token rows preserves the
+per-rank GEMM FLOP count and adds communication. Measure end-to-end latency
+and acceptance under the same workload when evaluating the change.
+
 #### Preconditions for o_proj / MLP TP
 
 `oproj_tensor_parallel_size > 1` and `mlp_tensor_parallel_size > 1` are validated at startup and require all of the following (invalid configurations fail at config load with an explicit error):
