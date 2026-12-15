@@ -175,7 +175,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 continue
             kv_prefetch_count += 1
             max_cache_hit_length = None
-            if not vllm_version_is("0.34.0") and self.prefill_chunk_alignment > 1:
+            if not vllm_version_is("0.35.0") and self.prefill_chunk_alignment > 1:
                 max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
 
             (
@@ -575,7 +575,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         publication_inputs=publication_inputs,
                     )
 
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
             else:
                 num_new_tokens = self._clip_prefill_chunk_end(request, request.num_computed_tokens, num_new_tokens)
@@ -826,7 +826,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = None
-                    if not vllm_version_is("0.34.0") and self.prefill_chunk_alignment > 1:
+                    if not vllm_version_is("0.35.0") and self.prefill_chunk_alignment > 1:
                         # A one-token tail would run on the decode kernel.
                         max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
                     hit_diverged = False
@@ -1042,7 +1042,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                                 publication_inputs=publication_inputs,
                             )
 
-                    if vllm_version_is("0.34.0"):
+                    if vllm_version_is("0.35.0"):
                         num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
                     else:
                         num_new_tokens = self._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
@@ -1089,7 +1089,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
                 skip_zeroing_group_ids: tuple[int, ...] = ()
                 if load_kv_async and self.connector is not None:
-                    if vllm_version_is("0.34.0"):
+                    if vllm_version_is("0.35.0"):
                         skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids(request)
                     else:
                         skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
