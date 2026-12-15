@@ -1616,6 +1616,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             kv.reshape(-1, kv.shape[-1]),
             slot_mapping.reshape(-1),
             quant_mode="fp8",
+            round_scale=False,
         )
         return kv, None
 
