@@ -56,9 +56,7 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
-if(SOC_VERSION MATCHES "ascend950")
-    message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
-else()
+if(VLLM_ASCEND_CUSTOM_OP)
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
@@ -195,11 +193,15 @@ else()
 endif()
 
 if(SOC_VERSION MATCHES "ascend310p.*")
-    target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
+    target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P)
 endif()
 
-if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
-    target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
+if(TARGET vllm_ascend_kernels)
+    if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+        target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
+    else()
+        target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_ATB_AND_DIRECT_KERNELS)
+    endif()
 endif()
 
 if(TARGET vllm_ascend_kernels AND RUN_MODE STREQUAL "npu")
@@ -230,7 +232,7 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend950")
+if(NOT TARGET vllm_ascend_kernels)
   target_link_libraries(
     vllm_ascend_C
     PUBLIC
@@ -285,7 +287,7 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
-if(SOC_VERSION MATCHES "ascend950")
+if(NOT TARGET vllm_ascend_kernels)
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
