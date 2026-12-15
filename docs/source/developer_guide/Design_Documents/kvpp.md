@@ -1,5 +1,7 @@
 # KVPP Design
 
+This document describes the KVPP design: how persistent KV caches are distributed by layer within each TP×PCP group and broadcast on demand, covering layer ownership, physical layout and memory budget, full-layer broadcast and prefetch, supported models and constraints, and launch-argument usage.
+
 ## 1. Background
 
 MLA/SFA models can replicate historical KV caches across tensor parallelism (TP) and prefill context parallel (PCP) ranks, limiting capacity for long contexts and concurrent requests. KVPP distributes persistent caches by layer within each TP×PCP group and broadcasts a layer's cache when computation needs it.
@@ -28,7 +30,7 @@ Each rank allocates persistent storage for its owned layers and reuses two scrat
 
 ### 2.2 Physical Layout and Memory Budget
 
-Components within a bundle are contiguous, and each component contains all logical blocks for that layer. Layers do not need one globally contiguous allocation; only each broadcast bundle must be contiguous. The layout follows the actual cache specifications, including main KV, indexer data, and scales.
+Components within a bundle are contiguous, and each component contains all logical blocks for that layer. Layers do not need one globally contiguous allocation; only each broadcast bundle must be contiguous. The layout follows the actual cache specifications, including main KV, indexer KV, and quantization components.
 
 The physical budget on each rank is:
 

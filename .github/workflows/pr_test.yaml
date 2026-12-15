@@ -144,6 +144,10 @@ jobs:
       # release branch.
       cpu_ut_versions: ${{ steps.vllm.outputs.cpu_ut_versions }}
       src: ${{ steps.filter.outputs.src }}
+      # src minus tests/ut/**: decides whether the PR needs E2E (a
+      # run-enabling label) before it can merge. UT-only PRs merge on the
+      # unlabeled path once pre-commit, the recommendation, and cpu-ut pass.
+      non_ut_src: ${{ steps.filter.outputs.non_ut_src }}
       ci_pipeline_logic: ${{ steps.filter.outputs.ci_pipeline_logic }}
       ci_pipeline_config: ${{ steps.filter.outputs.ci_pipeline_config }}
       # Paths the coverage recommender does not map onto CPU UT, plus csrc/.
@@ -290,6 +294,9 @@ jobs:
               - 'tests/e2e/*.py'
               - 'tests/e2e/*.sh'
               - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests).
+              - '!tools/tests/**'
               - 'CMakeLists.txt'
               # Requires a run-enabling label, but stays out of ci_pipeline so
               # ready-precise is not escalated to the full suite.
@@ -307,6 +314,31 @@ jobs:
               # PRs keep the recommendation.
               # test_selector.py is listed under src instead: a label is
               # required, and ready-precise keeps the precise path.
+            # src without tests/ut/**: this is the single source of truth for
+            # "does this PR need E2E before merge". A PR whose only src paths
+            # are unit tests still runs its changed UT files through the
+            # unlabeled recommendation + cpu-ut, but never needs a
+            # run-enabling label, because it cannot affect NPU behavior.
+            non_ut_src:
+              - 'vllm_ascend/**'
+              - 'setup.py'
+              - 'csrc/**'
+              - 'packages.txt'
+              - 'requirements.txt'
+              - 'requirements-dev.txt'
+              - 'pyproject.toml'
+              - 'cmake/**'
+              - '!tests/ut/**'
+              - 'CMakeLists.txt'
+              - 'tests/e2e/pull_request/**'
+              - 'tests/e2e/*.py'
+              - 'tests/e2e/*.sh'
+              - 'tools/**'
+              - '!tools/tests/**'
+              - '!**/*.md'
+              - '!vllm_ascend/patch/__init__.py'
+              - '!tools/collect_contributors.py'
+              - '.github/workflows/scripts/test_selector.py'
             # Two tiers: logic forces MODE=all; config avoids it.
             # Pure data files in config are also in WAIVABLE_GITHUB_PATHS
             # (revert_waiver.py) so config-only revert PRs keep skip_ci.
@@ -352,6 +384,9 @@ jobs:
               - '!tests/e2e/pull_request/**/test_*.py'
               - 'examples/**'
               - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests).
+              - '!tools/tests/**'
               - 'Dockerfile*'
               - '.github/workflows/*.yml'
               - '.github/workflows/*.yaml'
@@ -550,6 +585,16 @@ jobs:
           echo "Extracted vllm-ascend/covstub"
           find vllm-ascend/covstub -maxdepth 2 -type d | head -20 || true
 
+      - name: Recommend tests for current PR with plug
+        continue-on-error: true
+        uses: lb-actions/precision-test@v1.1.4
+        with:
+          operator-repo-root: ${{ github.workspace }}
+          repo: vllm_ascend
+          github-pr: ${{ github.repository }}#${{ github.event.pull_request.number }}
+          source-dir: ./vllm-ascend/covstub
+          map-file: test_case_map.json
+
       - name: Recommend tests for current PR
         run: |
           set -euo pipefail
@@ -668,6 +713,9 @@ jobs:
       source: ${{ steps.decide.outputs.mode }}
       has_tests_a5: ${{ steps.scope-a5.outputs.has_tests || steps.noop-a5.outputs.has_tests }}
       test_groups_a5: ${{ steps.scope-a5.outputs.test_groups || steps.noop-a5.outputs.test_groups }}
+      # Failing coverage-config items, one per line with the fix. Lets ci-gate
+      # put them in its failure reason instead of a pointer to the job log.
+      coverage_config_errors: ${{ steps.coverage-config.outputs.coverage_config_errors || '' }}
     steps:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
@@ -707,10 +755,38 @@ jobs:
           git rebase "$BASE_SHA"
           echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
 
+      # Split in two so the failing items reach ci-gate through a job output:
+      # a step's outputs are only reliable when the step itself succeeds.
       - name: Validate test coverage config
+        id: coverage-config
         run: |
           pip install pyyaml
-          python3 .github/workflows/scripts/coverage.py
+          errors_file="${RUNNER_TEMP}/coverage_config_errors.txt"
+          # A PR that moves many test files can fail on hundreds of items.
+          # The gate copies them into one PR comment, so cap what is passed
+          # on; the step log still lists them.
+          max_reported_errors=20
+          # The shell runs with -e, so the exit status is read here rather
+          # than from $?.
+          if ! python3 .github/workflows/scripts/coverage.py --errors-file "${errors_file}"; then
+            {
+              echo "coverage_config_errors<<__COVERAGE_CONFIG_ERRORS__"
+              head -n "${max_reported_errors}" "${errors_file}"
+              hidden=$(( $(wc -l < "${errors_file}") - max_reported_errors ))
+              if [ "${hidden}" -gt 0 ]; then
+                echo "... and ${hidden} more; open the 'Validate test coverage config' step for the full list."
+              fi
+              echo "__COVERAGE_CONFIG_ERRORS__"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+          # Deliberately not failing here; the next step does.
+          exit 0
+
+      - name: Reject invalid test coverage config
+        if: steps.coverage-config.outputs.coverage_config_errors != ''
+        run: |
+          echo "Test coverage config is invalid; see the errors reported by the previous step."
+          exit 1
 
       - name: Decide test selection mode
         id: decide
@@ -821,17 +897,19 @@ jobs:
       - name: Select A5 tests
         id: scope-a5
         # Temporarily keep A5 allocation opt-in while runner capacity is limited.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true'
+        # CI-pipeline-only PRs (e.g. runner-pool migrations) also need the A5
+        # suite to validate the routing they change.
+        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
           pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --curated a5 \
-            --runner-label-override linux-aarch64-a5-4
+            --runner-label-override linux-aarch64-a5-fed-4
 
-      - name: Set no-tests output for A5 when not requested or source paths unchanged
+      - name: Set no-tests output for A5 when not requested or relevant paths unchanged
         id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true' }}
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true') }}
         run: |
           {
             echo "has_tests=false"
@@ -1092,8 +1170,15 @@ jobs:
         # why the native require_code_owner_review is not used).
         if: ${{ needs.pre-commit.result == 'success' }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COVERAGE_ERRORS_OUT: ${{ runner.temp }}/coverage_errors.txt
-        run: python3 .github/workflows/scripts/codeowner_gate.py check-coverage
+        # --pr feeds the files the PR deletes/renames into the staleness
+        # check: the checkout above is the base branch, where those files
+        # still exist, so without it a PR that removes a tracked file passes
+        # CI and only breaks the gate for every later PR after merging.
+        run: |
+          python3 .github/workflows/scripts/codeowner_gate.py check-coverage \
+            --pr "${{ github.event.pull_request.number }}"
 
       - name: CODEOWNERS approval check
         id: codeowners-approvals
@@ -1127,6 +1212,7 @@ jobs:
           HAS_READY_A5_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ready-a5') }}
           SELECTION_SOURCE: ${{ needs.select-tests.outputs.source }}
           MATCHED_MODULES: ${{ needs.select-tests.outputs.matched_modules }}
+          COVERAGE_CONFIG_ERRORS: ${{ needs.select-tests.outputs.coverage_config_errors }}
           # The in-job CODEOWNERS gate steps above; 'skipped' on lint-failed
           # runs or when an earlier step aborted the job.
           CODEOWNERS_COVERAGE_OUTCOME: ${{ steps.codeowners-coverage.outcome }}
@@ -1136,7 +1222,14 @@ jobs:
             ${{ needs.check-revert-waiver.result == 'success' &&
                 needs.check-revert-waiver.outputs.verified_label_event || '' }}
           BASE_CHECKOUT_OUTCOME: ${{ steps.base-checkout.outcome }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The live-label check below passes its verdict through this file so
+          # python's stdout stays free for ::warning:: annotations.
+          NIGHTLY_LABEL_FILE: ${{ runner.temp }}/nightly-failure-label.txt
+          # Set to "true" when the label read failed and the gate failed open,
+          # so the result artifact can carry the bypass to the comment bot.
+          NIGHTLY_LABEL_BYPASS_FILE: ${{ runner.temp }}/nightly-failure-label-bypass.txt
         run: |
           set -euo pipefail
 
@@ -1157,11 +1250,117 @@ jobs:
             echo "::error::${1}"
           }
 
+          # The nightly-failure label is applied/removed AFTER this job first
+          # ran (by the nightly-result bot), and this job is often re-run in
+          # place (refresh_ci_gate.py, /ignore-owner, the nightly-result bot)
+          # with the original event payload. The payload's label snapshot is
+          # therefore stale, so the live labels are queried instead. The read
+          # runs BEFORE the skip_ci waiver exit below - a verified revert
+          # waiver must not bypass a failed /nightly - and everything between
+          # it and the verdict is local string comparison (the API-bound
+          # CODEOWNERS checks are earlier steps of this job; the waiver
+          # branch's revert_waiver.py --confirm is the one API call in
+          # between, and its residual window is reconciled like any other),
+          # so the stale-red window stays the moments between this API call
+          # and the job's completion. That residual window is reconciled by
+          # the comment bot once the run finishes (it re-runs this job when
+          # the nightly block is the only failure left and the label is
+          # gone). Fail open on API errors: a transient outage must not
+          # block every PR, and the next gate run re-reads the label. The
+          # verdict travels through NIGHTLY_LABEL_FILE so python's stdout
+          # stays free for ::warning:: annotations - a bypassed label check
+          # must at least be visible.
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR_NUMBER"]
+          out = os.environ["NIGHTLY_LABEL_FILE"]
+
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/issues/{pr}/labels?per_page=100",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          verdict = "false"
+          bypassed = False
+          for attempt in (1, 2):
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      names = {label["name"] for label in json.load(response)}
+                  verdict = "true" if "nightly-failure" in names else "false"
+                  break
+              except urllib.error.HTTPError as error:
+                  # GitHub reports throttling as 403 or 429. A primary limit
+                  # carries x-ratelimit-remaining: 0 and most secondary
+                  # limits carry Retry-After, but neither header is
+                  # guaranteed on a secondary-limit 403, so every 403/429 is
+                  # retried once: a genuine scope or permission error is
+                  # permanent and fails open after that single extra attempt.
+                  # 5xx are transient. Failing open on a throttle would let a
+                  # set label pass the gate.
+                  if (500 <= error.code < 600 or error.code in (403, 429)) and attempt == 1:
+                      delay = 2
+                      if error.code in (403, 429):
+                          retry_after = (error.headers.get("Retry-After") or "").strip()
+                          # Honor Retry-After when present; a headerless
+                          # 403/429 may be a secondary rate limit, which
+                          # GitHub asks to retry only after at least a
+                          # minute - a 2s poke would burn the one retry.
+                          delay = min(int(retry_after), 60) if retry_after.isdigit() else 60
+                      time.sleep(delay)
+                      continue
+                  print(f"::warning::reading PR labels failed with HTTP {error.code}; assuming no nightly-failure label.")
+                  bypassed = True
+                  break
+              except Exception as error:  # noqa: BLE001 - fail open, keep the gate running
+                  # Timeouts and connection resets are also transient.
+                  if attempt == 1:
+                      time.sleep(2)
+                      continue
+                  print(f"::warning::could not read PR labels ({error}); assuming no nightly-failure label.")
+                  bypassed = True
+                  break
+          with open(out, "w") as handle:
+              handle.write(verdict)
+          # Record the bypass so the comment bot can warn on the PR: the gate
+          # failed open, and only the run log would show it otherwise.
+          with open(os.environ["NIGHTLY_LABEL_BYPASS_FILE"], "w") as handle:
+              handle.write("true" if bypassed else "")
+          PY
+          HAS_NIGHTLY_FAILURE_LABEL="$(cat "${NIGHTLY_LABEL_FILE}")"
+
+          # A triggered /nightly run is a pre-merge validation: once one has
+          # been requested on this PR, a failed (or cancelled / timed out)
+          # non-presmoke run blocks merge until a later one passes. The
+          # nightly-result bot owns the label lifecycle and re-runs this job;
+          # this check only enforces the label that is present right now.
+          # Unconditional: it must fail the gate even when lint or UT already
+          # failed, so the reader sees the nightly block too - and it runs
+          # before the waiver exit, so a skip_ci revert cannot bypass it.
+          if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
+            add "The 'nightly-failure' label is set: a /nightly run triggered on this PR failed (or was cancelled / timed out / failed to start). Fix the failure, then retry with '/nightly <test names>' or '/nightly all' ('/nightly all --a3-560t' for A3-560T; a bare '/nightly' never dispatches). If you pushed a new commit, also comment '/run' (or ask a maintainer to add a CI label): pushing alone does not start E2E, so no ci-gate check exists for the new head. The label is removed automatically, and this gate re-evaluated, once the latest non-presmoke nightly runs succeed; /nightly --presmoke runs neither set nor clear it."
+          fi
+
           if [ -n "$REVERT_VERIFIED_LABEL_EVENT" ]; then
             # A manual re-run uses the original event. Confirm that the
             # waiver still applies before marking this commit as passing.
             if [ "$BASE_CHECKOUT_OUTCOME" = success ] &&
                python3 .github/workflows/scripts/revert_waiver.py --confirm; then
+              # The nightly-failure check above ran before this exit: the
+              # label records a failed /nightly run on this PR, which the
+              # skip_ci waiver does not erase.
+              if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
+                printf '%s\n' "${REASONS[@]}" > "$FAILURE_FILE"
+                echo "=== CI Gate: FAILED (${#REASONS[@]} problem(s)) ==="
+                exit 1
+              fi
               echo "::notice::Skipping repository CI for a revert PR with skip_ci."
               exit 0
             fi
@@ -1177,7 +1376,7 @@ jobs:
           HAS_TESTS_A5="${{ needs.select-tests.outputs.has_tests_a5 == 'true' }}"
           # Path categories from the pre-commit paths-filter, read once so the
           # cpu-ut check and the select-tests skip branch below share them.
-          SRC_FILTER="${{ needs.pre-commit.outputs.src }}"
+          NON_UT_SRC_FILTER="${{ needs.pre-commit.outputs.non_ut_src }}"
           CI_PIPELINE_LOGIC_FILTER="${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
           UT_RELEVANT="${{ needs.pre-commit.outputs.ut_relevant }}"
           HAS_UT="${{ needs.select-tests.outputs.has_ut }}"
@@ -1188,6 +1387,7 @@ jobs:
           echo "has_ut: ${HAS_UT}"
           echo "ut_relevant: ${UT_RELEVANT}"
           echo "src filter: ${{ needs.pre-commit.outputs.src }}"
+          echo "non_ut_src filter: ${{ needs.pre-commit.outputs.non_ut_src }}"
           echo "ci_pipeline_logic filter: ${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
           echo "ci_pipeline_config filter: ${{ needs.pre-commit.outputs.ci_pipeline_config }}"
           echo "vllm target: ${{ needs.pre-commit.outputs.target }} (ref: ${{ needs.pre-commit.outputs.vllm_ref }})"
@@ -1195,6 +1395,7 @@ jobs:
           echo "has_tests: ${HAS_TESTS}"
           echo "has_tests_a5: ${HAS_TESTS_A5}"
           echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL}"
+          echo "nightly-failure label: ${HAS_NIGHTLY_FAILURE_LABEL}"
           if [ "${SELECT_TESTS_RESULT}" = "success" ] && [ -n "${MATCHED_MODULES// /}" ]; then
             echo "matched_modules: ${MATCHED_MODULES}"
           fi
@@ -1231,14 +1432,21 @@ jobs:
           if [ "${PRE_COMMIT_RESULT}" = "success" ]; then
             if [ "${SELECT_TESTS_RESULT}" = "skipped" ]; then
               # select-tests runs for ready-precise, main2main, and unlabeled
-              # PRs. A skip here is ready-a5 alone. Docs-only skips pass;
-              # source changes still need a run-enabling label.
-              if [ "${SRC_FILTER}" != "true" ] && [ "${CI_PIPELINE_LOGIC_FILTER}" != "true" ]; then
-                echo "::notice::No source paths changed; precision tests are not required for this PR."
+              # PRs. A skip here is ready-a5 alone. Docs-only and UT-only PRs
+              # pass; non-UT source changes still need a run-enabling label.
+              if [ "${NON_UT_SRC_FILTER}" != "true" ] && [ "${CI_PIPELINE_LOGIC_FILTER}" != "true" ]; then
+                echo "::notice::No non-UT source paths changed; precision tests are not required for this PR."
               else
-                add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
+                add "This PR touches source code (non_ut_src=${NON_UT_SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
               fi
             elif [ "${SELECT_TESTS_RESULT}" != "success" ]; then
+              # Passed through an environment variable, not interpolated into
+              # the script: the lines contain file names from the PR diff.
+              while IFS= read -r coverage_error; do
+                if [ -n "${coverage_error}" ]; then
+                  add "${coverage_error}"
+                fi
+              done <<< "${COVERAGE_CONFIG_ERRORS}"
               add "select-tests failed. Open the failed 'select-tests' job above to see which step failed (checkout/rebase, coverage config validation, or test selection)."
             fi
 
@@ -1258,11 +1466,13 @@ jobs:
 
               # Unlabeled runs already executed the recommendation and CPU UT.
               # E2E is skipped on purpose. Do not exit here: the reasons above
-              # still aggregate. Source and CI-pipeline changes still cannot
-              # merge until a label actually runs E2E.
+              # still aggregate. Non-UT source and CI-pipeline changes still
+              # cannot merge until a label actually runs E2E. UT-only PRs pass
+              # here: they cannot change NPU behavior, so the changed UT files
+              # running in cpu-ut is enough.
               if [ "${HAS_MAIN2MAIN_LABEL}" != "true" ] && [ "${HAS_READY_LABEL}" != "true" ]; then
-                if [ "${SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_LOGIC_FILTER}" = "true" ]; then
-                  add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
+                if [ "${NON_UT_SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_LOGIC_FILTER}" = "true" ]; then
+                  add "This PR touches source code (non_ut_src=${NON_UT_SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
                 else
                   echo "::notice::No run-enabling label; recommended tests and CPU UT ran, E2E was not executed."
                 fi
@@ -1347,11 +1557,21 @@ jobs:
                   reason = f.read().strip()
           except OSError:
               reason = ""
+          # The live-label check may have failed open; carry that fact to the
+          # comment bot so the bypass is visible on the PR, not only in the log.
+          bypass_file = os.path.join(
+              os.environ["RUNNER_TEMP"], "nightly-failure-label-bypass.txt")
+          try:
+              with open(bypass_file) as f:
+                  label_check_failed = f.read().strip() == "true"
+          except OSError:
+              label_check_failed = False
           result = {
               "conclusion": os.environ["CHECK_OUTCOME"],
               "reason": reason,
               "pr": int(os.environ["PR_NUMBER"]),
               "head_sha": os.environ["HEAD_SHA"],
+              "nightly_label_check_failed": label_check_failed,
           }
           with open(os.path.join(result_dir, "ci-gate-result.json"), "w") as f:
               json.dump(result, f)

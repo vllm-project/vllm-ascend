@@ -1,6 +1,6 @@
 # TileLang JIT warmup on Ascend
 
-This guide describes how to register and precompile TileLang kernels during vLLM Ascend startup on 950PR&950DT Products. Use it with the upstream [JIT Kernel Warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and [Contributing TileLang operators](../contribution/contributing_tilelang_operators.md).
+This guide describes how to register and precompile TileLang kernels during vLLM Ascend startup on 950PR&950DT Products. Use this guide with the upstream [JIT Kernel Warmup guide](https://docs.vllm.ai/en/latest/contributing/jit_kernel_warmup/) and [Contributing TileLang operators](../contribution/contributing_tilelang_operators.md).
 
 ## Integration mechanism
 

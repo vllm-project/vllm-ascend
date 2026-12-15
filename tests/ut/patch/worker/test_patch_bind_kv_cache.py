@@ -72,7 +72,10 @@ def test_bind_kv_cache_accepts_materialized_mamba_states(
 
 
 def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> None:
-    vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     unpacking_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn", object())
     recorded: list[object] = []
     monkeypatch.setattr(unpacking_layer, "bind_kv_cache", recorded.append)

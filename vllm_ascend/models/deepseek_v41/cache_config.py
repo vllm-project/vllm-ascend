@@ -6,7 +6,8 @@ from dataclasses import replace
 from itertools import chain, zip_longest
 
 import torch
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
@@ -41,6 +42,8 @@ STATE_RING_ROWS = 32
 MLA_HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 INDEX_FOLD_ROWS = 8
+FLASHMLA_SWA_BYTES = 528
+FLASHMLA_LONG_BYTES = 288
 
 
 def uses_a5_packed_cache() -> bool:
@@ -48,7 +51,25 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
+def validate_topology(parallel: ParallelConfig) -> None:
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("V4.1 producer DCP requires PP=1.")
+
+
+def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:
+    """V4.1 relies on the platform's whole-block check after block-size resolution."""
+
+
+def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
+    if not uses_a5_packed_cache():
+        raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
+    if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+        raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
+
+
+def make_swa_cache_spec(
+    *, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False, use_flashmla=False
+):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -56,6 +77,9 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
         head_size += (head_size // 32) * torch.bfloat16.itemsize
         dtype = torch.uint8
         cache_dtype = "a5_mxfp8_bf16_scale"
+        if use_flashmla:
+            head_size = FLASHMLA_SWA_BYTES
+            cache_dtype = "dsv41_flashmla_swa_fp8_e8m0"
     return AscendSlidingWindowMLASpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -69,7 +93,7 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_flashmla=False):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -77,6 +101,9 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
         head_size = head_size // 2 + (head_size // 16) * torch.bfloat16.itemsize
         dtype = torch.uint8
         scale_dtype = torch.bfloat16
+        if use_flashmla:
+            head_size = FLASHMLA_LONG_BYTES
+            scale_dtype = torch.uint8
     else:
         dtype = torch.bfloat16
         scale_dtype = torch.int8

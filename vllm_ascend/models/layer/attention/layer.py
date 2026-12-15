@@ -98,6 +98,8 @@ class DSAAttention(nn.Module, AttentionLayerBase):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        register_attention: bool = True,
         **extra_impl_args,
     ):
         super().__init__()
@@ -181,10 +183,11 @@ class DSAAttention(nn.Module, AttentionLayerBase):
 
         self.use_direct_call = not current_platform.opaque_attention_op()
 
-        compilation_config = get_current_vllm_config().compilation_config
-        if prefix in compilation_config.static_forward_context:
-            raise ValueError(f"Duplicate layer name: {prefix}")
-        compilation_config.static_forward_context[prefix] = self
+        if register_attention:
+            context = get_current_vllm_config().compilation_config.static_forward_context
+            if prefix in context:
+                raise ValueError(f"Duplicate layer name: {prefix}")
+            context[prefix] = self
 
         self.kv_cache = [
             torch.tensor([]) for _ in range(get_current_vllm_config().parallel_config.pipeline_parallel_size)

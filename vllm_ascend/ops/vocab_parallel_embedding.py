@@ -594,6 +594,11 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        projection_hook = getattr(lm_head, "projection_hook", None)
+        if projection_hook is not None and lm_head.tp_size == 1 and embedding_bias is None:
+            logits = projection_hook(lm_head, hidden_states, self.head_dtype)
+            if logits is not None:
+                return logits
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(
