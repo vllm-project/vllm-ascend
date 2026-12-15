@@ -7,7 +7,7 @@ Read linked documentation when it applies to the current task, using the relevan
 **Before opening a PR — do these in order, they are not optional:**
 
 1. `bash format.sh ci`
-2. If the PR adds a test file, register it as described under [Testing](#testing) (`estimated_times.yaml`, plus `test_config.yaml` for A5)
+2. If the PR adds a test file, register it as described under [Testing](#testing) (`e2e_runners.yaml` and `estimated_times.yaml`; `curated_tests.a5` in `test_config.yaml` only for the curated A5 suite)
 3. Decide on a release note by writing the user sentence in [Release Notes](#release-notes). No user sentence means no fragment.
 4. Fill in the [PR template](.github/PULL_REQUEST_TEMPLATE.md), including the explicit release note decision
 5. Title the PR with a change-type tag from the accepted list in [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
@@ -98,10 +98,9 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](doc
 
 **Adding a test file — update the CI metadata in the same PR:**
 
+- Every new file under `tests/e2e/pull_request/` needs a routing entry in [`.github/workflows/scripts/e2e_runners.yaml`](.github/workflows/scripts/e2e_runners.yaml), mapping the file path to a logical partition (`a2-1`, `a3-2`, `a3-4`, `a5-4`, `310p-1`, `310p-2`, `310p-4`). The test tree mirrors the `vllm_ascend/` source layout, so the runner (chip type + card count) is declared here, not derived from the path. Without the entry, the `select-tests` job fails.
 - Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](.github/workflows/scripts/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
-- A test that only runs on A5 (Ascend 950) needs two entries in [`.github/workflows/scripts/test_config.yaml`](.github/workflows/scripts/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
-    - a `runner_mapping` rule for the file with `default: a5-4`, with a comment stating why it needs A5. Without it the test is scheduled on the wrong hardware.
-    - the file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
+- A test that only runs on A5 (Ascend 950) declares `a5-4` in the manifest. To also include it in the curated A5 suite, append its file path to `curated_tests.a5` in [`.github/workflows/scripts/test_config.yaml`](.github/workflows/scripts/test_config.yaml).
 - A new file under `tests/ut/` needs no entry anywhere.
 - Leave the entries of other test files alone; the daily workflow owns their measured values.
 

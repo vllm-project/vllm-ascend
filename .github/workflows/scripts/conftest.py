@@ -16,15 +16,12 @@
 #
 """Pytest configuration for ``scripts/`` unit tests.
 
-The ``select_tests`` module stores ``runner_mapping`` in a module-level
-global that is normally populated by ``main()`` from the routing config.
-Tests that exercise the routing internals directly need this global
-to be set. The :func:`_load_runner_mapping` autouse fixture loads the real
-``test_config.yaml`` once before each test, so internal-function tests work
-in isolation.
-
-End-to-end tests that call ``main()`` with their own config still need to
-include ``runner_mapping`` in that config (see ``_write_config``).
+The ``select_tests`` module stores the per-file runner manifest in a
+module-level global that is normally populated by ``main()`` from
+``e2e_runners.yaml``. Tests that exercise the routing internals directly
+need this global to be set. The :func:`_load_e2e_runners` autouse fixture
+loads the real manifest once before each test, so internal-function tests
+work in isolation.
 """
 
 from __future__ import annotations
@@ -35,7 +32,6 @@ from pathlib import Path
 
 import pytest
 import regex as re
-import yaml
 
 _SCRIPT_DIR = Path(__file__).parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -46,15 +42,12 @@ select_tests = importlib.import_module("select_tests")
 
 
 @pytest.fixture(autouse=True)
-def _load_runner_mapping():
-    """Pre-populate ``select_tests._RUNNER_MAPPING`` from the real config.
+def _load_e2e_runners():
+    """Pre-populate ``select_tests._E2E_RUNNERS`` from the real manifest.
 
-    Tests that call internal routing functions (``_route_ut_dir``,
-    ``_scan_ut_test_dir``, etc.) depend on this global. Loading it from the
-    real ``test_config.yaml`` mirrors the production behavior of ``main()``.
+    Tests that call internal routing functions (``_resolve_partition``,
+    ``_scan_e2e_test_dir``, etc.) depend on this global. Loading it from the
+    real ``e2e_runners.yaml`` mirrors the production behavior of ``main()``.
     """
-    config_path = _SCRIPT_DIR / "test_config.yaml"
-    if config_path.exists():
-        meta = yaml.safe_load(config_path.read_text()) or {}
-        select_tests._load_runner_mapping(meta)
+    select_tests._load_e2e_runners(_SCRIPT_DIR / "e2e_runners.yaml")
     yield

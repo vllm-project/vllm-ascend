@@ -64,7 +64,7 @@
 
 ```bash
 pytest -q tests/ut/models/minimax_m3
-pytest -q tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py
+pytest -q tests/e2e/pull_request/attention/test_minimax_qknorm_rope_cache.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py
 ```
 
@@ -90,7 +90,7 @@ remain compile-time parameters intentionally. Kernel reuse does not imply that
 ACLGraph capture buckets or captured scalar arguments change automatically.
 
 ```bash
-pytest -sv tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py \
+pytest -sv tests/e2e/pull_request/attention/test_minimax_qknorm_rope_cache.py \
   -k 'compiled_variant or layout_variants'
 pytest -sv tests/e2e/nightly/single_node/ops/test_minimax_qknorm_rope_cache_performance.py \
   -o junit_family=legacy --junitxml=/tmp/minimax-qk-performance.xml

@@ -132,7 +132,7 @@ sees none.  ``ASCEND_ENABLE_USE_FABRIC_MEM`` must stay unset (see
 :func:`_leg`).  The tier-3 SSD root must be a writable filesystem with real
 free space; the test skips with the measured value when it is not.
 
-Run: ``pytest tests/e2e/pull_request/eight_card/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py``
+Run: ``pytest tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py``
 """
 
 import functools
@@ -157,6 +157,14 @@ from vllm.utils.network_utils import get_open_port
 from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
+
+# Collective/HIXL NIC steering shared with the Qwen3.8 A2 pool cases: the
+# 2026-12-02 nightly run 46829145690 failed both tiers on a runner whose RoCE
+# environment HIXL's auto-detection could not use (BuildRoceEndpoint failed on
+# phy_device_id 1/2/3/6/7 -> Initialize mooncake failed), so this case binds
+# HCCL_IF_IP and the *_SOCKET_IFNAME trio to the probed business-plane NIC the
+# same way before any engine process is spawned.
+from tests.e2e.pull_request.distributed.kv_transfer.kv_pool.kv_pool_helpers import _apply_collective_if_env
 from tests.e2e.pull_request.kv_pool_watch import (
     AB_ARTIFACT,
     POOL_SECRET,
@@ -168,14 +176,6 @@ from tests.e2e.pull_request.kv_pool_watch import (
     extract_pool_answer,
     snapshot_metrics,
 )
-
-# Collective/HIXL NIC steering shared with the Qwen3.8 A2 pool cases: the
-# 2026-12-02 nightly run 46829145690 failed both tiers on a runner whose RoCE
-# environment HIXL's auto-detection could not use (BuildRoceEndpoint failed on
-# phy_device_id 1/2/3/6/7 -> Initialize mooncake failed), so this case binds
-# HCCL_IF_IP and the *_SOCKET_IFNAME trio to the probed business-plane NIC the
-# same way before any engine process is spawned.
-from tests.e2e.pull_request.one_card.kv_pool.kv_pool_helpers import _apply_collective_if_env
 
 # Perf sampling and the between-legs gap live with the case, not in
 # kv_pool_watch: the shared helper stays in sync with the upstream file.
