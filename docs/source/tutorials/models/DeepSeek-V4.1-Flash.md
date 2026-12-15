@@ -3448,20 +3448,9 @@ from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. Th
 MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
 With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
 
-For disaggregated serving, set the same backend option on the Prefill worker
-to enable MQA and DeepSelect for eager, causal, pure Prefill batches. The
-C2 indexer gathers compressed keys and scales into contiguous request
-segments for long Prefill batches. This path needs at least 4,096 query
-rows, at least 512 rows per request on average, and at most 128 MiB for
-the padded keys and scales. Contiguous gathers use the Ascend FlashMLA
-wheel's TileLang KV loader and require 32-byte aligned pages. The indexer
-uses paged MQA when the loader is unavailable or these conditions are unmet.
-C1 and Decode keep their paged kernels.
-Eager Prefill scores up to 4,096 query rows per launch with a 1 GiB BF16
-logits budget. Sparse C1 consumers size their chunks by candidate width and
-can reuse a single schedule even when the dense producer splits the batch.
-Each query keeps its request's page table and its own
-causal bound. Batches containing both Prefill and Decode requests use QLI/QSLI.
+For disaggregated serving, set this option on the Prefill worker to enable
+MQA and DeepSelect for eager, causal Prefill-only batches. C2 can use
+non-paged MQA for long batches. Mixed Prefill/Decode batches use QLI/QSLI.
 
 vLLM Ascend includes the C1 candidate-block kernels from
 [DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).
