@@ -131,32 +131,6 @@ def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
     return processed_weight.to(ori_dtype)
 
 
-_QWEN35_DFLASH_FC_SHAPE = (4096, 5 * 4096)
-
-
-@torch.no_grad()
-def align_qwen35_dflash_fc(model: nn.Module, vllm_config) -> None:
-    """Align the five auxiliary streams of the standalone Qwen3.5 DFlash draft."""
-    projection = getattr(model.model, "fc", None)
-    if projection is None or getattr(projection, "_quarot_aligned", False):
-        return
-    weight = getattr(projection, "weight", None)
-    if weight is None or tuple(weight.shape) != _QWEN35_DFLASH_FC_SHAPE:
-        return
-    if not (getattr(model, "has_own_embed_tokens", False) and getattr(model, "has_own_lm_head", False)):
-        return
-    rotation_path = get_rotation_path(vllm_config)
-    if rotation_path is None:
-        return
-    rotation = get_rotation_matrix(rotation_path).cpu()
-    if rotation.shape != (weight.shape[0], weight.shape[0]) or not weight.is_floating_point():
-        raise ValueError("Expected a 4096-wide QuaRot matrix and floating-point DFlash FC")
-    # x_rot = x @ R. Fold R into each W_i so x_rot @ (W_i @ R).T = x @ W_i.T.
-    # Never replace this draft's trained embedding, reduced LM head, or token map.
-    weight.copy_(process_weight(weight.cpu(), rotation).to(weight.device))
-    projection._quarot_aligned = True
-
-
 @torch.no_grad()
 def align_draft_weights(model, projection, vllm_config):
     """Align draft inputs with the rotated target without modifying shared weights."""

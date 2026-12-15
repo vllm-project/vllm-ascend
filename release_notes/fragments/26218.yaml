@@ -1,4 +1,4 @@
 pr: 26218
 entries:
   - category: bugfix
-    text: Qwen3.5-397B with a QuaRot target and a standalone DFlash draft now aligns all five target hidden-state inputs while keeping the draft's trained embedding, output head and token mapping. No configuration change is needed.
+    text: Standalone Qwen DFlash drafts using a QuaRot target now align their auxiliary hidden-state inputs while retaining their trained embeddings, output heads and token mappings. No configuration change is needed.
