@@ -1897,14 +1897,24 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
 
         num_decode_tokens = 0
-        if is_pcp_sharded or self.use_dcp:
-            # PCP's gather and native DCP's fused store need the decode boundary.
+        from vllm_ascend.attention.ordered_indexer import is_ordered_indexer_enabled
+
+        ordered_indexer_enabled = is_ordered_indexer_enabled()
+        if is_pcp_sharded or self.use_dcp or ordered_indexer_enabled:
+            # PCP's gather, native DCP's fused store, and ordered A5 decode
+            # all need the decode/prefill token boundary.
+            kv_transfer_cfg = getattr(self.vllm_config, "kv_transfer_config", None)
+            is_pd_decode_consumer = (
+                kv_transfer_cfg is not None
+                and getattr(kv_transfer_cfg, "is_kv_consumer", False)
+                and not getattr(kv_transfer_cfg, "is_kv_producer", False)
+            )
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=(
-                    (self.use_dcp or self.use_sharded_dcp)
-                    and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
+                    ((self.use_dcp or self.use_sharded_dcp) and is_pd_decode_recompute_scheduler_enabled(self.vllm_config))
+                    or (ordered_indexer_enabled and is_pd_decode_consumer)
                 ),
             )
 

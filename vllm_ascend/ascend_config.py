@@ -1020,10 +1020,10 @@ class AscendConfig:
             # Some ModelSlim checkpoints describe only the INT8 projection,
             # not indexer.quant_type. Treat it as C8 only when explicitly
             # requested; W8A8 projection alone does not imply a C8 cache.
-            ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
+            ("INT8_DYNAMIC", "W8A8_MXFP8", "FP8_DYNAMIC", "W8A8_DYNAMIC")
             if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
             and vllm_config.attention_config.indexer_kv_dtype == "int8"
-            else ("INT8_DYNAMIC", "W8A8_MXFP8"),
+            else ("INT8_DYNAMIC", "W8A8_MXFP8", "FP8_DYNAMIC"),
         )
         (
             self._sparse_li_c4_layer_ids,
@@ -1154,9 +1154,21 @@ class AscendConfig:
             )
 
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
-        if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
+        if not self.sparse_kv_offload_config.enabled:
+            return
+        if is_hif8_c8_kv_quant:
             raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse KV offload does not support HIF8 C8 SFA main-cache quantization. "
+                "Sparse LI C8 is supported because the indexer cache remains device-resident."
+            )
+        if self.uses_packed_sfa_main_cache and not (
+            self.sparse_kv_offload_config.use_echo_decode
+            and self.sparse_kv_offload_config.use_direct_decode_slots
+            and getattr(self.sparse_kv_offload_config, "use_fp8_kv_cache", True)
+        ):
+            raise NotImplementedError(
+                "Sparse KV offload only supports packed SFA main-cache quantization (C8 FP8) "
+                "with use_echo_decode=True and use_direct_decode_slots=True. "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
 
@@ -1888,11 +1900,26 @@ class SparseKVOffloadConfig:
     store_port_base: int = 8500
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
+    # Atlas A5 Echo decode backend with two-stage o_proj + fused_qkv_a_proj prefetch.
+    use_echo_decode: bool = False
+    a5_host_pool_scope: Literal["rank_local", "tp_shared"] = "rank_local"
+    a5_host_pool_pages: Literal["giant", "ordinary"] = "giant"
+    # Mixed-precision ordered indexer (QLI V2 ordered + BF16 ordered/S2) with
+    # bit-30 CUTOFF_BIT native-SFA-order preservation.
+    use_ordered_indexer: bool = True
+    use_bf16_ordered_s2: bool = True
+    use_direct_decode_slots: bool = True
+    use_fp8_kv_cache: bool = True
+    echo_prefetch_mode: Literal["split_oproj_prolog", "overlap", "serial"] = "split_oproj_prolog"
+    oproj_split_pct: int = 60
+    oproj_prefetch_aivs: int = 32
+    prolog_prefetch_aivs: int = 32
+    wait_oproj_prefetch_after_matmul: bool = False
 
     @property
     def use_fused_copy_sfa(self) -> bool:
-        """Use fused LIM + Copy-SFA unless the overlap operator is selected."""
-        return self.enabled and not self.use_fused_overlap
+        """Use fused LIM + Copy-SFA unless overlap or Echo decode is selected."""
+        return self.enabled and not self.use_fused_overlap and not self.use_echo_decode
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1902,6 +1929,16 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
         if not 1 <= self.store_port_base <= 65535:
             raise ValueError("sparse_kv_offload_config.store_port_base must be a valid TCP port")
+        if self.use_echo_decode and self.use_fused_overlap:
+            raise ValueError(
+                "sparse_kv_offload_config.use_echo_decode and use_fused_overlap are mutually exclusive"
+            )
+        if not 0 <= self.oproj_split_pct <= 100:
+            raise ValueError("sparse_kv_offload_config.oproj_split_pct must be in [0, 100]")
+        if not 1 <= self.oproj_prefetch_aivs <= 64:
+            raise ValueError("sparse_kv_offload_config.oproj_prefetch_aivs must be in [1, 64]")
+        if not 1 <= self.prolog_prefetch_aivs <= 64:
+            raise ValueError("sparse_kv_offload_config.prolog_prefetch_aivs must be in [1, 64]")
         return self
 
     @classmethod
@@ -1922,8 +1959,10 @@ class SparseKVOffloadConfig:
         if not self.enabled:
             return
 
-        if is_950():
+        if is_950() and not self.use_echo_decode:
             raise ValueError("Sparse KV offload is not supported on 950PR&950DT Products")
+        if self.use_echo_decode and not is_950():
+            raise ValueError("sparse_kv_offload_config.use_echo_decode is only supported on 950PR&950DT Products")
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None and kv_transfer_config.has_connector("PreemptOffloadConnector"):
@@ -1958,6 +1997,18 @@ class SparseKVOffloadConfig:
                 "sparse_kv_offload_config.topk_buffer_size must be >= topk, "
                 f"got topk_buffer_size={self.topk_buffer_size}, topk={self.topk}"
             )
+        if self.use_echo_decode:
+            if getattr(parallel_config, "tensor_parallel_size", 1) != 1:
+                raise ValueError("sparse_kv_offload_config.use_echo_decode requires tensor_parallel_size=1")
+            if self.topk != 2048:
+                raise ValueError(
+                    f"sparse_kv_offload_config.use_echo_decode requires index_topk=2048, got {self.topk}"
+                )
+            max_model_len = getattr(vllm_config.model_config, "max_model_len", None)
+            if self.use_ordered_indexer and max_model_len is not None and max_model_len >= (1 << 30):
+                raise ValueError(
+                    "sparse_kv_offload_config.use_ordered_indexer requires max_model_len < 2^30"
+                )
 
 
 _ASCEND_CONFIG: AscendConfig | None = None

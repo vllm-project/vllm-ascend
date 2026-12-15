@@ -558,6 +558,24 @@ if __name__ == "__main__":
 
 
 class TestHostKVRegistration(unittest.TestCase):
+    def test_echo_registers_mtp_after_targets_when_cache_groups_interleave_layers(self):
+        manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
+        manager.use_echo_decode = True
+        manager.num_target_layers = 4
+        manager.tp_rank = 0
+        names = [f"model.layers.{i}.self_attn.attn" for i in range(5)]
+        spec = SimpleNamespace(store_on_host=True)
+        groups = [
+            SimpleNamespace(layer_names=[names[0], names[4]], kv_cache_spec=spec),
+            SimpleNamespace(layer_names=names[1:4], kv_cache_spec=spec),
+        ]
+        manager.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+        manager._register_offload_layers({name: None for group in groups for name in group.layer_names})
+
+        self.assertEqual(manager.offload_layer_names, names)
+        self.assertEqual(manager.mtp_layer_id, manager._get_offload_layer_id(names[4]))
+        self.assertEqual(manager._get_offload_layer_id(names[3]), 3)
+
     def test_topk_cache_components_exclude_only_registered_scratch_views(self):
         manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
         manager.offload_layer_names = ["target", "draft"]

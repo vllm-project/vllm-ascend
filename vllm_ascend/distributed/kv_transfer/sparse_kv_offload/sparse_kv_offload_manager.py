@@ -1,4 +1,5 @@
 import contextlib
+import os
 import typing
 from dataclasses import dataclass
 
@@ -19,6 +20,7 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.logger import logger
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
@@ -128,7 +130,21 @@ def allocate_kv_offload_topk_buffer_pair(
         vllm_config.scheduler_config.max_num_batched_tokens,
         vllm_config.scheduler_config.max_num_seqs * decode_width,
     )
-    if sparse_kv_offload_config.use_fused_copy_sfa:
+    use_direct_slots = False
+    if getattr(sparse_kv_offload_config, "use_echo_decode", False):
+        max_num_topk_rows = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.scheduler_config.max_num_seqs,
+        )
+        env_direct = os.environ.get("KV_DIRECT_DECODE_SLOTS")
+        use_direct_slots = (
+            env_direct == "1"
+            if env_direct is not None
+            else bool(getattr(sparse_kv_offload_config, "use_direct_decode_slots", True))
+        )
+        if use_direct_slots:
+            topk_buffer_size += vllm_config.cache_config.block_size
+    elif sparse_kv_offload_config.use_fused_copy_sfa:
         # The backend imports this manager; defer its layout constant import.
         from vllm_ascend.attention.sfa_kv_offload import COPY_SFA_TAIL_BLOCKS
 
@@ -139,19 +155,24 @@ def allocate_kv_offload_topk_buffer_pair(
         request_rows = 2 * copy_sfa_pool_capacity(vllm_config.scheduler_config.max_num_seqs)
         max_num_topk_rows = request_rows
         topk_buffer_size += COPY_SFA_TAIL_BLOCKS * vllm_config.cache_config.block_size
-    topk_buffer_k_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * k_dim * torch.bfloat16.itemsize
-    topk_buffer_v_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * v_dim * torch.bfloat16.itemsize
+    resident_rows = max_num_topk_rows * topk_buffer_size
+    bank_rows = 0
+    if use_direct_slots:
+        page = vllm_config.cache_config.block_size
+        bank_rows = ((max_num_topk_rows * decode_width + page - 1) // page) * page
+    topk_buffer_k_size_bytes = (resident_rows + bank_rows) * num_kv_heads * k_dim * torch.bfloat16.itemsize
+    topk_buffer_v_size_bytes = (resident_rows + bank_rows) * num_kv_heads * v_dim * torch.bfloat16.itemsize
     # NOTE make sure to allocate k+v together and split them after allocate.
     # Refer to the comment in empty_aligned_int8_cpu_tensors for reason.
     topk_buffer_raw = torch.empty([topk_buffer_k_size_bytes + topk_buffer_v_size_bytes], dtype=torch.int8, device="npu")
     topk_buffer_k = (
         topk_buffer_raw[:topk_buffer_k_size_bytes]
-        .view(torch.bfloat16)
+        .view(torch.bfloat16)[: resident_rows * num_kv_heads * k_dim]
         .view([max_num_topk_rows, topk_buffer_size, num_kv_heads, k_dim])
     )
     topk_buffer_v = (
         topk_buffer_raw[topk_buffer_k_size_bytes : topk_buffer_k_size_bytes + topk_buffer_v_size_bytes]
-        .view(torch.bfloat16)
+        .view(torch.bfloat16)[: resident_rows * num_kv_heads * v_dim]
         .view([max_num_topk_rows, topk_buffer_size, num_kv_heads, v_dim])
     )
     if sparse_kv_offload_config.use_fused_copy_sfa:
@@ -172,7 +193,7 @@ def allocate_kv_offload_topk_profile_buffers(
     buffers = [
         allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config) for _ in range(num_offload_layers)
     ]
-    buffer_bytes = sum(tensor.numel() * tensor.element_size() for buffer_pair in buffers for tensor in buffer_pair)
+    buffer_bytes = sum(k.untyped_storage().nbytes() for k, _ in buffers)
     logger.info_once(
         "Sparse KV offload reserved %.2f GiB of KV offload topk buffers across %d layers for profile run.",
         buffer_bytes / (1 << 30),
@@ -356,8 +377,10 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
     tp_rank: int,
     keep_device_kv_cache: bool,
     npu_kv_cache_allocate_func: typing.Callable,
+    *,
+    rank_local_host_pool: bool = False,
 ):
-    if tp_rank == 0:
+    if tp_rank == 0 or rank_local_host_pool:
         [k_tensor_cpu, v_tensor_cpu] = empty_aligned_int8_cpu_tensors(
             [k_tensor_size, v_tensor_size],
             alignment,
@@ -419,7 +442,7 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
     k_cache = raw_k_tensor.view(k_cache_dtype).view(k_shape) if raw_k_tensor is not None else None
     v_cache = raw_v_tensor.view(v_cache_dtype).view(v_shape) if raw_v_tensor is not None else None
 
-    if tp_rank == 0:
+    if tp_rank == 0 or raw_k_tensor_cpu is not None:
         k_cache_cpu = raw_k_tensor_cpu.view(k_cache_dtype).view(k_shape)
         v_cache_cpu = raw_v_tensor_cpu.view(v_cache_dtype).view(v_shape)
     else:
@@ -452,6 +475,8 @@ def reset_sparse_kv_offload_request_owners(vllm_config: VllmConfig) -> None:
     manager.fused_overlap_plan_topk = None
     manager.fused_overlap_plan_num_tokens = 0
     manager.fused_overlap_plan_membership_map = None
+    if getattr(manager, "echo_decode", None) is not None:
+        manager.echo_decode.reset_owners()
     # Make device invalidations visible before any captured graph is replayed
     # on another stream. This synchronization is outside the normal hot path.
     torch_npu.npu.synchronize()
@@ -514,6 +539,11 @@ def update_sparse_kv_offload_metadata(
 
 
 class SparseKVOffloadManager:
+    use_echo_decode: bool = False
+    a5_tp_shared_host_pool: bool = False
+    rank_local_host_pool: bool = False
+    echo_decode = None
+    _onload_topk_kv_impl = None
     """
     A manager responsible to the Sparse KV cache Offload.
     It enlarge the available memory that scheduler can see,
@@ -543,6 +573,13 @@ class SparseKVOffloadManager:
         self.topk = sparse_kv_offload_config.topk
         self.use_fused_overlap = sparse_kv_offload_config.use_fused_overlap
         self.use_fused_copy_sfa = sparse_kv_offload_config.use_fused_copy_sfa
+        self.use_echo_decode = getattr(sparse_kv_offload_config, "use_echo_decode", False)
+        self.a5_tp_shared_host_pool = (
+            self.use_echo_decode and getattr(sparse_kv_offload_config, "a5_host_pool_scope", "rank_local") == "tp_shared"
+        )
+        self.rank_local_host_pool = self.use_echo_decode and not self.a5_tp_shared_host_pool
+        self.echo_decode = None
+        self._onload_topk_kv_impl = None
 
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -550,6 +587,7 @@ class SparseKVOffloadManager:
         decode_width = 1
         if vllm_config.speculative_config is not None:
             decode_width += vllm_config.speculative_config.num_speculative_tokens
+        self.decode_width = decode_width
         # CPU-side num_computed_tokens is an optimistic upper bound (draft
         # tokens count before MTP rejection). Full-block eligibility waits
         # one decode width beyond the block edge so the optimistic head
@@ -560,7 +598,7 @@ class SparseKVOffloadManager:
         # API below instead of re-deriving registry membership.
         self.max_num_topk_rows = min(
             self.max_num_tokens,
-            self.max_num_reqs * decode_width,
+            self.max_num_reqs if self.use_echo_decode else self.max_num_reqs * decode_width,
         )
         self.fused_overlap_membership_map: torch.Tensor | None = None
         self.fused_overlap_membership_map_rows = 0
@@ -568,7 +606,8 @@ class SparseKVOffloadManager:
         self.fused_overlap_plan_topk: int | None = None
         self.fused_overlap_plan_num_tokens = 0
         self.fused_overlap_plan_membership_map: torch.Tensor | None = None
-        _sparse_kv_ops()
+        if not self.use_echo_decode:
+            _sparse_kv_ops()
 
         dram_limit_bytes = int(sparse_kv_offload_config.dram_size_per_dp_GB * (1 << 30))
         planned_pool_size_bytes = get_sparse_kv_offload_cpu_pool_size_bytes(kv_cache_config)
@@ -591,14 +630,27 @@ class SparseKVOffloadManager:
         config = offload.OffloadConfig()
         config.device_id = torch_npu.npu.current_device()
         config.reserve_size = actual_pool_size_bytes
-        config.alloc_size = actual_pool_size_bytes if self.tp_rank == 0 else 0
-        config.world_size = self.tp_size
-        config.rank_id = self.tp_rank
-        config.scene = offload.Scene.SHARED
-        config.store_url = resolve_sparse_kv_offload_store_url(
-            self.sparse_kv_offload_config,
-            parallel_config.data_parallel_index,
-        )
+        if self.rank_local_host_pool:
+            config.alloc_size = actual_pool_size_bytes
+            config.world_size = 1
+            config.rank_id = 0
+            config.scene = offload.Scene.LOCAL
+            config.flags = (
+                offload.OFFLOAD_FLAG_GIANT_PAGE
+                if getattr(self.sparse_kv_offload_config, "a5_host_pool_pages", "giant") == "giant"
+                else 0
+            )
+        else:
+            config.alloc_size = actual_pool_size_bytes if self.tp_rank == 0 else 0
+            config.world_size = self.tp_size
+            config.rank_id = self.tp_rank
+            config.scene = offload.Scene.SHARED
+            config.store_url = resolve_sparse_kv_offload_store_url(
+                self.sparse_kv_offload_config,
+                parallel_config.data_parallel_index,
+            )
+            if self.a5_tp_shared_host_pool:
+                config.flags = offload.OFFLOAD_FLAG_ACL_SHARED_HOST
         assert offload.initialize(config) == 0, "Sparse KV offload offload.initialize failed."
         self._d2h_init_state()
         self.tp_group.barrier()
@@ -640,6 +692,10 @@ class SparseKVOffloadManager:
         self.offload_layer_names = [layer_name for layer_name in kv_caches if layer_name in host_layer_names]
         if not self.offload_layer_names:
             raise ValueError("Sparse KV offload did not find SFA KV cache layers.")
+        if self.use_echo_decode:
+            # Cache groups can register MTP alongside the first IndexShare owner.
+            # Echo expects the target layers in model order followed by MTP.
+            self.offload_layer_names.sort(key=extract_layer_index)
 
         self.num_layers = len(self.offload_layer_names)
         self.layer_name_to_offload_id = {
@@ -810,7 +866,7 @@ class SparseKVOffloadManager:
                 )
             self.topk_buffers_k.append(cache_or_caches[OFFLOAD_TOPK_BUFFER_K_INDEX])
             self.topk_buffers_v.append(cache_or_caches[OFFLOAD_TOPK_BUFFER_V_INDEX])
-            if self.tp_rank == 0:
+            if self.tp_rank == 0 or self.rank_local_host_pool:
                 self.k_caches_cpu.append(cache_or_caches[OFFLOAD_K_CACHE_CPU_INDEX])
                 self.v_caches_cpu.append(cache_or_caches[OFFLOAD_V_CACHE_CPU_INDEX])
 
@@ -819,10 +875,13 @@ class SparseKVOffloadManager:
         head_dim_v = self.topk_buffers_v[0].size(-1)
         dtype = self.topk_buffers_k[0].dtype
         assert kv_head_num == 1, "Sparse KV offload only support sfa(mla)"
-        if dtype != torch.bfloat16:
+        if dtype not in (torch.bfloat16, torch.float8_e4m3fn) or (
+            dtype == torch.float8_e4m3fn and not self.use_echo_decode
+        ):
             raise ValueError(
-                "Sparse KV offload requires a BF16 main SFA cache; sparse LI "
-                "C8 is supported only for the device-resident indexer cache."
+                "Sparse KV offload requires a BF16 main SFA cache (or FP8 C8 with "
+                "use_echo_decode=True); sparse LI C8 is supported only for the "
+                "device-resident indexer cache."
             )
         self.token_size_bytes_k = kv_head_num * head_dim_k * dtype.itemsize
         self.token_size_bytes_v = kv_head_num * head_dim_v * dtype.itemsize
@@ -841,7 +900,7 @@ class SparseKVOffloadManager:
                     f"token capacities: {sorted(source_token_capacities)}"
                 )
             self.d2h_source_token_capacity = next(iter(source_token_capacities))
-            if self.tp_rank == 0:
+            if self.tp_rank == 0 or self.rank_local_host_pool:
                 host_block_capacities = {int(tensor.shape[0]) for tensor in (*self.k_caches_cpu, *self.v_caches_cpu)}
                 if host_block_capacities != {self.d2h_host_num_blocks}:
                     raise RuntimeError(
@@ -881,59 +940,80 @@ class SparseKVOffloadManager:
         # descriptor assembly and the delayed D2H pipeline.
         self.addr_k_bases: list[int] = [t.data_ptr() for t in self.topk_buffers_k]
         self.addr_v_bases: list[int] = [t.data_ptr() for t in self.topk_buffers_v]
-        # Broadcast the shared host KV pool bases and shapes.
+        # Collect host KV pool bases and shapes (rank-local or TP-broadcast).
         self.gvas_k_bases: list[int] = []
         self.gvas_v_bases: list[int] = []
-        # RD2H consumers need byte strides for each TP-shared host KV block.
+        # RD2H consumers need byte strides for each host KV block.
         self.cpu_block_lens: list[tuple[int, int]] = []
-        gvas_k_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
-        gvas_v_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
-        cpu_block_lens_tensor = torch.zeros([self.num_layers, 2], dtype=torch.int64, device="npu")
-        shape_k_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
-        shape_v_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
-        if self.tp_rank == 0:
+        if self.rank_local_host_pool:
             for layer_id in range(self.num_layers):
                 k_cpu = self.k_caches_cpu[layer_id]
                 v_cpu = self.v_caches_cpu[layer_id]
-                gvas_k_tensor[layer_id] = k_cpu.data_ptr()
-                gvas_v_tensor[layer_id] = v_cpu.data_ptr()
-                cpu_block_lens_tensor[layer_id, 0] = (
-                    k_cpu.numel() * k_cpu.element_size() // self.kv_cache_config.num_blocks
+                self.gvas_k_bases.append(k_cpu.data_ptr())
+                self.gvas_v_bases.append(v_cpu.data_ptr())
+                self.cpu_block_lens.append(
+                    (
+                        k_cpu.numel() * k_cpu.element_size() // self.kv_cache_config.num_blocks,
+                        v_cpu.numel() * v_cpu.element_size() // self.kv_cache_config.num_blocks,
+                    )
                 )
-                cpu_block_lens_tensor[layer_id, 1] = (
-                    v_cpu.numel() * v_cpu.element_size() // self.kv_cache_config.num_blocks
-                )
-            shape_k_tensor.copy_(torch.tensor(self.k_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
-            shape_v_tensor.copy_(torch.tensor(self.v_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
-        self.tp_group.broadcast(gvas_k_tensor, src=0)
-        self.tp_group.broadcast(gvas_v_tensor, src=0)
-        self.tp_group.broadcast(cpu_block_lens_tensor, src=0)
-        self.tp_group.broadcast(shape_k_tensor, src=0)
-        self.tp_group.broadcast(shape_v_tensor, src=0)
-        for layer_id in range(self.num_layers):
-            self.gvas_k_bases.append(gvas_k_tensor[layer_id].item())
-            self.gvas_v_bases.append(gvas_v_tensor[layer_id].item())
+        else:
+            gvas_k_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
+            gvas_v_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
+            cpu_block_lens_tensor = torch.zeros([self.num_layers, 2], dtype=torch.int64, device="npu")
+            shape_k_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
+            shape_v_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
+            if self.tp_rank == 0:
+                for layer_id in range(self.num_layers):
+                    k_cpu = self.k_caches_cpu[layer_id]
+                    v_cpu = self.v_caches_cpu[layer_id]
+                    gvas_k_tensor[layer_id] = k_cpu.data_ptr()
+                    gvas_v_tensor[layer_id] = v_cpu.data_ptr()
+                    cpu_block_lens_tensor[layer_id, 0] = (
+                        k_cpu.numel() * k_cpu.element_size() // self.kv_cache_config.num_blocks
+                    )
+                    cpu_block_lens_tensor[layer_id, 1] = (
+                        v_cpu.numel() * v_cpu.element_size() // self.kv_cache_config.num_blocks
+                    )
+                shape_k_tensor.copy_(torch.tensor(self.k_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
+                shape_v_tensor.copy_(torch.tensor(self.v_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
+            self.tp_group.broadcast(gvas_k_tensor, src=0)
+            self.tp_group.broadcast(gvas_v_tensor, src=0)
+            self.tp_group.broadcast(cpu_block_lens_tensor, src=0)
+            self.tp_group.broadcast(shape_k_tensor, src=0)
+            self.tp_group.broadcast(shape_v_tensor, src=0)
+            for layer_id in range(self.num_layers):
+                self.gvas_k_bases.append(gvas_k_tensor[layer_id].item())
+                self.gvas_v_bases.append(gvas_v_tensor[layer_id].item())
 
-            self.cpu_block_lens.append(
-                (
-                    cpu_block_lens_tensor[layer_id, 0].item(),
-                    cpu_block_lens_tensor[layer_id, 1].item(),
+                self.cpu_block_lens.append(
+                    (
+                        cpu_block_lens_tensor[layer_id, 0].item(),
+                        cpu_block_lens_tensor[layer_id, 1].item(),
+                    )
                 )
-            )
 
-        if self.tp_rank != 0:
-            cpu_k_shape = [int(x) for x in shape_k_tensor.tolist()]
-            cpu_v_shape = [int(x) for x in shape_v_tensor.tolist()]
-            self.k_caches_cpu = [self._restore_bfloat16_tensor(ptr, cpu_k_shape) for ptr in self.gvas_k_bases]
-            self.v_caches_cpu = [self._restore_bfloat16_tensor(ptr, cpu_v_shape) for ptr in self.gvas_v_bases]
-            logger.info(
-                "[fused_overlap_offload][init] restored shared CPU KV views on "
-                "tp_rank=%s layer_count=%s k_shape=%s v_shape=%s",
-                self.tp_rank,
-                self.num_layers,
-                cpu_k_shape,
-                cpu_v_shape,
-            )
+            if self.tp_rank != 0:
+                cpu_k_shape = [int(x) for x in shape_k_tensor.tolist()]
+                cpu_v_shape = [int(x) for x in shape_v_tensor.tolist()]
+                self.k_caches_cpu = [self._restore_bfloat16_tensor(ptr, cpu_k_shape) for ptr in self.gvas_k_bases]
+                self.v_caches_cpu = [self._restore_bfloat16_tensor(ptr, cpu_v_shape) for ptr in self.gvas_v_bases]
+                logger.info(
+                    "[fused_overlap_offload][init] restored shared CPU KV views on "
+                    "tp_rank=%s layer_count=%s k_shape=%s v_shape=%s",
+                    self.tp_rank,
+                    self.num_layers,
+                    cpu_k_shape,
+                    cpu_v_shape,
+                )
+        self.dvas_k_bases = [
+            self._device_pool_address(address, tensor_name=f"k_cache_cpu[{layer_id}]")
+            for layer_id, address in enumerate(self.gvas_k_bases)
+        ]
+        self.dvas_v_bases = [
+            self._device_pool_address(address, tensor_name=f"v_cache_cpu[{layer_id}]")
+            for layer_id, address in enumerate(self.gvas_v_bases)
+        ]
         if getattr(self, "_d2h_state_ready", False):
             self._allocate_d2h_descriptor_state(device)
             self._allocate_d2h_execution_state()
@@ -942,6 +1022,95 @@ class SparseKVOffloadManager:
 
         if self.use_fused_overlap:
             self._init_fused_overlap_planner()
+        if self.use_echo_decode:
+            self._init_echo_decode_backend(device)
+
+    def _device_pool_address(self, host_address: int, *, tensor_name: str) -> int:
+        if not self.use_echo_decode:
+            return host_address
+        device_address = int(offload.get_dva(host_address))
+        if device_address == 0:
+            raise RuntimeError(
+                "MemFabric failed to map an Atlas A5 host-pool address for NPU access: "
+                f"tensor={tensor_name}, host_address=0x{host_address:x}, device_id={torch_npu.npu.current_device()}"
+            )
+        return device_address
+
+    def _init_echo_decode_backend(self, device: torch.device) -> None:
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.echo_decode import (
+            EchoDecode,
+            set_active_echo_decode,
+        )
+
+        # Echo shares KV by request, but SFA consumes one selection row per query token.
+        rows = min(self.max_num_tokens, self.max_num_reqs * self.decode_width)
+        self.current_slots_npu = torch.empty((rows, self.topk), dtype=torch.int32, device=device)
+        self.resident_query_lens_npu = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
+        self.resident_seq_lens_npu = torch.full((rows,), self.topk_buffer_size, dtype=torch.int32, device=device)
+        pages = self.topk_buffer_size // self.block_size
+        self.resident_block_table_npu = torch.arange(
+            self.max_num_topk_rows * pages, dtype=torch.int32, device=device
+        ).view(self.max_num_topk_rows, pages)
+        cfg = getattr(self, "sparse_kv_offload_config", None)
+        use_fp8_c8 = bool(
+            cfg is not None
+            and getattr(cfg, "use_fp8_kv_cache", True)
+            and getattr(cfg, "use_direct_decode_slots", True)
+            and getattr(self, "rank_local_host_pool", False)
+            and getattr(self, "token_size_bytes_k", 0) == 1024
+            and getattr(self, "token_size_bytes_v", 0) == 128
+            and getattr(self, "k_caches_cpu", None)
+            and getattr(self, "topk_buffers_k", None)
+            and self.k_caches_cpu[0].dtype == torch.bfloat16
+        )
+        if use_fp8_c8:
+            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+            fp8 = torch.float8_e4m3fn
+            for layer, (host, hot) in enumerate(zip(self.k_caches_cpu, self.topk_buffers_k, strict=True)):
+                for planes, t in ((self.k_caches_cpu, host), (self.topk_buffers_k, hot)):
+                    if t.is_contiguous() and t.shape[-2:] == (1, 512):
+                        packed = t.view(fp8).flatten()[: t.numel() // 512 * C8_ROW_BYTES].view(*t.shape[:-1], C8_ROW_BYTES)
+                        planes[layer] = packed
+            self.token_size_bytes_k = C8_ROW_BYTES
+            self.token_size_bytes_v = 0
+        self.echo_decode = EchoDecode(self, device)
+        set_active_echo_decode(self.echo_decode)
+        self._onload_topk_kv_impl = self.echo_decode.onload
+
+    def onload_topk_kv(
+        self,
+        layer_name: str,
+        num_tokens: int,
+        num_reqs: int,
+        block_table: torch.Tensor,
+        topk_indices_npu: torch.Tensor,
+        current_slots_npu: torch.Tensor,
+        req_ids_npu: torch.Tensor,
+        stable_prefix_lens_npu: torch.Tensor,
+        visible_seq_lens_npu: torch.Tensor,
+        token_to_req_npu: torch.Tensor | None = None,
+        capturing: bool = False,
+        skip_topk: bool = False,
+        query_ends: torch.Tensor | None = None,
+    ) -> None:
+        if self._onload_topk_kv_impl is None:
+            raise RuntimeError("Sparse KV offload onload_topk_kv backend is not initialized.")
+        return self._onload_topk_kv_impl(
+            layer_name,
+            num_tokens,
+            num_reqs,
+            block_table,
+            topk_indices_npu,
+            current_slots_npu,
+            req_ids_npu,
+            stable_prefix_lens_npu,
+            visible_seq_lens_npu,
+            token_to_req_npu,
+            capturing=capturing,
+            skip_topk=skip_topk,
+            query_ends=query_ends,
+        )
 
     def _init_fused_overlap_planner(self) -> None:
         """Allocate the CPU LRU workspace used by the overlap operator."""
@@ -1227,6 +1396,7 @@ class SparseKVOffloadManager:
                 k,
                 v,
                 has_prefill,
+                layer_name=layer_name,
             )
             return
 
@@ -1242,6 +1412,7 @@ class SparseKVOffloadManager:
                 k,
                 v,
                 has_prefill,
+                layer_name=layer_name,
             )
 
     def _offload_new_kv_on_current_stream(
@@ -1255,10 +1426,11 @@ class SparseKVOffloadManager:
         v: torch.Tensor | None,  # decode: k/v -> cache_cpu[slot]
         has_prefill: bool = False,
         capturing: bool = False,
+        layer_name: str | None = None,
     ) -> None:
         # the has_prefill path (NPU paged cache -> CPU pool D2H) only exists
         # for single-node PD-colocate debug.
-        if self.tp_rank != 0:
+        if self.tp_rank != 0 and not getattr(self, "rank_local_host_pool", False):
             # Decode-produced K/V is replicated across TP ranks, so TP0 alone
             # writes new decode tokens. PD pull fills disjoint parts of this
             # shared pool from all TP ranks through the broadcast GVA.
@@ -1316,8 +1488,15 @@ class SparseKVOffloadManager:
             src_k = int(k_rows.data_ptr()) + token_indices * self.token_size_bytes_k
             src_v = int(v_rows.data_ptr()) + token_indices * self.token_size_bytes_v
 
-        dst_k = int(k_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_k
-        dst_v = int(v_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_v
+        if getattr(self, "use_echo_decode", False) and layer_name is not None:
+            layer_id = self._get_offload_layer_id(layer_name)
+            dst_k_base = self.dvas_k_bases[layer_id]
+            dst_v_base = self.dvas_v_bases[layer_id]
+        else:
+            dst_k_base = int(k_cache_cpu.data_ptr())
+            dst_v_base = int(v_cache_cpu.data_ptr())
+        dst_k = dst_k_base + safe_slots * self.token_size_bytes_k
+        dst_v = dst_v_base + safe_slots * self.token_size_bytes_v
         self.d2h_src_ptrs_npu[:token_count].copy_(src_k)
         self.d2h_src_ptrs_npu[token_count : 2 * token_count].copy_(src_v)
         self.d2h_dst_ptrs_npu[:token_count].copy_(dst_k)
@@ -1327,7 +1506,9 @@ class SparseKVOffloadManager:
         self.d2h_lengths_npu[:token_count].masked_fill_(~valid, 0)
         self.d2h_lengths_npu[token_count : 2 * token_count].masked_fill_(~valid, 0)
         self.d2h_size_npu.fill_(2 * token_count)
+        self._submit_kv_writeback(device)
 
+    def _submit_kv_writeback(self, device: torch.device) -> None:
         result = offload.sparse_copy(
             self.d2h_src_ptrs_npu,
             self.d2h_dst_ptrs_npu,
@@ -2177,7 +2358,12 @@ def init_sparse_kv_offload_manager(
 ):
     global _SPARSE_KV_OFFLOAD_MANAGER
     if _SPARSE_KV_OFFLOAD_MANAGER is None:
-        if get_ascend_device_type() != AscendDeviceType.A3:
+        device_type = get_ascend_device_type()
+        use_echo_decode = getattr(sparse_kv_offload_config, "use_echo_decode", False)
+        if use_echo_decode:
+            if device_type != AscendDeviceType.A5:
+                raise RuntimeError("Sparse KV offload with use_echo_decode is only supported on A5")
+        elif device_type != AscendDeviceType.A3:
             raise RuntimeError("Sparse KV offload is only support on A3")
         _SPARSE_KV_OFFLOAD_MANAGER = SparseKVOffloadManager(
             vllm_config,

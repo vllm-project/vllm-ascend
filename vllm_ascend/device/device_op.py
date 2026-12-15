@@ -1889,6 +1889,81 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         *,
         topk: int = 2048,
     ) -> torch.Tensor:
+        if not enable_sparse_li_c4:
+            from vllm_ascend.attention.ordered_indexer import (
+                select_ordered_indexer,
+                should_use_ordered_indexer,
+            )
+
+            use_ordered, decode_width, max_model_len, use_bf16_s2 = should_use_ordered_indexer(topk)
+            if use_ordered:
+                return select_ordered_indexer(
+                    q_li,
+                    q_li_scale,
+                    q_li_shape_ori,
+                    weights,
+                    kv_cache,
+                    indexer_k_cache_idx,
+                    indexer_scale_cache_idx,
+                    attn_metadata,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    enable_sparse_li_c8,
+                    width=decode_width,
+                    max_model_len=max_model_len,
+                    use_bf16_s2=use_bf16_s2,
+                    native_fallback=lambda: A5DeviceAdaptor._native_indexer_select_post_process(
+                        q_li,
+                        q_li_scale,
+                        q_li_shape_ori,
+                        weights,
+                        kv_cache,
+                        indexer_k_cache_idx,
+                        indexer_scale_cache_idx,
+                        attn_metadata,
+                        actual_seq_lengths_query,
+                        actual_seq_lengths_key,
+                        enable_sparse_li_c8,
+                        enable_sparse_li_c4,
+                        use_torch_npu_lightning_indexer,
+                        topk=topk,
+                    ),
+                )
+        return A5DeviceAdaptor._native_indexer_select_post_process(
+            q_li,
+            q_li_scale,
+            q_li_shape_ori,
+            weights,
+            kv_cache,
+            indexer_k_cache_idx,
+            indexer_scale_cache_idx,
+            attn_metadata,
+            actual_seq_lengths_query,
+            actual_seq_lengths_key,
+            enable_sparse_li_c8,
+            enable_sparse_li_c4,
+            use_torch_npu_lightning_indexer,
+            topk=topk,
+        )
+
+    @staticmethod
+    def _native_indexer_select_post_process(
+        q_li: torch.Tensor,
+        q_li_scale: torch.Tensor | None,
+        q_li_shape_ori: tuple[Any, ...] | None,
+        weights: torch.Tensor,
+        kv_cache: tuple,
+        indexer_k_cache_idx: int,
+        indexer_scale_cache_idx: int,
+        attn_metadata,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
+        enable_sparse_li_c8: bool,
+        enable_sparse_li_c4: bool,
+        use_torch_npu_lightning_indexer: bool,
+        *,
+        topk: int = 2048,
+    ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
 

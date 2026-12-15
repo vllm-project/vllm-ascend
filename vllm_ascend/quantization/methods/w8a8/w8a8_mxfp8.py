@@ -27,6 +27,10 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.echo_decode import (
+    maybe_dispatch_echo_split_prefetch,
+    maybe_wait_echo_oproj_prefetch,
+)
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -151,6 +155,8 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         if bias is not None and bias.dtype != torch.float32:
             bias = bias.to(torch.float32)
 
+        echo_stage_role = maybe_dispatch_echo_split_prefetch(layer)
+
         output = torch_npu.npu_quant_matmul(
             quantized_x,
             layer.weight,
@@ -162,6 +168,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             output_dtype=output_dtype,
             group_sizes=[1, 1, self.group_size],
         )
+
+        if echo_stage_role[0] == 1:
+            maybe_wait_echo_oproj_prefetch(echo_stage_role)
         # reshape output for Qwen VL models
         if len(original_shape) > 2:
             output = output.view(*original_shape[:-1], -1)
