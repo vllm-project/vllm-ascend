@@ -17,10 +17,8 @@ def _install():
     eager.install(loop)
     grouped.install()
     graph.install()
-    make_short_conv = DeviceOperator.get_inkling2_short_conv()
-    if make_short_conv is not None:
-        short_conv = make_short_conv(eager.short_conv)
-        sconv.short_conv = conv_mix.short_conv = eager.short_conv = short_conv
+    short_conv = DeviceOperator.get_inkling2_short_conv()(eager.short_conv)
+    sconv.short_conv = conv_mix.short_conv = eager.short_conv = short_conv
     vision.install()
 
 

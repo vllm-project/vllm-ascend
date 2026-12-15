@@ -26,6 +26,11 @@ def configure_inkling2_mini(vllm_config: VllmConfig) -> None:
     if not is_950():
         raise ValueError("Inkling 2 Mini requires Ascend A5.")
 
+    from vllm.triton_utils import HAS_TRITON
+
+    if not HAS_TRITON:
+        raise ValueError("Inkling 2 Mini requires Triton for KV cache writes.")
+
     spec = vllm_config.speculative_config
     if spec is None:
         return

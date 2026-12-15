@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.patch.worker.inkling2_mini.paged import decode, write_kv
+from vllm_ascend.ops.triton.inkling2_paged import decode, write_kv
 
 D, PAGE, REL = 128, 16, 1024
 

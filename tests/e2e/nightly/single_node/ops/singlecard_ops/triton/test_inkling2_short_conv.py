@@ -9,8 +9,8 @@ from vllm.triton_utils import triton
 from vllm_ascend.device.device_config import get_device_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.inkling2_short_conv import _short_conv_prefill_kernel
 from vllm_ascend.patch.worker.inkling2_mini.eager import short_conv
-from vllm_ascend.patch.worker.inkling2_mini.sconv import _short_conv_prefill_kernel
 
 
 @pytest.mark.parametrize(("rows", "dynamic"), [(33, False), (544, False), (544, True)])

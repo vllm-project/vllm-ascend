@@ -24,3 +24,12 @@ def get_model_graph_replay_context(vllm_config: VllmConfig):
 
         return host_metadata_scope
     return nullcontext
+
+
+def get_model_load_context(vllm_config: VllmConfig):
+    """Select any model-specific setup needed around construction."""
+    if is_inkling2_mini(vllm_config):
+        from vllm_ascend.patch.worker.inkling2_mini import model_load_scope
+
+        return model_load_scope(with_dspark=vllm_config.speculative_config is not None)
+    return nullcontext()

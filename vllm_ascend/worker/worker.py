@@ -118,8 +118,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.models.inkling2_mini import is_inkling2_mini
-from vllm_ascend.models.runtime_hooks import get_model_kv_cache_allocator
+from vllm_ascend.models.runtime_hooks import get_model_kv_cache_allocator, get_model_load_context
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -1079,11 +1078,7 @@ class NPUWorker(GPUWorker):
         return output
 
     def load_model(self) -> None:
-        model_load_context: AbstractContextManager[Any] = nullcontext()
-        if is_inkling2_mini(self.vllm_config):
-            from vllm_ascend.patch.worker.inkling2_mini import model_load_scope
-
-            model_load_context = model_load_scope(with_dspark=self.vllm_config.speculative_config is not None)
+        model_load_context = get_model_load_context(self.vllm_config)
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."

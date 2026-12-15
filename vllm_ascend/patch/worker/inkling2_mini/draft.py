@@ -8,10 +8,10 @@ import torch.nn.functional as F
 from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
 
+from vllm_ascend.ops.triton.inkling2_paged import write_kv
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
 from .eager import MetadataBuilder, linear, rms
-from .paged import write_kv
 
 
 class AscendInkling2DSparkSpeculator(AscendDSparkSpeculator, Inkling2DSparkSpeculator):

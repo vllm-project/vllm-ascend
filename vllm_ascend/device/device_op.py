@@ -60,12 +60,12 @@ class BaseDeviceAdaptor:
     native_dcp_indexer = False
 
     @staticmethod
-    def get_inkling2_paged_decode() -> Callable[..., None] | None:
-        return None
+    def get_inkling2_paged_decode() -> Callable[..., None]:
+        raise NotImplementedError("Inkling 2 Mini operators require Ascend A5.")
 
     @staticmethod
-    def get_inkling2_short_conv() -> Callable[..., Callable[..., torch.Tensor]] | None:
-        return None
+    def get_inkling2_short_conv() -> Callable[..., Callable[..., torch.Tensor]]:
+        raise NotImplementedError("Inkling 2 Mini operators require Ascend A5.")
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -1168,18 +1168,14 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
 
     @staticmethod
-    def get_inkling2_paged_decode() -> Callable[..., None] | None:
-        if not HAS_TRITON:
-            return None
-        from vllm_ascend.patch.worker.inkling2_mini.paged import decode
+    def get_inkling2_paged_decode() -> Callable[..., None]:
+        from vllm_ascend.ops.triton.inkling2_paged import decode
 
         return decode
 
     @staticmethod
-    def get_inkling2_short_conv() -> Callable[..., Callable[..., torch.Tensor]] | None:
-        if not HAS_TRITON:
-            return None
-        from vllm_ascend.patch.worker.inkling2_mini.sconv import make_short_conv
+    def get_inkling2_short_conv() -> Callable[..., Callable[..., torch.Tensor]]:
+        from vllm_ascend.ops.triton.inkling2_short_conv import make_short_conv
 
         return make_short_conv
 
