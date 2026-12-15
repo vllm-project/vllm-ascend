@@ -272,6 +272,10 @@ def allocate_urma_host(size: int) -> MappedHostTensor:
         config.executor = offload.Executor.AICPU
     except (ImportError, AttributeError) as exc:
         raise RuntimeError("HiSparse URMA prefetch requires MemFabric offload (Scene.LOCAL + Executor.AICPU)") from exc
+    # Check cleanup hooks before acquiring resources, and the copy hook before graph capture.
+    for method in ("uninitialize", "free", "sparse_copy"):
+        if not callable(getattr(arena, method, None)):
+            raise AttributeError(f"MemFabric Offload requires a callable {method}")
     _device_builder()
     page = mmap.PAGESIZE
     # Reserve a separate zero row for misses with an out-of-range Host index.
@@ -478,9 +482,13 @@ def install() -> None:
             if is_urma_prefetch_available():
                 try:
                     registration = allocate_urma_host(size)
-                except (ImportError, OSError, RuntimeError, MemoryError) as exc:
+                except (ImportError, OSError, RuntimeError, MemoryError, ValueError, AttributeError, TypeError) as exc:
+                    if size <= 0:
+                        raise
+                    # Fall through to Core, which checks the original size without URMA's GiB rounding.
                     logger.warning(
-                        "HiSparse URMA host pool unavailable (%s); falling back to mapped host memory.",
+                        "HiSparse URMA host pool unavailable (%s: %s); falling back to mapped host memory.",
+                        type(exc).__name__,
                         exc,
                     )
                 else:
