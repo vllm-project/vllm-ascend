@@ -95,113 +95,6 @@ class MooncakeHostStaging:
             raise RuntimeError(f"Mooncake bulk buffer registration failed: {size} bytes, status={rc}")
         self._registered.append(ptr)
 
-    def _unregister_buffers(self) -> None:
-        failures = []
-        for ptr in reversed(self._registered):
-            try:
-                rc = self.store.unregister_buffer(ptr)
-                if rc != 0:
-                    logger.error("Mooncake bulk buffer unregister failed: status=%s", rc)
-                    failures.append(ptr)
-            except Exception:
-                logger.exception("Mooncake bulk buffer unregister raised")
-                failures.append(ptr)
-        self._registered = failures[::-1]
-        if failures:
-            # Keep the buffers alive until their owner has closed the Store.
-            raise RuntimeError(f"Mooncake could not unregister {len(failures)} bulk buffers")
-
-    def _release_buffers(self) -> None:
-        """Release memory after successful deregistration or backend Store shutdown."""
-        with self._recv.lock, self._send.lock:
-            self._registered.clear()
-            self._recv.buffer.close()
-            self._send.buffer.close()
-
-    def shutdown(self, *, registration_failed: bool = False) -> None:
-        """Stop new transfers, shut down the SDK, and release staging memory."""
-        with self._store_state_changed:
-            if self._store_state is _StoreState.REGISTERING and not registration_failed:
-                raise RuntimeError("Mooncake Store registration has not completed")
-            owns_shutdown = self._begin_shutdown()
-
-        try:
-            if owns_shutdown:
-                self._shutdown_store()
-        finally:
-            # A Host copy may still be finishing after its SDK call. Wait for
-            # its lock only once SDK waiters have been released.
-            if self._store_state is _StoreState.CLOSED:
-                self._release_buffers()
-
-    def _begin_shutdown(self) -> bool:
-        """Under the condition lock, elect one closer and drain all admitted SDK calls."""
-        if self._store_state not in (_StoreState.DRAINING, _StoreState.CLOSED):
-            self._store_state = _StoreState.DRAINING
-            self._store_state_changed.wait_for(lambda: self._active_store_calls == 0)
-            return True
-        if self._active_store_calls == 0:
-            self._store_state_changed.notify_all()
-        self._store_state_changed.wait_for(lambda: self._store_state is not _StoreState.DRAINING)
-        if self._store_state is _StoreState.CLOSE_FAILED:
-            raise RuntimeError("Mooncake Store shutdown failed")
-        return False
-
-    def _require_open(self) -> None:
-        if self.transfers_disabled:
-            raise MooncakeStoreUnavailableError("Mooncake Store disabled")
-
-    def _call_store(self, call: Callable[[], _Result], *, transfer: bool = False) -> _Result:
-        with self._store_state_changed:
-            self._require_open()
-            self._active_store_calls += 1
-        transfer_unconfirmed = False
-        try:
-            return call()
-        except Exception as exc:
-            if not transfer:
-                raise
-            transfer_unconfirmed = True
-            logger.warning("Retiring Mooncake Store after an unconfirmed transfer: %s", exc)
-            raise MooncakeStoreUnavailableError(str(exc)) from exc
-        finally:
-            self._finish_store_call(transfer_unconfirmed)
-
-    def _finish_store_call(self, transfer_unconfirmed: bool) -> None:
-        with self._store_state_changed:
-            self._active_store_calls -= 1
-            self._transfer_unconfirmed |= transfer_unconfirmed
-            if not transfer_unconfirmed and self._store_state is not _StoreState.DRAINING:
-                return
-            owns_shutdown = self._begin_shutdown()
-
-        if owns_shutdown:
-            self._shutdown_store()
-
-    def _shutdown_store(self) -> None:
-        # Only the closer reaches here, after the last call has reported its status.
-        # An unconfirmed transfer may still be using the registered memory.
-        try:
-            if not self._transfer_unconfirmed:
-                self._unregister_buffers()
-        finally:
-            self._close_and_notify()
-
-    def _close_and_notify(self) -> None:
-        try:
-            self._close_store()
-        except Exception:
-            if self._transfer_unconfirmed:
-                logger.exception("Mooncake Store could not drain transfers; terminating worker")
-                os._exit(1)
-            with self._store_state_changed:
-                self._store_state = _StoreState.CLOSE_FAILED
-                self._store_state_changed.notify_all()
-            raise
-        with self._store_state_changed:
-            self._store_state = _StoreState.CLOSED
-            self._store_state_changed.notify_all()
-
     @property
     def transfers_disabled(self) -> bool:
         # Worker metadata can report retirement while the SDK drains transfers.
@@ -215,53 +108,6 @@ class MooncakeHostStaging:
 
     def remove_all(self) -> int:
         return self._call_store(lambda: self.store.remove_all(force=True))
-
-    def _transfer_batch(self, operation: str, keys: list[str], submit: Callable[[], list[int]]) -> list[int]:
-        def checked_submit() -> list[int]:
-            codes = require_aligned_batch_results(operation, keys, submit())
-            if _UNCONFIRMED_TRANSFER_CODES.intersection(codes):
-                raise RuntimeError(f"{operation}: Store returned with transfer completion unconfirmed")
-            return codes
-
-        return self._call_store(checked_submit, transfer=True)
-
-    def _validate_host_key(self, addrs: list[int], sizes: list[int]) -> int:
-        if not addrs or len(addrs) != len(sizes):
-            raise ValueError("invalid Mooncake Host Source key geometry")
-        key_bytes = 0
-        for addr, size in zip(addrs, sizes, strict=True):
-            index = bisect_right(self._host_spans, addr, key=_SPAN_START) - 1
-            if index < 0 or size <= 0 or addr + size > self._host_spans[index][1]:
-                raise ValueError("Mooncake Host Source address is outside its transfer buffer")
-            key_bytes += size
-        if key_bytes > _HOST_STAGING_BYTES:
-            raise ValueError(f"Mooncake Host Source key exceeds {_HOST_STAGING_BYTES} byte staging capacity")
-        return key_bytes
-
-    def _iter_host_staging_batches(
-        self, addrs: list[list[int]], sizes: list[list[int]], staging: _HostStaging
-    ) -> Iterator[tuple[slice, list[list[int]]]]:
-        """Yield batch slices and their staging addresses."""
-        # Validate all pointers before copying. Each key fits into an empty buffer,
-        # so crossing the limit always flushes a nonempty batch.
-        totals = [self._validate_host_key(a, s) for a, s in zip(addrs, sizes, strict=True)]
-        begin = 0
-        cursor = staging.base
-        staged: list[list[int]] = []
-        for index, (parts, total) in enumerate(zip(sizes, totals, strict=True)):
-            if cursor + total > staging.base + _HOST_STAGING_BYTES:
-                yield slice(begin, index), staged
-                begin, cursor, staged = index, staging.base, []
-            spans = list(accumulate(parts, initial=cursor))
-            cursor = spans.pop()
-            staged.append(spans)
-        if staged:
-            yield slice(begin, len(sizes)), staged
-
-    @staticmethod
-    def _copy_key(dst: list[int], src: list[int], sizes: list[int]) -> None:
-        for target, source, size in zip(dst, src, sizes, strict=True):
-            ctypes.memmove(target, source, size)
 
     def put(
         self,
@@ -321,3 +167,157 @@ class MooncakeHostStaging:
         # Unlike MemCache, Mooncake returns a byte count on GET. A short read
         # must fail the import; otherwise the coordinator could publish partial KV.
         return [rc if rc < 0 else (0 if rc == sum(parts) else -1) for rc, parts in zip(codes, sizes, strict=True)]
+
+    def _iter_host_staging_batches(
+        self, addrs: list[list[int]], sizes: list[list[int]], staging: _HostStaging
+    ) -> Iterator[tuple[slice, list[list[int]]]]:
+        """Yield batch slices and their staging addresses."""
+        # Validate all pointers before copying. Each key fits into an empty buffer,
+        # so crossing the limit always flushes a nonempty batch.
+        totals = [self._validate_host_key(a, s) for a, s in zip(addrs, sizes, strict=True)]
+        begin = 0
+        cursor = staging.base
+        staged: list[list[int]] = []
+        for index, (parts, total) in enumerate(zip(sizes, totals, strict=True)):
+            if cursor + total > staging.base + _HOST_STAGING_BYTES:
+                yield slice(begin, index), staged
+                begin, cursor, staged = index, staging.base, []
+            spans = list(accumulate(parts, initial=cursor))
+            cursor = spans.pop()
+            staged.append(spans)
+        if staged:
+            yield slice(begin, len(sizes)), staged
+
+    def _validate_host_key(self, addrs: list[int], sizes: list[int]) -> int:
+        if not addrs or len(addrs) != len(sizes):
+            raise ValueError("invalid Mooncake Host Source key geometry")
+        key_bytes = 0
+        for addr, size in zip(addrs, sizes, strict=True):
+            index = bisect_right(self._host_spans, addr, key=_SPAN_START) - 1
+            if index < 0 or size <= 0 or addr + size > self._host_spans[index][1]:
+                raise ValueError("Mooncake Host Source address is outside its transfer buffer")
+            key_bytes += size
+        if key_bytes > _HOST_STAGING_BYTES:
+            raise ValueError(f"Mooncake Host Source key exceeds {_HOST_STAGING_BYTES} byte staging capacity")
+        return key_bytes
+
+    @staticmethod
+    def _copy_key(dst: list[int], src: list[int], sizes: list[int]) -> None:
+        for target, source, size in zip(dst, src, sizes, strict=True):
+            ctypes.memmove(target, source, size)
+
+    def _transfer_batch(self, operation: str, keys: list[str], submit: Callable[[], list[int]]) -> list[int]:
+        def checked_submit() -> list[int]:
+            codes = require_aligned_batch_results(operation, keys, submit())
+            if _UNCONFIRMED_TRANSFER_CODES.intersection(codes):
+                raise RuntimeError(f"{operation}: Store returned with transfer completion unconfirmed")
+            return codes
+
+        return self._call_store(checked_submit, transfer=True)
+
+    def _call_store(self, call: Callable[[], _Result], *, transfer: bool = False) -> _Result:
+        with self._store_state_changed:
+            self._require_open()
+            self._active_store_calls += 1
+        transfer_unconfirmed = False
+        try:
+            return call()
+        except Exception as exc:
+            if not transfer:
+                raise
+            transfer_unconfirmed = True
+            logger.warning("Retiring Mooncake Store after an unconfirmed transfer: %s", exc)
+            raise MooncakeStoreUnavailableError(str(exc)) from exc
+        finally:
+            self._finish_store_call(transfer_unconfirmed)
+
+    def _require_open(self) -> None:
+        if self.transfers_disabled:
+            raise MooncakeStoreUnavailableError("Mooncake Store disabled")
+
+    def _finish_store_call(self, transfer_unconfirmed: bool) -> None:
+        with self._store_state_changed:
+            self._active_store_calls -= 1
+            self._transfer_unconfirmed |= transfer_unconfirmed
+            if not transfer_unconfirmed and self._store_state is not _StoreState.DRAINING:
+                return
+            owns_shutdown = self._begin_shutdown()
+
+        if owns_shutdown:
+            self._shutdown_store()
+
+    def shutdown(self, *, registration_failed: bool = False) -> None:
+        """Stop new transfers, shut down the SDK, and release staging memory."""
+        with self._store_state_changed:
+            if self._store_state is _StoreState.REGISTERING and not registration_failed:
+                raise RuntimeError("Mooncake Store registration has not completed")
+            owns_shutdown = self._begin_shutdown()
+
+        try:
+            if owns_shutdown:
+                self._shutdown_store()
+        finally:
+            # A Host copy may still be finishing after its SDK call. Wait for
+            # its lock only once SDK waiters have been released.
+            if self._store_state is _StoreState.CLOSED:
+                self._release_buffers()
+
+    def _begin_shutdown(self) -> bool:
+        """Under the condition lock, elect one closer and drain all admitted SDK calls."""
+        if self._store_state not in (_StoreState.DRAINING, _StoreState.CLOSED):
+            self._store_state = _StoreState.DRAINING
+            self._store_state_changed.wait_for(lambda: self._active_store_calls == 0)
+            return True
+        if self._active_store_calls == 0:
+            self._store_state_changed.notify_all()
+        self._store_state_changed.wait_for(lambda: self._store_state is not _StoreState.DRAINING)
+        if self._store_state is _StoreState.CLOSE_FAILED:
+            raise RuntimeError("Mooncake Store shutdown failed")
+        return False
+
+    def _shutdown_store(self) -> None:
+        # Only the closer reaches here, after the last call has reported its status.
+        # An unconfirmed transfer may still be using the registered memory.
+        try:
+            if not self._transfer_unconfirmed:
+                self._unregister_buffers()
+        finally:
+            self._close_and_notify()
+
+    def _close_and_notify(self) -> None:
+        try:
+            self._close_store()
+        except Exception:
+            if self._transfer_unconfirmed:
+                logger.exception("Mooncake Store could not drain transfers; terminating worker")
+                os._exit(1)
+            with self._store_state_changed:
+                self._store_state = _StoreState.CLOSE_FAILED
+                self._store_state_changed.notify_all()
+            raise
+        with self._store_state_changed:
+            self._store_state = _StoreState.CLOSED
+            self._store_state_changed.notify_all()
+
+    def _unregister_buffers(self) -> None:
+        failures = []
+        for ptr in reversed(self._registered):
+            try:
+                rc = self.store.unregister_buffer(ptr)
+                if rc != 0:
+                    logger.error("Mooncake bulk buffer unregister failed: status=%s", rc)
+                    failures.append(ptr)
+            except Exception:
+                logger.exception("Mooncake bulk buffer unregister raised")
+                failures.append(ptr)
+        self._registered = failures[::-1]
+        if failures:
+            # Keep the buffers alive until their owner has closed the Store.
+            raise RuntimeError(f"Mooncake could not unregister {len(failures)} bulk buffers")
+
+    def _release_buffers(self) -> None:
+        """Release memory after successful deregistration or backend Store shutdown."""
+        with self._recv.lock, self._send.lock:
+            self._registered.clear()
+            self._recv.buffer.close()
+            self._send.buffer.close()

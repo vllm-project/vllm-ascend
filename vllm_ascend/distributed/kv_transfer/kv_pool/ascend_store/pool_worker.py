@@ -1558,14 +1558,6 @@ class KVPoolWorker(BaseKVPoolWorker):
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._init_cache_layout()
 
-    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
-        meta = super().build_connector_worker_meta()
-        if self._transfer_layout is not None and self.m_store.transfers_disabled:
-            if meta is None:
-                meta = AscendStoreKVConnectorWorkerMetadata()
-            meta.transfers_disabled = True
-        return meta
-
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
         return False
 
@@ -1869,6 +1861,14 @@ class KVPoolWorker(BaseKVPoolWorker):
                 send_thread.name,
                 send_thread._fatal_error,
             )
+
+    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        meta = super().build_connector_worker_meta()
+        if self._transfer_layout is not None and self.m_store.transfers_disabled:
+            if meta is None:
+                meta = AscendStoreKVConnectorWorkerMetadata()
+            meta.transfers_disabled = True
+        return meta
 
     def _make_sub_key_str(self, base_key: str, effective_rank: int) -> str:
         """Rewrite ``@head_or_tp_rank:<local>`` in serialized ``base_key`` to ``<effective_rank>``.

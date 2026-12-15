@@ -458,19 +458,6 @@ class MooncakeBackend(Backend):
             self.store = self._setup_store()
             self._store_initialized = True
 
-    def _close_store(self) -> None:
-        """Release the store's engine reference after its transfer threads exit."""
-        with self._store_init_lock:
-            if self.store is not None:
-                result = self.store.close()
-                if result not in (None, 0):
-                    raise RuntimeError(f"Mooncake store close failed: {result}")
-                self.store = None
-                self.local_seg = None
-                self._store_initialized = False
-                self._device_regions.clear()
-                self._released_regions.clear()
-
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
         _validate_store_qos()
@@ -660,6 +647,29 @@ class MooncakeBackend(Backend):
             "object after its destination is reused (kvcache-ai/Mooncake#4491). Use an isolated pool."
         )
 
+    def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
+        if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
+            self._register_buffers_with_host_staging(buffers)
+            return
+        ptrs, sizes = buffer_arrays(buffers)
+        if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
+            assert self.store is not None
+            for ptr, size in zip(ptrs, sizes):
+                ret = self.store.register_buffer(ptr, size)
+                if ret != 0:
+                    logger.error(
+                        "Failed to register buffer via store: ptr=%s, length=%s, ret=%s",
+                        ptr,
+                        size,
+                        ret,
+                    )
+                else:
+                    self._device_regions[ptr] = size
+        elif not self._use_fabric_mem:
+            local_hostname = get_ip()
+            global_te.get_transfer_engine(local_hostname, device_name=None)
+            global_te.register_buffer(ptrs, sizes)
+
     def _register_buffers_with_host_staging(self, buffers: list[BufferDescriptor]) -> None:
         if not self._use_store_independent_te:
             raise RuntimeError("Mooncake mixed bulk registration requires a Store-owned transfer engine")
@@ -684,50 +694,6 @@ class MooncakeBackend(Backend):
                     self._host_staging = None
             raise
 
-    def close(self) -> None:
-        # Only staging owns buffers that must be released before worker exit.
-        staging = self._host_staging
-        if staging is not None:
-            staging.shutdown()
-
-    def release_for_recovery(self) -> None:
-        staging = self._host_staging
-        if staging is None:
-            self._close_store()
-            return
-        if staging.transfers_disabled:
-            raise RuntimeError("Cannot recover a retired Mooncake Host staging Store")
-        staging.shutdown()
-        self._host_staging = None
-
-    def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
-        if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
-            self._register_buffers_with_host_staging(buffers)
-            return
-        ptrs, sizes = buffer_arrays(buffers)
-        if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
-            assert self.store is not None
-            for ptr, size in zip(ptrs, sizes):
-                ret = self.store.register_buffer(ptr, size)
-                if ret != 0:
-                    logger.error(
-                        "Failed to register buffer via store: ptr=%s, length=%s, ret=%s",
-                        ptr,
-                        size,
-                        ret,
-                    )
-                else:
-                    self._device_regions[ptr] = size
-        elif not self._use_fabric_mem:
-            local_hostname = get_ip()
-            global_te.get_transfer_engine(local_hostname, device_name=None)
-            global_te.register_buffer(ptrs, sizes)
-
-    @property
-    def transfers_disabled(self) -> bool:
-        staging = self._host_staging
-        return staging is not None and staging.transfers_disabled
-
     def unregister_kv_caches(self) -> None:
         for ptr in self._device_regions:
             if ptr in self._released_regions:
@@ -747,6 +713,40 @@ class MooncakeBackend(Backend):
             if ret != 0:
                 raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
             self._released_regions.remove(ptr)
+
+    @property
+    def transfers_disabled(self) -> bool:
+        staging = self._host_staging
+        return staging is not None and staging.transfers_disabled
+
+    def close(self) -> None:
+        # Only staging owns buffers that must be released before worker exit.
+        staging = self._host_staging
+        if staging is not None:
+            staging.shutdown()
+
+    def release_for_recovery(self) -> None:
+        staging = self._host_staging
+        if staging is None:
+            self._close_store()
+            return
+        if staging.transfers_disabled:
+            raise RuntimeError("Cannot recover a retired Mooncake Host staging Store")
+        staging.shutdown()
+        self._host_staging = None
+
+    def _close_store(self) -> None:
+        """Release the store's engine reference after its transfer threads exit."""
+        with self._store_init_lock:
+            if self.store is not None:
+                result = self.store.close()
+                if result not in (None, 0):
+                    raise RuntimeError(f"Mooncake store close failed: {result}")
+                self.store = None
+                self.local_seg = None
+                self._store_initialized = False
+                self._device_regions.clear()
+                self._released_regions.clear()
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._host_staging is not None:
@@ -781,13 +781,6 @@ class MooncakeBackend(Backend):
         if any(state not in (0, 1) for state in states):
             raise BatchResultShapeError("batch_is_exist returned states other than 0 or 1")
         return [state == 1 for state in states]
-
-    def _build_replicate_config(self) -> ReplicateConfig:
-        config = ReplicateConfig()
-        if self.config.preferred_segment:
-            config.preferred_segment = self.local_seg
-        config.prefer_alloc_in_same_node = self.config.prefer_alloc_in_same_node
-        return config
 
     def _require_store_methods(self, methods: tuple[str, ...], message: str) -> None:
         missing = [name for name in methods if not callable(getattr(self.store, name, None))]
@@ -870,6 +863,13 @@ class MooncakeBackend(Backend):
         if not callable(method):
             raise RuntimeError("Mooncake client does not support batch_get_session_end")
         return int(method(keys))
+
+    def _build_replicate_config(self) -> ReplicateConfig:
+        config = ReplicateConfig()
+        if self.config.preferred_segment:
+            config.preferred_segment = self.local_seg
+        config.prefer_alloc_in_same_node = self.config.prefer_alloc_in_same_node
+        return config
 
     def put(
         self,
