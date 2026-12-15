@@ -1,0 +1,12 @@
+pr: 26319
+entries:
+  - category: performance
+    text: >-
+      Balanced disaggregated KV cache pull traffic across producer replicas in
+      `MooncakeConnectorV2` by persisting per-engine round-robin selection counters
+      across queue items with topology-aware worker phase staggering, enabled
+      automatically for both `request` and `batch` pull modes with no configuration
+      changes. On 4x Ascend A3 1P1D Qwen3-8B workloads (`request` mode), producer
+      replica traffic balanced from 99.7%/0.3% to 50.1%/49.9%, reducing P95 KV pull
+      latency by 7.5%, mean TTFT by 5.0%, and improving throughput by 5.2%.
+    hardware: [A2, A3, A5]
