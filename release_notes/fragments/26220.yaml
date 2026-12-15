@@ -1,0 +1,4 @@
+pr: 26220
+entries:
+  - category: performance
+    text: Qwen3.5 MoE DFlash7 can overlap target input preparation with the wait for accepted token counts during unpadded full-graph decode. Set `enable_dflash_target_length_reuse` to `true` in `--additional-config` to opt in. It defaults to `false`.
