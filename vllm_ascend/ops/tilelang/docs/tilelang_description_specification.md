@@ -45,7 +45,7 @@
 > [!NOTE]
 > **Test Case Instructions**
 >
-> - For nightly coverage, place new accuracy tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`. Both A3 and A5 collect this suite.
+> - For nightly coverage, place new accuracy tests under `tests/e2e/nightly/single_node/ops/singlecard_ops/tilelang/test_<operator>.py`.
 > - Guard each module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`. Import `tilelang` and any modules that require it inside the test or a fixture.
 > - Give the exact test command for your operator. The single-card jobs do not collect the sibling `ops/tilelang/` directory. Run tests there explicitly, as in the Kimi example below.
 > - For inference scenarios, use the actual shapes and parameter combinations adopted by target models rather than arbitrarily constructed ones.

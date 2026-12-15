@@ -221,11 +221,11 @@ pytest -q tests/e2e/pull_request/one_card/test_tilelang_a5.py
 
 These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests and the model coverage described above.
 
-The [A3 and A5 single-card nightly jobs](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/.github/workflows/configs/nightly_config.yaml) both collect `tests/e2e/nightly/single_node/ops/singlecard_ops/`. For scheduled coverage, add new tests under `singlecard_ops/tilelang/test_<operator>.py`.
+The [single-card nightly jobs](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/.github/workflows/configs/nightly_config.yaml) collect `tests/e2e/nightly/single_node/ops/singlecard_ops/`. For scheduled coverage, add new tests under `singlecard_ops/tilelang/test_<operator>.py`.
 
 Guard each module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`. Import `tilelang` and any modules that require it inside the test or a fixture so pytest can collect the module even when TileLang is unavailable.
 
-Extend existing tests in place. The sibling `ops/tilelang/` directory is outside both jobs. Run those tests explicitly on Ascend 950, as in this Kimi RecoverSSM example.
+Extend existing tests in place. These jobs do not collect tests in the sibling `ops/tilelang/` directory. Run those tests explicitly on Ascend 950, as in this Kimi RecoverSSM example.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/tilelang/test_kda_recoverssm.py
