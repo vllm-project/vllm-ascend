@@ -66,6 +66,12 @@ from vllm_ascend.observability.runtime_config._defaults import (
     REPORT_KEYS,
     TOP_LEVEL_KEYS,
 )
+from vllm_ascend.observability.runtime_config.detector_catalog import (
+    DETECTOR_SECTIONS as _CATALOG_DETECTOR_SECTIONS,
+)
+from vllm_ascend.observability.runtime_config.detector_catalog import (
+    validate_registered_detectors,
+)
 from vllm_ascend.observability.runtime_config.dist import (
     _bg_reload_paths,
     _is_distributed_worker_process,
@@ -75,16 +81,6 @@ from vllm_ascend.observability.runtime_config.dist import (
 )
 
 # ---- JSONC ------------------------------------------------------------
-
-
-# Detector catalog wiring lands with the detector package (follow-up PR):
-# no detector sections are registered yet.
-_CATALOG_DETECTOR_SECTIONS: tuple[str, ...] = ()
-
-
-def validate_registered_detectors(detector):
-    """No-op until the detector catalog is wired (follow-up PR)."""
-    return None
 
 
 def _strip_jsonc(text: str) -> str:

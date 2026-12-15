@@ -15,13 +15,10 @@
 
 """P0 UT: RuntimeConfig load / soft-fail / hot-reload / dump flags."""
 
-
 from __future__ import annotations
 
 import json
-
 import time
-
 from pathlib import Path
 
 import pytest
@@ -47,6 +44,75 @@ def test_defaults_dump_and_detectors_off(tmp_path: Path):
     assert cfg.dump_enabled() is False
     assert cfg.auto_dump_max_times() == 0
     assert cfg.detectors_enabled_in(cfg._data) is False
+
+
+def test_startup_overlay_enables_detector(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=False,
+        startup_overlay={
+            "detector": {
+                "token_repeat": {"enabled": True, "window": 8, "repeat_sum_threshold": 4},
+            }
+        },
+    )
+    assert cfg.detector_get("token_repeat", "enabled") is True
+    assert cfg.detector_get("token_repeat", "window") == 8
+
+
+def test_malformed_json_keeps_previous(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+        startup_overlay={
+            "detector": {"token_repeat": {"enabled": True, "window": 16}},
+        },
+    )
+    cfg._reload_interval = 0.01  # UT: avoid waiting fixed 3s
+    assert cfg.detector_get("token_repeat", "enabled") is True
+    # Corrupt file; reload must soft-fail and keep in-memory config.
+    cfg_path.write_text("{not-json", encoding="utf-8")
+    time.sleep(0.02)
+    changed = cfg.reload(force=True)
+    assert changed is False or cfg.detector_get("token_repeat", "enabled") is True
+    assert cfg.detector_get("token_repeat", "window") == 16
+
+
+def test_hot_reload_picks_up_detector_enable(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+    )
+    cfg._reload_interval = 0.01  # UT: avoid waiting fixed 3s
+    assert cfg.detector_get("token_repeat", "enabled") is False
+    _write(
+        cfg_path,
+        {
+            "detector": {
+                "token_repeat": {
+                    "enabled": True,
+                    "window": 8,
+                    "repeat_sum_threshold": 4,
+                    "min_tokens": 4,
+                }
+            }
+        },
+    )
+    time.sleep(0.02)
+    assert cfg.reload(force=True) is True
+    assert cfg.detector_get("token_repeat", "enabled") is True
 
 
 def test_dump_auto_and_manual_exclusive_or_derived(tmp_path: Path):
@@ -78,6 +144,31 @@ def test_actions_default_on_trigger_includes_report(tmp_path: Path):
     assert "report" in actions
 
 
+def test_detector_on_trigger_override_accepted(tmp_path: Path):
+    """Per-detector on_trigger / dump_kv must validate (ActionExecutor reads them)."""
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+        startup_overlay={
+            "detector": {
+                "token_repeat": {
+                    "enabled": True,
+                    "on_trigger": ["report", "dump_kv"],
+                    "dump_kv": {"scope": "request"},
+                },
+                "manual_trigger": {"on_trigger": ["report"]},
+            }
+        },
+    )
+    sec = cfg.detector_section("token_repeat")
+    assert sec.get("on_trigger") == ["report", "dump_kv"]
+    assert cfg.detector_section("manual_trigger").get("on_trigger") == ["report"]
+
+
 def test_dump_manual_trigger_unknown_key_rejected():
     from copy import deepcopy
 
@@ -87,6 +178,30 @@ def test_dump_manual_trigger_unknown_key_rejected():
     data = deepcopy(_DEFAULTS)
     data["dump"]["manual_trigger"] = 2
     with pytest.raises(ValueError, match="unknown key"):
+        validate_runtime_config(data)
+
+
+def test_token_repeat_window_wrong_type_rejected():
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = deepcopy(_DEFAULTS)
+    data["detector"]["token_repeat"]["window"] = "x"
+    with pytest.raises(ValueError, match="detector.token_repeat.window"):
+        validate_runtime_config(data)
+
+
+def test_token_repeat_window_non_integer_float_rejected():
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = deepcopy(_DEFAULTS)
+    data["detector"]["token_repeat"]["window"] = 2.7
+    with pytest.raises(ValueError, match="must be an integer"):
         validate_runtime_config(data)
 
 
@@ -127,6 +242,54 @@ def test_validate_rejects_top_level_reload_interval() -> None:
         validate_runtime_config(data)
 
 
+def test_startup_overlay_unknown_top_level_reload_interval_falls_back(tmp_path: Path):
+    """Bad overlay is rejected at bootstrap; service keeps defaults."""
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+        startup_overlay={
+            "reload_interval_seconds": 999,
+            "detector": {"token_repeat": {"enabled": True}},
+        },
+    )
+    assert "reload_interval_seconds" not in cfg._data
+    # Entire overlay dropped when validate fails — detector overlay not applied.
+    assert cfg.detector_get("token_repeat", "enabled") is False
+
+
+def test_unknown_nested_keys_hard_fail() -> None:
+    """Unknown nested keys (formerly soft-popped) must fail validation."""
+    from copy import deepcopy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    cases = [
+        ("actions", {"queue_max_size": 128}, "queue_max_size"),
+        ("dump", {"free_headroom_bytes": 1}, "free_headroom_bytes"),
+        ("report", {"decode_token_ids": False}, "decode_token_ids"),
+        ("report", {"include_block_ids": False}, "include_block_ids"),
+        ("detector.spec_acceptance", {"short_log_interval_seconds": 9.0}, "short_log_interval_seconds"),
+        ("detector.logits_finite", {"deferred_queue_max": 1}, "deferred_queue_max"),
+        ("detector", {"output_substring": {"enabled": True}}, "output_substring"),
+    ]
+    for path, patch, needle in cases:
+        data = deepcopy(_DEFAULTS)
+        if path == "detector":
+            data["detector"].update(patch)
+        elif path.startswith("detector."):
+            section = path.split(".", 1)[1]
+            data["detector"][section].update(patch)
+        else:
+            data[path].update(patch)
+        with pytest.raises(ValueError, match=needle):
+            validate_runtime_config(data)
+
+
 def test_startup_overlay_dump_dir_overridden_by_ctor(tmp_path: Path):
     cfg_path = tmp_path / "runtime_config.json"
     _write(cfg_path, {})
@@ -151,6 +314,20 @@ def test_startup_overlay_non_dict_raises(tmp_path: Path):
             report_dir=tmp_path / "report",
             startup_overlay=["not", "a", "dict"],
         )
+
+
+def test_startup_overlay_unknown_key_soft_fails_to_defaults(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        startup_overlay={"detector": {"fatal_error": {"enabled": True}}},
+    )
+    # Bad overlay must not kill the service; fall back to defaults.
+    assert cfg.detectors_enabled_in(cfg._data) is False
+    assert cfg.detector_get("token_repeat", "enabled") is False
 
 
 def test_report_dir_explicit(tmp_path: Path):
@@ -285,6 +462,74 @@ def test_bootstrap_overwrite_wipes_prestart_manual_dump_then_hot_reload_rearms(
     assert cfg.consume_manual_dump() is True
     assert cfg.manual_dumps_done() == 1
     assert json.loads(cfg_path.read_text(encoding="utf-8"))["dump"]["manual_dump"] == 1
+
+
+def test_same_mtime_content_change_reloads_via_digest(tmp_path: Path):
+    """Bug #11: same-second equal-size edits must reload via content digest."""
+    import os
+
+    from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
+        TokenRepeatDetector,
+    )
+
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+    )
+    # Equal-length values so st_size can stay stable; pin mtime after rewrite.
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "window": 10}}})
+    assert cfg.reload(force=True) is True
+    assert cfg.detector_get("token_repeat", "window") == 10
+    pinned = cfg._mtime
+    assert pinned is not None
+    version_before = float(cfg.config_version)
+    det = TokenRepeatDetector(runtime_config=cfg, runner=None)
+    assert det.enabled is False
+    assert det._window == 10
+    applied = det._applied_config_version
+
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": False, "window": 33}}})
+    os.utime(cfg_path, (pinned, pinned))
+    assert cfg.reload(force=False) is True
+    assert cfg.detector_get("token_repeat", "window") == 33
+    # Revision must advance even when file mtime is unchanged.
+    assert float(cfg.config_version) > version_before
+    assert cfg._mtime == pinned
+    det.refresh_from_config()
+    assert det._window == 33
+    assert det._applied_config_version != applied
+
+
+def test_touch_same_content_skips_reload(tmp_path: Path):
+    """mtime bump with identical bytes must not re-apply."""
+    import os
+    import time as _time
+
+    cfg_path = tmp_path / "runtime_config.json"
+    _write(cfg_path, {})
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+    )
+    _write(cfg_path, {"detector": {"token_repeat": {"enabled": True, "window": 8}}})
+    assert cfg.reload(force=True) is True
+    assert cfg.detector_get("token_repeat", "window") == 8
+    digest_before = cfg._content_digest
+    # Bump mtime without changing bytes.
+    now = _time.time() + 5
+    os.utime(cfg_path, (now, now))
+    assert cfg.reload(force=False) is False
+    assert cfg._content_digest == digest_before
+    assert cfg.detector_get("token_repeat", "window") == 8
+
+
+# ---- JSONC (loads_jsonc lives in config.py) ---------------------------------
 
 
 def test_loads_jsonc_comments_and_trailing_commas():

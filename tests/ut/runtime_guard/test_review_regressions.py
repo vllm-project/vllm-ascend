@@ -31,6 +31,10 @@ IDs map to review findings:
 
 from __future__ import annotations
 
+import json
+
+import os
+
 import threading
 
 import time
@@ -39,7 +43,17 @@ from pathlib import Path
 
 from types import SimpleNamespace
 
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import torch
+
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
+
+from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
 
 from vllm_ascend.observability.runtime_guard.state import WaveTracker
 
@@ -65,6 +79,47 @@ def test_v4_defaults_bootstrap_loads_and_validates(tmp_path: Path):
     assert cfg.dump_enabled() is False
     assert cfg.report_max_prompt_token_ids() == 100000
     assert cfg.report_max_output_token_ids() == 100000
+
+
+def test_v13_jsonc_comments_and_trailing_commas(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=True,
+    )
+    cfg_path.write_text(
+        """{
+  // enable repeat detection
+  "detector": {
+    "token_repeat": { "enabled": true, "window": 8, }, /* trailing comma above */
+  },
+}""",
+        encoding="utf-8",
+    )
+    os.utime(cfg_path, (time.time() + 10, time.time() + 10))
+    assert cfg.reload(force=True) is True
+    assert cfg.detector_get("token_repeat", "enabled") is True
+    assert cfg.detector_get("token_repeat", "window") == 8
+
+
+def test_v5_bootstrap_invalid_content_falls_back_to_defaults(tmp_path: Path):
+    """Preexisting invalid JSON is ignored at bootstrap; defaults are written over it."""
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg_path.write_text(
+        json.dumps({"detector": {"fatal_error": {"enabled": True}}}),
+        encoding="utf-8",
+    )
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    assert cfg.detectors_enabled_in(cfg._data) is False
+    on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "fatal_error" not in on_disk.get("detector", {})
 
 
 def test_v8a_wave_tracker_discard():
@@ -117,6 +172,215 @@ def test_v8a2_wave_tracker_lock_record_take_concurrent():
     for t in threads:
         t.join(timeout=2.0)
     assert errs == []
+
+
+def test_v10_unknown_detector_key_rejected_on_reload(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg_path.write_text(json.dumps({"detector": {"token_repeat": {"enabled": False}}}), encoding="utf-8")
+    cfg = RuntimeConfig(
+        config_path=cfg_path,
+        report_dir=tmp_path / "report",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    # typo key "windw" must fail the reload loudly instead of silently defaulting
+    cfg_path.write_text(
+        json.dumps({"detector": {"token_repeat": {"enabled": True, "windw": 8}}}),
+        encoding="utf-8",
+    )
+    os.utime(cfg_path, (time.time() + 10, time.time() + 10))
+    assert cfg.reload(force=True) is False
+    assert cfg.detector_get("token_repeat", "enabled") is False
+
+
+def test_req_index_for_flat_token_short_qsl():
+    import numpy as np
+
+    from vllm_ascend.observability.runtime_guard.detector.logits_finite import req_index_for_flat_token
+
+    qsl = np.asarray([0, 3], dtype=np.int64)  # only one interval, but num_reqs=3
+    assert req_index_for_flat_token(1, qsl, num_reqs=3) == 0
+    assert req_index_for_flat_token(5, qsl, num_reqs=3) is None
+
+
+def test_v12b_logits_finite_decode_rows_still_attributed():
+    section = {"enabled": True}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["a", "b"])
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    logits = torch.randn(2, 8)
+    logits[1, :] = float("nan")
+    det.check_all(logits=logits, logits_indices=None, input_batch=input_batch)
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "b"
+
+
+def test_v12c_logits_finite_alerts_same_step_no_window():
+    """Dirty logits alert on the same step's check_deferred (no multi-step OR)."""
+    section = {"enabled": True}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["a"])
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    dirty = torch.randn(1, 8)
+    dirty[0, 0] = float("nan")
+    det.check_all(logits=dirty, logits_indices=None, input_batch=input_batch)
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "a"
+    assert alerts[0].detail.get("finite_kind") == "nan"
+    assert "window_tokens" not in alerts[0].detail
+
+
+def test_v12c2_logits_finite_hit_resolved_before_enqueue():
+    """item_sync=true: indices/kind resolved at pre-sample (logits rewrite harmless)."""
+    section = {"enabled": True, "item_sync": True}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["a"])
+    qsl = __import__("numpy").asarray([0, 10], dtype="int64")
+    input_batch.query_start_loc_np = qsl
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    logits = torch.randn(2, 4)
+    logits[1, :] = float("nan")
+    idx = torch.tensor([0, 1], dtype=torch.long)
+    det.check_all(logits=logits, logits_indices=idx, input_batch=input_batch)
+    idx.fill_(-1)
+    logits.fill_(0.0)
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "a"
+    assert alerts[0].detail.get("flat_token_index") == 1
+    assert alerts[0].detail.get("finite_kind") == "nan"
+
+
+def test_v12c3_logits_finite_async_item_gate_survives_logits_rewrite():
+    """Default async: gate uses precomputed row_finite after logits rewrite.
+
+    finite_kind may no longer be nan (documented); attribution must still fire.
+    """
+    section = {"enabled": True}  # item_sync defaults false
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["a"])
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+    assert det._item_sync is False
+
+    logits = torch.randn(1, 8)
+    logits[0, 0] = float("nan")
+    det.check_all(logits=logits, logits_indices=None, input_batch=input_batch)
+    # Simulate grammar bitmask / buffer reuse after pre-sample hook returns.
+    logits.fill_(0.0)
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "a"
+    assert alerts[0].detail.get("violation") == "non_finite_logits"
+
+
+def test_v12c4_logits_finite_item_sync_bool_validated():
+    import copy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = copy.deepcopy(_DEFAULTS)
+    assert data["detector"]["logits_finite"]["item_sync"] is False
+    data["detector"]["logits_finite"]["item_sync"] = True
+    validate_runtime_config(data)
+    assert data["detector"]["logits_finite"]["item_sync"] is True
+    data["detector"]["logits_finite"]["item_sync"] = "yes"
+    with pytest.raises(ValueError, match="item_sync"):
+        validate_runtime_config(data)
+
+
+def test_v12c5_logits_finite_async_gate_merges_late_skip():
+    """Stop-detect landing between launch and resolve must still skip the req.
+
+    Launch-time skip (``b``) and late skip at ``check_deferred`` (``a``) merge
+    at resolve time; un-skipped hits (``c``) still alert.
+    """
+    section = {"enabled": True}  # item_sync defaults false
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["a", "b", "c"])
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    logits = torch.randn(3, 8)
+    logits[0, 0] = float("nan")
+    logits[1, 0] = float("inf")
+    logits[2, 0] = float("nan")
+    det.check_all(logits=logits, logits_indices=None, input_batch=input_batch, skip_req_ids={"b"})
+    # "a" enters stop-detect only after the gate was launched.
+    alerts = det.check_deferred(skip_req_ids={"a"})
+    assert [a.req_id for a in alerts] == ["c"]
+    assert not det._pending_gates
+
+
+def test_v12d_logits_finite_check_every_tokens_rejected():
+    import copy
+
+    from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+
+    data = copy.deepcopy(_DEFAULTS)
+    data["detector"]["logits_finite"] = {
+        "enabled": True,
+        "check_every_tokens": 100,
+    }
+    with pytest.raises(ValueError, match="unknown key"):
+        validate_runtime_config(data)
+
+
+def test_v12e_logits_finite_skip_stopped_on_hot_path():
+    """detection_stopped reqs must not enqueue; all-stopped skips .item() work."""
+    section = {"enabled": True}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    input_batch = SimpleNamespace(req_ids=["a", "b"])
+    runner = SimpleNamespace(input_batch=input_batch)
+    det = LogitsFiniteDetector(runtime_config=rc, runner=runner)
+
+    dirty = torch.randn(2, 8)
+    dirty[:, 0] = float("nan")
+    det.check_all(
+        logits=dirty,
+        logits_indices=None,
+        input_batch=input_batch,
+        skip_req_ids={"a"},
+    )
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "b"
+
+    det.check_all(
+        logits=dirty,
+        logits_indices=None,
+        input_batch=input_batch,
+        skip_req_ids={"a", "b"},
+    )
+    assert det.check_deferred() == []
 
 
 def _quota_rc(max_times: int, cooldown: float) -> SimpleNamespace:
@@ -180,6 +444,223 @@ def test_v15c_stop_detect_after_reap_does_not_resurrect():
     RequestGuardStore.reset_for_tests()
 
 
+def test_v16b_spec_acceptance_clear_finished_history():
+    from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
+
+    section = {"enabled": True, "window": 2}
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    det = SpecAcceptanceDetector(runtime_config=rc, runner=None)
+    det._history["r1"].append((1, 2, [1, 2], [1]))
+    det.clear_finished("r1")
+    assert "r1" not in det._history
+
+
+def test_v17_spec_acceptance_short_batch_no_index_error():
+    from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
+
+    section = {
+        "enabled": True,
+        "window": 2,
+        "low_threshold": 0.3,
+        "len_low_threshold": 1.4,
+        "high_threshold": 0.96,
+        "len_high_threshold": 2.8,
+    }
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    runner = SimpleNamespace(
+        tp_rank=1,
+        speculative_config=SimpleNamespace(),
+        input_batch=SimpleNamespace(req_ids=["a", "b"], num_draft_tokens_per_req=None),
+        requests=None,
+    )
+    det = SpecAcceptanceDetector(runtime_config=rc, runner=runner)
+    sampled = torch.tensor([[7, 8, 9, 10], [7, 8, 9, 10]])
+    with patch(
+        "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.get_pp_group",
+        return_value=SimpleNamespace(is_last_rank=True),
+    ):
+        alerts = det.check_all(sampled, [1])  # accepted shorter than req_ids
+    assert isinstance(alerts, list)
+
+
+def test_v17_spec_acceptance_none_accepted_token_nums_returns_empty():
+    from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
+
+    section = {
+        "enabled": True,
+        "window": 2,
+        "low_threshold": 0.3,
+        "len_low_threshold": 1.4,
+        "high_threshold": 0.96,
+        "len_high_threshold": 2.8,
+    }
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    runner = SimpleNamespace(
+        tp_rank=1,
+        speculative_config=SimpleNamespace(),
+        input_batch=SimpleNamespace(req_ids=["a"], num_draft_tokens_per_req=None),
+        requests=None,
+    )
+    det = SpecAcceptanceDetector(runtime_config=rc, runner=runner)
+    sampled = torch.tensor([[7, 8, 9, 10]])
+    with patch(
+        "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.get_pp_group",
+        return_value=SimpleNamespace(is_last_rank=True),
+    ):
+        assert det.check_all(sampled, None) == []
+
+
+def test_v17d_spec_acceptance_high_rate_below_len_high_no_alert():
+    """Normal high accept: rate can be 1.0 but accept_len below len_high → no alert."""
+    from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
+
+    section = {
+        "enabled": True,
+        "window": 2,
+        "low_threshold": 0.3,
+        "len_low_threshold": 1.4,
+        "high_threshold": 0.96,
+        "len_high_threshold": 2.8,
+    }
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    # draft_len=2 → full accept gives accept_len=2.0 < 2.8 even at rate=1.0
+    runner = SimpleNamespace(
+        tp_rank=0,
+        speculative_config=SimpleNamespace(),
+        input_batch=SimpleNamespace(req_ids=["r1"], num_draft_tokens_per_req=[2]),
+        requests=None,
+    )
+    det = SpecAcceptanceDetector(runtime_config=rc, runner=runner)
+    sampled = torch.tensor([[7, 8, 9]])  # draft+bonus
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.get_pp_group",
+            return_value=SimpleNamespace(is_last_rank=True),
+        ),
+        patch(
+            "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.runner_tp_rank",
+            return_value=0,
+        ),
+    ):
+        for _ in range(2):
+            alerts = det.check_all(sampled, [3], req_ids=["r1"])  # accepted_token_num=3
+        assert alerts == []
+        assert len(det._history["r1"]) == 2
+
+
+def test_v17e_spec_acceptance_low_rate_triggers_incident():
+    """Low accept rate + low accept_len over a filled window → alert."""
+    from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
+
+    section = {
+        "enabled": True,
+        "window": 2,
+        "low_threshold": 0.3,
+        "len_low_threshold": 1.4,
+        "high_threshold": 0.96,
+        "len_high_threshold": 2.8,
+    }
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    # draft_len=10, accepted_token_num=1 → accepted_draft=0 → rate=0, accept_len=0
+    runner = SimpleNamespace(
+        tp_rank=0,
+        speculative_config=SimpleNamespace(),
+        input_batch=SimpleNamespace(req_ids=["r1"], num_draft_tokens_per_req=[10]),
+        requests=None,
+    )
+    det = SpecAcceptanceDetector(runtime_config=rc, runner=runner)
+    sampled = torch.tensor([[7] + list(range(10))])
+    with (
+        patch(
+            "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.get_pp_group",
+            return_value=SimpleNamespace(is_last_rank=True),
+        ),
+        patch(
+            "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.runner_tp_rank",
+            return_value=0,
+        ),
+    ):
+        assert det.check_all(sampled, [1], req_ids=["r1"]) == []  # window not full
+        alerts = det.check_all(sampled, [1], req_ids=["r1"])
+    assert len(alerts) == 1
+    assert alerts[0].incident_type == "spec_acceptance"
+    assert alerts[0].req_id == "r1"
+    assert alerts[0].detail["acceptance_rate"] < 0.3
+
+
+def test_v17b_spec_acceptance_v2_threads_req_ids_without_input_batch():
+    """v2: runner.input_batch is None; req_ids must come from SamplePhaseResult."""
+    from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
+
+    section = {
+        "enabled": True,
+        "window": 1,
+        "low_threshold": 0.3,
+        "len_low_threshold": 1.4,
+        "high_threshold": 0.96,
+        "len_high_threshold": 2.8,
+    }
+    rc = SimpleNamespace(
+        detector_section=lambda name: section,
+        detector_get=lambda sec, key, default=None: section.get(key, default),
+    )
+    runner = SimpleNamespace(
+        tp_rank=0,
+        speculative_config=SimpleNamespace(),
+        input_batch=None,
+        requests=None,
+    )
+    det = SpecAcceptanceDetector(runtime_config=rc, runner=runner)
+    sampled = torch.tensor([[7, 8, 9, 10], [7, 8, 9, 10]])
+    with patch(
+        "vllm_ascend.observability.runtime_guard.detector.spec_acceptance.get_pp_group",
+        return_value=SimpleNamespace(is_last_rank=True),
+    ):
+        assert det.check_all(sampled, [0, 0]) == []
+        alerts = det.check_all(sampled, [0, 0], req_ids=["r1", "r2"])
+    assert "r1" in det._history and "r2" in det._history
+    assert isinstance(alerts, list)
+
+
+def test_v17c_check_after_spec_forwards_req_ids():
+    """Processor/DetectorManager must pass SamplePhaseResult.req_ids_output_copy."""
+    from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
+
+    seen: dict[str, object] = {}
+
+    class _FakeSpec:
+        def check_all(self, sampled, accepted, skip_req_ids=None, req_ids=None):
+            seen["req_ids"] = req_ids
+            seen["skip"] = skip_req_ids
+            return []
+
+    runner = SimpleNamespace(tp_rank=0, input_batch=None)
+    rc = SimpleNamespace(
+        detector_section=lambda _name: {"enabled": True},
+        detector_get=lambda _sec, _key, default=None: default,
+    )
+    mgr = DetectorManager(runtime_config=rc, runner=runner, detection_gate=lambda: True)
+    mgr._spec_det = _FakeSpec()  # type: ignore[method-assign]
+    mgr._gated = lambda _phase: False  # type: ignore[method-assign]
+    mgr.check_after_spec(sampled_tokens=[[1]], accepted_token_nums=[0], req_ids=["cmpl-a"])
+    assert seen["req_ids"] == ["cmpl-a"]
+
+
 def test_v18h_apply_config_payload_bumps_follower_reload_ts(tmp_path: Path):
     """Followers must advance _last_reload_ts even when data is None."""
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
@@ -202,6 +683,71 @@ def test_v18h_apply_config_payload_bumps_follower_reload_ts(tmp_path: Path):
     assert changed is False
     assert cfg._last_reload_ts >= before
     assert cfg.config_due_local() is False
+
+
+def test_v21_bootstrap_overwrites_existing_file_with_defaults(tmp_path: Path, monkeypatch):
+    import vllm_ascend.observability.runtime_config.config as cfg
+
+    cfg_file = tmp_path / "runtime" / "config" / "runtime_config.json"
+    cfg_file.parent.mkdir(parents=True)
+    cfg_file.write_text('{"detector": {"token_repeat": {"enabled": true}}}', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    rc = cfg.RuntimeConfig(config_path=None)
+    assert rc.detector_get("token_repeat", "enabled", True) is False
+    assert rc.persist_bootstrap_config() is True
+    on_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert on_disk["detector"]["token_repeat"]["enabled"] is False
+    assert rc.detector_get("token_repeat", "window", 0) == int(cfg._DEFAULTS["detector"]["token_repeat"]["window"])
+    assert "output_substring" not in on_disk.get("detector", {})
+
+
+def test_v21b_default_path_missing_file_pure_defaults(tmp_path: Path, monkeypatch):
+    import vllm_ascend.observability.runtime_config.config as cfg
+
+    monkeypatch.chdir(tmp_path)
+    rc = cfg.RuntimeConfig(config_path=None)
+    assert rc.detector_get("token_repeat", "enabled", True) is False
+    assert "output_substring" not in (rc._data.get("detector") or {})
+
+
+def test_v21c_pre_bootstrap_file_ignored_on_reload(tmp_path: Path):
+    """A JSON written before this process's bootstrap must not leak in via the
+    first hot-reload (the race where the background reloader reads the stale
+    file before ``persist_bootstrap_config`` overwrites it)."""
+    import vllm_ascend.observability.runtime_config.config as cfg
+
+    cfg_file = tmp_path / "runtime_config.json"
+    # Hand-edit written well before bootstrap: token_repeat enabled.
+    cfg_file.write_text('{"detector": {"token_repeat": {"enabled": true}}}', encoding="utf-8")
+    past = time.time() - 100
+    os.utime(cfg_file, (past, past))
+
+    rc = cfg.RuntimeConfig(
+        config_path=str(cfg_file),
+        report_dir=tmp_path / "report",
+        ensure_file=False,  # production: persist deferred to persist_bootstrap_config
+        hot_reload=True,
+    )
+    # Bootstrap ignores the stale file: detector stays at its default (off).
+    assert rc.detector_get("token_repeat", "enabled", True) is False
+    # A non-forced reload must NOT apply the pre-bootstrap file either.
+    assert rc.reload(force=False) is False
+    assert rc.detector_get("token_repeat", "enabled", True) is False
+
+    # Writer persists the effective startup config (defaults), overwriting stale.
+    assert rc.persist_bootstrap_config() is True
+    on_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert on_disk["detector"]["token_repeat"]["enabled"] is False
+
+    # A genuine post-bootstrap hot-reload edit IS picked up.
+    data = json.loads(cfg_file.read_text(encoding="utf-8"))
+    data["detector"]["token_repeat"]["enabled"] = True
+    cfg_file.write_text(json.dumps(data), encoding="utf-8")
+    future = time.time() + 10
+    os.utime(cfg_file, (future, future))
+    assert rc.reload(force=False) is True
+    assert rc.detector_get("token_repeat", "enabled", False) is True
 
 
 def test_v23_dump_root_default_json_and_startup_seed(tmp_path: Path, monkeypatch):
@@ -276,6 +822,31 @@ def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
     assert rank_gate.anomaly_check_rank_skip_reason(runner0) == "not last PP rank"
 
 
+def test_v25b_manager_skips_when_gated(tmp_path, monkeypatch):
+    import vllm_ascend.observability.runtime_config.config as cfg
+
+    monkeypatch.chdir(tmp_path)
+    rc = cfg.RuntimeConfig(config_path=None)
+    rc._data["detector"]["logits_finite"]["enabled"] = True
+    runner = SimpleNamespace(tp_rank=0, tp_size=1, input_batch=SimpleNamespace(req_ids=[]))
+
+    gated = DetectorManager(runtime_config=rc, runner=runner, detection_gate=lambda: False)
+    calls = {"n": 0}
+
+    def _boom(*_a, **_k):
+        calls["n"] += 1
+        return []
+
+    gated._logits_finite_det.check_all = _boom
+    assert gated.check_before_sample(logits=None, input_batch=None) == []
+    assert calls["n"] == 0
+
+    open_mgr = DetectorManager(runtime_config=rc, runner=runner, detection_gate=lambda: True)
+    open_mgr._logits_finite_det.check_all = _boom
+    assert open_mgr.check_before_sample(logits=None, input_batch=None) == []
+    assert calls["n"] == 1
+
+
 def test_v27c_zombie_with_stuck_cpu_jobs_force_reaps():
     """Post-reap late append: finished + mark=None + cpu_jobs must not stick forever."""
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
@@ -344,3 +915,88 @@ def test_v29b_finished_index_survives_reuse_cycle():
         assert store.list_reapable(current_wave=9) == []
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+def test_v30c_partial_disable_clears_detector_private_state_not_store():
+    """Turning off one detector calls on_disabled; shared Store IO stays."""
+    from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
+        TokenRepeatDetector,
+        TokenRepeatState,
+    )
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("r1")
+        store.set_prompt_token_ids("r1", [1, 2])
+        store.append_output_ids("r1", [3, 4])
+
+        cfg = MagicMock()
+        cfg.config_version = 1.0
+        cfg.detector_section.return_value = {
+            "enabled": False,
+            "window": 8,
+            "repeat_sum_threshold": 4,
+            "min_tokens": 0,
+            "consecutive_hits": 1,
+            "ignore_token_ids": [],
+        }
+        det = TokenRepeatDetector(runtime_config=cfg, runner=None)
+        det._enabled = True
+        det._states["r1"] = TokenRepeatState()
+        det._consumed_len["r1"] = 2
+        det._alerted.add("r1")
+
+        # Simulate a control/hot-reload bump so refresh re-applies the section.
+        cfg.config_version = 2.0
+        det.refresh_from_config()
+
+        assert det.enabled is False
+        assert det._states == {}
+        assert det._consumed_len == {}
+        assert det._alerted == set()
+        st = store.get_state("r1")
+        assert st is not None
+        assert st.prompt_token_ids == [1, 2]
+        assert st.output_token_ids == [3, 4]
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v30d_refresh_skips_unchanged_config_version():
+    """Per-step refresh is a no-op until RuntimeConfig.config_version moves."""
+    from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
+        TokenRepeatDetector,
+    )
+
+    cfg = MagicMock()
+    cfg.config_version = 1.0
+    cfg.detector_section.return_value = {
+        "enabled": True,
+        "window": 8,
+        "repeat_sum_threshold": 4,
+        "min_tokens": 0,
+        "consecutive_hits": 1,
+        "ignore_token_ids": [],
+    }
+    det = TokenRepeatDetector(runtime_config=cfg, runner=None)
+    assert det._applied_config_version == 1.0
+    assert det.enabled is True
+
+    with patch.object(det, "_apply_detector_section") as apply:
+        det.refresh_from_config()
+        apply.assert_not_called()
+
+    cfg.config_version = 2.0
+    cfg.detector_section.return_value = {
+        "enabled": False,
+        "window": 8,
+        "repeat_sum_threshold": 4,
+        "min_tokens": 0,
+        "consecutive_hits": 1,
+        "ignore_token_ids": [],
+    }
+    det.refresh_from_config()
+    assert det.enabled is False
+    assert det._applied_config_version == 2.0

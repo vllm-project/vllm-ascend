@@ -15,11 +15,9 @@
 
 """UT: build_runtime_config_from_additional bootstrap entry."""
 
-
 from __future__ import annotations
 
 import json
-
 from pathlib import Path
 
 import pytest
@@ -28,7 +26,6 @@ from vllm_ascend.observability.runtime_config import (
     ADDITIONAL_CONFIG_STRIP_KEYS,
     build_runtime_config_from_additional,
 )
-
 from vllm_ascend.observability.runtime_config._defaults import HOT_RELOAD_INTERVAL_SECONDS
 
 
@@ -38,6 +35,26 @@ def test_strip_keys_cover_runtime_keys():
     assert "runtime_config_hot_reload" in ADDITIONAL_CONFIG_STRIP_KEYS
     assert "runtime_report_dir" in ADDITIONAL_CONFIG_STRIP_KEYS
     assert "runtime_dump_dir" in ADDITIONAL_CONFIG_STRIP_KEYS
+
+
+def test_from_additional_builds_overlay(tmp_path: Path):
+    cfg_path = tmp_path / "runtime_config.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+    boot = build_runtime_config_from_additional(
+        {
+            "runtime_config_path": str(cfg_path),
+            "runtime_config_hot_reload": False,
+            "runtime_report_dir": str(tmp_path / "reports"),
+            "runtime_config": {
+                "detector": {"token_repeat": {"enabled": True, "window": 12}},
+            },
+        }
+    )
+    assert boot.path == str(cfg_path)
+    assert boot.hot_reload is False
+    assert boot.runtime_config.hot_reload_enabled is False
+    assert boot.runtime_config.detector_get("token_repeat", "enabled") is True
+    assert boot.runtime_config.detector_get("token_repeat", "window") == 12
 
 
 def test_from_additional_hot_reload_uses_fixed_interval(tmp_path: Path):

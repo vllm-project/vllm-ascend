@@ -30,16 +30,11 @@ DUMP_FREE_HEADROOM_BYTES: int = 5 * 1024 * 1024 * 1024
 SPEC_SHORT_LOG_INTERVAL_SECONDS: float = 2.0
 LOGITS_FINITE_DEFERRED_QUEUE_MAX: int = 256
 
-# Detector catalog wiring lands with the detector package (follow-up PR):
-# no detector sections are registered yet, so defaults/keys are empty.
-def build_detector_defaults() -> dict[str, Any]:
-    """``detector`` object defaults for ``runtime_config.json``."""
-    return {}
-
-
-def detector_param_keys() -> dict[str, frozenset[str]]:
-    return {}
-
+# Detector catalog (imports detector classes; only needs constants above).
+from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402
+    build_detector_defaults,
+    detector_param_keys,
+)
 
 _DEFAULTS: dict[str, Any] = {
     # Hot-reload on/off is startup-only (additional_config.runtime_config_hot_reload);
