@@ -5,21 +5,17 @@ and changes to speculative Verify, state Commit, or their warmup and dispatch.
 Treat the PR's implementation as an unproven proposal. Start with the necessary
 behavior in the base and its production caller.
 
-## 1. Verify pinned upstream behavior
+## 1. Establish the baseline
 
 - `L2-replay-ssm#pinned-upstream` [Default: SHOULD-FIX]: Inspect the reviewed
   revision, any companion operator revision, and the vLLM revision selected by
   the runtime or pinned CI dependency. Trace the active caller and state
   contract from speculative Verify to grouped Commit and the next decode step.
 
-## 2. Confirm scope from the base-to-head diff
-
 - `L2-replay-ssm#change-scope` [Default: SHOULD-FIX]: Confirm the requested
   behavior and review scope. Identify the base production entry point,
   reachable trigger, participating components, and first observable effect.
   Attribute each finding to its owning operator or integration PR in a stack.
-
-## 3. Find comparable implementations
 
 - `L2-replay-ssm#reuse-operator-interface` [Default: SHOULD-FIX]: Compare the
   pinned upstream caller and compatible Ascend operator paths. Trace model
@@ -27,7 +23,11 @@ behavior in the base and its production caller.
   Verify common input, output, and state semantics and preserve upstream group
   scheduling. Reuse the existing entry point when it satisfies the contract.
 
-## 4. Review production mechanisms before their details
+## 2. Judge the smallest correct change
+
+Use the baseline to decide whether the proposed mechanism is needed before
+checking its individual branches and state. Verify the smallest viable change
+through the actual caller on each affected path.
 
 - `L2-replay-ssm#operator-ownership` [Default: MUST-FIX]: Require removal of
   backend selection, fallback, layout adaptation, and backend-specific setup
@@ -68,16 +68,7 @@ behavior in the base and its production caller.
   computation is chunked. Keep algorithm names, hardware execution, and backend
   implementation terminology distinct throughout code, tests, and documents.
 
-## 5. Review regression coverage
-
-- `L2-replay-ssm#test-reuse` [Default: SHOULD-FIX]: Inspect existing test cases,
-  fixtures, and helpers first and extend the closest existing test. Require a
-  distinct observable failure per retained case across unit, operator, and
-  nightly coverage, counting parameterized variants individually. Flag
-  private-wiring assertions, duplicate guarantees, and parameter combinations
-  with equivalent behavior. Verify that CI selects the affected execution path.
-
-## 6. Check the PR description and evidence
+## 3. Check the PR description, evidence, and regression coverage
 
 - `L2-replay-ssm#performance-evidence` [Default: SHOULD-FIX]: Check that any
   recurrent versus chunked Verify comparison uses matched hardware, precision,
@@ -86,8 +77,14 @@ behavior in the base and its production caller.
   participating groups, launches per Commit, synchronization, and JIT. Record
   missing runtime measurements as coverage gaps and keep conclusions scoped to
   the tested workload and revisions.
+- `L2-replay-ssm#test-reuse` [Default: SHOULD-FIX]: Inspect existing test cases,
+  fixtures, and helpers first and extend the closest existing test. Require a
+  distinct observable failure per retained case across unit, operator, and
+  nightly coverage, counting parameterized variants individually. Flag
+  private-wiring assertions, duplicate guarantees, and parameter combinations
+  with equivalent behavior. Verify that CI selects the affected execution path.
 
-## 7. Report each finding at its location
+## 4. Report and follow up
 
 Sort findings by severity and anchor each issue to the relevant diff line. Give
 separate findings for separate oversized conditionals. State the reachable
