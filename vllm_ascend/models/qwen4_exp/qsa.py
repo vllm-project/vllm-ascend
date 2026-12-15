@@ -2120,22 +2120,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if use_qwen4_compatibility_backend() and (
             getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp.")
         ):
-            # 310P draft runs outside target position preparation. Gather
-            # the draft layer's own rotary cache instead of target cos/sin.
-            q_width = self.q_size * (2 if self.attn_output_gate else 1)
-            q, k, v = qkv.split((q_width, self.kv_size, self.kv_size), dim=-1)
-            q = q.reshape(-1, self.num_heads, q_width // self.num_heads)
-            gate = None
-            if self.attn_output_gate:
-                q, gate = q.chunk(2, dim=-1)
-                gate = gate.flatten(-2)
-            q = apply_qsa_rope(self.rotary_emb, positions, self.q_norm(q))
-            k = k.reshape(-1, self.num_kv_heads, self.head_dim)
-            k = apply_qsa_rope(self.rotary_emb, positions, self.k_norm(k))
-            if gate_out is not None and gate is not None:
-                gate_out.copy_(gate.view_as(gate_out))
-                gate = gate_out.view(gate.shape)
-            return q.flatten(-2), k.flatten(-2), v, gate
+            from vllm_ascend._310p.models.qwen4_exp.qsa import project_mtp_qkv_gate
+
+            return project_mtp_qkv_gate(self, qkv, positions, gate_out)
         # MTP FULL graph reuses the temporary rotary-cache workspace, so keep
         # the graph-safe decomposition for the draft layer.
         if (

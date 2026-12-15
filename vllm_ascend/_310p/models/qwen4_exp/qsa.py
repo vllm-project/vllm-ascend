@@ -6,6 +6,32 @@
 import torch
 
 
+def project_mtp_qkv_gate(
+    layer,
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    gate_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    from vllm_ascend.models.qwen4_exp.qsa import apply_qsa_rope
+
+    # 310P draft runs outside target position preparation. Gather
+    # the draft layer's own rotary cache instead of target cos/sin.
+    q_width = layer.q_size * (2 if layer.attn_output_gate else 1)
+    q, k, v = qkv.split((q_width, layer.kv_size, layer.kv_size), dim=-1)
+    q = q.reshape(-1, layer.num_heads, q_width // layer.num_heads)
+    gate = None
+    if layer.attn_output_gate:
+        q, gate = q.chunk(2, dim=-1)
+        gate = gate.flatten(-2)
+    q = apply_qsa_rope(layer.rotary_emb, positions, layer.q_norm(q))
+    k = k.reshape(-1, layer.num_kv_heads, layer.head_dim)
+    k = apply_qsa_rope(layer.rotary_emb, positions, layer.k_norm(k))
+    if gate_out is not None and gate is not None:
+        gate_out.copy_(gate.view_as(gate_out))
+        gate = gate_out.view(gate.shape)
+    return q.flatten(-2), k.flatten(-2), v, gate
+
+
 def dense_paged_qsa(
     query,
     key,
