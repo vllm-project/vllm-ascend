@@ -189,6 +189,9 @@ def postprocess_mamba_fused_kernel(
     # Compute source and destination addresses based on state type
     # conv_width > 0 means this is a conv state (get_conv_copy_spec logic)
     # conv_width == 0 means this is a temporal state (get_temporal_copy_spec logic)
+    # conv_width < 0 means this is a positional state (get_positional_copy_spec
+    # logic): its one block holds every speculative token's entry, so it is
+    # copied from the source block whatever was accepted.
     is_conv_state = conv_width > 0
 
     if is_conv_state:
@@ -205,7 +208,8 @@ def postprocess_mamba_fused_kernel(
             num_elems_to_copy = (conv_width - accept_token_bias).to(tl.int64) * state_inner_size
             copy_size = num_elems_to_copy * state_elem_size
     else:
-        actual_src_block_idx = src_block_idx + accept_token_bias
+        src_bias = tl.where(conv_width < 0, 0, accept_token_bias)
+        actual_src_block_idx = src_block_idx + src_bias
         actual_src_block_id = tl.load(block_table_base + actual_src_block_idx).to(tl.int64)
         src_addr = state_base_addr + actual_src_block_id * state_block_stride
         dst_addr = state_base_addr + dest_block_id * state_block_stride

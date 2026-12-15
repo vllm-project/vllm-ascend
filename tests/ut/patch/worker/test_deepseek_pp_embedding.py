@@ -49,6 +49,13 @@ def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant
             draft_model_config=SimpleNamespace(may_use_target_embed=True),
         ),
     )
+    # Main resolves the draft class to decide target-embed reuse; the fake
+    # draft config has no registry entry, so stub the class lookup. Release
+    # reads `may_use_target_embed` and never calls this.
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.get_model_cls",
+        lambda _mc: type("_Draft", (), {"has_own_embed_tokens": False}),
+    )
     initial = torch.nn.Embedding(65, 2) if group.is_first_rank or existing else PPMissingLayer()
 
     def original_init(model, *, vllm_config, prefix):

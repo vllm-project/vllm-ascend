@@ -134,7 +134,7 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
     else:
         impl.hisparse_cache.host_block_table = host_block_table
         impl.hisparse_cache.resolve_residency = lambda *args, **kwargs: physical_decode
-    impl._attention_physical = read_physical_indices
+    impl._attention_physical = read_physical_indices  # type: ignore[method-assign]
 
     query = torch.empty((num_input_tokens, 12, 512), dtype=torch.bfloat16)
     query_tail = torch.empty((num_input_tokens, 12, 64), dtype=torch.bfloat16)

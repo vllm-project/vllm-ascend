@@ -317,6 +317,48 @@ _stale_modules = [
 for _m in _stale_modules:
     del sys.modules[_m]
 
+# A few batch tests swap the ``vllm`` package (or one of its submodules) in
+# ``sys.modules`` to import a patch in isolation. If such a swap is not fully
+# unwound, the real package object stays in place but a later ``import
+# vllm.<x>`` is a no-op because ``vllm.<x>`` is still cached, so
+# ``getattr(vllm, "<x>")`` and pytest's dotted monkeypatch resolution fail.
+# Keep the real package and re-attach the cached submodules before each test.
+import vllm as _vllm_package  # noqa: E402
+
+_VLLM_REAL_PACKAGE = _vllm_package
+_VLLM_WATCHED_SUBMODULES = ("v1", "model_executor", "distributed", "utils", "ir", "compilation", "envs", "platforms")
+
+
+def _vllm_package_needs_repair() -> bool:
+    package = sys.modules.get("vllm")
+    if package is not _VLLM_REAL_PACKAGE:
+        return True
+    for name in _VLLM_WATCHED_SUBMODULES:
+        module = sys.modules.get(f"vllm.{name}")
+        if module is not None and getattr(package, name, None) is not module:
+            return True
+    return False
+
+
+def _repair_vllm_package_attrs() -> None:
+    package = _VLLM_REAL_PACKAGE
+    if sys.modules.get("vllm") is not package:
+        sys.modules["vllm"] = package
+    for name, module in list(sys.modules.items()):
+        if not name.startswith("vllm.") or not isinstance(module, types.ModuleType):
+            continue
+        parent_name, _, child = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and getattr(parent, child, None) is not module:
+            setattr(parent, child, module)
+
+
+@pytest.fixture(autouse=True)
+def _restore_vllm_package_imports():
+    if _vllm_package_needs_repair():
+        _repair_vllm_package_attrs()
+    yield
+
 
 @pytest.fixture(autouse=True)
 def _clear_enable_sp_before_test():

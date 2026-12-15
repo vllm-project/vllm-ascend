@@ -757,19 +757,20 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
+            assert cache is not None, "hisparse_cache must be initialized when num_decode > 0"
             if vllm_version_is("0.34.0"):
+                source_block_table = cache.source_block_table
                 resolve_residency = cache.swap_in
-                host_block_table = cache.source_block_table
             else:
+                source_block_table = cache.host_block_table
                 resolve_residency = cache.resolve_residency
-                host_block_table = cache.host_block_table
-            assert host_block_table is not None
+            assert source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
             physical = resolve_residency(
                 metadata.req_id_per_token[:num_decode],
-                block_table=host_block_table,
+                block_table=source_block_table,
                 logical_topk_indices=logical[:num_decode],
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],

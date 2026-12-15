@@ -42,6 +42,7 @@ def make_query_metadata(query_lengths):
 
 def make_speculator():
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    # vLLM main reads speculator.dtype in attn_vllm_config.
     spec.dtype = torch.bfloat16
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
@@ -52,7 +53,9 @@ def make_speculator():
     spec.requires_non_causal = True
     spec.vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(dtype=spec.dtype),
+        # vLLM main wraps the draft config in with_draft_dtype(config, dtype),
+        # which reads vllm_config.model_config.dtype.
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, pipeline_parallel_size=1),
     )
     spec.draft_model_config = SimpleNamespace(

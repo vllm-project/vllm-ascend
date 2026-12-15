@@ -38,12 +38,19 @@ if vllm_version_is("0.34.0"):
 else:
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
+BLOCK_SIZE = 16
+
 
 def _device_managers(coordinator):
-    return coordinator.resident_managers if vllm_version_is("0.34.0") else coordinator.device_managers
+    if vllm_version_is("0.34.0"):
+        return coordinator.resident_managers
+    return coordinator.device_managers
 
 
-BLOCK_SIZE = 16
+def _pending_imports(coordinator):
+    if vllm_version_is("0.34.0"):
+        return coordinator._pending_imports
+    return coordinator._pending_import_tokens
 
 
 def _transfer_config(pool_connector):

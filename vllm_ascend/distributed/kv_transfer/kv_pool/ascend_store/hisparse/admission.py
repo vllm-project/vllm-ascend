@@ -12,6 +12,17 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.utils import vllm_version_is
 
+# Upstream main renamed the HiSparse resident manager to the device manager;
+# keep one local name so the subclass below reads the same on both trees.
+if vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[import-not-found]
+        HiSparseResidentManager,  # type: ignore[attr-defined]  # type: ignore[import-not-found]
+    )
+else:
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[import-not-found]
+        HiSparseDeviceManager as HiSparseResidentManager,
+    )
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_utils import KVCacheBlock

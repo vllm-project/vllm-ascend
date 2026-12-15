@@ -15,7 +15,10 @@ from vllm_ascend.utils import vllm_version_is
 if vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
 else:
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager, HiSparseHotManager
+    from vllm.v1.core.single_type_kv_cache_manager import (  # type: ignore[import-not-found]
+        HiSparseDeviceManager,
+        HiSparseHotManager,
+    )
 
 
 def prepare_pcp_query_metadata(metadata, states, local_states, world_size):

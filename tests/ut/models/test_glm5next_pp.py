@@ -123,6 +123,13 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
             else None
         ),
     )
+    # Main resolves the draft class to decide target-embed reuse; the fake
+    # draft config has no registry entry, so stub the class lookup. Release
+    # reads `may_use_target_embed` and never calls this.
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.get_model_cls",
+        lambda _mc: type("_Draft", (), {"has_own_embed_tokens": False}),
+    )
     target = Glm5NextModel(vllm_config=config)
     if not has_embedding:
         assert isinstance(target.embed_tokens, PPMissingLayer)

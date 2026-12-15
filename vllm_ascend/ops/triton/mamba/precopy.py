@@ -83,7 +83,10 @@ def _copy_mamba_state_block(
             tl.store(dst_ptr + offset + offsets, data, mask=mask)
         return
 
-    actual_src_block_id = tl.load(block_table_base + src_col + token_bias).to(tl.int64)
+    # A positional state (conv_width < 0) is copied from the source block
+    # whatever was accepted; see get_positional_copy_spec.
+    src_bias = tl.where(conv_width < 0, 0, token_bias)
+    actual_src_block_id = tl.load(block_table_base + src_col + src_bias).to(tl.int64)
     src_addr = state_base_addr + actual_src_block_id * state_block_stride
     copy_size = state_inner_size * state_elem_size
     copy_size_u64 = copy_size // 8

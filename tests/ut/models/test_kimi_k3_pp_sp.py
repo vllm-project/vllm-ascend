@@ -654,6 +654,13 @@ def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream,
         model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=not share_embed)
     )
     namespace["spec_decode_needs_target_embed"] = spec_decode_needs_target_embed
+    # Main resolves the draft class to decide target-embed reuse; the fake
+    # draft config has no registry entry, so stub the class lookup to report
+    # the test's `share_embed` intent. Release reads `may_use_target_embed`.
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.get_model_cls",
+        lambda _mc: type("_Draft", (), {"has_own_embed_tokens": not share_embed}),
+    )
     draft_hf = SimpleNamespace()
     if stream is not None:
         draft_hf.dflash_config = {"aux_hidden_stream": stream}

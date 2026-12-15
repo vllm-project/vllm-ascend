@@ -57,6 +57,10 @@ def handle():
         request_state_indices=torch.tensor([7, 9], dtype=torch.int32),
         is_group_leader=True,
     )
+    if vllm_version_is("0.34.0"):
+        runtime.resident_source_index = 0
+    else:
+        runtime.device_group_index = 0
     cache = HiSparseCacheHandle(runtime)
     cache.view = NS(cache=torch.zeros(12, 8, dtype=torch.uint8))
     cache.slot_mapping = torch.tensor([10, 11, -1, 12, 13, -1])
@@ -175,6 +179,7 @@ def make_connector(padded_tokens=3):
     if not vllm_version_is("0.34.0"):
         active.kv_checksum_worker = None
     active._start_load_kv = Mock()
+    active.kv_checksum_worker = None  # type: ignore[attr-defined]
     gathered_slots = torch.full((3, padded_tokens * 2), -1)
     manager = NS(
         global_batch=global_batch,

@@ -169,7 +169,12 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
             {},
             torch.empty(0),
             None,
-            *[torch.zeros(16) for _ in range(6)],
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
+            torch.zeros(16),
             dp_sync_state=target_sync,
             dummy_run=dummy,
         )

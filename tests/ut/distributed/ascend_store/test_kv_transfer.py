@@ -179,7 +179,7 @@ class TestKVTransferThread(unittest.TestCase):
         store = FakeStore(exists_result or [])
         db = FakeTokenDatabase()
         t = KVTransferThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=16,
             tp_rank=0,
@@ -288,7 +288,7 @@ class TestKVTransferThread(unittest.TestCase):
 class TestLayerStoreRequestTracking(unittest.TestCase):
     def test_multiple_pending_saves_finish_only_after_all_complete(self):
         thread = KVCacheStoreLayerSendingThread(
-            FakeStore(),
+            FakeStore(),  # type: ignore[arg-type]
             FakeTokenDatabase(),
             block_size=16,
             tp_rank=0,
@@ -330,7 +330,7 @@ class TestGVALayerTransferFailures(unittest.TestCase):
         )
         save_finished = threading.Event()
         thread = KVCacheStoreLayerSendingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=FakeTokenDatabase(),
             block_size=16,
             tp_rank=0,
@@ -451,7 +451,7 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
             gvas_array=np.asarray([100]),
         )
         thread = KVCacheStoreLayerRecvingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=FakeTokenDatabase(),
             block_size=16,
             tp_rank=0,
@@ -641,7 +641,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         store = FakeStore(exists_result or [0, 0, 0, 0])
         db = FakeTokenDatabase(block_size=block_size)
         t = KVCacheStoreSendingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=block_size,
             tp_rank=0,
@@ -1487,7 +1487,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         store = FakeStore([0, 0])
         db = FakeTokenDatabase()
         t = KVCacheStoreSendingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=16,
             tp_rank=0,
@@ -1550,7 +1550,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         store = FakeStore([0, 0])
         db = MaskedFakeTokenDatabase(masks=(StoreMask([True, True, False]),))
         t = KVCacheStoreSendingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=16,
             tp_rank=0,
@@ -1757,9 +1757,9 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
         pending_imports = {"r1": 16}
         if vllm_version_is("0.34.0"):
-            coordinator._pending_imports = pending_imports
+            coordinator._pending_imports = pending_imports  # type: ignore[attr-defined]
         else:
-            coordinator._pending_import_tokens = pending_imports
+            coordinator._pending_import_tokens = pending_imports  # type: ignore[attr-defined]
             # This test checks completion notification. No real pages need to be restored.
             coordinator.device_managers = ()
         hisparse = HiSparseConnector.__new__(HiSparseConnector)
@@ -1893,17 +1893,22 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         if vllm_version_is("0.34.0"):
             with patch.object(coordinator, "complete_host_import") as publish:
                 scheduler._update_from_kv_xfer_finished(result)
-            if any(rank_failures):
-                publish.assert_not_called()
-            else:
-                publish.assert_called_once_with("r1", 16)
         else:
+            coordinator.device_managers = ()  # type: ignore[attr-defined]
             with patch.object(coordinator, "finish_host_import", wraps=coordinator.finish_host_import) as publish:
                 scheduler._update_from_kv_xfer_finished(result)
+        if any(rank_failures) and vllm_version_is("0.34.0"):
+            publish.assert_not_called()
+        elif vllm_version_is("0.34.0"):
+            publish.assert_called_once_with("r1", 16)
+        else:
             publish.assert_called_once_with("r1", failed=any(rank_failures), restore=not abort)
         assert not pool._async_loading_req_ids
         assert pool._failed_external_load_req_ids == ({"r1"} if any(rank_failures) and not abort else set())
-        assert not pending_imports
+        if vllm_version_is("0.34.0"):
+            assert not coordinator._pending_imports  # type: ignore[attr-defined]
+        else:
+            assert not coordinator._pending_import_tokens  # type: ignore[attr-defined]
         if abort:
             assert not scheduler._aborted_kv_loads
             assert not scheduler.requests
@@ -1922,7 +1927,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         assert host_call.args[1:] == ([[1032]], [[16]])
 
     def test_receive_drain_discards_preempted_results_and_retains_unpolled_results(self):
-        thread = KVCacheStoreRecvingThread(FakeStore(), FakeTokenDatabase(), 16, tp_rank=0)
+        thread = KVCacheStoreRecvingThread(FakeStore(), FakeTokenDatabase(), 16, tp_rank=0)  # type: ignore[arg-type]
         failed = [
             ReqMeta(req_id=req_id, block_ids_by_group=[[2], [3]]) for req_id in ("preempted", "failed", "waiting")
         ]
@@ -1946,11 +1951,11 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
                     store = FakeStore()
                     db = MaskedFakeTokenDatabase(masks=([True], [True]))
                     db.cache_coordinator = MagicMock(enable_partial_hash_hits=partial_hits)
-                    db.process_token_key_strings_with_block_ids = MagicMock(
+                    db.process_token_key_strings_with_block_ids = MagicMock(  # type: ignore[method-assign]
                         return_value=iter([(0, 16, "key", b"hash", 1)])
                     )
                     thread = KVCacheStoreRecvingThread(
-                        m_store=store,
+                        m_store=store,  # type: ignore[arg-type]
                         token_database=db,
                         block_size=16,
                         tp_rank=0,
@@ -1979,7 +1984,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         store = FakeStore()
         db = FakeTokenDatabase()
         t = KVCacheStoreRecvingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=16,
             tp_rank=0,
@@ -2005,7 +2010,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
     def test_async_get_uses_only_locally_projected_groups(self):
         store = FakeStore()
         thread = KVCacheStoreRecvingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=make_projected_database(),
             block_size=[16, 16],
             tp_rank=0,
@@ -2024,7 +2029,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         store = FakeStore()
         db = MaskedFakeTokenDatabase(masks=([True, False],))
         t = KVCacheStoreRecvingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=16,
             tp_rank=0,
@@ -2050,7 +2055,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
     def test_rank_rotation_keeps_partial_get_failure_with_its_block(self):
         store = FakeStore()
         db = FakeTokenDatabase()
-        thread = KVCacheStoreRecvingThread(store, db, 16, tp_rank=1)
+        thread = KVCacheStoreRecvingThread(store, db, 16, tp_rank=1)  # type: ignore[arg-type]
         request = ReqMeta(
             req_id="rank1",
             token_len_chunk=48,
@@ -2092,7 +2097,7 @@ class TestLayerBatchBuilder(unittest.TestCase):
             "is_last_chunk": True,
         }
         values.update(overrides)
-        return ReqMeta(**values)
+        return ReqMeta(**values)  # type: ignore[arg-type]
 
     def test_builds_layer_addresses(self):
         request = self._make_request()
@@ -2152,7 +2157,7 @@ class TestKVTransferTpMismatchDispatch(unittest.TestCase):
         store = FakeStore(exists_result or [0, 0, 0, 0])
         db = FakeTokenDatabase()
         t = KVCacheStoreSendingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=16,
             tp_rank=0,
@@ -2170,7 +2175,7 @@ class TestKVTransferTpMismatchDispatch(unittest.TestCase):
         store = FakeStore([0, 0, 0, 0])
         db = FakeTokenDatabase()
         t = KVCacheStoreRecvingThread(
-            m_store=store,
+            m_store=store,  # type: ignore[arg-type]
             token_database=db,
             block_size=16,
             tp_rank=0,
@@ -2323,8 +2328,9 @@ def test_bulk_get_rejects_missing_or_misaligned_statuses(result):
 
 def test_bulk_get_validates_every_location_before_issuing_reads():
     store = MagicMock(spec=MemcacheBackend)
+    invalid_locations: list[MemoryLocation] = [MemoryLocation.DEVICE, "host"]  # type: ignore[list-item]
     with pytest.raises(ValueError, match="bulk GET memory location"):
         get_bulk_by_memory_location(
-            store, ["valid", "invalid"], [[100], [200]], [[8], [8]], memory_locations=[MemoryLocation.DEVICE, "host"]
+            store, ["valid", "invalid"], [[100], [200]], [[8], [8]], memory_locations=invalid_locations
         )
     store.get.assert_not_called()

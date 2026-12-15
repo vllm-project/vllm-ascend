@@ -229,14 +229,14 @@ def run_qsa_hisparse(
         logical.copy_(_expand_decode_indices(compact[decode]))
         group.set_logical_topk_ready(0)
         if vllm_version_is("0.34.0"):
-            resolve_residency = cache.swap_in
-            host_block_table = cache.source_block_table
+            source_block_table = cache.source_block_table  # type: ignore[attr-defined]
+            resolve_residency = cache.swap_in  # type: ignore[attr-defined]
         else:
+            source_block_table = cache.host_block_table
             resolve_residency = cache.resolve_residency
-            host_block_table = cache.host_block_table
         physical = resolve_residency(
             metadata.req_id_per_token[decode],
-            block_table=host_block_table,
+            block_table=source_block_table,
             logical_topk_indices=logical,
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],

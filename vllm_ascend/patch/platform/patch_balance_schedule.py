@@ -301,6 +301,7 @@ class BalanceScheduler(Scheduler):
                         publication_inputs=publication_inputs,
                     )
 
+            # A partial prefill must leave enough known tokens for all draft modules.
             if vllm_version_is("0.34.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
             else:

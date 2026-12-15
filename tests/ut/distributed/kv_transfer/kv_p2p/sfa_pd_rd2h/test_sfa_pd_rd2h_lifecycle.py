@@ -60,6 +60,10 @@ def _runner_connector(connector, multi):
     combined._draft_host_mirror_save_hook = None
     combined._extra_async_saves = {}
     combined._connector_metadata = None
+    # Upstream MultiConnector initializes these in __init__; this bare object
+    # skips it, and bind_connector_metadata() reads _range_load on new vLLM.
+    combined._range_load = False
+    combined._async_load_progress = {}
     combined._configure_layerwise_reuse_completion()
     return combined
 
@@ -107,7 +111,8 @@ def test_producer_prepares_before_forward_and_preserves_target_state_for_mtp(
     worker.indexer_group_idx = 1
     worker.stage_layer_names = [f"model.layers.{i}.self_attn" for i in range(3)]
     worker.layer_metadata = {
-        name: SimpleNamespace(tensor_group_idx=[0, 1], has_indexer=True) for name in worker.stage_layer_names
+        name: SimpleNamespace(tensor_group_idx=[0, 1], has_indexer=True)  # type: ignore[misc]
+        for name in worker.stage_layer_names
     }
     sender = MagicMock()
     sender.send_queue = queue.Queue()

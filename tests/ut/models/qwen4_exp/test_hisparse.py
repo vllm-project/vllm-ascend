@@ -158,8 +158,8 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     slots = torch.arange(3)
     cache.write_target.return_value = resident, slots, slots.numel()
     physical = torch.tensor([[8, 9, 10, 11, 16, 17, 18]], dtype=torch.int32)
-    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
-    resolve.return_value = physical
+    cache.swap_in.return_value = physical
+    cache.resolve_residency.return_value = physical
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     group.stage_prefill_rows.return_value = resident.expand(table.numel(), -1, -1), table, prefill_requests
     layer = SimpleNamespace(
@@ -184,14 +184,23 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
     monkeypatch.setattr(hisparse, "_attend_resolved_rows", attend_decode)
     monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
-    hisparse.run_qsa_hisparse(layer, metadata, side, selection, query, query, query, torch.empty_like(query))
+    hisparse.run_qsa_hisparse(
+        layer,  # type: ignore[arg-type]
+        metadata,  # type: ignore[arg-type]
+        side,
+        selection,
+        query,
+        query,
+        query,
+        torch.empty_like(query),  # type: ignore[arg-type]
+    )
 
     store.assert_called_once()
     cache.finish_kv_update.assert_called_once_with()
-    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
-    resolve.assert_called_once()
+    residency = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    residency.assert_called_once()
     torch.testing.assert_close(
-        resolve.call_args.kwargs["logical_topk_indices"], torch.arange(7, dtype=torch.int32)[None, :]
+        residency.call_args.kwargs["logical_topk_indices"], torch.arange(7, dtype=torch.int32)[None, :]
     )
     attend_decode.assert_called_once()
     torch.testing.assert_close(attend_decode.call_args.args[2], physical)
@@ -228,11 +237,20 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
     monkeypatch.setattr(hisparse, "_attend_resolved_rows", Mock())
     selected = torch.tensor([[0, 4, 5, 6]], dtype=torch.int32)
-    hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, torch.empty_like(query))
+    hisparse.run_qsa_hisparse(
+        layer,  # type: ignore[arg-type]
+        metadata,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        selected,
+        query,
+        query,
+        query,
+        torch.empty_like(query),  # type: ignore[arg-type]
+    )
 
     store.assert_not_called()
-    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
-    resolve.assert_called_once()
+    residency = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    residency.assert_called_once()
 
 
 def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch):
@@ -267,8 +285,8 @@ def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch
     hisparse.init_qsa_hisparse(layer, object())
     assert layer.index_group.logical_topk_indices.shape == (1, 1027)
     selection = torch.cat((torch.arange(256), torch.tensor([1024, 1025, -1]))).to(torch.int32)[None]
-    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
-    resolve.return_value = torch.zeros(1, 1027, dtype=torch.int32)
+    residency = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    residency.return_value = torch.zeros(1, 1027, dtype=torch.int32)
     metadata = SimpleNamespace(
         num_actual_tokens=1,
         num_decode_tokens=1,
@@ -280,6 +298,6 @@ def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch
     monkeypatch.setattr(hisparse, "_attend_resolved_rows", Mock())
     query = torch.zeros(1, 1, 8)
     hisparse.run_qsa_hisparse(layer, metadata, None, selection, query, query, query, torch.empty_like(query))
-    logical = resolve.call_args.kwargs["logical_topk_indices"]
+    logical = residency.call_args.kwargs["logical_topk_indices"]
     torch.testing.assert_close(logical[0, :1026], torch.arange(1026, dtype=torch.int32))
     assert logical[0, -1] == -1

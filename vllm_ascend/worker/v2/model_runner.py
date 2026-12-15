@@ -1291,10 +1291,19 @@ class NPUModelRunner(GPUModelRunner):
             num_scheduled_draft_tokens = total_num_draft_tokens
             self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
             if vllm_version_is("0.34.0"):
-                reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
+                (
+                    cu_num_logits,
+                    query_start_loc,
+                    total_num_draft_tokens,
+                    num_admitted_draft_tokens,
+                ) = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
             else:
-                reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
-            cu_num_logits, query_start_loc, total_num_draft_tokens, num_admitted_draft_tokens = reallocated
+                (
+                    cu_num_logits,
+                    query_start_loc,
+                    total_num_draft_tokens,
+                    num_admitted_draft_tokens,
+                ) = adaptive_verification_manager.reallocate_drafts(idx_mapping)
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
                 "Adaptive verification budget: requests=%d, scheduled_drafts=%d, admitted_drafts=%d, "
@@ -1907,19 +1916,24 @@ class NPUModelRunner(GPUModelRunner):
         self.debugger.step(**kwargs)
 
     @staticmethod
-    def _log_adaptive_verification_costs(manager: Any, slots: np.ndarray) -> None:
+    def _log_adaptive_verification_costs(manager: Any, idx_mapping_np: np.ndarray | None = None) -> None:
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
         if vllm_version_is("0.34.0"):
-            slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
+            req_ids = list(scheduled)
+            num_reqs = len(req_ids)
+            slots = [manager.req_states.req_id_to_index[req_id] for req_id in req_ids]
             capacities = np.array(list(scheduled.values()))
             base_tokens = sum(non_draft.values())
         else:
-            capacities = scheduled
-            base_tokens = int(non_draft.sum())
+            # Main keeps the batch arrays instead of per-request dicts.
+            assert idx_mapping_np is not None
+            num_reqs = len(idx_mapping_np)
+            slots = np.asarray(idx_mapping_np)
+            capacities = np.asarray(scheduled)
+            base_tokens = int(np.asarray(non_draft).sum())
         confidence = manager._stale_confidences[manager._stale_idx].np[slots].astype(np.float64)
-        num_reqs = len(capacities)
         valid = np.arange(manager.num_speculative_steps)[None, :] < capacities[:, None]
         scores = np.sort(np.cumprod(confidence, axis=1)[valid])[::-1]
         max_budget = min(len(scores), max(0, manager._max_total_logits - num_reqs * manager.num_bonus_tokens))

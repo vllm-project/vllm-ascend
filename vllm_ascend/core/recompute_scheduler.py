@@ -359,6 +359,8 @@ class RecomputeScheduler(Scheduler):
                         publication_inputs=publication_inputs,
                     )
 
+            # Multi-module MTP: avoid ending a prefill chunk within
+            # num_prefill_lookahead of the prefill end.
             if vllm_version_is("0.34.0"):
                 num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
             else:
@@ -821,6 +823,8 @@ class RecomputeScheduler(Scheduler):
                                 publication_inputs=publication_inputs,
                             )
 
+                    # Multi-module MTP: avoid ending a prefill chunk within
+                    # num_prefill_lookahead of the prefill end.
                     if vllm_version_is("0.34.0"):
                         num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
                     else:

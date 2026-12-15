@@ -280,7 +280,8 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
         assert hot == replace(base_hot, kv_cache_spec=replace(base_hot.kv_cache_spec, blocks_per_request=48))
     else:
         assert base_hot.manager_config.params.blocks_per_request == 32
-        assert hot == replace(base_hot, manager_config=base_hot.manager_config.replace_params(blocks_per_request=48))
+        manager_config = base_hot.manager_config.replace_params(blocks_per_request=48)
+        assert hot == replace(base_hot, manager_config=manager_config)  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize("method", [None, "ngram", "ngram_gpu"])
@@ -400,8 +401,12 @@ def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
 
     assert _get_kv_cache_bytes_per_block(groups[1:], layout) == stride_kib * 1024
     assert len(pages) == 2 * len(expected_sizes)
-    device_suffix = "resident" if vllm_version_is("0.34.0") else "device"
-    for suffix, role_groups in ((device_suffix, pages[: len(expected_sizes)]), ("hot", pages[len(expected_sizes) :])):
+    resident_suffix = "resident" if vllm_version_is("0.34.0") else "device"
+    role_groups_by_suffix = (
+        (resident_suffix, pages[: len(expected_sizes)]),
+        ("hot", pages[len(expected_sizes) :]),
+    )
+    for suffix, role_groups in role_groups_by_suffix:
         assert [len(group.layer_names) for group in role_groups] == expected_sizes
         assert [name for group in role_groups for name in group.layer_names] == [
             f"{name}.hisparse_{suffix}" for name in layer_names
@@ -692,6 +697,7 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
+    assert p is not None
     results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
