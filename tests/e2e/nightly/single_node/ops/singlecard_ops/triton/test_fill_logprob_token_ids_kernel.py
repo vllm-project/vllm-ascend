@@ -314,7 +314,7 @@ class TestFillLogprobTokenIdsKernel:
             17 * 1024 * 1024 + 512 * 1024,
             17 * 1024 * 1024 + 640 * 1024,
         )
-        held = []
+        held: list[torch.Tensor] = []
         try:
             for pad_bytes in pad_sizes:
                 held.clear()
