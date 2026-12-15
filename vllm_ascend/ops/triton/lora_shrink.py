@@ -51,7 +51,7 @@ def _bgmv_rows_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    # Reuse one activation vector while reducing a_ptr small block of A rows.
+    # Reuse one activation vector while reducing a small block of A rows.
     for p in range(tl.program_id(0), jobs, tl.num_programs(0)):
         row = (p // (RANK // BLOCK_R)).to(tl.int64)
         slot = tl.load(ids_ptr + row)
@@ -86,8 +86,7 @@ def _bgmv_dot_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    # Only for one/two adapter slots. A single task owns every output tile.
-    # Select by token on the device, even if ids_ptr change between graph replays.
+    # Each token can switch between the two slots or become inactive on replay.
     t = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     j = tl.arange(0, BLOCK_N)
     slot = tl.load(ids_ptr + t, mask=t < rows, other=-1)
@@ -110,20 +109,21 @@ def _bgmv_dot_kernel(
             acc = tl.dot(xv, tl.trans(av), acc, out_dtype=tl.float32)
         selected = tl.where(slot[:, None] == s, acc, selected)
     dest = out_ptr + t[:, None].to(tl.int64) * RANK + j[None, :]
-    mask = (t[:, None] < rows) & (j[None, :] < RANK)
-    old = tl.load(dest, mask=mask, other=0.0)
-    tl.store(dest, tl.where(live[:, None], selected * scale, old), mask=mask)
+    tl.store(dest, selected * scale, mask=live[:, None] & (j[None, :] < RANK))
 
 
 @triton.jit
-def _segment(ids_ptr, lengths_ptr, seq):
-    # Lengths and slots can change between graph replays.
-    first = 0
-    for i in range(seq):
-        first += tl.load(lengths_ptr + i).to(tl.int32)
-    size = tl.load(lengths_ptr + seq).to(tl.int32)
+def _segment(ids_ptr, lengths_ptr, seq, rows):
+    # Punica only updates the active prefix. An old start offset can point
+    # into a new segment. Use the same length prefix as native Expand.
+    first = tl.full((), 0, tl.int64)
+    for begin in range(0, seq, 128):
+        i = begin + tl.arange(0, 128)
+        lengths = tl.load(lengths_ptr + i, mask=i < seq, other=0)
+        first += tl.sum(lengths, axis=0)
+    size = tl.minimum(tl.load(lengths_ptr + seq), rows - first)
     slot = tl.load(ids_ptr + seq)
-    return first, size, slot
+    return first, size.to(tl.int32), slot
 
 
 @triton.jit
@@ -146,13 +146,13 @@ def _sgmv_dot_kernel(
 ):
     pid = tl.program_id(0)
     seq, block = pid // tiles, pid % tiles
-    first, size, slot = _segment(ids_ptr, lengths_ptr, seq)
-    if (slot < 0) | (slot >= slots):
+    first, size, slot = _segment(ids_ptr, lengths_ptr, seq, rows)
+    if (slot < 0) | (slot >= slots) | (first >= rows) | (size <= 0):
         return
     # A replay can have a longer segment than capture, with the same total T.
     for tile in range(block, tl.cdiv(size, BLOCK_M), tiles):
         local = tile * BLOCK_M + tl.arange(0, BLOCK_M)
-        row = first.to(tl.int64) + local
+        row = first + local
         live = (local < size) & (row >= 0) & (row < rows)
         rank = tl.arange(0, BLOCK_N)
         acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
@@ -194,9 +194,9 @@ def _sgmv_vector_kernel(
 ):
     pid = tl.program_id(0)
     seq, block = pid // tiles, pid % tiles
-    first, size, slot = _segment(ids_ptr, lengths_ptr, seq)
+    first, size, slot = _segment(ids_ptr, lengths_ptr, seq, rows)
     local, r = block // RANK, block % RANK
-    row = first.to(tl.int64) + local
+    row = first + local
     if (slot >= 0) & (slot < slots) & (local < size) & (row >= 0) & (row < rows):
         acc = tl.zeros((BLOCK_K,), tl.float32)
         for step in range(tl.cdiv(HIDDEN, BLOCK_K)):

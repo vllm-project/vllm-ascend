@@ -42,6 +42,7 @@ def _patch_c_ascend(**ops):
 def test_shrink_dispatch(segmented, device, capturing, triton_available, supported):
     x = torch.ones(3, 16)
     a = torch.ones(2, 8, 16)
+    a[1].mul_(2)
     out = torch.zeros(3, 8)
     ids = torch.tensor([0, 1] if segmented else [0, 1, 1])
     lengths = torch.tensor([1, 2])
@@ -57,7 +58,9 @@ def test_shrink_dispatch(segmented, device, capturing, triton_available, support
     native = Mock()
     with (
         patch.dict("sys.modules", {"vllm_ascend.ops.triton.lora_shrink": fake}),
-        patch.object(lora_ops, "_HAS_TRITON", triton_available),
+        # The package can import even when vLLM has no active Triton driver.
+        patch.object(lora_ops, "_HAS_TRITON", True),
+        patch.object(lora_ops, "HAS_TRITON", triton_available),
         patch.object(lora_ops, "_lora_is_capturing", return_value=capturing),
         patch.object(lora_ops, "get_ascend_device_type", return_value=lora_ops.AscendDeviceType[device]),
         _patch_c_ascend(sgmv_shrink=native, bgmv_shrink=native),
@@ -70,7 +73,7 @@ def test_shrink_dispatch(segmented, device, capturing, triton_available, support
     attempt = device in ("A3", "A5") and capturing and triton_available
     assert fake.try_lora_shrink.called == attempt
     if attempt and supported:
-        torch.testing.assert_close(out, torch.full_like(out, 8.0))
+        torch.testing.assert_close(out, torch.tensor([8.0, 16.0, 16.0]).view(-1, 1).expand_as(out))
         native.assert_not_called()
     else:
         native.assert_called_once()

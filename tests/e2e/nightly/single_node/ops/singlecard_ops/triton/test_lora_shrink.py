@@ -28,7 +28,7 @@ def test_lora_shrink_replay(rows, hidden, rank, slots, segmented, dtype):
     a = (torch.randn(slots, rank, hidden, generator=gen) * 0.01).to(dtype)
     x_npu = x.npu()[:, :hidden]
     a_npu = a.npu().unsqueeze(1)
-    out = torch.full((rows, rank), -3.0, device="npu")
+    out = torch.full((rows, rank), -3.0, device="npu", dtype=torch.float32)
     ids = torch.zeros(4 if segmented else rows, device="npu", dtype=torch.long)
     hint = rows // 4
     lengths = torch.full_like(ids, hint) if segmented else None
@@ -36,7 +36,8 @@ def test_lora_shrink_replay(rows, hidden, rank, slots, segmented, dtype):
     def run():
         assert try_lora_shrink(x_npu, a_npu, out, ids, 0.5, lengths, hint)
 
-    run()
+    # Production eager warmup uses AscendC. Do not precompile this variant
+    # by calling the Triton wrapper before capture.
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
@@ -49,12 +50,19 @@ def test_lora_shrink_replay(rows, hidden, rank, slots, segmented, dtype):
     if segmented:
         sizes = torch.tensor([1, 0, rows - 2, 1])
         lengths.copy_(sizes)
-    for current in (route, torch.full_like(route, slots - 1)):
+    for replay, current in enumerate((route, torch.full_like(route, slots - 1))):
+        if segmented and replay:
+            # Only the live prefix is updated. An earlier long request left
+            # a stale second segment that must not run past the first one.
+            lengths.copy_(torch.tensor([rows, 4095, 1, 1]))
+            current[1:] = 0
         ids.copy_(current)
         out.fill_(-3.0)
         graph.replay()
-        mapping = current.repeat_interleave(sizes) if segmented else current
-        expected = torch.full((rows, rank), -3.0)
+        mapping = current
+        if segmented:
+            mapping = current[:1].expand(rows) if replay else current.repeat_interleave(sizes)
+        expected = torch.full((rows, rank), -3.0, dtype=torch.float32)
         for slot in mapping.unique().tolist():
             if slot >= 0:
                 mask = mapping == slot

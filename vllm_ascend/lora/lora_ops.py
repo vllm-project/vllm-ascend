@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -36,7 +37,7 @@ except ImportError:
 def _use_triton_shrink() -> bool:
     # The extra launch overhead can outweigh the device savings in eager mode.
     return (
-        _HAS_TRITON and _lora_is_capturing() and get_ascend_device_type() in (AscendDeviceType.A3, AscendDeviceType.A5)
+        HAS_TRITON and _lora_is_capturing() and get_ascend_device_type() in (AscendDeviceType.A3, AscendDeviceType.A5)
     )
 
 
