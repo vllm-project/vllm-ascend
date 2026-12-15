@@ -33,11 +33,13 @@ def _make_wrapper(
     no_lora=False,
     device_type=AscendDeviceType.A2,
     capturing=False,
+    use_custom_lora_ops=True,
 ) -> PunicaWrapperNPU:
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper.is_prefill = is_prefill
     wrapper.no_lora = no_lora
     wrapper.ascend_device_type = device_type
+    wrapper._use_custom_lora_ops = use_custom_lora_ops
     wrapper._in_graph_mode = Mock(return_value=capturing)
     wrapper.bgmv_shrink = Mock()
     wrapper.bgmv_expand = Mock()
@@ -150,33 +152,33 @@ def test_lora_linear_falls_back_to_matmul_when_rank_exceeds_slice() -> None:
 
 def test_prefill_calls_sgmv_when_lora_active() -> None:
     wrapper = _make_wrapper(is_prefill=True, no_lora=False)
-    y = torch.zeros(2, 8)
-    x = torch.ones(2, 4)
-    weights = torch.ones(2, 8, 4)
+    y = torch.zeros(2, 16, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    weights = torch.ones(2, 16, 16, dtype=torch.bfloat16)
     wrapper._apply_shrink(y, x, weights, 1.0)
-    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper._apply_expand(y, x, weights, 0, 16, True)
     wrapper.sgmv_shrink.assert_called_once()
     wrapper.sgmv_expand_slice.assert_called_once()
 
 
 def test_prefill_shrink_and_expand_skip_when_no_lora() -> None:
     wrapper = _make_wrapper(is_prefill=True, no_lora=True)
-    y = torch.zeros(2, 8)
-    x = torch.ones(2, 4)
-    weights = torch.ones(2, 8, 4)
+    y = torch.zeros(2, 16, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    weights = torch.ones(2, 16, 16, dtype=torch.bfloat16)
     wrapper._apply_shrink(y, x, weights, 1.0)
-    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper._apply_expand(y, x, weights, 0, 16, True)
     wrapper.sgmv_shrink.assert_not_called()
     wrapper.sgmv_expand_slice.assert_not_called()
 
 
 def test_decode_always_invokes_bgmv() -> None:
     wrapper = _make_wrapper(is_prefill=False, no_lora=True)
-    y = torch.zeros(2, 8)
-    x = torch.ones(2, 4)
-    weights = torch.ones(2, 8, 4)
+    y = torch.zeros(2, 32, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    weights = torch.ones(2, 16, 16, dtype=torch.bfloat16)
     wrapper._apply_shrink(y, x, weights, 0.5)
-    wrapper._apply_expand(y, x, weights, 2, 4, False)
+    wrapper._apply_expand(y, x, weights, 16, 16, False)
     wrapper.bgmv_shrink.assert_called_once()
     wrapper.bgmv_expand_slice.assert_called_once()
     assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], torch.tensor([0, 1]))
@@ -200,11 +202,11 @@ def test_use_sgmv_selects_kernel_by_phase_device_and_capture(is_prefill, capturi
 
 def test_prefill_falls_back_to_bgmv_during_graph_capture_on_310p() -> None:
     wrapper = _make_wrapper(is_prefill=True, device_type=AscendDeviceType._310P, capturing=True)
-    y = torch.zeros(2, 8)
-    x = torch.ones(2, 4)
-    weights = torch.ones(2, 8, 4)
+    y = torch.zeros(2, 16, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    weights = torch.ones(2, 16, 16, dtype=torch.bfloat16)
     wrapper._apply_shrink(y, x, weights, 1.0)
-    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper._apply_expand(y, x, weights, 0, 16, True)
     wrapper.sgmv_shrink.assert_not_called()
     wrapper.sgmv_expand_slice.assert_not_called()
     wrapper.bgmv_shrink.assert_called_once()
@@ -214,11 +216,11 @@ def test_prefill_falls_back_to_bgmv_during_graph_capture_on_310p() -> None:
 
 def test_prefill_keeps_sgmv_when_eager_on_310p() -> None:
     wrapper = _make_wrapper(is_prefill=True, device_type=AscendDeviceType._310P, capturing=False)
-    y = torch.zeros(2, 8)
-    x = torch.ones(2, 4)
-    weights = torch.ones(2, 8, 4)
+    y = torch.zeros(2, 16, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    weights = torch.ones(2, 16, 16, dtype=torch.bfloat16)
     wrapper._apply_shrink(y, x, weights, 1.0)
-    wrapper._apply_expand(y, x, weights, 0, 8, True)
+    wrapper._apply_expand(y, x, weights, 0, 16, True)
     wrapper.sgmv_shrink.assert_called_once()
     wrapper.sgmv_expand_slice.assert_called_once()
     wrapper.bgmv_shrink.assert_not_called()
@@ -476,3 +478,53 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "rank", "total_dim", "offset", "slice_size", "expect_custom"),
+    [
+        (torch.bfloat16, 16, 336, 0, 320, True),  # 16-aligned bf16 slice >= rank -> custom op
+        (torch.bfloat16, 16, 336, 320, 4, False),  # slice_size < rank & non-16-aligned size
+        (torch.bfloat16, 8, 336, 324, 12, False),  # non-16-aligned offset & size
+        (torch.bfloat16, 16, 1, 0, 1, False),  # shared_expert_gate [1] < rank
+        (torch.float32, 16, 32, 0, 16, False),  # unsupported fp32 output dtype
+    ],
+)
+def test_apply_expand_selects_custom_or_torch_fallback_on_a3(
+    dtype: torch.dtype,
+    rank: int,
+    total_dim: int,
+    offset: int,
+    slice_size: int,
+    expect_custom: bool,
+) -> None:
+    wrapper = _make_wrapper(is_prefill=False, no_lora=False, device_type=AscendDeviceType.A3)
+    wrapper._token_lora_indices = torch.tensor([0, -1])
+    y = torch.full((2, total_dim), 3.0, dtype=dtype)
+    x = torch.full((2, rank), 2.0, dtype=torch.float32)
+    w = torch.full((2, 1, slice_size, rank), 0.5, dtype=dtype)
+
+    wrapper._apply_expand(y, x, w, y_offset=offset, y_slice_size=slice_size, add_inputs=True)
+    if expect_custom:
+        wrapper.bgmv_expand_slice.assert_called_once()
+    else:
+        wrapper.bgmv_expand_slice.assert_not_called()
+        wrapper.sgmv_expand_slice.assert_not_called()
+        expected_row0 = 3.0 + 2.0 * 0.5 * rank
+        torch.testing.assert_close(
+            y[0, offset : offset + slice_size],
+            torch.full((slice_size,), expected_row0, dtype=dtype),
+        )
+        torch.testing.assert_close(y[1], torch.full((total_dim,), 3.0, dtype=dtype))
+
+
+def test_apply_expand_fallback_skips_when_prefill_no_lora() -> None:
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True, device_type=AscendDeviceType.A3)
+    wrapper._token_lora_indices = torch.tensor([0, 0])
+    y = torch.ones(2, 1, dtype=torch.bfloat16)
+    x = torch.ones(2, 16, dtype=torch.float32)
+    w = torch.ones(2, 1, 1, 16, dtype=torch.bfloat16)
+
+    wrapper._apply_expand(y, x, w, y_offset=0, y_slice_size=1, add_inputs=True)
+    wrapper.sgmv_expand_slice.assert_not_called()
+    torch.testing.assert_close(y, torch.ones(2, 1, dtype=torch.bfloat16))
