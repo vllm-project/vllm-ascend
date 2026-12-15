@@ -34,20 +34,19 @@ def test_other_model_keeps_default_runtime():
 
 
 @pytest.mark.parametrize(
-    ("device_type", "has_triton", "method", "draft_tokens", "tp_size", "error"),
+    ("device_type", "has_triton", "method", "tp_size", "error"),
     [
-        (AscendDeviceType.A5, True, "dspark", 7, 1, None),
-        (AscendDeviceType.A3, True, None, 0, 1, "requires Ascend A5"),
-        (AscendDeviceType.A5, False, None, 0, 1, "requires Triton"),
-        (AscendDeviceType.A5, True, "eagle", 7, 1, "bundled seven-token DSpark"),
-        (AscendDeviceType.A5, True, "dspark", 6, 1, "bundled seven-token DSpark"),
-        (AscendDeviceType.A5, True, "dspark", 7, 2, "requires tensor parallel size 1"),
+        (AscendDeviceType.A5, True, "dspark", 1, None),
+        (AscendDeviceType.A3, True, None, 1, "requires Ascend A5"),
+        (AscendDeviceType.A5, False, None, 1, "requires Triton"),
+        (AscendDeviceType.A5, True, "eagle", 1, "supports DSpark"),
+        (AscendDeviceType.A5, True, "dspark", 2, "only tensor parallel size 1"),
     ],
 )
-def test_inkling2_mini_config(device_type, has_triton, method, draft_tokens, tp_size, error):
+def test_inkling2_mini_config(device_type, has_triton, method, tp_size, error):
     spec = None
     if method is not None:
-        spec = SimpleNamespace(method=method, num_speculative_tokens=draft_tokens, enforce_eager=False)
+        spec = SimpleNamespace(method=method, enforce_eager=False)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="inkling2_loop")),
         speculative_config=spec,

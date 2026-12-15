@@ -10,8 +10,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-DSPARK_DRAFT_TOKENS = 7
-
 
 def is_inkling2_mini(vllm_config: VllmConfig) -> bool:
     hf_config = getattr(vllm_config.model_config, "hf_config", None)
@@ -35,10 +33,10 @@ def configure_inkling2_mini(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is None:
         return
-    if spec.method != "dspark" or spec.num_speculative_tokens != DSPARK_DRAFT_TOKENS:
-        raise ValueError("Inkling 2 Mini uses the bundled seven-token DSpark draft.")
+    if spec.method != "dspark":
+        raise ValueError("Inkling 2 Mini on Ascend supports DSpark for speculative decoding.")
     if vllm_config.parallel_config.tensor_parallel_size != 1:
-        raise ValueError("Inkling 2 Mini DSpark on Ascend requires tensor parallel size 1.")
+        raise ValueError("Inkling 2 Mini DSpark on Ascend currently supports only tensor parallel size 1.")
     spec.enforce_eager = True
 
 
