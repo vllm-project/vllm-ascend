@@ -364,7 +364,10 @@ def test_every_device_type_has_a_profile() -> None:
 @pytest.mark.parametrize(
     ("device_type", "models"),
     [
-        (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
+        (
+            AscendDeviceType.A2,
+            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
+        ),
         (
             AscendDeviceType.A3,
             frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
