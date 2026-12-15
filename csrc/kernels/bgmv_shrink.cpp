@@ -65,7 +65,9 @@ public:
         pipe_->InitBuffer(tmpBufferAcc_, 8 * sizeof(float));
 #endif
 
-        pipe_->InitBuffer(outQueueY_, 1, maxLoRARank_ * sizeof(Y_T));
+        // A short TP-local row still occupies a whole DMA block.
+        const uint32_t outputSize = maxLoRARank_ < 8 ? 8 : maxLoRARank_;
+        pipe_->InitBuffer(outQueueY_, 1, outputSize * sizeof(Y_T));
         pipe_->InitBuffer(outBufferY_, maxLoRARank_ * sizeof(float));
     }
 
@@ -220,10 +222,9 @@ private:
     {
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.DeQue<Y_T>();
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
-        // Plain DataCopy is used on Atlas 310P, where DataCopyPad is not
-        // supported and this store is the only way the LoRA delta reaches GM.
-        uint16_t blockLen = static_cast<uint16_t>(maxLoRARank_ * sizeof(Y_T) / 32);
-        DataCopy(yOutGm_[maxLoRARank_ * idx], yOutLocal, {1, blockLen, 0, 0});
+        // TP-local ranks below eight use one padded FP32 block per token.
+        const uint32_t stride = maxLoRARank_ < 8 ? 8 : maxLoRARank_;
+        DataCopy(yOutGm_[stride * idx], yOutLocal, stride);
 #else
         uint16_t blockLen = static_cast<uint16_t>(maxLoRARank_ * sizeof(Y_T));
         DataCopyPad(yOutGm_[maxLoRARank_ * idx], yOutLocal, {1, blockLen, 0, 0});

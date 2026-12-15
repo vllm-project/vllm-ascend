@@ -7,7 +7,7 @@
 // Keep the generated entry points and launch dispatch in sync for both Expand kernels.
 // Each pair specifies the weight and output types, respectively.
 #if defined(ASCEND_PLATFORM_310P) || (defined(__CCE_AICORE__) && __CCE_AICORE__ < 220)
-#define VLLM_LORA_EXPAND_TYPES(M) M(FP16, half, FP16, half)
+#define VLLM_LORA_EXPAND_TYPES(M) M(FP16, half, FP16, half) M(FP16, half, FP32, float)
 #else
 #define VLLM_LORA_EXPAND_TYPES(M)          \
     M(FP16, half, FP16, half)              \

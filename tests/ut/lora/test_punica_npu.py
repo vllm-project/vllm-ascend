@@ -139,7 +139,7 @@ def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
         (AscendDeviceType.A3, True, torch.float32, True),
         (AscendDeviceType.A5, True, torch.float16, True),
         (AscendDeviceType.A5, False, torch.bfloat16, True),
-        (AscendDeviceType._310P, False, torch.float16, False),
+        (AscendDeviceType._310P, False, torch.float16, True),
     ],
 )
 def test_lora_linear_narrow_slices(device_type, packed, output_dtype, native) -> None:
@@ -410,7 +410,8 @@ def test_add_lora_logits_uses_sampler_indices() -> None:
         (AscendDeviceType.A5, 64, torch.bfloat16, True),
         (AscendDeviceType.A5, 64, torch.float16, True),
         (AscendDeviceType.A5, 32, torch.float16, False),
-        (AscendDeviceType._310P, 64, torch.float16, False),
+        (AscendDeviceType._310P, 64, torch.float16, True),
+        (AscendDeviceType._310P, 64, torch.float32, True),
     ],
 )
 def test_add_lora_logits_narrow_head(device_type, hidden, logits_dtype, native) -> None:

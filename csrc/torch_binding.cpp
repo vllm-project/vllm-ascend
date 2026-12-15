@@ -565,13 +565,17 @@ static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tenso
     }
     TORCH_CHECK(w.is_contiguous() && y.is_contiguous() && (shrink ?
                 (x.stride(1) == 1 && x.stride(0) >= x.size(1)) : x.is_contiguous()), "LoRA unsupported layout");
+#ifdef ASCEND_PLATFORM_310P
+    TORCH_CHECK(w.scalar_type() == at::kHalf, "310P LoRA requires FP16 weights");
+#endif
     if (shrink) {
         TORCH_CHECK(x.scalar_type() == w.scalar_type() && y.scalar_type() == at::kFloat, "LoRA dtype mismatch");
     } else {
         TORCH_CHECK(x.scalar_type() == at::kFloat && (w.scalar_type() == at::kHalf || w.scalar_type() == at::kBFloat16),
                     "LoRA expand expects FP32 inputs and FP16 or BF16 weights");
 #ifdef ASCEND_PLATFORM_310P
-        TORCH_CHECK(y.scalar_type() == w.scalar_type(), "LoRA dtype mismatch");
+        TORCH_CHECK(y.scalar_type() == at::kHalf || y.scalar_type() == at::kFloat,
+                    "310P LoRA expand expects FP16 or FP32 output");
 #else
         TORCH_CHECK(y.scalar_type() == at::kHalf || y.scalar_type() == at::kBFloat16 || y.scalar_type() == at::kFloat,
                     "LoRA expand expects FP16, BF16 or FP32 output");
@@ -585,6 +589,39 @@ static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tenso
     TORCH_CHECK(w.size(0) > 0 && (w.dim() == 3 || w.size(1) == 1) && w.size(-2) == (shrink ? r : width) &&
                 w.size(-1) == x.size(1), "LoRA weight dimensions");
 }
+
+// 310P can only store whole 32-byte blocks. Stage just the requested slice
+// when its final block is short. Keep the base, including inactive rows.
+struct LoraOutput {
+    void* data;
+    int64_t offset, stride;
+#ifdef ASCEND_PLATFORM_310P
+    at::Tensor slice, padded;
+#endif
+
+    LoraOutput(at::Tensor& y, int64_t start, int64_t width)
+        : data(y.data_ptr()), offset(start), stride(y.size(1))
+    {
+#ifdef ASCEND_PLATFORM_310P
+        const int64_t block = 32 / y.element_size();
+        if (width % block != 0) {
+            offset = 0;
+            stride = (width + block - 1) / block * block;
+            slice = y.narrow(1, start, width);
+            padded = at::empty({y.size(0), stride}, y.options());
+            padded.narrow(1, 0, width).copy_(slice);
+            data = padded.data_ptr();
+        }
+#endif
+    }
+
+    void finish()
+    {
+#ifdef ASCEND_PLATFORM_310P
+        if (padded.defined()) slice.copy_(padded.narrow(1, 0, slice.size(1)));
+#endif
+    }
+};
 
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {
@@ -616,7 +653,8 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
     int indices_size = indices.size(0);
-    void* y_ptr = y.data_ptr();
+    LoraOutput output(y, 0, y.size(1));
+    void* y_ptr = output.data;
     int batch_size = x.size(0);
     int input_hidden_token = x.size(1);
     uint32_t lora_rank = y.size(1);
@@ -637,6 +675,7 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
         return 0;
     });
     cmd.Run();
+    output.finish();
     return;
 }
 
@@ -661,10 +700,12 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
     int indices_size = indices.size(0);
-    void* y_ptr = y.data_ptr();
+    LoraOutput output(y, slice_offset, slice_size);
+    void* y_ptr = output.data;
     int batch_size = x.size(0);
     int lora_rank = x.size(1);
-    int output_full_dim = y.size(1);
+    int output_full_dim = output.stride;
+    slice_offset = output.offset;
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("bgmv_expand");
@@ -680,6 +721,7 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
         return 0;
     });
     cmd.Run();
+    output.finish();
 }
 
 void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
@@ -701,7 +743,8 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     void* seq_len_ptr = seq_len.data_ptr();
     int lora_indices_size = lora_indices.size(0);
     int seq_len_size = seq_len.size(0);
-    void* y_ptr = y.data_ptr();
+    LoraOutput output(y, 0, y.size(1));
+    void* y_ptr = output.data;
     int batch_size = x.size(0);
     int input_hidden_token = x.size(1);
     uint32_t lora_rank = y.size(1);
@@ -724,6 +767,7 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
         return 0;
     });
     cmd.Run();
+    output.finish();
     return;
 }
 
@@ -747,10 +791,12 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     void* seq_len_ptr = seq_len.data_ptr();
     int lora_indices_size = lora_indices.size(0);
     int seq_len_size = seq_len.size(0);
-    void* y_ptr = y.data_ptr();
+    LoraOutput output(y, slice_offset, slice_size);
+    void* y_ptr = output.data;
     int batch_size = x.size(0);
     int lora_rank = x.size(1);
-    int output_full_dim = y.size(1);
+    int output_full_dim = output.stride;
+    slice_offset = output.offset;
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("sgmv_expand");
@@ -767,6 +813,7 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
         return 0;
     });
     cmd.Run();
+    output.finish();
 }
 #endif
 

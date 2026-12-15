@@ -3,9 +3,10 @@ entries:
   - category: bugfix
     text: >-
       Native LoRA calls on Ascend A5 no longer fail because BGMV or SGMV operators
-      are missing. On A2, A3 and A5, native LoRA projections now handle narrow
+      are missing. On A2, A3, A5 and 310P, native LoRA projections now handle narrow
       or unaligned output slices and split inputs that previously caused errors
       or incorrect updates. LoRA also updates the correct adapter rows when
       logits include vocabulary padding. Native BGMV and SGMV now add LoRA updates
       in FP32 before writing FP16, BF16 or FP32 outputs, including classification
-      heads whose output dtype differs from the LoRA weights.
+      heads whose output dtype differs from the LoRA weights. On 310P, native
+      LoRA supports FP16 weights and FP16 or FP32 outputs.

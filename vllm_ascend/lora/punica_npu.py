@@ -64,7 +64,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             and self.lora_config.max_loras == 1
             and not self.lora_config.fully_sharded_loras
         )
-        # The mask also supports single-slot matmul for narrow slices on 310P.
         self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
         self._single_lora_mask = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
@@ -409,13 +408,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
 
     def _can_expand_into(self, y: torch.Tensor) -> bool:
-        # TODO(310P): Remove the device check once BGMV/SGMV expand handle
-        # unaligned addresses and partial 32-byte blocks correctly.
         return (
             not self._use_torch_ops
-            and self.ascend_device_type != AscendDeviceType._310P
             and y.is_contiguous()
             and y.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and (self.ascend_device_type != AscendDeviceType._310P or y.dtype != torch.bfloat16)
         )
 
     def _can_use_narrow_expand(self, x: torch.Tensor, y: torch.Tensor, lora_b: torch.Tensor) -> bool:
@@ -425,6 +422,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             and x.size(-1) > lora_b.size(-1)
             and x.dtype == lora_b.dtype
             and x.dtype in (torch.float16, torch.bfloat16)
+            and (self.ascend_device_type != AscendDeviceType._310P or x.dtype != torch.bfloat16)
             and x.stride(-1) == 1
         )
 
