@@ -825,6 +825,24 @@ def test_v14c_refund_clears_cooldown_without_prior_count():
     assert q.try_consume() is True
 
 
+def test_v14e_quota_cooldown_uses_monotonic(monkeypatch):
+    """CooldownQuota cooldown must follow monotonic time, not wall clock."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.state.time.monotonic",
+        lambda: clock["t"],
+    )
+    q = DumpQuota(_quota_rc(max_times=5, cooldown=10.0))
+    assert q.try_consume() is True
+    clock["t"] = 1005.0  # still inside cooldown
+    assert q.try_consume() is False
+    assert q.reject_reason() == "cooldown_active"
+    clock["t"] = 1011.0  # past cooldown
+    assert q.try_consume() is True
+
+
 # ---------------------------------------------------------------- V15 (P1-B'2)
 
 
