@@ -11,10 +11,6 @@ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
 from vllm_ascend.utils import vllm_version_is
 
-_native_hybrid_verify_and_update_config = (
-    vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config
-)
-
 
 def _get_sparse_index_kpool(model_config) -> int | None:
     """Return the active sparse index-kpool ratio, if configured."""
@@ -45,14 +41,12 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
     return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
 
 
-def _packed_fp4_has_no_patch_geometry(vllm_config) -> bool:
-    model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None or not getattr(model_config, "use_mla", False):
-        return False
-    if _get_sparse_index_kpool(model_config) is None:
-        return False
-    cache_config = getattr(vllm_config, "cache_config", None)
-    return getattr(cache_config, "cache_dtype", None) == "fp4"
+_PATCH_SIZED_CACHE_DTYPES = frozenset({"auto", "bfloat16", "float16", "fp8", "int8"})
+
+
+def _patch_sizes_this_cache_dtype(vllm_config) -> bool:
+    """Whether the row-width formula in this patch matches the actual layout."""
+    return getattr(vllm_config.cache_config, "cache_dtype", None) in _PATCH_SIZED_CACHE_DTYPES
 
 
 def _using_kv_store(vllm_config) -> bool:
@@ -88,18 +82,16 @@ def verify_and_update_config(cls, vllm_config) -> None:
     logger.debug("Using kv store: %s", using_kv_store_with_hybrid)
     explicit_mamba_block_size = vllm_config.cache_config.mamba_block_size
 
-    # Upstream #70960 sizes a backend's page through AttentionBackend.customize_spec,
-    # so the packed FP4 row is published there; nothing is derived in this patch.
-    if _packed_fp4_has_no_patch_geometry(vllm_config):
-        _native_hybrid_verify_and_update_config(vllm_config)
-        return
-
     MambaModelConfig.verify_and_update_config(vllm_config)
 
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
     index_kpool = _get_sparse_index_kpool(model_config)
-    if index_kpool is not None:
+    # Derive the geometry only for the layouts this patch has a row width for.
+    # The rest are sized by the backend and aligned upstream from that value, and
+    # everything after this block (mamba block size, cache mode) is unrelated to
+    # page sizing, so it still applies to them.
+    if index_kpool is not None and _patch_sizes_this_cache_dtype(vllm_config):
         parallel_config = vllm_config.parallel_config
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype
