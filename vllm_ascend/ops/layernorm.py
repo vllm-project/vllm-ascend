@@ -19,6 +19,7 @@ import torch
 from torch import nn
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
@@ -190,6 +191,38 @@ class LayerNormFn(torch.autograd.Function):
         return y.reshape(x_shape_og)
 
 
+def _gated_rms_inference(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float, norm_before_gate: bool, activation: str
+) -> torch.Tensor:
+    # Hide Triton output buffers from graph functionalization to avoid
+    # cloning both the output and unused training statistics.
+    y, _, _ = layer_norm_fwd_npu(
+        x.reshape(-1, x.shape[-1]),
+        weight,
+        None,
+        eps,
+        z=z.reshape(-1, z.shape[-1]),
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=True,
+        activation=activation,
+        save_rstd=False,
+    )
+    return y.reshape(x.shape)
+
+
+def _gated_rms_fake(x, z, weight, eps, norm_before_gate, activation):
+    return torch.empty_like(x)
+
+
+direct_register_custom_op(
+    op_name="ascend_gated_rms_inference",
+    op_func=_gated_rms_inference,
+    mutates_args=[],
+    fake_impl=_gated_rms_fake,
+    dispatch_key="PrivateUse1",
+)
+
+
 class AscendRMSNormGated(RMSNormGated):
     def __init__(
         self,
@@ -229,6 +262,22 @@ class AscendRMSNormGated(RMSNormGated):
 
     def forward_oot(self, x, z=None, out=None):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
+        if (
+            not torch.is_grad_enabled()
+            and x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] == 128
+            and self.group_size in (None, 128)
+            and self.bias is None
+            and z is not None
+            and z.shape == x.shape
+            and z.stride(-1) == 1
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+        ):
+            return torch.ops.vllm.ascend_gated_rms_inference(
+                x, z, self.weight, self.eps, self.norm_before_gate, self.activation
+            )
         return LayerNormFn.apply(
             x,
             self.weight,
