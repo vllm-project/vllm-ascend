@@ -342,7 +342,8 @@ full-vocabulary LM head. The checkpoint supplies the candidate selector
 settings and supported draft lengths.
 
 On A2 and A3, supported Qwen targets such as Qwen3.8-27B default to FA3
-for full attention even without a draft model. This requires
+for full attention independently of the speculative method. Draft layers
+are checked separately. FA3 requires
 `flash_attn_npu_3` and a compatible, unquantized KV cache. Unsupported
 configurations keep their existing backend.
 Changing attention backends can change greedy token choices. Check the

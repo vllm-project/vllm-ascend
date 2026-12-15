@@ -2,6 +2,7 @@ pr: 26179
 entries:
   - category: config
     text: >-
-      Supported Qwen models on A2 and A3 now default to FA3 for standalone
-      full attention when flash_attn_npu_3 and a compatible KV cache are
-      available. Greedy token choices can differ from earlier FIA runs.
+      Supported Qwen targets on A2 and A3 now default to FA3 for full
+      attention regardless of speculative decoding method when
+      flash_attn_npu_3 and a compatible KV cache are available. Greedy
+      token choices can differ from earlier FIA runs.

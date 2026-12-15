@@ -347,7 +347,10 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", True, False, FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", True, False, FA3),
         ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", True, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "dflash_head", True, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP", "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "ngram", "backbone", True, False, FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", True, False, FIA),
     ],
 )
@@ -362,7 +365,11 @@ def test_qwen_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, insta
     config.quant_config = SimpleNamespace(enable_c8_quant=c8)
     if draft is None:
         config.speculative_config = None
+    elif draft == "ngram":
+        config.speculative_config.method = "ngram"
+        config.speculative_config.draft_model_config = None
     else:
+        config.speculative_config.method = "mtp" if draft == "Qwen3_5MTP" else "dflash"
         config.speculative_config.target_model_config = config.model_config
         config.speculative_config.draft_model_config.architectures = [draft]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)

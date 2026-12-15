@@ -2294,12 +2294,14 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     config = get_current_vllm_config_or_none()
     if config is None or config.model_config is None:
         return False
-    spec = config.speculative_config
-    if spec is not None and spec.draft_model_config is None:
-        return False
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
+    spec = config.speculative_config
+    has_draft = spec is not None and spec.draft_model_config is not None
+    if not has_draft and model_tag != "backbone":
+        return False
+
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"
@@ -2314,14 +2316,16 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
     local_glm_dflash = (
         spec is not None
+        and spec.draft_model_config is not None
         and spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if spec is None:
-        if model_tag != "backbone" or not _uses_qwen_fa3(config):
-            return False
-    elif not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (
+        local_glm_dflash
+        or _uses_qwen_fa3(config)
+        or (has_draft and (_uses_minimax_fa3(config) or _uses_step5_fa3(config)))
+    ):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
@@ -2367,12 +2371,16 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         return True
     if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
-    spec = config.speculative_config
-    if spec is None:
+    # The target uses its own capabilities regardless of the draft method.
+    model_tag = getattr(backends, "model_tag", None)
+    if model_tag == "backbone":
         return True
     # DFlash keeps the target model config while loading the draft.
+    spec = config.speculative_config
     return (
-        backends.model_tag in ("backbone", "dflash_head")
+        model_tag == "dflash_head"
+        and spec is not None
+        and spec.draft_model_config is not None
         and spec.method == "dflash"
         and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
     )
