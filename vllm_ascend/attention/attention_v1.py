@@ -192,7 +192,8 @@ class AscendMetadata:
     actual_seq_lengths_q: list[int] = None  # type: ignore
 
     query_start_loc: torch.Tensor = None
-    # Maximum query length in the batch (None for decoding).
+    # Maximum query length in the batch, copied from
+    # CommonAttentionMetadata.max_query_len (always populated by the builder).
     max_query_len: int | None = None
 
     # Persistent GPU-side length sources, refreshed in place by the model

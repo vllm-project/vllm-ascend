@@ -283,6 +283,33 @@ class TestAscendAttentionMetadataBuilder(TestBase):
 
         self.builder.build(1, common_attn_metadata, mock_model)
 
+    @patch.object(AscendAttentionMetadataBuilder, "metadata_cls")
+    def test_build_decode_populates_max_query_len(self, mock_ascend_metadata):
+        common_attn_metadata = AscendCommonAttentionMetadata(
+            query_start_loc=torch.tensor([0, 1, 2, 3]),
+            query_start_loc_cpu=torch.tensor([0, 1, 2, 3]),
+            seq_lens_cpu=torch.tensor([4, 5, 6]),
+            num_reqs=3,
+            num_actual_tokens=3,
+            max_query_len=1,
+            decode_token_per_req=torch.tensor([1, 1, 1]),
+            block_table_tensor=torch.zeros((3, 1), dtype=torch.int32),
+            slot_mapping=torch.tensor([0, 1, 2]),
+            actual_seq_lengths_q=torch.tensor([1, 2, 3]),
+            positions=torch.tensor([0, 1, 2]),
+            attn_state=AscendAttentionState.DecodeOnly,
+            num_computed_tokens_cpu=None,
+            seq_lens=None,
+            max_seq_len=6,
+        )
+
+        self.builder.build(1, common_attn_metadata)
+
+        kwargs = mock_ascend_metadata.call_args.kwargs
+        self.assertEqual(kwargs["max_query_len"], 1)
+        self.assertEqual(kwargs["num_decodes"], 3)
+        self.assertEqual(kwargs["actual_seq_lengths_q"], [1, 2, 3])
+
 
 def test_pcp_metadata_keeps_expanded_slot_mapping() -> None:
     builder = AscendAttentionMetadataBuilder.__new__(AscendAttentionMetadataBuilder)
