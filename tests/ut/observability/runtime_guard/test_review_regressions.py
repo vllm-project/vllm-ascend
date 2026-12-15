@@ -1357,6 +1357,66 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_field
     assert payload["dump_copy_wave"] == 2
 
 
+def test_v18f_drain_uses_arm_time_dump_root(tmp_path: Path):
+    """Drain must write under the job's arm-time dump_root, not the live config."""
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
+
+    arm_root = tmp_path / "arm_dumps"
+    live_root = tmp_path / "live_dumps"
+    cache = torch.randn(2, 4, 1, 8)
+    runner = SimpleNamespace(
+        kv_caches={"L0": cache},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(layer_names=["L0"])],
+        ),
+        requests={"r1": SimpleNamespace(block_ids=([0],))},
+        block_tables=SimpleNamespace(blocks_per_kv_block=[1]),
+        compilation_config=None,
+        input_batch=None,
+        execute_model_state=None,
+        req_states=None,
+        tp_rank=0,
+        dp_rank=0,
+        dcp_rank=0,
+        dcp_size=1,
+    )
+    proc = SimpleNamespace(
+        runner=runner,
+        runtime_config=SimpleNamespace(
+            dump_root=lambda: str(live_root),
+            report_save_sensitive_info=lambda: False,
+            report_decode_token_ids=lambda: True,
+            report_max_prompt_token_ids=lambda: 100000,
+            report_max_output_token_ids=lambda: 100000,
+        ),
+        action_executor=SimpleNamespace(
+            _kv_reader=KvCacheReader(runner),
+            submit_heavy=None,
+        ),
+        quota=MagicMock(),
+        wave_tracker=SimpleNamespace(current_wave=lambda: 2),
+        _settled_dump_arms=set(),
+        _settled_dump_arm_order=[],
+    )
+    jobs = [
+        {
+            "req_id": "r1",
+            "incident_type": "token_repeat",
+            "manager_block_ids_by_group": [[0]],
+            "dump_block_table_wave": 1,
+            "dump_root": str(arm_root),
+            "wave": 5,
+        }
+    ]
+    RuntimeGuardProcessor._run_kv_dumps(proc, jobs)
+    shard = arm_root / "token_repeat" / "r1" / "wave_5" / dump_rank_tag(runner)
+    assert shard.is_dir()
+    assert list(shard.glob("*.pt"))
+    assert not live_root.exists() or not any(live_root.rglob("*.pt"))
+
+
 def test_v18e_local_stash_drops_when_dump_inactive():
     """dump_enabled=False: local stash drops pending jobs (no TP collective)."""
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor

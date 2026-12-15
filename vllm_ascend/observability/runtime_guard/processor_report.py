@@ -120,6 +120,8 @@ class RuntimeGuardReportMixin:
                 consume=False,
             )
 
+        # Same arm-time dump_root freeze as ``_queue_kv_dumps`` (auto path).
+        dump_root = cfg.dump_root()
         jobs = [
             {
                 "req_id": str(req_id),
@@ -127,6 +129,7 @@ class RuntimeGuardReportMixin:
                 "wave": wave,
                 "arm_id": arm_id,
                 "consume_quota": False,
+                "dump_root": dump_root,
                 "detail": dict(detail_extra),
             }
             for req_id, _idx in rows
