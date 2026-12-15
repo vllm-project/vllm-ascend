@@ -143,6 +143,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     ):
         self.model_state = model_state
         self.reuse.bind_block_tables(kv_cache_config, block_tables)
+        self._storage_validated = False
         if self.requires_dp_vocab_sync():
             # Upstream dispatches on InputBatch.num_reqs. Reserve a draft-only
             # batch for ranks with fewer requests than the shared vocabulary group.
@@ -195,6 +196,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         manager = self.cudagraph_manager
         if manager is None or not manager.needs_capture():
             return
+        self.reuse.validate_storage()
 
         def create_forward_fn(desc):
             batch = desc.num_tokens // self.num_query_per_req

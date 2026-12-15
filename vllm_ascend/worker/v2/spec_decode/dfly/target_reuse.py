@@ -72,8 +72,13 @@ class AscendDFlyTargetReuse:
 
     def validate_storage(self):
         for source in self.kv_layers:
-            if source.kv_cache.numel() == 0 or source.kv_cache.ndim != 4:
-                raise ValueError("DFly requires allocated paged target KV storage")
+            if (
+                source.kv_cache.numel() == 0
+                or source.kv_cache.ndim != 4
+                or not source.kv_cache.is_contiguous()
+                or source.kv_cache.shape[-1] != source.cache_width
+            ):
+                raise ValueError("DFly requires allocated contiguous paged target KV storage matching cache_width")
 
     def update_indices(self, active, source_rows, anchors, batch):
         # Upstream _prepare_query calls this hook with 4 args; Ascend builds
