@@ -290,6 +290,33 @@ ASCEND_RT_VISIBLE_DEVICES=1 vllm serve "$MODEL" \
   }'
 ```
 
+### Optional image preprocessing for Qwen encoders
+
+For an image-heavy workload using the Ascend Qwen VL image processor, set
+`VLLM_MEDIA_CONNECTOR=ascend_epd_image` in the Encoder process before starting
+it. The old name `ascend_epd_png` is an alias for the same connector.
+Leave the Prefill and Decode processes unchanged. Unset the variable to
+restore the default connector.
+
+The connector prepares contiguous RGB channel planes for reuse after hashing
+the original image. It retains the original bytes and the decoded PIL image.
+The processor can reuse the tensor for a single image without concatenating it.
+
+- JPEG, WebP and other non-PNG images use vLLM's standard decoder. The
+  connector prepares the resulting RGB pixels after orientation correction
+  and alpha compositing. This path also works without OpenCV.
+- Eligible 8-bit RGB and fully opaque RGBA PNGs use OpenCV to prepare the
+  planes directly from the decoder buffer. Other PNGs, including those that
+  require rotation or alpha blending, keep the standard vLLM path.
+
+Preparation requires RGB output from the PIL backend, more than four pixels
+on each side, and 65,536 to 6,000,000 pixels in total. The extra CPU tensor
+uses three bytes per pixel while the PIL image is live. Converting a PIL
+image to an array can temporarily use another three bytes per pixel.
+
+Measure Encoder latency and end-to-end throughput separately. Faster CPU
+preprocessing can shorten an Encoder request even when Prefill limits throughput.
+
 ### EC configuration fields
 
 `--ec-transfer-config` is a JSON object. Configure the following fields on each
