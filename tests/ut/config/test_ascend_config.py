@@ -41,6 +41,7 @@ from vllm_ascend.ascend_config import (
     DyntraLBConfig,
     EplbConfig,
     FinegrainedTPConfig,
+    HisparseCpuGatherConfig,
     KVPPConfig,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
@@ -3127,3 +3128,30 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+class TestHisparseCpuGatherConfig(TestBase):
+    """The HiSparse CPU-gather switch is opt-in and rejects unknown keys."""
+
+    def test_defaults_to_off(self):
+        config = HisparseCpuGatherConfig()
+        self.assertFalse(config.enabled)
+        ascend = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+        self.assertFalse(ascend.hisparse_cpu_gather.enabled)
+
+    def test_lax_bool_and_unknown_key(self):
+        self.assertTrue(HisparseCpuGatherConfig(enabled="true").enabled)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            HisparseCpuGatherConfig(enabled=True, max_runs=8)  # type: ignore[arg-type]
+
+    def test_parses_from_additional_config(self):
+        config = AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            hisparse_cpu_gather={"enabled": True},  # type: ignore[arg-type]
+        )
+        self.assertTrue(config.hisparse_cpu_gather.enabled)
+        with self.assertRaises(ValueError):
+            AscendConfig(
+                sparse_kv_offload_config=SparseKVOffloadConfig(),
+                hisparse_cpu_gather={"enabled": True, "unknown": 1},  # type: ignore[arg-type]
+            )

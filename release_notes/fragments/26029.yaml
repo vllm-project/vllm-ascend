@@ -1,0 +1,11 @@
+pr: 26029
+entries:
+  - category: config
+    text: >-
+      Added `additional_config.hisparse_cpu_gather.enabled` (default `false`) to serve
+      the HiSparse prefill host-to-device gather with the standalone CPU pack + DMA
+      library instead of the Triton kernel. Results do not change: plans the library
+      cannot stage fall back to the kernel, and the decode swap always keeps it. The
+      CPU path measured slower than the kernel on A2, so benchmark your shape with
+      `benchmarks/benchmark_gather_row_h2d.py` before enabling it.
+    hardware: [A2, A3]

@@ -11,9 +11,11 @@ from __future__ import annotations
 import math
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.gather_row import GatherNotStaged, LibraryUnavailable, gather_row_h2d
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
     gather_resident_rows_kernel,
@@ -25,6 +27,8 @@ from vllm_ascend.ops.triton.hisparse import (
     pack_written_slot_keys,
     scatter_packed_kv_kernel,
 )
+
+logger = init_logger(__name__)
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
@@ -125,12 +129,16 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        cpu_gather: bool = False,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        # Opt-in CPU pack + DMA mover for the prefill gather (additional_config
+        # ``hisparse_cpu_gather``); the decode swap keeps the kernel.
+        self.cpu_gather = cpu_gather
 
     def hisparse_resolve_residency(
         self,
@@ -315,10 +323,21 @@ class HiSparseNPUOps:
             request_state_indices,
             attention_indices,
             attention_block_stride,
+            allow_cpu=self.cpu_gather,
         )
 
     def _gather(
-        self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
+        self,
+        host_cache,
+        hot_cache,
+        source,
+        destination,
+        counts,
+        mask,
+        state,
+        attention,
+        attention_block,
+        allow_cpu=False,
     ) -> None:
         row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
         device = hot_cache.device
@@ -340,6 +359,21 @@ class HiSparseNPUOps:
             if attention_block < block_size:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
+            return
+        if allow_cpu and self._cpu_gather(
+            host_cache,
+            hot_cache,
+            source,
+            destination,
+            counts,
+            mask,
+            state,
+            attention,
+            row_bytes,
+            block_size,
+            hot_rows,
+            hot_stride,
+        ):
             return
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
@@ -369,6 +403,66 @@ class HiSparseNPUOps:
             prefill_plan_width=topk if is_prefill else None,
             multibuffer=False,
         )
+
+    def _cpu_gather(
+        self,
+        host_cache,
+        hot_cache,
+        source,
+        destination,
+        counts,
+        mask,
+        state,
+        attention,
+        row_bytes,
+        block_size,
+        hot_rows,
+        hot_stride,
+    ) -> bool:
+        """Stage the plan with the CPU library; False means "use the kernel".
+
+        Offered to the prefill entry (``hisparse_gather_plan``) only: it runs
+        outside graph capture, where host-side work is legal, while the decode swap
+        keeps the kernel that stays on the NPU during replay. Anything that makes
+        the staged path unusable - a padded block stride, more destination runs than
+        its descriptor budget, a library the wheel never built - falls back to the
+        kernel instead of failing or changing results.
+        """
+        if attention is not None or torch.npu.is_current_stream_capturing():
+            return False
+        if hot_stride != block_size * row_bytes:
+            return False
+
+        # The C walk tests each mask byte for != 0, like the kernel. Normalise to
+        # bool rather than casting to uint8: an int32 256 would become 0.
+        if mask is not None and mask.dtype != torch.bool:
+            mask = mask.bool()
+        try:
+            gather_row_h2d(
+                host_cache.view(torch.uint8).reshape(-1),
+                hot_cache.view(torch.uint8).reshape(-1),
+                source,
+                destination,
+                counts=counts,
+                mask=mask,
+                state=state,
+                host_rows=host_cache.size(0),
+                hot_rows=hot_rows,
+                row_bytes=row_bytes,
+                hot_block=block_size,
+                hot_stride_bytes=hot_stride,
+            )
+        except GatherNotStaged:
+            return False
+        except LibraryUnavailable as exc:
+            # The library is missing or predates the entry points: the wheel was
+            # built with COMPILE_CUSTOM_KERNELS=0. Warn once, then keep the kernel
+            # rather than failing a request that would otherwise succeed. Anything
+            # else the library reports propagates unchanged.
+            logger.warning_once("HiSparse CPU gather disabled for this engine: %s", exc)
+            self.cpu_gather = False
+            return False
+        return True
 
     @staticmethod
     def hisparse_invalidate_written_slots(

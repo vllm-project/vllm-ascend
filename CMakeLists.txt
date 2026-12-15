@@ -285,6 +285,18 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+# Standalone host-CPU gather_row (ctypes ABI, no torch_npu / CANN dependency).
+find_package(Threads REQUIRED)
+find_package(OpenMP)
+add_library(gather_row_cpu SHARED csrc/attention/gather_row/native.cpp)
+target_link_libraries(gather_row_cpu PRIVATE Threads::Threads)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(gather_row_cpu PRIVATE OpenMP::OpenMP_CXX)
+  target_compile_definitions(gather_row_cpu PRIVATE GATHER_ROW_HAVE_OPENMP=1)
+endif()
+add_dependencies(vllm_ascend_C gather_row_cpu)
+install(TARGETS gather_row_cpu DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+
 if(SOC_VERSION MATCHES "ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

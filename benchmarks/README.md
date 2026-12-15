@@ -250,3 +250,43 @@ hashes, loaded module paths, and Git revisions when available. Use these fields
 to verify which implementations were compared. Compare results within the same
 environment and workload, including sparse cases that may have constant-factor
 tradeoffs; local metadata speedups do not establish end-to-end serving gains.
+
+## HiSparse gather_row (host CPU library)
+
+[`benchmark_gather_row.py`](benchmark_gather_row.py) compares the host-to-host
+gather implemented by `libgather_row_cpu.so` with the Triton
+`gather_rows_kernel`, both reading a device-resident source (the kernel's own
+bandwidth) and the production host-mapped source (PCIe bound).
+[`benchmark_gather_row_h2d.py`](benchmark_gather_row_h2d.py) times the
+CPU-driven host-to-device path per call: pack one hole-free destination run into
+a pinned staging buffer, then one contiguous DMA. Neither script starts a model
+or reports serving throughput.
+
+The `cpu` column of `benchmark_gather_row.py` and both `H2D` columns need an
+installed `libgather_row_cpu.so` (CMake target `gather_row_cpu`, built by
+`pip install -e .` unless `COMPILE_CUSTOM_KERNELS=0`); the Triton columns need an
+NPU and are opt-in through `--npu` / `--triton`.
+
+```shell
+python benchmarks/benchmark_gather_row.py --rows 32 --topk 512
+python benchmarks/benchmark_gather_row.py --npu --rows 256 --topk 512
+python benchmarks/benchmark_gather_row_h2d.py --rows 32 --topk 512
+python benchmarks/benchmark_gather_row_h2d.py --rows 32 --topk 512 --triton
+```
+
+Reference numbers from one A2 (910B3) host, `row_bytes=512`, `hot_block=8`:
+
+| Workload | `gather_row` host to host | `gather_row_h2d` pack + DMA |
+| --- | --- | --- |
+| 1.1 MB (1 x 2176) | 82 GB/s | - |
+| 8.4 MB (32 x 512) | 72 GB/s | 0.80 ms, 10.5 GB/s (slot maps in host memory) |
+| 67 MB (256 x 512) | 11.5 GB/s (DRAM bound) | 4.48 ms, 15.0 GB/s |
+
+The host is shared, so repeated runs vary by up to about 2x, and the host-to-host
+column is dominated by whether the working set fits in cache. The host-to-device
+column is bounded by the link rather than by the operator: pinned H2D copy
+measures 21-22 GB/s on the same machine, and the Triton kernel reading a
+host-mapped cache reaches 20.6 GB/s, i.e. about 95% of it. Whether the CPU path
+is faster for a given shape depends on how contiguous its destination runs are
+and on the host-side pack cost, so measure the shapes you care about with
+`--triton` on the same machine instead of extrapolating.

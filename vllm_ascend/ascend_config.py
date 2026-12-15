@@ -327,6 +327,26 @@ _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
 @config
+class HisparseCpuGatherConfig:
+    """Configuration Object for ``additional_config["hisparse_cpu_gather"]``.
+
+    Serves the HiSparse prefill host-to-device gather with the standalone CPU
+    pack + DMA library (``libgather_row_cpu.so``) instead of the Triton
+    ``gather_rows_kernel``. A plan that cannot be staged (more destination runs
+    than the descriptor budget, a padded block stride, or a missing library) falls
+    back to the kernel, so enabling this never changes results.
+
+    Off by default. The CPU path does the plan walk and the row packing on host
+    threads, which mirrors the plan to host memory (one device-to-host copy and
+    stream synchronisation per call) and, on the shapes measured so far, is slower
+    per call than the kernel. It exists to keep the alternative mover reachable and
+    measurable in-tree; see the benchmarks under ``benchmarks/`` before enabling.
+    """
+
+    enabled: bool = False
+
+
+@config
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
 
@@ -882,6 +902,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    hisparse_cpu_gather: HisparseCpuGatherConfig = dataclasses.field(default_factory=HisparseCpuGatherConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)

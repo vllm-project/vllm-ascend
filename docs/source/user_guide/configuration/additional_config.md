@@ -41,6 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
+| `hisparse_cpu_gather`               | dict | `{}`    | Serve the HiSparse prefill host-to-device gather with the CPU pack + DMA library instead of the Triton kernel. `enabled` defaults to `false`; plans the library cannot stage fall back to the kernel. Measure before enabling. |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
@@ -307,6 +308,28 @@ for the advanced STAIR fields and their defaults.
 | `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
 | `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
+
+<span id="hisparse_cpu_gather"></span>**hisparse_cpu_gather**
+
+`hisparse_cpu_gather.enabled` serves the HiSparse prefill
+host-to-device gather with the standalone CPU library
+(`libgather_row_cpu.so`) instead of the Triton `gather_rows_kernel`. The CPU
+walks the plan, packs the destination runs it writes into pinned staging buffers,
+and moves each run with one contiguous DMA, which keeps the AI Core out of the
+index walk.
+
+The switch is off by default and does not change results: a plan the library
+cannot stage (more destination runs than its descriptor budget, a padded block
+stride, a missing library) falls back to the kernel, and the decode swap always
+keeps the kernel because it runs during graph replay. The CPU path reads the plan
+on host, so a device-side plan costs one device-to-host copy and a stream
+synchronisation per call; on the shapes measured so far that makes it slower than
+the kernel. Measure the workload with `benchmarks/benchmark_gather_row_h2d.py`
+before enabling it.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enabled` | bool | `False` | Use the CPU pack + DMA library for the HiSparse prefill gather. |
 
 <span id="scheduler_config"></span>**scheduler_config**
 
