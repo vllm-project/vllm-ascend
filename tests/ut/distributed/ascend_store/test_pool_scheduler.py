@@ -1,3 +1,4 @@
+# mypy: disable-error-code="assignment, attr-defined, dict-item, list-item, method-assign, union-attr"
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
@@ -255,7 +256,7 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
 def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp_layer_names(
     draft_first, non_causal, empty_pp_layers
 ):
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+    from copy import deepcopy
 
     from vllm_ascend.utils import vllm_version_is
 
@@ -276,7 +277,12 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     else:
         result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
     assert result.dspark_draft_only_group_ids == (0, 3)
-    scheduler_config = generate_scheduler_kv_cache_config([result])
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([result])
+    else:
+        scheduler_config = deepcopy(result)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
     if vllm_version_is("0.34.0"):
@@ -338,7 +344,7 @@ def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_
 
 
 def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers):
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _project_kv_cache_groups_to_worker
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -357,7 +363,7 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=groups):
         annotated = builder.get_kv_cache_groups(config, layer_configs)
     worker_names = {"target-only"} if empty_pp_layers else {"target-only", *layer_specs}
-    projected = _project_kv_cache_groups_to_worker(annotated, {name: layer_configs[name] for name in worker_names})
+    projected = [group.for_layers(worker_names) for group in annotated]
     before = copy.deepcopy(projected)
     planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
@@ -414,7 +420,12 @@ def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_bloc
                 ),
             )
         )
-    kv_cache_config = MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16)
+    kv_cache_config = MagicMock(
+        kv_cache_groups=groups,
+        global_kv_cache_groups=groups,
+        hash_block_size=16,
+        cache_hit_alignment_tokens=16,
+    )
     scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=kv_cache_config)
     assert scheduler.num_mamba_speculative_blocks_by_group == (
         {} if num_speculative_blocks is None else {1: num_speculative_blocks}
@@ -605,7 +616,12 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler = KVPoolScheduler(
             config,
             use_layerwise=False,
-            kv_cache_config=MagicMock(kv_cache_groups=hybrid_groups, hash_block_size=16, cache_hit_alignment_tokens=16),
+            kv_cache_config=MagicMock(
+                kv_cache_groups=hybrid_groups,
+                global_kv_cache_groups=hybrid_groups,
+                hash_block_size=16,
+                cache_hit_alignment_tokens=16,
+            ),
         )
         self.assertEqual(scheduler.num_mamba_speculative_blocks_by_group, {1: 3, 2: 0})
 
@@ -637,7 +653,12 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler = KVPoolScheduler(
             config,
             use_layerwise=False,
-            kv_cache_config=MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16),
+            kv_cache_config=MagicMock(
+                kv_cache_groups=groups,
+                global_kv_cache_groups=groups,
+                hash_block_size=16,
+                cache_hit_alignment_tokens=16,
+            ),
         )
         self.assertEqual(scheduler.swa_group_ids, {0})
         pool = MagicMock()
@@ -685,7 +706,12 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler = KVPoolScheduler(
             self._make_config(extra_config={"backend": "memcache"}),
             use_layerwise=False,
-            kv_cache_config=MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16),
+            kv_cache_config=MagicMock(
+                kv_cache_groups=groups,
+                global_kv_cache_groups=groups,
+                hash_block_size=16,
+                cache_hit_alignment_tokens=16,
+            ),
         )
         self.assertEqual(scheduler.swa_group_ids, set())
 

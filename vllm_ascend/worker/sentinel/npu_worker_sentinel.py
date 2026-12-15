@@ -3,6 +3,7 @@
 import json
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -162,6 +163,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._fault_lock = threading.Lock()
         # Set before mutating recovery state; only a fully successful recovery clears it.
         self._requires_restart = False
+        # Upstream WorkerSentinel.shutdown() (and scale_down cleanup) drains
+        # communicator retirement through this executor; own it here because
+        # this subclass does not chain to the base __init__.
+        self._device_cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FTDeviceCleanup")
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:

@@ -1,3 +1,4 @@
+# mypy: ignore-errors
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
@@ -28,7 +29,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -137,6 +138,7 @@ def _stub_torch_npu():
             patch.object(torch, "empty", _fake_empty),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
+            patch.object(torch.accelerator, "device_index", lambda *_a, **_k: nullcontext()),
             patch.object(torch, "Event", MagicMock()),
             patch.object(torch.Tensor, "record_stream", return_value=None),
         ):
@@ -1311,7 +1313,7 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     expected = [streams[i % num_buffers] for i in range(7)]
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
     contexts = [call.args[0] for call in context.call_args_list]
-    assert contexts[:7] == expected if vllm_version_is("0.34.0") else contexts[1::2] == expected
+    assert contexts[:7] == expected
     assert active == []
     assert pending == []
     assert packed_items == 7

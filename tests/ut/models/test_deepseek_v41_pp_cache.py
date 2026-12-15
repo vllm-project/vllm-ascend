@@ -1,3 +1,4 @@
+# mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
@@ -13,7 +14,6 @@ pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.sequence import IntermediateTensors
-from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
 
 from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
 from vllm_ascend.attention.dsa_v41 import scatter_cache_sk
@@ -28,6 +28,9 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
 from vllm_ascend.models.deepseek_v41.model import CANDIDATE_LENGTHS, CANDIDATES, TOPK, TOPK_LENGTHS, build_layer_plan
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import pp_transport
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
 
 
 def _config():
@@ -330,7 +333,10 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
             or (".mtp." in "." + name and end == 40)
             or (".layers." in name and start <= int(name.split(".layers.")[1].split(".")[0]) < end)
         }
-        stage_groups = [_project_kv_cache_groups_to_worker(global_groups, local)]
+        if vllm_version_is("0.34.0"):
+            stage_groups = [_project_kv_cache_groups_to_worker(global_groups, local)]
+        else:
+            stage_groups = [[group.for_layers(local) for group in global_groups]]
         if not draft_layers:
             # Also cover stage-local backbone grouping used for profiling.
             stage_groups.append(make_cache_groups(group_cache_specs(local)))

@@ -1,6 +1,8 @@
+# mypy: disable-error-code="arg-type, call-arg"
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,7 +14,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
-    generate_scheduler_kv_cache_config,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -126,6 +127,9 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec([f"group{i}"], spec) for i, spec in enumerate(specs)],
     )
+    if not vllm_version_is("0.34.0"):
+        # Planning resolves zeroing across stages; KVCacheConfig no longer does it.
+        cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
     assert cfg.needs_kv_cache_zeroing
     coordinator = get_kv_cache_coordinator(
         cfg,
@@ -780,7 +784,12 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
     )
     if not vllm_version_is("0.34.0"):
         worker_config.kv_cache_groups = _native_groups_from_layouts(worker_config.kv_cache_groups)
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = deepcopy(worker_config)
     full_group = scheduler_config.kv_cache_groups[0]
     if vllm_version_is("0.34.0"):
         scheduler_full_spec = full_group.kv_cache_spec
@@ -972,6 +981,8 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
 
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
+    if not vllm_version_is("0.34.0"):
+        config.needs_kv_cache_zeroing = config.has_mamba_layers or config.has_mixed_precision_kv_cache
     assert config.needs_kv_cache_zeroing is config.has_mamba_layers
 
 
@@ -1037,6 +1048,10 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     )
 
     assert worker_config.has_mamba_layers
+    if not vllm_version_is("0.34.0"):
+        worker_config.needs_kv_cache_zeroing = (
+            worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
+        )
     assert worker_config.needs_kv_cache_zeroing
     worker_mamba_widths = {
         group.kv_cache_spec.max_num_blocks_per_req(vllm_config, max_model_len) for group in groups[1:]
@@ -1045,7 +1060,12 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
 
     if not vllm_version_is("0.34.0"):
         worker_config.kv_cache_groups = _native_groups_from_layouts(groups)
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = deepcopy(worker_config)
     full_group, *mamba_groups = scheduler_config.kv_cache_groups
     if vllm_version_is("0.34.0"):
         assert isinstance(full_group.kv_cache_spec, MLAAttentionSpec)
@@ -1059,7 +1079,7 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
         assert full_group.manager_cls is FullAttentionManager
         assert full_group.kv_cache_specs == groups[0].kv_cache_specs
         assert all(issubclass(group.manager_cls, MambaManager) for group in mamba_groups)
-        assert all(isinstance(spec, MambaSpec) for group in mamba_groups for spec in group.distinct_specs)
+        assert all(isinstance(spec, MambaSpec) for group in mamba_groups for spec in group.kv_cache_specs.values())
         scheduler_mamba_widths = {group.max_num_blocks_per_req(vllm_config, max_model_len) for group in mamba_groups}
     assert scheduler_mamba_widths == worker_mamba_widths
     assert scheduler_config.needs_kv_cache_zeroing
@@ -1840,7 +1860,7 @@ def test_native_replicated_draft_owns_separate_group_and_block_span(dcp):
         assert any(
             not g.dcp_sharded
             and g.manager_cls is FullAttentionManager
-            and all(isinstance(spec, FullAttentionSpec) for spec in g.distinct_specs)
+            and all(isinstance(spec, FullAttentionSpec) for spec in g.kv_cache_specs.values())
             for g in groups
         )
     config = _make_vllm_config(enable_prefix_caching=True, dcp=dcp, block_size=384)

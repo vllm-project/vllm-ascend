@@ -1,3 +1,4 @@
+# mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the shared Host lifetime without replacing Core worker methods."""
@@ -43,6 +44,7 @@ def config():
             distributed_executor_backend="mp",
             nnodes_within_dp=1,
         ),
+        attention_config=NS(hisparse_config=NS(auto_total_host_mem_gib=None)),
     )
 
 

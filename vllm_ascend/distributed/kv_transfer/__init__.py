@@ -99,6 +99,10 @@ def register_connector():
         "MooncakeSFACompatibleConnector",
     )
 
+    # Upstream registers its own MooncakePullConnector on main; take the name
+    # over so Ascend's SFA-compatible implementation stays selected.
+    if "MooncakePullConnector" in KVConnectorFactory._registry:
+        KVConnectorFactory._registry.pop("MooncakePullConnector")
     KVConnectorFactory.register_connector(
         "MooncakePullConnector",
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",

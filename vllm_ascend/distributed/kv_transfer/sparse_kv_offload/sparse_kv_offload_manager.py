@@ -320,11 +320,14 @@ def get_sparse_kv_offload_cpu_pool_size_bytes(
 ) -> int:
     """Return a safe upper bound for aligned host KV allocations."""
     layer_specs: dict[str, KVCacheSpec] = {}
-    for group in kv_cache_config.kv_cache_groups:
-        if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-            layer_specs.update(get_group_layout(group).kv_cache_specs)
+    global_groups = getattr(kv_cache_config, "global_kv_cache_groups", None)
+    for group_index, group in enumerate(kv_cache_config.kv_cache_groups):
+        whole_group = global_groups[group_index] if global_groups else None
+        layout = get_group_layout(group, whole_group=whole_group)
+        if isinstance(layout, UniformTypeKVCacheSpecs):
+            layer_specs.update(layout.kv_cache_specs)
         else:
-            layer_specs.update((layer_name, get_group_layout(group)) for layer_name in group.layer_names)
+            layer_specs.update((layer_name, layout) for layer_name in group.layer_names)
     host_specs = [spec for spec in layer_specs.values() if getattr(spec, "store_on_host", False)]
     if not host_specs:
         raise ValueError("Sparse KV offload requires host-resident KV cache specs")

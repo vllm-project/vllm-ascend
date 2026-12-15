@@ -1,3 +1,4 @@
+# mypy: ignore-errors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -753,7 +754,9 @@ class TestAscendGemma4RotaryEmbedding:
         accordingly.
         """
         check_parent_init_signature_has_not_changed(
-            Gemma4RotaryEmbedding.__init__, AscendGemma4RotaryEmbedding.__init__
+            Gemma4RotaryEmbedding.__init__,
+            AscendGemma4RotaryEmbedding.__init__,
+            allowed_child_extra=("scaling_factor",),
         )
 
 

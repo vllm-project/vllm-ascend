@@ -83,12 +83,14 @@ def _preserve_global_kv_state():
 @pytest.mark.parametrize("speculative_method", [None, "mtp", "dspark"])
 def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_connector, block_size, monkeypatch):
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
-    if kv_connector not in KVConnectorFactory._registry:
-        KVConnectorFactory.register_connector(
-            kv_connector,
-            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
-            CONNECTOR_CLASSES[kv_connector],
-        )
+    # Upstream main registers its own MooncakePullConnector; override it under
+    # the monkeypatched registry so this test exercises the Ascend connector.
+    KVConnectorFactory._registry.pop(kv_connector, None)
+    KVConnectorFactory.register_connector(
+        kv_connector,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        CONNECTOR_CLASSES[kv_connector],
+    )
     config = create_vllm_config(
         max_num_batched_tokens=2 * block_size,
         block_size=block_size,
@@ -151,7 +153,9 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
                 # Remote transport completion is downstream of the failing lookup.
                 output = scheduler.schedule()
                 result = create_model_runner_output([])
-                result.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
+                if req_id in scheduler.requests:
+                    # The connector holds the blocks until the remote send ends.
+                    result.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
                 scheduler.update_from_output(output, result)
                 scheduler.schedule()
                 break

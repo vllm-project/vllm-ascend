@@ -407,8 +407,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.layer_name_to_group_index: dict[str, int] = {}
         self.layer_name_to_spec_index: dict[str, int] = {}
 
+        global_groups = getattr(self.kv_cache_config, "global_kv_cache_groups", None)
         for group_index, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            group_spec = get_group_layout(group)
+            whole_group = global_groups[group_index] if global_groups else None
+            group_spec = get_group_layout(group, whole_group=whole_group)
             group_spec_indices: list[int] = []
 
             for layer_name in group.layer_names:

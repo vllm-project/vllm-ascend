@@ -59,8 +59,14 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
     device_tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
     reserved = [t for t in device_tensors if isinstance(t, AlignedKVCacheTensor)]
     if not reserved:
+        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", None)
         if any(
-            getattr(get_group_layout(g), "requires_aligned_device_slab", False) for g in kv_cache_config.kv_cache_groups
+            getattr(
+                get_group_layout(g, whole_group=global_groups[i] if global_groups else None),
+                "requires_aligned_device_slab",
+                False,
+            )
+            for i, g in enumerate(kv_cache_config.kv_cache_groups)
         ):
             raise RuntimeError("HiSparse AscendStore device views require a slab alignment reservation.")
         return []

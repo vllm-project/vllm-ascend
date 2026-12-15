@@ -856,7 +856,7 @@ class HybridXliteBase(StandardXliteModel):
         groups = list(enumerate(kv_cache_groups))
 
         def is_mamba(group: Any) -> bool:
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.kv_cache_specs.values()
             return any(isinstance(spec, MambaSpec) for spec in specs)
 
         main_gid = next(
@@ -1493,7 +1493,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         tail_gid: int | None = None
 
         for gid, group in enumerate(kv_cache_groups):
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.kv_cache_specs.values()
             if any(isinstance(spec, MambaSpec) for spec in specs):
                 mamba_gids.append(gid)
             elif any(
@@ -1771,7 +1771,9 @@ class XliteWrapper:
 
     def _kv_cache_groups(self) -> list[Any]:
         config = getattr(self.npu_runner, "kv_cache_config", None)
-        return list(config.kv_cache_groups) if config is not None else []
+        if config is None:
+            return []
+        return list(getattr(config, "global_kv_cache_groups", None) or config.kv_cache_groups)
 
     def _select_main_common_group(self, by_group: dict[int, Any], kv_cache_groups: Sequence[Any]) -> Any:
         """Return the main group's common metadata (default: group 0)."""
@@ -1855,7 +1857,7 @@ class XliteWrapper:
                 f"xlite hybrid: extra group {gid} gained a kernel block expansion; its table needs mapping"
             )
             group = kv_cache_groups[gid]
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.kv_cache_specs.values()
             mamba_spec = next((spec for spec in specs if isinstance(spec, MambaSpec)), None)
             if mamba_spec is not None:
                 if vllm_version_is("0.34.0"):

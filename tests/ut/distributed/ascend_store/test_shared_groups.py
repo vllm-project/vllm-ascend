@@ -1,3 +1,4 @@
+# mypy: disable-error-code="arg-type"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker ownership survives the scheduler's representative-only cache config."""
@@ -92,8 +93,9 @@ def test_unavailable_worker_is_not_a_cache_miss(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("draft_first", [False, True])
 def test_worker_ownership_survives_scheduler_projection(draft_first):
+    from copy import deepcopy
+
     import torch
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import target_group_specs
@@ -105,9 +107,15 @@ def test_worker_ownership_survives_scheduler_projection(draft_first):
         layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs(block_size=4, kv_cache_specs=specs)
     )
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
-    assert list(target_group_specs(group)) == ["target"]
     from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = deepcopy(worker_config)
+    assert list(target_group_specs(group)) == ["target"]
 
     # Only the release lane compresses each group to one representative.
     projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))

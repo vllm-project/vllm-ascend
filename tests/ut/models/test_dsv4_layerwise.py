@@ -1,3 +1,4 @@
+# mypy: disable-error-code="assignment, operator, union-attr, var-annotated"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
@@ -312,10 +313,16 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     budget = required + block_cost  # Block zero is reserved even for a single request.
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
     layer_configs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
-    with pytest.raises(ValueError, match="KV cache"):
-        kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
     budgets = [budget + 2 * block_cost, budget]
-    plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    if vllm_version_is("0.34.0"):
+        with pytest.raises(ValueError, match="KV cache"):
+            kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
+        plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    else:
+        runtime.cache_config.kv_cache_layout = None
+        with pytest.raises(ValueError, match="KV cache"):
+            kv_cache_planning.plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
+        _, plans = kv_cache_planning.plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
     expected = min(budgets) // builder._get_pool_bytes_per_block(runtime, groups)
     assert [plan.num_blocks for plan in plans] == [expected, expected]
     assert plans[0].kv_cache_tensors == plans[1].kv_cache_tensors

@@ -24,6 +24,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu impor
 )
 from vllm_ascend.utils import vllm_version_is
 
+if not vllm_version_is("0.34.0"):
+    # Upstream's OffloadingConnector rejects unknown ``kv_connector_extra_config``
+    # keys on main, so extend the inherited CPU/tiering allowlist with the
+    # NPU-only ``pin_shared_mmap`` switch.
+    _NPU_OFFLOAD_EXTRA_CONFIG_KEYS = _TieringOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
+
 
 class _NPUWorkerMixin:
     """Replace only the accelerator worker and upstream platform gate."""
@@ -65,6 +71,9 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
 
 class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     """CPU primary tier plus vLLM secondary tiers on Ascend NPU."""
+
+    if not vllm_version_is("0.34.0"):
+        extra_config_keys = _NPU_OFFLOAD_EXTRA_CONFIG_KEYS
 
     _manager: OffloadingManager | None
 

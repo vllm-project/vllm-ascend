@@ -486,11 +486,19 @@ def get_group_layer_layouts(group, *, excluded_layers: Collection[str] = ()) -> 
     }
 
 
-def get_group_layout(group) -> kvi.KVCacheSpec:
-    """Present a legacy layout to Ascend code that plans physical storage."""
+def get_group_layout(group, *, whole_group=None) -> kvi.KVCacheSpec:
+    """Present a legacy layout to Ascend code that plans physical storage.
+
+    ``group`` may be PP-projected and therefore empty on a stage. When
+    ``whole_group`` (its unprojected counterpart from
+    ``KVCacheConfig.global_kv_cache_groups``) is given, the kind is taken from
+    the whole group while per-layer layouts stay projected.
+    """
     if vllm_version_is("0.34.0") or not isinstance(group, kvi.KVCacheGroup):
         return group.kv_cache_spec
-    distinct = group.distinct_specs
+    distinct = tuple(dict.fromkeys(group.kv_cache_specs.values()))
+    if not distinct and whole_group is not None:
+        distinct = tuple(dict.fromkeys(whole_group.kv_cache_specs.values()))
     if len(distinct) == 1:
         return _legacy_group_spec(group, distinct[0])
     return UniformTypeKVCacheSpecs(
@@ -498,13 +506,13 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
     )
 
 
-def legacy_group_view(group) -> KVCacheGroupSpec:
+def legacy_group_view(group, *, whole_group=None) -> KVCacheGroupSpec:
     """Keep the native group intact while an Ascend layout planner reads it."""
     if vllm_version_is("0.34.0") or not isinstance(group, kvi.KVCacheGroup):
         return group
     return KVCacheGroupSpec(
         layer_names=group.layer_names,
-        kv_cache_spec=get_group_layout(group),
+        kv_cache_spec=get_group_layout(group, whole_group=whole_group),
         host_resident=group.host_resident,
         enable_kv_transfer=group.enable_kv_transfer,
         role=group.role,

@@ -54,7 +54,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs`
+#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs` (v0.34.0) /
+#      `vllm.v1.core.kv_cache_planning.plan_kv_cache` (main)
 #    Why:
 #       The scheduler keeps only one worker's projected cache config, so it
 #       cannot tell which PP stage owns a group that is empty on that worker.

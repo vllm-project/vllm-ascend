@@ -99,13 +99,19 @@ class BaseKVPoolScheduler(ABC):
         if self.compress_ratios is None:
             self.compress_ratios = getattr(hf_config, "compress_ratios", None)
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
-        self.use_hybrid = self._use_hybrid(vllm_config, kv_cache_groups)
+        # Whole-model groups live on global_kv_cache_groups; a PP worker's
+        # own groups are projected and may be empty on this stage.
+        if kv_cache_config is None or vllm_version_is("0.34.0"):
+            layout_groups = kv_cache_groups
+        else:
+            layout_groups = getattr(kv_cache_config, "global_kv_cache_groups", None) or kv_cache_groups
+        self.use_hybrid = self._use_hybrid(vllm_config, layout_groups)
         self.kv_cache_group_ids = (
             list(range(len(kv_cache_config.kv_cache_groups)))
             if kv_cache_config is not None and self.use_hybrid
             else [0]
         )
-        self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
+        self.kv_cache_group_families = infer_group_cache_families(layout_groups, self.compress_ratios, self.hf_config)
         self.num_mamba_speculative_blocks_by_group = self._infer_mamba_groups()
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.enable_lookup = extra_config.get("enable_lookup", self.kv_role != "kv_consumer")
@@ -133,19 +139,19 @@ class BaseKVPoolScheduler(ABC):
             self.use_eagle_block_drop = (
                 use_eagle_block_drop_fn() is True if callable(use_eagle_block_drop_fn) else False
             )
-        self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
-        self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
+        self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, layout_groups)
+        self.cacheable_group_ids = infer_cacheable_group_ids(layout_groups)
         if self.shared_groups is not None:
             self.cacheable_group_ids = self.shared_groups["prefix_groups"]
         self.swa_group_ids: set[int] = set()
         if kv_cache_groups is not None:
             for group_id in self.cacheable_group_ids:
-                layout = get_group_layout(kv_cache_groups[group_id])
+                layout = get_group_layout(layout_groups[group_id])
                 specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
                 if any(isinstance(spec, (SlidingWindowSpec, RSWASpec)) for spec in specs):
                     self.swa_group_ids.add(group_id)
         self.grouped_block_size = infer_group_block_sizes(
-            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+            vllm_config.cache_config.block_size, layout_groups, dcp_size=self.dcp_size
         )
         assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
         self.hash_block_size = kv_cache_config.hash_block_size

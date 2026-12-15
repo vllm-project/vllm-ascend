@@ -11,7 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
-from vllm_ascend.utils import refresh_block_size
+from vllm_ascend.utils import refresh_block_size, vllm_version_is
 
 UPSTREAM_BLOCK_SIZE = 16
 NPU_BLOCK_SIZE = 128
@@ -40,6 +40,10 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
         ),
         kv_events_config=None,
         speculative_config=None,
+        # Upstream build_offloading_config now reads
+        # vllm_config.attention_config.hisparse_config for the HiSparse
+        # indexer-offload budget; VllmConfig always carries attention_config.
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
     refresh_block_size(vllm_config)
     assert cache_config.block_size == NPU_BLOCK_SIZE
@@ -55,6 +59,16 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["model.layers.0.self_attn"], kv_cache_spec=spec)],
     )
+    if not vllm_version_is("0.34.0"):
+        # main sizes offload chunks from the largest pipeline stage.
+        from vllm.v1.kv_cache_interface import KVCacheStage  # type: ignore[import-not-found]
+
+        kv_cache_config.pipeline_stages = (
+            KVCacheStage(
+                bytes_per_block=spec.page_size_bytes,
+                layers=frozenset(["model.layers.0.self_attn"]),
+            ),
+        )
     with pytest.raises(ValueError, match=rf"must be a multiple.*\({NPU_BLOCK_SIZE} tokens\)"):
         build_offloading_config(vllm_config, kv_cache_config)
 

@@ -29,18 +29,24 @@ PROXY_SCRIPT = REPO_ROOT / "examples" / "disaggregated_prefill_v1" / "load_balan
 
 
 def _worker_port(port: int) -> int:
-    """Offset fixed ports per xdist worker so parallel workers never share ports.
+    """Offset fixed ports so concurrently running pytest processes never share.
 
-    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes;
-    without it (serial runs) the base ports are used unchanged.
+    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes.
+    The main2main flow also runs the main and release lanes at the same time
+    against separate vllm trees; only the release lane gets VLLM_VERSION, so
+    it moves to a disjoint block.  Without this the two lanes bind the same
+    fixed ports and each fixture ends up talking to the other lane's server.
     """
+    offset = 0
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     if worker.startswith("gw"):
         try:
-            return port + int(worker[2:]) * 200
+            offset = int(worker[2:]) * 200
         except ValueError:
-            pass
-    return port
+            offset = 0
+    if os.environ.get("VLLM_VERSION"):
+        offset += 10000
+    return port + offset
 
 
 # The 200-port step also separates the layerwise proxy's 191xx ports.
@@ -120,7 +126,14 @@ def _wait_health(url: str, timeout: int = 30) -> bool:
 
 
 def _kill_port(port: int) -> None:
-    """Kill any process listening on *port* (uses netstat; lsof may not exist)."""
+    """Kill any process listening on *port*.
+
+    Uses netstat when available, then always falls back to psutil.  Some
+    CPU-only images ship neither netstat nor lsof, so without the fallback a
+    listener leaked by an earlier run keeps the fixed test port and the next
+    fixture's ``_wait_health`` silently talks to the stale server.
+    """
+    killed: set[int] = set()
     try:
         out = subprocess.check_output(["netstat", "-tlnp"], stderr=subprocess.DEVNULL, text=True)
         for line in out.splitlines():
@@ -128,6 +141,19 @@ def _kill_port(port: int) -> None:
                 pid = line.split()[-1].split("/")[0]
                 with contextlib.suppress(Exception):
                     os.kill(int(pid), signal.SIGKILL)
+                    killed.add(int(pid))
+    except Exception:
+        pass
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            laddr = conn.laddr
+            if conn.pid is None or laddr is None or conn.pid in killed or len(laddr) != 2:
+                continue
+            if laddr.port != port or conn.status != psutil.CONN_LISTEN:
+                continue
+            with contextlib.suppress(Exception):
+                os.kill(conn.pid, signal.SIGKILL)
+                killed.add(conn.pid)
     except Exception:
         pass
 
@@ -1126,7 +1152,8 @@ def test_usage_rewrite_does_not_duplicate_coalesced_content(proxy_server):
 
 @pytest.mark.parametrize("shared_listener", [False, True], ids=["auto", "shared-fallback"])
 def test_worker_connections_restart_and_shutdown(tmp_path, shared_listener):
-    from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+    sys.path.insert(0, str(PROXY_SCRIPT.parent))
+    import load_balance_proxy_server_example as proxy  # type: ignore[import-not-found]
 
     script = tmp_path / "probe.py"
     script.write_text(

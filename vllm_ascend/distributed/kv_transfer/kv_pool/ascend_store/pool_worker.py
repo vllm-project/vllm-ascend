@@ -248,7 +248,13 @@ class BaseKVPoolWorker(ABC):
         self.backend = extra_config.get("backend", "mooncake")
         self.backend_name = self.backend.lower()
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
-        self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
+        # Whole-model groups live on global_kv_cache_groups; a PP worker's
+        # own groups are projected and may be empty on this stage.
+        if kv_cache_config is None or vllm_version_is("0.34.0"):
+            layout_groups = kv_cache_groups
+        else:
+            layout_groups = getattr(kv_cache_config, "global_kv_cache_groups", None) or kv_cache_groups
+        self.use_hybrid = self._compute_use_hybrid(vllm_config, layout_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -257,10 +263,10 @@ class BaseKVPoolWorker(ABC):
             use_eagle_fn = getattr(speculative_config, "use_eagle", None)
             self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
-        self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
-        self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
+        self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, layout_groups)
+        self.cacheable_group_ids = infer_cacheable_group_ids(layout_groups)
         self.grouped_block_size = infer_group_block_sizes(
-            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+            vllm_config.cache_config.block_size, layout_groups, dcp_size=self.dcp_size
         )
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
@@ -275,7 +281,7 @@ class BaseKVPoolWorker(ABC):
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
         self.num_kv_cache_groups = len(self.grouped_block_size)
-        self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
+        self.kv_cache_group_families = infer_group_cache_families(layout_groups, self.compress_ratios, self.hf_config)
         self.group_uses_align_state = self._infer_group_uses_align_state()
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self.cache_transfer_granularity = infer_cache_transfer_granularity(

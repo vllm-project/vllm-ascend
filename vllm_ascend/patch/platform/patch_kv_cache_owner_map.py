@@ -3,10 +3,12 @@
 
 """Attach PP cache-group ownership to resolved KV cache configs.
 
-The scheduler receives only one worker's projected config, so it cannot tell
-which PP stage owns a group that is empty on that worker. Upstream exposes the
-complete worker config list to ``get_kv_cache_configs``; capture the ownership
-there and keep it on the config object for the layerwise key builder.
+The scheduler receives only the scheduler's config, and worker configs are
+projected per PP stage, so it cannot tell which PP stage owns a group that is
+empty on a worker. Upstream exposes the complete worker config list while
+planning (``get_kv_cache_configs`` on v0.34.0, ``plan_kv_cache`` on main);
+capture the ownership there and keep it on the config object for the layerwise
+key builder.
 """
 
 import functools
@@ -15,6 +17,8 @@ from typing import Any
 
 import vllm.v1.core.kv_cache_planning as _kv_cache_planning
 import vllm.v1.engine.core as _engine_core
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def collect_group_owner_stages(
@@ -62,17 +66,30 @@ def attach_group_owner_stages(
         config.pp_group_owner_stages = owner_stages
 
 
-_OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
 _PATCHED = False
 
+if vllm_version_is("0.34.0"):
+    _OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
 
-@functools.wraps(_OriginalGetKVCacheConfigs)
-def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
-    # Keep the second parameter version-specific: vLLM main calls it
-    # layer_configs, while v0.34.0 calls it kv_cache_specs.
-    configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
-    attach_group_owner_stages(configs, vllm_config.parallel_config)
-    return configs
+    @functools.wraps(_OriginalGetKVCacheConfigs)
+    def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
+        # v0.34.0 returns one config per worker.
+        configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
+        attach_group_owner_stages(configs, vllm_config.parallel_config)
+        return configs
+
+else:
+    _OriginalPlanKVCache = _kv_cache_planning.plan_kv_cache
+
+    @functools.wraps(_OriginalPlanKVCache)
+    def _plan_kv_cache(vllm_config: Any, *args: Any, **kwargs: Any):
+        # main returns (scheduler_config, worker_configs); ownership is only
+        # meaningful for the worker list, then the scheduler shares it.
+        scheduler_config, worker_configs = _OriginalPlanKVCache(vllm_config, *args, **kwargs)
+        attach_group_owner_stages(worker_configs, vllm_config.parallel_config)
+        if worker_configs:
+            scheduler_config.pp_group_owner_stages = worker_configs[0].pp_group_owner_stages
+        return scheduler_config, worker_configs
 
 
 def _apply_patch() -> None:
@@ -80,8 +97,12 @@ def _apply_patch() -> None:
     if _PATCHED:
         return
     _PATCHED = True
-    _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
-    _engine_core.get_kv_cache_configs = _get_kv_cache_configs
+    if vllm_version_is("0.34.0"):
+        _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
+        _engine_core.get_kv_cache_configs = _get_kv_cache_configs
+    else:
+        _kv_cache_planning.plan_kv_cache = _plan_kv_cache
+        _engine_core.plan_kv_cache = _plan_kv_cache
 
 
 _apply_patch()

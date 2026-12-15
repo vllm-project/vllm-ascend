@@ -2227,15 +2227,18 @@ class MooncakeConnectorWorker:
         self.num_blocks: int = kv_cache_config.num_blocks
         self.kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] = {}
         _is_fullattn_group = []
-        for g in self.kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(g), UniformTypeKVCacheSpecs):
+        global_groups = getattr(self.kv_cache_config, "global_kv_cache_groups", None)
+        for group_index, g in enumerate(self.kv_cache_config.kv_cache_groups):
+            whole_group = global_groups[group_index] if global_groups else None
+            layout = get_group_layout(g, whole_group=whole_group)
+            if isinstance(layout, UniformTypeKVCacheSpecs):
                 is_fullattn_spec = []
                 for layer_name in g.layer_names:
-                    layer_spec = get_group_layout(g).kv_cache_specs[layer_name]
+                    layer_spec = layout.kv_cache_specs[layer_name]
                     is_fullattn_spec.append(isinstance(layer_spec, FullAttentionSpec))
                 _is_fullattn_group.append(all(is_fullattn_spec))
             else:
-                _is_fullattn_group.append(isinstance(get_group_layout(g), FullAttentionSpec))
+                _is_fullattn_group.append(isinstance(layout, FullAttentionSpec))
         self.use_hybrid = (
             not self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and not all(_is_fullattn_group)
@@ -2387,8 +2390,10 @@ class MooncakeConnectorWorker:
     ) -> dict[str, Any]:
         """Return the real per-layer specs retained by the KV cache config."""
         layer_specs: dict[str, Any] = {}
-        for group in kv_cache_config.kv_cache_groups:
-            group_kv_spec = get_group_layout(group)
+        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", None)
+        for group_index, group in enumerate(kv_cache_config.kv_cache_groups):
+            whole_group = global_groups[group_index] if global_groups else None
+            group_kv_spec = get_group_layout(group, whole_group=whole_group)
             if isinstance(group_kv_spec, UniformTypeKVCacheSpecs):
                 for layer_name in group.layer_names:
                     layer_specs[layer_name] = group_kv_spec.kv_cache_specs[layer_name]

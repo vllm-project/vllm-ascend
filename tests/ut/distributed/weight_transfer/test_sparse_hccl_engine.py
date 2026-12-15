@@ -1,3 +1,4 @@
+# mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend-specific sparse HCCL configuration and cleanup checks."""
@@ -80,6 +81,7 @@ def test_upstream_broadcast_filters_empty_patches_and_syncs_npu(empty_only):
         patch("torch.cuda.is_available", return_value=False),
         patch.object(torch.npu, "is_available", return_value=True),
         patch.object(torch.npu, "current_stream", return_value=stream),
+        patch.object(torch.accelerator, "current_stream", return_value=stream),
     ):
         engine._broadcast_chunk([empty] if empty_only else [empty, full])
     if empty_only:

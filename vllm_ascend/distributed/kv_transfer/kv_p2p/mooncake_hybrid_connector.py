@@ -580,7 +580,7 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
         self.kv_cache_specs = [
-            next(iter(group.distinct_specs), None) if not vllm_version_is("0.34.0") else group.kv_cache_spec
+            next(iter(group.kv_cache_specs.values()), None) if not vllm_version_is("0.34.0") else group.kv_cache_spec
             for group in kv_cache_config.kv_cache_groups
         ]
         self.block_size = self.vllm_config.cache_config.block_size
@@ -1465,7 +1465,7 @@ class MooncakeConnectorScheduler:
         self.group_block_size = []
         for group in kv_cache_config.kv_cache_groups:
             if not vllm_version_is("0.34.0"):
-                specs = list(group.distinct_specs)
+                specs = list(group.kv_cache_specs.values())
                 block_size = group.block_size
                 window = group.sliding_window_reach
             else:

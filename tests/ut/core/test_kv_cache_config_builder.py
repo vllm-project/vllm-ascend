@@ -1,3 +1,4 @@
+# mypy: disable-error-code="call-arg, operator"
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 # ruff: noqa: E402
@@ -82,7 +83,9 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime.model_config.hf_config.index_topk = 2048
     runtime.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
     runtime.model_config.max_model_len = 2048
-    runtime.attention_config.hisparse_config = SimpleNamespace(device_buffer_size=None, eager_host_mirror=True)
+    runtime.attention_config.hisparse_config = SimpleNamespace(
+        device_buffer_size=None, eager_host_mirror=True, auto_total_host_mem_gib=None
+    )
     runtime.speculative_config = None
     runtime.kv_transfer_config = None
     runtime.max_in_flight_tokens = 1024
@@ -247,7 +250,9 @@ def test_hybrid_hisparse_preserves_recurrent_manager_policy():
     inputs["state.1"] = replace(inputs["state.1"], manager_config=second)
 
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_hisparse_runtime(), inputs)
-    assert [(group.layer_names, group.manager_config) for group in groups if state in group.distinct_specs] == [
+    assert [
+        (group.layer_names, group.manager_config) for group in groups if state in group.kv_cache_specs.values()
+    ] == [
         (["state.0"], first),
         (["state.1"], second),
     ]
@@ -692,7 +697,12 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
-    results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
+    if vllm_version_is("0.34.0"):
+        results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
+    else:
+        config.parallel_config.pipeline_parallel_size = 1
+        config.cache_config.kv_cache_layout = None
+        _, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]
