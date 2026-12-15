@@ -1,0 +1,8 @@
+pr: 26188
+entries:
+  - category: bugfix
+    text: >-
+      Users can now reuse complete Memcache prefixes when prefill uses TP=1,
+      multiple pipeline stages, and equal PCP and DCP sizes greater than one.
+      Affected cache entries repopulate on first use; no configuration change
+      is required.
