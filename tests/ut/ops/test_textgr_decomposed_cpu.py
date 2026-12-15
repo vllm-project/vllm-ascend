@@ -214,7 +214,14 @@ def test_prepare_model_textgr_requires_complete_successful_nz_pair(missing):
             return True
 
     logger = Mock()
-    scope = {"torch": torch, "AscendTextGatedResidual": PreparedTextGR, "logger": logger}
+    scope = {
+        "torch": torch,
+        "AscendTextGatedResidual": PreparedTextGR,
+        "BaseLayerWithLoRA": type("BaseLayerWithLoRA", (), {}),
+        "_SPModuleHookDict": type("_SPModuleHookDict", (), {}),
+        "bind_model_textgr_chain": lambda _model: None,
+        "logger": logger,
+    }
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     model = PreparedTextGR()
     if missing is not None:
