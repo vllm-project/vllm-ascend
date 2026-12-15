@@ -60,6 +60,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
@@ -75,6 +76,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+        HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
@@ -137,6 +139,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.GRAPH_MULS_ADD_FUSION,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+            HardwareCapability.KIMI_DECODE_FUSED_OPS,
             HardwareCapability.LOCAL_KV_COMM_RESOURCE,
             HardwareCapability.LORA_CUSTOM_OPS,
             HardwareCapability.MC2_HIERARCHY_COMM,

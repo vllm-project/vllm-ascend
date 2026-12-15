@@ -495,6 +495,21 @@
 #       before DSpark draft selection, or otherwise guarantees that rebuilding
 #       `model_arch_config` preserves the selected draft architecture.
 #
+#   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
+#    Why:
+#       Upstream rejects every Qwen4Exp speculative method except native MTP
+#       and n-gram, before the Ascend DFlash2 drafter can be initialized.
+#    How:
+#       Suppress only that exact rejection for a DFlash2DraftModel draft using
+#       the dflash method. Other drafts and all other validation errors retain
+#       upstream behavior.
+#    Related PR (if no, explain why):
+#       No upstream PR currently exposes a backend-specific speculative-method
+#       extension point for Qwen4Exp.
+#    Future Plan:
+#       Remove this guard once upstream permits backend-registered DFlash2
+#       drafts for Qwen4Exp.
+#
 # ** 19. File: platform/patch_structured_output.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
@@ -531,26 +546,6 @@
 #    Future Plan:
 #       Remove once xgrammar >= 0.2.9 (which fixes separators handling) is
 #       pinned.
-#
-# ** 21. File: platform/patch_torch_accelerator.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `torch.accelerator.memory_stats`, `torch.accelerator.memory_reserved`,
-#      `torch.accelerator.reset_peak_memory_stats`, `torch.accelerator.get_memory_info`,
-#      `torch.accelerator.empty_cache`
-#    Why:
-#       Upstream vLLM (commit 747b068) replaced `current_platform.memory_stats()`
-#       with `torch.accelerator.memory_stats()`, but `torch.accelerator` does not
-#       route to the NPU backend, so memory APIs fail on Ascend. `empty_cache`
-#       also needs an NPU-compatible no-op-friendly implementation.
-#    How：
-#       Monkey-patch `torch.accelerator` memory APIs to delegate to the
-#       corresponding `torch.npu` implementations, and patch `empty_cache` to a
-#       compatible wrapper.
-#    Related PR (if no, explain why):
-#       No, maps upstream torch.accelerator memory APIs to the NPU backend.
-#    Future Plan:
-#       Remove this patch once `torch.accelerator` correctly routes to the NPU
-#       backend for these memory APIs.
 #
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -714,17 +709,6 @@
 #       chunk metadata, spec-decode input layout, backend selection, and
 #       vision rot_pos_emb that does not race on 310P RC.
 #
-# ** 8. File: worker/patch_kimi_k25.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.kimi_k25_vit.Learnable2DInterpPosEmbDivided_fixed.forward`
-#    Why:
-#       The forward method uses interpolate with ops not supported on NPU.
-#    How：
-#       Replace with a new forward that uses CPU for interpolate when shape mismatch,
-#       and use get_rope_shape to handle the rope shape interpolation.
-#    Future Plan:
-#       Remove this patch when vLLM aligns with the latest main.
-#
 # ** 9. File: worker/patch_mamba_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Both overrides below are read by the V2 Mamba-Hybrid state at call time:
@@ -756,21 +740,6 @@
 #   3. MambaSpecDecodeGPUContext.compute_aligned_state_indices
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
-#
-# ** 10. File: worker/patch_minimax_m2.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.minimax_m2.MiniMaxM2Attention.forward`
-#    Why:
-#       MiniMax-M2 attention benefits from the NPU fused split-qkv + RMSNorm + rope
-#       kernel path.
-#    How：
-#       Replace `forward` to call `torch.ops.vllm.split_qkv_tp_rmsnorm_rope` before
-#       the upstream attention and output projection steps.
-#    Related PR (if no, explain why):
-#       No, backend-specific fused kernel path.
-#    Future Plan:
-#       Remove this patch when upstream exposes a backend dispatch path for this
-#       fused attention preparation.
 #
 # ** 12. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -983,30 +952,6 @@
 #       Monkey-patch Step3p5 to enable SP.
 #    Future Plan:
 #       Remove this patch once upstream SP completes refactor.
-#
-# ** 21. File: worker/patch_triton.py (reduced) **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   The Triton kernel overrides this file used to install are now registered
-#   with the official vLLM Triton kernel dispatcher through
-#   `vllm_ascend/triton_kernel_overrides.py` (installed by the NPUPlatform
-#   hook; see that table for the per-kernel rationale and removal plans).
-#   Only the one swap the dispatcher cannot express remains here.
-#   1. `triton.next_power_of_2`
-#    Why:
-#       The Triton version bundled with torch_npu on Ascend NPU
-#       does not include `next_power_of_2`, which is called by
-#       upstream vLLM and vLLM-Ascend code in 94+ places.
-#       Additionally, when Triton is not available (HAS_TRITON=False),
-#       vLLM uses TritonPlaceholder which also lacks this function.
-#    How：
-#       Import `triton` from vllm.triton_utils (which handles both
-#       real Triton and TritonPlaceholder) and inject `next_power_of_2`
-#       onto the module, reusing `vllm.utils.math_utils.next_power_of_2`.
-#    Related PR (if no, explain why):
-#       No, torch_npu Triton compatibility issue.
-#    Future Plan:
-#       Remove this patch when torch_npu's Triton includes
-#       next_power_of_2 or when vLLM no longer calls triton.next_power_of_2.
 #
 # ** 22. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1295,15 +1240,11 @@
 #
 # ** File: worker/patch_v2_static_kernel.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
-# Why: vLLM v0.34.0 lacks the graph warmup hook. Segment optimization still needs a patch.
-# How: wrap the existing warmup input factory and optimize completed graph segments.
+# Target: CudaGraphManager.capture on vLLM v0.34.0.
+# Why: v0.34.0 uses NONE for both warmup and FULL capture. Its factory's warmup
+#      flag lets Ascend call _warmup_for_capture only for the eager forward.
 # Related PR: https://github.com/vllm-project/vllm/pull/70190
-# TODO: When upgrading to vLLM v0.35 and dropping v0.34.0 support, remove _wrap_capture
-#       and its registration. Override _warmup_for_capture in AscendGraphManagerMixin.
-#       Call prepare_static_kernels(forward_fn, config) when enable_static_kernel is true
-#       and enable_npugraph_ex is false. Otherwise call super()._warmup_for_capture(forward_fn).
-#       Keep _wrap_end_segment until upstream provides a segment-finalization hook.
+# Remove this adapter once the minimum supported vLLM includes #70190.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

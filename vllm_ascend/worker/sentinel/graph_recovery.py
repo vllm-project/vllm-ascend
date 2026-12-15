@@ -60,8 +60,6 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
     with set_current_vllm_config(runner.vllm_config):
         torch.npu.synchronize()
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
-        # sleep() alone does not release breakable PIECEWISE graphs.
-        graph_manager.release_graphs()
         manager.sleep()
         _rebuild_mc2_after_recovery(worker, request_id)
         _renew_graph_pool(runner)
@@ -83,7 +81,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
                 for desc in descriptors:
                     # Live ring pages can still back healthy DP prefix entries.
                     # Dummy verification must not zero or update those pages.
-                    runner._dummy_run(desc.num_tokens, uniform_decode=True, skip_eplb=True, skip_gdn_state_update=True)
+                    runner._dummy_run(desc.num_tokens, uniform_decode=True, skip_eplb=True)
                     torch.npu.synchronize()
                 if not set(descriptors).issubset(graph_manager.recovery_replayed_graphs):
                     raise RuntimeError("HBM UCE recovery did not replay all recaptured V2 graphs")

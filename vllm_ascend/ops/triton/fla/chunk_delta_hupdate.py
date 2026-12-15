@@ -82,10 +82,8 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
         b_g = safe_exp(b_g_last - b_g)
         b_g_last = tl.exp(b_g_last)
 
-        # int64 so that bos/offs_t * stride does not overflow int32 for large batches.
-        bos64 = bos.to(tl.int64)
-        offs_t_wv = (i_t * BT + tl.arange(0, BT)).to(tl.int64)[:, None]
-        w_base = w + bos64 * H * K + i_h * K
+        offs_t_wv = (i_t * BT + tl.arange(0, BT))[:, None]
+        w_base = w + bos * H * K + i_h * K
         # get column-sliced w [BT, 64]
         offs_w_upd1 = tl.arange(0, 64)[None, :]
         mask_w_upd1 = (offs_t_wv < T) & (offs_w_upd1 < K)
@@ -97,7 +95,7 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
         ptr_w_upd2 = w_base + offs_t_wv * stride_w + offs_w_upd2 * 1
         b_w_upd2 = tl.load(ptr_w_upd2, mask=mask_w_upd2, other=0.0).to(tl.float32)
 
-        k_base = k + bos64 * Hg * K + (i_h // (H // Hg)) * K
+        k_base = k + bos * Hg * K + (i_h // (H // Hg)) * K
         # get row-sliced k [64, T]
         p_k_upd1 = tl.make_block_ptr(k_base, (K, T), (1, stride_k), (0, i_t * BT), (64, BT), (0, 1))
         b_k_upd1 = tl.load(p_k_upd1, boundary_check=(0, 1))
@@ -122,8 +120,7 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
         b_hupd_local_12 = -tl.dot(b_k_upd1, b_w_upd2.to(b_k_upd1.dtype)).to(tl.float32)
         b_hupd_local_21 = -tl.dot(b_k_upd2, b_w_upd1.to(b_k_upd2.dtype)).to(tl.float32)
 
-        # Cast before multiplying: chunk_idx * H * K * K overflows int32 for long batches.
-        hupd_base = h_update + (boh + i_t + i_n).to(tl.int64) * H * K * K + i_h * K * K
+        hupd_base = h_update + (boh + i_t + i_n) * H * K * K + i_h * K * K
         p_hupd_11 = tl.make_block_ptr(hupd_base, (K, K), (K, 1), (0, 0), (64, 64), (1, 0))
         b_hupd_11 = tl.load(p_hupd_11, boundary_check=(1, 0))
         p_hupd_21 = tl.make_block_ptr(hupd_base, (K, K), (K, 1), (64, 0), (64, 64), (1, 0))
@@ -145,7 +142,7 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
         b_hupd22_new = tl.dot(b_hupd_local_21.to(b_hupd_12.dtype), b_hupd_12).to(tl.float32)
         b_hupd22_new += tl.dot(b_hupd_local_22.to(b_hupd_22.dtype), b_hupd_22)
 
-        hupd_next = h_update + (boh + i_t + i_n + 1).to(tl.int64) * H * K * K + i_h * K * K
+        hupd_next = h_update + (boh + i_t + i_n + 1) * H * K * K + i_h * K * K
         p_hupd_11 = tl.make_block_ptr(hupd_next, (K, K), (K, 1), (0, 0), (64, 64), (1, 0))
         tl.store(p_hupd_11, b_hupd11_new.to(p_hupd_11.dtype.element_ty), boundary_check=(0, 1))
 
@@ -159,11 +156,6 @@ def chunk_gated_delta_rule_fwd_kernel_hupdate_blockdim64(
         tl.store(p_hupd_22, b_hupd22_new.to(p_hupd_22.dtype.element_ty), boundary_check=(0, 1))
 
 
-# NOTE: Legacy sequence-sharded PCP state-transition kernel (invoked only from
-# chunk.py when pcp_size > 1 and head_sharded_pcp is False). Currently
-# unreachable in end-to-end model execution because PCP-enabled GDN models use
-# AscendGDNPCPBackend (head_sharded_pcp=True), while AscendGDNFusedAttentionBackend
-# does not enable supports_pcp(). Kept for legacy/unit-test compatibility.
 def chunk_gated_delta_rule_fwd_hupdate(
     k: torch.Tensor,
     w: torch.Tensor,

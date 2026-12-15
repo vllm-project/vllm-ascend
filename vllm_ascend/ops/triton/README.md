@@ -96,6 +96,7 @@ configuration rather than the runner input or sampling interface.
 | [dcp/sfa_dcp_merge.py](dcp/sfa_dcp_merge.py) | Model/attention primitive or shared utility |
 | [sharded_indexer.py](sharded_indexer.py) | DCP candidate transport and causal metadata |
 | [dspark_swa_indices.py](dspark_swa_indices.py) | Model/attention primitive or shared utility |
+| [dsv41_flashmla_prefill.py](dsv41_flashmla_prefill.py) | DeepSeek V4.1 [FlashMLA prefill page plans and index packing](docs/dsv41_flashmla_prefill.md) |
 | [engram_gate.py](engram_gate.py) | Model/attention primitive or shared utility |
 | [engram_hash.py](engram_hash.py) | Model/attention primitive or shared utility |
 | [engram_lookup.py](engram_lookup.py) | Model/attention primitive or shared utility |
@@ -150,8 +151,10 @@ configuration rather than the runner input or sampling interface.
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |
 | [mamba/state_ops.py](mamba/state_ops.py) | Model state/attention |
 | [msa/minimax_qknorm_rope_cache.py](msa/minimax_qknorm_rope_cache.py) | Model sparse attention |
+| [msa/msa_m3_mxfp4_cache.py](msa/msa_m3_mxfp4_cache.py) | MiniMax-M3 packed index-key and E8M0 cache insertion; [contract](docs/msa_m3_mxfp4_cache.md) |
 | [msa/msa_m3_index_postprocess.py](msa/msa_m3_index_postprocess.py) | Model sparse attention |
 | [msa/msa_m3_index_topk.py](msa/msa_m3_index_topk.py) | MiniMax-M3 A5 sparse-attention Triton fallback |
+| [msa/remap_index_slots.py](msa/remap_index_slots.py) | [Owner-local Index K slots](docs/remap_index_slots.md) |
 | [mul_add.py](mul_add.py) | Model/attention primitive or shared utility |
 | [muls_add.py](muls_add.py) | Model/attention primitive or shared utility |
 | [mxfp_k_scale.py](mxfp_k_scale.py) | Model/attention primitive or shared utility |
@@ -163,11 +166,17 @@ configuration rather than the runner input or sampling interface.
 | [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
 | [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
+| [qwen4_exp/gate.py](qwen4_exp/gate.py) | Qwen4Exp QSA output gate; [operator contract](docs/qsa_sigmoid_mul.md) |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
+| [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |
+| [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
+| [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |
+| [qwen4_exp/store_qsa_c8_kv_rows.py](qwen4_exp/store_qsa_c8_kv_rows.py) | [A2/A3 INT8 GBSA strided KV cache writes](docs/qwen4_exp_c8.md) |
+| [qwen4_exp/store_qsa_c8_rows.py](qwen4_exp/store_qsa_c8_rows.py) | [A2/A3 INT8 QLI-v2 strided compressed-key cache writes](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/union_cache.py](qwen4_exp/union_cache.py) | [QSA Union page selection, restoration and current-token overlay](docs/union_cache.md) |
 | [rms_norm.py](rms_norm.py) | Model/attention primitive or shared utility |
 | [rope.py](rope.py) | Model/attention primitive or shared utility |

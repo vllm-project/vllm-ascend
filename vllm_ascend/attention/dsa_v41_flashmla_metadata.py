@@ -26,7 +26,14 @@ from vllm_ascend.utils import get_config_value
 
 
 class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
-    def _build_flashmla_decode_rows(self, req, *, full_graph: bool, swa_groups: list[SWAGroup] | None = None) -> None:
+    def _build_flashmla_decode_rows(
+        self,
+        req,
+        *,
+        full_graph: bool,
+        swa_groups: list[SWAGroup] | None = None,
+        packed_slot_groups: list | None = None,
+    ) -> None:
         req.flashmla_decode_rows = req.flashmla_write_slots = None
         req.flashmla_long_topk = 0
         if (
@@ -72,6 +79,11 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
             if swa_groups is not None and can_batch(req, self):
                 swa_groups.append((self, req, rows, write_slots))
             else:
+                if packed_slot_groups:
+                    from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
+
+                    # The immediate SWA fallback reads the flat slot buffer.
+                    flush_packed_cache_slot_mappings(packed_slot_groups)
                 build_swa_rows(
                     req,
                     indices,
@@ -101,7 +113,10 @@ class FlashMLASWAMetadataBuilder(_FlashMLASWAMetadata, _FlashMLAQueryMetadata, A
         req.flashmla_long_topk = 0
         if self._build_query_metadata and build_query and update_cache:
             self._build_flashmla_decode_rows(
-                req, full_graph=kwargs.get("full_graph_mode", False), swa_groups=kwargs.get("flashmla_swa_groups")
+                req,
+                full_graph=kwargs.get("full_graph_mode", False),
+                swa_groups=kwargs.get("flashmla_swa_groups"),
+                packed_slot_groups=kwargs.get("packed_slot_groups"),
             )
         return req
 
@@ -138,6 +153,12 @@ class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
     ):
         req = self._new_req_metadata(common, num_actual_reqs)
+        # The draft query block is non-causal and never carries prefill rows, but
+        # the shared counters stay zero because only ``build()`` counts requests.
+        # Publish the real classification so ``_pure_decode`` drives both the
+        # fused projection and the packed attention input without per-lane rules.
+        req.num_prefills = 0
+        req.num_decodes = req.num_reqs
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)

@@ -37,6 +37,11 @@ DESC = namedtuple("DESC", "cg_mode num_tokens num_ubatches num_active_loras unif
 @pytest.fixture
 def recovery():
     events: list[str | tuple[str, int]] = []
+    sleep_manager = load_definitions(
+        "vllm_ascend/device_allocator/sleep_mem_optimized.py",
+        ["AclGraphSleepWakeupManager"],
+        acl_graph=NS(_acl_graph_wrappers=[]),
+    )["AclGraphSleepWakeupManager"]
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/graph_recovery.py",
         ["recover_acl_graphs", "_recover_v2_graphs", "validate_hbm_recovery"],
@@ -45,7 +50,7 @@ def recovery():
         logger=Mock(),
         set_current_vllm_config=lambda _: nullcontext(),
         get_dp_group=lambda: NS(dead_dp_ranks=set()),
-        AclGraphSleepWakeupManager=Mock(return_value=NS(sleep=lambda: events.append("discard"))),
+        AclGraphSleepWakeupManager=sleep_manager,
     )
     ns["_rebuild_mc2_after_recovery"] = Mock(side_effect=lambda *_: events.append("mc2"))
     ns["_renew_graph_pool"] = Mock(side_effect=lambda _: events.append("pool"))
@@ -82,7 +87,7 @@ def recovery():
     )
 
     def replay(n, **kwargs):
-        assert kwargs.get("skip_gdn_state_update") is True, "Replay must preserve live prefix ring pages"
+        assert not kwargs.get("valid_dummy_state_slots", False), "Replay must preserve live prefix ring pages"
         events.append(("replay", n))
         graph.recovery_replayed_graphs.add(next(d for d in descs if d.num_tokens == n))
 
@@ -104,6 +109,7 @@ def test_recapture_rebuilds_original_plan_before_replay(recovery, mode):
     graph._capture_descs = {mode: descriptors}
     old_graphs = dict(graph.graphs)
     ns["recover_acl_graphs"](worker, "round")
+    graph.release_graphs.assert_called_once_with()
     assert events.index("release_graphs") < events.index("mc2") < events.index("pool") < events.index("capture")
     assert graph._capture_descs == {mode: descriptors}
     assert all(obj is not old_graphs.get(key) for key, obj in graph.graphs.items())
