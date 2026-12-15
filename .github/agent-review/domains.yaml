@@ -69,6 +69,42 @@ domains:
       - "vllm_ascend/_310p/**"
       - "vllm_ascend/attention/**"
       - "vllm_ascend/compilation/**"
+  - name: rl
+    description: RL rollout lifecycle, weight transfer, sleep and wake-up,
+      batch invariance, training consistency, routing and sampling replay
+    paths:
+      - "vllm_ascend/distributed/weight_transfer/**"
+      - "vllm_ascend/device_allocator/sleep*.py"
+      - "vllm_ascend/device_allocator/camem.py"
+      - "csrc/camem_allocator.cpp"
+      - "vllm_ascend/worker/worker.py"
+      - "vllm_ascend/batch_invariant.py"
+      - "vllm_ascend/ops/triton/batch_invariant/**"
+      - "csrc/build_batch_invariant_ops.sh"
+      - "vllm_ascend/attention/fa3_v1.py"
+      - "vllm_ascend/ops/fused_moe/routed_experts_capture.py"
+      - "vllm_ascend/ops/fused_moe/fused_moe.py"
+      - "vllm_ascend/worker/v2/sample/trace_replay.py"
+      - "vllm_ascend/ops/triton/sample/sampling_mask.py"
+      - "examples/rl/**"
+      - "examples/offline_inference_sleep_mode_npu.py"
+      - "docs/source/user_guide/feature_guide/rl.md"
+      - "docs/source/user_guide/feature_guide/sleep_mode.md"
+      - "docs/source/user_guide/feature_guide/batch_invariance.md"
+      - "tests/ut/distributed/weight_transfer/**"
+      - "tests/ut/device_allocator/test_sleep*.py"
+      - "tests/ut/device_allocator/test_camem.py"
+      - "tests/ut/worker/test_sleep*.py"
+      - "tests/ut/worker/test_worker_weight_checker.py"
+      - "tests/ut/**/test_batch_invarian*.py"
+      - "tests/ut/worker/test_routing_replay.py"
+      - "tests/ut/model_executor/test_routed_experts_capture.py"
+      - "tests/e2e/**/rlhf/**"
+      - "tests/e2e/**/test_sparse_hccl_checkpoint.py"
+      - "tests/e2e/**/test_packed_clone_order.py"
+      - "tests/e2e/**/test_batch_invariant_ops.py"
+      - "tests/e2e/**/test_sampling_mask.py"
+      - "tests/e2e/**/test_trace_replay.py"
   - name: graph-mode
     description: ACL Graph dispatch, capture and replay, Breakable ACLGraph and static kernel compilation
     paths:
