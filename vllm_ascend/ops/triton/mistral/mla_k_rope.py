@@ -10,7 +10,7 @@ from .mla_q import _round_bf16
 
 _KV_LORA_RANK = 512
 _ROPE_DIM = 64
-_MAX_FUSED_TOKENS = 16
+_MAX_FUSED_TOKENS = 128
 
 
 @triton.jit

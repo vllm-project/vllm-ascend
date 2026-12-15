@@ -26,14 +26,10 @@ def key_reference(kv, cosine, sine):
     return torch_npu.npu_interleave_rope(kv[..., 512:], cosine, sine)
 
 
-@pytest.mark.parametrize("tokens", [1, 16, 17])
+@pytest.mark.parametrize("tokens", [1, 16, 17, 128])
 def test_mla_key_matches_native_rope(tokens):
     args = key_inputs(tokens)
     actual = try_slice_k_rope(*args)
-    if tokens == 17:
-        assert actual is None
-        return
-
     assert actual is not None
     torch.testing.assert_close(actual, key_reference(*args), rtol=0, atol=0)
 
@@ -51,7 +47,7 @@ def test_mla_key_layouts_and_input_immutability(tokens, padded):
 
 @pytest.mark.parametrize("kind", ["empty", "too_many_tokens", "dtype", "kv_layout", "rope_dtype"])
 def test_mla_key_fallback_preserves_inputs(kind):
-    kv, cosine, sine = key_inputs(17 if kind == "too_many_tokens" else 3)
+    kv, cosine, sine = key_inputs(129 if kind == "too_many_tokens" else 3)
     if kind == "empty":
         kv = kv[:0]
     elif kind == "dtype":
@@ -67,7 +63,7 @@ def test_mla_key_fallback_preserves_inputs(kind):
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [12, 16])
+@pytest.mark.parametrize("tokens", [12, 16, 128])
 def test_mla_key_graph_replay_reads_updated_inputs(tokens):
     args = key_inputs(tokens)
     kv, *_ = args

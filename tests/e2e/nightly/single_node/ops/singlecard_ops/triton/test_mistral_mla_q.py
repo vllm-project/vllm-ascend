@@ -37,7 +37,7 @@ MLA_CASES = [
 ]
 
 
-@pytest.mark.parametrize("tokens", [1, 16, 17])
+@pytest.mark.parametrize("tokens", [1, 16, 17, 128])
 def test_mla_query_matches_upstream_ssmax(tokens):
     ssmax = pytest.importorskip("vllm.models.mistral.amd.ssmax")
     torch.manual_seed(1024)
@@ -53,7 +53,7 @@ def test_mla_query_matches_upstream_ssmax(tokens):
     sin = angles.sin().repeat(1, 1, 1, 2).bfloat16()
 
     actual_query = try_ssmax_split_rope(query, log_positions, scaling.s, scaling.b, cos, sin)
-    if tokens == 17:
+    if tokens > 16:
         assert actual_query is None
         return
 
