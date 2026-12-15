@@ -3,10 +3,11 @@
 """Ascend multimodal wrapper for DeepSeek V4.1."""
 
 from collections.abc import Iterable, Iterator
+from itertools import accumulate, pairwise
 
 import torch
 from torch import nn
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
@@ -16,6 +17,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsPP,
 )
 from vllm.model_executor.models.utils import is_pp_missing_parameter, maybe_prefix
+from vllm.model_executor.models.vision import get_load_balance_assignment
 from vllm.models.deepseek_v4.common.vision import run_dp_sharded_vision_tower
 
 # Upstream #56741 normalized the V4.1 model package name from deepseek_v4_1
@@ -189,6 +191,50 @@ class AscendDeepseekV41ForCausalLM(
         span[types == IMAGE] = image_embeds
         return span
 
+    def _encode_tp_images(self, patches: torch.Tensor, grids: list[list[int]]) -> list[torch.Tensor]:
+        """Shard whole images across TP ranks and pack each rank's local batch."""
+        assert self.vision is not None and self.aligner is not None
+        group = get_tp_group()
+        dtype = self.aligner.w1.weight.dtype
+        if len(grids) <= group.world_size:
+            return run_dp_sharded_vision_tower(self.vision, self.aligner, patches.to(dtype), grids)
+
+        # Upstream encodes a rank's images serially. Keep its assignment and
+        # padded gather layout, but run multi-image shards in one eager pass.
+        sizes = [h * w for h, w in grids]
+        order, counts, _ = get_load_balance_assignment(sizes, group.world_size)
+        offsets = accumulate(counts, initial=0)
+        shards = [order[start:end] for start, end in pairwise(offsets)]
+        # More images than ranks and positive patch counts imply no idle ranks.
+        assert all(counts)
+        rank = group.rank_in_group
+        indices = shards[rank]
+        parts = patches.split(sizes)
+        if len(indices) == 1:
+            i = indices[0]
+            local = self._encode_image(parts[i].to(dtype), *grids[i])
+        else:
+            local = self.encoder_eager_forward(
+                {"patches": torch.cat([parts[i] for i in indices]), "vit_grid": [grids[i] for i in indices]}
+            )
+
+        r = self.aligner.downsample_ratio
+        rows = [-(-h // r) * -(-w // r) for h, w in grids]
+        rank_rows = [sum(rows[i] for i in shard) for shard in shards]
+        max_rows = max(rank_rows)
+        assert local.shape == (rank_rows[rank], self.aligner.out_dim)
+        if rank_rows[rank] < max_rows:
+            local = torch.nn.functional.pad(local, (0, 0, 0, max_rows - rank_rows[rank]))
+        gathered = group.all_gather(local.contiguous(), dim=0)
+
+        by_image: dict[int, torch.Tensor] = {}
+        for g, shard in enumerate(shards):
+            offset = g * max_rows
+            for i in shard:
+                by_image[i] = gathered[offset : offset + rows[i]]
+                offset += rows[i]
+        return [by_image[i] for i in range(len(grids))]
+
     def _process_image_input(
         self,
         patches: torch.Tensor,
@@ -209,10 +255,7 @@ class AscendDeepseekV41ForCausalLM(
             h, w = grids[0]
             image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
         elif self.multimodal_config.mm_encoder_tp_mode == "data" and get_tensor_model_parallel_world_size() > 1:
-            assert self.vision is not None
-            image_rows = run_dp_sharded_vision_tower(
-                self.vision, self.aligner, patches.to(self.aligner.w1.weight.dtype), grids
-            )
+            image_rows = self._encode_tp_images(patches, grids)
         else:
             # Upstream encode_images() gates packing on FLASH_ATTN, but Ascend
             # can report TORCH_SDPA while its custom FIA op supports cu_seqlens.

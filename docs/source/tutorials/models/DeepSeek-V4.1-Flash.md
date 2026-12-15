@@ -3311,6 +3311,7 @@ available host memory before using it.
 
 For multi-image workloads with TP greater than one, set `--mm-encoder-tp-mode data`
 to distribute whole images across TP ranks while keeping vision weights replicated.
+A rank assigned multiple images encodes them in one packed eager pass.
 Single-image eager calls skip the all-gather. The default `weights` mode keeps
 the existing packed multi-image path.
 
