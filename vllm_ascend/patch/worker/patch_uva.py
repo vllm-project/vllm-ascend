@@ -29,8 +29,6 @@ from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.utils import vllm_version_is
 
-from vllm_ascend.utils import vllm_version_is
-
 
 def check_triton_ascend_version_valid() -> bool:
     """

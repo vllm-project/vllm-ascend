@@ -81,8 +81,6 @@ for _k, _v in _saved_modules.items():
 
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector  # noqa: E402
 
-from vllm_ascend.utils import vllm_version_is  # noqa: E402
-
 # The deferred-finalize hook only exists on the newer connector API; the
 # release lane finalizes inside post_forward().
 DEFERS_FINALIZE = "defer_finalize" in inspect.signature(ActiveKVConnector.post_forward).parameters
