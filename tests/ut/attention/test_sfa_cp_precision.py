@@ -239,7 +239,7 @@ def test_replicated_pcp_query_heads_and_output_merge(pcp_enabled, dcp_size, tota
 
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
-    impl.pcp_enabled = pcp_enabled
+    impl.use_pcp = pcp_enabled
     impl.dcp_size = dcp_size
     impl.dcp_group = SimpleNamespace(world_size=dcp_size, unique_name="dcp:0")
     pcp = SimpleNamespace(world_size=4, unique_name="pcp:0")
@@ -354,7 +354,7 @@ def test_nope_dcp_query_gather_accepts_absent_or_empty_rope(pcp_size, missing_ro
 def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pcp_enabled, prefill, dtype, padded):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl.enable_sparse_sfa_c8 = dtype == torch.int8
-    impl.pcp_enabled = pcp_enabled
+    impl.use_pcp = pcp_enabled
     impl.qk_rope_head_dim = 0
     impl.enable_sparse_sfa_turboquant = False
     impl.scale = 0.25

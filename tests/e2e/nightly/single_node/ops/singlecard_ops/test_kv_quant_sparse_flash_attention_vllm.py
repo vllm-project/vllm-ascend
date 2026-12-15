@@ -842,7 +842,7 @@ def test_rope0_python_quant_cache_attention_pipeline(dtype):
 
     impl = SimpleNamespace(
         is_kimi_k31=False,
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         enable_sparse_sfa_c8=True,
         enable_sparse_sfa_turboquant=False,
         uses_packed_sfa_main_cache=True,
@@ -851,7 +851,9 @@ def test_rope0_python_quant_cache_attention_pipeline(dtype):
         sfa_qsfa_tile_size=QUANT_TILE_SIZE,
         scale=SCALE_VALUE,
     )
-    metadata = SimpleNamespace(block_size=PAGE_SIZE, block_table=torch.tensor([[0]], dtype=torch.int32).npu())
+    metadata = SimpleNamespace(
+        pcp_partitioned=False, block_size=PAGE_SIZE, block_table=torch.tensor([[0]], dtype=torch.int32).npu()
+    )
     cache = torch.full((1, PAGE_SIZE, 1, packed_dim), 17, dtype=torch.int8).npu()
     expected_cache = cache.cpu()
     packed = torch.cat((quantized.flatten(0, -2), scale_bytes.cpu().flatten(0, -2)), dim=-1)
