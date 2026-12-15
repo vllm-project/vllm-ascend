@@ -65,6 +65,8 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
     manager.graphs = {}
     manager.pool = None
     manager.vllm_config = MagicMock()
+    manager.compilation_config = manager.vllm_config.compilation_config
+    manager.max_num_reqs = 1
     config = SimpleNamespace(enable_static_kernel=static_kernel, enable_npugraph_ex=npugraph_ex)
     warmup_forward, capture_forward = MagicMock(), MagicMock()
     factory = MagicMock(side_effect=[warmup_forward, capture_forward])
