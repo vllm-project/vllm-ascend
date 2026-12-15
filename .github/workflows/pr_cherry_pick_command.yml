@@ -129,6 +129,10 @@ jobs:
           TOKEN_USER=$(gh api user --jq '.login')
           echo "PAT_TOKEN user: $TOKEN_USER"
 
+          # checkout sets safe.directory only in its temporary Git config.
+          cd "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
           # Configure git for push
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
