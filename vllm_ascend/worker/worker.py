@@ -582,6 +582,10 @@ class NPUWorker(GPUWorker):
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
+        if not vllm_version_is("0.35.0"):
+            # Release graphs before draining communicator cleanup, as in GPUWorker.
+            if (sentinel := getattr(self, "worker_sentinel", None)) is not None:
+                sentinel.shutdown()
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:

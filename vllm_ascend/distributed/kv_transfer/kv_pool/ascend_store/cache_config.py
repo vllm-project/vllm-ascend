@@ -141,7 +141,7 @@ def _get_layer_compress_ratio(
 def _get_group_spec_ratios(group: object) -> set[int | None]:
     if isinstance(group, KVCacheGroup):
         # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
+        return {getattr(spec, "compress_ratio", None) for spec in group.kv_cache_specs.values()}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()

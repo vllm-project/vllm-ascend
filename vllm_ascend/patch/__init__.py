@@ -142,6 +142,10 @@
 #       load balancing that vllm-ascend can use without monkey-patching.
 #
 # ** 5a. File: platform/patch_engine_core.py**
+#   Target: vllm.v1.engine.core.plan_kv_cache (main).
+#   Why: vLLM #71176 builds scheduler metadata independently of workers.
+#   How: retain the global plan and propagate transfer and DSpark roles.
+#   Future plan: remove when Core exposes a scheduler metadata hook.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core`
 #   2. `vllm.v1.engine.core.DPEngineCoreProc` (deferred, selected inside the
