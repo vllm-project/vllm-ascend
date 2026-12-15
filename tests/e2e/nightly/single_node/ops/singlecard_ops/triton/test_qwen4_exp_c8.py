@@ -101,7 +101,22 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     for parity in (0, 1):
         store_qsa_c8_rows(idx_cache, idx_slots[parity::2], idx_in[parity::2])
 
-    # 3. End-to-end QLI top-k selection, INT8 GBSA attention, and Union BF16 page restore
+    # 3. Union BF16 page restore (Triton) before CANN ops-transformer checks
+    kc_tok = kc.transpose(1, 2) if hnd else kc
+    vc_tok = vc.transpose(1, 2) if hnd else vc
+    part_k, _ = materialize_prepared_pages(
+        (kc, vc, ks),
+        (k_in[:2], v_in[:2]),
+        torch.tensor([3, 1], device="npu"),
+        torch.tensor([128, -1], dtype=torch.int32, device="npu"),
+        v_scale=v_scale,
+    )
+    part_k_tok = part_k.transpose(1, 2) if hnd else part_k
+    exp_k0 = (kc_tok[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
+    torch.testing.assert_close(part_k_tok[0], exp_k0, rtol=0, atol=0)
+    torch.testing.assert_close(part_k_tok[1, 0], k_in[0], rtol=0, atol=0)
+
+    # 4. End-to-end QLI top-k selection and INT8 GBSA attention (requires >= 2026-12-10 cann_ops_transformer)
     meta = SimpleNamespace(
         num_actual_tokens=rows,
         num_prefills=0,
@@ -114,37 +129,31 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
         seq_lens=lengths,
         query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32, device="npu"),
     )
-    compact = qsa_select_paged_tokens_lightning_v2(qli_q, idx_cache, meta, 2048, 4)[:, :515]
-    torch.testing.assert_close(compact[0, :32].cpu().sort().values, torch.arange(32, dtype=torch.int32))
-
-    out = qsa_int8_c8_attention(
-        query,
-        kc,
-        vc,
-        compact,
-        table,
-        reqs,
-        positions,
-        lengths,
-        torch.empty_like(query),
-        v_scale,
-        torch.tensor([127.0], device="npu"),
-        key_scales=ks,
-    )
-    kc_tok = kc.transpose(1, 2) if hnd else kc
-    vc_tok = vc.transpose(1, 2) if hnd else vc
+    try:
+        compact = qsa_select_paged_tokens_lightning_v2(qli_q, idx_cache, meta, 2048, 4)[:, :515]
+        torch.testing.assert_close(compact[0, :32].cpu().sort().values, torch.arange(32, dtype=torch.int32))
+        out = qsa_int8_c8_attention(
+            query,
+            kc,
+            vc,
+            compact,
+            table,
+            reqs,
+            positions,
+            lengths,
+            torch.empty_like(query),
+            v_scale,
+            torch.tensor([127.0], device="npu"),
+            key_scales=ks,
+        )
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "EZ1001" in msg and ("num_heads_q" in msg or "quant_mode" in msg):
+            pytest.skip(
+                "Requires cann_ops_transformer with QLI-v2 num_heads_q=4 and GBSA quant_mode=7 "
+                "(cann/ops-transformer#19298)"
+            )
+        raise
     torch.testing.assert_close(
         out.float().cpu(), _dense_ref(query, kc_tok, vc_tok, ks, table, init_lens, v_scale), rtol=2e-2, atol=2e-2
     )
-
-    part_k, _ = materialize_prepared_pages(
-        (kc, vc, ks),
-        (k_in[:2], v_in[:2]),
-        torch.tensor([3, 1], device="npu"),
-        torch.tensor([128, -1], dtype=torch.int32, device="npu"),
-        v_scale=v_scale,
-    )
-    part_k_tok = part_k.transpose(1, 2) if hnd else part_k
-    exp_k0 = (kc_tok[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
-    torch.testing.assert_close(part_k_tok[0], exp_k0, rtol=0, atol=0)
-    torch.testing.assert_close(part_k_tok[1, 0], k_in[0], rtol=0, atol=0)
