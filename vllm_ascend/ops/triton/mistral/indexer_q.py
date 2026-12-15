@@ -79,36 +79,24 @@ def try_fused_indexer_query(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Prepare the Indexer query and contiguous score weights on supported layouts."""
-    if query.ndim != 3:
-        return None
+    """Fuse an A5 indexer query and pack score weights on supported layouts."""
     tokens, heads, head_dim = query.shape
     pack_weights = not weights.is_contiguous()
     if (
         tokens == 0
         or (heads, head_dim) != (_HEADS, _HEAD_DIM)
-        or query.device.type != "npu"
         or query.dtype != torch.bfloat16
         or not query.is_contiguous()
         or weights.shape != (tokens, _HEADS)
         or weights.dtype != torch.bfloat16
-        or weights.device != query.device
         or (pack_weights and weights.stride() != (_HEAD_DIM + _HEADS, 1))
-        or log_positions.shape != (tokens,)
-        or slope.shape != (_HEADS,)
-        or bias.shape != (_HEADS,)
         or not all(
-            t.device == query.device and t.is_contiguous() and t.dtype in (torch.float32, torch.bfloat16)
-            for t in (log_positions, slope, bias)
+            t.is_contiguous() and t.dtype in (torch.float32, torch.bfloat16) for t in (log_positions, slope, bias)
         )
         or not all(
-            t is not None
-            and t.ndim >= 2
-            and t.shape[0] == tokens
-            and t.shape[1:-1].numel() == 1
+            t.shape[0] == tokens
             and t.shape[-1] in (_ROPE_DIM // 2, _ROPE_DIM)
             and t.stride(-1) == 1
-            and t.device == query.device
             and t.dtype == torch.bfloat16
             for t in (cos, sin)
         )

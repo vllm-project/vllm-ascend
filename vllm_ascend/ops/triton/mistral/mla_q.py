@@ -55,30 +55,22 @@ def _ssmax_split_rope(
 
 
 def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
-    """Return (q_nope, rotated q_pe), or None for the existing fallback."""
-    if query.ndim != 3:
-        return None
-    tokens, heads, dim = query.shape
+    """Fuse an A5 MLA query with 64 NoPE and 64 RoPE lanes, or fall back."""
+    tokens, heads, _ = query.shape
     if (
-        query.device.type != "npu"
-        or query.dtype != torch.bfloat16
+        query.dtype != torch.bfloat16
         or not query.is_contiguous()
-        or dim != 128
         or not 0 < tokens <= 16
         or not 0 < heads <= 64
-        or log_positions.shape != (tokens,)
-        or weight.shape != (heads,)
-        or bias.shape != (heads,)
         or not all(
-            x.device == query.device and x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16)
-            for x in (log_positions, weight, bias)
+            x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16) for x in (log_positions, weight, bias)
         )
         or not all(
             x is not None
-            and x.shape == (tokens, 1, 1, 64)
-            and x.device == query.device
-            and x.dtype == query.dtype
+            and x.shape[0] == tokens
+            and x.shape[-1] == 64
             and x.stride(-1) == 1
+            and x.dtype == query.dtype
             for x in (cos, sin)
         )
     ):
