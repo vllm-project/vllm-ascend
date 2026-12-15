@@ -1,0 +1,9 @@
+pr: 25949
+entries:
+  - category: performance
+    text: >-
+      Local HY4 Flash DFly deployments on Ascend A5 can read packed C8 target
+      pages directly instead of gathering selected history into per-step staging.
+      This requires the compatible target mirror adapter, FP8 KV and compact
+      layer/block storage. The existing --speculative-config dfly setting is
+      unchanged; PD and other unsupported layouts retain gathered attention.

@@ -43,6 +43,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
 
 
@@ -593,6 +594,31 @@ def test_execute_model_skips_dp_coordination_when_safe():
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
     mock_execute_model.assert_called_once()
+
+
+def test_shared_vocab_drafter_forces_and_marks_real_dp_coordination():
+    runner = _make_runner(need_timing=False)
+    participant = LmheadTPDraftSamplingMixin()
+    participant._requires_dp_vocab_sync = lambda: True
+    participant._coordinated_draft_dp_sync = object()
+    runner.speculator = participant
+    sync = SimpleNamespace(num_reqs=8, skip_drafts=False)
+    scheduler = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+
+    def forward(*args, **kwargs):
+        assert participant._coordinated_draft_dp_sync is None
+        runner.execute_model_state = SimpleNamespace(dp_sync_state=sync)
+
+    with (
+        patch.object(GPUModelRunner, "execute_model", side_effect=forward),
+        patch("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", return_value=False),
+        patch("vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group", return_value=True),
+        patch("vllm_ascend.worker.v2.model_runner.requires_lmhead_dp_sync", return_value=False),
+        patch("vllm_ascend.worker.v2.model_runner.skip_dp_coordination") as skip,
+    ):
+        runner.execute_model(scheduler)
+    skip.assert_not_called()
+    assert participant._coordinated_draft_dp_sync is sync
 
 
 def test_full_decode_only_keeps_graph_descriptor_request_count():
