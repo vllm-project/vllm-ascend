@@ -155,6 +155,19 @@ jobs:
       - name: Install vllm-project/vllm from source
         working-directory: ./vllm-empty
         run: |
+          # The container-level UV_EXTRA_INDEX_URL also carries the PyTorch index
+          # (https://download.pytorch.org/whl/cpu/), and uv looks every package up
+          # there, one HTTPS request per package; most of them are not on that index
+          # and end in a 403. That path drops packets for this pool, so the install
+          # stalls or fails (e.g.
+          # https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+          # The mirror is the same PEP 503 index (same packages, same wheel sha256),
+          # so the lookups stay identical and the wheels stay the same, they just no
+          # longer leave the country. Only the 310P branch takes it; every other pool
+          # keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
@@ -299,6 +312,15 @@ jobs:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
+          # Same reason as the 310P vllm install above: the container-level
+          # UV_EXTRA_INDEX_URL carries the PyTorch index, and uv looks every package
+          # up there (226 lookups for requirements-dev.txt, 129 for the editable
+          # install below) even though almost none of them are on it. Pointing that
+          # index at the domestic mirror keeps the same wheels and the same resolved
+          # set, and takes the lookups off the cross-border path.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           pip install uc-manager
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
@@ -320,8 +342,14 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: |
           set -euo pipefail
-          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261126"
+          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
           python3 -c "import fla_npu.ops.ascendc"
+
+      - name: Install FlashInfer Ascend for A2 and A3 selected tests
+        if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
+        env:
+          NPU_TYPE: ${{ matrix.group.npu_type }}
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0.dev0"
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -423,7 +451,7 @@ jobs:
         run: |
           set -euo pipefail
           uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
 
       - name: Uninstall Triton for 310P tests
@@ -706,18 +734,6 @@ jobs:
             echo "=== task dir file count ==="
             find "${TASK_DIR}" -type f | wc -l
 
-            echo "=== building test_case_map.json ==="
-            if ! python3 -c "import regex" >/dev/null 2>&1; then
-              python3 -m pip install regex
-            fi
-            python3 .github/workflows/scripts/test_selector.py \
-              --build-map \
-              --coverage-dir "${TASK_DIR}" \
-              --source-dir "${COVERAGE_PKG_DIR}/covstub" \
-              --map-file test_case_map.json
-            test -s test_case_map.json
-            du -h test_case_map.json
-
             tar cf coverage.tar -C coverage vllm-ascend
             echo "Packed coverage/vllm-ascend into coverage.tar"
             du -h coverage.tar
@@ -730,6 +746,22 @@ jobs:
               echo "TASK_DATE=${TASK_DATE}"
               echo "TASK_NAME=${TASK_NAME}"
             } >> "${GITHUB_ENV}"
+
+        - name: Build test case map
+          uses: lb-actions/precision-test@v1.1.4
+          with:
+            operator-repo-root: ${{ github.workspace }}
+            repo: vllm_ascend
+            build-map: true
+            coverage-dir: coverage/vllm-ascend/${{ env.TASK_NAME }}
+            source-dir: coverage/vllm-ascend/covstub
+            map-file: test_case_map.json
+
+        - name: Check test case map
+          run: |
+            set -euo pipefail
+            test -s test_case_map.json
+            du -h test_case_map.json
 
         - name: Record current release coverage branch
           run: |

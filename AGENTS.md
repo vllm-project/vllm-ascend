@@ -39,6 +39,8 @@ Read linked documentation when it applies to the current task, using the relevan
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
     - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
+    - [Pull Request Title Format](#pull-request-title-format)
+    - [Pull Request Template](#pull-request-template)
 - [Quick Start for Contributors](#quick-start-for-contributors)
 - [References](#references)
 
@@ -110,7 +112,7 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](doc
 - **Every test must assert a behavior that would catch a real regression.** Do not write tests that can never fail or that restate the source: asserting a constant equals its own literal, asserting `isinstance(x, MagicMock)` on an attribute of a mock, asserting an attribute `is not None` as the only check, or asserting a code path the code does not have (e.g. setting a flag the module under test never reads).
 - **Do not duplicate coverage.** Before adding a test, check whether an existing test already pins the behavior — same file, sibling feature files, or a previous PR for the same module. One behavior is pinned once; new inputs for the same behavior go into an existing `subTest`/`parametrize` table, not a new test function.
 - **Merge copy-paste, don't grow it.** Tests that repeat an identical `@patch` stack and differ only in literal values must be written as one table-driven test (a `subTest` loop in `unittest` classes — `pytest.mark.parametrize` does not work there — or `@pytest.mark.parametrize` in pytest-style tests), keeping every case and assertion.
-- **Reuse fixtures and helpers.** `tests/ut/conftest.py` already mocks the device module graph; per-directory helpers (`tests/ut/kvpp_utils.py`, `ascend_store/cache_config_helpers.py`, `kv_offload/utils.py`) exist. Extract a file-local helper when several tests share a fixture block instead of copying it again.
+- **Reuse fixtures and helpers.** `tests/ut/conftest.py` already mocks the device module graph; per-directory helpers (`tests/ut/kvpp_utils.py`, `distributed/ascend_store/cache_config_helpers.py`, `distributed/kv_transfer/kv_connector_utils.py`) exist. Extract a file-local helper when several tests share a fixture block instead of copying it again.
 - **Prefer behavior over wiring.** Do not build tests whose only substance is `mock.assert_called_once_with(...)` on everything the method touches; assert the observable result first, and keep call-order/call-target assertions only where the order or the target is the actual contract.
 - **Match the scale of the change.** A bug fix or small feature gets a few targeted tests. Writing a test class per attribute, per config field, or per review round is a review finding, not thoroughness.
 
@@ -150,7 +152,7 @@ CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not ru
 
 ### Naming Conventions
 
-- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `ACLGraphManager`)
+- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `AclGraphManager`)
 - **Functions/Methods**: `snake_case` (e.g., `forward_pass`, `compute_attention`)
 - **Constants**: `ALL_UPPER_CASE`
 - **Variables**: `snake_case` (e.g., `token_ids`, `sequence_lengths`)
@@ -284,7 +286,7 @@ they need to do anything.
 **Write a fragment for**: new models, hardware, or operators; new features; changes to
 user-facing APIs, parameters, environment variables, or configuration; breaking changes,
 deprecations, and default behavior changes; dependency and toolchain updates (CANN,
-torch_npu, triton-ascend, vLLM alignment); performance improvements; and bug fixes users
+TorchNPU, Triton-Ascend, vLLM alignment); performance improvements; and bug fixes users
 could have hit (hangs, OOM, wrong outputs, broken metrics).
 
 **Do not write a fragment for**: internal refactors, code moves, logging and typing

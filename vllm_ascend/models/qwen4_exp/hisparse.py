@@ -25,6 +25,7 @@ from vllm_ascend.attention.sfa_hisparse import (
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.utils import vllm_version_is
 
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol
@@ -143,7 +144,7 @@ def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> 
         raise NotImplementedError("QSA HiSparse requires BF16 KV")
     rows = get_sparse_mla_index_group_max_rows(config)
     # The resolver also needs a slot for each token in the partial group.
-    scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.output_width))
+    scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS))
     layer.index_group, _ = SparseMLAIndexGroupBuilder(scratch, rows).register_layer(
         True, config, row_width=layer.num_kv_heads * 2 * layer.head_dim, kv_cache_dtype=layer.kv_cache_dtype
     )
@@ -227,9 +228,15 @@ def run_qsa_hisparse(
         logical = group.logical_topk_indices[decode]
         logical.copy_(_expand_decode_indices(compact[decode]))
         group.set_logical_topk_ready(0)
-        physical = cache.swap_in(
+        if vllm_version_is("0.34.0"):
+            resolve_residency = cache.swap_in
+            host_block_table = cache.source_block_table
+        else:
+            resolve_residency = cache.resolve_residency
+            host_block_table = cache.host_block_table
+        physical = resolve_residency(
             metadata.req_id_per_token[decode],
-            block_table=cache.source_block_table,
+            block_table=host_block_table,
             logical_topk_indices=logical,
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],

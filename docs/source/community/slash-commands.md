@@ -17,11 +17,11 @@ Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically 
 # Run multiple tests across different runners
 /e2e tests/e2e/pull_request/one_card/test_attention.py tests/e2e/pull_request/two_card/test_parallel.py
 
-# Run tests on 310P
+# Run tests on Atlas 300I Duo
 /e2e tests/e2e/pull_request/one_card/_310p/test_310p_ops.py
 ```
 
-**Routing:** each path is routed by the rules in [Which runner a test runs on](../developer_guide/contribution/ci.md#which-runner-a-test-runs-on). In short, a `_310p` directory runs on 310P, `two_card` and `four_card` run on A3, and `one_card` runs on A2.
+**Routing:** each path is routed by the rules in [Which runner a test runs on](../developer_guide/contribution/ci.md#which-runner-a-test-runs-on). In short, a `_310p` directory runs on Atlas 300I Duo, `two_card` and `four_card` run on A3, and `one_card` runs on A2.
 
 > Only test paths under `tests/e2e/pull_request/` are supported. Tests in `tests/e2e/nightly/`, `tests/e2e/models/`, or `tests/e2e/doctests/` are not accepted by `/e2e`. Use `/nightly` for nightly tests.
 
@@ -33,6 +33,8 @@ Tests are run against both the community vLLM version and the latest release.
 
 Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `.github/workflows/configs/nightly_config.yaml`.
 
+> **Merge blocking:** a PR-triggered `/nightly` run is a pre-merge validation. When the **newest** non-presmoke run of a triggered workflow concludes `failure`, `cancelled`, `timed_out`, or `startup_failure`, it sets the `nightly-failure` label, and `ci-gate` blocks merging until the latest run of every triggered workflow succeeds. A run superseded by a newer run of the same workflow, and a newest run cancelled by the scheduled drain, carry no verdict and do not set the label. `/nightly --presmoke` runs do not affect the label, and `/weekly` is not part of this gate. See [Merge Blocking](../developer_guide/contribution/nightly_ci_test.md#merge-blocking).
+
 **Usage:**
 
 | Syntax | Scope |
@@ -42,15 +44,15 @@ Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Tes
 | `/nightly <test_cases> --aop_enabled` | Enable AOP hooks (bisect / classify) on failure |
 | `/nightly <test_cases> --log-path <path>` | Upload a test file or directory as a downloadable artifact |
 | `/nightly <test_cases> --profile` | Capture profiling traces during selected YAML-driven AISBench performance benchmarks |
-| `/nightly <test_cases> --vllm-ref <ref>` | Install the given vllm commit / tag / branch instead of the image-baked vllm |
+| `/nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vllm |
 
 Use `--branch <name>` to specify a target branch. Without `--branch`, all arguments are treated as test cases (separated by commas or spaces) and the branch defaults to `main`.
 
-Use `--vllm-ref <ref>` to override the upstream vllm version. `<ref>` is a vllm commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/weekly` as well. Not specifying `--vllm-ref` keeps the vllm version baked into the nightly image, exactly as before.
+Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vllm commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/weekly` as well. Not specifying `--vllm-ref` keeps the vllm version baked into the nightly image, exactly as before.
 
-> **Note**: vllm derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
+> **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
 >
-> **Note**: vllm-ascend only tracks a specific vllm version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
+> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
 
 Use `--aop_enabled` to enable the AOP (Aspect-Oriented Programming) pipeline, which
 automatically captures test results, classifies failures (env vs. code), and triggers
@@ -177,6 +179,8 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 | `/presmoke all` | Build every chip |
 | `/presmoke ... --branch <name>` | Choose the branch whose standard tag is built (default `main`) |
 | `/presmoke ... --publish` | Also publish into the standard nightly image repositories (maintain/admin only) |
+| `/presmoke ... --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
+| `/presmoke ... --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
 
 **Examples:**
 
@@ -191,11 +195,11 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 /presmoke all --publish
 ```
 
-Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64). Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
 
 By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires maintain/admin on top of the triage+ the command itself needs.
 
-To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images.
+To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images. Add `--module <name>` to both commands to build and test a module-suffixed image tag (for example `/presmoke a2 --module cann` followed by `/nightly test_custom_op --presmoke --module cann`); on `/nightly`, `--module` is only valid together with `--presmoke`.
 
 ### /weekly
 
@@ -220,7 +224,7 @@ Trigger specific weekly test cases. The syntax for test case names and the `--br
 
 > **Note**: `/nightly`, `/presmoke` and `/weekly` are all blocked during the nightly maintenance window (a Beijing-time `HH:MM-HH:MM` window, when enabled via the `NIGHTLY_COMMAND_BLOCK_WINDOW` repository variable). The bot replies that the command is temporarily disabled; retry after the window ends.
 
-### `/download`
+### /download
 
 Download the models and datasets added by a PR to the CI model caches. Use it for PRs that change `.github/workflows/misc/model_dataset_list.json`: an NPU test cannot run a model that is not on the cluster disk yet, and the download itself is network bound, so it is delegated to the dedicated model-library pipeline instead of an NPU runner.
 
@@ -232,7 +236,7 @@ Download the models and datasets added by a PR to the CI model caches. Use it fo
 
 The command takes no arguments. It compares `.github/workflows/misc/model_dataset_list.json` at the PR head with `main`, flattens the `models` groups, and requests only the entries that `main` does not list yet. Requests are sent per cluster and only for clusters that receive something, so a PR adding a model to `models.a2` produces a single request and does not touch `a3` or `a5`. Datasets are not per cluster, so a new dataset is requested for every cluster. The pipeline is idempotent, so running the command again is cheap.
 
-The clusters and the `model_dataset_list.json` groups they carry are `a2` → `models.a2`; `a3` (800T disk) → `models.a3` + `models.310p`; `a3-560t` (560T disk used by the accuracy E2E tests) → `models.a3` + `models.310p`; `a5` → `models.a5`. The 310p tests mount the a3 volume, which is why `models.310p` travels with both a3 disks.
+The clusters and the `model_dataset_list.json` groups they carry are `a2` → `models.a2`; `a3` (800TB disk) → `models.a3` + `models.310p`; `a3-560t` (560TB disk used by the accuracy E2E tests) → `models.a3` + `models.310p`; `a5` → `models.a5`. The Atlas 300I Duo tests mount the a3 volume, which is why `models.310p` travels with both a3 disks.
 
 The requests are dispatched to `ascend-gha-runners/sync-tools`, which routes each one to the right cluster disks. The workflow itself runs on a CPU runner, so no Ascend runner is occupied, and no repository secret is needed on the PR branch — the command also works for PRs from forks. The run waits up to 3 hours for the dispatched downloads, then comments the per-cluster result with a link to the workflow run.
 
@@ -284,7 +288,7 @@ A new PR will be created with the title format `[Revert] Revert "original_title"
 
 Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. because the base branch has diverged significantly), the command will report the failure and the revert must be done manually.
 
-### `/run`
+### /run
 
 Run the full PR gate (`pr_test.yaml`) on the **latest** commit of this PR. Pushing
 new commits does not start CI on its own, so use `/run` when the PR is ready for a
@@ -341,7 +345,7 @@ Conflict resolution runs the `main2main_flow` agent under deterministic guards
 (pin files keep their values, `.github/` is not rewritten, no conflict markers or
 Python syntax errors survive). A failed resolution aborts and leaves the branch
 untouched. `--resolve-review` pushes a follow-up commit, replies to every item,
-resolves the human threads it fixed, and asks AI Review to validate the result.
+resolves the human threads it fixed, and asks AI review to validate the result.
 Both actions request E2E on the new head, because `pr_test.yaml` does not run on
 `synchronize`.
 
@@ -454,18 +458,20 @@ Use a new top-level PR comment with the command on its first line — inline rev
 
 The authoritative decision is made by the `ci-gate` job itself (`.github/workflows/scripts/codeowner_gate.py`), which re-reads the PR comments on every run; the command handler only confirms and triggers the re-run. See the [CODEOWNERS approval gate](../developer_guide/contribution/pull_requests.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
 
-### `/ai-review` family
+### /ai-review family
 
-An allowlisted operator starts AI review by applying the `ai-review` label.
-Reapplying `ai-review` on a PR with an existing summary only resets the round
-quota without running AI. See [AI Code Review](ai-review.md).
+Users with Triage access or higher (triage+) can apply the
+`ai-review` label to start AI review. Reapplying it on a PR with an existing
+summary only resets the round quota without running AI. While the label is
+present, the PR author and users with triage+ can request reviews and waive
+findings. See [AI Code Review](ai-review.md).
 
 | Command | Effect |
 |---|---|
 | `/ai-review [focus note]` | Review the current PR and new thread replies. The preprocessor explains on the command what it scheduled or declined. |
 | `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive matching open findings (reason required), resolve their threads and update the summary without running AI. |
-| `/ai-review-restart [focus note]` | Start a fresh review session from Round 1 with a new summary comment (allowlisted operators only). |
-| `/ai-review-clean` | Delete all AI review comments and threads on this PR (allowlisted operators only). |
+| `/ai-review-restart [focus note]` | Start a fresh review session from Round 1 with a new summary comment (triage+ only). |
+| `/ai-review-clean` | Delete all AI review comments and threads on this PR, even after the label is removed (triage+ only). |
 
 Post commands as new PR comments. Reply to findings inside their review
 threads. Each command receives status updates on the original comment.
@@ -539,9 +545,9 @@ use the general dispatcher flow:
 | `/weekly` | Users with triage+ permission on the repository only |
 | `/ignore-owner` / `/ignore-owner-clear` | Users with write+ permission on the repository only (no PR-author exception) |
 | `/wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
-| `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-waive` | PR author or allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-restart` | Allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-clean` | Allowlisted operators |
+| `/ai-review` | PR author or users with triage+, while `ai-review` is enabled |
+| `/ai-review-waive` | PR author or users with triage+, while `ai-review` is enabled |
+| `/ai-review-restart` | Users with triage+ only, while `ai-review` is enabled |
+| `/ai-review-clean` | Users with triage+ only |
 
 Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).

@@ -33,6 +33,11 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.context_parallel.generic_dcp import (
+    get_producer_dcp_validator,
+    is_pooled_pcp_producer,
+    validate_producer_dcp_config,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -62,6 +67,7 @@ from vllm_ascend.utils import (
     refresh_block_size,
     update_cudagraph_capture_sizes,
     enable_sp,
+    uses_ascend_store_memcache,
     vllm_version_is,
 )
 
@@ -104,6 +110,8 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
@@ -331,6 +339,26 @@ class NPUPlatform(Platform):
     @classmethod
     def is_pin_memory_available(cls):
         return True
+
+    @classmethod
+    def get_moe_backends(cls) -> dict[str, type[Any]]:
+        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
+
+        return {
+            DEEPGEMM_MEGA_MOE_OPT_BACKEND: DeepGemmExperts,
+        }
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(cls, cpu_tensor: torch.Tensor) -> torch.Tensor:
+        if not cpu_tensor.is_pinned():
+            raise RuntimeError("NPU UVA requires pinned host memory")
+
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(cpu_tensor)
+        if view is None:
+            raise RuntimeError("NPU UVA requires PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True")
+        return view
 
     @classmethod
     def get_hisparse_backend_cls(cls) -> str:
@@ -1814,8 +1842,12 @@ def _setup_compile_backend(
                 "vllm::mla_forward",
                 "vllm::dsa_forward",
                 "vllm::dsa_v41_forward",
+                "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
+                "vllm::qwen_gdn_attention_core_norm_with_output",
+                "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+                "vllm::qwen_gdn_packed_attention_core_norm_with_output",
                 "vllm::step5_sparse_attention_forward",
             ]
         )
@@ -1940,14 +1972,22 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     )
 
 
-def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
+def _get_kv_transfer_kernel_block_size(vllm_config: VllmConfig, block_size: int) -> int | None:
+    """Use kernel blocks only when both the model and the transfer path support them."""
     transfer_config = vllm_config.kv_transfer_config
-    return (
-        getattr(vllm_config.model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
-        and vllm_config.cache_config.cache_dtype == "fp8"
-        and transfer_config is not None
-        and transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
-    )
+    hf_config = getattr(vllm_config.model_config, "hf_config", None)
+    get_kernel_size = getattr(hf_config, "get_kv_transfer_kernel_block_size", None)
+    if transfer_config is None or not callable(get_kernel_size):
+        return None
+
+    # Memcache pooling preserves Mooncake V2's kernel-block transfers.
+    if transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector") or (
+        transfer_config.kv_connector == "MultiConnector"
+        and transfer_config.has_connector("MooncakeConnectorV2")
+        and uses_ascend_store_memcache(transfer_config)
+    ):
+        return get_kernel_size(vllm_config.cache_config.cache_dtype, block_size)
+    return None
 
 
 def _apply_legacy_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
@@ -1978,51 +2018,45 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     parallel_config = vllm_config.parallel_config
     kv_transfer_config = vllm_config.kv_transfer_config
 
-    use_dcp = parallel_config.decode_context_parallel_size > 1
-    use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
+    if parallel_config.decode_context_parallel_size <= 1:
+        return
+
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, cp_kv_cache_interleave_size)
     interleave_hint = (
         "Set --cp-kv-cache-interleave-size to the final KV cache block size "
         "or omit it to use that size automatically. "
         "Remove the legacy --dcp-kv-cache-interleave-size if set."
     )
 
-    # Hybrid Kimi can use larger KV manager blocks to fit KDA state pages.
-    # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
-    # may be smaller than the manager block. It must divide the manager
-    # block size and be a multiple of the kernel block size.
-    hybrid_kernel_interleave = (
-        _uses_kimi_fp8_mooncake(vllm_config)
-        and cp_kv_cache_interleave_size > 0
-        and block_size % cp_kv_cache_interleave_size == 0
-    )
-    if use_dcp and hybrid_kernel_interleave:
-        from vllm.v1.worker.utils import select_common_block_size
-
-        from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-
-        kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
-        if cp_kv_cache_interleave_size % kernel_block_size:
+    kernel_block_size = _get_kv_transfer_kernel_block_size(vllm_config, block_size)
+    if kernel_block_size is not None:
+        if (
+            cp_kv_cache_interleave_size <= 0
+            or block_size % cp_kv_cache_interleave_size
+            or cp_kv_cache_interleave_size % kernel_block_size
+        ):
             raise ValueError(
                 "Mooncake DCP requires the interleave size to divide the KV cache block size "
                 "and be a positive multiple of the kernel block size. "
                 f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}, "
                 f"kernel_block_size={kernel_block_size}. {interleave_hint}"
             )
-    if (
-        kv_transfer_config is not None
-        and block_size != cp_kv_cache_interleave_size
-        and use_dcp
-        and not hybrid_kernel_interleave
-    ):
+        return
+
+    if block_size == cp_kv_cache_interleave_size:
+        return
+    if kv_transfer_config is not None:
         raise ValueError(
             "DCP with P/D disaggregation or KV pooling requires the interleave size "
             "to match the KV cache block size. "
             f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
 
-    if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:
+    if model_uses_sfa_sparse(vllm_config.model_config):
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "
             f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size})"
@@ -2075,6 +2109,9 @@ def adjust_dcp_kv_cache_interleave_size(
     else:
         block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
         block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, block_size)
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
@@ -2151,7 +2188,7 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
         return (
             model_tag == "dflash_head"
             and target_text_config is not None
-            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text")
+            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text", "qwen4_exp", "qwen4_exp_text")
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
         )
     if spec.method == "dspark":
@@ -2240,10 +2277,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
 
 
 def _validate_fa3_common_constraints(config, selector) -> bool:
-    """Validate attention properties shared by every FA3 model family."""
-    if config is None or config.model_config is None:
-        return False
-
+    """Validate the selected layer's attention properties and FA3 availability."""
     from vllm.v1.attention.backend import AttentionType
 
     return (
@@ -2262,7 +2296,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
                 "use_rswa",
             )
         )
-        and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
@@ -2281,33 +2314,46 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
-    """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
-    if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
-        HardwareCapability.FLASH_ATTN_NPU_3
-    ):
+    """Select the optional FA3 backend for compatible target and draft layers."""
+    profile = get_current_hardware_profile()
+    if backend_key != (False, False, False) or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3):
         return False
 
     # Model configuration imports platforms during initialization.
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    spec = config.speculative_config if config is not None else None
+    if config is None or config.model_config is None:
+        return False
+    spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
     from vllm.compilation import backends
 
+    model_tag = getattr(backends, "model_tag", None)
+    target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
+    if (
+        model_tag == "dspark_head"
+        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
+    ):
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        if get_ascend_device_type() is AscendDeviceType.A3:
+            # Validate the draft layer independently of the target's C8 cache.
+            return _validate_fa3_common_constraints(config, selector)
+
     local_glm_dflash = (
         spec.method == "dflash"
-        and _is_supported_flash_attn_draft(spec, getattr(backends, "model_tag", None))
+        and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if config is None or config.model_config is None:
-        return False
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
-    return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(
-        config,
-        allow_local_draft=local_glm_dflash,
+    return (
+        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and _validate_fa3_common_constraints(config, selector)
+        and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
 
 
@@ -2531,12 +2577,10 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")
         if not get_current_hardware_profile().supports(HardwareCapability.CROSS_DP_HBM_ENGRAM):
             raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
-    if (
-        parallel_config.enable_elastic_ep
-        or parallel_config.tensor_parallel_size not in (1, 2, 4, 8)
-        or parallel_config.decode_context_parallel_size != 1
-    ):
-        raise ValueError("Ascend Engram requires TP=1/2/4/8 with DCP=1.")
+    if parallel_config.enable_elastic_ep or parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
+        raise ValueError("Ascend Engram requires TP=1/2/4/8.")
+    if parallel_config.decode_context_parallel_size > 1 and not is_pooled_pcp_producer(vllm_config):
+        raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
@@ -2576,9 +2620,13 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
-    if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
-        vllm_config.model_config
-    ):
+    if vllm_config.parallel_config.decode_context_parallel_size <= 1:
+        return
+
+    model_config = vllm_config.model_config
+    if (validator := get_producer_dcp_validator(model_config)) is not None:
+        validate_producer_dcp_config(vllm_config, validator)
+    elif not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
         )

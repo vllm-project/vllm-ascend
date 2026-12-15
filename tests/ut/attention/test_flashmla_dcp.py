@@ -358,6 +358,7 @@ def dspark_metadata_class(parent):
         AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked"),
         build_attn_metadata_wrapper=nullcontext,
         build_attn_metadata_factory=lambda *args, **kwargs: nullcontext(),
+        _idle_dp_attn_metadata=lambda *args, **kwargs: nullcontext(),
         update_draft_attn_metadata=helpers["update_draft_attn_metadata"],
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)
@@ -908,7 +909,7 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
 
     def provider(q, *args, **kwargs):
         tokens, heads = q.shape[:2]
-        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens), None, None
+        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens)
 
     adapter = a3.A3MLAAdapter(
         a3.A3MLAConfig(8, 0.125, dtype=torch.bfloat16),
@@ -974,14 +975,6 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
     assert not any(event[0] == "query_copy" for event in runtime.events)
     if causal:
         assert any(t is flash.current.output_mask and stream.name == "attn" for t, stream in runtime.recorded_streams)
-
-
-def test_dcp_rejects_legacy_graph_parameter_updates():
-    update = load_method(
-        "vllm_ascend/attention/context_parallel/mla_cp.py", "AscendMlaDCPImpl", "update_graph_params", {}
-    )
-    with pytest.raises(NotImplementedError, match="UpdatableGraph"):
-        update(None, None, 4)
 
 
 @pytest.mark.parametrize("bad_lse", ["layout", "dtype"])

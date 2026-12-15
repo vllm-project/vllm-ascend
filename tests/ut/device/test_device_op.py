@@ -368,9 +368,9 @@ def test_a5_forward_unpacks_cache_without_indexer(compress_ratio):
     compressed, swa, state = (torch.empty(0) for _ in range(3))
     layer = SimpleNamespace(
         compress_ratio=compress_ratio,
-        swa_cache_layer=SimpleNamespace(kv_cache=[swa]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-        dsa_attn=SimpleNamespace(kv_cache=[compressed]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(swa,)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+        dsa_attn=SimpleNamespace(kv_cache=(compressed,)),
     )
     with mock.patch(
         "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE",
@@ -397,12 +397,12 @@ def test_a5_indexer_reconstructs_combined_cache_from_shared_components():
     state = torch.empty(0)
     layer = SimpleNamespace(
         compress_ratio=4,
-        swa_cache_layer=SimpleNamespace(kv_cache=[torch.empty(0)]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[torch.empty(0)])),
-        dsa_attn=SimpleNamespace(kv_cache=[torch.empty(0)]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(torch.empty(0),)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(torch.empty(0),))),
+        dsa_attn=SimpleNamespace(kv_cache=(torch.empty(0),)),
         indexer=SimpleNamespace(
-            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-            k_cache=SimpleNamespace(kv_cache=[data, scales]),
+            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+            k_cache=SimpleNamespace(kv_cache=(data, scales)),
         ),
     )
     with mock.patch(

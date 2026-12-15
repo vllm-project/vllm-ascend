@@ -43,7 +43,7 @@ KV Cache supports the following three external storage backends, choose the stor
     | Category | Constraints |
     | :--- | :--- |
     | Software Dependencies | • Requires `memfabric-hybrid >= 1.3.0` and `memcache-hybrid >= 1.3.0`.<br>• On A3, using `device_sdma` protocol requires LingQu Computing Network >= 1.5. |
-    | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios. [Separated deployment of Memcache and vLLM](#Memcache-and-vLLM-Separated-Deployment) is supported only on A3. |
+    | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios. In the default co-located setup, vLLM workers initialize Memcache LocalServices and can contribute pool capacity. On A3, [separated deployment of Memcache and vLLM](#Memcache-and-vLLM-Separated-Deployment) is required when using the Memcache backend. |
 
 === "Yuanrong backend"
 
@@ -225,6 +225,13 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 
     </details>
 
+    For layerwise pooling, a large `--max-num-batched-tokens` can lengthen a
+    prefill step. If the Mooncake Store read lease expires before all KV block
+    reads finish, those reads can fail. Increase `--default_kv_lease_ttl` (in
+    milliseconds) on `mooncake_master` to cover the time from opening the read
+    session through the last layerwise read. Verify the setting under
+    representative load.
+
 #### Step 3: (Optional) Multi-Tenant Configuration
 
 1. To enable strict multi-tenant isolation, start with:
@@ -317,6 +324,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         # See Configuration Parameters section for detailed parameter descriptions
         if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
             echo 200000 > /proc/sys/vm/nr_hugepages
+            export MC_STORE_USE_HUGEPAGE=1
             export HCCL_IF_IP=$LOCAL_IP
             export GLOO_SOCKET_IFNAME=$NIC_NAME
             export TP_SOCKET_IFNAME=$NIC_NAME
@@ -453,6 +461,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     # See Configuration Parameters section for detailed parameter descriptions
     if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }; then
         echo 200000 > /proc/sys/vm/nr_hugepages
+        export MC_STORE_USE_HUGEPAGE=1
         export HCCL_IF_IP=$LOCAL_IP
         export GLOO_SOCKET_IFNAME=$NIC_NAME
         export TP_SOCKET_IFNAME=$NIC_NAME
@@ -633,6 +642,55 @@ for n in 0 1 2 3; do
 done
 ```
 
+#### Mooncake Host Segment Registration with Huge Pages (`MC_STORE_USE_HUGEPAGE`)
+
+> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the fabric-mem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. A5 (950PR&950DT) does not need it — A5 host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on A5.
+
+**Q: What does `MC_STORE_USE_HUGEPAGE` do?**
+
+A: It is an environment variable consumed by the Mooncake **store** (`libmooncake_store.so`, Ascend path), not the transfer engine. Host segment memory is allocated via `aclrtMallocHost` by default, or via hugepage-backed `mmap(MAP_HUGETLB)` (`allocate_buffer_mmap_memory()`) when the variable is set; the segment is then registered with the HCCL RoCE layer (`HcommMemReg` / `hrtRaRegGlobalMr`). The switch is enabled by **presence**, not by value — `HugepageConfig::IsEnabledFromEnvironment()` checks `has_value()`, so even `MC_STORE_USE_HUGEPAGE=0` turns it on. Disable it with `unset MC_STORE_USE_HUGEPAGE`.
+
+**Q: When is it needed?**
+
+A: MR registration pressure scales with the number of pages, not bytes. A 25GB segment spans ~6.5M pages at 4KB versus ~12.8K pages at 2MB — a 512x reduction. Field reports on A2 (e.g. [issue #21406](https://github.com/vllm-project/vllm-ascend/issues/21406), 8-node 1P1D, 25GB segments) show that without huge pages, single-card 25GB registration is **unstable** — it may succeed or fail intermittently with `Failed to mount segment: INVALID_PARAMS` (underlying errors: `RaHdcTypicalMrReg ret(-13)` / `hrtRaRegGlobalMr` 128102 / `ret=-600`). With 2MB huge pages enabled, 25GB segments register reliably.
+
+**Q: How to enable it?**
+
+1. Reserve huge pages **on the host** (or from a privileged container): writing `/proc/sys/vm/nr_hugepages` requires host root; a non-privileged container fails with `Permission denied` (visible unless output is redirected):
+
+   ```shell
+   # Host: the reservation is PER HOST, and with the switch on the pages
+   # also back the Mooncake client buffer. Reserve at least
+   # (ranks on this host x (global_segment_size + local_buffer_size)) / 2MB
+   # (+ headroom). e.g. 8 ranks x 25GB segments = 102400 pages; 200000 (~400GB)
+   # is the generic default used by the Mooncake launch scripts above and
+   # covers a typical 8-rank A2 node with headroom.
+   echo 200000 > /proc/sys/vm/nr_hugepages
+
+   # Verify: HugePages_Total x Hugepagesize must cover the total segment budget
+   grep -E "HugePages_Total|Hugepagesize|HugePages_Free" /proc/meminfo
+   ```
+
+   Note: on memory-fragmented hosts the reservation may only partially succeed (writing 200000 may yield fewer); check `HugePages_Total` after the write.
+
+2. Enable the Mooncake switch in every process that contributes a host segment — vLLM workers and standalone holders / `mooncake_client` clients alike (see the standalone holder guidance above):
+
+   ```shell
+   export MC_STORE_USE_HUGEPAGE=1
+   ```
+
+   **Note:** the two Mooncake-scenario launch scripts above reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused. The scripts' `echo` line runs inside the container, so it assumes a privileged container (or host execution); without privileges it fails with `Permission denied` and no pages are reserved — and with the switch set but no reserved pool, segment allocation fails at startup (the store does not fall back to 4KB pages), so complete the host reservation first. The Memcache-scenario scripts below reserve pages for Memcache and intentionally do not set this Mooncake-only switch.
+
+   **Caveats:**
+
+   - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
+   - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
+   - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
+   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
+   - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
+
+3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
+
 #### Mooncake SSD Offload Parameter Tuning
 
 - Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` when `BUFFER_OVERFLOW` occurs, but do not exceed the `Available KV cache memory` value in vLLM Worker logs. Use byte literals only (e.g., `10737418240`); `10G`/`10GB` is not supported.
@@ -730,7 +788,6 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/bin/urma_admin:/usr/bin/urma_admin \
         -v /lib/route.conf:/lib/route.conf \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /usr/local/dcmi:/usr/local/dcmi \
@@ -824,6 +881,8 @@ ubsio.standalone.device_count = 8
 ubsio.standalone.force_new_disk = true
 ```
 
+When using Memcache on A3, apply the [standalone configuration changes in Step 6](#Memcache-and-vLLM-Separated-Deployment) to this template before starting vLLM.
+
 <details markdown="1">
 <summary>mmc-local.conf Parameters</summary>
 
@@ -833,12 +892,13 @@ ubsio.standalone.force_new_disk = true
 | `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url` in mmc-meta.conf. |
 | `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported (including future additions). Once ranks are connected, no further modifications are allowed — a meta restart is required. |
 | `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma / device_uboe | Communication protocol. A2 recommended: `device_rdma` (RoCE); A3 HCCS recommended: `device_sdma` (requires LingQu Computing Network >= 1.5); 950PR&950DT Products UB: `device_urma`; UBOE: `device_uboe`. `host_shm` requires DRAM > 0 and HBM = 0. |
-| `ock.mmc.local_service.dram.size` | int | 1GB | Yes | [0, 1TB], auto-aligned to 2MB (`host_*` protocols) or 1GB (`device_*` protocols) | DRAM size allocated per die; supports formats such as 134217728, 2048KB, 200MB, 2.5GB, or 1TB. For example, on A3, to allocate 640GB as KV pool, set this parameter to 640/16=40GB. Set 0GB for A3 when HCCS is available. |
+| `ock.mmc.local_service.dram.size` | int | 1GB | Yes | [0, 1TB], auto-aligned to 2MB (`host_*` protocols) or 1GB (`device_*` protocols) | DRAM contributed by this LocalService. Supported formats include `134217728`, `2048KB`, `200MB`, `2.5GB`, and `1TB`. In Memcache configs for A3 vLLM workers, set this to `0GB`. Set the pool capacity in the standalone provider config. |
+| `ock.mmc.local_service.hbm.size` | int | 0 | No | Non-negative memory size | HBM contributed by this LocalService. In Memcache configs for A3 vLLM workers, set this to `0GB`. |
 | `ock.mmc.local_service.max.dram.size` | int | 1TB | No | [0, 1TB] | Maximum DRAM size. Needed when ranks contribute different sizes of DRAM. The default 1TB is binary 1024^4 bytes. |
-| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching. |
+| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching. On A3, set this to `false` in vLLM workers; configure SSD caching on the standalone provider. |
 | `ubsio.disk.path` | str | No default | Required when SSD enabled | Absolute paths, multiple paths separated by `:` | SSD block device, partition, or loop device paths. Devices must be dedicated with no mount points or filesystem signatures. `/dev/sd*` not recommended. |
 | `ubsio.mem.size_in_gb` | int | 10 | No | Integer [0, 3072]; SSD cache requires >= 5 | DRAM size requested by UBS IO per die (i.e., per LocalService/process), in GB. Data storage flow: HBM → second-level pooled DRAM → third-level pooled DRAM → SSD. The total allocation must not exceed the node memory available after reserving memory for the operating system, vLLM, and the Memcache DRAM pool. Typically 10; 50 recommended for separated deployment. |
-| `ubsio.standalone.device_count` | int | No default | Yes | Positive integer | Number of DRAM-enabled LocalServices, i.e., the number of vLLM processes on the environment (8 on A2, 16 on A3; if fewer cards are actually used, configure the actual process count, e.g., 4 when only 4 cards are occupied). |
+| `ubsio.standalone.device_count` | int | No default | Required when SSD enabled | Positive integer | Number of DRAM-enabled LocalServices on the host. In a co-located deployment, count the vLLM workers that contribute DRAM. For example, use `8` if eight A2 workers contribute DRAM, or `4` if four do. On A3, set this to `1` when one standalone provider contributes DRAM on the host. |
 | `ubsio.standalone.force_new_disk` | bool | true | No | true / false | Clears the mounted disks each time the service is started. The current version does not support fault recovery; keeping true is recommended. |
 
 </details>
@@ -854,6 +914,10 @@ python -c "from memcache_hybrid import MetaService; MetaService.main()"
 Expected output: MetaService starts successfully with no errors.
 
 #### Step 5: Start vLLM inference service
+
+Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
+
+When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before running the vLLM launcher.
 
 === "PD Disaggregation Scenario"
 
@@ -1074,27 +1138,59 @@ The `kv_connector_extra_config` fields used in the scripts above are documented 
 
 #### Step 6: Memcache and vLLM Separated Deployment {: #Memcache-and-vLLM-Separated-Deployment }
 
-This deployment mode runs Memcache and vLLM in different processes (distinct from vLLM PD disaggregation). In the default co-located mode, vLLM loads the model weights before the KV connector initializes Memcache, so Memcache may not be able to reserve sufficient memory from the remaining available space. Starting a standalone Memcache process before vLLM allows Memcache to reserve a larger memory pool.
+On A3, the Memcache backend requires a standalone LocalService to provide KV pool capacity in both PD Disaggregation and PD-Mixed deployments. Start the provider before vLLM so it can reserve pool memory before model weights are loaded.
 
-Prepare two LocalService configuration files with the same connection and protocol settings: the configuration used by the vLLM process does not contribute DRAM (`dram.size = 0GB`), and the configuration used by the standalone Memcache process specifies the amount of DRAM to contribute. Set `ock.mmc.local_service.max.dram.size` to accommodate the maximum `dram.size` used by the LocalService processes.
+On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standalone.conf`. Use the same MetaService and ConfigStore endpoints, protocol, and `world_size` in both files. Size `world_size` for all providers and vLLM LocalServices in the pool, and set `ock.mmc.local_service.max.dram.size` in both files to accommodate the largest DRAM contribution.
 
-Steps:
-
-1. Start MetaService (same as above).
-2. Use the following `mmc-local-standalone.conf` configuration to start an independent Memcache process on each node:
+1. Start MetaService as described in Step 4.
+2. Set `dram.size` in `mmc-local-standalone.conf` to the amount of host DRAM the provider contributes. If you enable SSD cache, apply the [Step 7 SSD settings](#step-7-enable-memcache-ssd-cache) in the provider file and set `ubsio.standalone.device_count` to `1` when there is one DRAM-enabled LocalService on the host.
 
     ```ini
     ock.mmc.local_service.dram.size = 600GB
     ock.mmc.local_service.max.dram.size = 1TB
     ```
 
-3. Wait for all nodes to report successful initialization.
-4. Use the following `mmc-local.conf` configuration (`dram.size = 0GB`) to start vLLM:
+    On each node, save the following as `memcache_standalone.py` in the
+    same configuration directory as `mmc-local-standalone.conf`.
+    The `0` in `store.init(0)` is the NPU device ID visible to the
+    provider process.
+
+    ```python
+    import time
+
+    from memcache_hybrid import DistributedObjectStore
+
+
+    store = DistributedObjectStore()
+    result = store.init(0)
+    if result != 0:
+        raise RuntimeError(f"Failed to initialize Memcache: {result}")
+    print("Successfully initialized Memcache", flush=True)
+
+    while True:
+        time.sleep(1)
+    ```
+
+    After MetaService is ready, run the script in a separate terminal on
+    each node and leave it running. Replace `<config_dir>` with the absolute
+    path to the configuration directory.
+
+    ```shell
+    export MMC_LOCAL_CONFIG_PATH="<config_dir>/mmc-local-standalone.conf"
+    python3 "<config_dir>/memcache_standalone.py"
+    ```
+
+3. Wait for `Successfully initialized Memcache` on every node. If the installed SDK exposes the MetaService segment API, check `/get_all_segments` and `/query_segment` for the providers' nonzero registered DRAM capacity.
+4. Apply the settings below to the worker's `mmc-local.conf`. Point `MMC_LOCAL_CONFIG_PATH` at this file and start vLLM. vLLM reports a startup error if `dram.size` is omitted, either `dram.size` or `hbm.size` is nonzero, or `storage.enabled` is `true`.
 
     ```ini
     ock.mmc.local_service.dram.size = 0GB
     ock.mmc.local_service.max.dram.size = 1TB
+    ock.mmc.local_service.hbm.size = 0GB
+    ock.mmc.local_service.storage.enabled = false
     ```
+
+The startup check only validates the worker's capacity and local SSD settings; it does not verify that the standalone provider is running.
 
 Startup script reference: [Memcache + vLLM + A3 Separated Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
 
@@ -1112,6 +1208,8 @@ ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1TB
+ock.mmc.local_service.hbm.size = 0GB
+ock.mmc.local_service.storage.enabled = false
 ```
 
 ##### mmc-local-standalone.conf (used by the standalone Memcache process)
