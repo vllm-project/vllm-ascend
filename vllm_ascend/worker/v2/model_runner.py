@@ -445,6 +445,12 @@ class NPUModelRunner(GPUModelRunner):
         # the dumper at the end of load_model).
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
+        if self.prompt_logprobs_worker is not None and self.lora_config is not None:
+            from vllm_ascend.worker.v2.lora import LoRAPromptLogprobsWorker
+
+            self.prompt_logprobs_worker = LoRAPromptLogprobsWorker(
+                self.max_num_reqs, self.device, logprobs_mode=self.model_config.logprobs_mode
+            )
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
         if HAS_TILELANG:
             layers = [
