@@ -379,7 +379,7 @@ class _PDWatchClient:
     proxy_port: int
     served_model_name: str
     metrics_prefill: list[RankInfo]
-    http_ranks: list[RankInfo]
+    reset_ranks: list[RankInfo]
 
     def _completion(self, prompt_ids: list[int], *, max_tokens: int, min_tokens: int = 1) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -421,7 +421,7 @@ class _PDWatchClient:
     def reset_prefix_cache(self, *, reset_running_requests: bool, reset_connector: bool) -> bool:
         # The proxy aggregates HTTP status codes, but an engine can return
         # HTTP 200 with success=false while cache blocks are still in use.
-        for rank in self.http_ranks:
+        for rank in self.reset_ranks:
             response = requests.post(
                 f"http://{rank.host}:{rank.port}/reset_prefix_cache",
                 params={
@@ -562,7 +562,10 @@ def _driver_leg(
                         proxy_port=config.routing.proxy_port,
                         served_model_name=_served_model_name(config),
                         metrics_prefill=_http_prefill_ranks(ranks),
-                        http_ranks=[rank for rank in ranks if not rank.is_headless],
+                        # Reset decode on both legs, preserving B's local prefill hits.
+                        reset_ranks=[
+                            rank for rank in ranks if not rank.is_headless and (use_pool or rank.role == "decoder")
+                        ],
                     )
     finally:
         body_failed = sys.exc_info()[0] is not None
@@ -728,6 +731,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_shared_tokens=case.perf_shared_tokens,
             perf_seed_block_tokens=case.perf_seed_block_tokens,
             perf_reset_local=case.reset_pool_leg_local_cache,
+            reset_control_local=case.reset_pool_leg_local_cache,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
         )
