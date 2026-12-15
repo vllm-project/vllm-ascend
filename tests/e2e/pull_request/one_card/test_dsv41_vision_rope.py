@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 import torch_npu
 from torch import nn
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
 from vllm_ascend.models.deepseek_v41.vision import DeepseekV41VisionAttention
 
@@ -97,3 +101,48 @@ def test_dsv41_vision_rotary_refreshes_projected_rows_and_angles_on_replay():
     torch.npu.synchronize()
     for expected, actual in zip(_reference(qkv, cos, sin), captured):
         torch.testing.assert_close(expected, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device,dtype,contiguous,optimized",
+    [
+        ("cpu", torch.float32, True, False),
+        ("cpu", torch.bfloat16, True, False),
+        ("npu", torch.float32, True, False),
+        ("npu", torch.bfloat16, False, False),
+        ("npu", torch.bfloat16, True, True),
+        ("npu", torch.float16, True, True),
+    ],
+)
+def test_dsv41_vision_rotary_dispatch_and_fallback(device, dtype, contiguous, optimized):
+    attention = _attention_fixture()
+    with set_current_vllm_config(VllmConfig()):
+        rotary = ApplyRotaryEmb(enforce_enable=True, is_neox_style=True, enable_fp32_compute=True)
+    if device == "cpu":
+        attention.apply_rotary_emb = lambda x, cos, sin: ApplyRotaryEmb.forward_static(
+            x, cos, sin, is_neox_style=True, enable_fp32_compute=True
+        )
+    else:
+        attention.apply_rotary_emb = rotary
+    qkv, cos, sin = _inputs(17 if contiguous else 34, dtype, device)
+    if not contiguous:
+        qkv, cos, sin = qkv[::2], cos[::2], sin[::2]
+    assert qkv.is_contiguous() == contiguous
+    q, k, v = (x.view(17, 16, 64) for x in qkv.chunk(3, dim=-1))
+    expected_q, expected_k = attention.apply_rotary_emb(torch.stack((q, k)), cos, sin).unbind()
+    rotate = Mock(wraps=attention._rotate_projected_qkv)
+    attention._rotate_projected_qkv = rotate
+    attention.wqkv = nn.Identity()
+    attention.wo = nn.Identity()
+    received = []
+
+    def attend(q, k, v, **kwargs):
+        received.extend((q.squeeze(0), k.squeeze(0), v.squeeze(0)))
+        return q
+
+    attention.attn = attend
+    result = attention(qkv, cos.unsqueeze(1), sin.unsqueeze(1))
+    assert rotate.call_count == int(optimized)
+    for expected, actual in zip((expected_q, expected_k, v), received):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(result, expected_q.reshape(17, 1024), rtol=0, atol=0)
