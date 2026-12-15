@@ -12,8 +12,7 @@ if TYPE_CHECKING:
 
 
 def is_inkling2_mini(vllm_config: VllmConfig) -> bool:
-    hf_config = getattr(vllm_config.model_config, "hf_config", None)
-    return getattr(hf_config, "model_type", None) == "inkling2_loop"
+    return vllm_config.model_config.hf_config.model_type == "inkling2_loop"
 
 
 def configure_inkling2_mini(vllm_config: VllmConfig) -> None:
@@ -34,6 +33,13 @@ def configure_inkling2_mini(vllm_config: VllmConfig) -> None:
 
     if not HAS_TRITON:
         raise ValueError("Inkling 2 Mini requires Triton for KV cache writes.")
+
+    if vllm_config.compilation_config.cudagraph_mm_encoder:
+        raise ValueError("Inkling 2 Mini on Ascend does not support cudagraph_mm_encoder.")
+    if vllm_config.lora_config is not None:
+        raise ValueError("Inkling 2 Mini on Ascend does not support LoRA.")
+    if vllm_config.aux_output_config.enable_return_routed_experts:
+        raise ValueError("Inkling 2 Mini on Ascend does not support enable_return_routed_experts.")
 
     spec = vllm_config.speculative_config
     if spec is None:
