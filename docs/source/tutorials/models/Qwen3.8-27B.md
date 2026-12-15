@@ -381,7 +381,7 @@ Before starting the service:
 
         **Why the path is not a fixed value**: The build hash in the package directory name changes with every flashinfer wheel release. A hard-coded path breaks after any `pip install --upgrade flashinfer*` — the old directory is removed and CANN cannot find the operators (error 561002 or 107000).
 
-        **Reference script** (optional): The following command automates the discovery above for a standard pip installation. It is a convenience example, not a guaranteed interface — if your flashinfer package is installed in a non-standard location or uses a different internal layout, the script may fail. In that case, fall back to the manual steps described above.
+        **Reference script** (optional): The following command automates the discovery above for a standard pip installation and exports the result. It is a convenience example, not a guaranteed interface — if your flashinfer package is installed in a non-standard location or uses a different internal layout, the script may fail. The script aborts with an error unless it finds exactly one vendor path per operator, and the error names the affected operator: no match means a missing or non-standard installation, and multiple matches mean flashinfer wheels for several SoCs are installed — uninstall the wheel that does not match this machine. The trailing `echo` shows what was exported — it must print two colon-joined vendor paths; otherwise, fall back to the manual steps described above.
 
         ```bash
         export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
@@ -389,13 +389,23 @@ Before starting the service:
         from flashinfer._resources import data_root
         prefixes=('ascendc/attention/quant_flash_attn/native/',
                   'ascendc/attention/quant_flash_attn_metadata/native/')
-        vendors=[]
+        matched={p: [] for p in prefixes}
         for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
             kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
-            if kid.startswith(prefixes):
-                pkg=json.loads((m.parent/'op-package.json').read_text())
-                vendors.append(str(m.parent/pkg['vendor_path']))
-        print(':'.join(vendors))")
+            for p in prefixes:
+                if kid.startswith(p):
+                    pkg=json.loads((m.parent/'op-package.json').read_text())
+                    matched[p].append(str(m.parent/pkg['vendor_path']))
+        for p, vs in matched.items():
+            if len(vs) != 1:
+                if not vs:
+                    reason='the operator package is missing (non-standard flashinfer wheel?)'
+                else:
+                    reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
+                raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
+                                 % (p, len(vs), ', '.join(vs) or 'none', reason))
+        print(':'.join(v[0] for v in matched.values()))")
+        echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
         ```
 
 === "Atlas 300I Duo"
