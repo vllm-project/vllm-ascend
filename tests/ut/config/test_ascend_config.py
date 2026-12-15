@@ -2042,6 +2042,19 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_sparse_decode_local_kv_threshold(self, _mock_fix):
+        for value in (None, 1, 320, 0, -1, True, 1.5, "320"):
+            with self.subTest(value=value):
+                vc = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                vc.additional_config = {} if value is None else {"sparse_decode_local_kv_min_pages": value}
+                if value is None or (type(value) is int and value > 0):
+                    self.assertEqual(init_ascend_config(vc).sparse_decode_local_kv_min_pages, value)
+                else:
+                    with self.assertRaises(ValueError):
+                        init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_kv_pool_range_debug_additional_config_is_typed(self, mock_fix):
         for value, expected in ((True, True), (False, False), ("false", False), ("0", False), (1, True)):
             with self.subTest(value=value):
