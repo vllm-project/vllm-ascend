@@ -191,3 +191,63 @@ def test_lora_linear_skips_when_wrapper_no_lora(single_lora_slot: bool) -> None:
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
     finally:
         lora_ops._LORA_WRAPPERS.pop(wrapper_id, None)
+
+
+def test_bgmv_torch_shrink_and_expand_slice_accuracy_and_masks() -> None:
+    inputs = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [2.0, 0.0, 1.0, 0.0]])
+    a = torch.tensor(
+        [
+            [[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]],
+            [[[0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 2.0]]],
+        ]
+    )
+    indices = torch.tensor([0, -1, 1])
+    shrink_out = torch.full((3, 2), 99.0)
+    lora_ops.bgmv_shrink_torch(inputs, a, shrink_out, indices, scaling=0.5)
+    torch.testing.assert_close(shrink_out, torch.tensor([[0.5, 1.0], [0.0, 0.0], [1.0, 0.0]]))
+
+    b = torch.tensor(
+        [
+            [[[1.0, 2.0], [3.0, 4.0]]],
+            [[[2.0, 0.0], [0.0, 2.0]]],
+        ]
+    )
+    out_add = torch.ones(3, 4)
+    lora_ops.bgmv_expand_slice_torch(shrink_out, b, out_add, indices, slice_offset=1, slice_size=2, add_inputs=True)
+    expected_add = torch.tensor(
+        [
+            [1.0, 3.5, 6.5, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 3.0, 1.0, 1.0],
+        ]
+    )
+    torch.testing.assert_close(out_add, expected_add)
+
+    out_overwrite = torch.full((3, 2), 7.0)
+    lora_ops.bgmv_expand_torch(shrink_out, b, out_overwrite, indices, add_inputs=False)
+    expected_overwrite = torch.tensor([[2.5, 5.5], [7.0, 7.0], [2.0, 0.0]])
+    torch.testing.assert_close(out_overwrite, expected_overwrite)
+
+
+def test_bgmv_torch_validates_shapes_and_slices_persistent_index_buffers() -> None:
+    empty_in = torch.zeros(0, 4)
+    empty_out = torch.full((0, 2), 1.0)
+    lora_ops.bgmv_shrink_torch(empty_in, torch.ones(1, 2, 4), empty_out, torch.zeros(0, dtype=torch.long))
+    lora_ops.bgmv_expand_slice_torch(empty_in, torch.ones(1, 4, 2), torch.ones(0, 4), torch.zeros(0), 0, 4)
+
+    inputs = torch.ones(3, 4)
+    a = torch.ones(1, 2, 4)
+    long_out = torch.zeros(3, 2)
+    lora_ops.bgmv_shrink_torch(inputs, a, long_out, torch.tensor([0, -1, 0, 0]), scaling=0.25)
+    torch.testing.assert_close(long_out, torch.tensor([[1.0, 1.0], [0.0, 0.0], [1.0, 1.0]]))
+
+    with pytest.raises(ValueError, match="shorter than target rows"):
+        lora_ops.bgmv_shrink_torch(inputs, a, torch.zeros(3, 2), torch.tensor([0]), scaling=1.0)
+
+    with pytest.raises(ValueError, match="Feature mismatch"):
+        lora_ops.bgmv_shrink_torch(torch.ones(3, 2), a, torch.zeros(3, 2), torch.tensor([0, 0, 0]), scaling=1.0)
+
+    with pytest.raises(ValueError, match="does not match slice_size"):
+        lora_ops.bgmv_expand_slice_torch(
+            torch.ones(3, 2), torch.ones(1, 4, 2), torch.zeros(3, 4), torch.tensor([0, 0, 0]), 0, 2
+        )

@@ -33,11 +33,13 @@ def _make_wrapper(
     no_lora=False,
     device_type=AscendDeviceType.A2,
     capturing=False,
+    use_custom_lora_ops=True,
 ) -> PunicaWrapperNPU:
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper.is_prefill = is_prefill
     wrapper.no_lora = no_lora
     wrapper.ascend_device_type = device_type
+    wrapper._use_custom_lora_ops = use_custom_lora_ops
     wrapper._in_graph_mode = Mock(return_value=capturing)
     wrapper.bgmv_shrink = Mock()
     wrapper.bgmv_expand = Mock()
@@ -62,6 +64,7 @@ def _make_wrapper(
     ("device_type", "max_lora_rank", "expect_torch_ops"),
     [
         (AscendDeviceType._310P, 8, False),
+        (AscendDeviceType.A5, 16, True),
         (AscendDeviceType.A2, 128, True),
         (AscendDeviceType.A2, 16, False),
     ],
@@ -90,11 +93,11 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         )
     refresh.assert_called_once()
     if expect_torch_ops:
-        from vllm.lora.ops.torch_ops import bgmv_shrink
-
-        assert wrapper.bgmv_shrink is bgmv_shrink
+        assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink_torch
+        assert wrapper._use_custom_lora_ops is False
     else:
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
+        assert wrapper._use_custom_lora_ops is True
 
 
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
@@ -183,18 +186,26 @@ def test_decode_always_invokes_bgmv() -> None:
 
 
 @pytest.mark.parametrize(
-    ("is_prefill", "capturing", "device_type", "expected"),
+    ("is_prefill", "capturing", "device_type", "use_custom_lora_ops", "expected"),
     [
-        (False, True, AscendDeviceType._310P, False),
-        (False, False, AscendDeviceType._310P, False),
-        (True, True, AscendDeviceType._310P, False),
-        (True, False, AscendDeviceType._310P, True),
-        (True, True, AscendDeviceType.A2, True),
-        (True, False, AscendDeviceType.A2, True),
+        (False, True, AscendDeviceType._310P, True, False),
+        (False, False, AscendDeviceType._310P, True, False),
+        (True, True, AscendDeviceType._310P, True, False),
+        (True, False, AscendDeviceType._310P, True, True),
+        (True, True, AscendDeviceType.A2, True, True),
+        (True, False, AscendDeviceType.A2, True, True),
+        (True, False, AscendDeviceType.A5, False, False),
     ],
 )
-def test_use_sgmv_selects_kernel_by_phase_device_and_capture(is_prefill, capturing, device_type, expected) -> None:
-    wrapper = _make_wrapper(is_prefill=is_prefill, device_type=device_type, capturing=capturing)
+def test_use_sgmv_selects_kernel_by_phase_device_and_capture(
+    is_prefill, capturing, device_type, use_custom_lora_ops, expected
+) -> None:
+    wrapper = _make_wrapper(
+        is_prefill=is_prefill,
+        device_type=device_type,
+        capturing=capturing,
+        use_custom_lora_ops=use_custom_lora_ops,
+    )
     assert wrapper._use_sgmv() is expected
 
 

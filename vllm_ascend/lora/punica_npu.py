@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
@@ -29,17 +30,34 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
-            self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        self._use_custom_lora_ops = get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) and (
+            self.lora_config is None or self.lora_config.max_lora_rank < 128
+        )
+        self.bgmv_expand: Callable[..., Any]
+        self.bgmv_expand_slice: Callable[..., Any]
+        self.bgmv_shrink: Callable[..., Any]
+        self.sgmv_expand: Callable[..., Any]
+        self.sgmv_expand_slice: Callable[..., Any]
+        self.sgmv_shrink: Callable[..., Any]
+        if not self._use_custom_lora_ops:
             from vllm.lora.ops.torch_ops import (
-                bgmv_expand,
-                bgmv_expand_slice,
-                bgmv_shrink,
                 sgmv_expand,
                 sgmv_expand_slice,
                 sgmv_shrink,
             )
+
+            from vllm_ascend.lora.lora_ops import (
+                bgmv_expand_slice_torch,
+                bgmv_expand_torch,
+                bgmv_shrink_torch,
+            )
+
+            self.bgmv_expand = bgmv_expand_torch
+            self.bgmv_expand_slice = bgmv_expand_slice_torch
+            self.bgmv_shrink = bgmv_shrink_torch
+            self.sgmv_expand = sgmv_expand
+            self.sgmv_expand_slice = sgmv_expand_slice
+            self.sgmv_shrink = sgmv_shrink
         else:
             from vllm_ascend.lora.lora_ops import (
                 bgmv_expand,
@@ -49,12 +67,13 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 sgmv_expand_slice,
                 sgmv_shrink,
             )
-        self.bgmv_expand = bgmv_expand
-        self.bgmv_expand_slice = bgmv_expand_slice
-        self.bgmv_shrink = bgmv_shrink
-        self.sgmv_expand = sgmv_expand
-        self.sgmv_expand_slice = sgmv_expand_slice
-        self.sgmv_shrink = sgmv_shrink
+
+            self.bgmv_expand = bgmv_expand
+            self.bgmv_expand_slice = bgmv_expand_slice
+            self.bgmv_shrink = bgmv_shrink
+            self.sgmv_expand = sgmv_expand
+            self.sgmv_expand_slice = sgmv_expand_slice
+            self.sgmv_shrink = sgmv_shrink
         single_lora_slot = (
             self.lora_config is not None
             and self.lora_config.max_loras == 1
@@ -217,7 +236,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             return False
 
     def _use_sgmv(self) -> bool:
-        if not self.is_prefill:
+        if not self.is_prefill or not self._use_custom_lora_ops:
             return False
         return not (self.ascend_device_type == AscendDeviceType._310P and self._in_graph_mode())
 
