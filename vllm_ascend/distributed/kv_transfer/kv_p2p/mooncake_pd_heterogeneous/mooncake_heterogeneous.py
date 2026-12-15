@@ -9,7 +9,6 @@ have consumed their staging buffers.
 from __future__ import annotations
 
 import math
-import queue
 import threading
 from collections.abc import Iterator
 from contextlib import nullcontext
@@ -162,11 +161,16 @@ class HeterogeneousKVCacheTransfer:
         self.heterogeneous_staging_buffers = buffers
         self.heterogeneous_staging_buffer = buffers[0]
         self._batch_blocks = 1 if len(buffers) == 1 else HETEROGENEOUS_STAGING_BATCH_BLOCKS
-        self._staging_pool: queue.Queue[_StagingBufferState] = queue.Queue(maxsize=len(buffers))
+        # The free list is guarded by a condition so that a thread waiting for
+        # a buffer never owns one, and so that every released buffer wakes a
+        # waiter.
+        self._staging_condition = threading.Condition()
+        self._staging_free: list[_StagingBufferState] = []
         for buffer in buffers:
             stream = torch.npu.Stream() if len(buffers) > 1 else None
-            self._staging_pool.put(_StagingBufferState(buffer, stream=stream))
+            self._staging_free.append(_StagingBufferState(buffer, stream=stream))
         self._staging_lock = threading.Lock()
+        self._event_query_unsupported_logged = False
 
     @staticmethod
     def _stream_context(stream: Any | None):
@@ -192,51 +196,63 @@ class HeterogeneousKVCacheTransfer:
         # the device buffer.  A stream wait cannot delay that host submission,
         # so a buffer with an incomplete writeback event must still be waited
         # on before it is handed to Mooncake again.
-        # Prefer a buffer whose preceding writeback has already completed.  A
-        # FIFO queue can otherwise hand out a busy buffer while another one is
-        # immediately reusable, creating avoidable head-of-line blocking.
-        deferred: list[_StagingBufferState] = []
-        state: _StagingBufferState | None = None
-        while state is None:
-            try:
-                candidate = self._staging_pool.get_nowait()
-            except queue.Empty:
-                # All buffers are owned by another transfer.  Preserve the
-                # blocking semantics and let the pool wake us when one is
-                # released.
-                candidate = self._staging_pool.get()
-            event = candidate.ready_event
-            if event is None or self._event_query(event):
-                if event is not None:
-                    candidate.ready_event = None
-                state = candidate
-                break
-            deferred.append(candidate)
-            # Once every currently queued buffer was inspected, waiting on one
-            # event is preferable to spinning.  Other buffers remain queued.
-            if len(deferred) >= self._staging_pool.qsize() + 1:
-                event.synchronize()
-                candidate.ready_event = None
-                state = candidate
-                break
-        for deferred_state in deferred:
-            if deferred_state is not state:
-                self._staging_pool.put(deferred_state)
-        if state.ready_event is not None:
-            state.ready_event.synchronize()
-            state.ready_event = None
-        return state
+        # Prefer a buffer whose preceding writeback has already completed, and
+        # never own more than one buffer while waiting: pinning busy buffers in
+        # a per-thread list would shrink the pool for concurrent transfers.
+        wait_state: _StagingBufferState | None = None
+        with self._staging_condition:
+            while wait_state is None:
+                for index, candidate in enumerate(self._staging_free):
+                    event = candidate.ready_event
+                    # ``None`` from ``_event_query`` means this platform cannot
+                    # answer the query at all, which is not the same as "still
+                    # running": both must block before the buffer is reused.
+                    if event is None or self._event_query(event) is True:
+                        del self._staging_free[index]
+                        candidate.ready_event = None
+                        return candidate
+                if not self._staging_free:
+                    # All buffers are owned by another transfer.  Block until
+                    # one is released instead of spinning.
+                    self._staging_condition.wait()
+                    continue
+                # Every queued buffer still has a pending writeback.  Take the
+                # oldest released one, whose event is the closest to
+                # completion, and wait on it outside the lock so the remaining
+                # buffers stay available to concurrent transfers.
+                wait_state = self._staging_free.pop(0)
+        event = wait_state.ready_event
+        if event is not None:
+            event.synchronize()
+            wait_state.ready_event = None
+        return wait_state
 
-    @staticmethod
-    def _event_query(event: Any) -> bool:
-        """Return whether an NPU event is complete, with compatibility fallback."""
+    def _event_query(self, event: Any) -> bool | None:
+        """Return ``True`` when the event is complete, ``False`` when it is
+        still running, and ``None`` when this platform cannot answer at all.
+
+        ``None`` must not be folded into ``False``: an unanswerable query turns
+        every staging reuse into a blocking ``synchronize()``, so it is
+        reported once instead of silently degrading the pool.
+        """
         query = getattr(event, "query", None)
         if query is None:
-            return False
+            self._warn_event_query_unsupported("torch.npu.Event has no query()")
+            return None
         try:
             return bool(query())
         except Exception:
-            return False
+            self._warn_event_query_unsupported("torch.npu.Event.query() raised")
+            return None
+
+    def _warn_event_query_unsupported(self, reason: str) -> None:
+        if self._event_query_unsupported_logged:
+            return
+        self._event_query_unsupported_logged = True
+        logger.warning(
+            "Staging reuse event query is unavailable (%s); every staging buffer reuse will block on synchronize()",
+            reason,
+        )
 
     def _batch_transfer_sync_read(
         self,
@@ -254,11 +270,20 @@ class HeterogeneousKVCacheTransfer:
 
     @staticmethod
     def _record_ready_event(stream: Any | None = None) -> Any | None:
+        target = stream if stream is not None else torch.npu.current_stream()
         try:
             event = torch.npu.Event()
-            event.record(stream if stream is not None else torch.npu.current_stream())
+            event.record(target)
             return event
         except Exception:
+            # Returning ``None`` alone would mark the buffer immediately
+            # reusable while its writeback kernel may still be running, so
+            # block on the stream first and only then drop the event.
+            logger.warning(
+                "Failed to record a staging reuse event; synchronizing the stream instead",
+                exc_info=True,
+            )
+            target.synchronize()
             return None
 
     def _release_staging_buffer(self, state: _StagingBufferState, writeback_submitted: bool) -> Any | None:
@@ -274,7 +299,9 @@ class HeterogeneousKVCacheTransfer:
         # The single-buffer path synchronizes explicitly immediately after
         # each fused conversion kernel.  Do not add a second sync here.
         state.ready_event = event
-        self._staging_pool.put(state)
+        with self._staging_condition:
+            self._staging_free.append(state)
+            self._staging_condition.notify()
         return event
 
     @staticmethod
@@ -453,6 +480,24 @@ class HeterogeneousKVCacheTransfer:
                                 packed_indexer_cache = local_cache[2]
                             else:
                                 key_cache, scale_cache = local_cache
+                                # Same packed-page ABI as
+                                # vllm_ascend.attention.utils.combine_cache_components:
+                                # the int8 rows and their fp16 scales are strided
+                                # views into the same physical pages, with the
+                                # scales starting right behind the first page's
+                                # rows.  Any other layout would make the alias
+                                # below read unrelated memory, so fail instead.
+                                if (
+                                    key_cache.untyped_storage().data_ptr()
+                                    != scale_cache.untyped_storage().data_ptr()
+                                    or scale_cache.data_ptr() - key_cache.data_ptr()
+                                    != math.prod(key_cache.shape[1:]) * key_cache.element_size()
+                                    or key_cache.stride(0) * key_cache.element_size()
+                                    != scale_cache.stride(0) * scale_cache.element_size()
+                                ):
+                                    raise RuntimeError(
+                                        f"Indexer key/scale components are not packed page views for {cache_name}"
+                                    )
                                 packed_shape = (
                                     *key_cache.shape[:-1],
                                     key_cache.shape[-1]
@@ -631,6 +676,6 @@ class HeterogeneousKVCacheTransfer:
         # stream alone would be a no-op when the event was recorded there and
         # could mark KV ready before another consumer stream observes it.
         for event in pending_events.values():
-            if self._event_query(event):
+            if self._event_query(event) is True:
                 continue
             event.synchronize()

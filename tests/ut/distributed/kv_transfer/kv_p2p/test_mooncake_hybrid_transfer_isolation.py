@@ -263,6 +263,20 @@ class TestHybridTransferIsolation(unittest.TestCase):
         self.assertIsNone(allocation)
         torch.empty.assert_not_called()
 
+    def test_adapter_rejects_empty_kv_caches_with_a_named_error(self):
+        torch = self.ns["torch"]
+        with self.assertRaisesRegex(RuntimeError, "requires registered KV caches"):
+            self.ns["HeterogeneousKVTransferAdapter"].create_staging_allocation(
+                kv_role="kv_consumer",
+                heterogeneous_enabled=True,
+                layout_kind=self.ns["DEEPSEEK_V4_FLASH_FP8_PACKED"],
+                tensor_layouts=[SimpleNamespace(dtype="torch.float8_e4m3fn")],
+                group_block_sizes=[16],
+                kv_caches={},
+                use_compress=True,
+            )
+        torch.empty.assert_not_called()
+
     def test_adapter_preserves_aligned_staging_allocation(self):
         torch = self.ns["torch"]
         torch.bfloat16.itemsize = 2
@@ -662,17 +676,15 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             self.engine, {"layer.k_cache": self.cache}, [16], [busy_buffer, ready_buffer]
         )
         busy_event = Event(False)
-        first_state = converter._staging_pool.get_nowait()
-        second_state = converter._staging_pool.get_nowait()
-        first_state.ready_event = busy_event
-        converter._staging_pool.put(first_state)
-        converter._staging_pool.put(second_state)
+        busy_state, ready_state = converter._staging_free
+        busy_state.ready_event = busy_event
 
         acquired = converter._acquire_staging_buffer()
 
+        self.assertIs(acquired, ready_state)
         self.assertIs(acquired.storage, ready_buffer)
         self.assertEqual(busy_event.synchronize_calls, 0)
-        self.assertEqual(converter._staging_pool.qsize(), 1)
+        self.assertEqual(converter._staging_free, [busy_state])
 
     def test_multi_buffer_pool_owns_independent_npu_streams(self):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
@@ -681,8 +693,8 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
         )
 
-        first = converter._staging_pool.get_nowait()
-        second = converter._staging_pool.get_nowait()
+        first = converter._staging_free.pop(0)
+        second = converter._staging_free.pop(0)
 
         self.assertIs(first.stream, streams[0])
         self.assertIs(second.stream, streams[1])
@@ -690,6 +702,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
 
         converter._release_staging_buffer(first, writeback_submitted=True)
         self.torch.npu.Event.return_value.record.assert_called_once_with(streams[0])
+        self.assertEqual(converter._staging_free, [first])
 
     def test_multi_buffer_writeback_streams_wait_for_shared_slots(self):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
@@ -741,19 +754,129 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         )
         first_event = Event()
         second_event = Event()
-        first_state = converter._staging_pool.get_nowait()
-        second_state = converter._staging_pool.get_nowait()
+        first_state, second_state = converter._staging_free
         first_state.ready_event = first_event
         second_state.ready_event = second_event
-        converter._staging_pool.put(first_state)
-        converter._staging_pool.put(second_state)
 
         acquired = converter._acquire_staging_buffer()
 
-        self.assertIs(acquired.storage, second_state.storage)
-        self.assertEqual(second_event.synchronize_calls, 1)
-        self.assertEqual(first_event.synchronize_calls, 0)
-        self.assertEqual(converter._staging_pool.qsize(), 1)
+        self.assertIs(acquired, first_state)
+        self.assertEqual(first_event.synchronize_calls, 1)
+        self.assertEqual(second_event.synchronize_calls, 0)
+        # The other busy buffer stays queued instead of being pinned by the
+        # thread that waits on its own event.
+        self.assertEqual(converter._staging_free, [second_state])
+
+    def test_concurrent_acquire_release_never_pins_or_duplicates_buffers(self):
+        buffers = [MagicMock(name=f"buffer-{index}") for index in range(8)]
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], buffers
+        )
+        # ``torch.npu.Event()`` is a MagicMock here, so ``query()`` reports a
+        # completed writeback and no thread has to wait on a device event.
+        in_flight: set[int] = set()
+        guard = threading.Lock()
+        errors: list[BaseException] = []
+        acquired: list[Any] = []
+        start = threading.Barrier(12)
+
+        def worker():
+            try:
+                start.wait()
+                state = converter._acquire_staging_buffer()
+                with guard:
+                    if id(state.storage) in in_flight:
+                        errors.append(AssertionError("a staging buffer was handed out twice"))
+                    in_flight.add(id(state.storage))
+                    acquired.append(state.storage)
+                time.sleep(0.001)
+                with guard:
+                    in_flight.discard(id(state.storage))
+                converter._release_staging_buffer(state, writeback_submitted=True)
+            except BaseException as exc:  # noqa: BLE001 - reported by the assertions below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        self.assertEqual(errors, [])
+        self.assertEqual([thread for thread in threads if thread.is_alive()], [])
+        self.assertEqual(len(acquired), 12)
+        self.assertEqual(len(converter._staging_free), 8)
+
+    def test_failed_ready_event_synchronizes_the_stream_before_reuse(self):
+        streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
+        self.torch.npu.Stream.side_effect = streams
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+        )
+        state = converter._staging_free.pop(0)
+        converter._staging_free.pop(0)
+        self.torch.npu.Event.side_effect = RuntimeError("event unsupported")
+
+        event = converter._release_staging_buffer(state, writeback_submitted=True)
+
+        # Dropping the event alone would hand the buffer out while its
+        # writeback kernel may still run, so the stream is drained first.
+        self.assertIsNone(event)
+        self.assertIsNone(state.ready_event)
+        streams[0].synchronize.assert_called_once_with()
+        self.assertEqual(self.ns["logger"].warning.call_count, 1)
+        self.assertEqual(converter._staging_free, [state])
+
+    def test_failed_ready_event_and_failed_sync_never_returns_the_buffer(self):
+        streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
+        streams[0].synchronize.side_effect = RuntimeError("sync failed")
+        self.torch.npu.Stream.side_effect = streams
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+        )
+        state = converter._staging_free.pop(0)
+        remaining = list(converter._staging_free)
+        self.torch.npu.Event.side_effect = RuntimeError("event unsupported")
+
+        with self.assertRaisesRegex(RuntimeError, "sync failed"):
+            converter._release_staging_buffer(state, writeback_submitted=True)
+        self.assertEqual(converter._staging_free, remaining)
+
+    def test_event_query_separates_unsupported_from_pending(self):
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+        )
+
+        self.assertIs(converter._event_query(SimpleNamespace(query=lambda: True)), True)
+        self.assertIs(converter._event_query(SimpleNamespace(query=lambda: False)), False)
+        self.assertIs(converter._event_query(SimpleNamespace()), None)
+        self.assertIs(converter._event_query(SimpleNamespace(query=lambda: False)), False)
+        self.assertIs(converter._event_query(SimpleNamespace(query=MagicMock(side_effect=RuntimeError("boom")))), None)
+
+        # A pending event is normal and stays silent; the capability gap is
+        # reported once instead of on every acquire.
+        self.assertEqual(self.ns["logger"].warning.call_count, 1)
+
+    def test_unqueryable_event_blocks_acquire_instead_of_reusing_the_buffer(self):
+        converter = self.ns["HeterogeneousKVCacheTransfer"](
+            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+        )
+        first, second = converter._staging_free
+        first_event = SimpleNamespace(synchronize=MagicMock())
+        second_event = SimpleNamespace(synchronize=MagicMock())
+        first.ready_event = first_event
+        second.ready_event = second_event
+
+        acquired = converter._acquire_staging_buffer()
+
+        # An unanswerable query must not be read as "complete": the oldest
+        # buffer is waited on, and the other one stays queued for others.
+        self.assertIs(acquired, first)
+        first_event.synchronize.assert_called_once_with()
+        self.assertIsNone(first.ready_event)
+        self.assertEqual(converter._staging_free, [second])
+        second_event.synchronize.assert_not_called()
+        self.assertEqual(self.ns["logger"].warning.call_count, 1)
 
     def test_group_metadata_keeps_fp32_state_alias_at_same_base_pointer(self):
         worker = self.ns["MooncakePDHeterogeneousConnectorWorker"]()
@@ -926,8 +1049,27 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         self.torch.ops.cann_ops_transformer.kv_compress_epilog.assert_not_called()
         self.assertFalse(self.converter._staging_lock.locked())
 
+    @staticmethod
+    def _packed_page_indexer_views():
+        """Two strided views into one physical page: 128 int8 rows plus one fp16 scale."""
+        page_bytes = 128 + 2
+        storage = SimpleNamespace(data_ptr=lambda: 500000)
+        key = MagicMock(shape=(100, 1, 128), dtype="torch.int8")
+        key.element_size.return_value = 1
+        key.stride.side_effect = lambda dim=None: (page_bytes, 128, 1)[dim] if dim is not None else (page_bytes, 128, 1)
+        key.storage_offset.return_value = 0
+        key.data_ptr.return_value = 500000
+        key.untyped_storage.return_value = storage
+        scale = MagicMock(shape=(100, 1, 1), dtype="torch.float16")
+        scale.element_size.return_value = 2
+        scale.stride.side_effect = lambda dim=None: (page_bytes // 2, 1, 1)[dim] if dim is not None else (page_bytes // 2, 1, 1)
+        scale.storage_offset.return_value = 64
+        scale.data_ptr.return_value = 500000 + 128
+        scale.untyped_storage.return_value = storage
+        return key, scale
+
     def test_indexer_dma_and_conversion_keep_separate_quant_and_scale_spans(self):
-        self.converter.kv_caches = {"layer.indexer.k_cache": (MagicMock(), MagicMock())}
+        self.converter.kv_caches = {"layer.indexer.k_cache": self._packed_page_indexer_views()}
         self.peer.tensor_layouts[:] = [
             SimpleNamespace(name="layer.indexer.k_cache", region_index=0, group_ids=[0], dtype=dtype, offset=offset)
             for dtype, offset in (("torch.int8", 64), ("torch.float16", 16384))
@@ -949,6 +1091,21 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         )
         self.assertEqual(second.args[2], [block_addr + 64 + 16 * 128, block_addr + 16384 + 16 * 2])
         self.torch.ops._C_ascend.kv_compress_epilog.assert_not_called()
+
+    def test_indexer_components_outside_packed_pages_are_rejected(self):
+        key, scale = self._packed_page_indexer_views()
+        # Two separately allocated tensors: the packed alias would read
+        # unrelated memory, so the transfer must fail before any DMA.
+        key.untyped_storage.return_value = SimpleNamespace(data_ptr=lambda: 500000)
+        scale.untyped_storage.return_value = SimpleNamespace(data_ptr=lambda: 900000)
+        self.converter.kv_caches = {"layer.indexer.k_cache": (key, scale)}
+        self.peer.tensor_layouts[:] = [
+            SimpleNamespace(name="layer.indexer.k_cache", region_index=0, group_ids=[0], dtype=dtype, offset=offset)
+            for dtype, offset in (("torch.int8", 64), ("torch.float16", 16384))
+        ]
+        with patch("os.path.exists", return_value=False), self.assertRaisesRegex(RuntimeError, "not packed page views"):
+            self.converter.transfer(self.req, self.peer)
+        self.engine.batch_transfer_sync_read.assert_not_called()
 
 
 if __name__ == "__main__":

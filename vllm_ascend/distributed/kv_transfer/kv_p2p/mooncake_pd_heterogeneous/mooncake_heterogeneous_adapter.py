@@ -79,6 +79,8 @@ class HeterogeneousKVTransferAdapter:
         ):
             return None
 
+        if not kv_caches:
+            raise RuntimeError("Heterogeneous KV staging allocation requires registered KV caches")
         first_cache = next(iter(kv_caches.values()))
         first_tensor = first_cache[0] if isinstance(first_cache, (tuple, list)) else first_cache
         max_group_block_size = max(group_block_sizes)
