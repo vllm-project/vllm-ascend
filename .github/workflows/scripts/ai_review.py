@@ -33,9 +33,9 @@ FINDING_MARKER = "<!-- ai-review-finding -->"
 STATE_DATA_MARKER = "\n<!-- ai-review-state\n"
 REVIEW_REMINDER = (
     "\n\n> [!WARNING]\n"
-    "> Please do not push changes or use other `/ai-review` commands until this review finishes.\n"
+    "> Please do not push new commits or use other `/ai-review` commands until this review finishes.\n"
     ">\n"
-    "> **Pushing changes will invalidate the current review round.**"
+    "> **If you push new commits, the current review round will be discarded.**"
 )
 SEVERITIES = ("MUST-FIX", "SHOULD-FIX", "NIT")
 MAX_ROUNDS = 15
