@@ -66,7 +66,11 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1, decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),

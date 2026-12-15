@@ -293,6 +293,9 @@ def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[in
     """Return IDs of Mamba cache groups whose states are not TP-replicated."""
     if kv_cache_config is None:
         return set()
+    projected = getattr(kv_cache_config, "layerwise_pcp_sharded_group_ids", None)
+    if isinstance(projected, set):
+        return projected.copy()
     group_ids: set[int] = set()
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
         for name in group.layer_names:
