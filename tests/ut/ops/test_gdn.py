@@ -72,6 +72,7 @@ def test_gdn_norm_gate_materializes_only_a5_long_qwen36_layout(monkeypatch):
     from vllm_ascend.attention import gdn
 
     gate = torch.empty_strided((4, 32, 128), (12288, 128, 1), dtype=torch.bfloat16)
+    gate.fill_(1)
     monkeypatch.setattr(
         gdn, "get_current_hardware_profile", lambda: SimpleNamespace(gdn_norm_gate_materialize_min_tokens=4)
     )
