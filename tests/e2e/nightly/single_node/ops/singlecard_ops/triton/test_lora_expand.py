@@ -72,3 +72,81 @@ def test_expand_eager_and_replay(rows, rank, width, out_dtype, add, segmented):
             y.fill_(0.25)
             graph.replay()
             check(current.repeat_interleave(sizes) if segmented else current)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_small_bgmv_linear_slices(dtype):
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    from vllm_ascend.ops.triton.lora_expand import try_bgmv_linear
+
+    gen = torch.Generator().manual_seed(26184)
+    widths = (16, 513)
+    x = torch.randint(-2, 3, (4, 2560), generator=gen).to(dtype) / 64
+    a = [torch.randint(-2, 3, (2, 1, 8, x.size(1)), generator=gen).to(dtype) / 64 for _ in widths]
+    b = [torch.randint(-2, 3, (2, 1, w, 8), generator=gen).to(dtype) / 32 for w in widths]
+    y = torch.full((4, sum(widths) + 5), 0.125, dtype=dtype, device="npu")
+    for sign in (1, -1):
+        ids = torch.tensor([0, 1, -1, 2]) if sign == 1 else torch.tensor([1, -1, 0, 0])
+        expected = torch.full_like(y, 0.125, device="cpu")
+        for row, slot in enumerate(ids.tolist()):
+            if 0 <= slot < 2:
+                delta = torch.cat(
+                    [(x[row].float() @ av[slot, 0].float().T) @ bv[slot, 0].float().T for av, bv in zip(a, b)]
+                )
+                expected[row, : sum(widths)] = (0.125 + sign * 0.5 * delta).to(dtype)
+        aa = [v.npu() for v in a]
+        bb = [(sign * v).npu() for v in b]
+        y.fill_(0.125)
+        assert try_bgmv_linear(x.npu(), aa, bb, y, ids.npu(), 0.5, widths)
+        torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
+        # An invalid last slice must reject the entire call before the first write.
+        assert not try_bgmv_linear(x.npu(), aa, [bb[0], bb[1].float()], y, ids.npu(), 0.5, widths)
+        torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
+
+
+def test_single_segment_uses_live_length():
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    x = torch.ones(128, 128, dtype=torch.bfloat16, device="npu")
+    a = torch.ones(1, 1, 8, 128, dtype=x.dtype, device=x.device)
+    b = torch.ones(1, 1, 256, 8, dtype=x.dtype, device=x.device)
+    z = torch.zeros(128, 8, dtype=torch.float32, device=x.device)
+    y = torch.zeros(128, 256, dtype=x.dtype, device=x.device)
+    ids = torch.zeros(1, device=x.device, dtype=torch.long)
+    lengths = torch.full_like(ids, 128)
+    for live in (128, 3, 0):
+        z.zero_()
+        y.zero_()
+        lengths.fill_(live)
+        args = (ids, lengths, ids, 1, 128, 128)
+        triton_ops.sgmv_shrink(x, a, z, *args, 0.5)
+        triton_ops.sgmv_expand_slice(z, b, y, *args, 0, 256, True)
+        expected = (torch.arange(128) < live).float().unsqueeze(1)
+        torch.testing.assert_close(z.cpu(), (64 * expected).expand_as(z))
+        torch.testing.assert_close(y.float().cpu(), (512 * expected).expand_as(y))
+
+
+def test_single_segment_linear_reuses_scratch():
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    from vllm_ascend.ops.triton.lora_expand import try_sgmv_linear
+
+    x = torch.ones(128, 256, dtype=torch.bfloat16, device="npu")
+    a = torch.ones(2, 1, 8, 256, dtype=x.dtype, device=x.device)
+    widths = (16, 512)
+    b = [torch.ones(2, 1, width, 8, dtype=x.dtype, device=x.device) for width in widths]
+    y = x.new_empty(128, sum(widths))
+    scratch = torch.empty(128, 8, device=x.device)
+    ids = torch.tensor([1], device=x.device)
+    lengths = torch.empty_like(ids)
+    for live in (128, 3, 0):
+        lengths.fill_(live)
+        y.fill_(16)
+        assert try_sgmv_linear(x, (a, -a), b, y, ids, lengths, 0.5, widths, scratch)
+        expected = torch.full_like(y, 16)
+        expected[:live, :16] += 1024
+        expected[:live, 16:] -= 1024
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        assert not try_sgmv_linear(x, (a, a), b, y, ids, lengths, 0.5, widths, scratch.half())
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)

@@ -6,6 +6,46 @@ import torch
 from vllm.triton_utils import tl, triton
 
 _MAX_GRID = 65535
+_launchers = {}
+
+
+def _launch(kernel, grid, tensors, *params):
+    # Dynamo can trace standalone projections outside the linear custom op.
+    # Keep pointer inspection out of the traced graph and honor JIT hooks.
+    if torch.compiler.is_compiling() or getattr(kernel, "pre_run_hooks", None):
+        kernel[(grid,)](*tensors, *params)
+        return
+
+    # The validated routing tensors are int64. Other element types, scalar
+    # specializations and pointer alignment must match the compiled launch.
+    x, w, ids = tensors[:3]
+    out = tensors[-1]
+    # The optional fourth input is lengths, or B with the same dtype as A.
+    extra = tensors[3] if len(tensors) == 5 else None
+    key = (
+        kernel,
+        grid,
+        x.device,
+        x.dtype,
+        w.dtype,
+        out.dtype,
+        params,
+        x.data_ptr() % 16,
+        w.data_ptr() % 16,
+        ids.data_ptr() % 16,
+        out.data_ptr() % 16,
+        None if extra is None else extra.data_ptr() % 16,
+    )
+    run = _launchers.get(key)
+    if run is not None:
+        run(*tensors, *params)
+        return
+    compiled = kernel[(grid,)](*tensors, *params)
+    if compiled is not None:
+        # Cache a bounded set of launchers, never the stream or tensor objects.
+        if len(_launchers) >= 256:
+            _launchers.clear()
+        _launchers[key] = compiled[(grid, 1, 1)]
 
 
 @triton.jit
@@ -113,16 +153,18 @@ def _bgmv_dot_kernel(
 
 
 @triton.jit
-def _segment(ids_ptr, lengths_ptr, seq, rows):
+def _segment(ids_ptr, lengths_ptr, seq, rows, SINGLE: tl.constexpr = False):
     # Use the same length prefix in both projections. A replay can have
     # fewer live segments than capture, leaving stale offsets and slots.
-    # Keep the reduction outside the dynamic loop. A5 cannot lower a
-    # loop-local reduction in the segmented dot kernels.
-    partial = tl.zeros((128,), tl.int64)
-    for begin in range(0, seq, 128):
-        i = begin + tl.arange(0, 128)
-        partial += tl.load(lengths_ptr + i, mask=i < seq, other=0)
-    first = tl.sum(partial, axis=0)
+    if SINGLE:
+        first = tl.full((), 0, tl.int64)
+    else:
+        # Keep the reduction outside the dynamic loop for A5.
+        partial = tl.zeros((128,), tl.int64)
+        for begin in range(0, seq, 128):
+            idx = begin + tl.arange(0, 128)
+            partial += tl.load(lengths_ptr + idx, mask=idx < seq, other=0)
+        first = tl.sum(partial, axis=0)
     size = tl.minimum(tl.load(lengths_ptr + seq), rows - first)
     slot = tl.load(ids_ptr + seq, mask=size > 0, other=-1)
     return first, size.to(tl.int32), slot
@@ -145,10 +187,11 @@ def _sgmv_dot_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SINGLE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     seq, block = pid // tiles, pid % tiles
-    first, size, slot = _segment(ids_ptr, lengths_ptr, seq, rows)
+    first, size, slot = _segment(ids_ptr, lengths_ptr, seq, rows, SINGLE)
     if (slot < 0) | (slot >= slots) | (first >= rows) | (size <= 0):
         return
     # A replay can have a longer segment than capture, with the same total T.
@@ -224,13 +267,32 @@ def _launch_bgmv(x, a, ids, out, scale):
         block_r = 8 if rows >= 16 else 4
         block_k = min(8192 // block_r, triton.next_power_of_2(hidden))
         jobs = rows * (rank // block_r)
-        _bgmv_rows_kernel[(min(jobs, _MAX_GRID),)](
-            x, a, ids, out, scale, slots, x.stride(0), jobs, hidden, rank, block_r, block_k
+        _launch(
+            _bgmv_rows_kernel,
+            min(jobs, _MAX_GRID),
+            (x, a, ids, out),
+            float(scale),
+            slots,
+            x.stride(0),
+            jobs,
+            hidden,
+            rank,
+            block_r,
+            block_k,
         )
     else:
         jobs = rows * rank
-        _bgmv_vector_kernel[(min(jobs, _MAX_GRID),)](
-            x, a, ids, out, scale, slots, x.stride(0), jobs, hidden, rank, min(4096, triton.next_power_of_2(hidden))
+        _launch(
+            _bgmv_vector_kernel,
+            min(jobs, _MAX_GRID),
+            (x, a, ids, out),
+            float(scale),
+            slots,
+            x.stride(0),
+            jobs,
+            hidden,
+            rank,
+            min(4096, triton.next_power_of_2(hidden)),
         )
 
 
@@ -260,8 +322,21 @@ def _launch_sgmv(x, a, ids, lengths, out, scale, max_len):
     hint = min(rows, max(1, max_len))
     block_m = 16 if hint <= 16 else 32 if hint <= 32 else 64
     tiles = min(triton.cdiv(hint, block_m), _MAX_GRID // ids.numel())
-    _sgmv_dot_kernel[(ids.numel() * tiles,)](
-        x, a, ids, lengths, out, scale, rows, a.size(0), tiles, x.stride(0), hidden, rank, block_m, max(rank, 16), 256
+    _launch(
+        _sgmv_dot_kernel,
+        ids.numel() * tiles,
+        (x, a, ids, lengths, out),
+        float(scale),
+        rows,
+        a.size(0),
+        tiles,
+        x.stride(0),
+        hidden,
+        rank,
+        block_m,
+        max(rank, 16),
+        256,
+        ids.numel() == 1,
     )
 
 

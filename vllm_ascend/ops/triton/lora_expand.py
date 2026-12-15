@@ -5,7 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.lora_shrink import _MAX_GRID, _segment
+from vllm_ascend.ops.triton.lora_shrink import _MAX_GRID, _launch, _launch_sgmv, _segment
 
 
 @triton.jit
@@ -32,6 +32,7 @@ def _expand_vector_kernel(
     RANK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ADD: tl.constexpr,
+    SINGLE: tl.constexpr,
 ):
     # A BGMV row is a segment of length one. Both layouts use the same
     # reduction for narrow slices, short segments and small decode batches.
@@ -43,7 +44,7 @@ def _expand_vector_kernel(
         start = pid
         step = tl.num_programs(0)
     else:
-        first, size, segment_slot = _segment(ids_ptr, lengths_ptr, pid // tiles, rows)
+        first, size, segment_slot = _segment(ids_ptr, lengths_ptr, pid // tiles, rows, SINGLE)
         if (size <= 0) | (first >= rows):
             return
         start = pid % tiles
@@ -123,9 +124,10 @@ def _expand_sgmv_dot_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ADD: tl.constexpr,
+    SINGLE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    first, size, slot = _segment(ids_ptr, lengths_ptr, pid // tiles, rows)
+    first, size, slot = _segment(ids_ptr, lengths_ptr, pid // tiles, rows, SINGLE)
     if (slot < 0) | (slot >= slots) | (first >= rows) | (size <= 0):
         return
     # Segment lengths can grow after capture. Derive the loop bound from
@@ -147,6 +149,126 @@ def _expand_sgmv_dot_kernel(
         _write_output(dest, delta, (local[:, None] < size) & (col[None, :] < WIDTH), ADD)
 
 
+@triton.jit
+def _bgmv_linear_kernel(
+    x,
+    a,
+    ids,
+    b,
+    y,
+    scale,
+    slots,
+    xs,
+    ys,
+    offset,
+    bs,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+):
+    # One program owns one output tile. For a few tokens it is cheaper to
+    # recompute the eight FP32 intermediates than to launch a second kernel.
+    p = tl.program_id(0)
+    row = (p // tl.cdiv(W, N)).to(tl.int64)
+    slot = tl.load(ids + row)
+    if (slot >= 0) & (slot < slots):
+        j = tl.arange(0, 8)
+        acc = tl.zeros((8, K), tl.float32)
+        for kk in range(tl.cdiv(H, K)):
+            k = kk * K + tl.arange(0, K)
+            xv = tl.load(x + row * xs + k, mask=k < H, other=0.0)
+            av = tl.load(a + (slot * 8 + j[:, None]) * H + k[None, :], mask=k[None, :] < H, other=0.0)
+            acc += xv[None, :].to(tl.float32) * av.to(tl.float32)
+        z = tl.sum(acc, axis=1) * scale
+        n = p % tl.cdiv(W, N) * N + tl.arange(0, N)
+        bv = tl.load(b + slot * bs + n[:, None] * 8 + j[None, :], mask=n[:, None] < W, other=0.0)
+        delta = tl.sum(z[None, :] * bv.to(tl.float32), axis=1)
+        _write_output(y + row * ys + offset + n, delta, n < W, True)
+
+
+def _can_run_linear(x, weights_a, weights_b, y, ids, widths):
+    rows, hidden = x.shape
+    if (
+        not 8 < hidden <= 8192
+        or sum(widths) > y.size(1)
+        or ids.dtype != torch.int64
+        or y.size(0) != rows
+        or not len(weights_a) == len(weights_b) == len(widths)
+        or x.device.type != "npu"
+        or not (x.device == ids.device == y.device)
+        or x.dtype not in (torch.float16, torch.bfloat16)
+        or x.dtype != y.dtype
+        or not (x.is_contiguous() and y.is_contiguous() and ids.is_contiguous())
+        or x.untyped_storage().data_ptr() == y.untyped_storage().data_ptr()
+    ):
+        return False
+    # Validate all slices before the first write so fallback cannot add twice.
+    for a, b, width in zip(weights_a, weights_b, widths):
+        if (
+            not 0 < width <= 8192
+            or a.ndim != 4
+            or a.size(0) == 0
+            or a.shape[1:] != (1, 8, hidden)
+            or b.shape != (a.size(0), 1, width, 8)
+            or not (x.device == a.device == b.device and x.dtype == a.dtype == b.dtype)
+            or not (a.is_contiguous() and b.is_contiguous())
+        ):
+            return False
+    return True
+
+
+def try_sgmv_linear(x, weights_a, weights_b, y, ids, lengths, scale, widths, z):
+    """Share checks and scratch storage for a short, single-segment prefill."""
+    rows = x.size(0)
+    if (
+        not 4 < rows <= 256
+        or ids.shape != (1,)
+        or lengths.shape != (1,)
+        or lengths.device != x.device
+        or lengths.dtype != torch.int64
+        or z.shape != (rows, 8)
+        or z.dtype != torch.float32
+        or z.device != x.device
+        or not z.is_contiguous()
+        or not _can_run_linear(x, weights_a, weights_b, y, ids, widths)
+    ):
+        return False
+    offset = 0
+    for a, b, width in zip(weights_a, weights_b, widths):
+        # The row and width limits above bound the vector grid to 2048.
+        _launch_sgmv(x, a, ids, lengths, z, scale, rows)
+        _launch_expand(z, b, y, ids, offset, width, True, lengths, rows)
+        offset += width
+    return True
+
+
+def try_bgmv_linear(x, weights_a, weights_b, y, ids, scale, widths):
+    """Fuse small rank-eight batches without an externally visible Shrink buffer."""
+    rows, hidden = x.shape
+    if not 0 < rows <= 4 or ids.shape != (rows,) or not _can_run_linear(x, weights_a, weights_b, y, ids, widths):
+        return False
+    offset = 0
+    for a, b, width in zip(weights_a, weights_b, widths):
+        _launch(
+            _bgmv_linear_kernel,
+            rows * triton.cdiv(width, 512),
+            (x, a, ids, b, y),
+            float(scale),
+            a.size(0),
+            x.stride(0),
+            y.stride(0),
+            offset,
+            b.stride(0),
+            hidden,
+            width,
+            1024,
+            512,
+        )
+        offset += width
+    return True
+
+
 def try_lora_expand(
     z: torch.Tensor,
     b: torch.Tensor,
@@ -159,7 +281,9 @@ def try_lora_expand(
     max_len: int = 0,
 ) -> bool:
     """Update active output rows in FP32 and round once on store. False means no launch."""
-    if z.ndim != 2 or b.ndim != 3 or y.ndim != 2 or ids.ndim != 1:
+    if b.ndim not in (3, 4) or (b.ndim == 4 and b.size(1) != 1):
+        return False
+    if z.ndim != 2 or y.ndim != 2 or ids.ndim != 1:
         return False
     rows, rank = z.shape
     if (
@@ -167,10 +291,10 @@ def try_lora_expand(
         or not (z.device == b.device == y.device == ids.device)
         or y.size(0) != rows
         or b.size(0) == 0
-        or b.size(2) != rank
+        or b.size(-1) != rank
         or offset < 0
         or width < 0
-        or width > b.size(1)
+        or width > b.size(-2)
         or offset + width > y.size(1)
         or (lengths is None and ids.numel() != rows)
         or z.dtype != torch.float32
@@ -196,6 +320,11 @@ def try_lora_expand(
     if not rows or not width:
         return True
 
+    return _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len)
+
+
+def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len):
+    rows, rank = z.shape
     slots = b.size(0)
     # The LM head may have padding in either tensor. Use B's own slot
     # stride even when only the common prefix is updated.
@@ -220,17 +349,15 @@ def try_lora_expand(
         grid = tiles
     else:
         count = ids.numel()
-        vector = hint < 16 or (rank == 8 and (rows <= 256 or width >= 4096)) or width < 64
+        vector = hint < 16 or (rank == 8 and rows <= 256) or (width < 64 and hint < 256)
         if not vector or count * hint * cols > _MAX_GRID:
             block_m = 32 if hint <= 32 else 64
             block_n = 128 if rank == 64 else 256
             tiles = min(triton.cdiv(hint, block_m) * triton.cdiv(width, block_n), _MAX_GRID // count)
-            _expand_sgmv_dot_kernel[(count * tiles,)](
-                z,
-                b,
-                ids,
-                lengths,
-                y,
+            _launch(
+                _expand_sgmv_dot_kernel,
+                count * tiles,
+                (z, b, ids, lengths, y),
                 rows,
                 slots,
                 tiles,
@@ -242,12 +369,26 @@ def try_lora_expand(
                 block_m,
                 block_n,
                 add_inputs,
+                count == 1,
             )
             return True
         tiles = hint * cols
         grid = count * tiles
 
-    _expand_vector_kernel[(grid,)](
-        z, b, ids, lengths, y, rows, slots, tiles, stride, offset, b_stride, width, rank, block_n, add_inputs
+    _launch(
+        _expand_vector_kernel,
+        grid,
+        (z, b, ids, lengths, y),
+        rows,
+        slots,
+        tiles,
+        stride,
+        offset,
+        b_stride,
+        width,
+        rank,
+        block_n,
+        add_inputs,
+        lengths is not None and ids.numel() == 1,
     )
     return True

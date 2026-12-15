@@ -168,6 +168,11 @@ def test_lora_without_native_schemas(device_type):
                         if slot >= 0:
                             expected[row, 1:3] = 64 * (slot + 1)
                     torch.testing.assert_close(out, expected)
+                    # Exercise the complete linear path, including the second
+                    # slice and overwrite semantics when Triton is unavailable.
+                    linear = torch.full((4, 4), -7.0)
+                    wrapper.add_lora_linear(linear, torch.ones(4, 16), (a, a), (b, b), 0.5, (2, 2), add_inputs=False)
+                    torch.testing.assert_close(linear, expected[:, 1:3].repeat(1, 2))
                     assert wrapper._sampler_indices[len(route) :].eq(-1).all()
 
 
