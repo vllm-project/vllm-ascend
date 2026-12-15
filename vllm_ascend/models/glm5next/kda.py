@@ -516,6 +516,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
             max_num_seqs = vllm_config.scheduler_config.max_num_seqs
             chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
+            # Preserve decay and normalized-key precision across both verify paths.
             self.recoverssm_records = KDARecords.allocate(
                 max_num_seqs,
                 self.local_num_heads,
@@ -523,6 +524,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.A_log.device,
+                verify_dtype=torch.float32,
                 chunked_workspace=chunked_workspace,
             )
 
