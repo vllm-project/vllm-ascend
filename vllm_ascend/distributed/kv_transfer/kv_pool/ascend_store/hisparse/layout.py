@@ -149,10 +149,13 @@ def build_pool_key_namespace(
 
 
 def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
-    """Reserve alignment padding once for the device slab shared by all device descriptors.
+    """Reserve alignment padding for every device descriptor's backing allocation.
 
-    Core uses their common size for one allocation. Only the device descriptors need
-    replacing, so the allocation config can share the original groups and Host descriptors.
+    Core sizes all device descriptors together. Independent cache families may
+    still own separate allocations of that common size, so each descriptor
+    carries the reservation needed to keep a 2 MiB registration tail. Only the
+    device descriptors need replacing, so the allocation config can share the
+    original groups and Host descriptors.
     """
     original_tensors = kv_cache_config.kv_cache_tensors
     device_sizes = {

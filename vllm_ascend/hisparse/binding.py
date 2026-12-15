@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import VllmConfig
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -74,7 +75,14 @@ def customize_hisparse_source_spec(spec: MLAAttentionSpec) -> MLAAttentionSpec:
 
 
 def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> list[AlignedKVCacheTensor]:
-    """Rebase Core's device views onto one aligned slice, without allocating or copying KV."""
+    """Rebase each device backing onto an aligned slice without copying KV.
+
+    A HiSparse device pool normally aliases one slab, but a cache family can
+    own a separate backing (for example GLM-5.3-Flash's request-private KPool
+    tail). Align every backing independently. Retain the reserved tail in the
+    view storage so a direct-registering Store can round a transfer range up to
+    its 2 MiB registration envelope.
+    """
     device_tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
     reserved = [t for t in device_tensors if isinstance(t, AlignedKVCacheTensor)]
     if not reserved:
@@ -90,30 +98,53 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
         (t.logical_size, t.alignment) != (logical_size_bytes, alignment) for t in reserved
     ):
         raise ValueError("HiSparse device views require a consistent slab alignment reservation.")
-    first_view = kv_caches[reserved[0].layers[0]]
-    backing_storage = first_view.untyped_storage()
     reserved_bytes = logical_size_bytes + alignment - 1
-    if backing_storage.nbytes() < reserved_bytes:
+    registration_size_bytes = round_up(logical_size_bytes, alignment)
+    # Fail on the first backing before iterating every layer, matching the
+    # reservation check that guards the runner's config copy.
+    if kv_caches[reserved[0].layers[0]].untyped_storage().nbytes() < reserved_bytes:
         raise ValueError("HiSparse device slab is missing its reserved alignment padding.")
 
-    # Skip the fewest bytes needed to reach the next aligned address (zero if aligned).
-    align_offset_bytes = -backing_storage.data_ptr() % alignment
-    aligned_storage = backing_storage[align_offset_bytes : align_offset_bytes + logical_size_bytes]
+    # A descriptor's layers are offsets into one backing slab. Independent
+    # descriptors may own independent slabs, so group by backing address.
+    by_storage: dict[int, list[AlignedKVCacheTensor]] = {}
     for tensor in reserved:
-        for name in tensor.layers:
-            view = kv_caches[name]
-            if view.untyped_storage().data_ptr() != backing_storage.data_ptr():
-                raise ValueError("HiSparse device cache views must share one backing allocation.")
-            if view.ndim == 1 and view.element_size() == 1:
-                # Core gives Resident and Hot the flat byte buffer. Drop all allocator padding.
-                if view.storage_offset() != 0 or view.stride(0) != 1 or view.numel() < reserved_bytes:
-                    raise ValueError("HiSparse raw device view must cover the reserved slab from its base.")
-                kv_caches[name] = view.new_empty(0).set_(aligned_storage, 0, (logical_size_bytes,), (1,))
-            else:
-                # Typed offsets are in elements and remain relative to the shared slab base.
-                kv_caches[name] = view.new_empty(0).set_(
-                    aligned_storage, view.storage_offset(), view.size(), view.stride()
-                )
+        storage_ptrs = {kv_caches[name].untyped_storage().data_ptr() for name in tensor.layers}
+        if len(storage_ptrs) != 1:
+            raise ValueError("HiSparse device cache views must share one backing allocation.")
+        by_storage.setdefault(storage_ptrs.pop(), []).append(tensor)
+
+    for entries in by_storage.values():
+        views = [kv_caches[name] for tensor in entries for name in tensor.layers]
+        backing_storage = views[0].untyped_storage()
+        storage_bytes = min(view.untyped_storage().nbytes() for view in views)
+        if storage_bytes < reserved_bytes:
+            raise ValueError("HiSparse device slab is missing its reserved alignment padding.")
+        # Skip the fewest bytes needed to reach the next aligned address (zero if aligned).
+        align_offset_bytes = -backing_storage.data_ptr() % alignment
+        available_bytes = storage_bytes - align_offset_bytes
+        if available_bytes < logical_size_bytes:
+            raise ValueError("HiSparse device slab is missing its reserved alignment padding.")
+        # Keep as much of the reserved registration tail as this allocation
+        # owns. A layout that owns the whole envelope lets the direct backend
+        # round the transfer range instead of rejecting it.
+        storage_size_bytes = min(registration_size_bytes, available_bytes)
+        aligned_storage = backing_storage[align_offset_bytes : align_offset_bytes + storage_size_bytes]
+        for tensor in entries:
+            for name in tensor.layers:
+                view = kv_caches[name]
+                if view.untyped_storage().data_ptr() != backing_storage.data_ptr():
+                    raise ValueError("HiSparse device cache views must share one backing allocation.")
+                if view.ndim == 1 and view.element_size() == 1:
+                    # Core gives Resident and Hot the flat byte buffer. Drop all allocator padding.
+                    if view.storage_offset() != 0 or view.stride(0) != 1 or view.numel() < reserved_bytes:
+                        raise ValueError("HiSparse raw device view must cover the reserved slab from its base.")
+                    kv_caches[name] = view.new_empty(0).set_(aligned_storage, 0, (logical_size_bytes,), (1,))
+                else:
+                    # Typed offsets are in elements and remain relative to the shared slab base.
+                    kv_caches[name] = view.new_empty(0).set_(
+                        aligned_storage, view.storage_offset(), view.size(), view.stride()
+                    )
     return reserved
 
 
