@@ -31,6 +31,12 @@ GUIDE_MARKER = "<!-- ai-review-guide -->"
 SUMMARY_MARKER = "<!-- ai-review-summary -->"
 FINDING_MARKER = "<!-- ai-review-finding -->"
 STATE_DATA_MARKER = "\n<!-- ai-review-state\n"
+REVIEW_REMINDER = (
+    "\n\n> [!WARNING]\n"
+    "> Please do not push changes or use other `/ai-review` commands until this review finishes.\n"
+    ">\n"
+    "> **Pushing changes will invalidate the current review round.**"
+)
 SEVERITIES = ("MUST-FIX", "SHOULD-FIX", "NIT")
 MAX_ROUNDS = 15
 MAX_SUMMARY_CHARS = 65_000  # Leave space for the running, failed or discarded banner.
@@ -213,6 +219,9 @@ def command_feedback(repo, comment_id, level, title, detail, *, focus=None, summ
     focus_marker = "\n\n<!-- ai-review-focus -->\n"
     endpoint = f"{repo}/issues/comments/{comment_id}"
     original, _, receipt = gh(endpoint)["body"].partition(marker)
+    # The first round posts its final receipt on the usage guide itself.
+    if original.startswith(GUIDE_MARKER):
+        original = original.replace(REVIEW_REMINDER, "", 1)
     focus_block = (
         receipt.partition(focus_marker)[2]
         if focus is None
@@ -560,7 +569,7 @@ def startup_guide(pull, actor):
         f"{GUIDE_MARKER}\n"
         "> [!NOTE]\n"
         f"> **AI Review started** for @{pull['user']['login']} (enabled by `{actor}`)"
-        f" · [View run]({actions_run_url()})\n\n"
+        f" · [View run]({actions_run_url()}){REVIEW_REMINDER}\n\n"
         "<details open>\n"
         "<summary>How to use AI Review</summary>\n\n"
         "Round 1 runs automatically. Follow the links in the summary to review each finding, "
@@ -685,7 +694,7 @@ def authorize(repo, event):
         comment["id"],
         "NOTE",
         title,
-        f"Current head `{pull['head']['sha'][:12]}` · [View run]({actions_run_url()})",
+        f"Current head `{pull['head']['sha'][:12]}` · [View run]({actions_run_url()}){REVIEW_REMINDER}",
     )
     return {
         "pr": pr,
@@ -2666,7 +2675,7 @@ def run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, outp
             comment_id,
             "NOTE",
             "Review scope planned",
-            f"Current head `{pr_head[:12]}` · {run_link}",
+            f"Current head `{pr_head[:12]}` · {run_link}{REVIEW_REMINDER}",
             focus=plan["focus_reply"],
         )
     t1 = time.monotonic()
