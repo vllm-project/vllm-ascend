@@ -2219,6 +2219,8 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
     if spec is None or spec.draft_model_config is None:
         return False
     model_tag = getattr(backends, "model_tag", None)
+    if model_tag == "backbone" and getattr(getattr(config, "quant_config", None), "enable_c8_quant", False):
+        return False
     if model_tag == "dspark_head" and {
         "MiniMaxM31FlashA3DSparkModel",
         "DSparkMiniMaxDraftModel",
