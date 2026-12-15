@@ -461,10 +461,13 @@ def test_idle_graph_contract_at_real_model_state_entry(
     )
     monkeypatch.setattr(default, "get_ascend_config", lambda: config)
     rejects = runtime_idle and requires_graph and mode == CUDAGraphMode.NONE
-    # DBO rejection is the first existing operation after the graph check.
-    # Reaching it proves warmup/profile and graph steps passed the new check.
+    # Non-hybrid AscendModelState now supports DBO (ubatch_idx > 0), so passing
+    # input_batch=None reaches input_batch.num_reqs after the graph check;
+    # hybrid Mamba state still rejects DBO immediately after the graph check.
     expected = (
-        pytest.raises(RuntimeError, match="captured graph") if rejects else pytest.raises(AssertionError, match="DBO")
+        pytest.raises(RuntimeError, match="captured graph")
+        if rejects
+        else (pytest.raises(AssertionError, match="DBO") if hybrid else pytest.raises(AttributeError))
     )
     state.is_runtime_idle_dp_run = runtime_idle
     with expected:
