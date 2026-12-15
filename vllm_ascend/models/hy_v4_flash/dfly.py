@@ -20,8 +20,6 @@ from vllm.models.hy_v4.nvidia.dfly import (
 )
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
-from vllm_ascend.device.device_config import get_ascend_device_type, is_950
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.hy_v4_flash.dfly_attention import FP8, DFlyAttention, get_mxfp8_scale_alg
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
@@ -56,8 +54,7 @@ def _draft_add_rms_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Keep the residual out of place while fusing its addition and norm."""
     if (
-        get_ascend_device_type() != AscendDeviceType.A5
-        or hidden.device.type != "npu"
+        hidden.device.type != "npu"
         or hidden.dtype != torch.bfloat16
         or hidden.shape != residual.shape
         or hidden.dtype != residual.dtype
@@ -150,7 +147,7 @@ class FlashDFlyDraft(nn.Module):
         self.logits_processor = AscendLogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
         transfer = vllm_config.kv_transfer_config
-        if is_950() and (transfer is None or transfer.kv_role != "kv_producer"):
+        if transfer is None or transfer.kv_role != "kv_producer":
             self.logits_processor.projection_hook = project_fp32_lm_head
         self.ffn_width: int | None = None
 
