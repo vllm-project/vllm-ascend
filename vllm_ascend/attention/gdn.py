@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -576,6 +577,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
+    ):
+        if (
+            getattr(self, "use_gdn_recoverssm", False)
+            and (self.hidden_size, self.num_k_heads, self.num_v_heads, self.tp_size) == (2048, 16, 32, 1)
+            and (self.head_k_dim, self.head_v_dim, self.conv_kernel_size) == (128, 128, 4)
+            and not self.gqa_interleaved_layout
+            and not hasattr(self, "in_proj_qkv")
+            and getattr(self.out_proj, "pcp_group", None) is None
+            and get_ascend_config().enable_mega_gdn_prefill
+        ):
+            target = torch.empty_like(hidden_states) if output is None else output[: hidden_states.shape[0]]
+            torch.ops.vllm.ascend_mega_gdn_prefill_with_output(hidden_states, target, self.prefix)
+            return target
+        return self._forward_default(hidden_states, output)
+
+    def _forward_default(
+        self,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor | None,
     ):
         """
         Forward pass with three parts:
