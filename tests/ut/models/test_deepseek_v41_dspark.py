@@ -625,7 +625,13 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
 
 
-def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
+@pytest.mark.parametrize("native_flashmla", [True, False])
+def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch, native_flashmla):
+    """The shard loader also owns the packed Q-A/WKV hand-off on the FlashMLA lane."""
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_ascend.models.deepseek_v41 import input_projections
+
     load_calls = []
 
     def weight_loader(param, loaded_weight, shard_id=None):
@@ -639,8 +645,15 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
         "model.layers.40.self_attn.wkv.weight": original_param,
         "model.context_wkv_proj.weight": merged_param,
     }
+    layers = torch.nn.ModuleDict({"40": torch.nn.Module()})
+    backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if native_flashmla else None
     model = SimpleNamespace(
-        model=SimpleNamespace(num_dspark_layers=1, get_expert_mapping=lambda: []),
+        model=SimpleNamespace(
+            num_dspark_layers=1,
+            get_expert_mapping=lambda: [],
+            layers=layers,
+            vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=backend)),
+        ),
         config=SimpleNamespace(num_attention_heads=1),
         rotation_path=None,
         named_parameters=lambda: params.items(),
@@ -656,6 +669,12 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
     monkeypatch.setattr(module, "process_eagle_weight", lambda *_: None)
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    packed = []
+    monkeypatch.setattr(
+        input_projections,
+        "prepare_flashmla_input_projections",
+        lambda collected: packed.append(list(collected)),
+    )
 
     loaded_weight = torch.arange(4)
     loaded_params = DSparkDeepseekV41ForCausalLM.load_weights(
@@ -668,12 +687,22 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
     assert load_calls[0][0] is original_param
     assert load_calls[1][0] is merged_param
     assert load_calls[1][1].data_ptr() == loaded_weight.data_ptr()
+    # The draft keeps its layers in a ModuleDict, so the packing helper must get
+    # the modules themselves; only the FlashMLA lane may pack at all.
+    assert packed == ([list(layers.values())] if native_flashmla else [])
 
 
-def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
+@pytest.mark.parametrize("native_flashmla", [True, False])
+def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch, native_flashmla):
+    from vllm_ascend.models.deepseek_v41 import flashmla_kv
+
     projection_calls = []
     rope_calls = []
+    fused = []
+    standard = []
     rope = object()
+    cache = torch.empty(3, 128, 1, 528, dtype=torch.uint8)
+    rope_table = torch.zeros(16, 64)
     stacked_output = torch.arange(24, dtype=torch.float32).view(2, 12)
 
     class StackedProjection:
@@ -681,7 +710,17 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
             projection_calls.append(context_states)
             return stacked_output
 
-    attns = [SimpleNamespace(rotary_emb=SimpleNamespace(layername=f"layer-{layer_idx}")) for layer_idx in range(3)]
+    def make_attn(layer_idx):
+        attn = SimpleNamespace(
+            is_native_flashmla_draft=native_flashmla,
+            rotary_emb=SimpleNamespace(layername=f"layer-{layer_idx}", flashmla_rope_table=rope_table),
+        )
+        if native_flashmla:
+            attn.dsa_attn = SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=cache))
+            attn.kv_norm = SimpleNamespace(weight=torch.ones(4))
+        return attn
+
+    attns = [make_attn(layer_idx) for layer_idx in range(3)]
     layers = {str(layer_idx + 40): SimpleNamespace(self_attn=attn) for layer_idx, attn in enumerate(attns)}
 
     def get_rope(positions, layer_names):
@@ -689,25 +728,35 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
         return rope
 
     monkeypatch.setattr(deepseek_v41_dspark_module, "get_cos_and_sin_dsa", get_rope)
+    if native_flashmla:
+        monkeypatch.setattr(
+            flashmla_kv,
+            "cache",
+            SimpleNamespace(fused_norm_rope_write=lambda *args: fused.append(args)),
+            raising=False,
+        )
 
     projected = []
-    stored = []
-    model = SimpleNamespace(
-        context_wkv_proj=StackedProjection(),
-        num_dspark_layers=3,
-        config=SimpleNamespace(head_dim=4),
-        layers=layers,
-    )
 
     def project_shared_kv(kv, positions, attn, rope=None):
         projected.append((kv.clone(), positions, attn, rope))
         return kv.unsqueeze(1)
 
     def store_standard_swa_kv(shared_kv, slot_mapping, attn):
-        stored.append((shared_kv.clone(), slot_mapping, attn))
+        standard.append((shared_kv.clone(), slot_mapping, attn))
 
-    model._project_shared_kv = project_shared_kv
-    model._store_standard_swa_kv = store_standard_swa_kv
+    model = SimpleNamespace(
+        context_wkv_proj=StackedProjection(),
+        num_dspark_layers=3,
+        config=SimpleNamespace(head_dim=4),
+        layers=layers,
+        _project_shared_kv=project_shared_kv,
+        _store_standard_swa_kv=store_standard_swa_kv,
+    )
+    if native_flashmla:
+        # Bind the real writer so the native branch runs to its kernel hand-off.
+        model._store_flashmla_context_kv = DeepseekV41DSparkModel._store_flashmla_context_kv.__get__(model)
+
     context_states = torch.zeros(2, 5)
     positions = torch.tensor([7, 8])
     slot_mappings = [torch.tensor([0, 1]), None, torch.tensor([4, 5])]
@@ -721,12 +770,32 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
 
     assert len(projection_calls) == 1
     assert projection_calls[0] is context_states
-    assert len(rope_calls) == 1
-    assert rope_calls[0][0] is positions
-    assert rope_calls[0][1] == ["layer-0", "layer-1", "layer-2"]
     expected = stacked_output.view(2, 3, 4)
-    torch.testing.assert_close(projected[0][0], expected[:, 0])
-    torch.testing.assert_close(projected[1][0], expected[:, 2])
-    assert [call[3] for call in projected] == [rope, rope]
-    assert stored[0][1] is slot_mappings[0]
-    assert stored[1][1] is slot_mappings[2]
+
+    if native_flashmla:
+        # Both live layers hand their raw projection to the fused writer; no
+        # materialized KV is built and no RoPE table is assembled.
+        # fused_norm_rope_write(cache, slots, kv, norm, positions, rope_table)
+        assert len(fused) == 2
+        assert [call[0] for call in fused] == [cache, cache]
+        assert [call[1] for call in fused] == [slot_mappings[0], slot_mappings[2]]
+        assert [call[3] for call in fused] == [attns[0].kv_norm, attns[2].kv_norm]
+        assert [call[4] for call in fused] == [positions, positions]
+        assert [call[5] for call in fused] == [rope_table, rope_table]
+        torch.testing.assert_close(fused[0][2], expected[:, 0])
+        torch.testing.assert_close(fused[1][2], expected[:, 2])
+        assert projected == [] and standard == [] and rope_calls == []
+
+        # Layers without a live slot mapping hand nothing to the writer.
+        DeepseekV41DSparkModel.precompute_and_store_context_kv(model, context_states, positions, [None, None, None])
+        assert len(fused) == 2
+    else:
+        assert fused == []
+        assert len(rope_calls) == 1
+        assert rope_calls[0][0] is positions
+        assert rope_calls[0][1] == ["layer-0", "layer-1", "layer-2"]
+        torch.testing.assert_close(projected[0][0], expected[:, 0])
+        torch.testing.assert_close(projected[1][0], expected[:, 2])
+        assert [call[3] for call in projected] == [rope, rope]
+        assert standard[0][1] is slot_mappings[0]
+        assert standard[1][1] is slot_mappings[2]
