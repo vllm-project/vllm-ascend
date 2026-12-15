@@ -17,7 +17,7 @@ from vllm_ascend.ops.fused_moe.eplb import (
 )
 from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
 
-from .eplb_test_utils import map_to_physical_with_out as _map_to_physical_with_out
+from tests.ut.ops.test_eplb_utils import map_to_physical_with_out as _map_to_physical_with_out
 
 
 def _eplb_inputs():

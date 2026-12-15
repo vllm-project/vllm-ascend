@@ -24,7 +24,7 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAll
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
 
-from .eplb_test_utils import map_to_physical_with_out as _map_to_physical_with_out
+from tests.ut.ops.test_eplb_utils import map_to_physical_with_out as _map_to_physical_with_out
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
