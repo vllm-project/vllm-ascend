@@ -89,7 +89,7 @@ def test_memfabric_hisparse_pd_async_restore(layerwise, role):
     with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
         AscendMultiConnector(config, role, None)
     if role == KVConnectorRole.WORKER:
-        assert source.connector_worker.async_restore
+        assert source.connector_worker is not None and source.connector_worker.async_restore
     else:
         assert source._restoring == set()
 
