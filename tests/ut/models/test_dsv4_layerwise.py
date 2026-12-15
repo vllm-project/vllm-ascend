@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
@@ -29,7 +30,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
     get_layerwise_reuse_layout,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, independent=None, mtp=False):
@@ -40,6 +40,7 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
     if independent is not None:
         extra["layerwise_independent_layers"] = independent
     runtime = SimpleNamespace(
+        additional_config={},
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(
             hf_config=hf,
@@ -126,13 +127,8 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
         runtime.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1, use_eagle=lambda: True)
         runtime.num_hash_lookahead_tokens = 0
         specs["mtp.layers.0.self_attn.swa_cache"] = replace(specs["model.layers.0.self_attn.swa_cache"], is_draft=True)
-    release = vllm_version_is("0.34.0")
-    layer_configs = specs if release else make_layer_cache_configs(specs)
+    layer_configs = make_layer_cache_configs(specs)
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, layer_configs)
-    if release:
-        # Mirror the release coordinator's group-level draft marker.
-        for group in groups:
-            group.is_eagle_group = mtp and any(specs[name].is_draft for name in group.layer_names)
     return runtime, groups, specs
 
 
@@ -168,7 +164,7 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
     kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, kernel_block_sizes)
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations
 
 
@@ -309,7 +305,7 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     required = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, runtime, groups)
     budget = required + block_cost  # Block zero is reserved even for a single request.
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
-    layer_configs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    layer_configs = make_layer_cache_configs(specs)
     with pytest.raises(ValueError, match="KV cache"):
         kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
     budgets = [budget + 2 * block_cost, budget]

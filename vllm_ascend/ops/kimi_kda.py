@@ -511,6 +511,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # Some vLLM versions call this hook without a dtype.
         self._pack_conv_weights()
 
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # AscendC KDA scatters only the final recurrent state. The inherited
+        # alignment describes upstream kernels that also export interior states.
+        return None
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:
             return KimiKDARecoverSSMMetadataBackend
@@ -584,6 +589,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         packed_qkv_beta = None
         received_for_conv = None
         qkv_beta_ready = None
+        exchange_work = None
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
@@ -591,11 +597,20 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # The exchange must wait for packing, and can start while G runs on main.
                 qkv_beta_ready = main.record_event()
+            elif self._packed_conv_eligible and not get_mrv2_in_profile_run():
+                # Match the all_to_all_single layout. Keep both buffers on main
+                # and join the process-group work before consuming the output.
+                received = torch.empty_like(packed_qkv_beta)
+                exchange_work = torch.distributed.all_to_all_single(
+                    received, packed_qkv_beta, group=layout.group.device_group, async_op=True
+                )
         gate = self.g_proj(gate_hidden)[0]
         if gate_layout.group is not None:
             gate = gate.contiguous()
         if packed_qkv_beta is not None:
-            if qkv_beta_ready is not None:
+            if exchange_work is not None:
+                exchange_work.wait()
+            elif qkv_beta_ready is not None:
                 with npu_stream_switch(aux):
                     aux.wait_event(qkv_beta_ready)
                     packed_qkv_beta.record_stream(aux)
@@ -1017,6 +1032,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         num_actual_tokens = attn_metadata.num_actual_tokens
         use_recoverssm = self.use_recoverssm
         conv_state, recurrent_state = self.kv_cache
+        if packed_qkv_beta is not None and num_actual_tokens > 0 and conv_state is None:
+            raise RuntimeError(f"Missing KDA convolution state for active packed inputs in {self.prefix}.")
         conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
         spec_masks = attn_metadata.spec_sequence_masks
         spec_token_indices = attn_metadata.spec_token_indx

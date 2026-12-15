@@ -33,6 +33,11 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.context_parallel.generic_dcp import (
+    get_producer_dcp_validator,
+    is_pooled_pcp_producer,
+    validate_producer_dcp_config,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -44,6 +49,7 @@ from vllm_ascend.device.hardware_profile import (
 
 # isort: off
 from vllm_ascend.utils import (
+    vllm_version_is,
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
@@ -63,7 +69,6 @@ from vllm_ascend.utils import (
     update_cudagraph_capture_sizes,
     enable_sp,
     uses_ascend_store_memcache,
-    vllm_version_is,
 )
 
 if TYPE_CHECKING:
@@ -336,6 +341,26 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def get_moe_backends(cls) -> dict[str, type[Any]]:
+        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
+
+        return {
+            DEEPGEMM_MEGA_MOE_OPT_BACKEND: DeepGemmExperts,
+        }
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(cls, cpu_tensor: torch.Tensor) -> torch.Tensor:
+        if not cpu_tensor.is_pinned():
+            raise RuntimeError("NPU UVA requires pinned host memory")
+
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(cpu_tensor)
+        if view is None:
+            raise RuntimeError("NPU UVA requires PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True")
+        return view
+
+    @classmethod
     def get_hisparse_backend_cls(cls) -> str:
         from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning
 
@@ -500,8 +525,7 @@ class NPUPlatform(Platform):
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
 
-        # PCP keeps its distributed backend; eligible local draft layers use CANN FlashAttn.
-        if not attn_selector_config.use_pcp and _validate_flash_attn_backend(backend_key, attn_selector_config):
+        if _validate_flash_attn_backend(backend_key, attn_selector_config):
             # vLLM resolves this import path to the backend class.
             return "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
 
@@ -781,25 +805,6 @@ class NPUPlatform(Platform):
 
         super().update_block_size_for_backend(vllm_config)
 
-        # TODO: NPU still sets block_size in check_and_update_config.
-        # Move that logic here so block_size is chosen by the backend.
-        using_kv_transfer_with_hybrid = (
-            not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
-        )
-        if (
-            vllm_version_is("0.34.0")
-            and not cache_config.enable_prefix_caching
-            and using_kv_transfer_with_hybrid
-            and cache_config.mamba_cache_mode == "align"
-        ):
-            if cache_config.mamba_block_size is None or cache_config.mamba_block_size == model_config.max_model_len:
-                cache_config.mamba_block_size = cache_config.block_size
-            else:
-                # mamba_block_size must be a multiple of block_size, so that it can hand the block hash
-                assert cache_config.mamba_block_size % cache_config.block_size == 0, (
-                    f"mamba_block_size must be a multiple of block_size: {cache_config.block_size}"
-                )
-
     @classmethod
     def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
         pp_size = vllm_config.parallel_config.pipeline_parallel_size
@@ -893,7 +898,7 @@ class NPUPlatform(Platform):
         cls._validate_indexer_pp_config(vllm_config)
 
         _validate_target_dcp_config(vllm_config)
-        _validate_deepseek_v41_adaptive_config(vllm_config)
+        _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
@@ -1411,7 +1416,7 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
         if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
             raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
         return
-    if not vllm_version_is("0.34.0") and not upstream_eplb_config.rebalance:
+    if not vllm_version_is("0.35.0") and not upstream_eplb_config.rebalance:
         raise ValueError(
             "Dynamic EPLB on Ascend requires eplb_config.rebalance=True. "
             "For fixed placement, set additional_config.eplb_config.mode='static' "
@@ -1998,6 +2003,9 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
 
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, cp_kv_cache_interleave_size)
     interleave_hint = (
         "Set --cp-kv-cache-interleave-size to the final KV cache block size "
         "or omit it to use that size automatically. "
@@ -2068,19 +2076,12 @@ def adjust_dcp_kv_cache_interleave_size(
     ):
         return
 
-    # Prefer groups that participate in prefix caching. Main stores the
-    # block size and the prefix-cache policy directly on the group.
-    if vllm_version_is("0.34.0"):
-        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
-        from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-        specs = [group.kv_cache_spec for group in kv_cache_groups]
-        specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
-        block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
-        block_size = min(block_sizes or [spec.block_size for spec in specs])
-    else:
-        block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
-        block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    # Prefer groups that participate in prefix caching.
+    block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
+    block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, block_size)
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
@@ -2189,12 +2190,16 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
     if spec is None or spec.draft_model_config is None:
         return False
     model_tag = getattr(backends, "model_tag", None)
+    if model_tag == "backbone" and getattr(getattr(config, "quant_config", None), "enable_c8_quant", False):
+        return False
     if model_tag == "dspark_head" and {
         "MiniMaxM31FlashA3DSparkModel",
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if not _is_supported_flash_attn_draft(spec, model_tag):
+    if "Qwen3ForCausalLM" not in (
+        config.model_config.hf_config.architectures or ()
+    ) and not _is_supported_flash_attn_draft(spec, model_tag):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -2505,6 +2510,14 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     if spec is not None and model_config is spec.draft_model_config:
         model_config = spec.target_model_config
     if model_config is not None and model_config.architecture in (
+        "HYV4FlashForCausalLM",
+        "HYV4FlashVLForConditionalGeneration",
+    ):
+        # HY4 validates and allocates its own TP-local Engram tables.
+        # Preserve its resolved config; the DeepSeek-only admission below would
+        # reject HY4 before its model-side layout and sharing checks can run.
+        return
+    if model_config is not None and model_config.architecture in (
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4MoeForConditionalGeneration",
@@ -2546,12 +2559,10 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")
         if not get_current_hardware_profile().supports(HardwareCapability.CROSS_DP_HBM_ENGRAM):
             raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
-    if (
-        parallel_config.enable_elastic_ep
-        or parallel_config.tensor_parallel_size not in (1, 2, 4, 8)
-        or parallel_config.decode_context_parallel_size != 1
-    ):
-        raise ValueError("Ascend Engram requires TP=1/2/4/8 with DCP=1.")
+    if parallel_config.enable_elastic_ep or parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
+        raise ValueError("Ascend Engram requires TP=1/2/4/8.")
+    if parallel_config.decode_context_parallel_size > 1 and not is_pooled_pcp_producer(vllm_config):
+        raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
@@ -2591,11 +2602,15 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
-    if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
-        vllm_config.model_config
-    ):
+    if vllm_config.parallel_config.decode_context_parallel_size <= 1:
+        return
+
+    model_config = vllm_config.model_config
+    if (validator := get_producer_dcp_validator(model_config)) is not None:
+        validate_producer_dcp_config(vllm_config, validator)
+    elif not model_supports_dcp(model_config):
         raise ValueError(
-            "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
+            "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
         )
 
 
@@ -2627,20 +2642,19 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     return None
 
 
-def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:
+def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is None or not spec.enable_adaptive_verification:
         return
-    if _get_deepseek_v4_variant(vllm_config.model_config) != "V4.1":
-        return
+
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
-    # CP partitions from host boundaries, which do not describe the per-request
-    # draft budgets allocated on device by adaptive verification.
+    # Adaptive verification can change query boundaries on device after
+    # the host has computed the lengths used for context parallelism.
     if pcp_size > 1 or dcp_size > 1:
         raise ValueError(
-            "DeepSeek V4.1 adaptive verification on Ascend does not support "
+            "Adaptive verification on Ascend does not support "
             f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
             "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
             "or set enable_adaptive_verification=false in --speculative-config."

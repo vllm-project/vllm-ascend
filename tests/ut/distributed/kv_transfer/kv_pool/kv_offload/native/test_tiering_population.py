@@ -263,7 +263,7 @@ def test_scheduler_shares_the_primary_buffer_with_secondary_tiers(monkeypatch):
 
     first_context = secondary_factory.call_args_list[0].args[1]
     assert secondary_factory.call_args_list[1].args[1] is first_context
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         assert first_context is primary_view
         assert "lock" not in manager_factory.call_args.kwargs
     else:

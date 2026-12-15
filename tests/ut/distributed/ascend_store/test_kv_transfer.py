@@ -29,6 +29,7 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm.distributed.kv_events import BlockStored
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -63,7 +64,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     LayerBatchBuilder,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-from vllm_ascend.utils import vllm_version_is
 
 
 class FakeStore:
@@ -1755,7 +1755,14 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         aggregator = utils.KVOutputAggregator(expected_finished_count=2)
         metadata = AscendConnectorMetadata(set(), loading_req_ids={"r1"})
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
-        coordinator._pending_imports = {"r1": 16}
+        pending_imports = {"r1": 16}
+        # This test checks completion notification. No real pages need to be restored.
+        if vllm_version_is("0.35.0"):
+            coordinator._pending_imports = pending_imports
+            coordinator.resident_managers = ()
+        else:
+            coordinator._pending_import_tokens = pending_imports
+            coordinator.device_managers = ()
         hisparse = HiSparseConnector.__new__(HiSparseConnector)
         hisparse.connector_scheduler = HiSparseConnectorScheduler.__new__(HiSparseConnectorScheduler)
         hisparse.connector_scheduler.coordinator = coordinator
@@ -1774,8 +1781,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.connector = multi
         scheduler.requests = {"r1": request}
-        if not vllm_version_is("0.34.0"):
-            hisparse.connector_scheduler.requests = {"r1": request}
+        hisparse.connector_scheduler.requests = {"r1": request}
         scheduler._aborted_kv_loads = set()
         scheduler._kv_transfer_req_ids = set()
         scheduler.deferred_loads = {}
@@ -1870,12 +1876,11 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         assert poll(ranks).finished_recving is None
         assert poll(ranks).finished_recving is None
         delayed_store.get.assert_not_called()
-        assert coordinator._pending_imports == {"r1": 16}
+        assert pending_imports == {"r1": 16}
         if abort:
             with patch.object(scheduler, "_connector_finished", return_value=(False, None)):
                 scheduler.finish_requests("r1", RequestStatus.FINISHED_ABORTED)
-            if not vllm_version_is("0.34.0"):
-                hisparse.request_finished_all_groups(request, ([2], [3]))
+            hisparse.request_finished_all_groups(request, ([2], [3]))
             assert scheduler._aborted_kv_loads == {"r1"}
             cache_manager.free.assert_not_called()
             assert pool._async_loading_req_ids == {"r1"}
@@ -1884,17 +1889,12 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         result = poll(ranks)
         assert result.finished_recving == {"r1"}
         assert result.failed_recving == ({"r1"} if any(rank_failures) else set())
-        with patch.object(coordinator, "complete_host_import") as publish:
+        with patch.object(coordinator, "finish_host_import", wraps=coordinator.finish_host_import) as publish:
             scheduler._update_from_kv_xfer_finished(result)
-        if any(rank_failures):
-            publish.assert_not_called()
-        elif vllm_version_is("0.34.0"):
-            publish.assert_called_once_with("r1", 16)
-        else:
-            publish.assert_called_once_with("r1", 16, restore=not abort)
+        publish.assert_called_once_with("r1", failed=any(rank_failures), restore=not abort)
         assert not pool._async_loading_req_ids
         assert pool._failed_external_load_req_ids == ({"r1"} if any(rank_failures) and not abort else set())
-        assert not coordinator._pending_imports
+        assert not pending_imports
         if abort:
             assert not scheduler._aborted_kv_loads
             assert not scheduler.requests

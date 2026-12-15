@@ -14,7 +14,7 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -122,6 +122,22 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
+def filter_skipped_qsa_scales(
+    layers: torch.nn.ModuleList, weights: Iterable[tuple[str, torch.Tensor]]
+) -> Iterable[tuple[str, torch.Tensor]]:
+    # AutoWeightsLoader has applied the ModelSlim mapper before entering the
+    # backbone. Its paths use local layer IDs even for MTP, whose runtime layer
+    # IDs start after the target. The constructed owner knows the effective dtype.
+    skipped = {
+        f"layers.{index}.self_attn.attn.v_cache_scale"
+        for index, layer in enumerate(layers)
+        if getattr(getattr(layer, "self_attn", None), "skip_qsa_mxfp4_scale", False)
+    }
+    if not skipped:
+        return weights
+    return ((name, weight) for name, weight in weights if name not in skipped)
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -130,9 +146,6 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:
-            if parallel.decode_context_parallel_size != 1:
-                raise NotImplementedError("Qwen4Exp PCP requires DCP=1")
-
             from vllm_ascend.ops.head_parallel import create_head_parallel_group, get_head_parallel_size
 
             text_config = vllm_config.model_config.hf_text_config
@@ -174,6 +187,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             self._dynamic_arg_dims = {
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
