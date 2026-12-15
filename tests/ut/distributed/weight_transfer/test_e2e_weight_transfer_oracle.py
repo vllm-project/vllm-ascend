@@ -24,8 +24,9 @@ silently turn the comparison into apples-to-oranges, so the parity and the
 caching contract are pinned here.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -183,13 +184,28 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
             tensor_parallel_size=1,
             device_index=0,
         )
+        # TP1 with two prefill ranks must start a new reference and wait for both devices.
+        pcp = reference_signature(
+            MagicMock(case_id=CASE.id),
+            replace(CASE, prefill_context_parallel_size=2),
+            port=PORT + 3,
+            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+            tensor_parallel_size=1,
+            device_index=0,
+        )
 
     assert first == second == signature
-    assert third == signature
-    assert len(_FakeServer.instances) == 2
-    assert mock_generate.call_count == 2
+    assert third == pcp == signature
+    assert len(_FakeServer.instances) == 3
+    assert _flag_map(_FakeServer.instances[-1].vllm_serve_args)["--prefill-context-parallel-size"] == "2"
+    assert mock_generate.call_count == 3
     # One gate per startup, not per call: a cache hit must not stop the world.
-    assert mock_wait.call_count == 2
+    assert mock_wait.call_args_list == [
+        call(0, GPU_MEMORY_UTILIZATION),
+        call(0, 0.45),
+        call(0, GPU_MEMORY_UTILIZATION),
+        call(1, GPU_MEMORY_UTILIZATION),
+    ]
 
 
 @pytest.mark.parametrize("prompts", [CASE.prompts, ((1000, 1001, 1002),)])

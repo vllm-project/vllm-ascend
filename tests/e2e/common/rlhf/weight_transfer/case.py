@@ -10,7 +10,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
 
@@ -51,6 +51,8 @@ class WeightUpdateModelCase:
     expert_intermediate_size: int | None = None
     trust_remote_code: bool = True
     extra_server_args: tuple[str, ...] = ()
+    # Split prefill across IPC workers when attention needs all heads on each device.
+    prefill_context_parallel_size: Literal[1, 2] = 1
     # None preserves the existing single-file startup checkpoint.
     checkpoint_shard_size_bytes: int | None = None
     prompts: tuple[str | tuple[int, ...], ...] = (
@@ -78,13 +80,15 @@ class WeightUpdateModelCase:
         # so the rewritten value (8/4/2) raises ``KeyError`` on every lookup. An
         # out-of-process worker gets its own config copy, taken before that
         # rewrite. This applies to both TP1 and multi-worker TP2 servers.
-        return [
+        args = [
             "--hf-overrides",
             json.dumps(self.hf_overrides),
             "--distributed-executor-backend",
             "mp",
-            *self.extra_server_args,
         ]
+        if self.prefill_context_parallel_size > 1:
+            args += ["--prefill-context-parallel-size", str(self.prefill_context_parallel_size)]
+        return [*args, *self.extra_server_args]
 
 
 def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:

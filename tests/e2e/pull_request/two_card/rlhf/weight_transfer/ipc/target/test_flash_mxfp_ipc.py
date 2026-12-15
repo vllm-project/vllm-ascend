@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""W8A8 MXFP8 Flash model updates over TP2 NPU IPC."""
+"""W8A8 MXFP8 Flash model updates over two-card NPU IPC."""
 
 from dataclasses import replace
 
@@ -44,8 +44,9 @@ FLASH_MXFP8_CASES = (
         check_weights=("model.layers.3.self_attn.q_a_proj.weight", "model.layers.3.mlp.experts.0.gate_proj.weight"),
     ),
     mxfp8_case(
-        # Use the synced index and shard headers for this lane.
-        replace(DEEPSEEK_V41_CASE, skip_reason=None),
+        # A5 mixed-quant sparse MLA requires all 64 query heads per rank.
+        # Use the synced shard headers and keep both IPC workers with TP1 x PCP2.
+        replace(DEEPSEEK_V41_CASE, skip_reason=None, prefill_context_parallel_size=2),
         case_id="deepseek-v4.1-flash-mxfp8",
         projection_pattern=r"\.ffn\.(experts\.\d+|shared_experts)\.w[123]\.|\.attn\.(indexer\.)?wq_b\.",
         check_weights=(
