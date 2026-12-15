@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.attention.context_parallel import kimi_qli
 from vllm_ascend.attention.context_parallel import sharded_indexer as indexer
 
 
@@ -39,6 +40,60 @@ def test_distributed_topk_collective_boundaries(monkeypatch, rows, expected_tile
 @pytest.mark.parametrize("world,expected", [(8, 2048), (16, 1024)])
 def test_candidate_memory_budget(world, expected):
     assert indexer.gathered_candidate_row_tile(4096, world, 2048) == expected
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_kimi_qli_local_visibility_matches_token_ownership(rank):
+    global_lengths = torch.tensor([31, 99, 23], dtype=torch.int32)
+    bounds = torch.tensor([0, 3, 3, 7], dtype=torch.int32)
+    world, interleave = 4, 8
+
+    def local_size(length):
+        return sum((pos // interleave) % world == rank for pos in range(length))
+
+    local_lengths = torch.tensor([local_size(n) for n in global_lengths.tolist()], dtype=torch.int32)
+    actual = kimi_qli.dcp_visible_lengths(9, bounds, local_lengths, global_lengths, world, rank, interleave)
+    expected = [local_size(29 + row) for row in range(3)] + [local_size(17 + row) for row in range(3, 7)] + [0, 0]
+    torch.testing.assert_close(actual, torch.tensor(expected, dtype=torch.int32))
+
+
+def test_kimi_qli_prefix_tiles_keep_physical_pages_and_mask_unwritten_slots(monkeypatch):
+    rows, topk = 67, 4
+    key = torch.empty(7, 128, 1, 128)[::2]
+    key_scale = torch.empty(7, 128, 1)[::2]
+    query = torch.empty(rows, 64, 128)
+    weights = torch.empty(rows, 64)
+    visible = torch.full((rows, 1), 2, dtype=torch.int32)
+    visible[[1, 64, 65, 66]] = 0
+    visible[2] = 5
+    bounds = torch.tensor([0, 1, 1, 65], dtype=torch.int32)
+    table = torch.tensor([[2, 3], [1, 0], [3, 2]], dtype=torch.int32)
+
+    def select(query, actual_key, weights, q_scale, actual_k_scale, k, mode, **kwargs):
+        assert actual_key is key and actual_k_scale is key_scale
+        assert k == topk and mode == 1
+        assert kwargs["return_value"] == 1 and kwargs["mask_mode"] == 0
+        # Slots past the visible prefix deliberately contain finite stale IDs
+        # that would survive an ID-bound-only check.
+        n = query.shape[0]
+        ids = torch.tensor([0, 1, 0, 0], dtype=torch.int32).expand(n, 1, k).clone()
+        return ids, torch.ones_like(ids, dtype=torch.bfloat16)
+
+    metadata, selection = Mock(return_value="official plan"), Mock(side_effect=select)
+    monkeypatch.setattr(kimi_qli, "official_qli_ops", lambda: (metadata, selection))
+    indices, scores = kimi_qli.select_local_prefix_candidates(
+        query, key, weights, weights, key_scale, table, bounds, visible, quant_mode=1, topk=topk
+    )
+
+    assert [call.kwargs["batch_size"] for call in metadata.call_args_list] == [64, 3]
+    first, second = [call.kwargs for call in selection.call_args_list]
+    assert first["block_table"][:3].tolist() == [[2, 3], [0, 0], [3, 2]]
+    assert first["seqused_k"][:3].tolist() == [2, 1, 5]
+    assert second["block_table"].tolist() == [[0, 0], [0, 0], [0, 0]]
+    assert second["cu_seqlens_q"].tolist() == [0, 1, 2, 3]
+    assert indices[:, 0].tolist()[:3] == [[0, 1, -1, -1], [-1, -1, -1, -1], [0, 1, 0, 0]]
+    assert (indices[64:] == -1).all()
+    assert torch.equal(torch.isneginf(scores), indices == -1)
 
 
 @pytest.mark.parametrize(

@@ -7,10 +7,90 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
-from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+
+
+def test_dsa_qli_uses_the_official_pair_for_metadata_and_indexer():
+    metadata = torch.zeros(1024, dtype=torch.int32)
+    selection = (mock.sentinel.indices, mock.sentinel.values)
+    metadata_op = mock.Mock(return_value=metadata)
+    indexer_op = mock.Mock(return_value=selection)
+    pair = (metadata_op, indexer_op)
+
+    key = torch.empty((4, 16, 1, 128), dtype=torch.int8)[::2]
+    key_scale = torch.empty((4, 16, 1), dtype=torch.float16)[::2]
+    metadata_kwargs = {
+        "num_heads_q": 64,
+        "num_heads_k": 1,
+        "head_dim": 128,
+        "topk": 512,
+        "quant_mode": 2,
+        "layout_q": "TND",
+        "layout_k": "PA_BBND",
+        "cmp_ratio": 4,
+    }
+    indexer_kwargs = {
+        "key": key,
+        "key_dequant_scale": key_scale,
+        "block_table": torch.tensor([[1, 0]], dtype=torch.int32),
+        "metadata": metadata,
+        "return_value": 0,
+    }
+    with mock.patch.object(BaseDeviceAdaptor, "_get_dsa_cann_qli_ops", return_value=pair) as get_pair:
+        assert DeviceOperator.dsa_quant_lightning_indexer_metadata(**metadata_kwargs) is metadata
+        assert DeviceOperator.dsa_quant_lightning_indexer(**indexer_kwargs) is selection
+
+    assert get_pair.call_count == 2
+    metadata_op.assert_called_once_with(**metadata_kwargs)
+    indexer_op.assert_called_once_with(**indexer_kwargs)
+
+
+@pytest.mark.parametrize("available", [False, True], ids=["incomplete", "complete"])
+def test_dsa_qli_pair_resolution_is_cached(tmp_path, monkeypatch, available):
+    manifest = tmp_path / "aarch64-linux" / "ascend_ops_install.info"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        "package_name=Ascend-cann-910b-ops\nversion=9.3.0.P253\ninnerversion=V100R001C13SPC001B200\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+    pair = (mock.Mock(), mock.Mock() if available else None)
+    get_pair = BaseDeviceAdaptor._get_dsa_cann_qli_ops
+    get_pair.cache_clear()
+    try:
+        with (
+            mock.patch("vllm_ascend.device.device_op._has_legacy_qli_symbols", return_value=False),
+            mock.patch.object(BaseDeviceAdaptor, "_load_cann_quant_lightning_indexer_ops", return_value=pair) as load,
+        ):
+            if available:
+                selected = get_pair()
+                assert get_pair() is selected
+                assert selected == pair
+            else:
+                with pytest.raises(RuntimeError, match="requires the CANN 9.3.0"):
+                    get_pair()
+            load.assert_called_once_with()
+    finally:
+        get_pair.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("cube_cores", "expected_size"),
+    [(36, 1024), (48, 2048)],
+)
+def test_dsa_qli_metadata_size_matches_the_official_provider(cube_cores, expected_size):
+    pair = (mock.Mock(), mock.Mock())
+    device = torch.device("npu:0")
+    properties = SimpleNamespace(cube_core_num=cube_cores, vector_core_num=2 * cube_cores)
+    with (
+        mock.patch.object(BaseDeviceAdaptor, "_get_dsa_cann_qli_ops", return_value=pair),
+        mock.patch.object(torch.npu, "get_device_properties", return_value=properties) as get_properties,
+    ):
+        assert DeviceOperator.get_dsa_qli_metadata_size(device) == expected_size
+
+    get_properties.assert_called_once_with(device)
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])

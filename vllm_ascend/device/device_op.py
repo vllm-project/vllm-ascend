@@ -15,15 +15,18 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import ctypes
 import os
-from functools import lru_cache
+from functools import cache, lru_cache
 from importlib import import_module
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
@@ -47,6 +50,49 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+DSA_QLI_METADATA_ALIGNMENT = 1024
+_DSA_QLI_METADATA_ITEMS_PER_CORE = 8
+
+
+def _has_legacy_qli_symbols() -> bool:
+    """Check whether a legacy OPP can override either public CANN symbol."""
+    custom_opp = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
+    library_path = os.environ.get("LD_LIBRARY_PATH", "")
+    libraries = [Path(path) / "op_api/lib/libcust_opapi.so" for path in custom_opp.split(os.pathsep) if path]
+    libraries.extend(Path(path) / "libcust_opapi.so" for path in library_path.split(os.pathsep) if path)
+    opp = os.environ.get("ASCEND_OPP_PATH")
+    if opp:
+        vendors = Path(opp) / "vendors"
+        try:
+            lines = (vendors / "config.ini").read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = ()
+        except (OSError, UnicodeError):
+            return True
+        priority = next((line.partition("=")[2] for line in lines if line.startswith("load_priority=")), "")
+        libraries.extend(
+            vendors / name.strip() / "op_api/lib/libcust_opapi.so" for name in priority.split(",") if name.strip()
+        )
+    symbols = (
+        "aclnnQuantLightningIndexerV2",
+        "aclnnQuantLightningIndexerV2GetWorkspaceSize",
+        "aclnnQuantLightningIndexerV2Metadata",
+        "aclnnQuantLightningIndexerV2MetadataGetWorkspaceSize",
+    )
+    for path in (*dict.fromkeys(libraries), "libcust_opapi.so"):
+        try:
+            if isinstance(path, Path):
+                path.stat()
+            library = ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if isinstance(path, Path):
+                return True
+            continue
+        if any(hasattr(library, symbol) for symbol in symbols):
+            return True
+    return False
 
 
 if HAS_TRITON:
@@ -56,7 +102,58 @@ else:
 
 
 class BaseDeviceAdaptor:
-    native_dcp_indexer = False
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_quant_lightning_indexer_ops():
+        ops = import_module("cann_ops_transformer.ops")
+        return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+    @classmethod
+    @cache
+    def _get_dsa_cann_qli_ops(cls):
+        """Load the official Metadata and TopK operators as a pair."""
+        package_error = "QLI requires the CANN 9.3.0 cann_ops_transformer Metadata and TopK operators"
+        ascend_home = os.environ.get("ASCEND_HOME_PATH")
+        if not ascend_home:
+            raise RuntimeError(package_error)
+        manifest = Path(ascend_home) / "aarch64-linux/ascend_ops_install.info"
+        try:
+            lines = manifest.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(package_error) from error
+        version = next((line.partition("=")[2] for line in lines if line.startswith("version=")), "")
+        release, patch_marker, patch = version.partition(".P")
+        if release != "9.3.0" or (patch_marker and not patch.isdecimal()):
+            raise RuntimeError(package_error)
+        if _has_legacy_qli_symbols():
+            raise RuntimeError("An older custom OPP overrides the official CANN QLI symbols. Rebuild the custom OPP.")
+        try:
+            metadata, indexer = cls._load_cann_quant_lightning_indexer_ops()
+        except (AttributeError, ImportError, OSError, RuntimeError) as error:
+            raise RuntimeError(package_error) from error
+        if not callable(metadata) or not callable(indexer):
+            raise RuntimeError(package_error)
+        return metadata, indexer
+
+    @classmethod
+    def get_dsa_qli_metadata_size(cls, device: torch.device) -> int:
+        if device.type != "npu":
+            return DSA_QLI_METADATA_ALIGNMENT
+        cls._get_dsa_cann_qli_ops()
+        properties = torch.npu.get_device_properties(device)
+        # The CANN V2 plan reserves eight int32 entries for each Cube or Vector core.
+        cores = properties.cube_core_num + properties.vector_core_num
+        return round_up(_DSA_QLI_METADATA_ITEMS_PER_CORE * cores, DSA_QLI_METADATA_ALIGNMENT)
+
+    @classmethod
+    def dsa_quant_lightning_indexer_metadata(cls, **kwargs):
+        metadata, _ = cls._get_dsa_cann_qli_ops()
+        return metadata(**kwargs)
+
+    @classmethod
+    def dsa_quant_lightning_indexer(cls, **kwargs):
+        _, indexer = cls._get_dsa_cann_qli_ops()
+        return indexer(**kwargs)
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -82,26 +179,19 @@ class BaseDeviceAdaptor:
         if not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
             raise NotImplementedError("Owner-local INT8 QLI metadata requires the A3 native QLI kernel")
         assert global_seq_lens is not None
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-            num_heads_q,
-            1,
-            head_dim,
-            topk,
-            2,
-            cu_seqlens_q=query_start_loc,
-            seqused_k=seq_lens,
-            batch_size=seq_lens.shape[0],
-            max_seqlen_q=-1,
-            max_seqlen_k=-1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=1,
-            enable_dcp=1,
-            causal_seqlens_kv_global=global_seq_lens.to(torch.int32),
+        from vllm_ascend.attention.context_parallel.kimi_qli import build_dcp_metadata
+
+        return build_dcp_metadata(
+            query_start_loc,
+            seq_lens,
+            num_heads_q=num_heads_q,
+            head_dim=head_dim,
+            topk=topk,
+            quant_mode=2,
+            global_seq_lens=global_seq_lens,
             cp_world=cp_world,
             cp_rank=cp_rank,
-            cp_kv_cache_interleave_size=cp_interleave,
+            cp_interleave=cp_interleave,
         )
 
     @staticmethod
@@ -121,39 +211,34 @@ class BaseDeviceAdaptor:
         cp_interleave: int,
         qli_metadata: torch.Tensor,
         topk: int = 2048,
-        initialize_outputs: bool = True,
+        visible_lengths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return raw A3 candidates for packing with per-row local visible lengths."""
+        """Use official INT8 DCP QLI and mask uninitialized captured rows."""
         if (
             not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
             or q_li.dtype != torch.int8
             or kv_cache.dtype != torch.int8
         ):
             raise NotImplementedError("DCP QLI requires A3 INT8 query and key caches")
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        from vllm_ascend.attention.context_parallel.kimi_qli import select_dcp_candidates
+
+        return select_dcp_candidates(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float16).contiguous(),
             quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float16).contiguous(),
             kv_scale_cache.squeeze(2),
-            topk,
-            2,
-            cu_seqlens_q=query_start_loc,
-            seqused_k=seq_lens,
-            block_table=block_table,
+            block_table,
+            query_start_loc,
+            seq_lens,
+            quant_mode=2,
+            global_seq_lens=global_seq_lens,
             metadata=qli_metadata,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=1,
-            output_idx_offset=None,
-            enable_dcp=True,
             cp_world=cp_world,
             cp_rank=cp_rank,
-            cp_kv_cache_interleave_size=cp_interleave,
-            causal_seqlens_kv_global=global_seq_lens,
-            return_value=1,
-            initialize_outputs=initialize_outputs,
+            cp_interleave=cp_interleave,
+            topk=topk,
+            visible_lengths=visible_lengths,
         )
 
     @staticmethod
@@ -168,28 +253,25 @@ class BaseDeviceAdaptor:
         quant_scale_query: torch.Tensor,
         local_visible_lengths: torch.Tensor,
         *,
-        qli_metadata: torch.Tensor,
+        qli_metadata: torch.Tensor | None,
         topk: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select native INT8 candidates from each query's causal local prefix."""
-        if (
-            not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            or q_li.dtype != torch.int8
-            or kv_cache.dtype != torch.int8
-        ):
-            raise NotImplementedError("Owner-local INT8 QLI candidates require A3 INT8 query and key caches")
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates(
+        if q_li.dtype != torch.int8 or kv_cache.dtype != torch.int8:
+            raise NotImplementedError("Owner-local INT8 QLI candidates require INT8 query and key caches")
+        from vllm_ascend.attention.context_parallel.kimi_qli import select_local_prefix_candidates
+
+        return select_local_prefix_candidates(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float16).contiguous(),
             quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float16).contiguous(),
             kv_scale_cache.squeeze(2),
-            query_start_loc,
-            seq_lens,
             block_table,
-            local_visible_lengths.to(torch.int32).reshape(-1, 1).contiguous(),
-            qli_metadata,
-            topk,
+            query_start_loc,
+            local_visible_lengths,
+            quant_mode=2,
+            topk=topk,
         )
 
     @staticmethod
@@ -862,9 +944,7 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def get_dsa_indexer_quant_mode() -> int:
-        """Non-A5: q/k are int8 with fp16 scales, so lightning indexer runs
-        in INT8 quant mode (QUANT_MODE_INT8 = 2 in
-        csrc/attention/quant_lightning_indexer_v2)."""
+        """Use the CANN INT8 QLI mode for INT8 Q/K with FP16 scales."""
         return 2
 
     @staticmethod
@@ -1168,8 +1248,6 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
-    native_dcp_indexer = True
-
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         # indexer imports DeviceOperator; defer the reverse import until runtime.
@@ -1216,12 +1294,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_cache=var.view(var.shape[0], 1, 1, width),
         )
         return True
-
-    @staticmethod
-    @lru_cache(maxsize=1)
-    def _load_cann_quant_lightning_indexer_ops():
-        ops = import_module("cann_ops_transformer.ops")
-        return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
@@ -1654,9 +1726,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def get_dsa_indexer_quant_mode() -> int:
-        """A5: q/k are fp8_e4m3fn with fp32 scales, so lightning indexer runs
-        in FP8 quant mode (QUANT_MODE_FP8 = 1 in
-        csrc/attention/quant_lightning_indexer_v2)."""
+        """Use the CANN FP8 QLI mode for E4M3FN Q/K with FP32 scales."""
         return 1
 
     @staticmethod
@@ -1760,94 +1830,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return [8, 16, 128]
 
     @staticmethod
-    def build_indexer_local_metadata(
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
-        *,
-        num_heads_q: int,
-        head_dim: int,
-        topk: int,
-        global_seq_lens: torch.Tensor | None = None,
-        cp_world: int = 1,
-        cp_rank: int = 0,
-        cp_interleave: int = 1,
-    ) -> torch.Tensor:
-        dcp_args = {}
-        if global_seq_lens is not None:
-            dcp_args = dict(
-                enable_dcp=True,
-                cp_world=cp_world,
-                cp_rank=cp_rank,
-                cp_kv_cache_interleave_size=cp_interleave,
-                causal_seqlens_kv_global=global_seq_lens,
-            )
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-            num_heads_q,
-            1,
-            head_dim,
-            topk,
-            1,
-            cu_seqlens_q=query_start_loc,
-            seqused_k=seq_lens,
-            batch_size=seq_lens.shape[0],
-            max_seqlen_q=-1,
-            max_seqlen_k=-1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3 if dcp_args else 0,
-            cmp_ratio=1,
-            **dcp_args,
-        )
-
-    @staticmethod
-    def indexer_select_dcp_candidates(
-        q_li: torch.Tensor,
-        weights: torch.Tensor,
-        kv_cache: torch.Tensor,
-        kv_scale_cache: torch.Tensor,
-        block_table: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        seq_lens: torch.Tensor,
-        quant_scale_query: torch.Tensor,
-        *,
-        global_seq_lens: torch.Tensor,
-        cp_world: int,
-        cp_rank: int,
-        cp_interleave: int,
-        qli_metadata: torch.Tensor,
-        topk: int = 2048,
-        initialize_outputs: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
-            q_li.contiguous(),
-            kv_cache,
-            weights.to(torch.float32).contiguous(),
-            quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
-            kv_scale_cache.squeeze(2),
-            topk,
-            1,
-            cu_seqlens_q=query_start_loc,
-            seqused_k=seq_lens,
-            block_table=block_table,
-            metadata=qli_metadata,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=1,
-            return_value=1,
-            output_idx_offset=None,
-            enable_dcp=True,
-            cp_world=cp_world,
-            cp_rank=cp_rank,
-            cp_kv_cache_interleave_size=cp_interleave,
-            causal_seqlens_kv_global=global_seq_lens,
-            # Keep A5's existing output initialization until its write coverage
-            # is independently established.
-            initialize_outputs=True,
-        )
-
-    @staticmethod
     def indexer_select_local_candidates(
         q_li: torch.Tensor,
         weights: torch.Tensor,
@@ -1859,7 +1841,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         quant_scale_query: torch.Tensor,
         local_visible_lengths: torch.Tensor,
         *,
-        qli_metadata: torch.Tensor,
+        qli_metadata: torch.Tensor | None,
         topk: int = 2048,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select from the causal local prefix before distributed Top-K.
@@ -1870,18 +1852,19 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         Top-K. Scores are the existing QLI BF16 comparator values transported
         losslessly as FP32. Empty prefixes return (-1, -inf), fixed shape K.
         """
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates(
+        from vllm_ascend.attention.context_parallel.kimi_qli import select_local_prefix_candidates
+
+        return select_local_prefix_candidates(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float32).contiguous(),
             quant_scale_query.reshape(q_li.shape[:-1]).to(torch.float32).contiguous(),
             kv_scale_cache.squeeze(2),
-            query_start_loc,
-            seq_lens,
             block_table,
-            local_visible_lengths.to(torch.int32).reshape(-1, 1).contiguous(),
-            qli_metadata,
-            topk,
+            query_start_loc,
+            local_visible_lengths,
+            quant_mode=1,
+            topk=topk,
         )
 
     @staticmethod

@@ -26,6 +26,7 @@ from vllm.v1.attention.backend import AttentionCGSupport
 
 from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPImpl,
+    AscendDSAPCPIndexerMetadataBuilder,
     AscendDSAPCPMetadata,
     AscendDSAPCPMetadataBuilder,
 )
@@ -35,6 +36,7 @@ from vllm_ascend.attention.dsa_v1 import (
     SAS_METADATA_BUFFER_SIZE,
     AscendDSABackend,
     AscendDSAImpl,
+    AscendDSAIndexerMetadataBuilder,
     AscendDSALayerMetadata,
     AscendDSAMetadata,
     AscendDSAMetadataBuilder,
@@ -560,9 +562,8 @@ def test_qli_lengths_refresh_for_each_builder_when_metadata_is_reused():
     generated_metadata = torch.arange(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
 
     with patch.object(
-        torch.ops._C_ascend,
-        "npu_quant_lightning_indexer_v2_metadata",
-        create=True,
+        DeviceOperator,
+        "dsa_quant_lightning_indexer_metadata",
         return_value=generated_metadata,
     ) as metadata_op:
         for lengths in ([1965, 130], [1968, 133]):
@@ -578,10 +579,48 @@ def test_qli_lengths_refresh_for_each_builder_when_metadata_is_reused():
                 )
                 torch.testing.assert_close(builder.qli_seqused_k[:2], seq_lens // 4)
                 torch.testing.assert_close(builder.qli_cmp_residual_k[:2], seq_lens % 4)
+                assert metadata is builder.qli_metadata_buffer
                 torch.testing.assert_close(metadata, generated_metadata)
         assert metadata_op.call_count == 2
 
     assert addresses == [(b.qli_seqused_k.data_ptr(), b.qli_cmp_residual_k.data_ptr()) for b in builders]
+
+
+@pytest.mark.parametrize(
+    "builder_cls", [AscendDSAIndexerMetadataBuilder, AscendDSAPCPIndexerMetadataBuilder], ids=["ordinary", "pcp"]
+)
+def test_qli_metadata_uses_provider_size_in_the_fixed_buffer(builder_cls):
+    vllm_config = _make_vllm_config()
+    vllm_config.parallel_config.prefill_context_parallel_size = 2
+    vllm_config.parallel_config.pcp_shard_decode_requests = False
+    device = torch.device("cpu")
+    generated_metadata = torch.arange(2 * QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
+    pcp_group = SimpleNamespace(rank_in_group=0)
+    with (
+        patch("vllm_ascend.attention.context_parallel.dsa_cp.get_pcp_group", return_value=pcp_group),
+        patch.object(torch.npu, "get_device_properties", return_value=properties),
+        patch.object(DeviceOperator, "get_dsa_qli_metadata_size", return_value=generated_metadata.numel()),
+        patch.object(
+            DeviceOperator, "dsa_quant_lightning_indexer_metadata", return_value=generated_metadata
+        ) as metadata_op,
+    ):
+        builder = builder_cls(_make_kv_cache_spec(4), ["model.layers.0.self_attn.attn"], vllm_config, device)
+        buffer = builder.qli_metadata_buffer
+        query_start_loc = torch.tensor([0, 1, 3], dtype=torch.int32)
+        seq_lens = torch.tensor([8, 17], dtype=torch.int32)
+        output = builder._build_qli_metadata({}, query_start_loc, seq_lens, max_seqlen_q=7, max_seqlen_kv=321)
+
+    assert output is buffer
+    assert output is not generated_metadata
+    torch.testing.assert_close(output, generated_metadata)
+    metadata_op.assert_called_once()
+    kwargs = metadata_op.call_args.kwargs
+    assert kwargs["cu_seqlens_q"] is query_start_loc
+    assert kwargs["max_seqlen_q"] == 7
+    assert kwargs["max_seqlen_k"] == 321 // 4
+    torch.testing.assert_close(kwargs["seqused_k"], seq_lens // 4)
+    torch.testing.assert_close(kwargs["cmp_residual_k"], seq_lens % 4)
 
 
 def test_build_compressor_metadata_out_uses_fixed_outputs():

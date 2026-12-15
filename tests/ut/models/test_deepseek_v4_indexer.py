@@ -22,6 +22,7 @@ from vllm_ascend.models.deepseek_v4.indexer import (
     rotate_activation,
 )
 from vllm_ascend.utils import super_kernel_scope
+from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
 
 def _make_indexer(topk_indices_buffer: torch.Tensor | None) -> DeepseekV4Indexer:
@@ -446,11 +447,11 @@ class TestIndexerOps:
                 side_effect=lambda value: value,
             ),
             patch.object(
-                torch.ops._C_ascend,
-                "npu_quant_lightning_indexer_v2",
-                create=True,
+                DeviceOperator,
+                "dsa_quant_lightning_indexer",
                 return_value=(topk_indices, None),
             ) as qli,
+            patch("vllm_ascend.models.deepseek_v4.indexer.wait_for_device_metadata") as wait_for_metadata,
         ):
             actual = indexer_ops.quantize_update_cache_and_select_topk(
                 query,
@@ -472,9 +473,13 @@ class TestIndexerOps:
             full_cache,
             slot_mapping,
         )
+        wait_for_metadata.assert_called_once_with(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
+        qli.assert_called_once()
         qli_kwargs = qli.call_args.kwargs
         assert qli_kwargs["query"] is quantized_query
         assert qli_kwargs["key"] is key_cache
+        assert qli_kwargs["weights"] is weights
+        assert qli_kwargs["query_dequant_scale"] is query_scale
         assert qli_kwargs["key_dequant_scale"] is scale_cache
         assert qli_kwargs["cu_seqlens_q"] is metadata.qli_cu_seqlens_q
         assert qli_kwargs["seqused_k"] is metadata.qli_seqused_k
@@ -487,6 +492,7 @@ class TestIndexerOps:
         assert qli_kwargs["layout_k"] == "PA_BBND"
         assert qli_kwargs["mask_mode"] == 3
         assert qli_kwargs["cmp_ratio"] == 4
+        assert qli_kwargs["return_value"] == 0
 
 
 def _make_vllm_config_for_k_dtype(indexer_kv_dtype: str) -> SimpleNamespace:

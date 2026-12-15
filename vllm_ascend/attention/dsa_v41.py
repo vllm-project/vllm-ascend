@@ -11,6 +11,7 @@ moving cache or scheduler knowledge back into the model.
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -51,6 +52,10 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.cann_indexer import (
+    load_quant_lightning_indexer,
+    load_quant_sparse_lightning_indexer,
+)
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -245,6 +250,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
+    qli_candidate_metadata: torch.Tensor | None = None
+    qsli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -1066,6 +1073,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
+        self._qli_candidate_metadata: torch.Tensor | None = None
+        self._qsli_metadata: torch.Tensor | None = None
+        if build_query_metadata and not self._uses_a5_packed_cache and self._cache_kind == "index_k":
+            self._qli_candidate_metadata = torch.zeros_like(self._qli_metadata)
+            self._qsli_metadata = torch.zeros_like(self._qli_metadata)
         if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
@@ -1960,25 +1972,24 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         index_topk = int(get_config_value(text_config, "index_topk"))
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
+            candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
+            ratios = get_config_value(text_config, "compress_ratios")
+            emits_candidates = (
+                ratios is not None
+                and 0 <= candidate_source < len(ratios)
+                and int(ratios[candidate_source]) == req.compress_ratio
+            )
+            candidate_blocks = int(get_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
+            candidate_block_size = (
+                int(get_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
+            )
+            build_qli_metadata: Callable[[], None]
 
             if self._uses_a5_packed_cache:
-                candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
-                ratios = get_config_value(text_config, "compress_ratios")
-                emits_candidates = (
-                    ratios is not None
-                    and 0 <= candidate_source < len(ratios)
-                    and int(ratios[candidate_source]) == req.compress_ratio
-                )
-                candidate_blocks = (
-                    int(get_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
-                )
-                candidate_block_size = (
-                    int(get_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
-                )
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
 
-                def build_qli_metadata() -> None:
+                def build_packed_qli_metadata() -> None:
                     if req.num_actual_tokens == 0 and not metadata_in_graph:
                         self._qli_metadata.zero_()
                         return
@@ -2002,10 +2013,13 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         candidate_block_size=candidate_block_size,
                     )
                     self._qli_metadata.copy_(value)
+
+                build_qli_metadata = build_packed_qli_metadata
             else:
 
-                def build_qli_metadata() -> None:
-                    value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                def build_cann_metadata(load_ops, buffer: torch.Tensor, **candidate_args) -> None:
+                    metadata_op, _ = load_ops()
+                    value = metadata_op(
                         int(get_config_value(text_config, "index_n_heads")),
                         1,
                         int(get_config_value(text_config, "index_head_dim")),
@@ -2021,8 +2035,59 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         layout_k="PA_BBND",
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
+                        **candidate_args,
                     )
-                    self._qli_metadata.copy_(value)
+                    buffer.copy_(value)
+
+                build_qli_metadata = partial(
+                    build_cann_metadata,
+                    load_quant_lightning_indexer,
+                    self._qli_metadata,
+                    candidate_topk_blocks=-1,
+                    candidate_block_size=-1,
+                )
+                if emits_candidates:
+                    # Layers sharing a compression ratio can still use different
+                    # candidate modes, so their plans must use different buffers.
+                    assert self._qli_candidate_metadata is not None
+                    req.qli_candidate_metadata = self._publish_task(
+                        self.common_v41_batch_metadata,
+                        f"qli-candidate:c{req.compress_ratio}",
+                        self._qli_candidate_metadata,
+                        DeviceMetadataStage.INDEXER,
+                        partial(
+                            build_cann_metadata,
+                            load_quant_lightning_indexer,
+                            self._qli_candidate_metadata,
+                            candidate_topk_blocks=candidate_blocks,
+                            candidate_block_size=candidate_block_size,
+                        ),
+                    )
+                index_sources = get_config_value(text_config, "index_source_layer_ids", ())
+                if (
+                    req.max_cache_seq_len > 0
+                    and ratios is not None
+                    and candidate_source >= 0
+                    and any(
+                        candidate_source < layer < len(ratios) and int(ratios[layer]) == req.compress_ratio
+                        for layer in index_sources
+                    )
+                ):
+                    assert self._qsli_metadata is not None
+                    # A2/A3 QSLI metadata depends on the consumer's sequence
+                    # geometry. Per-row candidate bounds travel in the index table.
+                    req.qsli_metadata = self._publish_task(
+                        self.common_v41_batch_metadata,
+                        f"qsli:c{req.compress_ratio}",
+                        self._qsli_metadata,
+                        DeviceMetadataStage.INDEXER,
+                        partial(
+                            build_cann_metadata,
+                            load_quant_sparse_lightning_indexer,
+                            self._qsli_metadata,
+                            candidate_block_size=int(get_config_value(text_config, "candidate_block_size")),
+                        ),
+                    )
 
             req.qli_metadata = self._publish_task(
                 self.common_v41_batch_metadata,

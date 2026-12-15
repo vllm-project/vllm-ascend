@@ -23,6 +23,11 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.cann_indexer import (
+    load_quant_lightning_indexer,
+    load_quant_sparse_lightning_indexer,
+    pad_cann_qsli_candidates,
+)
 from vllm_ascend.ops.triton.fold_indexer_cache import INDEX_KEY_BYTES, INDEX_SCALE_BYTES
 from vllm_ascend.ops.triton.paged_mqa_rows import build_mqa_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
@@ -342,46 +347,42 @@ class DeepseekV41Indexer(nn.Module):
             mask_mode=3,
             cmp_ratio=self.compress_ratio,
         )
-        # Sequence metadata may be staged on another stream. Candidate lengths
-        # are produced by the source in this forward and must be consumed on the
-        # current stream, including during ACL graph capture/replay.
-        op_metadata = source_metadata.qli_metadata
-        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
-        mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
-        candidate_block_length = candidate_lengths if uses_candidate_filter else None
+        args = (quantized_query, key, weights, query_scale, key_scale, topk, 2)
         if uses_candidate_filter:
-            if candidate_block_length is None:
-                raise ValueError("A3 QSLI consumer requires source candidate lengths")
-            op_metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
-                quantized_query.shape[1],
-                key.shape[2],
-                quantized_query.shape[2],
-                topk,
-                2,
-                candidate_block_length=candidate_block_length,
-                batch_size=seqused_k.numel(),
-                max_seqlen_k=source_metadata.max_cache_seq_len,
+            op_metadata = source_metadata.qsli_metadata
+            if candidates is None or op_metadata is None:
+                raise ValueError("A2/A3 QSLI consumer requires candidate indices and QSLI metadata")
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+            _, compute = load_quant_sparse_lightning_indexer()
+            selected, _ = compute(
+                *args,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                candidate_block_indices=candidates,
+                candidate_block_size=candidate_block_size,
                 **common,
             )
-        selected, _, candidate_out, candidate_len = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
-            quantized_query,
-            key,
-            weights,
-            query_scale,
-            key_scale,
-            topk,
-            2,
-            block_table=source_metadata.block_table,
-            metadata=op_metadata,
-            candidate_topk_index=candidates if uses_candidate_filter else None,
-            candidate_block_length=candidate_block_length,
-            candidate_mode=mode,
-            candidate_topk_blocks=candidate_topk_blocks,
-            candidate_block_size=candidate_block_size,
-            **common,
-        )
-        if is_candidate_source and candidate_lengths is not None:
-            candidate_lengths.copy_(candidate_len)
+            candidate_out = candidates
+        else:
+            op_metadata = (
+                source_metadata.qli_candidate_metadata if is_candidate_source else source_metadata.qli_metadata
+            )
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+            _, compute = load_quant_lightning_indexer()
+            selected, _, candidate_out, candidate_len = compute(
+                *args,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                candidate_topk_blocks=candidate_topk_blocks if is_candidate_source else -1,
+                candidate_block_size=candidate_block_size if is_candidate_source else -1,
+                **common,
+            )
+            if is_candidate_source:
+                # B076 A2/A3 QSLI reads every slot. Normalize the producer's
+                # output once so every local or PP consumer sees the same table.
+                candidate_out = pad_cann_qsli_candidates(candidate_out, candidate_len)
+                if candidate_lengths is not None:
+                    candidate_lengths.copy_(candidate_len)
         selected = prepare_indexer_indices(
             selected.squeeze(1),
             positions,

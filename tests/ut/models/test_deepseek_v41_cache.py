@@ -1082,11 +1082,13 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
 
     smla = Mock(side_effect=native_metadata)
     qli = Mock(side_effect=native_metadata)
+    qsli = Mock(side_effect=native_metadata)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", qli, raising=False)
+    monkeypatch.setattr(dsa_v41, "load_quant_lightning_indexer", lambda: (qli, None))
+    monkeypatch.setattr(dsa_v41, "load_quant_sparse_lightning_indexer", lambda: (qsli, None))
     for group_builders in builders:
         for builder in group_builders:
-            # Only native operator dispatch is mocked; all coordinates use CPU torch.
+            # Only operator dispatch is mocked; all coordinates use CPU torch.
             builder._supports_device_ops = builder._cache_kind != "compressor_state"
             builder._device_metadata_enabled = deferred
 
@@ -1153,7 +1155,7 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
             task.run()
         if deferred:
             assert [task.stage for task in tasks].count(DeviceMetadataStage.ATTENTION) == 3
-            assert [task.stage for task in tasks].count(DeviceMetadataStage.INDEXER) == 2
+            assert [task.stage for task in tasks].count(DeviceMetadataStage.INDEXER) == 4
             assert [task.stage for task in tasks].count(DeviceMetadataStage.COMPRESSOR) == 1
         else:
             assert not tasks
@@ -1167,7 +1169,20 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
         assert rope.call_count == iteration + 1
         assert compressed_slots.call_count == iteration + 1
         assert smla.call_count == 3 * (iteration + 1)
-        assert qli.call_count == 2 * (iteration + 1)
+        assert qli.call_count == 3 * (iteration + 1)
+        assert qsli.call_count == iteration + 1
+        assert qsli.call_args.kwargs["candidate_block_size"] == 8
+        assert "candidate_block_length" not in qsli.call_args.kwargs
+        assert sum(call.kwargs["candidate_topk_blocks"] > 0 for call in qli.call_args_list[-3:]) == 1
+        candidate_metadata = [metadata for metadata in all_metadata if metadata.qli_candidate_metadata is not None]
+        assert candidate_metadata
+        for metadata in candidate_metadata:
+            assert metadata.compress_ratio == 1
+            assert metadata.qli_candidate_metadata.data_ptr() != metadata.qli_metadata.data_ptr()
+            assert metadata.qli_candidate_metadata is candidate_metadata[0].qli_candidate_metadata
+            assert metadata.qsli_metadata is candidate_metadata[0].qsli_metadata
+            assert metadata.qsli_metadata is not None
+            assert metadata.qsli_metadata.data_ptr() != metadata.qli_candidate_metadata.data_ptr()
         for metadata in all_metadata:
             assert metadata.seq_lens.tolist() == [*lengths, 0]
             assert metadata.seq_lens is all_metadata[0].seq_lens
@@ -1196,6 +1211,7 @@ def test_batch_metadata_reuses_work_and_keeps_group_slots_separate(runtime, monk
                 metadata.cache_seq_lens.data_ptr(),
                 metadata.slot_mapping.data_ptr(),
                 None if metadata.smla_metadata is None else metadata.smla_metadata.data_ptr(),
+                None if metadata.qli_candidate_metadata is None else metadata.qli_candidate_metadata.data_ptr(),
             )
             for metadata in all_metadata
         )

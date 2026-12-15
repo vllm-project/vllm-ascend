@@ -104,14 +104,7 @@ class TestDSAMetadataBuilders(TestCase):
                 dtype=torch.int32,
             )
         )
-        self.qli_op = stack.enter_context(
-            patch.object(
-                torch.ops._C_ascend,
-                "npu_quant_lightning_indexer_v2_metadata",
-                create=True,
-                return_value=torch.ones(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32),
-            )
-        )
+        self.qli_op = Mock(return_value=torch.ones(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32))
         plan = SimpleNamespace(
             layout_kv="PA_BSND",
             get_dsa_sparse_attn_metadata_op=lambda: self.sas_op,
@@ -140,6 +133,7 @@ class TestDSAMetadataBuilders(TestCase):
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
                     get_dsa_indexer_quant_mode=lambda: 0,
+                    dsa_quant_lightning_indexer_metadata=self.qli_op,
                 ),
             )
         )
