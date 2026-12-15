@@ -1,6 +1,6 @@
 test_name: "GLM-5.3-W8A8C8-A3-PD-135k"
 model: "Eco-Tech/GLM-5.3-w8a8c8"
-num_nodes: 3
+num_nodes: 4
 npu_per_node: 16
 dp_load_balancing: external
 
@@ -8,10 +8,9 @@ routing:
   type: "disaggregated_prefill"
   groups:
     prefiller: [ 0, 1 ]
-    decoder: [ 2 ]
+    decoder: [ 2, 3 ]
 
 config:
-  # ---- Prefill node 0: PP group master（TP1 x PCP16 = 16 卡）----
   - node_index: 0
     port_start: 7100
     dp_rpc_port: 12321
@@ -19,7 +18,7 @@ config:
     dp_size_local: 1
     dp_rank_start: 0
     tp_size: 1
-    cp_size: 16
+    pcp_size: 16
     pp_size: 2
     nnodes: 2
     node_rank: 0
@@ -28,7 +27,6 @@ config:
     is_headless: false
     dp_address: "${NODE_0_IP}"
 
-  # ---- Prefill node 1: PP group worker（headless）----
   - node_index: 1
     port_start: 7100
     dp_rpc_port: 12321
@@ -36,7 +34,7 @@ config:
     dp_size_local: 1
     dp_rank_start: 0
     tp_size: 1
-    cp_size: 16
+    pcp_size: 16
     pp_size: 2
     nnodes: 2
     node_rank: 1
@@ -45,13 +43,21 @@ config:
     is_headless: true
     dp_address: "${NODE_0_IP}"
 
-  # ---- Decode node 2: 单机 DP16 x TP2（16 rank，每 rank 2 卡）----
   - node_index: 2
     port_start: 7100
     dp_rpc_port: 12321
     dp_size: 16
     dp_size_local: 16
     dp_rank_start: 0
+    tp_size: 2
+    dp_address: "${NODE_2_IP}"
+
+  - node_index: 3
+    port_start: 7100
+    dp_rpc_port: 12321
+    dp_size: 16
+    dp_size_local: 16
+    dp_rank_start: 16
     tp_size: 2
     dp_address: "${NODE_2_IP}"
 
@@ -70,6 +76,7 @@ env_common: &env_common
   VLLM_SERVER_DEV_MODE: "1"
   VLLM_KV_CACHE_LAYOUT: "HND"
   VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+  VLLM_USE_MODELSCOPE: "true"
 
 env_prefill: &env_prefill
   <<: *env_common
@@ -83,9 +90,6 @@ env_decode: &env_decode
   MC_TRANSFER_TIMEOUT: "120"
 
 templates:
-  # ==========================================
-  # Prefill node 0（PP master，非 headless）
-  # ==========================================
   - node_index: 0
     envs:
       <<: *env_prefill
@@ -99,7 +103,7 @@ templates:
       - "--tensor-parallel-size"
       - "${TP_SIZE}"
       - "--prefill-context-parallel-size"
-      - "${CP_SIZE}"
+      - "${PCP_SIZE}"
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--distributed-executor-backend"
@@ -137,8 +141,6 @@ templates:
       - "int8"
       - "--attention_config.indexer_kv_dtype"
       - "int8"
-      - "--profiler-config"
-      - '{"profiler": "torch", "torch_profiler_dir": "/home/zxy/prof_dir", "torch_profiler_with_stack": false}'
       - "--max-num-batched-tokens"
       - "16384"
       - "--gpu-memory-utilization"
@@ -149,15 +151,12 @@ templates:
       - "--eplb-config"
       - '{"num_redundant_experts": 16, "window_size": 200, "step_interval": 200, "use_async": true, "policy": "stair"}'
       - "--additional-config"
-      - '{"enable_fused_mc2": 3, "enable_flashcomm1": true, "enable_shared_expert_dp": true, "eplb_config": {"load_collection_phase": "prefill"}}'   # [S-1] mc2=3（官方 P 侧为 1）
+      - '{"enable_fused_mc2": 3, "enable_flashcomm1": true, "enable_shared_expert_dp": true, "eplb_config": {"load_collection_phase": "prefill"}}'
       - "--speculative-config"
       - '{"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": true}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "engine_id": "0", "kv_connector_extra_config": {"use_ascend_direct": true, "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 1, "pp_layer_partition": "41,37"}, "decode": {"dp_size": 16, "tp_size": 2}}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true}}'
 
-  # ==========================================
-  # Prefill node 1（PP worker，headless）
-  # ==========================================
   - node_index: 1
     envs:
       <<: *env_prefill
@@ -171,7 +170,7 @@ templates:
       - "--tensor-parallel-size"
       - "${TP_SIZE}"
       - "--prefill-context-parallel-size"
-      - "${CP_SIZE}"
+      - "${PCP_SIZE}"
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--distributed-executor-backend"
@@ -210,8 +209,6 @@ templates:
       - "int8"
       - "--attention_config.indexer_kv_dtype"
       - "int8"
-      - "--profiler-config"
-      - '{"profiler": "torch", "torch_profiler_dir": "/home/zxy/prof_dir", "torch_profiler_with_stack": false}'
       - "--max-num-batched-tokens"
       - "16384"
       - "--gpu-memory-utilization"
@@ -224,11 +221,8 @@ templates:
       - "--speculative-config"
       - '{"num_speculative_tokens": 1, "method": "mtp", "enforce_eager": true}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "engine_id": "0", "kv_connector_extra_config": {"use_ascend_direct": true, "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 1, "pp_layer_partition": "41,37"}, "decode": {"dp_size": 16, "tp_size": 2}}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": "30000", "kv_connector_extra_config": {"use_ascend_direct": true}}'
 
-  # ==========================================
-  # Decode node 2（单机 DP16 x TP2，16 个 per-rank 进程）
-  # ==========================================
   - node_index: 2
     envs:
       <<: *env_decode
@@ -277,14 +271,67 @@ templates:
       - "0.92"
       - "--compilation-config"
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-      - "--profiler-config"
-      - '{"profiler": "torch", "torch_profiler_dir": "/home/zxy/prof_dir", "torch_profiler_with_stack": false}'
       - "--additional-config"
       - '{"recompute_scheduler_enable": true, "enable_fused_mc2": 3, "enable_shared_expert_dp": true}'
       - "--speculative-config"
       - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": true}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "engine_id": "1", "kv_connector_extra_config": {"use_ascend_direct": true, "prefill": {"dp_size": 1, "pp_size": 2, "tp_size": 1, "pp_layer_partition": "41,37"}, "decode": {"dp_size": 16, "tp_size": 2}}}'
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true}}'
+
+  - node_index: 3
+    envs:
+      <<: *env_decode
+    server_cmd_template:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "$SERVER_PORT"
+      - "--data-parallel-size"
+      - "${DP_SIZE}"
+      - "--data-parallel-rank"
+      - "${DP_RANK}"
+      - "--data-parallel-address"
+      - "${DP_ADDRESS}"
+      - "--data-parallel-rpc-port"
+      - "${DP_RPC_PORT}"
+      - "--tensor-parallel-size"
+      - "${TP_SIZE}"
+      - "--enable-expert-parallel"
+      - "--enable-chunked-prefill"
+      - "--no-enable-prefix-caching"
+      - "--async-scheduling"
+      - "--seed"
+      - "1024"
+      - "--max-model-len"
+      - "135000"
+      - "--trust-remote-code"
+      - "--max-num-seqs"
+      - "48"
+      - "--quantization"
+      - "ascend"
+      - "--safetensors-load-strategy"
+      - "prefetch"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "glm47"
+      - "--reasoning-parser"
+      - "glm47"
+      - "--kv-cache-dtype"
+      - "int8"
+      - "--attention_config.indexer_kv_dtype"
+      - "int8"
+      - "--max-num-batched-tokens"
+      - "288"
+      - "--gpu-memory-utilization"
+      - "0.92"
+      - "--compilation-config"
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - "--additional-config"
+      - '{"recompute_scheduler_enable": true, "enable_fused_mc2": 3, "enable_shared_expert_dp": true}'
+      - "--speculative-config"
+      - '{"num_speculative_tokens": 5, "method": "mtp", "enforce_eager": true}'
+      - "--kv-transfer-config"
+      - '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": "30200", "kv_connector_extra_config": {"use_ascend_direct": true}}'
 
 benchmarks:
   perf_128k_warmup:
