@@ -431,3 +431,35 @@ def test_copy_scheduler_reserves_distinct_tail_pages(monkeypatch, start, end, ta
             m.block_pool.get_new_blocks.assert_called_once_with(1)
     if not abort:
         assert groups[0].req_to_blocks["r"][col] is not groups[1].req_to_blocks["r"][col]
+
+
+@pytest.mark.parametrize("size, remaining, expected", [(3, 1, [768, 768]), (4, 2, [0, 768]), (4, 3, [768, 768])])
+def test_cached_admission_defers_at_most_one_non_spec_turn(monkeypatch, size, remaining, expected):
+    from types import SimpleNamespace as NS
+
+    from vllm_ascend.core.copy_scheduler import AscendCopyScheduler, AsyncScheduler
+
+    scheduler = object.__new__(AscendCopyScheduler)
+    scheduler.kv_cache_manager = NS(coordinator=NS(single_type_managers=[]))
+    scheduler.num_spec_tokens = 0
+    scheduler.connector = None
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_partial_cache_hit = True
+    scheduler.waiting = [object()]
+    cached = NS(num_computed_tokens=0, num_prompt_tokens=1792, num_tokens=1792)
+    decode = NS(num_computed_tokens=1792, num_prompt_tokens=1792, max_tokens=remaining, num_output_tokens=0)
+    seen = []
+
+    def run_step(self):
+        split = self._mamba_block_aligned_split
+        assert split(cached, 768, 1024) == 768
+        assert split(decode, 1) == 1
+        assert split(cached, 768, 1024, 128) == 768
+        seen.append(split(cached, 768, 1024))
+        return NS(num_scheduled_tokens={str(i): (768 if i == 0 else 1) for i in range(size)})
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", run_step)
+    monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", lambda self, req, count, *args: count)
+    for _ in range(3):
+        scheduler.schedule()
+    assert seen == [768, *expected]
