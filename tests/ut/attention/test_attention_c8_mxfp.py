@@ -14,7 +14,7 @@ from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connecto
 
 
 class TestC8ParallelConfig(TestBase):
-    def test_replicated_draft_skips_only_pcp_while_tag_is_active(self):
+    def test_pcp_supported_and_dcp_rejected_for_target_and_replicated_draft(self):
         from vllm.compilation.backends import set_model_tag
 
         with patch("vllm_ascend.attention.utils.get_current_vllm_config") as config:
@@ -26,11 +26,13 @@ class TestC8ParallelConfig(TestBase):
                         parallel.decode_context_parallel_size = 1
                         self.assertIsNotNone(select())
                         parallel.decode_context_parallel_size = 2
-                        with self.assertRaisesRegex(NotImplementedError, "PCP/DCP"):
+                        with self.assertRaisesRegex(NotImplementedError, "DCP"):
                             select()
 
                     parallel.decode_context_parallel_size = 1
-                    with self.assertRaisesRegex(NotImplementedError, "PCP/DCP"):
+                    self.assertIsNotNone(select())
+                    parallel.decode_context_parallel_size = 2
+                    with self.assertRaisesRegex(NotImplementedError, "DCP"):
                         select()
 
 
@@ -41,7 +43,7 @@ class TestC8TransferConnector(TestBase):
         impl.kv_sharing_target_layer_name = None
         layer = SimpleNamespace(layer_name="model.layers.0.attn", v_cache_scale_float_reciprocal=torch.ones(1))
         tensor = torch.ones(1, 1, 64)
-        metadata = SimpleNamespace(num_actual_tokens=1)
+        metadata = SimpleNamespace(num_actual_tokens=1, pcp_partitioned=False, slot_mapping=torch.tensor([0]))
         output = torch.zeros(1)
         calls: list[tuple[str, ...]] = []
 
@@ -78,7 +80,7 @@ class TestC8TransferConnector(TestBase):
             patch("vllm_ascend.attention.attention_c8_mxfp.scatter_mxfp_k_scale_cache") as scatter_scale,
             patch.dict("sys.modules", {"cann_ops_transformer.ops": ops}),
         ):
-            impl.reshape_and_cache(token, token, scale, cache, metadata)
+            impl.reshape_and_cache(token, token, scale, cache, metadata, metadata.slot_mapping)
             impl._run_qfa(
                 token,
                 scale,
@@ -102,6 +104,41 @@ class TestC8TransferConnector(TestBase):
         # QFA receives E8M0 reinterpretations of the original scale storage.
         self.assertEqual(key_scale.data_ptr(), ks.data_ptr())
         self.assertEqual(value_scale.data_ptr(), vs.data_ptr())
+
+    def test_pcp_gathers_kv_before_mxfp8_quantization(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        impl.kv_sharing_target_layer_name = None
+        impl.is_pcp_decode_sharded = True
+        self.assertTrue(AscendC8MXFPAttentionBackend.supports_pcp())
+        layer = SimpleNamespace(layer_name="attn", v_cache_scale_float_reciprocal=torch.ones(1))
+        x = torch.arange(4.0).view(4, 1, 1)
+        metadata = SimpleNamespace(
+            pcp_partitioned=True,
+            pcp_local_num_input_tokens=3,
+            num_actual_tokens=2,
+            num_decode_tokens=1,
+            slot_mapping=torch.tensor([1, 2, -1, 3, 4, -1]),
+        )
+        with (
+            patch("vllm.v1.attention.ops.pcp.get_pcp_group") as group,
+            patch("vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector"),
+            patch("torch_npu.npu_dynamic_mx_quant", side_effect=lambda t, **kw: (t, t + 1), create=True),
+            patch("torch_npu.npu_quantize", side_effect=lambda t, *a, **kw: t, create=True),
+            patch.object(impl, "reshape_and_cache") as write,
+            patch.object(impl, "_forward_mxfp8_attention") as attention,
+        ):
+            group.return_value.world_size = 2
+            group.return_value.all_gather.side_effect = lambda t, dim: torch.cat((t, t + 10))
+            impl.forward(layer, x, x, x + 20, (x,) * 4, metadata, output=x)
+
+        key, value, scale, _, _, slots = write.call_args.args
+        expected = torch.tensor([0.0, 1.0, 2.0, 10.0, 11.0, 12.0])
+        torch.testing.assert_close(key.flatten(), expected)
+        torch.testing.assert_close(value.flatten(), expected + 20)
+        torch.testing.assert_close(scale.flatten(), expected + 1)
+        torch.testing.assert_close(slots, metadata.slot_mapping)
+        torch.testing.assert_close(attention.call_args.args[0], x[:2])
 
     def test_memcache_connector_is_separate_from_mooncake(self):
         memcache = {

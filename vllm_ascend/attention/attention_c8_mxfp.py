@@ -36,6 +36,7 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
+from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
@@ -44,10 +45,10 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
+from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
-    is_pcp_enabled,
     notify_kv_cache_written,
     wait_for_kv_layer_from_connector,
 )
@@ -411,16 +412,20 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
             runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
         )
 
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
-        if is_pcp_enabled() or is_dcp_enabled():
-            raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
+        if is_dcp_enabled():
+            raise NotImplementedError("C8_MXFP attention does not support DCP yet.")
         return AscendC8MXFPAttentionBackendImpl
 
     @staticmethod
     def get_builder_cls() -> type["AscendC8MXFPMetadataBuilder"]:
-        if is_pcp_enabled() or is_dcp_enabled():
-            raise NotImplementedError("C8_MXFP attention does not support PCP/DCP yet.")
+        if is_dcp_enabled():
+            raise NotImplementedError("C8_MXFP attention does not support DCP yet.")
         return AscendC8MXFPMetadataBuilder
 
     @staticmethod
@@ -842,9 +847,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         key_scale: torch.Tensor,
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
+        slot_mapping: torch.Tensor,
     ) -> None:
-        num_actual_tokens = quant_key.shape[0]
-        slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
         key_cache, key_scale_cache, value_cache, _ = kv_cache
         # 5-D PA_NZ packet-packed views: (kernel_blocks, N, D//32, Bs, 32).
         block_size = key_cache.shape[3]
@@ -920,24 +924,37 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # their (dummy) K/V would corrupt the shared slots, so only the
         # owner layer quantizes and scatters K/V.
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+            if attn_metadata.pcp_partitioned:
+                local_tokens = attn_metadata.pcp_local_num_input_tokens
+                assert local_tokens is not None
+                (key, value), slot_mapping = _gather_prefill_cache_inputs(
+                    (key[:local_tokens], value[:local_tokens]),
+                    attn_metadata.slot_mapping,
+                    get_pcp_num_replicated_tokens(attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded),
+                )
+            else:
+                n = attn_metadata.num_actual_tokens
+                key, value = key[:n], value[:n]
+                slot_mapping = attn_metadata.slot_mapping[:n]
+
             key_mxfp8, key_scale = torch_npu.npu_dynamic_mx_quant(
-                key[: attn_metadata.num_actual_tokens],
+                key,
                 dst_type=torch.float8_e4m3fn,
             )
 
             original_value_shape = value.shape
             value = value.view(original_value_shape[0], -1)
             value_mxfp8 = torch_npu.npu_quantize(
-                value[: attn_metadata.num_actual_tokens],
+                value,
                 layer.v_cache_scale_float_reciprocal,
                 None,
                 torch.float8_e4m3fn,
                 -1,
                 False,
             )
-            value_mxfp8 = value_mxfp8.view((attn_metadata.num_actual_tokens, *original_value_shape[1:]))
+            value_mxfp8 = value_mxfp8.view(original_value_shape)
 
-            self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata)
+            self.reshape_and_cache(key_mxfp8, value_mxfp8, key_scale, kv_cache, attn_metadata, slot_mapping)
 
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.
