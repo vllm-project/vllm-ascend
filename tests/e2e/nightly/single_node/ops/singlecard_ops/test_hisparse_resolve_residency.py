@@ -696,6 +696,7 @@ def test_arch22_repeated_selection(delta):
         logical[3, -3] += delta
     table = torch.arange(hot // 128, **kw).view(1, -1)
     source = torch.arange(1, 2049, **kw).view(1, -1)
+    resident = torch.zeros_like(source)
     requests = torch.zeros(4, **kw)
     states = torch.zeros(1, **kw)
     valid = torch.tensor([4], **kw)
@@ -716,7 +717,7 @@ def test_arch22_repeated_selection(delta):
             requests,
             states,
             source,
-            torch.zeros_like(source),
+            resident,
             valid,
             tags,
             lru,
@@ -843,3 +844,22 @@ def test_arch22_repeated_selection(delta):
         logical[3, -1] = 2048 * 128 - 1
         graph.replay()
         check(actual, 2048 * 128 - 1)
+
+        # A resident page after an empty block must survive suffix trimming.
+        source[:, 16:] = 0
+        for col in (24, 2047):
+            resident.zero_()
+            resident[0, col] = 79
+            logical[3, -1] = col * 128
+            graph.replay()
+            expected = run(2 * topk)
+            assert not expected[3][:, 0].any()
+            assert expected[1][3, -1].item() == 79 * 128
+            torch.testing.assert_close(actual, expected)
+
+        # Int32-aligned slices need not support paired 64-bit reads.
+        resident.zero_()
+        source = torch.zeros(2049, **kw)[1:].view(1, -1)
+        source[:, :16] = pages[:, :16]
+        logical.copy_(original)
+        check(run(4 * topk), topk - 1)

@@ -661,18 +661,37 @@ public:
             end-first != 4 || topk != 2048) return false;
         const int64_t src = int64_t(request) * d.geometry[9];
         const int64_t dst = int64_t(state) * d.geometry[13];
+        // Exclude all-zero suffix blocks only when zero means unmapped in both tables.
+        const uint64_t hostRow = d.pointers[3] + src * sizeof(int32_t);
+        const uint64_t deviceRow = d.pointers[4] + dst * sizeof(int32_t);
+        if (cols >= 256 && d.geometry[15] == 0 && ((hostRow | deviceRow) & 7) == 0 && cols % 16 == 0) {
+            // Avoid scanning the suffix when the first page already requires fallback.
+            if (Read<int32_t>(deviceRow) > 0) return false;
+            while (cols >= 16) {
+                uint64_t occupied = 0;
+#pragma unroll
+                for (int32_t i = 0; i < 8; ++i) {
+                    const int32_t pair = cols / 2 - 8 + i;
+                    occupied |= Read<uint64_t>(hostRow, pair) | Read<uint64_t>(deviceRow, pair);
+                }
+                if (occupied) break;
+                cols -= 16;
+            }
+            if (!cols) return false;
+        }
+        const int32_t limit = cols;
         const int32_t firstHost = Read<int32_t>(d.pointers[3], src);
         bool contiguous = true;
-        for (int32_t c = 0; c < capacity; ++c) {
+        for (int32_t c = 0; c < limit; ++c) {
             const int32_t h = Read<int32_t>(d.pointers[3], src + c);
             const int32_t dev = Read<int32_t>(d.pointers[4], dst + c);
             // Only trim a suffix with neither a host nor a resident mapping.
             if (dev >= 0 && dev != d.geometry[15]) return false;
             if (h <= 0) {
-                if (cols == capacity) cols = c;
+                if (cols == limit) cols = c;
                 continue;
             }
-            if (cols != capacity || int64_t(h)*128 + 127 >= int64_t(d.geometry[3]) ||
+            if (cols != limit || int64_t(h)*128 + 127 >= int64_t(d.geometry[3]) ||
                 int64_t(h)*128 + 127 > INT32_MAX) return false;
             order.SetValue(c, h*128);
             contiguous &= (h - firstHost == c);
