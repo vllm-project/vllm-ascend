@@ -29,12 +29,15 @@ Two details are specific to DeepGEMM-Ascend:
   per-call pack.
 
 The kernel is opt-in through ``VLLM_ASCEND_FP8_DEEP_GEMM=1`` so the default
-Ascend path is unchanged.
+Ascend path is unchanged. It requires a vLLM build containing the UE8M0
+weight-scale hook (vllm-project/vllm#73352); without it ``is_supported()``
+rejects the kernel. ``VLLM_BATCH_INVARIANT`` is also rejected by
+``can_implement`` because the DeepGEMM kernel does not provide batch-invariant
+results.
 """
 
 from __future__ import annotations
 
-import os
 from functools import cache
 from importlib import import_module
 
@@ -46,6 +49,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.platforms.interface import PlatformEnum
+
+import vllm_ascend.envs as envs
 
 logger = init_logger(__name__)
 
@@ -70,7 +75,25 @@ def _deep_gemm():
 
 
 def is_enabled() -> bool:
-    return os.environ.get(ENV_ENABLE, "0") == "1"
+    return bool(envs.VLLM_ASCEND_FP8_DEEP_GEMM)
+
+
+def _vllm_supports_ue8m0_scale() -> bool:
+    """Whether the installed vLLM has the UE8M0 weight-scale hook (vllm#73352)."""
+    try:
+        if getattr(_Fp8LinearKernel, "wants_ue8m0_weight_scale", None) is None:
+            return False
+        from vllm.model_executor.layers.quantization.online import fp8 as online_fp8
+
+        return hasattr(online_fp8, "_fp8_channel_scale_ue8m0")
+    except Exception:
+        return False
+
+
+def _batch_invariant_enabled() -> bool:
+    from vllm import envs as vllm_envs
+
+    return bool(vllm_envs.VLLM_BATCH_INVARIANT)
 
 
 def _ue8m0_scale(amax: torch.Tensor) -> torch.Tensor:
@@ -145,10 +168,14 @@ class AscendDeepGemmFp8LinearKernel(_Fp8LinearKernel):  # type: ignore[misc,vali
             return False, f"{ENV_ENABLE} is not set"
         if _deep_gemm() is None:
             return False, "deep_gemm module is not importable"
+        if not _vllm_supports_ue8m0_scale():
+            return False, "vLLM lacks the UE8M0 weight-scale hook (vllm#73352)"
         return True, None
 
     @classmethod
     def can_implement(cls, c):
+        if _batch_invariant_enabled():
+            return False, "VLLM_BATCH_INVARIANT is not supported"
         if c.out_dtype != torch.bfloat16:
             return False, "AscendDeepGemmFp8LinearKernel supports only bfloat16 output"
         if c.activation_quant_key.scale.group_shape != GroupShape(1, -1):

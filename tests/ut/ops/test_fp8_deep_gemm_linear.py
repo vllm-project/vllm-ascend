@@ -75,8 +75,14 @@ def _config(**over):
 # --------------------------------------------------------------------------
 
 
+@pytest.fixture
+def ue8m0_hook(monkeypatch):
+    """Pretend the installed vLLM carries the UE8M0 weight-scale hook (#73352)."""
+    monkeypatch.setattr(mod, "_vllm_supports_ue8m0_scale", lambda: True)
+
+
 @pytest.mark.parametrize(("enabled", "has_module", "expected"), [(False, True, False), (True, False, False), (True, True, True)])
-def test_register_is_opt_in(monkeypatch, deep_gemm, linear_table, enabled, has_module, expected):
+def test_register_is_opt_in(monkeypatch, deep_gemm, linear_table, ue8m0_hook, enabled, has_module, expected):
     monkeypatch.setenv(mod.ENV_ENABLE, "1" if enabled else "0")
     if not has_module:
         deep_gemm.pack.side_effect = ImportError("no deep_gemm")
@@ -95,6 +101,26 @@ def test_disabled_kernel_reports_why(monkeypatch, deep_gemm):
     ok, reason = mod.AscendDeepGemmFp8LinearKernel.is_supported()
 
     assert not ok and mod.ENV_ENABLE in reason
+
+
+def test_missing_ue8m0_contract_rejected(monkeypatch, deep_gemm):
+    monkeypatch.setenv(mod.ENV_ENABLE, "1")
+    monkeypatch.setattr(mod.current_platform, "_enum", PlatformEnum.OOT)
+    monkeypatch.setattr(mod, "_vllm_supports_ue8m0_scale", lambda: False)
+
+    ok, reason = mod.AscendDeepGemmFp8LinearKernel.is_supported()
+
+    assert not ok and "73352" in reason
+
+
+def test_supported_when_enabled_and_capable(monkeypatch, deep_gemm):
+    monkeypatch.setenv(mod.ENV_ENABLE, "1")
+    monkeypatch.setattr(mod.current_platform, "_enum", PlatformEnum.OOT)
+    monkeypatch.setattr(mod, "_vllm_supports_ue8m0_scale", lambda: True)
+
+    ok, reason = mod.AscendDeepGemmFp8LinearKernel.is_supported()
+
+    assert ok and reason is None
 
 
 def test_other_platform_is_rejected(monkeypatch, deep_gemm):
@@ -126,6 +152,14 @@ def test_can_implement(deep_gemm, over, expected):
     ok, _ = mod.AscendDeepGemmFp8LinearKernel.can_implement(_config(**over))
 
     assert ok is expected
+
+
+def test_batch_invariant_rejected(monkeypatch, deep_gemm):
+    monkeypatch.setattr(mod, "_batch_invariant_enabled", lambda: True)
+
+    ok, reason = mod.AscendDeepGemmFp8LinearKernel.can_implement(_config())
+
+    assert not ok and "VLLM_BATCH_INVARIANT" in reason
 
 
 # --------------------------------------------------------------------------
@@ -180,7 +214,7 @@ def _kernel(deep_gemm, names=("weight", "weight_scale", "input_scale", "input_sc
         return mod.AscendDeepGemmFp8LinearKernel(_config(), names)
 
 
-def test_weight_scale_is_packed_once_at_load(deep_gemm, vllm_config, monkeypatch):
+def test_weight_scale_is_packed_once_at_load(deep_gemm, vllm_config, ue8m0_hook, monkeypatch):
     monkeypatch.setenv(mod.ENV_ENABLE, "1")
     monkeypatch.setattr(mod.current_platform, "_enum", PlatformEnum.OOT)
 
@@ -199,7 +233,7 @@ def test_weight_scale_is_packed_once_at_load(deep_gemm, vllm_config, monkeypatch
     assert deep_gemm.pack.call_args.args[1:4] == (n, k, (1, 1, mod._GRAN_K))
 
 
-def test_weight_scale_is_not_repacked_in_apply(deep_gemm, vllm_config, monkeypatch):
+def test_weight_scale_is_not_repacked_in_apply(deep_gemm, vllm_config, ue8m0_hook, monkeypatch):
     monkeypatch.setenv(mod.ENV_ENABLE, "1")
     monkeypatch.setattr(mod.current_platform, "_enum", PlatformEnum.OOT)
 
@@ -220,27 +254,6 @@ def test_weight_scale_is_not_repacked_in_apply(deep_gemm, vllm_config, monkeypat
     assert out.shape == (2, n)
     op.assert_called_once()
     deep_gemm.pack.assert_not_called()
-
-
-def test_apply_passes_the_packed_scale_to_the_op(deep_gemm, vllm_config, monkeypatch):
-    monkeypatch.setenv(mod.ENV_ENABLE, "1")
-    monkeypatch.setattr(mod.current_platform, "_enum", PlatformEnum.OOT)
-
-    n, k = 64, 128
-    layer = SimpleNamespace(
-        weight=torch.zeros(n, k, dtype=torch.float8_e4m3fn),
-        weight_scale=torch.zeros(n, k // mod._GRAN_K, dtype=torch.int16),
-    )
-    op = Mock(return_value=torch.empty(2, n))
-    monkey = pytest.MonkeyPatch()
-    monkey.setattr(torch.ops.vllm_ascend, mod._OP_NAME, op, raising=False)
-    try:
-        _kernel(deep_gemm, ("weight", "weight_scale", "input_scale", "input_scale_ub")).apply_weights(
-            layer, torch.zeros(2, k, dtype=torch.bfloat16)
-        )
-    finally:
-        monkey.undo()
-
     x_arg, w_arg, s_arg, dtype_arg = op.call_args.args
     assert w_arg is layer.weight and s_arg is layer.weight_scale
     assert dtype_arg is torch.bfloat16

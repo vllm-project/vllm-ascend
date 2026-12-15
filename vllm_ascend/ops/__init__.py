@@ -15,12 +15,11 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import os
-
 import torch
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 
+import vllm_ascend.envs as envs
 import vllm_ascend.ops.fused_moe.fused_moe  # noqa
 import vllm_ascend.ops.layernorm  # noqa
 import vllm_ascend.ops.register_custom_ops  # noqa
@@ -67,7 +66,7 @@ def register_dummy_fusion_op() -> None:
 # Opt-in: a no-op unless VLLM_ASCEND_FP8_DEEP_GEMM=1. The kernel module needs
 # vLLM's linear-kernel registry, so keep an ImportError there from taking the
 # rest of this package down with it.
-if os.environ.get("VLLM_ASCEND_FP8_DEEP_GEMM", "0") == "1":
+if envs.VLLM_ASCEND_FP8_DEEP_GEMM:
     try:
         from vllm_ascend.ops.fp8_deep_gemm_linear import (  # noqa: E402
             register_fp8_deep_gemm_linear,
