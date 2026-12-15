@@ -706,11 +706,10 @@ def test_qsa_validates_auto_interleave_after_kv_grouping():
     _validate_target_dcp_config(config)
     _validate_initial_dcp_kv_interleave(config)
     assert parallel.cp_kv_cache_interleave_size == 1
-    spec = SimpleNamespace(block_size=126, prefix_cacheable=True)
-    group = SimpleNamespace(kv_cache_spec=spec) if vllm_version_is("0.34.0") else spec
+    group = SimpleNamespace(block_size=126, prefix_cacheable=True)
     with pytest.raises(ValueError, match="divisible by compression ratio"):
         adjust_dcp_kv_cache_interleave_size(config, [group])
-    spec.block_size = 128
+    group.block_size = 128
     adjust_dcp_kv_cache_interleave_size(config, [group])
     assert parallel.cp_kv_cache_interleave_size == 128
 
