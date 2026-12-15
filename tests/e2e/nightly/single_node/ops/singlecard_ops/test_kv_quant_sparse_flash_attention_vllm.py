@@ -967,6 +967,37 @@ def test_tnd_output_tail_zeroed():
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed FP4 KV requires Ascend 950.")
+@pytest.mark.parametrize("rows,rope_dim,slot_dtype", [(65, 0, torch.int32), (1025, 64, torch.int64)])
+@torch.inference_mode()
+def test_fp4_writer_partial_core_and_batch(rows, rope_dim, slot_dtype):
+    """Cross the 64-core and 16-rows-per-batch boundaries on 950DT."""
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    page_size = 128
+    pages = (rows + page_size - 1) // page_size
+    row_bytes = 288 + rope_dim
+    cache = torch.full((pages, page_size, 1, row_bytes), 0x5A, dtype=torch.uint8, device="npu")
+    slots = torch.arange(rows - 1, -1, -1, dtype=slot_dtype)
+    slots[1:3] = torch.tensor([-1, pages * page_size], dtype=slot_dtype)
+    valid = (slots >= 0) & (slots < pages * page_size)
+    signs = (1 - 2 * (torch.arange(rows) % 2)).view(-1, 1)
+    latent = (6 * signs).expand(rows, 512).to(torch.bfloat16).contiguous()
+    rope = signs.expand(rows, rope_dim).to(torch.bfloat16).contiguous()
+    torch.ops._C_ascend.npu_kv_fp4_352_quant_scatter_vllm(
+        cache, latent.npu(), rope.npu() if rope_dim else None, slots.npu()
+    )
+
+    # Each group has scale 1.0, so a pair of +6 or -6 is exactly 0x77 or 0xFF.
+    expected = torch.full((pages * page_size, row_bytes), 0x5A, dtype=torch.uint8)
+    dst = slots[valid].long()
+    expected[dst, :256] = torch.where(signs[valid] > 0, 0x77, 0xFF).to(torch.uint8)
+    expected[dst, 256:288] = 0x38
+    if rope_dim:
+        expected[dst, 288:] = rope[valid].to(torch.float8_e4m3fn).view(torch.uint8)
+    torch.testing.assert_close(cache.cpu().view_as(expected), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed FP4 KV requires Ascend 950.")
 @pytest.mark.parametrize("rope_dim", [0, 64])
 @torch.inference_mode()
 def test_fp4_writer_and_paged_attention(rope_dim):

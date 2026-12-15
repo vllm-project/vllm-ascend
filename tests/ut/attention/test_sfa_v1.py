@@ -223,6 +223,34 @@ class TestAscendSFADeviceOperator(TestBase):
         self.assertIsNone(mock_sfa.call_args.kwargs["key_rope"])
         self.assertTrue(mock_sfa.call_args.kwargs["return_softmax_lse"])
 
+    def test_fp4_uses_custom_qsfa_without_lse(self):
+        impl, _, _, indices, metadata, q_lens, kv_lens = self._make_common_inputs()
+        impl.is_kimi_k31 = False
+        impl.use_glm_int8_qsfa = False
+        impl.enable_sparse_sfa_fp4 = True
+        impl.sfa_qsfa_tile_size = 16
+        query = torch.zeros(3, 4, 512, dtype=torch.bfloat16)
+        for rope_dim in (0, 64):
+            impl.qk_rope_head_dim = rope_dim
+            rope = torch.zeros(3, 4, rope_dim, dtype=torch.bfloat16) if rope_dim else None
+            cache = torch.empty(1, 128, 1, 288 + rope_dim, dtype=torch.uint8)
+            custom = MagicMock(return_value=(query, None, None))
+            ops = SimpleNamespace(npu_kv_quant_sparse_flash_attention_vllm=custom)
+            with self.subTest(rope_dim=rope_dim), patch.object(torch.ops, "_C_ascend", ops):
+                result = DeviceOperator.execute_sparse_flash_attention_process(
+                    impl, query, rope, (cache,), indices, metadata, q_lens, kv_lens
+                )
+            self.assertIs(result, query)
+            custom.assert_called_once()
+            kwargs = custom.call_args.kwargs
+            self.assertIs(kwargs["key"], cache)
+            self.assertIs(kwargs["value"], cache)
+            self.assertEqual(kwargs["key_quant_mode"], 3)
+            self.assertEqual(kwargs["value_quant_mode"], 3)
+            self.assertEqual(kwargs["tile_size"], 16)
+            self.assertEqual(kwargs["rope_head_dim"], rope_dim)
+            self.assertFalse(kwargs["return_softmax_lse"])
+
     def test_execute_sparse_flash_attention_c8_returns_softmax_components(self):
         (
             impl,
