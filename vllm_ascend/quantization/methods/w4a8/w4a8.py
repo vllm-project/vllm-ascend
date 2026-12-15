@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_dp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import is_forward_context_available
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
@@ -143,13 +143,11 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         self.quant_method = vllm_config.quant_config.get_name()
         parallel_config = vllm_config.parallel_config
         self.tp_size = 1 if parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
-        # This layout shards every expert across the two DP ranks, which can
-        # align their routed rows and share the full-width activation scale.
-        self._has_dp_sharded_experts = (
-            not parallel_config.enable_expert_parallel
-            and parallel_config.tensor_parallel_size == 1
-            and parallel_config.data_parallel_size == 2
-            and parallel_config.prefill_context_parallel_size == 1
+        # With EP off, vLLM folds DP and PCP into the routed experts' TP dimension.
+        self._has_sharded_experts = not parallel_config.enable_expert_parallel and (
+            self.tp_size > 1
+            or parallel_config.data_parallel_size > 1
+            or parallel_config.prefill_context_parallel_size > 1
         )
         self.use_expert_weight_list = parallel_config.enable_eplb is True
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
@@ -530,7 +528,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def _uses_shared_activation_scale(self, activation: MoEActivation) -> bool:
         return (
-            self._has_dp_sharded_experts
+            self._has_sharded_experts
             and activation == MoEActivation.SILU
             and is_forward_context_available()
             and _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER
@@ -608,17 +606,20 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             return torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
 
         # The dispatcher maps each original token/expert assignment to its sorted row.
-        # Both DP ranks exchange maxima in the original assignment order.
+        # Exchange maxima in original assignment order across all expert shards.
         router_to_sorted = mlp_compute_input.expanded_row_idx
         assert router_to_sorted is not None
         router_to_sorted = router_to_sorted.reshape(-1).long()
         local_max = hidden_states.abs().amax(dim=-1)
         in_router_order = local_max.gather(0, router_to_sorted)
 
-        # DP2 produces two contiguous vectors. Avoid transposing to [rows, 2]
-        # and reducing the short dimension for every expert assignment.
-        left, right = get_dp_group().all_gather(in_router_order, dim=0).chunk(2)
-        full_max = torch.maximum(left, right)
+        # vLLM's EP group spans TP x DP x PCP within this pipeline stage even with EP off.
+        group = get_ep_group()
+        shard_maxima = group.all_gather(in_router_order, dim=0).view(group.world_size, -1)
+        if group.world_size == 2:
+            full_max = torch.maximum(shard_maxima[0], shard_maxima[1])
+        else:
+            full_max = shard_maxima.amax(dim=0)
         if full_max.numel() <= _MAX_SORTED_ROUTING_ROWS:
             # Invert the dispatch permutation on AI Core. FP32 represents every
             # index in this range exactly, while integer argsort can run on AI CPU.
