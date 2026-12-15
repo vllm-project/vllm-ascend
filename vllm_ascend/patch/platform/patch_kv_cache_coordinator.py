@@ -208,20 +208,19 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
         self.group_block_sizes = tuple(manager.block_size for manager in self.single_type_managers)
-        # hash_block_size: the block size used to compute block hashes.
-        # The actual block size usually equals hash_block_size, but in cases where
-        # different KV cache groups have different block sizes, the actual block size
-        # can be a multiple of hash_block_size.
         self.hash_block_size = hash_block_size
         if enable_caching:
-            # The GLM kpool tail spec uses block_size=index_kpool and opts
-            # out of prefix caching, so it is not bound by the MLA hash
-            # block size.
-            assert all(
-                self._get_effective_block_size(g.kv_cache_spec) % hash_block_size == 0
+            # A hash block may span multiple attention blocks, while a larger
+            # Mamba block may span multiple hash blocks.
+            effective_sizes = [
+                self._get_effective_block_size(g.kv_cache_spec)
                 for g in kv_cache_config.kv_cache_groups
                 if is_prefix_cacheable(g.kv_cache_spec)
-            ), "block_size must be divisible by hash_block_size"
+            ]
+            assert all(size % hash_block_size == 0 or hash_block_size % size == 0 for size in effective_sizes), (
+                f"hash_block_size={hash_block_size} must be aligned with every "
+                f"participating group's effective block size in either direction, effective={effective_sizes}"
+            )
         self.enable_partial_hash_hits = allow_partial_hash_hits and any(
             isinstance(g.kv_cache_spec, MambaSpec)
             and g.kv_cache_spec.mamba_cache_mode == "align"
