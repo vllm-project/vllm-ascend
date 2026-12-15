@@ -20,8 +20,8 @@ on CUDA or ROCm with its PyTorch reference:
   goes to ``AscendRotaryEmbedding``, which ``REGISTERED_ASCEND_OPS`` has
   already substituted. Both are handed fp32 and the result rounds once, as the
   upstream kernel does, and the Ascend attention backend writes the KV cache.
-* Attention output gate: the weightless RMSNorm with a sigmoid gate runs
-  through the Ascend ``rms_norm_gated`` kernel, as in GLM-5.3-Flash KDA.
+* Attention output gate: use the upstream output RMSNorm and sigmoid gate
+  as separate operations.
 * MoE: Muse Spark normalizes every expert's output before the weighted top-k
   sum. The Ascend combine fuses the weighting and the sum, so the norm runs at
   the end of the MLP stage instead, on the rows the combine is about to weigh.
@@ -88,18 +88,16 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 ROUTER_DTYPE = torch.float32
 ROUTER_SCORE_NORMALIZATION = "sigmoid"
 ROUTER_SCORE_DIVISION_EPS = 1e-15
-ATTENTION_OUTPUT_GATE_ACTIVATION = "sigmoid"
 
 
 class AscendMuseSpark1xAttention(MuseSparkAttention):
-    """Muse Spark attention with PyTorch QK-norm/RoPE and the Ascend gated norm."""
+    """Muse Spark attention with Ascend QK-norm and RoPE handling."""
 
     def _qk_norm_rope_kv_insert(
         self, qkv: torch.Tensor, positions: torch.Tensor
@@ -135,28 +133,6 @@ class AscendMuseSpark1xAttention(MuseSparkAttention):
             q, k = self.rotary_emb(positions, q.float(), k.float())
         return q.to(v.dtype), k.to(v.dtype), v, og
 
-    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        if not self.fuse_o_norm_gate:
-            # The unfused output norm and gate upstream are plain PyTorch.
-            return super().forward(positions, hidden_states)
-
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
-        assert og is not None
-        attn_output = self.attn(q, k, v)
-
-        # Same contract as upstream's FLA call: weightless RMSNorm over each
-        # head, then multiplied by sigmoid(og).
-        attn_output = rms_norm_gated(
-            attn_output.reshape(-1, self.num_heads, self.head_dim),
-            og.reshape(-1, self.num_heads, self.head_dim),
-            None,
-            None,
-            ATTENTION_OUTPUT_GATE_ACTIVATION,
-            eps=self.rms_norm_eps,
-        )
-        output, _ = self.o_proj(attn_output.reshape(-1, self.num_heads * self.head_dim))
-        return output
 
 
 # Upstream builds these modules inside its own constructors; the Ascend model
@@ -182,6 +158,8 @@ def adopt_ascend_modules(model: nn.Module) -> None:
             # The Ascend attention backend owns the KV cache write.
             module.fused_qk_norm_rope_kv_insert = False
             module.attn.kv_cache_update_bypass = False
+            # Use the upstream RMSNorm and sigmoid operations separately.
+            module.fuse_o_norm_gate = False
 
 
 _POST_EXPERT_NORM_MARKER = "_muse_spark_post_expert_norm"

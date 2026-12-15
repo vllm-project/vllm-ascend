@@ -532,6 +532,9 @@ def _attention(rotary_emb=None) -> muse_spark.AscendMuseSpark1xAttention:
     attention.kv_size = NUM_HEADS * HEAD_DIM
     attention.rms_norm_eps = EPS
     attention.use_o_gate = True
+    attention.use_o_norm = True
+    attention.defer_reduce = False
+    attention.o_norm = MuseSparkRMSNorm(HEAD_DIM, eps=EPS, has_weight=False)
     attention.fuse_o_norm_gate = True
     attention.use_attn_temperature_tuning = False
     attention.qk_norm = MuseSparkRMSNorm(HEAD_DIM, eps=EPS, has_weight=False)
@@ -603,33 +606,23 @@ def test_qk_norm_and_rope_run_in_fp32_and_round_once():
     assert og is not None and og.shape == (NUM_TOKENS, NUM_HEADS * HEAD_DIM)
 
 
-def _torch_rms_norm_gated(x, g, weight, bias, activation, eps):
-    x32 = x.float()
-    normed = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)
-    return (normed * torch.sigmoid(g.float())).to(x.dtype)
-
-
-def test_output_gate_uses_the_weightless_ascend_gated_norm():
+def test_output_gate_uses_upstream_norm_and_sigmoid():
     attention = _attention()
     attention.qkv_proj = lambda hidden: (hidden, None)
     attention.attn = lambda q, k, v: q
     attention.o_proj = lambda x: (x, None)
-    hidden = torch.randn(NUM_TOKENS, 4 * NUM_HEADS * HEAD_DIM)
-    calls = []
+    hidden = torch.randn(NUM_TOKENS, 4 * NUM_HEADS * HEAD_DIM, dtype=torch.bfloat16)
+    positions = torch.arange(NUM_TOKENS)
 
-    def recording_gated_norm(x, g, weight, bias, activation, eps):
-        calls.append((weight, bias, activation, g.is_contiguous()))
-        return _torch_rms_norm_gated(x, g, weight, bias, activation, eps)
+    assert attention.fuse_o_norm_gate is False
+    output = attention(positions, hidden)
 
-    with patch.object(muse_spark, "rms_norm_gated", side_effect=recording_gated_norm):
-        output = attention(torch.arange(NUM_TOKENS), hidden)
-
-    assert calls == [(None, None, "sigmoid", False)]
-    q, _, _, og = attention._qk_norm_rope_kv_insert(hidden, torch.arange(NUM_TOKENS))
-    assert og is not None
-    shape = (NUM_TOKENS, NUM_HEADS, HEAD_DIM)
-    expected = _torch_rms_norm_gated(q.reshape(shape), og.reshape(shape), None, None, "sigmoid", EPS)
-    torch.testing.assert_close(output, expected.reshape(NUM_TOKENS, -1))
+    q, _, _, og = attention._qk_norm_rope_kv_insert(hidden, positions)
+    assert og is not None and not og.is_contiguous()
+    rows = q.reshape(-1, HEAD_DIM).float()
+    normed = rows * torch.rsqrt(rows.square().mean(-1, keepdim=True) + EPS)
+    expected = normed.to(q.dtype).reshape_as(og) * og.sigmoid()
+    torch.testing.assert_close(output, expected)
 
 
 def _init_with_quantization(name: str | None):

@@ -37,7 +37,6 @@ PROMPT_LENGTH = 64
 OUTPUT_TOKENS = 8
 NUM_LOGPROBS = 5
 LOGPROB_ATOL = 1e-5
-GATE_ATOL = 2e-2
 
 LAYER_TYPES = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
 LAYER_ROPE_THETA = [10000.0, 10000.0, 10000.0, 0.0]
@@ -210,23 +209,3 @@ def test_muse_spark_decode_replays_under_graph_capture(tmp_path):
         baseline = _generate(runner)
         replay = _generate(runner)
     _assert_replay_matches(baseline, replay)
-
-
-def _torch_rms_norm_gated(x: torch.Tensor, gate: torch.Tensor, eps: float) -> torch.Tensor:
-    x32 = x.float()
-    normed = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)
-    return (normed * torch.sigmoid(gate.float())).to(x.dtype)
-
-
-def test_muse_spark_output_gate_kernel_matches_the_weightless_reference():
-    """Muse Spark's output norm has no learned weight; GLM's KDA norm does."""
-    from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
-
-    torch.manual_seed(0)
-    num_tokens, num_heads, head_dim, eps = 37, 8, 64, 1e-5
-    x = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device="npu")
-    gate = torch.randn(num_tokens, num_heads, head_dim, dtype=torch.bfloat16, device="npu")
-
-    output = rms_norm_gated(x, gate, None, None, "sigmoid", eps=eps)
-
-    torch.testing.assert_close(output, _torch_rms_norm_gated(x, gate, eps), atol=GATE_ATOL, rtol=GATE_ATOL)
