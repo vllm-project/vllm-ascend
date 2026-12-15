@@ -18,7 +18,6 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGra
 
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.worker.v2 import aclgraph_recapture as recapture_mod
-from vllm_ascend.worker.v2 import aclgraph_utils as aclgraph_utils_mod
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -259,10 +258,7 @@ def _build_harness(
     def _patches():
         with ExitStack() as stack:
             stack.enter_context(patch.object(recapture_mod.workspace, "_manager", ws_mgr))
-            stack.enter_context(patch.object(aclgraph_utils_mod, "gc", fake_gc))
-            stack.enter_context(patch.object(aclgraph_utils_mod, "ACLGraphWrapper", wrapper_cls))
-            stack.enter_context(patch.object(aclgraph_utils_mod, "BreakableACLGraphWrapper", breakable_cls))
-            stack.enter_context(patch.object(aclgraph_utils_mod, "current_platform", plat))
+            stack.enter_context(patch.object(recapture_mod, "gc", fake_gc))
             stack.enter_context(patch.object(recapture_mod, "torch", fake_torch))
             stack.enter_context(patch.object(recapture_mod, "ACLGraphWrapper", wrapper_cls))
             stack.enter_context(patch.object(recapture_mod, "BreakableACLGraphWrapper", breakable_cls))
