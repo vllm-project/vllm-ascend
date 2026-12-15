@@ -358,6 +358,9 @@ The xlite adapter registers architectures by their `config.json` `architectures`
 [Xlite model guide](https://atomgit.com/openeuler/GVirt/blob/master/xlite/doc/user_guide/models.md)
 for the supported model list.
 
+LI-C8 (`--attention_config.indexer_kv_dtype int8`) and SFA-C8
+(`--kv-cache-dtype int8`) can be enabled independently or together.
+
 ### Example
 
 Serving `Qwen3-30B-A3B` (`Qwen3MoeForCausalLM`, MHA + MoE) on 4 NPU cards with tensor parallelism of 4, and expert parallelism enabled. Full mode is shown; drop `"full_mode": true` for decode-only.
