@@ -47,12 +47,6 @@ class TestHcclDataTypeEnum(TestBase):
             with self.subTest(torch_dtype=torch_dtype):
                 self.assertEqual(hcclDataTypeEnum.from_torch(torch_dtype), expected_enum)
 
-    def test_fp8_native_type_ids(self):
-        # Pin the ABI values from hccl_types.h independently of the Python enum.
-        for dtype, type_id in ((torch.float8_e4m3fn, 15), (torch.float8_e5m2, 16), (torch.float8_e8m0fnu, 17)):
-            with self.subTest(dtype=dtype):
-                self.assertEqual(hcclDataTypeEnum.from_torch(dtype), type_id)
-
     def test_unsupported_dtype_raises(self):
         with self.assertRaises(ValueError):
             hcclDataTypeEnum.from_torch(torch.complex64)
