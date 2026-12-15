@@ -55,7 +55,7 @@ def test_direct_transfer_and_release(sdk, monkeypatch):
     for region in regions:
         addresses = [[region.address + 8, region.address + 64], [region.address + 256]]
         sizes, keys = [[8, 32], [64]], ["a", "b"]
-        sdk.batch_put_from_multi_buffers.return_value = [0, 0]
+        sdk.batch_put_from_multi_buffers.return_value = [40, 64]
         assert backend.put(keys, addresses, sizes, memory_location=region.memory_location) == [True, True]
         sdk.batch_put_from_multi_buffers.assert_called_with(keys, addresses, sizes, ANY)
         sdk.batch_get_into_multi_buffers.return_value = [40, 63]
@@ -65,6 +65,13 @@ def test_direct_transfer_and_release(sdk, monkeypatch):
     backend.close()
     assert sdk.unregister_buffer.call_args_list == [call(region.address) for region in reversed(regions)]
     sdk.close.assert_called_once()
+
+
+def test_direct_backend_preserves_store_qos(sdk, monkeypatch):
+    monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "{}")
+    backend = MooncakeMemFabricBackend(MagicMock(), extra_config={"qos_priority": 3})
+    assert json.loads(os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"])["store"]["comm_resource_config.qos"] == 3
+    backend.close()
 
 
 def test_rejects_device_only_layout_before_registration(sdk):
