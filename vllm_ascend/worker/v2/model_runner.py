@@ -32,7 +32,7 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.distributed.parallel_state import get_ep_group, get_pp_group
+from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
@@ -62,7 +62,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -957,24 +957,10 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        cfg = self.vllm_config
-        replay = getattr(self.model_state, "decoder_replay_state", None)
-        # Only the runner's batch metadata can be local. Keep replay lengths coordinated.
-        eager_megamoe = (
-            replay is not None
-            and not is_profile
-            and cfg.model_config.enforce_eager
-            and cfg.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-            and is_deepgemm_mega_moe_requested(cfg)
-            and cfg.parallel_config.enable_expert_parallel
-            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
-            and not getattr(getattr(cfg, "engram_config", None), "embedding_across_dp", False)
-        )
-        if eager_megamoe:
-            can_skip = should_skip_allreduce_across_dp_group(cfg, includes_draft_vote=True, eager_megamoe_batch=True)
-        else:
-            can_skip = should_skip_allreduce_across_dp_group(cfg, includes_draft_vote=True)
-        skip_dp_metadata_sync = can_skip and not requires_lmhead_dp_sync(cfg)
+        replay = None if is_profile else getattr(self.model_state, "decoder_replay_state", None)
+        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
+            self.vllm_config, includes_draft_vote=True, replay_batch=replay is not None
+        ) and not requires_lmhead_dp_sync(self.vllm_config)
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
@@ -985,7 +971,7 @@ class NPUModelRunner(GPUModelRunner):
             previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
             try:
                 if replay is not None:
-                    replay.local_batch_dp_only = eager_megamoe and skip_dp_metadata_sync
+                    replay.local_batch_dp_only = skip_dp_metadata_sync
                 if dummy_buffers is not None:
                     # Nested dummy forwards outside this path must not inherit a logical shape.
                     if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:

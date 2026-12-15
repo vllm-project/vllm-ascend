@@ -41,7 +41,7 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -1605,7 +1605,7 @@ def should_skip_allreduce_across_dp_group(
     is_draft_model: bool = False,
     *,
     includes_draft_vote: bool = False,
-    eager_megamoe_batch: bool = False,
+    replay_batch: bool = False,
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
@@ -1617,9 +1617,8 @@ def should_skip_allreduce_across_dp_group(
     subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
     MC2 capacity selection and decoder replay do not carry it.
 
-    MoE ranks normally need to be KV consumers. Only MRv2 batch metadata
-    can opt into the eager MegaMoE exception via ``eager_megamoe_batch``.
-    MC2 capacity and replay callers retain the default policy.
+    Only MRv2 sets ``replay_batch`` for non-profile batch metadata.
+    Replay lengths and MC2 capacity retain the KV consumer requirement.
     We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
     - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
@@ -1666,8 +1665,20 @@ def should_skip_allreduce_across_dp_group(
         return False
 
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
-    if not is_kv_consumer and not eager_megamoe_batch:
-        return False
+    if not is_kv_consumer:
+        from vllm.config import CUDAGraphMode
+        from vllm.distributed.parallel_state import get_ep_group
+
+        if not (
+            replay_batch
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            and is_deepgemm_mega_moe_requested(vllm_config)
+            and vllm_config.parallel_config.enable_expert_parallel
+            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
+            and not getattr(getattr(vllm_config, "engram_config", None), "embedding_across_dp", False)
+        ):
+            return False
 
     # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
     # Keep their graph and communication choices coordinated for every FT policy.

@@ -1,8 +1,0 @@
-pr: 26103
-entries:
-  - category: performance
-    text: >-
-      Eligible DeepSeek V4.1 MRv2 workers running eager DeepGEMM MegaMoE
-      automatically skip per-step DP batch metadata exchange while retaining
-      SWA replay synchronization. This applies to standalone workers and
-      KV producers without requiring a new configuration option.
