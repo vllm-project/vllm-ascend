@@ -15,6 +15,17 @@ Use the [operator documentation template](https://github.com/vllm-project/vllm-a
 for the placement rules and the operator inventory before adding or moving an
 operator document.
 
+## Guide to Writing TileLang Operator Docs
+
+New TileLang implementations belong under `vllm_ascend/ops/tilelang/`, with
+their operator documents under `vllm_ascend/ops/tilelang/docs/<operator>.md`.
+
+Use the [operator documentation template](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md)
+and check the [package layout and operator inventory](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/vllm_ascend/ops/tilelang/README.md)
+before adding or moving a module. See
+[Contributing TileLang operators](contributing_tilelang_operators.md) for full
+deliverables and quality requirements.
+
 ## Multi-row table headers
 
 Use the `pymdown_multimd_table` Markdown extension for grouped table headers
