@@ -1124,6 +1124,18 @@
 #    Future Plan:
 #       Remove this patch when NPU supports UVA natively.
 #
+#   2. `vllm.v1.worker.gpu.model_states.prompt_embeds.PromptEmbedsState._device_readable`
+#    Why:
+#       The prompt kernel dereferences raw embedding and mask pointers. A pinned
+#       host address can differ from its NPU address.
+#    How:
+#       Return a mapped NPU view when available, falling back to async H2D
+#       for each tensor that cannot be mapped.
+#    Related PR: https://github.com/vllm-project/vllm/pull/72685
+#    Future Plan:
+#       Remove this override when upstream uses platform-specific device views
+#       and supports an explicit copy if mapping fails.
+#
 # ** 30. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.dspark.utils.load_dspark_model`,

@@ -18,6 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -389,8 +390,31 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 hook(layer_name)
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
-        chosen_connector = self._requests_to_connector.get(request.request_id, -1)
+        req_id = request.request_id
+        assignments = {}
+        chosen_connector = -1
+        if not vllm_version_is("0.34.0") and self._range_load:
+            # Resolve only the adopted prefix. Observers need its full length
+            # but must not participate in async load completion.
+            if num_external_tokens > 0:
+                start = self._load_plans[req_id].assignments[0].load_range.start_token
+                plan = self._resolve_plan_for_prefix(request, start + num_external_tokens)
+                self._load_plans[req_id] = plan
+                if plan.is_async:
+                    self._async_load_connectors_to_send[req_id] = plan.connector_indices
+                assignments = {a.connector_index: a for a in plan.assignments}
+        else:
+            chosen_connector = self._requests_to_connector.get(req_id, -1)
+
         for i, connector in enumerate(self._connectors):
+            assignment = assignments.get(i)
+            if assignment is not None:
+                if assignment.use_range_api:
+                    connector.update_state_after_alloc_for_range(request, blocks, assignment.load_range)
+                else:
+                    connector.update_state_after_alloc(request, blocks, assignment.load_range.num_tokens)
+                continue
+
             # Every child connector observes the request's real blocks, which is
             # the upstream MultiConnector contract (vllm-project/vllm#46865).
             # The offloading scheduler needs them to notice the block IDs that
@@ -410,6 +434,19 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 num_external_tokens if needs_external_tokens else 0,
             )
 
+    def _record_exclusive_hit(self, request: "Request", index: int, start: int, tokens: int, load_async: bool) -> None:
+        # DSpark and preempted requests must use their designated provider.
+        if not vllm_version_is("0.34.0") and self._range_load:
+            self._load_plans[request.request_id] = self._single_load_plan(
+                request,
+                index,
+                start,
+                start + tokens,
+                tuple(i == index and load_async for i in range(len(self._connectors))),
+            )
+        else:
+            self._requests_to_connector[request.request_id] = index
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -424,7 +461,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 request, num_computed_tokens
             )
             if tokens is not None and tokens > 0:
-                self._requests_to_connector[request.request_id] = provider_index
+                self._record_exclusive_hit(request, provider_index, num_computed_tokens, tokens, load_async)
             return tokens, load_async
 
         # Recompute offload may contain an unhashed partial block that other
@@ -438,7 +475,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             if tokens is None:
                 return None, False
             if tokens > 0:
-                self._requests_to_connector[request.request_id] = i
+                self._record_exclusive_hit(request, i, num_computed_tokens, tokens, load_async)
                 return tokens, load_async
             break
 
@@ -480,6 +517,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
+        if not vllm_version_is("0.34.0"):
+            self._load_plans.pop(request.request_id, None)
+            self._async_load_connectors_to_send.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
 

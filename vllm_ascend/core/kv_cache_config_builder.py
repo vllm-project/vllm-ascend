@@ -254,13 +254,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
-            is_release = vllm_version_is("0.34.0")
             if hisparse_enabled or (
-                is_release and self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None
+                vllm_version_is("0.34.0")
+                and self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None
             ):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
-            if is_release:
+            if vllm_version_is("0.34.0"):
                 return get_ascend_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None
@@ -375,10 +375,10 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
                 )
                 groups[i] = replace(group, kv_cache_spec=resident_spec)
     else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
         for i, group in enumerate(groups):
-            if group.manager_cls is HiSparseResidentManager:
+            if group.manager_cls is HiSparseDeviceManager:
                 resident_specs = {
                     name: AscendStoreHiSparseResidentSpec(
                         **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
