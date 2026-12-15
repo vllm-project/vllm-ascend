@@ -124,9 +124,7 @@ def configure_paged_qsa(self, vllm_config):
     from vllm.config.compilation import CUDAGraphMode
 
     graph_decode = (
-        vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-        and single_replica_and_stage
-        and (speculative is None or vllm_config.scheduler_config.max_num_seqs <= 2)
+        vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY and single_replica_and_stage
     )
     if (
         vllm_config.cache_config.cache_dtype not in ("auto", "float16")
@@ -139,8 +137,7 @@ def configure_paged_qsa(self, vllm_config):
     ):
         raise ValueError(
             "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
-            "Use FULL_DECODE_ONLY without MTP, "
-            "or up to two requests with one MTP draft."
+            "Use FULL_DECODE_ONLY without MTP or with one MTP draft token."
         )
 
 
