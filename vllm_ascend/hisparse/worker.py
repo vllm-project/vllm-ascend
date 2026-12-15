@@ -73,7 +73,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     def _restore_pages(self, transfers):
         if transfers and self.async_restore:
             if self._restore_executor is None:
-                self._restore_events = deque()
+                self._restore_events: deque[tuple[_RestoreEvent, tuple[int, ...]]] = deque()
                 self._restore_stream = torch.npu.Stream()
                 # Only the descriptor/event queues are mutable during Core's
                 # restore. Keep them private to the submitter, sharing KV storage.
@@ -115,7 +115,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         if self._restore_executor is not None:
             self._restore_executor.shutdown()
             self._restore_stream.synchronize()
-            self._restore_worker = None
+            del self._restore_worker
             self._restore_executor = None
         super().shutdown()
 

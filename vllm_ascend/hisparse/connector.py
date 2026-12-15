@@ -49,6 +49,7 @@ class HiSparseConnector(CoreHiSparseConnector):
             metadata and (metadata.completed_transfer_counts or metadata.enqueued_transfer_counts)
         ):
             return
+        assert self.connector_scheduler is not None
         coordinator = self.connector_scheduler.coordinator
         pending = {p.page[0] for p in coordinator.pending_spills.values() if p.restore}
         received = connector_output.finished_recving or set()

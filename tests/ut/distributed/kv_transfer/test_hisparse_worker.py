@@ -301,7 +301,7 @@ def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
     connector._restoring = set()
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
     pull = Mock()
-    acks = []
+    acks: list[str] = []
     pull.update_connector_output.side_effect = lambda out: acks.extend(out.finished_recving or ())
     multi._connectors = [connector, pull] if source_first else [pull, connector]
     multi._async_restore_source = connector
@@ -388,7 +388,7 @@ def test_restore_event_waits_for_submission_and_device():
 
     from vllm_ascend.hisparse.worker import _RestoreEvent
 
-    future = Future()
+    future: Future[Mock] = Future()
     event = _RestoreEvent(future)
     assert not event.query()
     device_event = Mock()
@@ -396,7 +396,7 @@ def test_restore_event_waits_for_submission_and_device():
     future.set_result(device_event)
     assert not event.query()
     assert event.query()
-    failed = Future()
+    failed: Future[Mock] = Future()
     failed.set_exception(RuntimeError("restore failed"))
     with pytest.raises(RuntimeError, match="restore failed"):
         _RestoreEvent(failed).query()
