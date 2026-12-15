@@ -631,6 +631,7 @@ A: It is an environment variable consumed by the Mooncake **store** (`libmooncak
 **Q: When is it needed?**
 A: MR registration pressure scales with the number of pages, not bytes. A 25GB segment spans ~6.5M pages at 4KB versus ~12.8K pages at 2MB — a 512x reduction. Field reports on A2 (e.g. [issue #21406](https://github.com/vllm-project/vllm-ascend/issues/21406), 8-node 1P1D, 25GB segments) show that without huge pages, single-card 25GB registration is **unstable** — it may succeed or fail intermittently with `Failed to mount segment: INVALID_PARAMS` (underlying errors: `RaHdcTypicalMrReg ret(-13)` / `hrtRaRegGlobalMr` 128102 / `ret=-600`). With 2MB huge pages enabled, 25GB segments register reliably.
 **Q: How to enable it?**
+
 1. Reserve huge pages **on the host** (or from a privileged container): writing `/proc/sys/vm/nr_hugepages` requires host root; a non-privileged container fails with `Permission denied` (visible unless output is redirected):
    ```shell
    # Host: the reservation is PER HOST, and with the switch on the pages
@@ -660,6 +661,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
 
 3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
+
 #### Mooncake SSD Offload Parameter Tuning
 
 - Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` when `BUFFER_OVERFLOW` occurs, but do not exceed the `Available KV cache memory` value in vLLM Worker logs. Use byte literals only (e.g., `10737418240`); `10G`/`10GB` is not supported.
