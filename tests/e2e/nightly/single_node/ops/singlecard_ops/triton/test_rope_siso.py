@@ -29,12 +29,16 @@ def _check_siso_result(query, ref_cos, ref_sin, rotary_dim, is_neox_style, **kwa
     actual = rope_forward_triton_siso(actual_input, is_neox_style=is_neox_style, **kwargs)
     assert actual.data_ptr() == actual_input.data_ptr()
     actual_cpu = actual.cpu()
-    torch.testing.assert_close(actual_cpu, expected, atol=1e-3, rtol=1e-3)
+    if query.dtype == torch.float32:
+        torch.testing.assert_close(actual_cpu, expected, atol=2**-16, rtol=2**-10)
+        assert (actual_cpu - expected).abs().max() <= 0.01
+    else:
+        torch.testing.assert_close(actual_cpu, expected, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(actual_cpu[..., rotary_dim:], query[..., rotary_dim:], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("is_neox_style", [True, False])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("rotary_dim", [64, 96, 128])
 @pytest.mark.parametrize("dimension_arg", ["omitted", "sentinel", "explicit"])
 @pytest.mark.parametrize("input_mode", ["separate", "cache"])

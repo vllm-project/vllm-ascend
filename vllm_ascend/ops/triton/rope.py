@@ -687,8 +687,8 @@ def rope_forward_triton_siso(
     n_row = min(num_tokens, num_vectorcore)
 
     if cos_sin_cache is not None and positions is not None:
-        if positions.shape[0] != num_tokens:
-            raise ValueError("positions and qk must contain the same number of tokens")
+        if positions.ndim == 0 or positions.shape[0] != num_tokens or positions.numel() != num_tokens:
+            raise ValueError("positions must contain exactly one value per token")
         if cos_sin_cache.stride(-1) != 1:
             raise ValueError("cos_sin_cache must have unit column stride")
         cache_width = cos_sin_cache.shape[-1]

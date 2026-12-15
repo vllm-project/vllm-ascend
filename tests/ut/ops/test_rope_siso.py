@@ -127,6 +127,16 @@ class TestRopeSiso(unittest.TestCase):
             with self.subTest(case=case):
                 self.assert_dimension_rejected(64, rope_dim=64, **tables)
 
+    def test_one_position_per_token(self):
+        cache = torch.empty(8, 64, device="cpu")
+        positions = torch.tensor([[7, 6], [1, 5], [4, 3], [0, 2]], device="cpu")
+        for valid in (positions[:, 0], positions[:, :1]):
+            launch = self.launch(cos_sin_cache=cache, positions=valid)
+            self.assertEqual(launch.args[8].reshape(-1).tolist(), [7, 1, 4, 0])
+        for invalid in (positions, positions[:2], positions[0, 0]):
+            with self.subTest(shape=invalid.shape):
+                self.assert_dimension_rejected(64, cos_sin_cache=cache, positions=invalid)
+
     def test_incomplete_pairs_are_rejected(self):
         with self.assertRaises(ValueError):
             rope.rope_forward_triton_siso(self.qk, cos=self.qk, positions=self.positions)
