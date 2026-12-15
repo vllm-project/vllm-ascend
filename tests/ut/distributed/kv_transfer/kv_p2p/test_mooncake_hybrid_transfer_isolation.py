@@ -769,9 +769,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
 
     def test_concurrent_acquire_release_never_pins_or_duplicates_buffers(self):
         buffers = [MagicMock(name=f"buffer-{index}") for index in range(8)]
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], buffers
-        )
+        converter = self.ns["HeterogeneousKVCacheTransfer"](self.engine, {"layer.k_cache": self.cache}, [16], buffers)
         # ``torch.npu.Event()`` is a MagicMock here, so ``query()`` reports a
         # completed writeback and no thread has to wait on a device event.
         in_flight: set[int] = set()
@@ -1062,7 +1060,9 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         key.untyped_storage.return_value = storage
         scale = MagicMock(shape=(100, 1, 1), dtype="torch.float16")
         scale.element_size.return_value = 2
-        scale.stride.side_effect = lambda dim=None: (page_bytes // 2, 1, 1)[dim] if dim is not None else (page_bytes // 2, 1, 1)
+        scale.stride.side_effect = (
+            lambda dim=None: (page_bytes // 2, 1, 1)[dim] if dim is not None else (page_bytes // 2, 1, 1)
+        )
         scale.storage_offset.return_value = 64
         scale.data_ptr.return_value = 500000 + 128
         scale.untyped_storage.return_value = storage

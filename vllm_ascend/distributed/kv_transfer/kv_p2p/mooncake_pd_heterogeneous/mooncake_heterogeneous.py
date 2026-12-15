@@ -488,8 +488,7 @@ class HeterogeneousKVCacheTransfer:
                                 # rows.  Any other layout would make the alias
                                 # below read unrelated memory, so fail instead.
                                 if (
-                                    key_cache.untyped_storage().data_ptr()
-                                    != scale_cache.untyped_storage().data_ptr()
+                                    key_cache.untyped_storage().data_ptr() != scale_cache.untyped_storage().data_ptr()
                                     or scale_cache.data_ptr() - key_cache.data_ptr()
                                     != math.prod(key_cache.shape[1:]) * key_cache.element_size()
                                     or key_cache.stride(0) * key_cache.element_size()
