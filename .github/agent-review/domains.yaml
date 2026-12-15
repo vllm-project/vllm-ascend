@@ -72,6 +72,16 @@ domains:
       - "tests/ut/spec_decode/**"
       - "tests/ut/_310p/spec_decode/**"
       - "tests/e2e/**/spec_decode/**"
+  - name: replay-ssm
+    description: ReplaySSM and RecoverSSM verification, state commit, and operator dispatch
+    paths:
+      - "vllm_ascend/*recoverssm*.py"
+      - "vllm_ascend/*replayssm*.py"
+      - "vllm_ascend/ops/*recoverssm*.md"
+      - "vllm_ascend/ops/triton/mamba/compact_conv_state.py"
+      - "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py"
+      - "tests/*recoverssm*.py"
+      - "tests/*replayssm*.py"
   - name: triton
     description: Triton operator contracts, kernel indexing, numerics and specialization
     paths:
