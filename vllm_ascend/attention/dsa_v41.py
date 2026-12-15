@@ -10,7 +10,7 @@ moving cache or scheduler knowledge back into the model.
 
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
     build_dspark_swa_indices,
@@ -209,6 +210,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     storage_block_size: int
     is_compressor_state: bool
     flat_slot_mapping: torch.Tensor | None = None
+    dcp_read_layout: DCPReadLayout | None = field(default=None, kw_only=True)
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
@@ -735,6 +737,19 @@ class AscendDSAV41Impl:
                 latent.squeeze(1),
             )
 
+    def _supply_cache_pages(self, attn, metadata, forward_context):
+        """Allow a parallel worker without queries to participate in cache reads."""
+
+    def _read_index_cache(self, attn, read_metadata):
+        context = get_forward_context().no_compile_layers
+        source_layer = context[self.index_k_source_prefix]
+        source_cache = source_layer.kv_cache
+        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+            folded_name = self.index_k_source_prefix + "_folded"
+            folded_cache = context[folded_name].kv_cache
+            source_cache = (*source_cache, folded_cache)
+        return source_cache, read_metadata
+
     @staticmethod
     def _mqa_decode_batch(swa):
         return (
@@ -762,13 +777,7 @@ class AscendDSAV41Impl:
         if not self.role.is_index_source:
             return shared.topk_indices[:num_tokens]
 
-        context = get_forward_context().no_compile_layers
-        source_layer = context[self.index_k_source_prefix]
-        source_cache = source_layer.kv_cache
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
-            folded_name = self.index_k_source_prefix + "_folded"
-            folded_cache = context[folded_name].kv_cache
-            source_cache = (*source_cache, folded_cache)
+        source_cache, read_metadata = self._read_index_cache(attn, metadata.indexer.cache)
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
@@ -829,7 +838,7 @@ class AscendDSAV41Impl:
             prepared_indexer.weights,
             positions,
             source_cache,
-            metadata.indexer.cache,
+            read_metadata,
             quantized_query=prepared_indexer.quantized_query,
             query_scale=prepared_indexer.query_scale,
             is_candidate_source=self.role.is_candidate_source,
@@ -975,6 +984,7 @@ class AscendDSAV41Impl:
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
             AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
+            self._supply_cache_pages(attn, metadata, forward_context)
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
         self._project_output(attn, attention_output, hidden_states, projected=output)
@@ -2155,6 +2165,9 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     def __init__(self, vllm_config, prefix, spec):
         super().__init__()
         self.prefix = prefix
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            self.supports_dcp = isinstance(spec, AscendMLAAttentionSpec)
+            spec = replace(spec, dcp_sharded=self.supports_dcp)
         self.spec = spec
         self.kv_cache: torch.Tensor | tuple[torch.Tensor, ...] = torch.empty(0)
         context = vllm_config.compilation_config.static_forward_context
