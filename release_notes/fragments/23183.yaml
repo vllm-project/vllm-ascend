@@ -1,0 +1,5 @@
+pr: 23183
+entries:
+  - category: feature
+    text: Added dense LoRA serving support on Ascend A5 via `--enable-lora` (off by default).
+    hardware: [A5]

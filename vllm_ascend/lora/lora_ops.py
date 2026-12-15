@@ -549,3 +549,112 @@ def _lora_linear_fake(
     add_inputs,
 ) -> None:
     pass
+
+
+def _align_indices_len(indices: torch.Tensor, target_rows: int) -> torch.Tensor:
+    """Slice oversized persistent index buffers to ``target_rows``; reject short ones."""
+    if indices.shape[0] == target_rows:
+        return indices
+    if indices.shape[0] > target_rows:
+        return indices[:target_rows]
+    raise ValueError(f"lora_indices_tensor length ({indices.shape[0]}) is shorter than target rows ({target_rows}).")
+
+
+# Upstream ``vllm.lora.ops.torch_ops`` gathers ``lora_weights[indices]`` per token,
+# materializing an ``[N, rank, hidden]`` 3D tensor that spikes HBM and OOMs on large
+# batches/prefills. Looping over ``max_loras`` slots instead keeps temporary memory at
+# ``O(N * rank)`` and avoids host syncs so ACLGraph capture remains safe.
+def bgmv_shrink_torch(
+    inputs: torch.Tensor,
+    lora_a_weights: torch.Tensor,
+    output_tensor: torch.Tensor,
+    lora_indices_tensor: torch.Tensor,
+    scaling: float = 1.0,
+) -> None:
+    """Slot-loop LoRA shrink without per-token weight gather (graph-safe and low-HBM)."""
+    if inputs.shape[0] == 0:
+        return
+    weights = lora_a_weights.squeeze(1) if lora_a_weights.ndim == 4 else lora_a_weights
+    num_slots, rank, in_features = weights.shape
+    if inputs.shape[0] != output_tensor.shape[0]:
+        raise ValueError(f"Row mismatch between inputs ({inputs.shape[0]}) and output ({output_tensor.shape[0]}).")
+    if inputs.shape[1] != in_features:
+        raise ValueError(f"Feature mismatch between inputs ({inputs.shape[1]}) and lora_a ({in_features}).")
+    if output_tensor.shape[1] < rank:
+        raise ValueError(f"Shrink output width ({output_tensor.shape[1]}) is smaller than LoRA rank ({rank}).")
+
+    x = inputs.to(weights.dtype)
+    indices = _align_indices_len(lora_indices_tensor, x.shape[0])
+
+    acc = torch.zeros((x.shape[0], rank), dtype=output_tensor.dtype, device=output_tensor.device)
+    for slot in range(num_slots):
+        mask = (indices == slot).unsqueeze(-1)
+        delta = torch.matmul(x, weights[slot].transpose(0, 1)).to(output_tensor.dtype)
+        delta.masked_fill_(~mask, 0)
+        acc.add_(delta)
+    if scaling != 1.0:
+        acc.mul_(scaling)
+    output_tensor[:, :rank].copy_(acc)
+
+
+def bgmv_expand_slice_torch(
+    inputs: torch.Tensor,
+    lora_b_weights: torch.Tensor,
+    output_tensor: torch.Tensor,
+    lora_indices_tensor: torch.Tensor,
+    slice_offset: int,
+    slice_size: int,
+    add_inputs: bool = True,
+) -> None:
+    """Slot-loop LoRA sliced expand without per-token weight gather (graph-safe and low-HBM)."""
+    if inputs.shape[0] == 0:
+        return
+    weights = lora_b_weights.squeeze(1) if lora_b_weights.ndim == 4 else lora_b_weights
+    num_slots, out_features, rank = weights.shape
+    if inputs.shape[0] != output_tensor.shape[0]:
+        raise ValueError(f"Row mismatch between inputs ({inputs.shape[0]}) and output ({output_tensor.shape[0]}).")
+    if inputs.shape[1] < rank:
+        raise ValueError(f"Expand input width ({inputs.shape[1]}) is smaller than LoRA rank ({rank}).")
+    if out_features != slice_size:
+        raise ValueError(f"lora_b out_features ({out_features}) does not match slice_size ({slice_size}).")
+    if slice_offset < 0 or slice_offset + slice_size > output_tensor.shape[1]:
+        raise ValueError(
+            f"Slice [{slice_offset}:{slice_offset + slice_size}] exceeds output width ({output_tensor.shape[1]})."
+        )
+
+    x = inputs[:, :rank].to(weights.dtype)
+    indices = _align_indices_len(lora_indices_tensor, x.shape[0])
+
+    acc = torch.zeros((x.shape[0], slice_size), dtype=output_tensor.dtype, device=output_tensor.device)
+    for slot in range(num_slots):
+        mask = (indices == slot).unsqueeze(-1)
+        delta = torch.matmul(x, weights[slot].transpose(0, 1)).to(output_tensor.dtype)
+        delta.masked_fill_(~mask, 0)
+        acc.add_(delta)
+
+    target = output_tensor[:, slice_offset : slice_offset + slice_size]
+    if add_inputs:
+        target.add_(acc)
+    else:
+        any_active = (indices >= 0).unsqueeze(-1)
+        target.copy_(torch.where(any_active, acc, target))
+
+
+def bgmv_expand_torch(
+    inputs: torch.Tensor,
+    lora_b_weights: torch.Tensor,
+    output_tensor: torch.Tensor,
+    lora_indices_tensor: torch.Tensor,
+    add_inputs: bool = True,
+) -> None:
+    """Slot-loop LoRA expand without per-token weight gather (graph-safe and low-HBM)."""
+    weights = lora_b_weights.squeeze(1) if lora_b_weights.ndim == 4 else lora_b_weights
+    bgmv_expand_slice_torch(
+        inputs=inputs,
+        lora_b_weights=weights,
+        output_tensor=output_tensor,
+        lora_indices_tensor=lora_indices_tensor,
+        slice_offset=0,
+        slice_size=weights.shape[1],
+        add_inputs=add_inputs,
+    )

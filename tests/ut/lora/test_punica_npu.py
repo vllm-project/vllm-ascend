@@ -14,6 +14,7 @@
 # This file is a part of the vllm-ascend project.
 
 import gc
+import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -33,11 +34,13 @@ def _make_wrapper(
     no_lora=False,
     device_type=AscendDeviceType.A2,
     capturing=False,
+    use_custom_lora_ops=True,
 ) -> PunicaWrapperNPU:
     wrapper = object.__new__(PunicaWrapperNPU)
     wrapper.is_prefill = is_prefill
     wrapper.no_lora = no_lora
     wrapper.ascend_device_type = device_type
+    wrapper._use_custom_lora_ops = use_custom_lora_ops
     wrapper._in_graph_mode = Mock(return_value=capturing)
     wrapper.bgmv_shrink = Mock()
     wrapper.bgmv_expand = Mock()
@@ -62,6 +65,7 @@ def _make_wrapper(
     ("device_type", "max_lora_rank", "expect_torch_ops"),
     [
         (AscendDeviceType._310P, 8, False),
+        (AscendDeviceType.A5, 16, True),
         (AscendDeviceType.A2, 128, True),
         (AscendDeviceType.A2, 16, False),
     ],
@@ -90,11 +94,11 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         )
     refresh.assert_called_once()
     if expect_torch_ops:
-        from vllm.lora.ops.torch_ops import bgmv_shrink
-
-        assert wrapper.bgmv_shrink is bgmv_shrink
+        assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink_torch
+        assert wrapper._use_custom_lora_ops is False
     else:
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
+        assert wrapper._use_custom_lora_ops is True
 
 
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
@@ -183,18 +187,26 @@ def test_decode_always_invokes_bgmv() -> None:
 
 
 @pytest.mark.parametrize(
-    ("is_prefill", "capturing", "device_type", "expected"),
+    ("is_prefill", "capturing", "device_type", "use_custom_lora_ops", "expected"),
     [
-        (False, True, AscendDeviceType._310P, False),
-        (False, False, AscendDeviceType._310P, False),
-        (True, True, AscendDeviceType._310P, False),
-        (True, False, AscendDeviceType._310P, True),
-        (True, True, AscendDeviceType.A2, True),
-        (True, False, AscendDeviceType.A2, True),
+        (False, True, AscendDeviceType._310P, True, False),
+        (False, False, AscendDeviceType._310P, True, False),
+        (True, True, AscendDeviceType._310P, True, False),
+        (True, False, AscendDeviceType._310P, True, True),
+        (True, True, AscendDeviceType.A2, True, True),
+        (True, False, AscendDeviceType.A2, True, True),
+        (True, False, AscendDeviceType.A5, False, False),
     ],
 )
-def test_use_sgmv_selects_kernel_by_phase_device_and_capture(is_prefill, capturing, device_type, expected) -> None:
-    wrapper = _make_wrapper(is_prefill=is_prefill, device_type=device_type, capturing=capturing)
+def test_use_sgmv_selects_kernel_by_phase_device_and_capture(
+    is_prefill, capturing, device_type, use_custom_lora_ops, expected
+) -> None:
+    wrapper = _make_wrapper(
+        is_prefill=is_prefill,
+        device_type=device_type,
+        capturing=capturing,
+        use_custom_lora_ops=use_custom_lora_ops,
+    )
     assert wrapper._use_sgmv() is expected
 
 
@@ -476,3 +488,94 @@ def test_lora_linear_raises_runtime_error_for_stale_wrapper_id() -> None:
     b = [torch.zeros(1, 1, 4, 2, dtype=torch.bfloat16)]
     with pytest.raises(RuntimeError, match=rf"wrapper id {wrapper_id} is no longer registered"):
         lora_ops.lora_linear(wrapper_id, y, x, a, b, 1.0, [4], None, None, True)
+
+
+def test_add_lora_fused_moe_without_custom_ops_uses_gmm_and_ignores_local_no_lora() -> None:
+    wrapper = _make_wrapper(
+        no_lora=True,
+        device_type=AscendDeviceType.A5,
+        capturing=False,
+        use_custom_lora_ops=False,
+    )
+    a = torch.ones(2, 2, 2, 4)
+    b = torch.full((2, 2, 4, 2), 2.0)
+    x = torch.ones(3, 4)
+    y = torch.ones(3, 4)
+    group_list = torch.tensor([1, 2])
+    gmm_calls: list[tuple[torch.Tensor, int, torch.Tensor, int]] = []
+
+    def _fake_gmm(*, x, weight, split_item, group_list_type, group_type, group_list):
+        del split_item, group_type
+        x_in = x[0]
+        w_in = weight[0]
+        gmm_calls.append((x_in.clone(), w_in.data_ptr(), group_list.clone(), group_list_type))
+        counts = group_list.tolist()
+        outs = []
+        row = 0
+        for exp_idx, cnt in enumerate(counts):
+            if cnt > 0:
+                outs.append(x_in[row : row + cnt] @ w_in[exp_idx])
+                row += cnt
+        return [torch.cat(outs, dim=0) if outs else x_in.new_zeros((0, w_in.shape[-1]))]
+
+    fake_torch_npu = SimpleNamespace(npu_grouped_matmul=Mock(side_effect=_fake_gmm))
+    with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+        wrapper.add_lora_fused_moe(
+            y,
+            x,
+            (a,),
+            (b,),
+            expert_ids=torch.tensor([0, 1, 1]),
+            adapter_enabled=torch.tensor([1, 0]),
+            token_lora_mapping=torch.tensor([0, -1, 1]),
+            topk_weights=torch.tensor([0.5, 1.0, 2.0]),
+            mul_routed_weight=True,
+            group_list=group_list,
+            group_list_type=1,
+        )
+
+    assert len(gmm_calls) == 4
+    assert gmm_calls[0][3] == 1
+    # Verify transposed views are passed without copying full expert LoRA weights.
+    assert gmm_calls[0][1] == a[0].data_ptr()
+    assert gmm_calls[1][1] == b[0].data_ptr()
+    # Row 0: x=[1,1,1,1], shrink=4*[1,1]=[4,4], *0.5=[2,2], expand=4*2=8 -> y=1+8=9.
+    torch.testing.assert_close(y[0], torch.full((4,), 9.0))
+    torch.testing.assert_close(y[1:], torch.ones(2, 4))
+
+
+def test_add_lora_fused_moe_without_custom_ops_falls_back_to_chunked() -> None:
+    wrapper = _make_wrapper(no_lora=True, device_type=AscendDeviceType.A5, use_custom_lora_ops=False)
+    a = torch.tensor(
+        [
+            [[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], [[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]],
+            [[[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0]], [[0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 2.0]]],
+        ]
+    )
+    b = torch.ones(2, 2, 4, 2)
+    x = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [1.0, 1.0, 1.0, 1.0]])
+    y = torch.zeros(3, 6)
+    wrapper.add_lora_fused_moe(
+        y,
+        x,
+        (a,),
+        (b,),
+        expert_ids=torch.tensor([0, 1, 1]),
+        adapter_enabled=torch.tensor([1, 1]),
+        token_lora_mapping=torch.tensor([0, -1, 1]),
+        topk_weights=torch.tensor([0.5, 1.0, 2.0]),
+        mul_routed_weight=True,
+        offset=2,
+        group_list=None,
+    )
+    # Row 0: slot 0, expert 0 -> [1, 2] * 0.5 = [0.5, 1.0], expand sum = 1.5 into y[:, 2:6].
+    # Row 1: masked (-1) -> all zeros.
+    # Row 2: slot 1, expert 1 -> [2, 2] * 2.0 = [4.0, 4.0], expand sum = 8.0 into y[:, 2:6].
+    expected = torch.tensor(
+        [
+            [0.0, 0.0, 1.5, 1.5, 1.5, 1.5],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 8.0, 8.0, 8.0, 8.0],
+        ]
+    )
+    torch.testing.assert_close(y, expected)
