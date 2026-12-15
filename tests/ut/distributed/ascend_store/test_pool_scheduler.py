@@ -16,6 +16,7 @@
 #
 
 import copy
+import os
 import tempfile
 import time
 import unittest
@@ -462,13 +463,46 @@ class TestKVPoolScheduler(unittest.TestCase):
                 else:
                     lookup.assert_not_called()
 
+    def test_memcache_layerwise_lookup_uses_storage_config(self):
+        cases = [
+            (None, None, False),
+            ("false", None, False),
+            ("true", None, True),
+            ("false", True, True),
+            ("true", False, False),
+        ]
+        for storage, override, expected_async in cases:
+            with self.subTest(storage=storage, override=override), tempfile.NamedTemporaryFile(mode="w") as conf:
+                if storage is not None:
+                    conf.write(f"ock.mmc.local_service.storage.enabled = {storage}\n")
+                    conf.flush()
+                config = self._make_config("kv_both", {"backend": "memcache"})
+                if override is not None:
+                    config.kv_transfer_config.kv_connector_extra_config["memcache_ssd_enabled"] = override
+                with patch.dict(os.environ, MMC_LOCAL_CONFIG_PATH=conf.name):
+                    scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
+                self.addCleanup(scheduler.shutdown_async_lookup)
+                request = SimpleNamespace(
+                    request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
+                )
+                with patch.object(scheduler, "_get_layerwise_hit_tokens", return_value=32) as lookup:
+                    if expected_async:
+                        self.assertEqual(complete_memcache_lookup(scheduler, request, 0), (32, False))
+                        self.assertIsNotNone(scheduler._lookup_executor)
+                    else:
+                        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (32, False))
+                        self.assertIsNone(scheduler._lookup_executor)
+                    lookup.assert_called_once()
+
     def test_layerwise_consumer_enable_lookup_controls_pool_probe(self):
         request = MagicMock(
             request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
         )
         for enabled in (False, True):
             with self.subTest(enable_lookup=enabled):
-                config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": enabled})
+                config = self._make_config(
+                    "kv_consumer", {"backend": "memcache", "memcache_ssd_enabled": True, "enable_lookup": enabled}
+                )
                 scheduler = create_kv_pool_scheduler(
                     config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
                 )
@@ -483,7 +517,9 @@ class TestKVPoolScheduler(unittest.TestCase):
                         lookup.assert_not_called()
 
     def test_memcache_lookup_timeout_does_not_retry_on_scheduler(self):
-        config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": True})
+        config = self._make_config(
+            "kv_consumer", {"backend": "memcache", "memcache_ssd_enabled": True, "enable_lookup": True}
+        )
         scheduler = create_kv_pool_scheduler(
             config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
         )
@@ -512,7 +548,9 @@ class TestKVPoolScheduler(unittest.TestCase):
             sync_lookup.assert_not_called()
 
     def test_memcache_empty_hashes_skip_saturated_lookup_pool(self):
-        config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": True})
+        config = self._make_config(
+            "kv_consumer", {"backend": "memcache", "memcache_ssd_enabled": True, "enable_lookup": True}
+        )
         scheduler = create_kv_pool_scheduler(
             config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
         )

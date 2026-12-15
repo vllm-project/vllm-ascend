@@ -847,6 +847,15 @@ Expected output: MetaService starts successfully with no errors.
 
 Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
 
+MemCache layerwise GVA prefix lookups run synchronously for DRAM-only pools. When
+`ock.mmc.local_service.storage.enabled = true`, the scheduler runs lookups in a
+background thread pool so SSD reads can overlap scheduling. The scheduler reads
+this setting once at startup. If a standalone provider uses SSD while workers
+have storage disabled, set `"memcache_ssd_enabled": true` in
+`kv_connector_extra_config` to override the worker setting. This flag describes
+the provider and does not enable SSD storage or change `load_async`.
+
+
 When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before running the vLLM launcher.
 
 === "PD Disaggregation Scenario"

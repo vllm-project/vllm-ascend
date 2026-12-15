@@ -17,6 +17,7 @@ import numpy as np
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import memcache_ssd_enabled
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
@@ -77,7 +78,7 @@ _MEMCACHE_LOOKUP_WORKERS = 18
 
 
 class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
-    """Run MemCache GVA prefix lookup off the scheduler thread."""
+    """Offload MemCache GVA prefix lookup only when SSD promotion can block."""
 
     def __init__(self, vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None):
         self._lookup_executor: ThreadPoolExecutor | None = None
@@ -86,6 +87,13 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         self._lookup_local = local()
         self._lookup_clients: list[Any] = []
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._async_lookup_enabled = (
+            self.enable_lookup
+            and self.use_layerwise_transfer
+            and memcache_ssd_enabled(vllm_config.kv_transfer_config.kv_connector_extra_config)
+        )
+        if self.enable_lookup and self.use_layerwise_transfer:
+            logger.info("MemCache GVA prefix lookup mode=%s", "async" if self._async_lookup_enabled else "sync")
 
     @property
     def store_scheduler(self) -> Any:
@@ -96,7 +104,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         self._store_scheduler = client
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
-        if not self.enable_lookup or not self.use_layerwise_transfer:
+        if not self._async_lookup_enabled:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
         self.load_specs.pop(request.request_id, None)
