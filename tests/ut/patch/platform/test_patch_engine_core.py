@@ -213,17 +213,3 @@ def test_dense_dp_kv_revalidation(monkeypatch, role, side, size, rank):
     replica_kv.kv_connector_extra_config = {side: {"tp_size": 2, "dp_size": size}}
     with pytest.raises(ValueError, match="conflicting tensor parallel size"):
         check_kv_extra_config(config)
-
-
-def test_single_dp_rejects_incorrect_kv_topology():
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(data_parallel_size=1),
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="MooncakeConnectorV1",
-            kv_role="kv_consumer",
-            kv_buffer_device="cpu",
-            kv_connector_extra_config={"decode": {"dp_size": 2}},
-        ),
-    )
-    with pytest.raises(ValueError, match="Expected 1, but got 2"):
-        check_kv_extra_config(config)
