@@ -370,6 +370,8 @@ class MemcacheBackend(Backend):
         self._store_init_lock = threading.Lock()
         self._pending_buffers: tuple[list[int], list[int], bool] | None = None
         self._checked_buffer_sizes: dict[int, int] = {}
+        self._device_regions: dict[int, int] = {}
+        self._released_regions: set[int] = set()
 
         if not self._lazy_init:
             self.store = self._setup_store()
@@ -381,6 +383,8 @@ class MemcacheBackend(Backend):
             self.store = None
             self._store_initialized = False
             self._checked_buffer_sizes.clear()
+            self._device_regions.clear()
+            self._released_regions.clear()
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -511,8 +515,31 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         for ptr, size in zip(ptrs, sizes):
             result = self.store.unregister_buffer(ptr, size)
+            if result == 0 and self._device_regions.get(ptr) == size:
+                del self._device_regions[ptr]
+                self._released_regions.discard(ptr)
             if result == 0 and self._checked_buffer_sizes.get(ptr) == size:
                 del self._checked_buffer_sizes[ptr]
+
+    def unregister_kv_caches(self) -> None:
+        for ptr, size in self._device_regions.items():
+            if ptr in self._released_regions:
+                continue
+            assert self.store is not None
+            result = self.store.unregister_buffer(ptr, size)
+            if result != 0:
+                raise RuntimeError(f"MemCache KV unregister_buffer failed: size={size}, result={result}")
+            self._released_regions.add(ptr)
+
+    def restore_kv_caches(self) -> None:
+        for ptr, size in self._device_regions.items():
+            if ptr not in self._released_regions:
+                continue
+            assert self.store is not None
+            result = self.store.register_buffer(ptr, size)
+            if result != 0:
+                raise RuntimeError(f"MemCache KV register_buffer failed: size={size}, result={result}")
+            self._released_regions.remove(ptr)
 
     def _register_buffers_if_needed(self):
         if self._pending_buffers is None or not self._store_initialized:
@@ -521,7 +548,8 @@ class MemcacheBackend(Backend):
         ptrs, sizes, check_result = self._pending_buffers
         if not check_result:
             for ptr, size in zip(ptrs, sizes):
-                self.store.register_buffer(ptr, size)
+                if self.store.register_buffer(ptr, size) == 0:
+                    self._device_regions[ptr] = size
             self._pending_buffers = None
             return
 

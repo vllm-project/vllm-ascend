@@ -292,6 +292,8 @@ def memcache_backend() -> MemcacheBackend:
     backend._lazy_init = False
     backend._pending_buffers = None
     backend._checked_buffer_sizes = {}
+    backend._device_regions = {}
+    backend._released_regions = set()
     return backend
 
 
