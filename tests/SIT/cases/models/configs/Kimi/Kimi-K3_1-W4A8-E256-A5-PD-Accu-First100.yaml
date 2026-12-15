@@ -105,8 +105,8 @@ templates:
   - '768'
   - --kv-cache-dtype
   - auto
-  - --attention_config.indexer_kv_dtype
-  - fp8
+  - --attention-config
+  - '{"indexer_kv_dtype":"fp8"}'
   - --mm-encoder-tp-mode
   - data
   - --no-mm-device-do-normalize
@@ -166,8 +166,8 @@ templates:
   - '0.94'
   - --kv-cache-dtype
   - auto
-  - --attention_config.indexer_kv_dtype
-  - fp8
+  - --attention-config
+  - '{"indexer_kv_dtype":"fp8"}'
   - --mm-encoder-tp-mode
   - data
   - --no-mm-device-do-normalize
