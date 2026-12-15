@@ -35,6 +35,7 @@ import torch
 from torch import nn
 from vllm import envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA, FusedMoEWithLoRA
@@ -208,6 +209,13 @@ def _recover_ep_allgather_rows(lora_context, expanded_row_idx, local_topk_ids):
             slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
     elif slots.numel() != num_tokens:
         raise ValueError("AllGather EP LoRA requires one adapter slot per gathered token.")
+
+    # A shorter replay only overwrites the live prefix of the captured slot
+    # buffer. The runner's mask is local; cross-DP slots are padded before gather.
+    if is_forward_context_available():
+        padding = get_forward_context().is_padding
+        if padding is not None and padding.shape == slots.shape:
+            slots = slots.masked_fill(padding, -1)
 
     # Remote routes can have index -1. abs(-1) would displace local row 1.
     # Keep the full graph shape, with inactive rows after the local prefix.

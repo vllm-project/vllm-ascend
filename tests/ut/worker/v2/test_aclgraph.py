@@ -214,6 +214,7 @@ def test_init_draft_decode_graph():
     assert manager.is_draft_model_prefill is False
 
 
+@pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize(
     ("is_prefill", "query_len", "request_sizes", "draft_quant_type", "full_tokens"),
     [
@@ -225,9 +226,15 @@ def test_init_draft_decode_graph():
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
-    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens
+    monkeypatch, is_prefill, query_len, request_sizes, draft_quant_type, full_tokens, enable_lora
 ):
     config = _graph_config()
+    if enable_lora:
+        config.lora_config = SimpleNamespace()
+        config.parallel_config.use_sequence_parallel_moe = False
+        config.parallel_config.expert_placement_strategy = "linear"
+        # All FULL descriptors can use AllGather, including mixed-quantization drafts.
+        full_tokens = {size * query_len for size in request_sizes}
     config.parallel_config.enable_expert_parallel = True
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8
@@ -242,7 +249,7 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
-    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1, mix_placement=False))
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", 1024)
     monkeypatch.setattr(
