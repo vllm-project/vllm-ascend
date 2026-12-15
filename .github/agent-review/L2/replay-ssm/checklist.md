@@ -1,14 +1,16 @@
 # L2 ReplaySSM Review Checklist
 
 Review ReplaySSM and RecoverSSM operators, integration, warmup and dispatch.
-Apply the `code-change-principles` checklist alongside these domain checks.
+Follow the [shared review workflow](../code-change-principles/checklist.md).
 
-## 1. Establish the baseline
+## Operator interfaces and ownership
 
 - `L2-replay-ssm#pinned-upstream` [Default: SHOULD-FIX]: Inspect the reviewed
   revision, any companion operator revision, and the vLLM revision selected by
   the runtime or pinned CI dependency. Trace the active caller and state
   contract from speculative Verify to grouped Commit and the next decode step.
+  Attribute each finding to the responsible operator or integration PR and
+  cite the revision and affected state.
 - `L2-replay-ssm#reuse-operator-interface` [Default: SHOULD-FIX]: Compare the
   pinned upstream caller and compatible Ascend operator paths. Trace model
   forward, metadata construction, state commit, worker setup, and warmup.
@@ -17,8 +19,6 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   Trace each changed condition to the actual kernel launch. Check imports,
   arguments and fallback through each backend before recommending a shared
   entry point. Identify sketches that cover only the caller.
-
-## 2. Judge the smallest correct change
 
 - `L2-replay-ssm#operator-ownership` [Default: MUST-FIX]: Require removal of
   backend selection, fallback, layout adaptation, and backend-specific setup
@@ -30,6 +30,9 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   callers inferring a backend from provider type, flags or workspace presence
   to select QKV strides, output buffers or warmup. Allow workspace data when
   the algorithm consumes its contents. Cite the offending reads and writes.
+
+## State and algorithm selection
+
 - `L2-replay-ssm#state-contract` [Default: MUST-FIX]: Trace accepted prefixes,
   zero acceptance, rejected tails, exact block boundaries, request remapping,
   and page reuse as applicable. Verify address, dtype, stride, ownership,
@@ -61,7 +64,7 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   Check predicates, configuration, benchmarks and logs for aliases. Require
   a verifiable semantic difference for each new term.
 
-## 3. Check the PR description, evidence, and regression coverage
+## Performance evidence and regression tests
 
 - `L2-replay-ssm#performance-evidence` [Default: SHOULD-FIX]: Check that any
   recurrent versus chunked Verify comparison uses matched hardware, precision,
@@ -76,14 +79,8 @@ Apply the `code-change-principles` checklist alongside these domain checks.
   host dispatch, device execution, idle gaps, synchronization and startup
   versus serving JIT counts with the measured end-to-end regression. Record
   missing runtime measurements as coverage gaps and keep conclusions scoped to
-  the tested workload and revisions.
+  the measured range, tested workload and revisions.
 - `L2-replay-ssm#test-reuse` [Default: MUST-FIX]: Require a distinct observable
   failure per retained case across unit, operator and nightly coverage.
   Flag private-wiring assertions, duplicate guarantees and parameter
   combinations with equivalent behavior. Exercise actual selection boundaries.
-
-## 4. Report and follow up
-
-Attribute each finding to the operator or integration PR that owns the change.
-Cite the responsible revision, affected state, measured range and any missing
-runtime evidence.
