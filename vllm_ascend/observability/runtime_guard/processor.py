@@ -752,7 +752,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         snap: Any,
     ) -> None:
         """Submit CPU after-sample detect; never run inline on get_output."""
-        req_ids_job = [rid for rid in snap.req_ids if rid]
+        # Preserve the original batch indices for detection, but pin only rows with work.
+        skipped = snap.skip_req_ids or ()
+        req_ids_job = [rid for rid in snap.output_ends if rid not in skipped]
         store = RequestGuardStore.get()
         store.add_cpu_jobs(req_ids_job, expected_states=snap.request_states)
 

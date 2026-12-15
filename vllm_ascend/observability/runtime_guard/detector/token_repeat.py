@@ -279,9 +279,16 @@ class TokenRepeatDetector(ConfigBackedDetector):
     def _incident(self, rid, idx, fired_at, reason, rule=""):
         self._alerted.add(rid)
         fired_at += self._start_offset.get(rid, 0)
+        detail = {"fired_at": fired_at, "reason": reason, "rule": rule}
+        wave = None
         with RequestGuardStore.get().read_states() as live:
             owner = live.get(rid)
-            wave = owner.wave_at_token(fired_at) if owner is not None and self._owners[rid]() is owner else None
+            if owner is not None and self._owners[rid]() is owner:
+                wave, end = owner.sample_at_token(fired_at)
+                # Catch-up can span several samples. Keep the whole triggering sample,
+                # including any speculative tokens accepted after fired_at in that step.
+                if end is not None and end < len(owner.output_token_ids):
+                    detail["output_token_count"] = end
         return Incident(
             incident_type=self.incident_type,
             req_id=rid,
@@ -289,11 +296,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
             wave=wave,
             is_ill=True,
             ill_type=ILL_TYPE_REPEAT,
-            detail={
-                "fired_at": fired_at,
-                "reason": reason,
-                "rule": rule,
-            },
+            detail=detail,
         )
 
     def _note_pattern_failure(self, rid: str) -> None:

@@ -303,7 +303,7 @@ class DetectorManager:
             output_ends=snap.output_ends,
         )
         for alert in alerts:
-            alert.detail["output_token_count"] = snap.output_ends[alert.req_id]
+            alert.detail.setdefault("output_token_count", snap.output_ends[alert.req_id])
         return alerts
 
     def finish_requests(self, req_ids: list[str], *, deferred: set[str] | None = None) -> list[Incident]:

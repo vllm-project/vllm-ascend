@@ -230,7 +230,9 @@ class RequestIoSnapshotManager:
         """
         return RequestGuardStore.get().new_output_ids_since(req_id, consumed, end)
 
-    def append_output(self, req_id: str, token_ids: Any, *, expected_state=None, wave: int | None = None) -> int | None:
+    def append_output(
+        self, req_id: str, token_ids: Any, *, expected_state=None, wave: int | None = None, track_sample: bool = False
+    ) -> int | None:
         """Normalize accepted ids and append into :class:`RequestGuardStore`.
 
         Drops ``-1`` placeholders. MR v2 records each step once, in
@@ -241,7 +243,9 @@ class RequestIoSnapshotManager:
         new_ids = filter_valid_token_ids(token_ids)
         if not new_ids:
             return None
-        end = RequestGuardStore.get().append_output_ids(req_id, new_ids, expected_state=expected_state, wave=wave)
+        end = RequestGuardStore.get().append_output_ids(
+            req_id, new_ids, expected_state=expected_state, wave=wave, track_sample=track_sample
+        )
         # Same-wave ``include_token_ids`` snapshots must not keep pre-append ids.
         self.clear_req_cache(req_id)
         return end
@@ -269,7 +273,11 @@ class RequestIoSnapshotManager:
             if expected_states is not None and expected is None:
                 continue
             end = self.append_output(
-                req_id, row, expected_state=expected, wave=wave_by_req.get(req_id) if wave_by_req else None
+                req_id,
+                row,
+                expected_state=expected,
+                wave=wave_by_req.get(req_id) if wave_by_req else None,
+                track_sample=output_ends is not None,
             )
             if output_ends is not None and end is not None:
                 output_ends[req_id] = end

@@ -144,8 +144,8 @@ class ProductionPatternTests(_PatternFixture):
         owner = store.get_state("r")
         assert owner is not None and owner.output_waves is not None
         self.assertLessEqual(len(owner.output_waves), 2)
-        self.assertEqual(owner.wave_at_token(32), 31)
-        self.assertIsNone(owner.wave_at_token(33))
+        self.assertEqual(owner.sample_at_token(32), (31, 32))
+        self.assertEqual(owner.sample_at_token(33), (None, None))
         self.det.on_disabled()
         self.assertIsNone(owner.output_waves)
 
@@ -261,6 +261,20 @@ class ProductionPatternTests(_PatternFixture):
             alert = processor._handle_alert.call_args.args[0]
             self.assertEqual((alert.req_id, alert.detail["fired_at"], alert.detail["reason"]), ("tail", 3, "tail"))
             self.assertIsNone(store.get_state("tail"))
+
+    def test_cpu_job_pins_only_active_rows_with_output(self):
+        processor = self.processor()
+        store = RequestGuardStore.get()
+        ids = ["empty", "padding", "stopped", "live"]
+        owners = [store.get_or_create(rid) for rid in ids]
+        store.mark_detection_stopped("stopped")
+        with self.paused_queue(processor) as (queue, release):
+            processor._enqueue_after_sample_cpu(self.snapshot(ids, [[], [-1], [8], [9]]))
+            self.assertEqual([owner.cpu_jobs for owner in owners], [0, 0, 0, 1])
+            release.set()
+            queue._queue.join()
+        self.assertEqual([owner.cpu_jobs for owner in owners], [0, 0, 0, 0])
+        self.assertEqual(processor._handle_alert.call_args.args[0].req_idx, 3)
 
     def test_cpu_submit_error_releases_only_its_pin(self):
         processor = self.processor()
@@ -568,6 +582,7 @@ class ProductionPatternTests(_PatternFixture):
         self.sampled(["a"], [[1, 2]])
         self.apply_config(enabled=False)
         RequestIoSnapshotManager.get().append_batch(["a"], [[3]])
+        self.assertIsNone(RequestGuardStore.get().get_or_create("a").output_waves)
         self.apply_config(enabled=True)
         self.backend.fail = True
         (hit,) = self.sampled(["a", "b"], [[9], [2]])
@@ -859,11 +874,27 @@ class NativePatternTests(_PatternFixture):
             queue._queue.join()
             self.assertEqual(
                 [
-                    (call.args[0].req_id, call.args[0].detail["fired_at"], call.kwargs["arm_wave"])
+                    (
+                        call.args[0].req_id,
+                        call.args[0].detail["fired_at"],
+                        call.kwargs["arm_wave"],
+                        call.args[0].detail["output_token_count"],
+                    )
                     for call in processor._handle_alert.call_args_list
                 ],
-                [("early", 128, 10), ("late", 128, 11)],
+                [("early", 128, 10, 128), ("late", 128, 11, 129)],
             )
+
+    def test_terminal_catchup_keeps_the_triggering_sample_without_a_wave_stamp(self):
+        self.det._backend = self.native(self.tables)
+        tokens = list(range(32)) * 4
+        self.sampled(["r"], [tokens[:127]])
+        # Neither CPU job runs. The first sample hits at 128 and also accepts token 129.
+        self.snapshot(["r"], [[31, -1, 100]])
+        self.snapshot(["r"], [[101]], wave_by_req={"r": 12})
+        (alert,) = self.manager.finish_requests(["r"])
+        self.assertIsNone(alert.wave)
+        self.assertEqual((alert.detail["fired_at"], alert.detail["output_token_count"]), (128, 129))
 
     def test_reap_uses_last_token_wave_after_id_reuse_and_dropped_jobs(self):
         self.det._backend = self.native(self.tables)
