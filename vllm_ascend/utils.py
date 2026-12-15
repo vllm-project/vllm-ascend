@@ -1601,20 +1601,17 @@ def get_potential_max_tokens() -> int:
 
 
 def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
-    """Eager MegaMoE can dispatch unequal local batches unless Engram exchanges embeddings across DP."""
+    """Allow unequal local batches only for eager DeepGEMM MegaMoE without speculative decoding."""
     from vllm.config import CUDAGraphMode
 
     from vllm_ascend.ascend_forward_context import use_deepgemm_megamoe
 
-    engram = getattr(vllm_config, "engram_config", None)
     return (
         # Even a dense drafter can use collectives that require a shared skip_drafts vote.
         vllm_config.speculative_config is None
         and vllm_config.model_config.enforce_eager
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-        and vllm_config.parallel_config.enable_expert_parallel
         and use_deepgemm_megamoe(vllm_config)
-        and not (engram is not None and engram.embedding_across_dp)
     )
 
 

@@ -82,7 +82,12 @@ class EngramModelState(AscendModelState):
 
     @property
     def supports_local_dp_batch(self) -> bool:
-        return self.decoder_replay_state is not None and not self.model.requires_engram_dp_sync
+        engram = self.vllm_config.engram_config
+        return (
+            self.decoder_replay_state is not None
+            and not (engram and engram.embedding_across_dp)
+            and not self.model.requires_engram_dp_sync
+        )
 
     def _initialize_decoder_replay(self) -> None:
         # Engram uses the model-specific replay state instead of preparing

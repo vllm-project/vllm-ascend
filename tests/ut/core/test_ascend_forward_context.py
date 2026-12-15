@@ -325,7 +325,6 @@ def test_megamoe_skips_only_batch_metadata(megamoe_producer, kv_transfer):
         ("compilation_config", "cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE),
         ("parallel_config", "enable_expert_parallel", False),
         ("kernel_config", "moe_backend", "auto"),
-        (None, "engram_config", SimpleNamespace(embedding_across_dp=True)),
         (None, "speculative_config", SimpleNamespace(draft_model_config=SimpleNamespace())),
         (None, "lora_config", SimpleNamespace()),
     ],

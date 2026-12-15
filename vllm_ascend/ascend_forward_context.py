@@ -131,7 +131,11 @@ def draft_megamoe_requires_mxfp() -> bool:
 
 def use_deepgemm_megamoe(vllm_config: VllmConfig) -> bool:
     """Check both the requested backend and runtime support on this EP group."""
-    return is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True
+    return (
+        vllm_config.parallel_config.enable_expert_parallel
+        and is_deepgemm_mega_moe_requested(vllm_config)
+        and getattr(get_ep_group(), "_deepgemm_supported", False) is True
+    )
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
