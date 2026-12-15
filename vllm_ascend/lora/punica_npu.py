@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
+from types import ModuleType
 
 import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
@@ -36,16 +37,22 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS)
             or (self.lora_config is not None and self.lora_config.max_lora_rank >= 128)
         )
+        ops: ModuleType
         if self._use_triton_lora:
-            from vllm_ascend.lora import triton_ops as ops
+            from vllm_ascend.lora import triton_ops
 
+            ops = triton_ops
             # Graph buckets can include rows that have never held a request.
             self._token_lora_indices.fill_(-1)
             self._sampler_indices.fill_(-1)
         elif self._use_torch_ops:
-            from vllm.lora.ops import torch_ops as ops
+            from vllm.lora.ops import torch_ops
+
+            ops = torch_ops
         else:
-            from vllm_ascend.lora import lora_ops as ops
+            from vllm_ascend.lora import lora_ops
+
+            ops = lora_ops
 
         self.bgmv_expand = ops.bgmv_expand
         self.bgmv_expand_slice = ops.bgmv_expand_slice
