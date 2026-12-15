@@ -2377,32 +2377,47 @@ def _uses_qwen_fa3(config: VllmConfig, selector) -> bool:
     architectures = config.model_config.hf_config.architectures or ()
     models = get_current_hardware_profile().flash_attn_npu_3_models
     spec = config.speculative_config
-    bf16 = selector.dtype == torch.bfloat16
-    quantization = getattr(config.model_config, "quantization", None)
-    unquantized = config.quant_config is None and quantization is None
-    if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
-        return spec is not None or (bf16 and unquantized)
-    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
+    qwen3 = FlashAttentionNpu3Model.QWEN3 in models
+    native = qwen3 and "Qwen3ForCausalLM" in architectures
+    if native and spec is not None:
+        return True
+
+    native_bf16 = qwen3 and not {
+        "Qwen3MoeForCausalLM",
+        "Qwen3VLForConditionalGeneration",
+        "Qwen3VLMoeForConditionalGeneration",
+    }.isdisjoint(architectures)
+    qwen = FlashAttentionNpu3Model.QWEN in models and not QWEN_FA3_TARGETS.isdisjoint(architectures)
+    if not (native or native_bf16 or qwen):
         return False
 
-    # Both loaders retain the target config while constructing the draft.
+    # Both draft loaders retain the target config. Preserve DFlash2 selection.
     tag = getattr(backends, "model_tag", None)
     method = getattr(spec, "method", None)
     drafts = (spec.draft_model_config.architectures or ()) if spec is not None else ()
-    if method == "dflash" and "DFlash2DraftModel" in drafts:
+    if qwen and method == "dflash" and "DFlash2DraftModel" in drafts:
         return tag in ("backbone", "dflash_head")
 
-    if not bf16:
+    if selector.dtype != torch.bfloat16:
         return False
+    quantization = getattr(config.model_config, "quantization", None)
+    unquantized = config.quant_config is None and quantization is None
+    text_only = not {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM"}.isdisjoint(architectures)
+    if native_bf16 or text_only:
+        return spec is None and unquantized
+
     dense = "Qwen3_5ForConditionalGeneration" in architectures
     moe = "Qwen3_5MoeForConditionalGeneration" in architectures
-    w8a8 = quantization == "ascend" and _is_qwen_dynamic_w8a8(config.quant_config)
+    if not (native or dense or moe or "Qwen3NextForCausalLM" in architectures):
+        return False
+    if not unquantized and not (quantization == "ascend" and _is_qwen_dynamic_w8a8(config.quant_config)):
+        return False
     if spec is None:
-        return ((dense or moe) and (unquantized or w8a8)) or ("Qwen3NextForCausalLM" in architectures and w8a8)
+        return True
     if method == "dflash" and "DFlashDraftModel" in drafts:
-        return dense and unquantized and tag in ("backbone", "dflash_head")
+        return dense and tag in ("backbone", "dflash_head")
     if method == "dspark" and "Qwen3DSparkModel" in drafts:
-        return moe and w8a8 and tag in ("backbone", "dspark_head")
+        return moe and tag in ("backbone", "dspark_head")
     return False
 
 

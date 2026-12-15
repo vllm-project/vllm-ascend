@@ -2,9 +2,8 @@ pr: 26179
 entries:
   - category: config
     text: >-
-      Eligible Qwen3.5 dense and MoE conditional-generation models prefer
-      FA3 for standalone BF16 and dynamic W8A8 inference on A2 and A3.
-      Standalone dynamic W8A8 Qwen3-Next, selected DFlash and DSpark
-      combinations and standalone BF16 Qwen3 also use FA3 where
-      supported by the existing hardware profiles.
-      Greedy token choices may change.
+      Eligible Qwen3, Qwen3-VL, Qwen3.5 and Qwen3-Next decoders now
+      prefer FA3 for standalone inference on supported Ascend devices.
+      Qwen3.5 dense models with DFlash and MoE models with DSpark can
+      also use FA3 for both target and draft. Greedy token choices may
+      change. Indexed attention in Qwen3.8-Flash-Next is unchanged.
