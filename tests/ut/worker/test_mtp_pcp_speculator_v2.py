@@ -180,9 +180,11 @@ def validate_eplb_on_cpu(monkeypatch):
     monkeypatch.setattr(platform, "check_and_update_config", check_and_update_config)
 
 
-def _capture_dspark_config(config):
+def _capture_dspark_config(config, *, draft_model_type="deepseek_v4"):
     # Stop after the real DSpark/DFlash config derivation, before GPU allocation.
     config.speculative_config.method = "dspark"
+    # DSpark checks draft EPLB support by model type, unlike the shared MTP fixture.
+    config.speculative_config.draft_model_config.hf_config.model_type = draft_model_type
     config.speculative_config.draft_decode_context_parallel_size = config.parallel_config.decode_context_parallel_size
 
     class DraftConfigReady(Exception):
@@ -267,13 +269,14 @@ def _load_dspark_config(config):
 @pytest.mark.parametrize("pool", [None, "embedded", "a3"])
 def test_dspark_preserves_shared_engram_config(eplb_worker_config, pool):
     from vllm.config import EngramConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark.utils import dspark_draft_supports_eplb
 
     from vllm_ascend.ascend_config import draft_config_context, normalize_engram_config
+    from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected
     from vllm_ascend.platform import _validate_engram_config
 
     config = eplb_worker_config
     config.model_config._architecture = "DeepseekV41ForCausalLM"
-    config.speculative_config.draft_model_config.hf_config.model_type = "deepseek_v41"
     config.model_config.hf_text_config.engram_layer_ids = [1]
     config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=True)
     if pool == "embedded":
@@ -286,10 +289,13 @@ def test_dspark_preserves_shared_engram_config(eplb_worker_config, pool):
     elif pool == "a3":
         config.additional_config = {"shared_engram": {"backend": "a3", "endpoints": ["localhost:29500"]}}
 
+    # The worker resolves the EPLB communicator before loading the draft.
+    _clear_auto_selected(config.parallel_config.eplb_config)
     original = deepcopy(config.additional_config)
-    draft = _load_dspark_config(_capture_dspark_config(config))
+    draft = _load_dspark_config(_capture_dspark_config(config, draft_model_type="deepseek_v41"))
     assert draft.parallel_config.prefill_context_parallel_size == 8
-    assert draft.parallel_config.enable_eplb
+    assert config.parallel_config.enable_eplb
+    assert draft.parallel_config.enable_eplb == dspark_draft_supports_eplb(config.speculative_config.draft_model_config)
     assert draft.engram_config.cpu_offload and draft.engram_config.dp_shared_memory
     assert config.engram_config.cpu_offload and config.engram_config.dp_shared_memory
     assert draft.additional_config == config.additional_config == original
