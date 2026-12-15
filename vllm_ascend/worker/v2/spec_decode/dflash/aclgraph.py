@@ -152,7 +152,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         resolved_tasks = graph.resolve_tasks(ContextSource(draft_attn_metadatas[0]))
         if (
             not resolved_tasks
-            and getattr(self.speculator, "_windowed_flashmla_builders", ())
+            and getattr(self.speculator, "_windowed_flashmla_builders", False)
             and self.speculator.use_a3_mla_sink
         ):
             return super().run_fullgraph(desc)
