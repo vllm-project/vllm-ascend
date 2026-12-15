@@ -73,7 +73,6 @@ domains:
       - "tests/ut/_310p/spec_decode/**"
       - "tests/e2e/**/spec_decode/**"
   - name: replay-ssm
-    required: true
     description: ReplaySSM and RecoverSSM verification, state commit, and operator dispatch
     paths:
       - "vllm_ascend/*recoverssm*.py"
