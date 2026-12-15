@@ -592,6 +592,10 @@ class MooncakeBaseConnectorScheduler:
         if params is not None and params.get("do_remote_prefill"):
             actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
             params["num_computed_tokens"] = num_computed_tokens
+            if params.get("do_virtual"):
+                # Virtual prefill imports no draft KV and has no producer proof.
+                count = max(actual - num_computed_tokens, 0)
+                return count, count > 0
             count = remote_prefix_tokens(
                 request,
                 actual,
