@@ -92,6 +92,12 @@ holds it. With DCP on D, the Push transfer selects the destination's token
 stripes for sequence-sharded caches. Replicated draft caches use the usual
 replica selection.
 
+For GQA caches with sequence sharding, each sharded peer must use DCP across
+the full PCP axis, with matching PCP and DCP rank order. TP still partitions
+KV heads. For example, with PCP=2 and DCP=2 on P and no DCP on D, both P
+shards supply their token stripes to each matching D head. DCP groups that
+span TP ranks are unsupported for this path.
+
 The proxy sends the request to D first. After allocating blocks, D's scheduler
 submits an immutable destination snapshot to a background HTTP event loop,
 which posts to the proxy's `/v1/metaserver`. The scheduler continues scheduling

@@ -387,6 +387,63 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1064], [10352], [32])
 
 
+@pytest.mark.parametrize(
+    "p_tp,p_pcp,p_dcp,d_dcp", [(1, 2, 1, 1), (1, 2, 2, 1), (2, 2, 2, 1), (1, 4, 4, 1), (1, 2, 2, 4), (1, 2, 1, 2)]
+)
+def test_gqa_push_covers_each_destination_head_and_block_once(worker, p_tp, p_pcp, p_dcp, d_dcp):
+    # Two global KV heads, one per Decode TP rank. Give each Prefill shard
+    # a distinct block table so a wrong source stripe cannot pass by count.
+    worker.tp_size, worker.pcp_size, worker.dcp_size = p_tp, p_pcp, p_dcp
+    worker.kv_cache_specs[0].dcp_sharded = p_dcp > 1
+    worker.transfer_metadata.block_shapes[0][0] = (2 // p_tp, 4, 2)
+    remote = replace(remote_metadata(pcp_size=d_dcp, tp_size=2, heads=1), dcp_size=d_dcp)
+    remote.metadata_by_pp_rank[0].layer_dcp_sizes[0] = d_dcp
+    for head in range(2):
+        for d_rank in range(d_dcp):
+            writes = []
+            for tp in range(p_tp):
+                worker.tp_rank = tp
+                for pcp in range(p_pcp):
+                    worker.pcp_rank, worker.dcp_rank = pcp, pcp % p_dcp
+                    part = worker._compute_transfer_partition("model.layers.0.attn", remote, (0, d_rank, head))
+                    if part is None:
+                        continue
+                    assert part == (head % (2 // p_tp), 0, 1)
+                    assert tp == head // (2 // p_tp)
+                    src, dst = worker.map_push_blocks(
+                        tuple(range(1 + pcp, 9, p_dcp)),
+                        tuple(range(11, 11 + 8 // d_dcp)),
+                        0,
+                        8,
+                        1,
+                        1,
+                        (p_dcp, worker.dcp_rank, 1),
+                        (d_dcp, d_rank, 1),
+                    )
+                    writes.extend(zip(src.tolist(), dst.tolist(), strict=True))
+            assert sorted(writes) == [(i + 1, 11 + i // d_dcp) for i in range(d_rank, 8, d_dcp)]
+
+
+@pytest.mark.parametrize("p_dcp,d_dcp", [(4, 1), (1, 4)])
+def test_gqa_push_rejects_dcp_spanning_tp(worker, p_dcp, d_dcp):
+    worker.pcp_size = worker.tp_size = 2
+    worker.dcp_size = p_dcp
+    worker.kv_cache_specs[0].dcp_sharded = True
+    remote = replace(remote_metadata(pcp_size=2, tp_size=2), dcp_size=d_dcp)
+    remote.metadata_by_pp_rank[0].layer_dcp_sizes[0] = d_dcp
+    with pytest.raises(ValueError, match="PCP axis"):
+        worker._compute_transfer_partition("model.layers.0.attn", remote, (0, 0, 0))
+
+
+def test_gqa_push_rejects_misaligned_pcp_and_dcp_ranks(worker):
+    worker.pcp_size = worker.dcp_size = 2
+    worker.pcp_rank = 1
+    worker.dcp_rank = 0
+    worker.kv_cache_specs[0].dcp_sharded = True
+    with pytest.raises(ValueError, match="rank order"):
+        worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0))
+
+
 def test_tp_head_slices_and_replicas(worker, monkeypatch):
     compute = Mock(wraps=worker._compute_transfer_partition)
     monkeypatch.setattr(worker, "_compute_transfer_partition", compute)
