@@ -191,3 +191,43 @@ def test_single_module_mtp_consumer_prefill_keeps_checkpoints_and_progress(
     if not eagle_block_drop:
         assert intervals[-2][1] == 48
     assert all(49 - end >= 1 for _, end in intervals[:-1])
+
+
+@pytest.mark.parametrize(
+    "start,end,partial,junction,budget,expected",
+    [
+        (0, 8012, False, 0, 8012, 8012),
+        (2048, 3512, False, 0, 1464, 1464),
+        (7168, 8012, False, 0, 844, None),
+        (0, 8012, True, 0, 8012, None),
+        (0, 8012, False, 2048, 8012, None),
+        (0, 8012, False, 0, 4096, None),
+    ],
+)
+def test_internal_checkpoint_split(start, end, partial, junction, budget, expected):
+    from vllm_ascend.core.internal_checkpoint_scheduler import InternalCheckpointScheduler
+
+    scheduler = object.__new__(InternalCheckpointScheduler)
+    scheduler.cache_config = Mock(block_size=1024, enable_prefix_caching=True)
+    scheduler.block_size = scheduler.hash_block_size = 1024
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_prefill_checkpoint_alignment = 32
+    scheduler.mamba_partial_cache_hit = partial
+    scheduler.connector = None
+    scheduler.num_spec_tokens = scheduler.num_hash_lookahead_tokens = 0
+    scheduler.use_eagle_block_drop = False
+    request = Mock(
+        num_computed_tokens=0,
+        has_encoder_inputs=False,
+        shared_prefix_boundary=junction,
+        num_prompt_tokens=end,
+        num_tokens=end,
+    )
+    with patch.object(AsyncScheduler, "_mamba_block_aligned_split", return_value=17) as fallback:
+        result = scheduler._mamba_block_aligned_split(request, budget, start)
+    if expected is None:
+        fallback.assert_called_once_with(request, budget, start, 0)
+        assert result == 17
+    else:
+        fallback.assert_not_called()
+        assert result == expected
