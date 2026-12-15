@@ -1625,7 +1625,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if (
                 len(streams) == 1
                 and getattr(self, "_device_prefetch_window", False)
-                and not recv_thread.abort_on_load_failure
+                # Independent groups share one consumer stream. A failed GET
+                # still aborts in the receiver before publishing completion.
+                and (
+                    not recv_thread.abort_on_load_failure
+                    or (
+                        not self.layerwise_offload
+                        and self.num_kv_cache_groups > 1
+                        and not self.use_kvpp
+                        and not self.dflash_draft_layer_names
+                    )
+                )
                 and recv_thread.external_slot_release_waiter is None
             ):
                 async_stream = next(iter(streams))

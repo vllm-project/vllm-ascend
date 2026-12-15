@@ -499,7 +499,7 @@ def test_reuse_get_failure_exits_without_releasing_device_wait(raises, block_key
     assert process.exitcode == 1
 
 
-def _run_async_reset_pipeline(result_queue: multiprocessing.Queue) -> None:
+def _run_async_reset_pipeline(result_queue: multiprocessing.Queue, multi_group: bool) -> None:
     torch.npu.set_device(0)
     streams = [torch.npu.Stream(), torch.npu.Stream()]
     signal_stream, get_stream = torch.npu.Stream(), torch.npu.Stream()
@@ -523,6 +523,11 @@ def _run_async_reset_pipeline(result_queue: multiprocessing.Queue) -> None:
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.kv_recv_thread = receiver
     worker._device_prefetch_window = True
+    receiver.abort_on_load_failure = multi_group
+    worker.num_kv_cache_groups = 6 if multi_group else 1
+    worker.layerwise_offload = False
+    worker.dflash_draft_layer_names = frozenset()
+    worker.use_kvpp = False
     completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream, torch.npu.Stream())
     worker._layer_load_completions = {0: completion}
 
@@ -544,6 +549,11 @@ def _run_async_reset_pipeline(result_queue: multiprocessing.Queue) -> None:
                 completion.wait()
                 observed[step : step + 1].copy_(kv)
                 worker._finish_npu_layer_loads()
+                assert receiver._previous_load_reset is not None
+                if step % 3 == 0:
+                    completion.reset()
+                    worker._finish_npu_layer_loads()
+                    assert receiver._previous_load_reset is not None
         receiver.wait_for_load_reset()
         result_queue.put(observed.cpu().tolist())
     finally:
@@ -551,12 +561,13 @@ def _run_async_reset_pipeline(result_queue: multiprocessing.Queue) -> None:
         receiver.join(timeout=5)
 
 
-def test_async_reset_reuses_one_signal_across_streams() -> None:
+@pytest.mark.parametrize("multi_group", [False, True])
+def test_async_reset_reuses_one_signal_across_streams(multi_group: bool) -> None:
     if not torch.npu.is_available():
         pytest.skip("requires an NPU")
     context = multiprocessing.get_context("spawn")
     results = context.Queue()
-    process = context.Process(target=_run_async_reset_pipeline, args=(results,))
+    process = context.Process(target=_run_async_reset_pipeline, args=(results, multi_group))
     process.start()
     process.join(timeout=120)
     if process.is_alive():

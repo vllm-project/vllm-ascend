@@ -1694,3 +1694,43 @@ def test_gva_reset_orders_next_get_and_consumer(monkeypatch, failed):
     second.wait_event.assert_called_once_with(fence)
     receiver.wait_for_load_reset()
     assert order == ["reset", "get"]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {"use_kvpp": True},
+        {"dflash_draft_layer_names": {"draft"}},
+        {"_device_prefetch_window": False},
+        {"num_kv_cache_groups": 1},
+    ],
+)
+def test_multi_group_deferred_reset_guards(monkeypatch, override):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    receiver = make_receiver()
+    receiver.abort_on_load_failure = True
+    worker.kv_recv_thread = receiver
+    worker.num_kv_cache_groups = 6
+    worker.layerwise_offload = False
+    worker.use_kvpp = False
+    worker.dflash_draft_layer_names = frozenset()
+    worker._device_prefetch_window = True
+    worker.__dict__.update(override)
+    worker._layer_load_completions = make_completions(1)
+    completion = worker._layer_load_completions[0]
+    stream = Mock()
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
+    completion.prepare()
+    completion.wait()
+    completion.record()
+    worker._finish_npu_layer_loads()
+    assert receiver.abort_on_load_failure
+    completion.done.reset.assert_called_once_with(stream)
+    if override:
+        stream.record_event.return_value.synchronize.assert_called_once_with()
+        stream.synchronize.assert_called_once_with()
+        assert receiver._previous_load_reset is None
+    else:
+        stream.synchronize.assert_not_called()
+        assert receiver._previous_load_reset is stream.record_event.return_value
