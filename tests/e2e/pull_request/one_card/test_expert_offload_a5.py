@@ -247,11 +247,7 @@ class ExpertOffloadAuditWorker:
                 {name: tensor.data_ptr() for name, tensor in buffer.items()} for buffer in manager.full_pool.buffers
             ],
             "capture_sizes": sorted(
-                {
-                    desc.num_tokens
-                    for descs in runner.cudagraph_manager._capture_descs.values()
-                    for desc in descs
-                }
+                {desc.num_tokens for descs in runner.cudagraph_manager._capture_descs.values() for desc in descs}
             ),
             "layer_names": [binding.layer_name for binding in bindings],
             "loaded": all(binding.host_store.prepared for binding in bindings),
