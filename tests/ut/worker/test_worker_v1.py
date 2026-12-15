@@ -1352,7 +1352,7 @@ class TestNPUWorker(TestBase):
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
             mock_allocator.get_current_usage.assert_called_once()
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
                 mock_context.__enter__.assert_called_once()
                 worker.model_runner.load_model.assert_called_once_with()
