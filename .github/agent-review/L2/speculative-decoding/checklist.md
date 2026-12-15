@@ -1,7 +1,7 @@
 # L2 Speculative Decoding Review Checklist
 
 Review draft proposal, target verification, rejection sampling and their state.
-Follow the [shared review workflow](../code-change-principles/checklist.md).
+Follow the [shared review workflow](../speculative-decoding-common/checklist.md).
 
 ## Upstream adapters
 

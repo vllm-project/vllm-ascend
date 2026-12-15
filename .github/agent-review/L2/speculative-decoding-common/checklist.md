@@ -1,4 +1,4 @@
-# L2 Code Change Principles
+# L2 Shared Speculative Decoding Review Workflow
 
 Use this workflow once per review, including changes that span multiple domains.
 At each step, apply the relevant checks from all matching domain checklists.
@@ -6,7 +6,7 @@ Combine their findings into one report.
 
 ## 1. Establish the baseline
 
-- `L2-code-change-principles#baseline` [Default: SHOULD-FIX]: Treat the patch
+- `L2-speculative-decoding-common#baseline` [Default: SHOULD-FIX]: Treat the patch
   as an unproven proposal. Confirm the requested scope, base, head and pinned
   upstream revision. Derive the expected behavior from the base production
   caller and first affected consumer. Compare the pinned implementation and
@@ -14,7 +14,7 @@ Combine their findings into one report.
 
 ## 2. Judge the smallest correct change
 
-- `L2-code-change-principles#minimal-change` [Default: SHOULD-FIX]: Apply the same
+- `L2-speculative-decoding-common#minimal-change` [Default: SHOULD-FIX]: Apply the same
   checks to the patch and each suggested fix. First ask whether the whole
   mechanism can be removed. Prefer the pinned upstream implementation, then
   a compatible Ascend helper. Verify width, signedness and per-item semantics
@@ -26,11 +26,11 @@ Combine their findings into one report.
   moving work or releasing state. Share code only across compatible lifecycles.
   Require a reachable failure to justify each added guard, fallback, allowlist,
   field, helper or forwarded argument.
-- `L2-code-change-principles#ownership` [Default: MUST-FIX]: Keep dispatch,
+- `L2-speculative-decoding-common#ownership` [Default: MUST-FIX]: Keep dispatch,
   eligibility and state with their owner. Remove callers' dependencies on
   private state or duplicated policy. Use the existing interface when it
   establishes eligibility and the normal path otherwise.
-- `L2-code-change-principles#oversized-conditional` [Default: MUST-FIX]: Require
+- `L2-speculative-decoding-common#oversized-conditional` [Default: MUST-FIX]: Require
   removal of every oversized conditional that bundles separate decisions or
   obscures what its predicates protect. Identify each one separately, including
   nested branches and compound expressions in helpers, assignments, or return
@@ -45,14 +45,14 @@ Combine their findings into one report.
   duplication. Cite surviving restrictions and keep the finding open until
   the bundled decision is removed. Preserve independent guards that prevent
   distinct reachable failures at their owning boundaries.
-- `L2-code-change-principles#configuration-specific-optimization` [Default: MUST-FIX]:
+- `L2-speculative-decoding-common#configuration-specific-optimization` [Default: MUST-FIX]:
   Require removal of fast paths tailored to a single configuration value, input
   shape, or benchmark workload. Trace dispatch to its owner and check neighboring
   supported inputs. Use the existing path or a parameterized implementation that
   covers the supported range. Keep guards required for correctness or kernel
   compatibility. Require matched measurements across representative supported
   inputs before using performance to select an algorithm.
-- `L2-code-change-principles#redundant-validation` [Default: MUST-FIX]: Remove a
+- `L2-speculative-decoding-common#redundant-validation` [Default: MUST-FIX]: Remove a
   guard, fallback, allowlist, field, helper, or forwarded argument when the
   caller already establishes the guarantee or the addition prevents no
   reachable failure. Keep necessary checks at the owning boundary. Trace skip
@@ -62,12 +62,12 @@ Combine their findings into one report.
 
 ## 3. Check the PR description, evidence, and regression coverage
 
-- `L2-code-change-principles#validation` [Default: SHOULD-FIX]: Match claims to
+- `L2-speculative-decoding-common#validation` [Default: SHOULD-FIX]: Match claims to
   the reviewed revisions. Trace the same supported input through base and
   head, including skip and no-op paths. Check compiler and runtime claims
   against a focused reproducer and compiled output or runtime evidence.
   Limit microbenchmark conclusions to the measured operation.
-- `L2-code-change-principles#test-reuse` [Default: SHOULD-FIX]: Inspect existing
+- `L2-speculative-decoding-common#test-reuse` [Default: SHOULD-FIX]: Inspect existing
   tests, fixtures and helpers first. Extend the nearest production-path test
   before adding one. Prefer a case that fails on base and passes on head.
   Require a distinct observable failure for each case. Count parameterized

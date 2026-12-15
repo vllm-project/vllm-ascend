@@ -88,7 +88,7 @@ domains:
       - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
       - "tests/e2e/nightly/single_node/ops/tilelang/**"
   # Keep these paths in sync with the speculative-decoding and replay-ssm domains.
-  - name: code-change-principles
+  - name: speculative-decoding-common
     description: shared implementation and test checks for speculative decoding and ReplaySSM
     paths:
       - "vllm_ascend/worker/v2/spec_decode/**"
