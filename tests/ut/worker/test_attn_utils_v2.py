@@ -4286,6 +4286,23 @@ def _assert_runtime_views_isolated(backing: torch.Tensor, views) -> None:
                 assert torch.count_nonzero(other) == 0
 
 
+def test_standard_attention_views_use_kernel_blocks_and_backing_offset():
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
+
+    args = dict(block_size=32, num_kv_heads=2, head_size=16, dtype=torch.bfloat16)
+    config, backing, groups, offsets = _build_runtime_view_fixture(
+        [
+            ("a", FullAttentionSpec(**args), InklingSconvBackend),
+            ("b", SlidingWindowSpec(**args, sliding_window=64), InklingSconvBackend),
+        ]
+    )
+    caches = attn_utils.create_kv_cache_runtime_views(config, backing, groups, [16, 16], {})
+    for name, view in caches.items():
+        assert view.shape == (4, 2, 16, 32)
+        assert view.data_ptr() == backing.data_ptr() + offsets[name]
+    _assert_runtime_views_isolated(backing, tuple(caches.values()))
+
+
 def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 

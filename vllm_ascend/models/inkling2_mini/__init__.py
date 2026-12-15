@@ -51,15 +51,6 @@ def configure_inkling2_mini(vllm_config: VllmConfig) -> None:
     spec.enforce_eager = True
 
 
-def get_model_kv_cache_allocator(vllm_config: VllmConfig):
-    """Resolve the model's allocation and view layout override."""
-    if is_inkling2_mini(vllm_config):
-        from vllm.v1.worker.utils import allocate_kv_cache
-
-        return allocate_kv_cache
-    return None
-
-
 def get_model_load_context(vllm_config: VllmConfig):
     """Select any model-specific setup needed around construction."""
     if is_inkling2_mini(vllm_config):

@@ -106,7 +106,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.inkling2_mini import get_model_kv_cache_allocator
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -1495,6 +1494,9 @@ def _runtime_cache_groups(
             yield group, group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
 
 
+_STANDARD_ATTENTION_SPECS = (AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
+
+
 def create_kv_cache_runtime_views(
     kv_cache_config: KVCacheConfig,
     backing: torch.Tensor,
@@ -1533,6 +1535,7 @@ def create_kv_cache_runtime_views(
         for name in group.layer_names:
             layer_spec = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
             descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
+            standard_attention = type(layer_spec) in _STANDARD_ATTENTION_SPECS
             if get_shapes_and_dtypes is not None:
                 cache_shapes, dtypes = get_shapes_and_dtypes(
                     layer_spec,
@@ -1547,7 +1550,11 @@ def create_kv_cache_runtime_views(
                 cache_shapes = tuple((num_blocks, *shape) for shape in layer_spec.shapes)
                 dtypes = layer_spec.dtypes
                 uses_contiguous = False
-            elif isinstance(layer_spec, CircularBufferSpec) or is_hidden_state_cache_spec(layer_spec):
+            elif (
+                standard_attention
+                or isinstance(layer_spec, CircularBufferSpec)
+                or is_hidden_state_cache_spec(layer_spec)
+            ):
                 # Upstream single-tensor specs without an Ascend hook (e.g.
                 # extract_hidden_states and generic circular buffers) use
                 # upstream's [B, H, N, D] views directly. Narrow descriptor to
@@ -1561,6 +1568,7 @@ def create_kv_cache_runtime_views(
                     num_blocks,
                     layout,
                     layer_descriptor,
+                    kernel_block_size=kernel_block_size if standard_attention else None,
                 )
                 continue
             else:
@@ -1660,6 +1668,20 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
 )
 
 
+def can_share_standard_attention_pool(
+    vllm_config: VllmConfig, layout: KVCacheLayout, specs: Iterable[KVCacheSpec]
+) -> bool:
+    """Keep the planner budget and allocation path in sync for upstream single-tensor views."""
+    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    return (
+        getattr(text_config, "model_type", None) == "inkling2_loop_text"
+        and layout.is_block_compact
+        and not layout.is_block_outermost
+        and KVPPConfig.from_vllm_config(vllm_config).size == 1
+        and all(type(spec) in _STANDARD_ATTENTION_SPECS and not getattr(spec, "store_on_host", False) for spec in specs)
+    )
+
+
 def _can_use_unified_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
@@ -1668,7 +1690,8 @@ def _can_use_unified_kv_cache(
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES:
-        return False
+        specs = (spec for group in kv_cache_config.kv_cache_groups for spec in get_group_layer_layouts(group).values())
+        return can_share_standard_attention_pool(vllm_config, layout, specs)
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
     if not layout.is_block_compact or layout.is_block_outermost:
@@ -1711,10 +1734,6 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
-    model_allocator = get_model_kv_cache_allocator(vllm_config)
-    if model_allocator is not None:
-        return model_allocator(kv_cache_config, device, layout, kernel_block_sizes)
-
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 

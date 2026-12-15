@@ -27,8 +27,9 @@ from vllm_ascend.worker.v2.attn_utils import (
 
 
 def _config():
-    layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
+    layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True, is_block_outermost=False)
     return SimpleNamespace(
+        additional_config={},
         attention_config=AttentionConfig(),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="gemma4_text"), use_mla=False),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout, cache_dtype="auto"),
@@ -81,7 +82,9 @@ def test_partial_model_configs_keep_existing_path(config):
 
 @pytest.mark.parametrize("sliding_groups", [4, 5])
 @pytest.mark.parametrize("supports_shared", [False, True])
-@pytest.mark.parametrize("model_type", ["gemma4_text", "other_full_sliding_model", "step3p5", "step3p7"])
+@pytest.mark.parametrize(
+    "model_type", ["gemma4_text", "other_full_sliding_model", "step3p5", "step3p7", "inkling2_loop_text"]
+)
 def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, supports_shared, model_type):
     config = _config()
     config.model_config.hf_text_config.model_type = model_type
@@ -97,7 +100,7 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, s
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
     # Divisible by both five and six; the unsupported runner must retain scaling.
     available = 60 * cache.kv_cache_tensors[0].size
-    shares_pool = supports_shared and model_type in ("step3p5", "step3p7", "gemma4_text")
+    shares_pool = supports_shared and model_type in ("step3p5", "step3p7", "gemma4_text", "inkling2_loop_text")
     expected = available if shares_pool else available // (sliding_groups + 1)
     assert worker._scale_kv_cache_memory_for_multi_group(available) == expected
 
@@ -105,7 +108,14 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, s
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
 @pytest.mark.parametrize(
     "model_type,sliding_groups",
-    [("gemma3_text", 5), ("gemma4_text", 5), ("step3p5", 5), ("step3p7", 5), ("gemma3_text", 0)],
+    [
+        ("gemma3_text", 5),
+        ("gemma4_text", 5),
+        ("step3p5", 5),
+        ("step3p7", 5),
+        ("inkling2_loop_text", 5),
+        ("gemma3_text", 0),
+    ],
 )
 def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_source, model_type, sliding_groups):
     config = _config()
@@ -154,7 +164,7 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
 
     result = worker.determine_available_memory()
 
-    shares_pool = model_type in ("step3p5", "step3p7", "gemma4_text")
+    shares_pool = model_type in ("step3p5", "step3p7", "gemma4_text", "inkling2_loop_text")
     expected = available if shares_pool else available // (sliding_groups + 1)
     assert result == expected
     assert worker.available_kv_cache_memory_bytes == expected
