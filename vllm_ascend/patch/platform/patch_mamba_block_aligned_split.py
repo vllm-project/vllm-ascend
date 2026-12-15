@@ -137,12 +137,49 @@ def _mamba_block_aligned_split(
                     request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=block_size
                 )
             scheduled_end = num_computed_tokens + num_new_tokens
+            if (
+                vllm_version_is("0.34.0") and self.mamba_has_prefill_checkpoint_blocks
+                and getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
+                and not request.has_encoder_inputs
+                and request.num_tokens == request.num_prompt_tokens
+                and scheduled_end < request.num_prompt_tokens
+            ):
+                # If an ordinary text prefill fits in a fresh batch, reserve
+                # its internal checkpoint and finish it together on that step.
+                # Requests longer than the batch capacity keep chunked prefill.
+                spec = self.vllm_config.speculative_config
+                draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+                full_step = min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens - draft_slots)
+                if 0 < request.num_prompt_tokens - num_computed_tokens <= full_step:
+                    return 0
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
                 if chunked_tokens > 0:
                     num_new_tokens = chunked_tokens
             elif num_computed_tokens < last_cache_position < scheduled_end:
-                num_new_tokens = last_cache_position - num_computed_tokens
+                internal_checkpoint = False
+                if (
+                    vllm_version_is("0.34.0") and self.mamba_has_prefill_checkpoint_blocks
+                    and getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
+                    and scheduled_end >= request.num_prompt_tokens
+                ):
+                    from vllm.v1.kv_cache_interface import (
+                        get_mamba_prefill_checkpoint_position,
+                        is_mamba_prefill_checkpoint_valid,
+                    )
+
+                    alignment = self.kv_cache_manager.coordinator._cache_hit_alignment_tokens
+                    boundary = get_mamba_prefill_checkpoint_position(
+                        scheduled_end, alignment, False,
+                        num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                    )
+                    internal_checkpoint = boundary == last_cache_position and is_mamba_prefill_checkpoint_valid(
+                        query_start=num_computed_tokens, query_end=scheduled_end,
+                        checkpoint_position=boundary, hash_block_size=self.hash_block_size,
+                        mamba_block_size=block_size, checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
+                    )
+                if not internal_checkpoint:
+                    num_new_tokens = last_cache_position - num_computed_tokens
 
             # AscendStore looks up complete, verified prompt pages for a
             # sparse-index hybrid. The speculative scheduler can stop one
