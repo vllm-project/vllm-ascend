@@ -49,10 +49,11 @@
   The operators run as part of prefill outside graph replay.
 - The kernels specialize by tiling, layout, and optional inputs. Request and
   query offsets remain runtime values. The request tile rounds the group size
-  up to a power of two. For up to 16 requests with INT32 indices and 128 SWA
+  up to a power of two. For up to 64 requests with INT32 indices and 128 SWA
   columns, a program packs 64 SWA-only rows or 16 rows with 512 compressed
   columns. The latter reuses request offsets across all five 128-column
-  tiles, including for short replay groups. Other layouts use column tiles.
+  tiles, including for short replay groups. Larger groups and other layouts
+  use column tiles.
 
 ## Origin and Differences
 
@@ -67,6 +68,8 @@ results against a bit-exact CPU reference. Descriptor cases cover contexts from 
 token to 1M, partial pages and empty requests within a group. Index cases
 exercise 2,047/2,048/2,049 query rows and groups of eight and nine requests
 at the tile-selection boundaries, with strided inputs and padded outputs.
+Groups of 17 and 33 requests exercise larger request tiles. Groups of 64
+and 65 requests cover both sides of the whole-row packing limit.
 INT64 cases include out-of-range indices whose low 32 bits identify a valid row.
 A composed test checks that the resulting indices select the expected physical
 KV rows.
