@@ -16,6 +16,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from .decode_groups import ResidentTransfer, plan_eager_split, plan_transfers
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
@@ -24,6 +25,8 @@ from .lrc_policy import LRCExpertCachePolicy
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    from .conditional_expert_graph import ConditionalExpertGraph
 
 ACL_MEMCPY_DEVICE_TO_HOST = 2
 EXPERTS_PER_HOST_CHUNK = 32
@@ -209,6 +212,7 @@ class LayerOffloadBinding:
             router_weight=cache_router_weight,
             age_weight=cache_age_weight,
         )
+        self._pending_graph_transfer: ResidentTransfer | None = None
         self.topk_weights_cpu: torch.Tensor | None = None
         self.observation_tokens_cpu: torch.Tensor | None = None
         self.cache_stats_log_interval = cache_stats_log_interval
@@ -228,34 +232,38 @@ class LayerOffloadBinding:
             torch.npu.current_stream(self.device).synchronize()
             self.host_store.convert_to_native_layout(self.adapter, self.device)
         self.mapping = ExpertMapBuffer(self.num_experts, self.device)
-        # Capturable descriptors bound route entries by the resident capacity.
+        # A captured decode can run two resident groups.
         self.topk_ids_cpu = torch.empty(
-            self.num_slots, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
+            2 * self.num_slots, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
         self.observation_tokens_cpu = torch.empty(
             1, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
         if self.lrc.router_weight:
             self.topk_weights_cpu = torch.empty(
-                self.num_slots, dtype=torch.float32, device="cpu", pin_memory=self.device.type == "npu"
+                2 * self.num_slots, dtype=torch.float32, device="cpu", pin_memory=self.device.type == "npu"
             )
         # Preserve Parameter objects and their loader metadata.
         for name, tensor in self.resident.items():
             getattr(layer, name).data = tensor
         self.slot_to_expert = tuple(range(self.num_slots))
 
-    def prepare(self, layer, topk_ids, topk_weights=None):
+    @staticmethod
+    def mask_graph_padding(topk_ids, topk_weights):
+        padding = get_forward_context().is_padding
+        if padding is not None:
+            padding = padding[: topk_ids.shape[0], None]
+            # Real rows form the prefix. Reuse the first row's IDs so padding
+            # needs no extra expert loads and still maps to valid slots.
+            topk_ids = torch.where(padding, topk_ids[:1], topk_ids)
+            topk_weights = topk_weights.masked_fill(padding, 0)
+        return topk_ids, topk_weights
+
+    def prepare(self, layer, topk_ids, topk_weights=None, *, allow_split=False):
         # Loading attaches the manager and creates the map before any forward.
         manager = cast(ExpertOffloadManager, self.manager)
-        mapping = cast(ExpertMapBuffer, self.mapping)
         if self.device.type == "npu" and torch.npu.is_current_stream_capturing():
-            padding = get_forward_context().is_padding
-            if padding is not None:
-                padding = padding[: topk_ids.shape[0], None]
-                # Real rows form the prefix. Reuse the first row's IDs so padding
-                # needs no extra expert loads and still maps to valid slots.
-                topk_ids = torch.where(padding, topk_ids[:1], topk_ids)
-                topk_weights = topk_weights.masked_fill(padding, 0)
+            topk_ids, topk_weights = self.mask_graph_padding(topk_ids, topk_weights)
             return (
                 ExpertWeightView(layer, self.resident),
                 self.prepare_graph(topk_ids, topk_weights),
@@ -263,35 +271,41 @@ class LayerOffloadBinding:
                 manager.get_comm(self, layer.moe_config, self.num_slots),
             )
         if not manager.has_prefill:
-            # Only resident selection needs routes on the CPU; prefill loads all experts.
-            ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
-            selected_expert_ids = set(ids_cpu.reshape(-1).tolist())
-            observed = None
+            pool_hit = allow_split and self in manager.full_pool.owners
             num_tokens = manager.num_observed_tokens
+            observed = None
+            if num_tokens or not pool_hit:
+                ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
+                rows = ids_cpu.tolist()
             if num_tokens:
-                scores_cpu = None
+                scores = None
                 if self.lrc.router_weight:
                     if topk_weights is None:
                         raise ValueError("LRC router hotness requires topk_weights")
-                    scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
-                observed = self.lrc.observe(
-                    0,
-                    ids_cpu[:num_tokens].tolist(),
-                    None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
-                )
-            if len(selected_expert_ids) <= self.num_slots:
-                # The blocking route D2H above also fences the previous use of this host map.
-                slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
-                previous_residents = self.slot_to_expert
-                self.load_resident(slot_to_expert, expert_loads)
-                self.record_cache_stats(observed, previous_residents, len(expert_loads))
-                return (
-                    ExpertWeightView(layer, self.resident),
-                    mapping.remap(topk_ids),
-                    topk_weights,
-                    manager.get_comm(self, layer.moe_config, self.num_slots),
-                )
-        # Prefill and decode batches exceeding resident capacity use all experts.
+                    scores = topk_weights[:num_tokens].detach().to(device="cpu", dtype=torch.float32).tolist()
+                observed = self.lrc.observe(0, rows[:num_tokens], scores)
+            if not pool_hit:
+                selected = observed if observed is not None and num_tokens == len(rows) else set().union(*rows)
+                previous = self.slot_to_expert
+                if len(selected) <= self.num_slots:
+                    # Route D2H fences the previous use of the pinned host map.
+                    slots, loads = self.plan_expert_loads(selected)
+                    self.load_resident(slots, loads)
+                    self.record_cache_stats(observed, previous, len(loads))
+                    return (
+                        ExpertWeightView(layer, self.resident),
+                        cast(ExpertMapBuffer, self.mapping).remap(topk_ids),
+                        topk_weights,
+                        manager.get_comm(self, layer.moe_config, self.num_slots),
+                    )
+                budget = self.num_experts - self.num_slots
+                # Every nonresident expert must be loaded at least once.
+                if allow_split and len(selected.difference(previous)) < budget:
+                    plan = plan_eager_split(rows, previous, self.lrc, budget)
+                    if plan is not None:
+                        self.record_cache_stats(observed, previous, sum(len(t.loads) for t in plan.transfers))
+                        return plan
+        # Even a pool hit must join pending graph callbacks and prefetch streams.
         full_weights, host_loads = manager.full_pool.load_layer(self)
         if not manager.has_prefill:
             self.record_cache_stats(observed, self.slot_to_expert, host_loads, full_pool=True)
@@ -351,42 +365,64 @@ class LayerOffloadBinding:
         self.slot_to_expert = slot_to_expert
         cast(ExpertMapBuffer, self.mapping).update(slot_to_expert)
 
-    @torch.inference_mode()
-    def update_graph(self, num_topk_ids) -> None:
-        try:
-            manager = cast(ExpertOffloadManager, self.manager)
-            # Each graph supplies its own fixed length; unused tail entries are stale.
-            ids_cpu = self.topk_ids_cpu[:num_topk_ids]
-            selected_expert_ids = set(ids_cpu.tolist())
-            observed = None
-            assert self.observation_tokens_cpu is not None
-            # This is a stream-ordered D2H snapshot, never a mutable next-batch scalar.
-            num_tokens = int(self.observation_tokens_cpu[0])
-            if num_tokens:
-                scores_cpu = (
-                    self.topk_weights_cpu[:num_topk_ids].reshape(-1, self.top_k)
-                    if self.topk_weights_cpu is not None
-                    else None
-                )
-                observed = self.lrc.observe(
-                    0,
-                    ids_cpu.reshape(-1, self.top_k)[:num_tokens].tolist(),
-                    None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
-                )
-            slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
-            previous_residents = self.slot_to_expert
-            # Report threads have their own current device/stream state.
-            torch.npu.set_device(self.device)
-            with torch.npu.stream(manager.graph_load_stream):
-                self.load_resident(slot_to_expert, expert_loads)
-            self.record_cache_stats(observed, previous_residents, len(expert_loads))
-        except Exception:
-            # torch_npu reports and clears callback exceptions. Do not let the
-            # graph continue with partially overwritten weights and an old map.
-            logger.exception("Expert offload graph callback failed for %s; terminating worker", self.layer_name)
-            os._exit(1)
+    def load_first_graph_group(self, num_topk_ids: int, cut_ids: int) -> bool:
+        # Read only this descriptor and observe the real prefix once per replay.
+        ids = self.topk_ids_cpu[:num_topk_ids]
+        assert self.observation_tokens_cpu is not None
+        num_tokens = int(self.observation_tokens_cpu[0])
+        observed = None
+        if num_tokens:
+            scores = None
+            if self.topk_weights_cpu is not None:
+                scores = self.topk_weights_cpu[:num_topk_ids].reshape(-1, self.top_k)[:num_tokens].tolist()
+            observed = self.lrc.observe(0, ids.reshape(-1, self.top_k)[:num_tokens].tolist(), scores)
 
-    def prepare_graph(self, topk_ids, topk_weights=None):
+        routes = ids.tolist()
+        selected = set(routes)
+        previous = self.slot_to_expert
+        if cut_ids and len(selected) > self.num_slots:
+            first, second = plan_transfers(previous, [set(routes[:cut_ids]), set(routes[cut_ids:])], self.lrc)
+            self._pending_graph_transfer = second
+            loads = len(first.loads) + len(second.loads)
+        else:
+            self._pending_graph_transfer = None
+            first = ResidentTransfer(*self.plan_expert_loads(selected))
+            loads = len(first.loads)
+        self._apply_graph_transfer(first)
+        self.record_cache_stats(observed, previous, loads)
+        return self._pending_graph_transfer is not None
+
+    def _apply_graph_transfer(self, transfer):
+        torch.npu.set_device(self.device)
+        with torch.npu.stream(cast(ExpertOffloadManager, self.manager).graph_load_stream):
+            self.load_resident(transfer.slots, transfer.loads)
+
+    def fail_graph_callback(self) -> None:
+        # torch_npu reports and clears callback exceptions. A graph must not
+        # keep running with an invalid expert map or partially loaded weights.
+        logger.exception("Expert offload graph callback failed for %s; terminating worker", self.layer_name)
+        os._exit(1)
+
+    @torch.inference_mode()
+    def update_graph(self, route_counts: int | tuple[int, int]) -> None:
+        try:
+            if isinstance(route_counts, int):
+                route_counts = (route_counts, 0)
+            self.load_first_graph_group(*route_counts)
+        except Exception:
+            self.fail_graph_callback()
+
+    @torch.inference_mode()
+    def update_second_graph_group(self, _unused: object) -> None:
+        try:
+            transfer = self._pending_graph_transfer
+            self._pending_graph_transfer = None
+            if transfer is not None:
+                self._apply_graph_transfer(transfer)
+        except Exception:
+            self.fail_graph_callback()
+
+    def stage_graph_routes(self, topk_ids, topk_weights=None):
         num_topk_ids = topk_ids.numel()
         # Convert on the device so D2H writes directly into pinned storage.
         self.topk_ids_cpu[:num_topk_ids].copy_(topk_ids.reshape(-1).to(self.topk_ids_cpu.dtype), non_blocking=True)
@@ -399,6 +435,10 @@ class LayerOffloadBinding:
             self.topk_weights_cpu[:num_topk_ids].copy_(topk_weights.reshape(-1).to(torch.float32), non_blocking=True)
         # Replay copies the metadata written for this batch on the execution stream.
         self.observation_tokens_cpu.copy_(self.manager.observation_tokens, non_blocking=True)
+        return num_topk_ids
+
+    def prepare_graph(self, topk_ids, topk_weights=None):
+        num_topk_ids = self.stage_graph_routes(topk_ids, topk_weights)
         torch.npu._launch_host_func(torch.npu.current_stream(self.device), self.update_graph, num_topk_ids)
         return cast(ExpertMapBuffer, self.mapping).remap(topk_ids)
 
@@ -536,6 +576,7 @@ class ExpertOffloadManager:
         self.observation_tokens: torch.Tensor | None = None
         self.graph_load_stream: torch.npu.Stream | None = None
         self.graph_streams = set()
+        self.conditional_graph: ConditionalExpertGraph | None = None
 
     @property
     def has_prefill(self):
@@ -614,15 +655,19 @@ class ExpertOffloadManager:
 
     def shutdown(self) -> None:
         self.unsubscribe_graph_streams()
+        self.conditional_graph = None
         self.dspark_expert_pool = None
 
     def capture_stream(self, _desc):
         # Use the actual NPU stream rather than torch_cuda_wrapper's CUDA cache.
         stream = torch.npu.current_stream(self.device)
+        self.subscribe_graph_stream(stream)
+        return stream
+
+    def subscribe_graph_stream(self, stream) -> None:
         if stream not in self.graph_streams:
             torch.npu._subscribe_report(stream)
             self.graph_streams.add(stream)
-        return stream
 
     def unsubscribe_graph_streams(self) -> None:
         torch.npu.synchronize()
@@ -637,7 +682,10 @@ class ExpertOffloadManager:
             and desc.uniform_token_count is not None
             and desc.uniform_token_count > 0
             and desc.num_tokens % desc.uniform_token_count == 0
-            and all(0 < desc.num_tokens * binding.top_k <= binding.num_slots for binding in self.bindings.values())
+            and all(
+                0 < (desc.num_tokens + 1) // 2 * binding.top_k <= binding.num_slots
+                for binding in self.bindings.values()
+            )
         )
 
     def prepare_graph_capture(self, graph_manager, needs_capture) -> None:
@@ -666,6 +714,17 @@ class ExpertOffloadManager:
         if needs_capture():
             self.device = graph_manager.device
             self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)
+            if self.conditional_graph is None and any(
+                desc.num_tokens * binding.top_k > binding.num_slots
+                for binding in self.bindings.values()
+                for descs in graph_manager._capture_descs.values()
+                for desc in descs
+            ):
+                from .conditional_expert_graph import ConditionalExpertGraph
+
+                self.conditional_graph = ConditionalExpertGraph.create_if_supported(self.device)
+                if self.conditional_graph is not None:
+                    self.subscribe_graph_stream(self.conditional_graph.capture_stream)
             graph_manager._capture_stream = self.capture_stream
             graph_manager.capture = partial(self.capture, graph_manager.capture)
             graph_manager.run_fullgraph = partial(self.run_fullgraph, graph_manager.run_fullgraph)

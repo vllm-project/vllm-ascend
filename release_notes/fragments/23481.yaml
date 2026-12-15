@@ -1,0 +1,8 @@
+pr: 23481
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, expert offload can reduce host-to-device weight transfers by
+      splitting decode batches into groups that fit the resident expert slots.
+      FULL_DECODE_ONLY can capture up to twice as many decode tokens.
+      No configuration changes are required.

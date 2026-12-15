@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import ctypes
 import os
 import subprocess
 import sys
@@ -11,6 +12,8 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
+from vllm_ascend.distributed.expert_transfer.conditional_expert_graph import ConditionalExpertGraph, _AclError
+from vllm_ascend.distributed.expert_transfer.decode_groups import DecodeSplitPlan
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import ACL_MEMCPY_HOST_TO_DEVICE
 
@@ -18,14 +21,26 @@ from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import ACL_M
 def test_graph_capacity_includes_speculative_and_padding_rows():
     manager = ExpertOffloadManager()
     manager.bindings = {"layer": SimpleNamespace(top_k=8, num_slots=68)}
-    for tokens, uniform, expected in ((4, 4, True), (8, 4, True), (16, 4, False), (4, None, False)):
+    for tokens, uniform, expected in ((4, 4, True), (8, 4, True), (16, 4, True), (20, 4, False), (4, None, False)):
         desc = SimpleNamespace(num_tokens=tokens, uniform_token_count=uniform)
         assert manager._supports_graph_descriptor(desc) is expected
-    descs = [SimpleNamespace(num_tokens=n, uniform_token_count=4) for n in (4, 8, 16)]
-    graph = SimpleNamespace(_capture_descs={"full": descs}, _candidates={(3, 0): [descs[-1]]})
+    descs = [SimpleNamespace(num_tokens=n, uniform_token_count=4) for n in (4, 8, 16, 20)]
+    graph = SimpleNamespace(_capture_descs={"full": descs}, _candidates={(3, 0): descs[2:]})
     manager.prepare_graph_capture(graph, lambda: False)
-    assert graph._capture_descs["full"] == descs[:2]
-    assert graph._candidates[(3, 0)] == []
+    assert graph._capture_descs["full"] == descs[:3]
+    assert graph._candidates[(3, 0)] == [descs[2]]
+
+
+def test_conditional_capture_only_falls_back_when_unsupported(monkeypatch):
+    monkeypatch.setattr(ctypes, "CDLL", Mock(return_value=object()))
+    monkeypatch.setattr(ConditionalExpertGraph, "__init__", lambda *args: None)
+    probe = Mock(side_effect=[_AclError("aclmdlRICondHandleCreate", 207000), _AclError("aclmdlRICaptureEnd", 207000)])
+    monkeypatch.setattr(ConditionalExpertGraph, "_probe", probe)
+    assert ConditionalExpertGraph.create_if_supported(torch.device("cpu")) is None
+    with pytest.raises(RuntimeError, match="aclmdlRICaptureEnd"):
+        ConditionalExpertGraph.create_if_supported(torch.device("cpu"))
+    monkeypatch.setattr(ConditionalExpertGraph, "__init__", Mock(side_effect=ModuleNotFoundError(name="acl")))
+    assert ConditionalExpertGraph.create_if_supported(torch.device("cpu")) is None
 
 
 @pytest.mark.parametrize("uniform_token_count", [1, 4])
@@ -39,20 +54,22 @@ def test_decode_dispatch_respects_filtered_graph_capacity(uniform_token_count):
             num_reqs=n,
             uniform_token_count=uniform_token_count,
         )
-        for n in (1, 2, 4)
+        for n in (1, 2, 4, 5)
     }
     graph = object.__new__(CudaGraphManager)
     graph._capture_descs = {CUDAGraphMode.FULL: list(descs.values())}
-    graph._candidates = {(n * uniform_token_count, 0): [descs[n if n < 3 else 4]] for n in range(1, 5)}
-    graph._decode_descs = {(uniform_token_count, 0, 1): [descs[1], descs[1], descs[2], descs[4], descs[4]]}
+    graph._candidates = {(n * uniform_token_count, 0): [descs[4 if n == 3 else n]] for n in range(1, 6)}
+    graph._decode_descs = {(uniform_token_count, 0, 1): [descs[1], descs[1], descs[2], descs[4], descs[4], descs[5]]}
     graph._graphs_captured = True
     graph._lora_dispatch_map = {}
     manager.prepare_graph_capture(graph, lambda: False)
 
-    for n in (1, 2, 3, 4):
+    for n in (1, 2, 3, 4, 5):
         actual = graph.dispatch(n, n * uniform_token_count, uniform_token_count, 0)
         if n <= 2:
             assert actual == descs[n]
+        elif n <= 4:
+            assert actual == descs[4]
         else:
             assert actual.cg_mode == CUDAGraphMode.NONE
             assert actual.num_tokens == n * uniform_token_count
@@ -149,7 +166,7 @@ def test_graph_padding_does_not_load_experts_or_change_real_outputs(
         "ExpertOffloadMoEMethod",
         {"apply"},
         ReferenceMoEMethod,
-        {"_EXTRA_CTX": SimpleNamespace(moe_comm_method=None)},
+        {"_EXTRA_CTX": SimpleNamespace(moe_comm_method=None), "torch": torch, "DecodeSplitPlan": DecodeSplitPlan},
     )()
 
     real_ids = torch.stack([torch.arange(84, 90).roll(row) for row in range(6)])
@@ -180,9 +197,9 @@ def test_graph_padding_does_not_load_experts_or_change_real_outputs(
         torch.testing.assert_close(output[6:], torch.zeros_like(expected), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("graph_callback", [False, True])
+@pytest.mark.parametrize("path", ["eager", "graph", "second_group"])
 def test_partial_transfer_failure_cannot_publish_residency(
-    expert_factory, manager_factory, native_runtime, monkeypatch, graph_callback
+    expert_factory, manager_factory, native_runtime, monkeypatch, path
 ):
     import acl  # type: ignore[import-not-found]
 
@@ -190,6 +207,10 @@ def test_partial_transfer_failure_cannot_publish_residency(
     manager_factory(layer)
     binding = layer._expert_offload_binding
     binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    binding.observation_tokens_cpu.zero_()
+    if path == "second_group":
+        binding.topk_ids_cpu.copy_(torch.tensor([0, 1, 4, 5]))
+        binding.update_graph((4, 2))
     before = binding.slot_to_expert
     host_map = binding.mapping.host_map.clone()
     copy = acl.rt.memcpy_async
@@ -202,11 +223,13 @@ def test_partial_transfer_failure_cannot_publish_residency(
     monkeypatch.setattr(acl.rt, "memcpy_async", fail_second_copy)
     exit_worker = Mock(side_effect=SystemExit(1))
     monkeypatch.setattr(os, "_exit", exit_worker)
-    if graph_callback:
-        binding.topk_ids_cpu[:2].copy_(torch.tensor([4, 5], dtype=torch.int32))
-        binding.observation_tokens_cpu.zero_()
+    if path != "eager":
         with pytest.raises(SystemExit):
-            binding.update_graph(2)
+            if path == "second_group":
+                binding.update_second_graph_group(())
+            else:
+                binding.topk_ids_cpu[:2].copy_(torch.tensor([4, 5]))
+                binding.update_graph(2)
         exit_worker.assert_called_once_with(1)
     else:
         slots, loads = binding.plan_expert_loads({4, 5})
