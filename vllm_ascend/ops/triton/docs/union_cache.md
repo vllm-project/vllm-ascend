@@ -2,12 +2,13 @@
 
 ## Description
 
-On Ascend A5, the Qwen4 Exp prefill-only KV producer can run Union GBSA on
-BF16 pages while retaining MXFP8 history for subsequent chunks and decode.
-Each step builds a compact page table. Each layer restores its own historical
-K/V, then writes the current BF16 rows into that workspace. This preserves
-the current chunk's precision even when its first token shares a page with
-history. The persistent cache stays in the [MXFP8 layout](qsa.md).
+On Ascend A5 (MXFP8) and Ascend A2/A3 (INT8 C8), the Qwen4 Exp prefill-only KV
+producer can run Union GBSA on BF16 pages while retaining quantized history
+for subsequent chunks and decode. Each step builds a compact page table. Each
+layer restores its own historical K/V, then writes the current BF16 rows into
+that workspace. This preserves the current chunk's precision even when its
+first token shares a page with history. The persistent cache stays in the
+[MXFP8 layout](qsa.md) or [INT8 C8 layout](qwen4_exp_c8.md).
 
 ## Parameters
 
@@ -49,26 +50,35 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
-| `cache` | Input | Four tensors | E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]` |
+| `cache` | Input | Four MXFP8 tensors or three INT8 tensors | MXFP8: E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]`; INT8: INT8 K/V `[P, 128, H, D]` and FP32 K scales `[P, H, 128, 1]` (with `v_scale` `[H, D]` keyword argument) |
 | `current_kv` | Input | Two BF16 tensors `[N, H, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
 | `pages`, `destinations`, `restore_indices` | Input | Contiguous integer vectors | Mapping from the planner. The bounded single-request path also permits padded entries. |
 | Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` | Temporary storage owned by this call |
 
-For channel `d`, restore K by multiplying the E4M3 payload by the E8M0
+For MXFP8, restore channel `d` of K by multiplying the E4M3 payload by the E8M0
 scale at `d // 32` for that token. Restore V using the first copy of the
 static scale at channel `d`. Multiplication uses FP32 before conversion to
-BF16. Four programs per KV head restore a page in tiles of 32 tokens. The scatter then
-copies each current row to its nonnegative destination, overwriting any
-restored value there. Only visible rows can be consumed. An empty page list
-returns a single zero page for each output.
+BF16. Four programs per KV head restore a page in tiles of 32 tokens.
+
+For INT8 C8, `_restore_int8_pages` restores K by multiplying the INT8 payload
+`[P, 128, H, D]` or `[P, H, 128, D]` by the per-token FP32 K scale `[P, H, 128, 1]` and restores V
+by multiplying the INT8 payload by the calibrated per-channel FP32 `v_scale`
+`[H, D]` in FP32 before converting to BF16, processing 64-token tiles per KV
+head (`_RESTORE_INT8_ROWS = 64`).
+
+In both formats, `_scatter_current` runs a vector-core-bounded persistent loop
+that copies each current BF16 row to its nonnegative destination within
+`[0, max(M, 1) * 128)`, overwriting any restored value there. Only visible rows
+can be consumed. An empty page list returns a single zero page for each output.
 
 ## Constraints
 
 - `H` is the local KV head count and `D = 256`. The table shows NHD.
-  HND swaps the two axes after the page axis for all four cache tensors
-  and both restored outputs. Current rows stay token-major. K and V share the
-  same page stride and each page is internally contiguous. Scale regions are
-  contiguous.
+  For MXFP8, HND swaps the two axes after the page axis for all four cache
+  tensors and both restored outputs. INT8 C8 K/V pages and restored outputs use
+  NHD or HND, with FP32 K scales always in `[P, H, 128, 1]`.
+  Current rows stay token-major. K and V share the same page stride and each
+  page is internally contiguous. Scale views are dense per page.
 - The planner can use request pages when `N * G >= 16384` and either the
   table has at most 4,096 entries or the CPU bound covers at most 32,768
   active logical pages. A dense request plan can also select this path
@@ -89,12 +99,15 @@ dispatch. See the [Triton implementation](../qwen4_exp/union_cache.py),
 
 ## Test cases
 
-Run the planner tests and the A5 single-device tests from the repository root.
-The shared-prefix attention comparison also requires the Ascend custom operators.
+Run the planner unit tests and the single-device NPU tests from the repository
+root (`test_qwen4_exp_union_cache.py` targets A5 MXFP8; `test_qwen4_exp_c8.py`
+requires A2/A3 INT8 sparse-attention hardware). The shared-prefix attention
+comparison also requires the Ascend custom operators.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_union_cache.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```
 
 The reference constructs the expected BF16 pages directly and overlays
