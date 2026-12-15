@@ -546,8 +546,11 @@ block verification's recovery distribution.
 
 !!! warning
 
-    Entropy Verify can change the sampling distribution in both modes. Evaluate
-    output quality on your workload before using Entropy Verify in production.
+    Entropy Verify can change the sampling distribution in both standard and
+    block verification. Increasing `posterior_alpha` can lower the acceptance
+    threshold for high-entropy tokens. This may improve throughput but reduce
+    output quality. Evaluate both on your workload before using Entropy Verify
+    in production.
 
 #### Synthetic Rejection Sampling
 
