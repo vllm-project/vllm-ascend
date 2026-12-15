@@ -266,8 +266,6 @@ def test_lora_linear_triton_v2_aclgraph_capture_and_no_lora_skip() -> None:
     y_initial = torch.randn(token_count, sum(output_slices), dtype=torch.bfloat16, device="npu")
     y = y_initial.clone()
 
-    # Simulate V2 ForwardContext (no `.capturing` attribute on ForwardContext).
-    v2_fc = SimpleNamespace(additional_kwargs={})
     triton_hits: list[bool] = []
     orig_try_triton = lora_ops._try_lora_linear_triton
 
@@ -278,7 +276,6 @@ def test_lora_linear_triton_v2_aclgraph_capture_and_no_lora_skip() -> None:
 
     with (
         patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
         patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=None)),
         patch.object(lora_ops, "_try_lora_linear_triton", side_effect=spy_try_triton),
         patch.object(wrapper, "_lora_linear_matmul", side_effect=AssertionError("unexpected matmul fallback")),
@@ -326,7 +323,6 @@ def test_lora_linear_triton_v2_aclgraph_capture_and_no_lora_skip() -> None:
     base_graph = torch.npu.NPUGraph()
     with (
         patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
         patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=None)),
         patch.object(lora_ops, "_try_lora_linear_triton", side_effect=AssertionError("should skip when no_lora")),
         patch.object(wrapper, "_lora_linear_matmul", side_effect=AssertionError("should skip when no_lora")),
