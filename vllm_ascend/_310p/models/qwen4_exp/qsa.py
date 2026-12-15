@@ -16,8 +16,6 @@ def dense_paged_qsa(
     index_metadata,
     scale,
     token_budget,
-    *,
-    share_request_kv=False,
 ):
     num_tokens = metadata.num_actual_tokens
     requests = index_metadata.token_to_req[:num_tokens].cpu().tolist()
@@ -34,43 +32,26 @@ def dense_paged_qsa(
     value_cache[pages, offsets] = value.index_select(0, rows)
 
     output.zero_()
-    if share_request_kv:
-        first = 0
-        while first < num_tokens:
-            request = requests[first]
-            last = first + 1
-            while last < num_tokens and requests[last] == request:
-                last += 1
-            if request >= 0:
-                _dense_request(
-                    query,
-                    output,
-                    key_cache,
-                    value_cache,
-                    metadata.block_table[request],
-                    page_size,
-                    positions,
-                    first,
-                    last,
-                    scale,
-                )
-            first = last
-
-        return
-
-    repeats = query.shape[1] // key_cache.shape[2]
-    for row, (request, position) in enumerate(zip(requests, positions, strict=True)):
-        if request < 0 or position < 0:
-            continue
-        indices = torch.arange(position + 1, device=query.device)
-        pages = metadata.block_table[request, indices // page_size].long()
-        offsets = indices % page_size
-        keys = key_cache[pages, offsets].repeat_interleave(repeats, dim=1).transpose(0, 1)
-        values = value_cache[pages, offsets].repeat_interleave(repeats, dim=1).transpose(0, 1)
-        q = query[row].unsqueeze(1)
-        scores = torch.bmm(q * scale, keys.transpose(1, 2)).float()
-        probabilities = scores.softmax(dim=-1).to(values.dtype)
-        output[row].copy_(torch.bmm(probabilities, values).squeeze(1))
+    first = 0
+    while first < num_tokens:
+        request = requests[first]
+        last = first + 1
+        while last < num_tokens and requests[last] == request:
+            last += 1
+        if request >= 0:
+            _dense_request(
+                query,
+                output,
+                key_cache,
+                value_cache,
+                metadata.block_table[request],
+                page_size,
+                positions,
+                first,
+                last,
+                scale,
+            )
+        first = last
 
 
 def _dense_request(query, output, key_cache, value_cache, table, page_size, positions, first, last, scale):
@@ -128,35 +109,29 @@ def configure_paged_qsa(self, vllm_config):
 
     install_qsa_metadata_patch()
 
-    # Limit the shared gather path to single-sequence deployments.
-    self._qsa_share_request_kv = vllm_config.scheduler_config.max_num_seqs == 1
     self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
     speculative = vllm_config.speculative_config
     self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
     # The upstream projections validate TP, and vLLM sizes the KV cache
     # for the requested context. The Torch path uses the local head counts.
+    parallel = vllm_config.parallel_config
+    single_replica_and_stage = parallel.data_parallel_size == parallel.pipeline_parallel_size == 1
+    supported_spec = speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1)
     if self._long_qsa_310 and (
-        vllm_config.model_config.dtype != torch.float16
-        or speculative is not None
-        or vllm_config.parallel_config.data_parallel_size != 1
-        or vllm_config.parallel_config.pipeline_parallel_size != 1
+        vllm_config.model_config.dtype != torch.float16 or speculative is not None or not single_replica_and_stage
     ):
         raise ValueError("310P long QSA requires FP16, DP1, PP1, and MTP disabled.")
     from vllm.config.compilation import CUDAGraphMode
 
-    compilation = vllm_config.compilation_config
     graph_decode = (
-        compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and single_replica_and_stage
         and (speculative is None or vllm_config.scheduler_config.max_num_seqs <= 2)
-        and (speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1))
-        and vllm_config.parallel_config.data_parallel_size == 1
-        and vllm_config.parallel_config.pipeline_parallel_size == 1
     )
-    supported_spec = speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1)
     if (
         vllm_config.cache_config.cache_dtype not in ("auto", "float16")
-        or vllm_config.parallel_config.prefill_context_parallel_size != 1
-        or vllm_config.parallel_config.decode_context_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
         or not supported_spec
         or (not vllm_config.model_config.enforce_eager and not graph_decode)
         or vllm_config.cache_config.enable_prefix_caching
@@ -224,6 +199,5 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
         side_metadata,
         self.impl.scale,
         self._dense_qsa_budget,
-        share_request_kv=self._qsa_share_request_kv,
     )
     return
