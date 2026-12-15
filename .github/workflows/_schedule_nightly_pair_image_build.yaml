@@ -108,6 +108,10 @@ on:
 
 permissions:
   contents: read
+  # The nested build-push-digest job in _schedule_image_build.yaml requests
+  # packages: write, and a called workflow cannot exceed the caller's
+  # permissions. Grant it here so the base-image build can start.
+  packages: write
 
 jobs:
   build-base:
