@@ -141,11 +141,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
-
-if not vllm_version_is("0.35.0"):
-    from vllm.distributed.pp_transport import NcclBroadcast
-
-
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -220,18 +215,11 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        if self.use_pp:
+        # Main creates pp_broadcast through GroupCoordinator, which already
+        # applies Ascend HCCL options and owns the group's lifetime.
+        if self.use_pp and vllm_version_is("0.35.0"):
             assert self.pp_handler is not None
-            broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.35.0"):
-                old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
-            else:
-                sampled_broadcast = self.pp_handler.broadcasts["sampled"]
-                assert isinstance(sampled_broadcast, NcclBroadcast)
-                old_broadcast_group = sampled_broadcast.group
-                for channel in self.pp_handler.broadcasts.values():
-                    assert isinstance(channel, NcclBroadcast) and channel.group is old_broadcast_group
-                    broadcasts.append(channel)
+            old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
@@ -241,11 +229,7 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.35.0"):
-                    self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
-                else:
-                    for channel in broadcasts:
-                        channel.group = broadcast_group
+                self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
@@ -1072,7 +1056,7 @@ class NPUModelRunner(GPUModelRunner):
                 "Fine-grained projection / MLP TP require every step on a captured graph: this step dispatched "
                 "to eager, which desyncs the cross-DP HCCL collectives (mixed or oversized "
                 "batch, a request-arrival step misclassified as prefill, or a full prefill "
-                "scheduled locally — a request sent directly to the decode node)."
+                "scheduled locally â€” a request sent directly to the decode node)."
             )
 
     def supports_v2_triton_warmup(self) -> bool:
@@ -1402,7 +1386,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def sample(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
+        compute_logits the same row count â€” pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)
@@ -1477,7 +1461,7 @@ class NPUModelRunner(GPUModelRunner):
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
-        ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
+        ``execute_model`` tail â€” joining after ``super()._dummy_run`` deadlocks."""
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
