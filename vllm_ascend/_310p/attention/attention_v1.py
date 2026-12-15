@@ -40,6 +40,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, nd_to_nz_spec
+
 MASK_TYPE_NORM_COMPRESS_SELF_ATTENTION = 3
 MASK_TYPE_NORM_COMPRESS_PAGED_ATTENTION = 5
 
@@ -219,8 +221,10 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
         Returns:
             The output tensor after flash attention.
         """
-        real_tokens = int(attn_metadata.seq_lens.sum().item())
-        seq_len = attn_metadata.seq_lens
+        seq_len = get_query_lens_cpu(attn_metadata)
+        if seq_len is None:
+            seq_len = attn_metadata.seq_lens.to(device="cpu", dtype=torch.int32)
+        real_tokens = int(seq_len.sum().item())
         aligned_tokens = int(query.shape[0])
         delta = aligned_tokens - real_tokens
 
@@ -231,6 +235,44 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
 
         mask = attn_metadata.attn_mask
         return self._flash_attention(query, key, value, mask, seq_len, output)
+
+    def forward_sliding_window_310(self, query, attn_metadata, qlens, output):
+        # ATB compressed causal masks do not encode a finite left window.
+        # Keep mask positions on device so draft graph replay reads current
+        # sequence lengths without a device-to-host synchronization.
+        lengths = tuple(int(length) for length in qlens.tolist())
+        num_tokens = int(attn_metadata.num_actual_tokens)
+        assert sum(lengths) == num_tokens
+        layouts = getattr(self, "_swa_mask_layouts_310", None)
+        if layouts is None:
+            layouts = self._swa_mask_layouts_310 = {}
+        if lengths not in layouts:
+            requests = [i for i, length in enumerate(lengths) for _ in range(length)]
+            offsets = [j - length for length in lengths for j in range(length)]
+            requests_cpu = torch.tensor(requests, dtype=torch.int64, pin_memory=True)
+            offsets_cpu = torch.tensor(offsets, dtype=torch.int32, pin_memory=True)
+            layouts[lengths] = (
+                requests_cpu.to(query.device, non_blocking=True),
+                offsets_cpu.to(query.device, non_blocking=True),
+                torch.arange(self.vllm_config.model_config.max_model_len,
+                             dtype=torch.int32, device=query.device),
+                requests_cpu, offsets_cpu,
+            )
+        requests, offsets, keys = layouts[lengths][:3]
+        positions = attn_metadata.seq_lens.index_select(0, requests) + offsets
+        visible = (keys[None, :] <= positions[:, None]) & (
+            keys[None, :] > positions[:, None] - self.sliding_window
+        )
+        mask = (~visible).to(query.dtype).mul_(-10000.0)
+        # ATB accepts a three-dimensional ND mask with NZ KV caches; avoid
+        # a per-step npu_format_cast Identity that cannot be graph-captured.
+        torch_npu._npu_paged_attention_splitfuse(
+            query=query, key_cache=self.key_cache, value_cache=self.value_cache,
+            mask=mask.unsqueeze(0), block_table=attn_metadata.block_tables, seq_len=qlens,
+            context_lens=attn_metadata.seq_lens, num_kv_heads=self.num_kv_heads,
+            num_heads=self.num_heads, scale_value=self.scale, out=output,
+        )
+        return output
 
     def forward_chunked_prefill_310(self, query, attn_metadata, output):
         """
@@ -269,6 +311,30 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
                 device=query.device,
                 non_blocking=True,
             )
+
+        if self.sliding_window is not None:
+            self.forward_sliding_window_310(query, attn_metadata, qlens, output_slice)
+            return output
+
+        if not attn_metadata.causal:
+            # DSpark query blocks attend to the entire block, including future
+            # query positions. The compressed causal mask changes draft semantics.
+            mask_key = (num_actual_tokens, AttentionMaskBuilder310.max_seqlen)
+            masks = getattr(self, "_non_causal_splitfuse_masks", None)
+            if masks is None:
+                masks = self._non_causal_splitfuse_masks = {}
+            if mask_key not in masks:
+                mask_nd = torch.zeros(mask_key, dtype=query.dtype, device=query.device)
+                masks[mask_key] = torch_npu.npu_format_cast(
+                    nd_to_nz_spec(mask_nd).contiguous(), ACL_FORMAT_FRACTAL_NZ
+                )
+            torch_npu._npu_paged_attention_splitfuse(
+                query=query, key_cache=self.key_cache, value_cache=self.value_cache,
+                mask=masks[mask_key], block_table=block_table, seq_len=qlens,
+                context_lens=attn_metadata.seq_lens, num_kv_heads=self.num_kv_heads,
+                num_heads=self.num_heads, scale_value=self.scale, out=output_slice,
+            )
+            return output
 
         if self.support_compressed_mask:
             # splitfuse_v2 requires fixed ND [2048, 2048]; parent build() may set FRACTAL_NZ mask.
@@ -327,6 +393,10 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
             NotImplementedError: If the attention state is not supported on 310P.
         """
         state = attn_metadata.attn_state
+        if self.sliding_window is not None:
+            return self.forward_chunked_prefill_310(query, attn_metadata, output)
+        if not attn_metadata.causal:
+            return self.forward_chunked_prefill_310(query, attn_metadata, output)
         # Condition for PrefillNoCache: No previous tokens have been processed yet
         if state == AscendAttentionState.PrefillNoCache:
             output = self.forward_prefill_310(query, key, value, attn_metadata, output)

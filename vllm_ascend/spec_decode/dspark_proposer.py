@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from typing import Any
+import os
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, get_layers_from_vllm_config
@@ -10,6 +11,8 @@ from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend._310p.ops.dspark_inputs import prepare_dspark_inputs_310
+from vllm_ascend.utils import is_310p
 from vllm_ascend.ascend_forward_context import set_ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -38,7 +41,9 @@ class AscendDSparkProposer(AscendDflashProposer):
     ):
         assert vllm_config.speculative_config is not None
         additional_config = getattr(vllm_config, "additional_config", None) or {}
-        if additional_config.get("enable_reduce_sample", False):
+        if additional_config.get("enable_reduce_sample", False) and not (
+            is_310p() and os.getenv("LATENCY10_TARGET_REDUCE", "0") == "1"
+        ):
             raise ValueError(
                 "DSpark on the v1 model runner does not support "
                 "enable_reduce_sample: the reduced sampling path bypasses the "
@@ -68,7 +73,20 @@ class AscendDSparkProposer(AscendDflashProposer):
             dtype=self.dtype,
             device=self.device,
         )
-        # DSpark runs eager only (Ascend cudagraph unsupported on this path).
+        # DSpark query and context shapes differ from the target dispatcher.
+        # The 310P wrapper maps target capacities to independent draft graphs below.
+        self._dspark_graph_310 = None
+        if (
+            is_310p() and self.use_cuda_graph
+            and self.draft_model_config.hf_config.model_type in ("qwen3", "speculators")
+            and "Qwen3DSparkModel" in self.draft_model_config.architectures
+            and self.speculative_config.draft_sample_method != "probabilistic"
+            and self.vllm_config.parallel_config.data_parallel_size == 1
+            and self.dcp_size == 1
+        ):
+            from vllm_ascend._310p.dspark_graph import DSparkGraphPool310
+
+            self._dspark_graph_310 = DSparkGraphPool310(self)
         self.use_cuda_graph = False
         # Max query tokens depend on whether sampling from anchor or not.
         self.max_query_tokens = self.max_batch_size * self.num_query_per_req
@@ -125,6 +143,13 @@ class AscendDSparkProposer(AscendDflashProposer):
         if kernel_block_sizes is not None and gid < len(kernel_block_sizes):
             return int(kernel_block_sizes[gid])
         return int(kv_cache_spec.block_size)
+
+    def _run_merged_draft(self, **kwargs):
+        graph = self._dspark_graph_310
+        runnable = super()._run_merged_draft
+        if graph is not None and graph.can_run(kwargs):
+            return graph.run(runnable, kwargs)
+        return runnable(**kwargs)
 
     def initialize_attn_backend(
         self,
@@ -235,6 +260,15 @@ class AscendDSparkProposer(AscendDflashProposer):
             if ln in self.attn_layer_names
         }
         self._layer_group_idx = [name_to_gid[name] for name in self.attn_layer_names]
+        if is_310p():
+            for name, gid in zip(self.attn_layer_names, self._layer_group_idx):
+                cache_block_size = all_attn_layers[name].kv_cache[0].shape[-2]
+                table_block_size = self._per_group_kernel_block_sizes[gid]
+                if cache_block_size != table_block_size:
+                    raise ValueError(
+                        f"DSpark cache/table block-size mismatch for {name}: "
+                        f"cache={cache_block_size}, table={table_block_size}"
+                    )
 
         # some buffers need information of groups
         self._per_group_query_slot_mapping_buffers = {
@@ -302,7 +336,11 @@ class AscendDSparkProposer(AscendDflashProposer):
             if gid_block_table is None:
                 continue
             kernel_block_size = self._per_group_kernel_block_sizes[gid]
-            copy_and_expand_dflash_and_dspark_inputs_kernel_single_grid[1,](
+            input_kernel = (
+                prepare_dspark_inputs_310 if is_310p() else
+                copy_and_expand_dflash_and_dspark_inputs_kernel_single_grid[1,]
+            )
+            input_kernel(
                 # Inputs
                 next_token_ids_ptr=next_token_ids,
                 target_positions_ptr=target_positions,

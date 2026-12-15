@@ -34,6 +34,20 @@ _orig_update_dspark = speculator_algos.SUPPORTED_SPECULATORS_TYPES["dspark"]
 
 def _update_dspark(config_dict: dict, pre_trained_config: dict) -> None:
     _orig_update_dspark(config_dict, pre_trained_config)
+    # Qwen3 is a text-only backbone. Some exported DSpark configs retain the
+    # verifier's M-RoPE section metadata alongside default 1D RoPE. Text
+    # positions are identical across all M-RoPE axes; preserve theta and
+    # rotary dimension while dropping that inapplicable section marker.
+    rope = pre_trained_config.get("rope_parameters")
+    if (
+        pre_trained_config.get("model_type") == "qwen3"
+        and isinstance(rope, dict)
+        and rope.get("rope_type", "default") == "default"
+        and "mrope_section" in rope
+    ):
+        pre_trained_config["rope_parameters"] = {
+            key: value for key, value in rope.items() if key != "mrope_section"
+        }
     aux_layer_ids = config_dict["aux_hidden_state_layer_ids"]
     pre_trained_config["dflash_config"] = {
         "mask_token_id": config_dict["mask_token_id"],

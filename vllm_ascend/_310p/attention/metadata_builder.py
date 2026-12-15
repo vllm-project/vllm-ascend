@@ -120,6 +120,17 @@ class AscendAttentionMetadataBuilder310(AscendAttentionMetadataBuilder):
             AscendAttentionState.SpecDecoding,
             AscendAttentionState.ChunkedPrefill,
         )
+        if attn_metadata.attn_state == AscendAttentionState.PrefillNoCache:
+            # Flash attention consumes host sequence lengths. Keep a private
+            # copy alive while TQ1 may still be preparing its queued operators.
+            set_query_lens_cpu(
+                attn_metadata,
+                self._fill_query_lens_cpu(
+                    num_reqs, common_attn_metadata.query_start_loc_cpu, is_drafting=True
+                ),
+            )
+            return attn_metadata
+
         if attn_metadata.attn_state not in splitfuse_states:
             return attn_metadata
 

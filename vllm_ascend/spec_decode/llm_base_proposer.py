@@ -56,6 +56,7 @@ from vllm_ascend.models.kimi_k3_dspark import K3DSparkForCausalLM
 from vllm_ascend.models.llama_eagle3_vwn import Eagle3VwnLlamaForCausalLM
 from vllm_ascend.ops.triton.spec_decode.utils import prepare_inputs_padded_kernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.spec_decode.dspark_sampling import sample_dspark_block
 from vllm_ascend.spec_decode.utils import (
     SlidingWindowAdapter,
     _disable_flash_comm_v1_context,
@@ -562,6 +563,10 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         self._maybe_share_embeddings(target_language_model)
         self._maybe_share_topk_indices(target_language_model)
         self._maybe_share_lm_head(model)
+        if self.method == "dspark":
+            from vllm_ascend.spec_decode.dspark_vocab_adapter import settle_draft_head
+
+            settle_draft_head(self.model, target_language_model, getattr(self, "_quarot_rotation", None))
         # The draft FC, embedding, and lm_head boundaries are now aligned.
         # Release the temporary full-precision rotation before graph capture.
         self._quarot_rotation = None
@@ -1467,7 +1472,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         sample_hidden_states = last_hidden_states[token_indices_to_sample]
 
         draft_probs_step0: torch.Tensor | None = None
-        if get_ascend_config().enable_reduce_sample:
+        if get_ascend_config().enable_reduce_sample and self.method != "dspark":
             if self.method in ("eagle3", "dflash", "mtp"):
                 draft_token_ids, draft_probs_step0 = self.compute_draft_token_ids(
                     sample_hidden_states, sampling_metadata
@@ -1523,26 +1528,29 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     )
                 # Keep FlashComm disabled so the Markov embedding stays whole.
                 with _disable_flash_comm_v1_context():
-                    raw_logits = self.model.compute_logits(sample_hidden_states)
+                    compute_logits = getattr(self.model, "compute_draft_logits", self.model.compute_logits)
+                    raw_logits = compute_logits(sample_hidden_states)
                     if lmhead_tp_enable():
                         # Remove dummy sampling rows before grouping by request.
                         raw_logits = raw_logits[:num_indices]
                     logits = raw_logits.view(-1, self.num_speculative_tokens, raw_logits.shape[-1])
                     num_blk = logits.shape[0]
                     draft_token_ids = self._dspark_draft_buffer[:num_blk]
-                    draft_token_ids[:, 0].copy_(self._dspark_seed_buffer[:num_blk])
                     dspark_probs_list: list[torch.Tensor] = []
-                    for idx in range(self.num_speculative_tokens):
-                        markov_emb = self.model.markov_embed(draft_token_ids[:, idx])
-                        logits_bias = self.model.markov_bias(markov_emb)
-                        logits[:, idx].add_(logits_bias)
-                        if use_probabilistic:
+                    if use_probabilistic:
+                        draft_token_ids[:, 0].copy_(self._dspark_seed_buffer[:num_blk])
+                        for idx in range(self.num_speculative_tokens):
+                            markov_emb = self.model.markov_embed(draft_token_ids[:, idx])
+                            logits_bias = self.model.markov_bias(markov_emb)
+                            logits[:, idx].add_(logits_bias)
                             token_ids, probs = self._sample_draft_from_logits(logits[:, idx], sampling_metadata)
                             draft_token_ids[:, idx + 1].copy_(token_ids)
                             if probs is not None:
                                 dspark_probs_list.append(probs)
-                        else:
-                            draft_token_ids[:, idx + 1].copy_(logits[:, idx].argmax(dim=-1))
+                    else:
+                        sample_dspark_block(
+                            self.model, logits, self._dspark_seed_buffer[:num_blk], draft_token_ids
+                        )
                 if use_probabilistic and dspark_probs_list:
                     # Stack [K x [num_blk, V]] -> [num_blk, K, V] ->
                     # [num_blk * K, V] to match early_exit view logic.
@@ -1694,7 +1702,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
 
             sample_hidden_states = last_hidden_states[token_indices_to_sample]
             draft_probs_step: torch.Tensor | None = None
-            if get_ascend_config().enable_reduce_sample:
+            if get_ascend_config().enable_reduce_sample and self.method != "dspark":
                 if self.method in ("eagle3", "dflash", "dspark", "mtp"):
                     draft_token_ids, draft_probs_step = self.compute_draft_token_ids(
                         sample_hidden_states, sampling_metadata
