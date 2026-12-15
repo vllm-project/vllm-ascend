@@ -104,6 +104,20 @@ def test_pr_update_only_checks_itself(api, pr_event, mergeable, labeled, expecte
     ]
 
 
+def test_unknown_pr_rechecks_rest_node_id_without_writing(api, pr_event, delays, capsys):
+    api.side_effect = [
+        {"state": "open", "mergeable": None, "id": 123, "node_id": "PR_42", "labels": []},
+        retry_page([snapshot(42, "MERGEABLE")]),
+    ]
+    bot.main()
+    assert "PR #42: UNKNOWN" in capsys.readouterr().out
+    assert delays == [10]
+    initial, recheck = api.call_args_list
+    assert initial.args == ("GET", "repos/o/r/pulls/42")
+    assert recheck.args[:2] == ("POST", "graphql")
+    assert recheck.args[2]["variables"]["ids"] == ["PR_42"]
+
+
 def test_unknown_does_not_block_later_pages_or_clear_existing_label(api, capsys):
     unresolved = snapshot(1, "UNKNOWN", labeled=True)
     stale = snapshot(3, "MERGEABLE", labeled=True)
@@ -225,9 +239,12 @@ def test_single_write_is_attempted_once(api, pr_event, capsys, delays, method, c
     assert log.count("::error::Failed to update merge-conflicts on #42") == failed
 
 
-def test_read_retries_back_off(api, delays):
+@pytest.mark.parametrize(
+    "first_error", [urllib.error.URLError(ConnectionResetError()), json.JSONDecodeError("EOF", "{", 1)]
+)
+def test_read_retries_back_off(api, delays, first_error):
     api.side_effect = [
-        urllib.error.URLError(ConnectionResetError()),
+        first_error,
         TimeoutError(),
         urllib.error.HTTPError("", 503, "Unavailable", {}, None),
         page([snapshot(1, "MERGEABLE")]),
@@ -237,13 +254,24 @@ def test_read_retries_back_off(api, delays):
     assert api.call_args_list == [api.call_args_list[0]] * 4
 
 
-@pytest.mark.parametrize("status", [403, 429])
-def test_pr_read_respects_rate_limit_and_stops_on_forbidden(api, pr_event, delays, capsys, status):
+@pytest.mark.parametrize(
+    "status,headers,expected_delays",
+    [
+        (403, {"Retry-After": "15"}, [15]),
+        (429, {"Retry-After": "15"}, [15]),
+        (429, {"X-RateLimit-Remaining": "0", "Retry-After": "15"}, []),
+        (429, {}, [60]),
+    ],
+)
+def test_pr_read_respects_rate_limit_and_stops_on_forbidden(
+    api, pr_event, delays, capsys, status, headers, expected_delays
+):
     api.side_effect = [
-        urllib.error.HTTPError("", status, "Rate limited", {"Retry-After": "15"}, None),
+        urllib.error.HTTPError("", status, "Rate limited", headers, None),
         urllib.error.HTTPError("", 403, "Forbidden", {}, None),
     ]
     bot.main()
-    assert delays == [15]
+    assert delays == expected_delays
+    assert api.call_count == 1 + len(expected_delays)
     log = capsys.readouterr().out
-    assert "::error::" in log and "Forbidden" in log
+    assert "::error::" in log and ("Forbidden" if expected_delays else "Rate limited") in log
