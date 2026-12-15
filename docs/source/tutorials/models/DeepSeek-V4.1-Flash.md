@@ -1403,16 +1403,16 @@ that includes that change to get the optimization with the same serving flags.
 
     | Role | Server | Local DP ranks | Devices per rank | Engine ports |
     |------|--------|----------------|------------------|--------------|
-    | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4) | 7100, 7101 |
-    | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 | 7100-7107 |
+    | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4 × PP1) | 7100, 7101 |
+    | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 (TP1 × PP1) | 7100-7107 |
 
     #### 5.2.2.1 Prepare the DP Launcher {: #5221-prepare-the-dp-launcher }
 
     Save the DP launcher from
     [Section 5.2.1.1](#5211-prepare-the-dp-launcher) as `launch_online_dp.py`
     on both nodes. It divides the node's visible devices among local DP ranks,
-    allocates `tp-size * pcp-size` devices to each rank, and starts one vLLM
-    process per rank.
+    allocates `tp-size * pcp-size * pp-size` devices to each rank, and starts
+    one vLLM process per rank.
 
     The launcher arguments are:
 
@@ -1420,16 +1420,24 @@ that includes that change to get the optimization with the same serving flags.
     |-----------|-------------|
     | `--dp-size` | Global DP size within the Prefill or Decode node group. |
     | `--tp-size` | Tensor-parallel size within each DP rank. |
-    | `--pcp-size` | Prefill context-parallel size; each DP rank uses `tp-size * pcp-size` logical devices. Defaults to `1`. |
+    | `--pcp-size` | Prefill context-parallel size; each DP rank uses `tp-size * pcp-size * pp-size` logical devices. Defaults to `1`. |
+    | `--pp-size` | Pipeline parallel size. Defaults to `1` and is forwarded to the template as `$9`. |
     | `--dp-size-local` | Number of DP ranks started on the current node. |
     | `--dp-rank-start` | First DP rank assigned to this node. It is `0` for both node groups in this 1P1D example. |
     | `--dp-address` | IP address of the node that coordinates the corresponding DP group. Use the Prefill IP on the Prefill node and the Decode IP on the Decode node. |
     | `--dp-rpc-port` | DP coordination port. It must be unused and reachable within the node group. |
     | `--vllm-start-port` | First API port; the launcher increments it for each local DP rank. |
+    | `--template`, `--script` | Path to the shell template. Defaults to `./run_dp_template.sh`. |
 
-    The launcher passes eight positional arguments to `run_dp_template.sh`:
+    The launcher passes nine positional arguments to `run_dp_template.sh`:
     `visible_devices`, `vllm_engine_port`, `dp_size`, `dp_rank`,
-    `dp_address`, `dp_rpc_port`, `tp_size`, and `pcp_size`.
+    `dp_address`, `dp_rpc_port`, `tp_size`, `pcp_size`, and `pp_size`.
+
+    The A2 templates below forward `$9` as `--pipeline-parallel-size` with a
+    default of `1`. This recipe uses PP=1: the
+    layouts keep `dp_size_local × tp_size × pcp_size × pp_size` within the
+    eight devices of each server. Enabling PP requires reducing DP or PCP and
+    re-validating the feature set.
 
     #### 5.2.2.2 Start the Prefill Node {: #5222-start-the-prefill-node }
 
@@ -1471,6 +1479,7 @@ that includes that change to get the optimization with the same serving flags.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -1564,6 +1573,7 @@ that includes that change to get the optimization with the same serving flags.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -1646,9 +1656,9 @@ that includes that change to get the optimization with the same serving flags.
     #### 5.2.2.5 Key Parameter Descriptions
 
     - The A2 layout is 1P1D on two servers: the Prefill server runs
-      DP2/TP1/PCP4 and the Decode server runs DP8/TP1. On each server,
-      local DP ranks multiplied by `tp_size * pcp_size` consume all 8
-      devices: 2 × 4 on Prefill and 8 × 1 on Decode.
+      DP2/TP1/PCP4/PP1 and the Decode server runs DP8/TP1/PP1. On each
+      server, local DP ranks multiplied by `tp_size * pcp_size * pp_size`
+      consume all 8 devices: 2 × 4 × 1 on Prefill and 8 × 1 × 1 on Decode.
     - `--max-num-batched-tokens` is a per-DP-rank budget, not a per-node
       budget. Because PCP4 leaves only two Prefill ranks, `4096` keeps the
       node-level chunk size comparable to a four-rank layout and is the
@@ -2674,6 +2684,7 @@ Select the tab for the target hardware.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -2775,6 +2786,7 @@ Select the tab for the target hardware.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
