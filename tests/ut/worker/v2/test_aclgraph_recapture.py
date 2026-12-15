@@ -131,7 +131,7 @@ class _TestAscendSpecManager(AutoRegressiveAclGraphManager, _BaseDummyManager):
 
 
 class _TestDFlashManager(DFlashAclGraphManager, _BaseDummyManager):
-    """Unsupported speculator manager stand-in for fail-closed tests."""
+    """Uses real DFlashAclGraphManager + AscendGraphManagerMixin.release_graphs."""
 
     def __init__(self, *, speculator: Any = None, **kwargs: Any) -> None:
         _BaseDummyManager.__init__(self, **kwargs)
@@ -339,6 +339,35 @@ def _make_ar_speculator(
     return _FakeARSpeculator()
 
 
+def _make_dspark_speculator(
+    *,
+    old_pool: Any,
+    events: list[str],
+    query_mode: CUDAGraphMode = CUDAGraphMode.FULL_DECODE_ONLY,
+    updatable_graphs: bool = False,
+) -> Any:
+    class _FakeDSparkSpeculator:
+        def __init__(self) -> None:
+            self.draft_graph_replay_metadata: dict[str, Any] | None = {"layer0": object()}
+            self.query_cudagraph_manager = _TestDFlashManager(
+                speculator=self,
+                mode=query_mode,
+                descs=[_make_desc(20), _make_desc(5)] if query_mode != CUDAGraphMode.NONE else [],
+                pool=old_pool,
+                captured=query_mode != CUDAGraphMode.NONE,
+                events=events,
+                event_prefix="spec_query_",
+                updatable_graphs=updatable_graphs,
+            )
+
+        def capture(self) -> None:
+            events.append("dspark_speculator_capture")
+            if self.query_cudagraph_manager.needs_capture():
+                self.query_cudagraph_manager.populate_fresh_graphs()
+
+    return _FakeDSparkSpeculator()
+
+
 def test_recapture_main_model_ordering_pool_and_worker_delegation():
     h = _build_harness(frozen_gc=True, updatable_graphs=True)
     old_graphs = dict(h.mgr.graphs)
@@ -513,21 +542,7 @@ def test_recapture_multi_module_ar_speculator_and_rejects_unsupported_speculator
     assert res["speculator_recaptured_graphs"] == 1
     assert mm_mgr.pool is h.fresh_pool
 
-    # Active DFlashAclGraphManager and generic non-AR CudaGraphManager fail closed.
-    h_dflash = _build_harness()
-    h_dflash.runner.speculator = SimpleNamespace(
-        query_cudagraph_manager=_TestDFlashManager(
-            mode=CUDAGraphMode.FULL_DECODE_ONLY,
-            descs=[_make_desc(16)],
-            pool=h_dflash.old_pool,
-        )
-    )
-    with h_dflash.patches():
-        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
-            h_dflash.worker.release_acl_graphs()
-        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
-            h_dflash.worker.recapture_acl_graphs()
-
+    # Active generic non-Ascend CudaGraphManager subclasses fail closed.
     h_custom = _build_harness()
     h_custom.runner.speculator = SimpleNamespace(
         custom_draft_manager=_BaseDummyManager(
@@ -537,10 +552,103 @@ def test_recapture_multi_module_ar_speculator_and_rejects_unsupported_speculator
         )
     )
     with h_custom.patches():
-        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
+        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager and DFlashAclGraphManager"):
             h_custom.worker.release_acl_graphs()
-        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
+        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager and DFlashAclGraphManager"):
             h_custom.worker.recapture_acl_graphs()
+
+
+def test_recapture_dspark_dflash_full_partial_split_and_metadata_cleanup():
+    h = _build_harness(num_spec_tokens_for_verification=5, updatable_graphs=True)
+    spec = _make_dspark_speculator(old_pool=h.old_pool, events=h.events, updatable_graphs=True)
+    h.runner.speculator = spec
+    old_target = dict(h.mgr.graphs)
+    old_query = dict(spec.query_cudagraph_manager.graphs)
+
+    # 1. Full one-shot recapture resets UpdatableGraphs, clears FIA metadata, and rebinds pool.
+    with h.patches():
+        res = h.worker.recapture_acl_graphs(reset_global_pool=True)
+
+    assert res["released_graphs"] == 4
+    assert res["recaptured_graphs"] == 4
+    assert res["target_released_graphs"] == 2
+    assert res["target_recaptured_graphs"] == 2
+    assert res["speculator_released_graphs"] == 2
+    assert res["speculator_recaptured_graphs"] == 2
+    assert res["pool_reset"] is True
+    assert res["pool_isolated"] is False
+    assert set(res["speculator"]) == {"query_cudagraph_manager"}
+    assert res["speculator"]["query_cudagraph_manager"]["recaptured_graphs"] == 2
+    assert res["speculator"]["query_cudagraph_manager"]["captured_token_counts"] == [5, 20]
+    assert spec.draft_graph_replay_metadata is None
+    assert h.mgr.pool is h.fresh_pool
+    assert spec.query_cudagraph_manager.pool is h.fresh_pool
+    assert all(h.mgr.graphs[d] is not old_target[d] for d in old_target)
+    assert all(spec.query_cudagraph_manager.graphs[d] is not old_query[d] for d in old_query)
+    for g in old_query.values():
+        g.reset.assert_called_once_with()
+
+    # 2. Speculator-only recapture isolates pool, clears stale replay metadata, preserves target.
+    spec.draft_graph_replay_metadata = {"layer0": object()}
+    target_before = dict(h.mgr.graphs)
+    query_before = dict(spec.query_cudagraph_manager.graphs)
+    with h.patches():
+        res_spec = h.worker.recapture_acl_graphs(include_target=False, include_speculator=True)
+
+    assert res_spec["target_released_graphs"] == 0
+    assert res_spec["target_recaptured_graphs"] == 0
+    assert res_spec["speculator_released_graphs"] == 2
+    assert res_spec["speculator_recaptured_graphs"] == 2
+    assert res_spec["pool_reset"] is True
+    assert res_spec["pool_isolated"] is True
+    assert spec.draft_graph_replay_metadata is None
+    assert h.mgr.pool is h.fresh_pool
+    assert h.mgr.graphs == target_before
+    assert spec.query_cudagraph_manager.pool is h.isolated_pools[0]
+    assert all(spec.query_cudagraph_manager.graphs[d] is not query_before[d] for d in query_before)
+
+    # 3. Target-only recapture isolates pool and preserves DSpark query graphs.
+    query_after_spec = dict(spec.query_cudagraph_manager.graphs)
+    with h.patches():
+        res_target = h.worker.recapture_acl_graphs(include_target=True, include_speculator=False)
+
+    assert res_target["target_released_graphs"] == 2
+    assert res_target["target_recaptured_graphs"] == 2
+    assert res_target["speculator_released_graphs"] == 0
+    assert res_target["speculator_recaptured_graphs"] == 0
+    assert res_target["pool_isolated"] is True
+    assert h.mgr.pool is h.isolated_pools[1]
+    assert spec.query_cudagraph_manager.graphs == query_after_spec
+
+    # 4. Split two-step release -> recapture.
+    spec.draft_graph_replay_metadata = {"layer0": object()}
+    with h.patches():
+        rel = h.worker.release_acl_graphs(reset_global_pool=True)
+        assert rel["released_graphs"] == 4
+        assert rel["speculator_released_graphs"] == 2
+        assert spec.query_cudagraph_manager.graphs == {}
+        assert spec.draft_graph_replay_metadata is None
+        rec = h.worker.recapture_acl_graphs(reset_global_pool=False)
+        assert rec["released_graphs"] == 0
+        assert rec["recaptured_graphs"] == 4
+        assert rec["speculator_recaptured_graphs"] == 2
+
+
+def test_recapture_dspark_eager_draft_skipped_and_speculator_only_rejected():
+    h = _build_harness(num_spec_tokens_for_verification=5)
+    spec = _make_dspark_speculator(
+        old_pool=h.old_pool,
+        events=h.events,
+        query_mode=CUDAGraphMode.NONE,
+    )
+    h.runner.speculator = spec
+    with h.patches():
+        res = h.worker.recapture_acl_graphs(reset_global_pool=True)
+        assert res["target_recaptured_graphs"] == 2
+        assert res["speculator"] == {}
+
+        with pytest.raises(RuntimeError, match="No active speculator ACLGraph managers"):
+            h.worker.recapture_acl_graphs(include_target=False, include_speculator=True)
 
 
 def test_partial_recapture_isolates_pools_and_preserves_untouched_side():

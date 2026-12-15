@@ -26,6 +26,7 @@ from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
 from vllm_ascend.worker.v2.utils import communicator_switch, torch_cuda_wrapper
 
@@ -45,7 +46,7 @@ _GraphRefMap = dict[BatchExecutionDescriptor, weakref.ReferenceType[torch.npu.NP
 @dataclass(frozen=True)
 class _SpeculatorManagerPlan:
     name: str
-    manager: AutoRegressiveAclGraphManager
+    manager: AutoRegressiveAclGraphManager | DFlashAclGraphManager
     descriptors: list[BatchExecutionDescriptor]
 
 
@@ -230,10 +231,11 @@ def validate_recapture_scope(
     if include_speculator:
         for name, manager in all_speculators:
             if _is_active_speculator_manager(manager):
-                if not isinstance(manager, AutoRegressiveAclGraphManager):
+                if not isinstance(manager, (AutoRegressiveAclGraphManager, DFlashAclGraphManager)):
                     raise NotImplementedError(
                         f"Speculator ACLGraph manager '{name}' ({type(manager).__name__}) is not yet supported "
-                        "for ACLGraph recapture; only AutoRegressiveAclGraphManager is currently supported."
+                        "for ACLGraph recapture; only AutoRegressiveAclGraphManager and DFlashAclGraphManager "
+                        "are currently supported."
                     )
                 descs = validate_full_decode_manager(manager, label=f"Speculator ACLGraph manager '{name}'")
                 active_speculators.append(_SpeculatorManagerPlan(name=name, manager=manager, descriptors=descs))
