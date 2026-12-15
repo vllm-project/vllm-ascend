@@ -59,7 +59,12 @@ def test_loaded_group_ids_returns_transfer_groups() -> None:
     # prefix-cacheable ones.
     connector = make_facade()
     connector._kv_cache_config = SimpleNamespace(transfer_group_ids=(0, 2))  # type: ignore[attr-defined]
-    assert connector.get_loaded_kv_cache_group_ids(MagicMock()) == (0, 2)
+    request = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 2)
+    request.kv_transfer_params["do_virtual"] = True
+    assert connector.get_loaded_kv_cache_group_ids(request) == ()
+    request.kv_transfer_params["do_virtual"] = False
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 2)
 
 
 def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None:
