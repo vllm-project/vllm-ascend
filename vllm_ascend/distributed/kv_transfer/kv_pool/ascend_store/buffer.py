@@ -5,9 +5,11 @@
 from dataclasses import dataclass
 from enum import Enum
 
-# Device registration includes an aligned slab prefix. Host ranges must never
-# be rounded down: bytes before a Host allocation do not belong to the pool.
-DEVICE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
+# The direct Store registers complete 2 MiB envelopes. Device slabs reserve an
+# aligned prefix; Host allocations must align their base and reserve the tail
+# because bytes before a Host range do not belong to the pool.
+REGISTRATION_ALIGNMENT = 2 * 1024 * 1024
+DEVICE_BUFFER_ALIGNMENT = REGISTRATION_ALIGNMENT
 
 
 class MemoryLocation(Enum):
