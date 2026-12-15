@@ -20,6 +20,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     Multi-LoRA, and to provide the interface for the pytorch punica ops.
     """
 
+    _use_triton_lora = False
+
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
         refresh_all_lora_classes()
@@ -29,33 +31,27 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
-        self._use_torch_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
-            self.lora_config is not None and self.lora_config.max_lora_rank >= 128
+        self._use_triton_lora = ascend_device_type in (AscendDeviceType.A3, AscendDeviceType.A5)
+        self._use_torch_ops = not self._use_triton_lora and (
+            not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS)
+            or (self.lora_config is not None and self.lora_config.max_lora_rank >= 128)
         )
-        if self._use_torch_ops:
-            from vllm.lora.ops.torch_ops import (
-                bgmv_expand,
-                bgmv_expand_slice,
-                bgmv_shrink,
-                sgmv_expand,
-                sgmv_expand_slice,
-                sgmv_shrink,
-            )
+        if self._use_triton_lora:
+            from vllm_ascend.lora import triton_ops as ops
+
+            # A graph can replay with more or fewer live segments than capture.
+            self._seq_lengths.zero_()
+        elif self._use_torch_ops:
+            from vllm.lora.ops import torch_ops as ops
         else:
-            from vllm_ascend.lora.lora_ops import (
-                bgmv_expand,
-                bgmv_expand_slice,
-                bgmv_shrink,
-                sgmv_expand,
-                sgmv_expand_slice,
-                sgmv_shrink,
-            )
-        self.bgmv_expand = bgmv_expand
-        self.bgmv_expand_slice = bgmv_expand_slice
-        self.bgmv_shrink = bgmv_shrink
-        self.sgmv_expand = sgmv_expand
-        self.sgmv_expand_slice = sgmv_expand_slice
-        self.sgmv_shrink = sgmv_shrink
+            from vllm_ascend.lora import lora_ops as ops
+
+        self.bgmv_expand = ops.bgmv_expand
+        self.bgmv_expand_slice = ops.bgmv_expand_slice
+        self.bgmv_shrink = ops.bgmv_shrink
+        self.sgmv_expand = ops.sgmv_expand
+        self.sgmv_expand_slice = ops.sgmv_expand_slice
+        self.sgmv_shrink = ops.sgmv_shrink
         single_lora_slot = (
             self.lora_config is not None
             and self.lora_config.max_loras == 1
@@ -87,6 +83,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         vocab_size,
         **kwargs,
     ) -> None:
+        previous_segments = self.batch_size if self._use_triton_lora else 0
         super().update_metadata(
             mapping,
             lora_index_to_id,
@@ -94,6 +91,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
+        if self._use_triton_lora and self.is_prefill and self.batch_size < previous_segments:
+            # Upstream only refreshes the live prefix. Invalidate stale starts
+            # and IDs by clearing their lengths before the next graph replay.
+            self._seq_lengths[self.batch_size : previous_segments].zero_()
         if self._single_lora_mask is not None:
             token_count = self.indices_len[0]
             assert token_count is not None
@@ -101,6 +102,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
+
+    def _sgmv_metadata(self, rows: int):
+        if not self._use_triton_lora or not self._in_graph_mode():
+            return self.prefill_metadata
+        capacity = min(rows, self._seq_lengths.numel())
+        return (
+            self._seq_start_locs[:capacity],
+            self._seq_lengths[:capacity],
+            self._lora_indices_per_batch[:capacity],
+            capacity,
+            self.max_length,
+            self.token_nums,
+        )
 
     def _shrink_prefill(
         self,
@@ -116,7 +130,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             x,
             w_t_all,
             y,
-            *self.prefill_metadata,
+            *self._sgmv_metadata(x.size(0)),
             scale,
         )
 
@@ -143,7 +157,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             x,
             w_t_all,
             y,
-            *self.prefill_metadata,
+            *self._sgmv_metadata(x.size(0)),
             add_inputs,
         )
 
@@ -172,7 +186,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             x,
             w_t_all,
             y,
-            *self.prefill_metadata,
+            *self._sgmv_metadata(x.size(0)),
             y_offset,
             y_slice_size,
             add_inputs,
@@ -383,7 +397,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         if buffer is not None:
             self.add_shrink(buffer, x, lora_a_stacked, scale, **kwargs)
-            self.add_expand(y, buffer, lora_b_stacked, output_slices, add_inputs=True, **kwargs)
+            self.add_expand(y, buffer, lora_b_stacked, output_slices, **kwargs)
             return
 
         lora_linear(
@@ -407,6 +421,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         lora_b_stacked: tuple[torch.Tensor, ...] | list[torch.Tensor],
         scale: float,
         output_slices: tuple[int, ...] | list[int],
+        add_inputs: bool = True,
     ) -> None:
         lora_a = tuple(lora_a_stacked)
         lora_b = tuple(lora_b_stacked)
@@ -415,7 +430,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         r = lora_b[0].size(-1)
         buffer = self._get_shrink_buffer(len(slices), x.size(0), r, x.device)
         self.add_shrink(buffer, x, lora_a, scale)
-        self.add_expand(y, buffer, lora_b, slices, add_inputs=True)
+        self.add_expand(y, buffer, lora_b, slices, add_inputs=add_inputs)
 
     def get_lora_delta_buffer(
         self,
@@ -540,7 +555,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     ) -> None:
         """
         Ascend-native fused MoE LoRA (v2): static-shape per-row gather via the
-        same bgmv_shrink/bgmv_expand AscendC kernels (csrc/kernels/bgmv_*.cpp)
+        same bgmv_shrink/bgmv_expand pair selected by the wrapper
         used by the dense Linear LoRA layers, instead of grouping rows by a
         data-dependent ``torch.unique`` over active LoRA ids. The previous
         ``torch.unique``/``nonzero`` version produced output whose *shape*
@@ -640,7 +655,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
 
-        if y.size(1) < r:
+        if not self._use_triton_lora and y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).
             # The sequence-classification LoRA head (#53555) can have
             # num_labels < rank, so use the matmul fallback.
@@ -652,7 +667,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             buffer = torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device)
 
         self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
-        if y.dtype in (torch.half, torch.bfloat16):
+        if self._use_triton_lora or y.dtype in (torch.half, torch.bfloat16):
             self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
         else:
             # Ascend bgmv_expand only writes half/bf16 outputs. Compute

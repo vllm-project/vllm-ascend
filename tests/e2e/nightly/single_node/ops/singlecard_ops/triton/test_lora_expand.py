@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.lora import triton_ops
+
+
+@pytest.mark.parametrize(
+    "rows,rank,width,out_dtype,add",
+    [
+        (4, 32, 16, torch.float16, False),  # TP-local slice below rank
+        (8, 8, 8, torch.bfloat16, True),  # GLM narrow projection
+        (32, 8, 12, torch.float32, True),  # partial reduction
+        (128, 16, 257, torch.float32, True),  # partial dot tile
+        (128, 64, 256, torch.float16, False),
+    ],
+)
+@pytest.mark.parametrize("segmented", [False, True])
+def test_expand_eager_and_replay(rows, rank, width, out_dtype, add, segmented):
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    gen = torch.Generator().manual_seed(23427)
+    z = torch.randint(-4, 5, (rows, rank), generator=gen).float() / 64
+    b = torch.randint(-8, 9, (2, width, rank), generator=gen).bfloat16() / 32
+    z_npu, b_npu = z.npu(), b.npu().unsqueeze(1)
+    y = torch.full((rows, width + 5), 0.25, dtype=out_dtype, device="npu")
+    ids = torch.zeros(4 if segmented else rows, dtype=torch.long, device="npu")
+    lengths = torch.full_like(ids, rows // 4)
+    starts = lengths.cumsum(0) - lengths
+
+    def run():
+        if segmented:
+            triton_ops.sgmv_expand_slice(z_npu, b_npu, y, starts, lengths, ids, 4, rows // 4, rows, 2, width, add)
+        else:
+            triton_ops.bgmv_expand_slice(z_npu, b_npu, y, ids, 2, width, add)
+
+    def check(route):
+        expected = torch.full((rows, width + 5), 0.25, dtype=out_dtype)
+        for slot in (0, 1):
+            mask = route == slot
+            delta = z[mask] @ b[slot].float().T
+            expected[mask, 2 : 2 + width] = (delta + (0.25 if add else 0.0)).to(out_dtype)
+        torch.testing.assert_close(y.cpu(), expected, rtol=0, atol=0)
+
+    with patch.object(triton_ops, "_torch_project", side_effect=AssertionError("unexpected Torch fallback")):
+        run()
+        check(torch.zeros(rows, dtype=torch.long))
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            run()
+        # Grow an active segment past the launch hint, then switch all slots.
+        if segmented:
+            sizes = torch.tensor([1, 0, rows - 2, 1])
+            lengths.copy_(sizes)
+            starts.copy_(sizes.cumsum(0) - sizes)
+        route = torch.arange(ids.numel()) % 3 - 1
+        for current in (route, torch.ones_like(route)):
+            ids.copy_(current)
+            y.fill_(0.25)
+            graph.replay()
+            check(current.repeat_interleave(sizes) if segmented else current)

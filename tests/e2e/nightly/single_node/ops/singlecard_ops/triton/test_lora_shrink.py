@@ -22,7 +22,7 @@ from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_lora_shrink_replay(rows, hidden, rank, slots, segmented, dtype):
     if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
-        pytest.skip("The graph Shrink path targets A3 and A5")
+        pytest.skip("The Triton Shrink path targets A3 and A5")
     gen = torch.Generator().manual_seed(23427)
     x = (torch.randn(rows, hidden + 3, generator=gen) * 0.01).to(dtype)
     a = (torch.randn(slots, rank, hidden, generator=gen) * 0.01).to(dtype)
@@ -36,8 +36,7 @@ def test_lora_shrink_replay(rows, hidden, rank, slots, segmented, dtype):
     def run():
         assert try_lora_shrink(x_npu, a_npu, out, ids, 0.5, lengths, hint)
 
-    # Production eager warmup uses AscendC. Do not precompile this variant
-    # by calling the Triton wrapper before capture.
+    # Exercise cold capture separately from the Eager and replay Expand checks.
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):

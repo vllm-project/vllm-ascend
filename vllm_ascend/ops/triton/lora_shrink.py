@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""LoRA A projections for the native Punica path during Ascend graph capture."""
+"""LoRA A projections for Ascend Punica in eager mode and graph capture."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -114,15 +114,15 @@ def _bgmv_dot_kernel(
 
 @triton.jit
 def _segment(ids_ptr, lengths_ptr, seq, rows):
-    # Punica only updates the active prefix. An old start offset can point
-    # into a new segment. Use the same length prefix as native Expand.
+    # Use the same length prefix in both projections. A replay can have
+    # fewer live segments than capture, leaving stale offsets and slots.
     first = tl.full((), 0, tl.int64)
     for begin in range(0, seq, 128):
         i = begin + tl.arange(0, 128)
         lengths = tl.load(lengths_ptr + i, mask=i < seq, other=0)
         first += tl.sum(lengths, axis=0)
     size = tl.minimum(tl.load(lengths_ptr + seq), rows - first)
-    slot = tl.load(ids_ptr + seq)
+    slot = tl.load(ids_ptr + seq, mask=size > 0, other=-1)
     return first, size.to(tl.int32), slot
 
 
