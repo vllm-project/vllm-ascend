@@ -41,6 +41,13 @@ through the actual caller on each affected path.
   nested in helpers or compound assignments and returns. Trace each predicate
   to its owner, reachable input, and first failure it prevents. Splitting or
   extracting the same bundled decision leaves the finding open.
+- `L2-replay-ssm#configuration-specific-optimization` [Default: MUST-FIX]:
+  Require removal of fast paths tailored to a single configuration value, input
+  shape, or benchmark workload. Trace dispatch to its owner and check neighboring
+  supported inputs. Use the existing path or a parameterized implementation that
+  covers the supported range. Keep guards required for correctness or kernel
+  compatibility. Require matched measurements across representative supported
+  inputs before using performance to select an algorithm.
 - `L2-replay-ssm#redundant-validation` [Default: MUST-FIX]: Remove duplicate
   predicates, equivalent branches, and per-step checks of established
   guarantees. Validate stable invariants at their owning boundary. Keep
