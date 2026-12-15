@@ -160,7 +160,8 @@ private:
     uint32_t Q_, Kq_;
     uint32_t baseK_, kPasses_;
     uint32_t wChunkKPasses_;            // kPasses per wL1 ping/pong chunk
-    uint32_t wL1ChunkBytes_;            // wChunkKPasses_ * baseK_ * baseN_
+    uint32_t wL1ChunkBytes_;            // capacity of one weight buffer
+    bool residentWeight_;               // keep a full K by N stripe across this core's M tiles
     uint32_t phaseXChunk_;              // Phase X K-chunk size (tiling-driven)
     uint32_t phaseXFullPairs_;          // number of complete ping+pong iterations
     uint32_t phaseXTail_;              // tail K-bytes after full pairs (0 = no tail)

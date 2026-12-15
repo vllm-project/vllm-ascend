@@ -51,19 +51,48 @@ def test_pertoken_group_cancellation():
     torch.testing.assert_close(actual, expected, rtol=0.001, atol=0)
 
 
-def test_32_row_dynamic_projection_matches_split_rows():
-    m, k, n = 32, 1536, 5120
+@pytest.mark.parametrize(
+    ("token_shape", "k", "n"),
+    [
+        ((), 128, 64),
+        ((4, 1), 128, 64),
+        ((3, 7), 128, 64),
+        ((2, 3, 4), 128, 64),
+        ((32,), 1536, 5120),
+        ((127,), 5120, 1536),
+        ((128,), 5120, 1536),
+        ((256,), 5120, 1536),
+        ((769,), 32, 2576),
+    ],
+)
+def test_dynamic_projection_matches_cpu(token_shape, k, n):
     rng = torch.Generator().manual_seed(17641)
-    x = torch.randint(-127, 128, (m, k), dtype=torch.int8, generator=rng).npu()
-    weight = nd_to_zn(torch.randint(-127, 128, (n, k), dtype=torch.int8, generator=rng).npu())
-    scale = (0.001 + 0.008 * torch.rand(n, generator=rng)).npu()
-    pt = (0.002 + 0.04 * torch.rand(m, generator=rng)).npu()
+    x = torch.randint(-7, 8, (*token_shape, k), dtype=torch.int8, generator=rng)
+    weight = torch.randint(-7, 8, (n, k), dtype=torch.int8, generator=rng)
+    scale = torch.randint(-8, 9, (n,), generator=rng).float() / 64
+    pt = torch.randint(-8, 9, token_shape, generator=rng).float() / 16
 
-    actual = quant_batch_matmul(x, weight, scale, pertoken_scale=pt).cpu()
-    expected = torch.cat(
-        [
-            quant_batch_matmul(rows, weight, scale, pertoken_scale=row_scales).cpu()
-            for rows, row_scales in zip(x.chunk(2), pt.chunk(2))
-        ]
-    )
+    # Distinct signed columns expose a stale L1 weight when a core advances to
+    # its next N stripe. The integer dots and binary-fraction scales are exact in FP32.
+    expected = ((x.double() @ weight.double().T).float() * scale * pt[..., None]).half()
+    actual = quant_batch_matmul(x.npu(), nd_to_zn(weight.npu()), scale.npu(), pertoken_scale=pt.npu()).cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("x_stride", "scale_stride"), [(1, 1), (2, 1), (1, 2)])
+def test_shared_weight_with_strided_inputs(x_stride, scale_stride):
+    m, k, n = 13, 96, 80
+    rng = torch.Generator().manual_seed(17641)
+    storage = torch.randint(-7, 8, (1 + m * k * x_stride,), dtype=torch.int8, generator=rng)
+    weight = torch.randint(-7, 8, (n, k), dtype=torch.int8, generator=rng)
+    scale_storage = torch.arange(1, n * scale_stride + 1, dtype=torch.float32) / 64
+    pt = torch.arange(1, m + 1, dtype=torch.float32) / 16
+
+    # Form the view on device so an implicit CPU-to-NPU copy cannot make it dense.
+    x = storage[1::x_stride].view(m, k)
+    x_npu = storage.npu()[1::x_stride].view(m, k)
+    scale = scale_storage[::scale_stride]
+    scale_npu = scale_storage.npu()[::scale_stride]
+    expected = ((x.double() @ weight.double().T).float() * scale * pt[:, None]).half()
+    actual = quant_batch_matmul(x_npu, nd_to_zn(weight.npu()), scale_npu, pertoken_scale=pt.npu()).cpu()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

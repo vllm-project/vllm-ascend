@@ -1,3 +1,5 @@
+import math
+
 import torch
 from torch.library import Library
 
@@ -92,8 +94,24 @@ def quant_batch_matmul_v3_meta(
     transpose_x2: bool = False,
     group_size: int = 0,
 ) -> torch.Tensor:
-    m = x1.size(-1) if transpose_x1 else x1.size(-2)
+    shared_weight_rows = (
+        x1.ndim != 2 and x2.ndim == 2 and pertoken_scale is not None and not transpose_x1 and not transpose_x2
+    )
+    torch._check(
+        x2.ndim >= 2 and (x1.ndim >= 2 or (x1.ndim == 1 and shared_weight_rows)),
+        lambda: (
+            "quant_batch_matmul_v3: expected matrix operands, or a token vector with shared weight and pertoken_scale"
+        ),
+    )
+    if shared_weight_rows:
+        torch._check(
+            pertoken_scale.numel() == math.prod(x1.shape[:-1]),
+            lambda: "quant_batch_matmul_v3: expected one pertoken_scale per row",
+        )
     n = x2.size(-2) if transpose_x2 else x2.size(-1)
+    if x1.ndim == 1:
+        return torch.empty((n,), dtype=torch.float16, device=x1.device)
+    m = x1.size(-1) if transpose_x1 else x1.size(-2)
     return torch.empty(list(x1.shape[:-2]) + [m, n], dtype=torch.float16, device=x1.device)
 
 

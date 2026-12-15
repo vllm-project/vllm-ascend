@@ -22,7 +22,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group
 
-from vllm_ascend._310p.ops.quant_batch_matmul import quant_batch_matmul
+from vllm_ascend._310p.ops.quant_batch_matmul import dynamic_quant_batch_matmul
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -214,26 +214,13 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
         del tp_rank
-        # QBM consumes one scale per row. Fold all leading token dimensions
-        # together so batched prefill and decode use the same weight matrix.
-        quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x.reshape(-1, x.shape[-1]))
-
-        # NOTE(310P):
-        # - Currently, W8A8 dynamic quantization supports only symmetric quantization.
-        output = quant_batch_matmul(
-            quantized_x,
-            layer.weight.data,
-            layer.weight_scale,
-            pertoken_scale=pertoken_scale,
-            transpose_x2=False,
-            output_dtype=x.dtype,
-        )
+        output = dynamic_quant_batch_matmul(x, layer.weight.data, layer.weight_scale)
         if bias is not None:
             # quant_batch_matmul_v3's bias slot is an int32 accumulator bias
             # (pre-dequant); vLLM's linear bias is a floating-point addend,
             # so apply it on the dequantized output instead.
             output = output + bias.to(output.dtype)
-        return output.reshape(*x.shape[:-1], output.shape[-1])
+        return output
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # cast quantized weight tensors into the ZN layout for higher inference speed

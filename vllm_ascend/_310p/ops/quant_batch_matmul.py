@@ -18,6 +18,7 @@
 import os
 
 import torch
+import torch_npu
 
 _OP_NAME = "quant_batch_matmul_v3"
 
@@ -59,7 +60,9 @@ def quant_batch_matmul(
     Wraps torch.ops._C_ascend.quant_batch_matmul_v3.
 
     Args:
-        x1: int8 activation, shape [..., M, K].
+        x1: int8 activation, shape [..., M, K]. With a shared [K, N] weight,
+            per-token scales and both transpose flags false, accepts [*, K]
+            for any leading token shape *, including a single vector [K].
         x2: int8 weight, shape [..., K, N] (ND) or the FRACTAL_NZ tensor in
             [K, N] view carrying the ZN byte layout (storage [K1, N1, 16, 32]
             with a compact [N1, N0, K_tail] section when K % 32 != 0, or the
@@ -69,7 +72,7 @@ def quant_batch_matmul(
         scale: per-channel weight dequant scale, shape [N] (int64
             pre-encoded or fp32), or [1], or [Q, N] for group-wise quant.
         offset: optional fp32 dequant offset added after the matmul.
-        pertoken_scale: optional fp32 per-token activation scale.
+        pertoken_scale: optional fp32 activation scale, one value per token.
         bias: optional int32 accumulator bias, shape [N].
         transpose_x1: x1 is stored as [..., K, M] if True.
         transpose_x2: x2 is stored as [..., N, K] (ND case) if True. Ignored
@@ -78,7 +81,7 @@ def quant_batch_matmul(
             and different.
 
     Returns:
-        Output tensor with shape [..., M, N].
+        Output tensor with shape [..., M, N], or [*, N] for shared-weight tokens.
     """
     _require_quant_batch_matmul()
     if pertoken_scale is not None and pertoken_scale.dtype != torch.float32:
@@ -97,3 +100,13 @@ def quant_batch_matmul(
     if output_dtype is not None and out.dtype != output_dtype:
         out = out.to(output_dtype)
     return out
+
+
+def dynamic_quant_batch_matmul(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Apply a shared quantized weight after per-token dynamic quantization."""
+    # On 310P, npu_dynamic_quant requires at least two dimensions.
+    is_vector = x.ndim == 1
+    activation = x.unsqueeze(0) if is_vector else x
+    quantized, token_scale = torch_npu.npu_dynamic_quant(activation)
+    out = quant_batch_matmul(quantized, weight, scale, pertoken_scale=token_scale, output_dtype=x.dtype)
+    return out.squeeze(0) if is_vector else out

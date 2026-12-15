@@ -62,7 +62,16 @@ struct Int8TilingResult {
     uint32_t baseK;
     uint32_t phaseXChunk;
     uint32_t wChunkKPasses;   // kPasses fetched per MTE2 into wL1 ping/pong
+    bool residentWeight = false;
 };
+
+struct CoreGrid {
+    uint32_t MCoreNum;
+    uint32_t NCoreNum;
+};
+
+static CoreGrid PickCoreGrid(uint32_t aicNum, uint32_t fracM, uint32_t fracN,
+                             const TilingCandidate& tile, const ProblemShape& shape);
 
 // Coalesce paths and per-mTile scale-MTE2 savings:
 //   Q == 1 -> [N] u64 once per mTile  (size = N*8 B,        save cbs-1).
@@ -111,7 +120,7 @@ static Int8TilingResult ComputeInt8Tiling(
     uint64_t ubSize, uint64_t l0aSize, uint64_t l0bSize,
     uint64_t l0cSize, uint64_t l1Size,
     uint32_t isPerTensor, uint32_t scaleType,
-    uint32_t hasPertoken, bool preferFullM)
+    uint32_t hasPertoken, bool preferFullM, bool considerSinglePass)
 {
     constexpr uint32_t ROW_ALIGN = 16;   // Mmad M-tile
     constexpr uint32_t COL_ALIGN = 16;   // FRACTAL_NZ N0
@@ -340,14 +349,42 @@ static Int8TilingResult ComputeInt8Tiling(
     shape.isPerTensor = (isPerTensor != 0);
     shape.scaleType   = scaleType;
 
+    const auto costTile = [&shape](const Int8TilingResult& c) {
+        const uint32_t coalesce = ComputeScaleCoalesce(shape.Q, c.baseN, shape.N,
+                                                       shape.isPerTensor, shape.scaleType);
+        return TilingCandidate{c.baseM, c.baseN, c.baseK, c.phaseXChunk, c.wChunkKPasses, coalesce};
+    };
+    const auto rankTile = [&](const Int8TilingResult& c) {
+        const uint64_t cycles = EstimatePerCoreCriticalPath(costTile(c), shape, aicNum);
+        if (!considerSinglePass || aicNum == 0) return cycles;
+
+        const uint32_t passes = (K + c.baseK - 1) / c.baseK;
+        const uint32_t chunks = (passes + c.wChunkKPasses - 1) / c.wChunkKPasses;
+        if (chunks <= 1) return cycles;
+
+        // Use the same M-sharded grid as EstimatePerCoreCriticalPath.
+        const uint32_t rows = (M + c.baseM - 1) / c.baseM;
+        const uint32_t cols = (N + c.baseN - 1) / c.baseN;
+        const uint64_t waves = static_cast<uint64_t>((rows + aicNum - 1) / aicNum) * cols;
+        const uint64_t setup = waves * qbmv3::MTE2_SETUP_CYC;
+        if (c.wChunkKPasses == 1) {
+            // No earlier K pass can prefetch the next chunk. Bound the
+            // critical path by the cost of issuing all the weight copies.
+            return std::max(cycles, setup * chunks);
+        }
+        if (rows > 1 && rows < aicNum && M % c.baseM != 0 &&
+            M % (static_cast<uint64_t>(aicNum) * ROW_ALIGN) == 0) {
+            // A short final M tile still loads a full weight stripe. When
+            // an even split is possible, charge the launches beyond the
+            // one per stripe already included in the blended estimate.
+            return cycles + setup * (chunks - 1);
+        }
+        return cycles;
+    };
     uint64_t bestCyc = UINT64_MAX;
     Int8TilingResult pick{0, 0, 0, 0, 0};
     for (const auto& c : candidates) {
-        const uint32_t candCoalesce = ComputeScaleCoalesce(
-            Q, c.baseN, N, isPerTensor, scaleType);
-        TilingCandidate tile{c.baseM, c.baseN, c.baseK, c.phaseXChunk,
-                             c.wChunkKPasses, candCoalesce};
-        uint64_t cyc = EstimatePerCoreCriticalPath(tile, shape, aicNum);
+        const uint64_t cyc = rankTile(c);
         if (cyc < bestCyc) {
             bestCyc = cyc;
             pick = c;
@@ -369,13 +406,7 @@ static Int8TilingResult ComputeInt8Tiling(
             const bool tailOk = (tail == 0) ||
                 (tail * 100U >= 75U * c.baseN);
             if (!tailOk) continue;
-            const uint32_t candCoalesce = ComputeScaleCoalesce(
-                Q, c.baseN, N, isPerTensor, scaleType);
-            TilingCandidate ct{c.baseM, c.baseN, c.baseK,
-                                c.phaseXChunk, c.wChunkKPasses,
-                                candCoalesce};
-            uint64_t candCyc = EstimatePerCoreCriticalPath(
-                ct, shape, aicNum);
+            const uint64_t candCyc = rankTile(c);
             if (candCyc > bestCyc) continue;
             bestCbCount = candCb;
             pick = c;
@@ -402,6 +433,58 @@ static Int8TilingResult ComputeInt8Tiling(
                 pick.baseM, pick.baseN, pick.baseK, K, Kq, l1Size);
         }
     }
+    // Compare the usual two-dimensional schedule with an alternative that
+    // covers M in one tile or retains a complete weight stripe across M tiles.
+    if (considerSinglePass && pick.baseM < M) {
+        const bool fullM = std::any_of(candidates.begin(), candidates.end(),
+                                       [M](const Int8TilingResult& c) { return c.baseM >= M; });
+        const uint32_t previousRows = (M + pick.baseM - 1) / pick.baseM;
+        const uint32_t previousCols = (N + pick.baseN - 1) / pick.baseN;
+        const TilingCandidate previousTile = costTile(pick);
+        const CoreGrid previousGrid = PickCoreGrid(aicNum, previousRows, previousCols, previousTile, shape);
+        uint64_t bestCost = EstimatePerCoreWall(previousTile, shape,
+            (previousRows + previousGrid.MCoreNum - 1) / previousGrid.MCoreNum,
+            (previousCols + previousGrid.NCoreNum - 1) / previousGrid.NCoreNum,
+            previousGrid.MCoreNum, previousGrid.NCoreNum);
+        Int8TilingResult best = pick;
+        uint32_t bestColumnTilesPerCore = 0;
+        for (auto c : candidates) {
+            if (fullM && c.baseM < M) continue;
+            if (!fullM) {
+                // One strided GM-to-L1 DMA. K/32 is its 12-bit burst count.
+                // Blocked ZN bounds the 16-bit source stride even for an N tail;
+                // a stripe must not straddle two physical column blocks.
+                static_assert((qbmv3::BLOCKED_ZN_NG - 1U) * COL_ALIGN <= UINT16_MAX);
+                const uint64_t residentBytes = (static_cast<uint64_t>(c.baseM) + c.baseN) * K;
+                if (residentBytes > l1Size || K / K_ALIGN > 4095 ||
+                    (N > qbmv3::BLOCKED_ZN_N_ELEMS && qbmv3::BLOCKED_ZN_N_ELEMS % c.baseN != 0)) continue;
+                c.residentWeight = true;
+                c.wChunkKPasses = (K + c.baseK - 1) / c.baseK;
+            }
+            const uint32_t cb = (N + c.baseN - 1) / c.baseN;
+            const TilingCandidate tile = costTile(c);
+            const uint32_t nc = fullM ? PickCoreGrid(aicNum, 1, cb, tile, shape).NCoreNum : std::min(aicNum, cb);
+            const uint32_t cbsPerCore = (cb + nc - 1) / nc;
+            const uint32_t mTiles = (M + c.baseM - 1) / c.baseM;
+            const uint64_t cost = fullM ? EstimatePerCoreWall(tile, shape, 1, cbsPerCore, 1, nc)
+                : cbsPerCore * EstimatePerCoreWall(tile, shape, mTiles, 1, 1, nc);
+            if (cost < bestCost) {
+                bestCost = cost;
+                best = c;
+                bestColumnTilesPerCore = cbsPerCore;
+            }
+        }
+        // The wall estimate charges a contiguous CopyOut per tile. The kernel
+        // writes one strided burst per output row. On 310P3, keep the previous
+        // schedule when the predicted winner narrows those bursts and revisits
+        // as many column tiles per core as there are 32-byte groups per row.
+        // Reranking the remaining single-pass tiles with the same estimate
+        // also regresses short strided projections.
+        if (best.baseN >= pick.baseN || bestColumnTilesPerCore <= 1 ||
+            bestColumnTilesPerCore < best.baseN / COL_ALIGN) {
+            pick = best;
+        }
+    }
     return pick;
 }
 
@@ -415,11 +498,6 @@ static Int8TilingResult ComputeInt8Tiling(
 // grid: (5, 2) uses all 10; (4, 2) uses 8 but divides M more evenly).
 // Tie-break: larger total cores, then larger mc (more M locality).
 // ============================================================
-struct CoreGrid {
-    uint32_t MCoreNum;
-    uint32_t NCoreNum;
-};
-
 static CoreGrid PickCoreGrid(
     uint32_t aicNum, uint32_t fracM, uint32_t fracN,
     const TilingCandidate& tile,
@@ -633,17 +711,19 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
         ubSizeForPicker -= biasReserve;
     }
 
-    // Match the measured dynamic-linear projection using the logical K before padding.
-    bool preferFullM = false;
-    if (batch == 1 && M == 32 && K == 1536 && N == 5120 && aicNum == 8 &&
+    // Use the logical K to exclude compact K tails, whose final fractal has
+    // a separate load path. Keep other scale and weight layouts on their existing picker.
+    bool considerSinglePass = false;
+    if (batch == 1 && kTail == 0 &&
         hasPertoken && !hasBias && quantGroupNum == 1 && !isPerTensor && !transposeX2) {
         const auto* weight = context->GetInputDesc(1);
         const auto* offset = context->GetOptionalInputShape(3);
         const auto* transposeX1 = attrs ? attrs->GetAttrPointer<bool>(1) : nullptr;
-        preferFullM = weight && weight->GetStorageFormat() == ge::FORMAT_FRACTAL_NZ &&
-                      weight->GetDataType() == ge::DT_INT8 && scaleDesc && scaleDesc->GetDataType() == ge::DT_FLOAT &&
-                      (!transposeX1 || !*transposeX1) && (!offset || offset->GetStorageShape().GetShapeSize() == 0);
+        considerSinglePass = weight && weight->GetStorageFormat() == ge::FORMAT_FRACTAL_NZ &&
+                            weight->GetDataType() == ge::DT_INT8 && scaleDesc && scaleDesc->GetDataType() == ge::DT_FLOAT &&
+                            (!transposeX1 || !*transposeX1) && (!offset || offset->GetStorageShape().GetShapeSize() == 0);
     }
+    const bool preferFullM = considerSinglePass && M == 32 && K == 1536 && N == 5120 && aicNum == 8;
 
     // Picker sees K_padded so UB/L1/L0 sizing reserves space for the
     // zero-padded K-tail. Kernel internally uses K_actual (= K) for
@@ -654,7 +734,7 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
         ubSizeForPicker, l0ASize,
         l0BSize, l0CSize,
         l1Size, isPerTensor, scaleType,
-        hasPertoken, preferFullM);
+        hasPertoken, preferFullM, considerSinglePass);
     if (t.baseM == 0) {
         return ge::GRAPH_FAILED;
     }
@@ -686,8 +766,8 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
     gridShape.hasPertoken = (hasPertoken != 0);
     gridShape.isPerTensor = (isPerTensor != 0);
     gridShape.scaleType = scaleType;
-    CoreGrid grid = PickCoreGrid(aicNum, virtualM, totalColBatch,
-                                  gridTile, gridShape);
+    CoreGrid grid = t.residentWeight ? CoreGrid{1, std::min(aicNum, totalColBatch)}
+                                     : PickCoreGrid(aicNum, virtualM, totalColBatch, gridTile, gridShape);
     uint32_t gridCores = grid.MCoreNum * grid.NCoreNum;
     uint32_t usedCoreNum = std::min(gridCores, std::max(1U, totalWork));
 
@@ -746,13 +826,13 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
     }
     tilingData.set_l2HintMode(l2HintMode);
 
-    // L2 super-tile geometry is disabled: a single super-tile covers the
-    // full work space, and the kernel's outer (mTSuperIdx, nTSuperIdx)
-    // loops collapse to one iteration.
+    // Resident weights stay in L1 for all M tiles. Give each active core
+    // exactly one column stripe per N super-tile before advancing along N.
+    const uint32_t nTileBlock = t.residentWeight ? grid.NCoreNum : totalColBatch;
     tilingData.set_mTileCntL2(1U);
-    tilingData.set_nTileCntL2(1U);
+    tilingData.set_nTileCntL2((totalColBatch + nTileBlock - 1) / nTileBlock);
     tilingData.set_mTileBlock(totalMTiles);
-    tilingData.set_nTileBlock(totalColBatch);
+    tilingData.set_nTileBlock(nTileBlock);
 
     // L0C ping-pong: when 2*baseM*baseN*4 fits L0C, double-buffer L0C so
     // the Mmad of cb_{i+1} on half b can overlap the VDEQ16 of cb_i on
@@ -779,6 +859,7 @@ ASCENDC_EXTERN_C ge::graphStatus TilingQBM(gert::TilingContext* context) {
     // Inner-tile Phase D is disabled: ubCalcM=0 routes the kernel to its
     // single-shot Phase D drain over the full mAligned range.
     tilingData.set_ubCalcM(0U);
+    tilingData.set_residentWeight(t.residentWeight ? 1U : 0U);
 
     context->SetBlockDim(usedCoreNum);
 

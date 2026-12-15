@@ -15,6 +15,8 @@
  */
 #ifndef QUANT_BATCH_MATMUL_V3_TORCH_ADPT_H
 #define QUANT_BATCH_MATMUL_V3_TORCH_ADPT_H
+#include <c10/util/accumulate.h>
+
 namespace vllm_ascend {
 
 at::Tensor quant_batch_matmul_v3(
@@ -28,14 +30,18 @@ at::Tensor quant_batch_matmul_v3(
     bool transpose_x2,
     int64_t group_size)
 {
-    TORCH_CHECK(x1.dim() >= 2 && x2.dim() >= 2,
-                "quant_batch_matmul_v3: x1 and x2 must have rank >= 2");
-    // Output shape matches the op's InferShape: batch dims from x1 + [M, N].
-    const int64_t m = transpose_x1 ? x1.size(-1) : x1.size(-2);
+    // The device kernel advances both operands for each batch. When all token rows
+    // share one weight matrix, pass them to ACLNN as a single matrix instead.
+    const bool shared_weight = x2.dim() == 2 && pertoken_scale.has_value() && !transpose_x1 && !transpose_x2;
+    const bool shared_weight_rows = x1.dim() != 2 && shared_weight;
+    TORCH_CHECK(x2.dim() >= 2 && (x1.dim() >= 2 || (x1.dim() == 1 && shared_weight_rows)),
+                "quant_batch_matmul_v3: expected matrix operands, or a token vector with shared weight and pertoken_scale");
     const int64_t n = transpose_x2 ? x2.size(-2) : x2.size(-1);
-    std::vector<int64_t> out_shape(x1.sizes().begin(), x1.sizes().end() - 2);
-    out_shape.push_back(m);
-    out_shape.push_back(n);
+    auto out_shape = x1.sizes().vec();
+    if (transpose_x1) {
+        out_shape[out_shape.size() - 2] = x1.size(-1);
+    }
+    out_shape.back() = n;
     // Kernel output is FP16 (op_def declares DT_FLOAT16 for all variants).
     at::Tensor out = at::empty(out_shape, x1.options().dtype(at::kHalf));
 
@@ -44,6 +50,26 @@ at::Tensor quant_batch_matmul_v3(
     if (token_scales.has_value() && !token_scales->is_contiguous()) {
         token_scales = token_scales->contiguous();
     }
+    at::Tensor x1_view, out_view;
+    if (shared_weight_rows) {
+        const int64_t rows = c10::multiply_integers(x1.sizes().slice(0, x1.dim() - 1));
+        TORCH_CHECK(token_scales->numel() == rows, "quant_batch_matmul_v3: expected one pertoken_scale per row");
+        x1_view = x1.contiguous().view({rows, x1.size(-1)});
+        token_scales = token_scales->view({rows});
+        out_view = out.view({rows, n});
+    } else if (shared_weight && !x1.is_contiguous()) {
+        // The kernel reads consecutive K elements even for a two-dimensional activation.
+        x1_view = x1.contiguous();
+    }
+    const auto &activation = x1_view.defined() ? x1_view : x1;
+    auto &output = shared_weight_rows ? out_view : out;
+
+    // Per-channel scale DMA also expects adjacent values in the shared-weight path.
+    at::Tensor dense_scale;
+    if (shared_weight && scale.dim() == 1 && !scale.is_contiguous()) {
+        dense_scale = scale.contiguous();
+    }
+    const auto &channel_scale = dense_scale.defined() ? dense_scale : scale;
 
     // The generated aclnn wrapper selects the FRACTAL_NZ / ND kernel variant
     // from x2's storage format, so no format dispatch is needed here.
@@ -51,9 +77,9 @@ at::Tensor quant_batch_matmul_v3(
     // EXEC_NPU_CMD forwards arguments as non-const lvalue references.
     const int64_t dtype = 1;
     EXEC_NPU_CMD(aclnnQuantBatchMatmulV3,
-                 x1,
+                 activation,
                  x2,
-                 scale,
+                 channel_scale,
                  offset,
                  bias,
                  token_scales,
@@ -61,7 +87,7 @@ at::Tensor quant_batch_matmul_v3(
                  transpose_x1,
                  transpose_x2,
                  group_size,
-                 out);
+                 output);
     return out;
 }
 

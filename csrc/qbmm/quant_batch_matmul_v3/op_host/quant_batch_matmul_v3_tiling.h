@@ -65,6 +65,7 @@ TILING_DATA_FIELD_DEF(uint32_t, kTail);            // K % 32; non-zero requires 
 //                                partial VDEQ16 does not race with the
 //                                still-in-flight MTE3 CopyOut.
 TILING_DATA_FIELD_DEF(uint32_t, ubCalcM);
+TILING_DATA_FIELD_DEF(uint32_t, residentWeight);  // One complete K-by-baseN stripe in L1 across M tiles.
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(QuantBatchMatmulV3, QBMTilingData)

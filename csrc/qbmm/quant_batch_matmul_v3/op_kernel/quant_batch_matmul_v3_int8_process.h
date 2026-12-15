@@ -419,8 +419,13 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Process()
             uint32_t cbFirstNSize = Min(baseN_, N_ - cbStart * baseN_);
             uint32_t primeKSize = Min(wChunkKPasses_ * baseK_, Kq_);
             WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);  // wL1Ping_ free
-            PrefetchWeightToL1(0, cbStart, /*kpBaseK=*/0, primeKSize,
-                               x2BatchOff, cbFirstNSize, /*usePing=*/true);
+            // Resident tiling assigns one full-K column stripe per core and
+            // N super-tile. Its ping buffer survives every Phase X for this
+            // batch. The next batch or stripe starts a fresh inner M loop.
+            if (!residentWeight_ || innerIdx == innerStart) {
+                PrefetchWeightToL1(0, cbStart, /*kpBaseK=*/0, primeKSize,
+                                   x2BatchOff, cbFirstNSize, /*usePing=*/true);
+            }
             SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
             // MTE1 must wait for Phase X MTE3 scatter to finish before reading xL1
             WaitFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);

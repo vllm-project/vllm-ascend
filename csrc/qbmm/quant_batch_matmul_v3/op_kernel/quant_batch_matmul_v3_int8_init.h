@@ -62,7 +62,8 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Init(
         wChunkKPasses_ = p->wChunkKPasses;
         if (wChunkKPasses_ == 0) wChunkKPasses_ = 1;
         if (wChunkKPasses_ > kPasses_) wChunkKPasses_ = kPasses_;
-        wL1ChunkBytes_ = wChunkKPasses_ * baseK_ * baseN_;
+        residentWeight_ = p->residentWeight == 1U;
+        wL1ChunkBytes_ = residentWeight_ ? Kq_ * baseN_ : wChunkKPasses_ * baseK_ * baseN_;
 
         // Scale path selection. scaleCoalesce only applies on the u64
         // path (Q==1 loads [N] once per mTile, Q>1 loads Q*baseN per cb).
@@ -203,7 +204,9 @@ __aicore__ inline void QBMInt8Compute<SCALE_TYPE>::Init(
         uint32_t xL1Size = mAligned * kPadded_;
         pipe_->InitBuffer(xL1Buf_, xL1Size);
         pipe_->InitBuffer(wL1Ping_, wL1ChunkBytes_);
-        pipe_->InitBuffer(wL1Pong_, wL1ChunkBytes_);
+        if (!residentWeight_) {
+            pipe_->InitBuffer(wL1Pong_, wL1ChunkBytes_);
+        }
 
         // UB layout (UB_BANK_PAD between regions to avoid bank conflicts):
         //   Persistent: outPing/Pong [M_a*Nb*2 fp16], pertokenLT [M_a*4 fp32],
