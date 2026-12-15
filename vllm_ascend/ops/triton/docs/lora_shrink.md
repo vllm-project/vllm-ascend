@@ -41,7 +41,7 @@ stream. Dynamo tracing skips the launcher cache.
 ## Origin and Differences
 
 - **Origin**. New Triton implementations of the direct Punica Shrink operations. [Punica bindings](../../../lora/triton_ops.py) use a static-shape Torch fallback when Triton is unavailable or a layout is unsupported.
-- **Differences**. The kernels accept padded input rows, accumulate in FP32 and read changing adapter routes on device. Expand, routing, weight storage and the output allocation are unchanged.
+- **Differences**. The kernels accept padded input rows, accumulate in FP32 and read changing adapter routes on device. [Expand](lora_expand.md) uses the same routing metadata. Graph capture selects the per-token schedule. The stacked weights and output storage are reused.
 
 ## Test Cases
 

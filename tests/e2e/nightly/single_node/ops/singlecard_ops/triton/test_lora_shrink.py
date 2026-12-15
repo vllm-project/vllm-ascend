@@ -49,11 +49,13 @@ def test_lora_shrink_replay(rows, hidden, rank, slots, segmented, dtype):
     route[route == 1] = slots - 1
     if segmented:
         sizes = torch.tensor([1, 0, rows - 2, 1])
+        assert lengths is not None
         lengths.copy_(sizes)
     for replay, current in enumerate((route, torch.full_like(route, slots - 1))):
         if segmented and replay:
             # Only the live prefix is updated. An earlier long request left
             # a stale second segment that must not run past the first one.
+            assert lengths is not None
             lengths.copy_(torch.tensor([rows, 4095, 1, 1]))
             current[1:] = 0
         ids.copy_(current)

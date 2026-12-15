@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """LoRA A projections for Ascend Punica in eager mode and graph capture."""
 
+from collections.abc import Callable
+
 import torch
 from vllm.triton_utils import tl, triton
 
 _MAX_GRID = 65535
-_launchers = {}
+_launchers: dict[tuple, Callable[..., None]] = {}
 
 
 def _launch(kernel, grid, tensors, *params):
