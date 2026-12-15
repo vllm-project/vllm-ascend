@@ -19,7 +19,7 @@ class TestFlashPDEndpoints(unittest.TestCase):
     def read_log(self, text):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "probe.log").write_text(text)
+            (root / "probe.log").write_text(text, encoding="utf-8")
             return read_endpoints(root)
 
     def test_mesh_with_switch_plane_endpoint(self):
