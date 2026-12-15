@@ -1,5 +1,6 @@
 category: features
 summary: >-
   Automatically prefer Ascend 950 follower-layer URMA prefetch for HiSparse
-  FULL decode groups when MemFabric multi-channel offload and the SIMT
+  FULL decode groups (including pure-DP PD disaggregation Decode workers via
+  MemFabric SHARED+AICPU) when MemFabric multi-channel offload and the SIMT
   descriptor library are available, with graceful fallback to mapped host memory.
