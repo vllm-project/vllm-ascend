@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import ctypes
+import json
 import struct
 import sys
 from types import SimpleNamespace
@@ -68,14 +69,18 @@ def test_resolve_prefers_the_official_hixl_package(monkeypatch):
     official = SimpleNamespace(SUCCESS=0)
     monkeypatch.setitem(sys.modules, "hixl", official)
 
-    assert eplb_communicator._resolve_hixl_module() is official
+    module, binding = eplb_communicator._resolve_hixl_module()
+    assert module is official
+    assert binding == "official"
 
 
 def test_resolve_falls_back_to_hixl_compat(monkeypatch):
     monkeypatch.setitem(sys.modules, "hixl", None)
     monkeypatch.setattr(hixl_compat, "ensure_available", MagicMock())
 
-    assert eplb_communicator._resolve_hixl_module() is hixl_compat
+    module, binding = eplb_communicator._resolve_hixl_module()
+    assert module is hixl_compat
+    assert binding == "ctypes"
 
 
 def test_resolve_raises_when_both_hixl_paths_are_unavailable(monkeypatch):
@@ -88,6 +93,26 @@ def test_resolve_raises_when_both_hixl_paths_are_unavailable(monkeypatch):
 
     with pytest.raises(RuntimeError, match="HIXL EPLB requires"):
         eplb_communicator._resolve_hixl_module()
+
+
+@pytest.mark.parametrize(
+    ("probe", "binding", "expected"),
+    [
+        (
+            lambda: True,
+            "official",
+            {"GlobalResourceConfig": json.dumps({"comm_resource_config.link_priority": "PEER2PEER"})},
+        ),
+        (lambda: False, "official", {}),
+        (lambda: True, "ctypes", {}),
+        (MagicMock(side_effect=RuntimeError("device probe failed")), "official", {}),
+    ],
+    ids=["ascend_950_official", "non_950_official", "ascend_950_ctypes", "probe_failure"],
+)
+def test_derive_init_options(monkeypatch, probe, binding, expected):
+    monkeypatch.setattr(eplb_communicator, "is_950", probe)
+
+    assert eplb_communicator._derive_hixl_init_options(torch.device("cpu"), binding) == expected
 
 
 def test_hixl_communicator_reads_through_hixl_compat(monkeypatch):

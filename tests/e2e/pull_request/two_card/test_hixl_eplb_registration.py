@@ -80,7 +80,7 @@ def _migrate(communicator, buffers, rank: int) -> None:
 def _async_buffer_reuse_worker(rank: int, port: int, binding: str, use_consumed_event: bool) -> None:
     torch.npu.set_device(rank)
     if binding == "ctypes":
-        eplb_communicator._resolve_hixl_module = lambda: hixl_compat
+        eplb_communicator._resolve_hixl_module = lambda: (hixl_compat, "ctypes")
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=300)
     )
@@ -161,7 +161,7 @@ def test_async_read_waits_for_previous_layer_buffer_consumption(monkeypatch, bin
 def _registration_worker(rank: int, port: int, binding: str) -> None:
     torch.npu.set_device(rank)
     if binding == "ctypes":
-        eplb_communicator._resolve_hixl_module = lambda: hixl_compat
+        eplb_communicator._resolve_hixl_module = lambda: (hixl_compat, "ctypes")
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -252,7 +252,7 @@ class _FailedDeregistration:
 
 def _failed_close_worker(rank: int, port: int) -> None:
     torch.npu.set_device(rank)
-    eplb_communicator._resolve_hixl_module = lambda: hixl_compat
+    eplb_communicator._resolve_hixl_module = lambda: (hixl_compat, "ctypes")
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -295,7 +295,7 @@ def test_failed_deregistration_terminates_workers(monkeypatch):
 
 def _failed_initialization_worker(rank: int, port: int) -> None:
     torch.npu.set_device(rank)
-    eplb_communicator._resolve_hixl_module = lambda: hixl_compat
+    eplb_communicator._resolve_hixl_module = lambda: (hixl_compat, "ctypes")
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
     weights = torch.full((2, 1024), rank + 1, dtype=torch.float32, device=f"npu:{rank}")
     buffers = [torch.empty_like(weights)]
@@ -384,8 +384,12 @@ class _TrackingBinding:
 
 def _shared_registration_worker(rank: int, port: int, binding: str) -> None:
     torch.npu.set_device(rank)
-    tracked = _TrackingBinding(hixl_compat if binding == "ctypes" else eplb_communicator._resolve_hixl_module())
-    eplb_communicator._resolve_hixl_module = lambda: tracked
+    if binding == "ctypes":
+        module, resolved_binding = hixl_compat, "ctypes"
+    else:
+        module, resolved_binding = eplb_communicator._resolve_hixl_module()
+    tracked = _TrackingBinding(module)
+    eplb_communicator._resolve_hixl_module = lambda: (tracked, resolved_binding)
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=300)
     )
