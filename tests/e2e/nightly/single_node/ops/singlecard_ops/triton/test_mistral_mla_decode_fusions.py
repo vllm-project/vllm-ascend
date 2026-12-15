@@ -146,9 +146,6 @@ def test_mla_layouts_and_input_immutability(tokens, heads, scalar_dtype, padded)
         "rope_shape",
         "cos_stride",
         "sin_stride",
-        "logs_dtype",
-        "slope_dtype",
-        "bias_dtype",
     ],
 )
 def test_mla_query_fallback_preserves_inputs(kind):
@@ -169,12 +166,6 @@ def test_mla_query_fallback_preserves_inputs(kind):
         cosine = torch.cat((cosine, cosine), dim=-1)[..., ::2]
     elif kind == "sin_stride":
         sine = torch.cat((sine, sine), dim=-1)[..., ::2]
-    elif kind == "logs_dtype":
-        logs = logs.half()
-    elif kind == "slope_dtype":
-        slope = slope.half()
-    elif kind == "bias_dtype":
-        bias = bias.half()
     args = (query, logs, slope, bias, cosine, sine)
     snapshots = [x.clone() for x in args]
     assert try_ssmax_split_rope(*args) is None

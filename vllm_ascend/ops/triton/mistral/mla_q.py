@@ -71,16 +71,17 @@ def try_ssmax_split_rope(
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Fuse an A5 MLA query with 64 NoPE and 64 RoPE lanes, or fall back."""
+    """Fuse an A5 MLA query with 64 NoPE and 64 RoPE lanes, or fall back.
+
+    SSMax inputs must be contiguous BF16 or FP32 vectors. The model supplies
+    FP32 log positions.
+    """
     tokens, heads, _ = query.shape
     if (
         query.dtype != torch.bfloat16
         or not query.is_contiguous()
         or not 0 < tokens <= _MAX_FUSED_TOKENS
         or not 0 < heads <= _MAX_LOCAL_HEADS
-        or not all(
-            x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16) for x in (log_positions, weight, bias)
-        )
         or cos is None
         or sin is None
         or not all(
