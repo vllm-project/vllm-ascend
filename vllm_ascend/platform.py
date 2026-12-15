@@ -336,6 +336,14 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def get_moe_backends(cls) -> dict[str, type[Any]]:
+        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
+
+        return {
+            DEEPGEMM_MEGA_MOE_OPT_BACKEND: DeepGemmExperts,
+        }
+
+    @classmethod
     def get_hisparse_backend_cls(cls) -> str:
         from vllm_ascend.hisparse.host_pool import share_host_pool_for_planning
 

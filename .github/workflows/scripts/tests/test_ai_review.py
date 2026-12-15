@@ -1514,7 +1514,11 @@ def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
             {"id": "F002", "pending_comments": []},
         ]
     }
-    long_evidence = "Downgraded after checking callers. " + ("Detail sentence. " * 20)
+    # Comfortably above REPLY_FOLD_CHARS so the reply folds into <details>;
+    # the assert pins the coupling so raising the threshold again cannot
+    # silently break this expectation (#25685 did exactly that).
+    long_evidence = "Downgraded after checking callers. " + ("Detail sentence. " * 40)
+    assert len(long_evidence) > ai.REPLY_FOLD_CHARS
     result = {
         "summary": "- Resolved F001, downgraded F002.",
         "elapsed": 25,
