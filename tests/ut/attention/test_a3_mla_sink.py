@@ -669,7 +669,7 @@ def test_dspark_does_not_read_host_lengths_when_a3_selected(dcp):
         "AscendDSparkSpeculator",
         "_prepare_draft_dcp_metadata_inputs",
         ast_symbols(
-            "vllm_ascend/worker/v2/spec_decode/dflash/speculator.py",
+            "vllm_ascend/worker/v2/spec_decode/draft_metadata.py",
             {"prepare_draft_fia_lengths"},
             {"torch": torch, "Any": Any},
         ),

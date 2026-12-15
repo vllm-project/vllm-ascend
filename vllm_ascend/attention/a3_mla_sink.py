@@ -41,6 +41,17 @@ def get_a3_mla_ops():
         if exc.name == OPERATOR_MODULE:
             return None
         raise
+    except ImportError as exc:
+        from vllm_ascend.logger import init_logger_ascend
+
+        init_logger_ascend(__name__).warning_once(
+            "flash-attn-npu is installed but its native module failed to "
+            "import (%s); falling back to the default MLA attention path. "
+            "Rebuild flash-attn-npu against the installed torch-npu to "
+            "restore the A3 split-Q MLA fast path.",
+            exc,
+        )
+        return None
     attention = getattr(module, "flash_attn_with_kvcache", None)
     metadata = getattr(module, "get_scheduler_metadata", None)
     if callable(attention) and callable(metadata):

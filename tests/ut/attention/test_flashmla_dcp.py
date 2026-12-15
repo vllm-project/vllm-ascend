@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -323,21 +323,22 @@ def dspark_metadata_class(parent):
     cls.body = [
         n
         for n in cls.body
-        if isinstance(n, ast.FunctionDef)
-        and n.name
-        in {
-            "_build_uniform_attn_metadata",
-            "_build_attn_metadata",
-            "build_draft_attn_metadatas",
-            "_update_draft_attn_metadata",
-        }
+        if (
+            isinstance(n, ast.Assign)
+            and any(getattr(t, "id", None) == "_update_draft_attn_metadata" for t in n.targets)
+        )
+        or (
+            isinstance(n, ast.FunctionDef)
+            and n.name in {"_build_uniform_attn_metadata", "_build_attn_metadata", "build_draft_attn_metadatas"}
+        )
     ]
-    draft_metadata = runpy.run_path(str(ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"))
+    with patch.dict(sys.modules, {"vllm_ascend.attention.attention_v1": Mock()}):
+        draft_metadata = runpy.run_path(str(ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"))
     scope = dict(
         Parent=parent,
         active_draft_request_count=draft_metadata["active_draft_request_count"],
         draft_metadata_request_count=draft_metadata["draft_metadata_request_count"],
-        AscendAttentionBackend=type("AscendAttentionBackend", (), {}),
+        update_draft_attn_metadata=draft_metadata["update_draft_attn_metadata"],
         torch=torch,
         np=np,
         Any=Any,
