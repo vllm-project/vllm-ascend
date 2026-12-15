@@ -49,7 +49,7 @@ from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
 )
-from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla_metadata
+from vllm_ascend.attention.sparse_flash_mla import sharedkv_flash_mla_metadata, sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     get_sparse_flash_mla_plan_buffer_size,
@@ -74,8 +74,6 @@ from vllm_ascend.worker.v2.pcp_manager import (
 )
 
 _DSA_C_ASCEND_OPS = (
-    "npu_sparse_attn_sharedkv",
-    "npu_sparse_attn_sharedkv_metadata",
     "npu_kv_quant_sparse_attn_sharedkv",
     "npu_kv_quant_sparse_attn_sharedkv_metadata",
     "npu_scatter_nd_update_sk",
@@ -270,6 +268,7 @@ def _make_builder(
     ("metadata_op", "expected_sas_size"),
     [
         (None, 1024),
+        (sharedkv_flash_mla_metadata, 2048),
         (sparse_flash_mla_metadata, 2048),
         (mixed_quant_sparse_flash_mla_metadata_fp8, 2048),
         (mixed_quant_sparse_flash_mla_metadata_turboquant, 2048),
@@ -367,7 +366,7 @@ def test_draft_swa_and_sas_share_attention_task():
     builder = _make_builder(1, num_speculative_tokens=3)
     builder.enable_dspark_device_metadata(max_num_tokens=16)
     assert builder.dspark_swa_indices_buffer is not None
-    sas_result = torch.arange(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    sas_result = torch.arange(builder.sas_metadata_buffer_size, dtype=torch.int32)
     metadata_op = MagicMock(return_value=sas_result)
     plan = _mock_dsa_kv_plan(
         get_dsa_sparse_attn_metadata_kwargs={},
@@ -842,6 +841,44 @@ def test_build_draft_req_metadata_plans_shared_visible_kv(deferred: bool, seq_le
     assert metadata_op.call_args.kwargs["seqused_kv"].tolist() == [expected_visible]
     assert metadata.seq_lens.tolist() == [seq_len]
     assert (metadata.dspark_swa_indices >= 0).sum(-1).tolist() == [[expected_visible]] * 5
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_sharedkv_draft_uses_request_positions_and_full_sequence_length(deferred):
+    config = _make_vllm_config(num_speculative_tokens=5)
+    config.model_config.hf_config.sliding_window = 128
+    config.speculative_config.method = "dspark"
+    plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=sharedkv_flash_mla_metadata)
+    plan.layout_kv = "PA_BBND"
+    plan.get_dsa_sparse_attn_metadata_kwargs.return_value = {}
+    with (
+        patch(f"{__name__}._make_vllm_config", return_value=config),
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+    ):
+        builder = _make_builder(compressor_ratio=1, num_speculative_tokens=5)
+        if deferred:
+            builder.enable_dspark_device_metadata(max_num_tokens=16)
+        raw_metadata = MagicMock(return_value=torch.zeros(builder.sas_metadata_buffer_size, dtype=torch.int32))
+        with patch("vllm_ascend.attention.sparse_flash_mla._get_sharedkv_ops", return_value=(None, raw_metadata)):
+            req = _build_draft_req_metadata(
+                builder,
+                torch.tensor([261], dtype=torch.int32),
+                torch.tensor([[2, 0, 1]], dtype=torch.int32),
+                torch.tensor([0, 5], dtype=torch.int32),
+            )
+            if deferred:
+                raw_metadata.assert_not_called()
+                for task in builder.take_device_metadata_tasks():
+                    task.run()
+    kwargs = raw_metadata.call_args.kwargs
+    assert kwargs["ori_mask_mode"] == 0
+    assert kwargs["ori_topk_length"] is req.ori_topk_length
+    assert kwargs["ori_topk"] == req.dspark_swa_indices.shape[-1]
+    assert kwargs["seqused_ori_kv"].tolist() == [261]
+    torch.testing.assert_close(req.ori_topk_length, torch.full((5, 1), 133, dtype=torch.int32))
+    expected = torch.arange(128, 261, dtype=torch.int32).expand(5, -1)
+    torch.testing.assert_close(req.dspark_swa_indices[:, 0, :133], expected)
+    assert torch.all(req.dspark_swa_indices[:, 0, 133:] == -1)
 
 
 def test_build_reuses_batched_slot_values_in_persistent_buffer():

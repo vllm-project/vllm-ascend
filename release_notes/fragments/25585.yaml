@@ -1,0 +1,4 @@
+pr: 25585
+entries:
+  - category: performance
+    text: DeepSeek V4 shared-KV attention on A2 and A3 now requires a CANN toolkit that provides SparseFlashMla and SparseFlashMlaMetadata. On 16 A3 devices, DeepSeek-V4-Flash-W8A8 served 4.65% more total tokens per second with 32,768 input tokens, 1,024 output tokens, and concurrency 16.

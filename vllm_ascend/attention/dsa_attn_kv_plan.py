@@ -18,7 +18,12 @@ from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_turboquant,
     mixed_quant_sparse_flash_mla_turboquant,
 )
-from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_metadata
+from vllm_ascend.attention.sparse_flash_mla import (
+    sharedkv_flash_mla,
+    sharedkv_flash_mla_metadata,
+    sparse_flash_mla,
+    sparse_flash_mla_metadata,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
@@ -243,14 +248,16 @@ def get_dsa_attn_kv_plan(vllm_config, compress_ratio: int = 1) -> DsaAttnKvPlan:
             applies_sparse_attn_runtime_kwargs=True,
         )
     if not _supports_dsv4_compressed_cache():
+        if not get_current_hardware_profile().supports(HardwareCapability.DSA_CANN_SHARED_KV):
+            raise NotImplementedError("This device does not support the DSA shared-KV attention pair.")
         return DsaAttnKvPlan(
             uses_sparse_flash_mla=False,
             uses_kv_compress_epilog=False,
-            layout_kv="PA_ND",
+            layout_kv="PA_BBND",
             compressor_slot_mapping_format=DSA_COMPRESSOR_SLOT_MAPPING_BLOCK_OFFSET,
             requires_block_offset_slots=True,
-            sparse_attn_op=torch.ops._C_ascend.npu_sparse_attn_sharedkv,
-            sparse_attn_metadata_op=torch.ops._C_ascend.npu_sparse_attn_sharedkv_metadata,
+            sparse_attn_op=sharedkv_flash_mla,
+            sparse_attn_metadata_op=sharedkv_flash_mla_metadata,
             sparse_attn_base_kwargs={},
             sparse_attn_metadata_kwargs={},
             include_metadata_device=True,

@@ -21,6 +21,7 @@ class CommonMetadata(SimpleNamespace):
 def make_builder(cls, ratio=0):
     """Use real builder methods with CPU buffers and mocked device operators."""
     builder = cls.__new__(cls)
+    builder.prepare_sharedkv_lengths = False
     builder.compressor_ratio = ratio
     builder.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=2)
     builder._dspark_num_query_per_req = 2
@@ -293,6 +294,23 @@ class TestDSAMetadataBuilders(TestCase):
         self.indices_op.assert_not_called()
         self.sas_op.assert_not_called()
         self.qli_op.assert_not_called()
+
+    def test_sharedkv_lengths_belong_to_each_eager_request(self):
+        builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
+        builder.prepare_sharedkv_lengths = True
+        self.common.causal = True
+        first = self.build_req(builder, update_cache=False)
+        used, residual = first.sharedkv_cmp_lengths
+        self.assertIs(self.sas_op.call_args.kwargs["seqused_cmp_kv"], used)
+        self.assertIs(self.sas_op.call_args.kwargs["cmp_residual_kv"], residual)
+        first_lengths = used * 4 + residual
+        torch.testing.assert_close(first_lengths, first.seq_lens)
+        builder.common_ratio_to_sas_metadata.clear()
+        builder.seq_lens.add_(5)
+        second = self.build_req(builder, update_cache=False)
+        next_used, next_residual = second.sharedkv_cmp_lengths
+        torch.testing.assert_close(next_used * 4 + next_residual, second.seq_lens)
+        torch.testing.assert_close(used * 4 + residual, first_lengths)
 
     def test_compressed_query_builds_sas_only(self):
         builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
