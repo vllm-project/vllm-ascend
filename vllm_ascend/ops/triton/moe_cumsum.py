@@ -18,13 +18,11 @@ if HAS_TRITON:
         y = tl.cumsum(x, axis=0)
         tl.store(out_ptr + offs, y, mask=mask)
 
-
-def _triton_cumsum_1d_impl(x: torch.Tensor) -> torch.Tensor:
-    out = torch.empty_like(x)
-    n = x.numel()
-    block = triton.next_power_of_2(n)
-    _cumsum_1d_kernel[(1,)](x, out, n, BLOCK=block)
-    return out
+    def _triton_cumsum_1d_impl(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        n = x.numel()
+        _cumsum_1d_kernel[(1,)](x, out, n, BLOCK=_MAX_TRITON_CUMSUM_1D_ELEMS)
+        return out
 
 
 def _triton_cumsum_1d_fake(x: torch.Tensor) -> torch.Tensor:
@@ -48,7 +46,7 @@ def triton_cumsum_1d(x: torch.Tensor) -> torch.Tensor:
         and x.is_contiguous()
         and x.device.type == "npu"
         and 0 < x.numel() <= _MAX_TRITON_CUMSUM_1D_ELEMS
-        and x.dtype in (torch.int32, torch.int64)
+        and x.dtype == torch.int64
     ):
         return torch.ops.vllm.ascend_triton_cumsum_1d(x)
     return x.cumsum(dim=0)

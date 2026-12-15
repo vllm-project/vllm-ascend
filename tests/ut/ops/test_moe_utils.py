@@ -81,7 +81,14 @@ class TestCumsumGroupList(unittest.TestCase):
             self.assertEqual(moe_cumsum.triton_cumsum_1d(mock_tensor), "ok")
             mock_op.assert_called_once_with(mock_tensor)
 
-        for attr, val in [("numel", 1025), ("ndim", 2), ("dtype", torch.float32)]:
+        x32 = torch.tensor([1, 3, 0, 5], dtype=torch.int32)
+        with patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op:
+            res32 = moe_cumsum.triton_cumsum_1d(x32)
+            mock_op.assert_not_called()
+        self.assertEqual(res32.dtype, torch.int64)
+        self.assertTrue(torch.equal(res32, x32.cumsum(dim=0)))
+
+        for attr, val in [("numel", 1025), ("ndim", 2), ("dtype", torch.float32), ("dtype", torch.int32)]:
             bad = MagicMock(spec=torch.Tensor)
             bad.ndim = 2 if attr == "ndim" else 1
             bad.is_contiguous.return_value = True
