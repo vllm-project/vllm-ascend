@@ -11,7 +11,6 @@ from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 _INDEXER_HEAD_DIM = 128
 _GROUP_SIZE = 4
 _TOPK = 512
-_UNION_ROWS = 8
 _GBSA_PAGE = 128
 
 
@@ -84,8 +83,10 @@ def native_attention(
     scale,
     final_length,
 ):
-    """Use union for a packed prefill suffix and ordinary GBSA for decode."""
+    """Run ordinary GBSA for one query against a paged cache."""
     rows, num_heads, head_dim = query.shape
+    if rows != 1:
+        raise ValueError("310P native eager GBSA requires a single query")
     page_size = key.shape[1]
     num_kv_heads = key.shape[2]
     if page_size % _GBSA_PAGE:
@@ -105,38 +106,22 @@ def native_attention(
     groups = groups.to(torch.int32).contiguous()
     live = (groups >= 0) & (groups < (visible // _GROUP_SIZE)[:, None])
     groups = torch.where(live, groups, -1)
-    if rows > 1:
-        compact = torch.nn.functional.pad(groups, (0, _GROUP_SIZE - 1), value=-1)
-        padded_rows = (rows + _UNION_ROWS - 1) // _UNION_ROWS * _UNION_ROWS
-        row_map = torch.arange(padded_rows, dtype=torch.int32, device=query.device)
-        row_map = torch.where(row_map < rows, row_map, -1).view(-1, _UNION_ROWS)
-        sparse, counts, mask = torch.ops._C_ascend.qsa_union_inputs(
-            compact,
-            visible.to(torch.int32).contiguous(),
-            row_map,
-        )
-        if num_kv_heads > 1:
-            sparse, counts, mask = (torch.cat([t] * num_kv_heads, dim=0) for t in (sparse, counts, mask))
-        block_q, mask_mode, residual = _UNION_ROWS, 3, 0
-    else:
-        sparse = groups.unsqueeze(0).expand(num_kv_heads, -1, -1).contiguous()
-        counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows).expand(num_kv_heads, -1).contiguous()
-        mask = None
-        block_q, mask_mode, residual = 1, 1, 1
+    sparse = groups.unsqueeze(0).expand(num_kv_heads, -1, -1).contiguous()
+    counts = live.sum(dim=-1, dtype=torch.int32).view(1, rows).expand(num_kv_heads, -1).contiguous()
     common = dict(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_kv,
         layout_q="TND",
         layout_kv="PA_BBND",
         layout_sparse_pattern=4,
-        mask_mode=mask_mode,
+        mask_mode=1,
         quant_mode=0,
         softmax_precision=0,
-        residual_block_mode=residual,
+        residual_block_mode=1,
         is_consistent_topk=False,
     )
     ops = torch.ops.cann_ops_transformer
-    shape = [block_q, _GROUP_SIZE]
+    shape = [1, _GROUP_SIZE]
     metadata = ops.generic_block_sparse_attention_metadata(
         sparse,
         counts,
@@ -157,14 +142,11 @@ def native_attention(
         shape,
         metadata=metadata,
         block_table=table,
-        attn_mask=mask,
+        attn_mask=None,
         softmax_scale=scale,
         **common,
     )
-    if rows > 1:
-        logger.info_once("310P native QSA ran Union GBSA prefill")
-    else:
-        logger.info_once("310P native QSA ran GBSA decode")
+    logger.info_once("310P native QSA ran GBSA decode")
     return result
 
 
@@ -181,8 +163,6 @@ def native_decode(
     cache,
     output,
     scale,
-    *,
-    committed=False,
 ):
     from .native_decode_schedule import NativeDecodeSchedule, batch_pages, split_page_table
     from .qsa_long import _page_major_index_cache, _write_graph_slots
@@ -240,9 +220,8 @@ def native_decode(
             gather_kv, table = batch_pages(kv_rows, batch, _GBSA_PAGE)
         native_schedules[schema] = schedule, schedule.prepare(pos + 1), index_table, table, gather_rows, gather_kv
     schedule, prepared, index_table, table, gather_rows, gather_kv = native_schedules[schema]
-    if not committed:
-        _write_graph_slots(cache[0], main_slot, key)
-        _write_graph_slots(cache[1], main_slot, value)
+    _write_graph_slots(cache[0], main_slot, key)
+    _write_graph_slots(cache[1], main_slot, value)
     cache_k, cache_v = (t.flatten(0, 1) for t in cache)
     index_keys = physical_groups
     if gather_rows is not None:

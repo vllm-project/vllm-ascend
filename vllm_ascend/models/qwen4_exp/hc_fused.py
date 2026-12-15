@@ -139,11 +139,6 @@ class AscendTextGatedResidual(GatedResidual):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine(hidden_states, block_output, injection)
         if use_qwen4_compatibility_backend():
-            from vllm_ascend._310p.models.qwen4_exp.hc import try_fused_hc_combine
-
-            result = try_fused_hc_combine(hidden_states, block_output, injection, self.hc_count)
-            if result is not None:
-                return result
             return _fallback_hc_combine_final(hidden_states, block_output, injection, self.hc_count)
         return combine_final(hidden_states, block_output, injection, self.hc_count)
 

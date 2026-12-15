@@ -509,12 +509,6 @@ def apply_qsa_rope(
 
 def _apply_qsa_rotary(rotary_emb, tensor, cos, sin):
     rotary_dim = int(rotary_emb.rotary_dim)
-    if use_qwen4_compatibility_backend():
-        from vllm_ascend._310p.models.qwen4_exp.rope import try_fused_qsa_rope
-
-        result = try_fused_qsa_rope(rotary_emb, tensor, cos, sin)
-        if result is not None:
-            return result
     cos = cos.unsqueeze(1)
     sin = sin.unsqueeze(1)
     rotary = tensor[..., :rotary_dim]

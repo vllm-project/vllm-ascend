@@ -47,14 +47,20 @@ def test_schedule_refreshes_counts(monkeypatch, heads):
         assert ops.generic_block_sparse_attention_metadata.call_args.args[1] is count
 
 
-def test_prefill_splits_at_capacity_and_request_boundary(monkeypatch):
+def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
     monkeypatch.setattr(qsa_long, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
-    n = 1032
-    positions = torch.cat((torch.arange(2048, 3073), torch.arange(4096, 4103)))
-    raw = SimpleNamespace(num_actual_tokens=n, logical_positions=positions, query_start_loc=torch.tensor([0, 1025, n]))
+    n = 3
+    positions = torch.tensor([2048, 2049, 4096])
+    raw = SimpleNamespace(num_actual_tokens=n, logical_positions=positions, query_start_loc=torch.tensor([0, 2, n]))
     main = SimpleNamespace(slot_mapping=torch.arange(n), block_table=torch.tensor([[5], [2]]))
     compressed = SimpleNamespace(block_table=torch.tensor([[9], [3]]))
     x = torch.zeros(n, 1, 1)
+    cache = x.new_zeros((6, 1, 1, 1))
+    monkeypatch.setattr(
+        qsa_long,
+        "_selected_tokens",
+        lambda q, *args: (torch.zeros(len(q), 1, dtype=torch.long), torch.ones(len(q), 1, dtype=torch.bool)),
+    )
     monkeypatch.setattr(qsa_long, "_update_indexer", lambda *args: (x, x))
     monkeypatch.setattr(qsa_long, "_write_slots", lambda *args: None)
     calls = []
@@ -70,10 +76,22 @@ def test_prefill_splits_at_capacity_and_request_boundary(monkeypatch):
     monkeypatch.setitem(sys.modules, qsa_long.__package__ + ".qsa_native", module)
     output = torch.empty_like(x)
     qsa_long.sparse_paged_qsa(
-        SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (x, x), output, main, raw, compressed, 1 / 16, 2048
+        SimpleNamespace(compress_ratio=4),
+        x,
+        positions,
+        x,
+        x,
+        x,
+        (cache, cache),
+        output,
+        main,
+        raw,
+        compressed,
+        1 / 16,
+        2048,
     )
-    assert calls == [(1024, 9, 2049, 3072), (1, 9, 3073, 3073), (7, 3, 4097, 4103)]
-    assert (output[:1025] == 5).all() and (output[1025:] == 2).all()
+    assert calls == [(1, 3, 4097, 4097)]
+    assert (output[:2] == 0).all() and (output[2:] == 2).all()
 
 
 @pytest.mark.parametrize("size", [1, 96, 127, 128, 129, 1023, 1024, 1025])

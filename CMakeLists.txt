@@ -52,10 +52,6 @@ include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 file(GLOB KERNEL_FILES
 ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 
-if(NOT SOC_VERSION MATCHES "ascend310p.*")
-    list(FILTER KERNEL_FILES EXCLUDE REGEX "/qwen4_.*_310\\.cpp$")
-endif()
-
 set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )

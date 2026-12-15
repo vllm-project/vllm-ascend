@@ -150,21 +150,19 @@ def sparse_paged_qsa(
             _dense_request(
                 query, output, cache_k, cache_v, main.block_table[req], page_size, logical, first, last_dense, scale
             )
-        if last_dense < stop and get_ascend_config().enable_native_sparse_attention:
+        if stop - last_dense == 1 and get_ascend_config().enable_native_sparse_attention:
             from .qsa_native import native_attention, select_groups
 
-            for start in range(last_dense, stop, 1024):
-                end = min(start + 1024, stop)
-                visible = raw.logical_positions[start:end] + 1
-                length = logical[end - 1] + 1
-                selected = select_groups(
-                    index_query[start:end], group_cache, compressed.block_table[req], visible, length
+            visible = raw.logical_positions[last_dense:stop] + 1
+            length = logical[stop - 1] + 1
+            selected = select_groups(
+                index_query[last_dense:stop], group_cache, compressed.block_table[req], visible, length
+            )
+            output[last_dense:stop].copy_(
+                native_attention(
+                    query[last_dense:stop], cache_k, cache_v, main.block_table[req], selected, visible, scale, length
                 )
-                output[start:end].copy_(
-                    native_attention(
-                        query[start:end], cache_k, cache_v, main.block_table[req], selected, visible, scale, length
-                    )
-                )
+            )
             continue
         for start in range(last_dense, stop, _SPARSE_ROWS_PER_TILE):
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
@@ -257,20 +255,7 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     history = raw.index_select(0, history_slots)
     batch = pos.numel()
     history = history.view(batch, ratio - 1, *token_key.shape[1:])
-    pool = getattr(torch.ops._C_ascend, "qwen4_qsa_pool_310", None)
-    if (
-        len(inputs) == 6
-        and pool is not None
-        and history.shape == (1, 3, 1, 128)
-        and token_key.shape == (1, 1, 128)
-        and token_key.device.type == "npu"
-        and token_key.dtype == history.dtype == torch.float16
-        and token_key.is_contiguous()
-        and history.is_contiguous()
-    ):
-        pooled = pool(history, token_key)
-    else:
-        pooled = torch.cat((history, token_key[:, None]), dim=1).float().mean(1).to(token_key.dtype)
+    pooled = torch.cat((history, token_key[:, None]), dim=1).float().mean(1).to(token_key.dtype)
     rope_cache = indexer.raw_key_cache.rope_position_cache
     position_row = positions.reshape(-1, 1).expand(-1, 3) if positions.ndim == 1 else positions.T
     if rope_cache is None:
@@ -287,42 +272,13 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
         group_index = (pos // ratio).clamp_max(group_rows.numel() - 1)
         group_slot = group_rows.index_select(0, group_index)
         raw_slot = raw_page * ring_width + pos % ring_width
-    commit = getattr(torch.ops._C_ascend, "qwen4_qsa_commit_310", None)
-    committed = (
-        len(inputs) == 6
-        and commit is not None
-        and batch == 1
-        and ratio == 4
-        and key.device.type == "npu"
-        and key.numel() == value.numel() == 256
-        and compressed_key.numel() == 128
-        and group_pages.shape[2:] == (1, 128)
-        and all(t.shape[2:] == (1, 256) for t in cache)
-        and all(
-            t.dtype == torch.float16 and t.is_contiguous() for t in (key, value, compressed_key, group_pages, *cache)
-        )
-        and all(t.dtype == torch.int64 and t.is_contiguous() for t in (pos, main_slot, group_slot))
-    )
-    if committed:
-        commit(
-            pos,
-            main_slot,
-            group_slot,
-            compressed_key,
-            key,
-            value,
-            group_pages.view(-1, 128),
-            cache[0].view(-1, 256),
-            cache[1].view(-1, 256),
-        )
+    group_width = group_pages.shape[1]
+    if group_pages.shape[0] == 1 or group_pages.stride(0) == group_width * group_pages.stride(1):
+        previous = group_pages.view(-1, *group_pages.shape[2:]).index_select(0, group_slot)
     else:
-        group_width = group_pages.shape[1]
-        if group_pages.shape[0] == 1 or group_pages.stride(0) == group_width * group_pages.stride(1):
-            previous = group_pages.view(-1, *group_pages.shape[2:]).index_select(0, group_slot)
-        else:
-            previous = group_pages[group_slot // group_width, group_slot % group_width]
-        group_value = torch.where(completed, compressed_key, previous)
-        _write_graph_slots(group_pages, group_slot, group_value)
+        previous = group_pages[group_slot // group_width, group_slot % group_width]
+    group_value = torch.where(completed, compressed_key, previous)
+    _write_graph_slots(group_pages, group_slot, group_value)
     if len(inputs) == 6:
         from .qsa_native import native_decode
 
@@ -339,7 +295,6 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
             cache,
             output,
             scale,
-            committed=committed,
         )
         return
     groups = group_pages.flatten(0, 1)
