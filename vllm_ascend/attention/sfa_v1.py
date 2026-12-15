@@ -1071,6 +1071,16 @@ class AscendSFAImpl(MLAAttentionImpl):
                 raise ValueError("FP4 sparse KV requires interleaved RoPE for layers with RoPE.")
             self.sfa_qsfa_tile_size = FP4_KV_GROUP_SIZE
             self.sfa_qsfa_packed_kv_head_dim = fp4_sfa_packed_head_dim(self.kv_lora_rank, self.qk_rope_head_dim)
+            if not enable_custom_op():
+                raise RuntimeError(
+                    "--kv-cache-dtype fp4 requires Ascend custom ops. Check the extension installation "
+                    "and disable batch-invariant mode."
+                )
+            for op in ("npu_kv_fp4_352_quant_scatter_vllm", "npu_kv_quant_sparse_flash_attention_vllm"):
+                if not hasattr(torch.ops._C_ascend, op):
+                    raise RuntimeError(
+                        f"--kv-cache-dtype fp4 requires _C_ascend.{op}. Rebuild vLLM-Ascend for Ascend 950."
+                    )
         elif self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
         elif self.enable_sparse_sfa_c8:

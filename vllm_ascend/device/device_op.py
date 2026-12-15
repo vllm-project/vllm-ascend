@@ -648,6 +648,14 @@ class BaseDeviceAdaptor:
             )
         return topk_indices
 
+    @staticmethod
+    def uses_quantized_sfa_cache(sfa_impl, kv: torch.Tensor) -> bool:
+        """Keep DCP query gathering and QSFA dispatch on the same cache formats."""
+        if kv.dtype == torch.uint8:
+            # Only the packed FP4 layout uses the uint8 QSFA kernel.
+            return getattr(sfa_impl, "enable_sparse_sfa_fp4", False) is True
+        return kv.dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2)
+
     @classmethod
     def execute_sparse_flash_attention_process(
         cls,
@@ -669,15 +677,7 @@ class BaseDeviceAdaptor:
             block_table = attn_metadata.block_table
         kv = kv_cache[0]
 
-        # The kv-quant sparse attention op only accepts packed quantized KV.
-        # Do not route by the feature flag alone: tests and fallback paths may
-        # pass a normal BF16/FP16 KV cache even when the mocked impl exposes a
-        # truthy attribute.
-        use_kv_quant_sparse_attention = kv.dtype in (
-            torch.int8,
-            torch.float8_e4m3fn,
-            torch.float8_e5m2,
-        ) or (kv.dtype == torch.uint8 and getattr(sfa_impl, "enable_sparse_sfa_fp4", False))
+        use_kv_quant_sparse_attention = cls.uses_quantized_sfa_cache(sfa_impl, kv)
         if packed_query is not None and not use_kv_quant_sparse_attention:
             raise ValueError("Packed DCP queries require the quantized SFA path.")
         if use_kv_quant_sparse_attention:

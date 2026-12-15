@@ -999,27 +999,39 @@ def test_fp4_writer_partial_core_and_batch(rows, rope_dim, slot_dtype):
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed FP4 KV requires Ascend 950.")
 @pytest.mark.parametrize("rope_dim", [0, 64])
+@pytest.mark.parametrize("sparse_mode", [0, 3])
 @torch.inference_mode()
-def test_fp4_writer_and_paged_attention(rope_dim):
+def test_fp4_writer_and_paged_attention(rope_dim, sparse_mode):
     bootstrap_custom_op_env()
     import_module("vllm_ascend.vllm_ascend_C")
     page_size, latent_dim, heads = 128, 512, 8
     row_bytes = 288 + rope_dim
     codes = torch.tensor([1, 2, 3, 4, 5, 6, 7, 7, 9, 10, 11, 12, 13, 14, 15, 15], dtype=torch.uint8).repeat(32)
     codes = torch.stack([codes, codes ^ 8])
+    # Use distinct E4M3 scales in opposite orders so a wrong row or group offset is observable.
+    scale_bytes = torch.arange(0x20, 0x40, dtype=torch.uint8)
+    scale_bytes = torch.stack([scale_bytes, scale_bytes.flip(0)])
+    scale_bytes[:, -2] = 0x38  # 1.0
+    scale_bytes[:, -1] = 0x01  # minimum scale, 2**-9
+    codes[:, -16:] = torch.tensor([[5], [13]], dtype=torch.uint8)  # +/-3 at the scale floor
     levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.bfloat16)
-    latent = levels[codes.long()]
+    scales = scale_bytes.view(torch.float8_e4m3fn).float()
+    latent = (levels[codes.long()].view(2, 32, 16) * scales.unsqueeze(-1)).bfloat16().view(2, latent_dim)
+    # 6.375 / 6 is halfway between 1 and 1.125 and rounds to even (1).
+    # Using the unrounded scale would encode 3.625 as 3 instead of 4.
+    writer_input = latent.clone()
+    writer_input.view(2, 32, 16)[:, -2, 5:7] = torch.tensor([[3.625, 6.375], [-3.625, -6.375]])
     rope = torch.tensor([[1], [-1]], dtype=torch.bfloat16).expand(2, rope_dim).contiguous()
     cache = torch.full((2, page_size, 1, row_bytes), 0x5A, dtype=torch.uint8, device="npu")
     slots = torch.tensor([135, 11], dtype=torch.int32)
     torch.ops._C_ascend.npu_kv_fp4_352_quant_scatter_vllm(
-        cache, latent.npu(), rope.npu() if rope_dim else None, slots.npu()
+        cache, writer_input.npu(), rope.npu() if rope_dim else None, slots.npu()
     )
     expected = torch.full((2 * page_size, row_bytes), 0x5A, dtype=torch.uint8)
     expected[slots.long()] = torch.cat(
         [
             codes[:, ::2] | (codes[:, 1::2] << 4),
-            torch.full((2, 32), 0x38, dtype=torch.uint8),
+            scale_bytes,
             rope.to(torch.float8_e4m3fn).view(torch.uint8),
         ],
         dim=-1,
@@ -1045,7 +1057,7 @@ def test_fp4_writer_and_paged_attention(rope_dim):
         actual_seq_lengths_kv=torch.tensor([140], dtype=torch.int32).npu(),
         layout_query="TND",
         layout_kv="PA_BSND",
-        sparse_mode=3,
+        sparse_mode=sparse_mode,
         attention_mode=2,
         quant_scale_repo_mode=1,
         tile_size=16,

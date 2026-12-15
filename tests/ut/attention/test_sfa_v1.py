@@ -1231,6 +1231,36 @@ class TestAscendSFAImpl(TestBase):
         ):
             AscendSFAImpl(**args)
 
+    @patch("vllm_ascend.attention.sfa_v1.get_tensor_model_parallel_world_size", return_value=1)
+    def test_fp4_requires_both_custom_ops_at_init(self, _tp_size):
+        args = self.impl_kwargs | dict(kv_lora_rank=512, qk_rope_head_dim=0, kv_cache_dtype="fp4")
+        writer = "npu_kv_fp4_352_quant_scatter_vllm"
+        reader = "npu_kv_quant_sparse_flash_attention_vllm"
+        ops = {writer: MagicMock(), reader: MagicMock()}
+        with (
+            patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config),
+            patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=self.impl.vllm_config),
+            patch.object(self.impl.vllm_config.cache_config, "cache_dtype", "fp4"),
+            patch("vllm_ascend.attention.sfa_v1.enable_custom_op") as enabled,
+        ):
+            enabled.return_value = False
+            with (
+                patch.object(torch.ops, "_C_ascend", SimpleNamespace(**ops)),
+                self.assertRaisesRegex(RuntimeError, "fp4 requires.*custom ops"),
+            ):
+                AscendSFAImpl(**args)
+            enabled.return_value = True
+            for missing in (writer, reader):
+                registered = {name: op for name, op in ops.items() if name != missing}
+                with (
+                    self.subTest(missing=missing),
+                    patch.object(torch.ops, "_C_ascend", SimpleNamespace(**registered)),
+                    self.assertRaisesRegex(RuntimeError, missing),
+                ):
+                    AscendSFAImpl(**args)
+            with patch.object(torch.ops, "_C_ascend", SimpleNamespace(**ops)):
+                self.assertEqual(AscendSFAImpl(**args).sfa_qsfa_packed_kv_head_dim, 288)
+
     def test_fp4_prolog_accepts_a_bias_placeholder_after_weight_loading(self):
         impl = self.impl
         impl.enable_sparse_sfa_fp4 = True
