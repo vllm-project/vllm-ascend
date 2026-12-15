@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -81,6 +82,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -95,6 +97,11 @@ from .ops.mhc_ops import hc_contract, hc_expand
 # Trained GLM-5.3-Flash values formerly supplied by vLLM's vendored config.
 _MHC_TAU = 0.05
 _MHC_POST_MULT_VALUE = 2.0
+_MEGA_MHC_HC_MULT = 4
+_MEGA_MHC_MIN_HIDDEN_SIZE = 16
+_MEGA_MHC_MAX_HIDDEN_SIZE = 16384
+_MEGA_MHC_HIDDEN_ALIGNMENT = 16
+_MEGA_MHC_SUPPORTED_SINKHORN_ITERS = (0, 20)
 _LOGIT_SCALE = 1.0
 
 
@@ -114,6 +121,27 @@ def _is_linear_attn(config: Glm5NextTextConfig) -> bool:
 def _validate_supported_config(config: Glm5NextTextConfig) -> None:
     if config.index_topk is not None and not config.index_kpool_always_select_tail:
         raise NotImplementedError("GLM-5.3 sparse indexer requires index_kpool_always_select_tail=True")
+
+
+def _log_mega_mhc_status(layers) -> None:
+    mhc_layers = [layer for layer in layers if getattr(layer, "mhc", False)]
+    if not mhc_layers:
+        return
+    enabled_count = sum(bool(getattr(layer, "_use_mega_mhc", False)) for layer in mhc_layers)
+    logger.info(
+        "MegaMhc enabled for %d/%d GLM mHC layers (requires ops-transformer PR16270+ with fused Sinkhorn).",
+        enabled_count,
+        len(mhc_layers),
+    )
+    fallback_reasons = sorted(
+        {
+            getattr(layer, "_mega_mhc_fallback_reason", None) or "unsatisfied runtime prerequisites"
+            for layer in mhc_layers
+            if not getattr(layer, "_use_mega_mhc", False)
+        }
+    )
+    if fallback_reasons:
+        logger.info("MegaMhc legacy fallback reasons: %s", "; ".join(fallback_reasons))
 
 
 class Glm5NextMLP(nn.Module):
@@ -400,6 +428,31 @@ class Glm5NextDecoderLayer(nn.Module):
             mix_hc = (2 + n) * n
 
             self.n = n
+            self._mega_mhc_fallback_reason = None
+            if n != _MEGA_MHC_HC_MULT:
+                self._mega_mhc_fallback_reason = f"requires hc_mult=4, got {n}"
+            elif not (
+                _MEGA_MHC_MIN_HIDDEN_SIZE <= self.hidden_size <= _MEGA_MHC_MAX_HIDDEN_SIZE
+                and self.hidden_size % _MEGA_MHC_HIDDEN_ALIGNMENT == 0
+            ):
+                self._mega_mhc_fallback_reason = f"unsupported hidden_size {self.hidden_size}"
+            elif self.mhc_sinkhorn_iterations not in _MEGA_MHC_SUPPORTED_SINKHORN_ITERS:
+                self._mega_mhc_fallback_reason = (
+                    f"requires Sinkhorn iterations 0 or 20, got {self.mhc_sinkhorn_iterations}"
+                )
+            elif not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMHC):
+                self._mega_mhc_fallback_reason = "requires A5 hardware capability"
+            elif not hasattr(torch.ops._C_ascend, "npu_mega_mhc"):
+                self._mega_mhc_fallback_reason = "npu_mega_mhc binding is missing; rebuild vLLM-Ascend"
+            elif not hasattr(torch.ops._C_ascend, "is_mega_mhc_available"):
+                self._mega_mhc_fallback_reason = "MegaMhc availability query is missing; rebuild vLLM-Ascend"
+            elif not torch.ops._C_ascend.is_mega_mhc_available():
+                self._mega_mhc_fallback_reason = (
+                    "CANN MegaMhc symbols are missing or from different libraries; ops-transformer PR16270+ is required"
+                )
+            self._use_mega_mhc = self._mega_mhc_fallback_reason is None
+            self.register_buffer("_input_layernorm_weight_fp32", None, persistent=False)
+            self.register_buffer("_post_attention_layernorm_weight_fp32", None, persistent=False)
 
             # attn hc
             self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, d_model, dtype=torch.float32))
@@ -410,6 +463,24 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_fn = nn.Parameter(torch.empty(mix_hc, d_model, dtype=torch.float32))
             self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
             self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
+
+    @torch.inference_mode()
+    def process_weights_after_loading(self) -> None:
+        """Cache FP32 norm weights and refill them in place after weight reloads."""
+        if not getattr(self, "_use_mega_mhc", False):
+            return
+        for norm, buffer_name in (
+            (self.input_layernorm, "_input_layernorm_weight_fp32"),
+            (self.post_attention_layernorm, "_post_attention_layernorm_weight_fp32"),
+        ):
+            weight_fp32 = norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
+            cached_weight = getattr(self, buffer_name, None)
+            if cached_weight is not None:
+                cached_weight.copy_(weight_fp32)
+            elif buffer_name in self._buffers:
+                setattr(self, buffer_name, weight_fp32)
+            else:
+                self.register_buffer(buffer_name, weight_fp32, persistent=False)
 
     def forward(
         self,
@@ -489,6 +560,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 self.hc_attn_base,
                 norm_weight=self.input_layernorm.weight.data,
                 norm_eps=self.input_layernorm.variance_epsilon,
+                norm_weight_fp32=self._input_layernorm_weight_fp32,
             )
 
         # Attention needs the full token sequence; mHC above ran on the SP
@@ -515,6 +587,7 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_base,
             norm_weight=self.post_attention_layernorm.weight.data,
             norm_eps=self.post_attention_layernorm.variance_epsilon,
+            norm_weight_fp32=self._post_attention_layernorm_weight_fp32,
         )
 
         # Fully Connected
@@ -581,7 +654,31 @@ class Glm5NextDecoderLayer(nn.Module):
         hc_base: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        norm_weight_fp32: torch.Tensor | None = None,
     ):
+        if (
+            getattr(self, "_use_mega_mhc", False)
+            and norm_weight is not None
+            and norm_weight_fp32 is not None
+            and x.dtype == torch.bfloat16
+            and residual.dtype == x.dtype
+        ):
+            return torch.ops._C_ascend.npu_mega_mhc(
+                x,
+                residual,
+                post,
+                comb,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight_fp32,
+                self.n,
+                self.mhc_sinkhorn_iterations,
+                norm_eps,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.mhc_post_mult_value,
+            )
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
             residual,
@@ -660,6 +757,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        _log_mega_mhc_status(self._active_layers)
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
