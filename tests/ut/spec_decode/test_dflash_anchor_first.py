@@ -96,6 +96,7 @@ def _make_cfg(
     draft = (
         SimpleNamespace(
             model="test/draft",
+            dtype=torch.float32,
             architectures=[arch],
             hf_config=hf_cfg,
             speculator_config_class=declared,

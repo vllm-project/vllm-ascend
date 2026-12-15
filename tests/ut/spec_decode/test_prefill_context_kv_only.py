@@ -36,7 +36,9 @@ from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorr
 _MAIN_ONLY = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="prefill_context_kv_only requires vLLM main")
 
 _CPU = torch.device("cpu")
-_VllmCfg = make_dataclass("_VllmCfg", ["speculative_config", "attention_config", "cache_config", "load_config"])
+_VllmCfg = make_dataclass(
+    "_VllmCfg", ["speculative_config", "attention_config", "cache_config", "load_config", "model_config"]
+)
 _lin = lambda o=4, i=4: nn.Linear(i, o, bias=False)
 _mod = lambda **kw: _new(nn.Module, **kw)
 _fn = lambda val=None: lambda *_a, **_kw: val
@@ -97,13 +99,15 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, ckv: bool):
     dft = _mod(model=_mod(embed_tokens=None), config=NS(hidden_size=4, has_own_lm_head=False), lm_head=None)
     dft.has_own_embed_tokens, dft.has_own_lm_head, dft.post_process = False, False, MagicMock()
     sc = NS(
-        draft_model_config=NS(hf_config=NS(dflash_config={}, num_hidden_layers=1)),
+        draft_model_config=NS(dtype=base_e.weight.dtype, hf_config=NS(dflash_config={}, num_hidden_layers=1)),
         attention_backend=None,
         draft_load_config=None,
     )
     sc.kv_cache_dtype, sc.apply_draft_eplb_overrides = None, lambda cfg: cfg
     lc = _new(
-        AscendLiLiCorrSpeculator, context_kv_only=ckv, vllm_config=_VllmCfg(sc, AttentionConfig(), NS(), LoadConfig())
+        AscendLiLiCorrSpeculator,
+        context_kv_only=ckv,
+        vllm_config=_VllmCfg(sc, AttentionConfig(), NS(), LoadConfig(), NS(dtype=base_e.weight.dtype)),
     )
     monkeypatch.setattr(dflash_utils, "get_model", _fn(dft))
     if ckv:
