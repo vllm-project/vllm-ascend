@@ -74,7 +74,11 @@ def _apply_grammar_bitmask_kernel_impl(
         blocked = blocked.reshape(BLOCK_SIZE)
 
         block_offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        ptrs = logits_ptr + logits_idx * logits_stride + block_offset
+        # Widen logits_idx to int64 so `logits_idx * logits_stride` (= vocab_size)
+        # does not overflow int32 for large prefill batches; matches the
+        # int64 widening in gumbel.py / categorical_sample.py / the MRV2
+        # sampler kernels.
+        ptrs = logits_ptr + logits_idx.to(tl.int64) * logits_stride + block_offset
         valid = position_is_active & (block_offset < vocab_size)
         values = tl.load(ptrs, mask=valid, other=0)
         negative_inf = tl.full((BLOCK_SIZE,), -float("inf"), values.dtype)
