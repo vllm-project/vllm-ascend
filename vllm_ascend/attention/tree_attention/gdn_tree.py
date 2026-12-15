@@ -39,7 +39,6 @@ both parent files stay byte-identical to ``origin/main``.
   linear-chain behaviour.
 """
 
-import os
 from copy import copy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -80,7 +79,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     GDNPrefillMetadata,
     GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
-    _GDN_CUMSUM_WORKING_SET,
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
     _remove_spec_graph_padding_queries,
@@ -376,7 +374,7 @@ class AscendGdnTreeAttention(AscendGatedDeltaNetAttention):
     def get_attn_backend(self) -> type[AttentionBackend]:
         from vllm_ascend.ascend_config import get_tree_spec_config
 
-        if get_tree_spec_config(getattr(self, "vllm_config", None)) is None:
+        if get_tree_spec_config(self.vllm_config) is None:
             # Tree off: stock dispatch (chain RecoverSSM / PCP / fused).
             return AscendGatedDeltaNetAttention.get_attn_backend(self)
         return AscendGdnTreeFusedAttentionBackend
