@@ -12,9 +12,9 @@ def _install():
     from vllm.models.inkling2.nvidia import attention, loop, model, moe, sconv, vision
     from vllm.models.inkling2.nvidia.ops import conv_mix
 
-    from vllm_ascend.device.device_op import DeviceOperator
     from vllm_ascend.models.inkling2_mini import eager, grouped
     from vllm_ascend.models.inkling2_mini import vision as vision_ops
+    from vllm_ascend.ops.triton.inkling2_short_conv import make_short_conv
 
     attention.Inkling2Attention._attention = eager.attention
     attention.Inkling2Attention.process_weights_after_loading = lambda self: None
@@ -33,7 +33,7 @@ def _install():
     moe.Inkling2Experts.process_weights_after_loading = grouped.prepare
     moe.Inkling2MoE.forward = grouped.forward
     _install_graph_breaks()
-    short_conv = DeviceOperator.get_inkling2_short_conv()(eager.short_conv)
+    short_conv = make_short_conv(eager.short_conv)
     sconv.short_conv = conv_mix.short_conv = eager.short_conv = short_conv
     vision.gather_patches = vision_ops.gather_patches
     vision.embed_tokens = vision_ops.embed_tokens

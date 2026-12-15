@@ -11,10 +11,6 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.v1.attention.backend import AttentionMetadataBuilder
 
-from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.ops.triton.inkling2_paged import write_kv
-
-_paged_decode = DeviceOperator.get_inkling2_paged_decode()
 _host_metadata = ContextVar("inkling2_host_metadata", default=None)
 
 
@@ -204,6 +200,8 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, ta
     from vllm.forward_context import get_forward_context
     from vllm.models.inkling2.nvidia.sconv import conv_metadata
 
+    from vllm_ascend.ops.triton.inkling2_paged import decode, write_kv
+
     name, cache = self._pass_cache(pass_idx)
     metadata = get_forward_context().attn_metadata
     if not isinstance(metadata, dict) or not cache.numel():
@@ -249,7 +247,7 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, ta
         and 0 < (min(context, window) if window else context) <= 8192
         and all(end - start <= 8 for start, end in zip(md.starts, md.starts[1:]))
     ):
-        _paged_decode(
+        decode(
             q,
             rel,
             gate,
