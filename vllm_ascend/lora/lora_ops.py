@@ -508,15 +508,16 @@ def _lora_linear_impl(
     kernel_shape_supported = all(size >= rank for size in output_slices)
     matmul_available = wrapper._single_lora_mask is not None
     use_kernel = (not wrapper._single_lora_slot or not packed) and (kernel_shape_supported or not matmul_available)
-    # Keep the existing single-slot packed path, except when it would
-    # round a mixed-dtype result or cannot handle a narrow slice.
+    # The single-slot path multiplies without casting and adds the packed
+    # delta to the entire output. Use sliced projections for padded outputs.
     if getattr(wrapper, "_use_triton_lora", False):
         use_kernel = not (
             HAS_TRITON
             and wrapper._single_lora_slot
             and packed
             and kernel_shape_supported
-            and y.dtype == lora_b_stacked[0].dtype
+            and x.dtype == lora_a_stacked[0].dtype == lora_b_stacked[0].dtype == y.dtype
+            and y.size(-1) == sum(output_slices)
             and add_inputs
         )
     if use_kernel:

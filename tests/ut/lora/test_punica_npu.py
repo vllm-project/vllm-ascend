@@ -156,9 +156,12 @@ def test_lora_without_native_schemas(device_type):
                     is_prefill=True, index_mapping=[s + 1 for s in route], prompt_mapping=[s + 1 for s in route]
                 )
                 wrapper.update_metadata(mapping, [1, 2], 2, 10)
-                for capturing in (False, True):
-                    with patch("vllm_ascend.lora.punica_npu._lora_is_capturing", return_value=capturing):
-                        assert wrapper._use_sgmv() is not capturing
+                for compiling, capturing in ((False, False), (True, False), (False, True)):
+                    with (
+                        patch.object(torch.compiler, "is_compiling", return_value=compiling),
+                        patch("vllm_ascend.lora.punica_npu._lora_is_capturing", return_value=capturing),
+                    ):
+                        assert wrapper._use_sgmv() == (not compiling and not capturing)
                         buf = torch.zeros(4, 8)
                         out = torch.full((4, 5), -7.0)
                         wrapper._apply_shrink(buf, torch.ones(4, 16), a, 0.5)
@@ -174,6 +177,28 @@ def test_lora_without_native_schemas(device_type):
                     wrapper.add_lora_linear(linear, torch.ones(4, 16), (a, a), (b, b), 0.5, (2, 2), add_inputs=False)
                     torch.testing.assert_close(linear, expected[:, 1:3].repeat(1, 2))
                     assert wrapper._sampler_indices[len(route) :].eq(-1).all()
+
+
+@pytest.mark.parametrize("input_dtype,padding", [(torch.bfloat16, 0), (torch.float16, 3)])
+def test_single_slot_linear_mixed_input_or_padding(input_dtype, padding):
+    config = SimpleNamespace(max_lora_rank=8, max_loras=1, fully_sharded_loras=False, lora_dtype=torch.float16)
+    with (
+        patch("vllm_ascend.lora.punica_npu.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
+        patch.object(lora_ops, "HAS_TRITON", True),
+    ):
+        wrapper = PunicaWrapperNPU(2, 2, torch.device("cpu"), lora_config=config)
+        wrapper.no_lora = False
+        wrapper.is_prefill = False
+        wrapper._token_lora_indices.copy_(torch.tensor([0, -1]))
+        wrapper._single_lora_mask.copy_(torch.tensor([[1.0], [0.0]]))
+        a = torch.ones(1, 1, 8, 16, dtype=torch.float16)
+        b = torch.ones(1, 1, 8, 8, dtype=torch.float16)
+        y = torch.full((2, 8 + padding), -1.0, dtype=torch.float16)
+        expected = y.clone()
+        expected[0, :8] += 64
+        wrapper.add_lora_linear(y, torch.ones(2, 16, dtype=input_dtype), (a,), (b,), 0.5, (8,))
+        torch.testing.assert_close(y, expected, atol=0, rtol=0)
 
 
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
@@ -432,6 +457,28 @@ def test_add_lora_fused_moe_builds_graph_safe_combined_index() -> None:
     assert torch.equal(combined, torch.tensor([1, -1, 7]))
     assert wrapper.bgmv_expand_slice.call_args.args[4:6] == (5, 32)
     assert wrapper.bgmv_expand_slice.call_args.kwargs["add_inputs"] is True
+
+
+@pytest.mark.parametrize("experts_a,experts_b", [(1, 2), (2, 1)])
+def test_moe_lora_shared_factor_uses_adapter_slot(experts_a, experts_b):
+    wrapper = _make_wrapper()
+    wrapper.bgmv_shrink = triton_ops.bgmv_shrink
+    wrapper.bgmv_expand_slice = triton_ops.bgmv_expand_slice
+    # Distinct values for each flattened slot expose cross-adapter reads.
+    a = torch.arange(1, 2 * experts_a + 1).float().view(2, experts_a, 1, 1).expand(-1, -1, 8, 16).contiguous()
+    b = torch.arange(1, 2 * experts_b + 1).float().view(2, experts_b, 1, 1).expand(-1, -1, 2, 8).contiguous()
+    y = torch.ones(5, 2)
+    wrapper.add_lora_fused_moe(
+        y,
+        torch.ones(5, 16),
+        (a,),
+        (b,),
+        expert_ids=torch.tensor([0, 1, 0, 1, 1]),
+        adapter_enabled=torch.tensor([1, 1]),
+        token_lora_mapping=torch.tensor([0, 0, 1, 1, -1]),
+    )
+    expected = 1 + 128 * torch.tensor([1.0, 2.0, 6.0, 8.0, 0.0])
+    torch.testing.assert_close(y, expected[:, None].expand_as(y))
 
 
 def test_add_lora_fused_moe_masks_disabled_adapter_rows() -> None:
