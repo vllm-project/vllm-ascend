@@ -9,6 +9,7 @@ import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+
 from vllm_ascend.models.deepseek_v41.vision import DeepseekV41VisionAttention
 
 

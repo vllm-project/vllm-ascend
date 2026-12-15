@@ -4,6 +4,7 @@
 import pytest
 import torch
 from torch import nn
+
 from vllm_ascend.models.deepseek_v41.vision import DeepseekV41VisionAttention
 
 
