@@ -31,10 +31,7 @@ class _Recorder:
 def _make_ops(v2: bool):
     ops = AscendHiSparseFusedOps.__new__(AscendHiSparseFusedOps)
     v1_copy_sfa = _Recorder()
-    ops._native = SimpleNamespace(
-        hisparse_fused_copy_sfa_c8=v1_copy_sfa,
-        hisparse_c8_host_view=lambda dram, address, device: torch.zeros(1),
-    )
+    ops._native = SimpleNamespace(hisparse_fused_copy_sfa_c8=v1_copy_sfa)
     ops.resident_null_block = 0
     ops._copysfa_v2_requested = v2
     ops._copysfa_v2 = None
@@ -42,10 +39,11 @@ def _make_ops(v2: bool):
     ops.copy_out = torch.zeros(4, 4, 1, 512)
     ops.topk_src = torch.zeros(4, 1, 8, dtype=torch.int32)
     ops.topk_dst = torch.zeros(4, 1, 8, dtype=torch.int32)
-    ops.topk_miss_counts = torch.zeros(4, dtype=torch.int32)
-    ops.miss_src = torch.zeros(2, 8, dtype=torch.int32)
-    ops.miss_dst = torch.zeros(2, 8, dtype=torch.int32)
-    ops.miss_counts = torch.zeros(2, dtype=torch.int32)
+    ops.no_miss = torch.zeros(4, dtype=torch.int32)
+    ops.no_copy = torch.full((2, 1, 8), -1, dtype=torch.int32)
+    ops.no_copy_counts = torch.zeros(2, dtype=torch.int32)
+    ops.dram_stub = torch.zeros(1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES, dtype=torch.int8)
+    ops._refill_hot = lambda plan, cache: None
     return ops, v1_copy_sfa
 
 
@@ -65,15 +63,8 @@ def _make_inputs():
         resident_table=torch.zeros(2, 4, dtype=torch.int32),
         hot_table=torch.zeros(2, 4, dtype=torch.int32),
     )
-    cache = SimpleNamespace(
-        runtime=SimpleNamespace(
-            hot=SimpleNamespace(attention_cache=torch.zeros(1, C8_ROW_BYTES, dtype=torch.int8)),
-            host_cache=torch.zeros(LIM_CACHE_BLOCK_SIZE, C8_ROW_BYTES, dtype=torch.int8),
-            cache_ops=SimpleNamespace(
-                host_mapping=SimpleNamespace(address_of=lambda dram: 0),
-            ),
-        )
-    )
+    hot = SimpleNamespace(attention_cache=torch.zeros(1, C8_ROW_BYTES, dtype=torch.int8))
+    cache = SimpleNamespace(runtime=SimpleNamespace(hot=hot))
     return plan, cache, torch.zeros(2, 1, 256), torch.zeros(2, 1, 256)
 
 
