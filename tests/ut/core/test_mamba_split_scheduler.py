@@ -433,7 +433,9 @@ def test_copy_scheduler_reserves_distinct_tail_pages(monkeypatch, start, end, ta
         assert groups[0].req_to_blocks["r"][col] is not groups[1].req_to_blocks["r"][col]
 
 
-@pytest.mark.parametrize("size, remaining, expected", [(3, 1, [768, 768]), (4, 2, [0, 768]), (4, 3, [768, 768])])
+@pytest.mark.parametrize(
+    "size, remaining, expected", [(1, 1, [768, 768]), (2, 1, [0, 768]), (4, 2, [0, 768]), (4, 25, [0, 768])]
+)
 def test_cached_admission_defers_at_most_one_non_spec_turn(monkeypatch, size, remaining, expected):
     from types import SimpleNamespace as NS
 

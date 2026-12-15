@@ -43,7 +43,6 @@ class AscendCopyScheduler(AsyncScheduler):
         manager = self.kv_cache_manager
         self._give_decode_turn = False
         self._ready_decodes = 0
-        self._retiring_decodes = 0
         self._hold_continuations = False
         if (
             self.connector is None
@@ -86,6 +85,8 @@ class AscendCopyScheduler(AsyncScheduler):
             and self.waiting
             and not getattr(self, "_last_decode_turn", False)
         ):
+            # Give ready decodes one turn between mixed batches. The next
+            # scheduling step must admit cached work even if it stays mixed.
             self._give_decode_turn = True
         self._deferred_admission = False
         self._tail_checkpoints = {}
@@ -118,7 +119,7 @@ class AscendCopyScheduler(AsyncScheduler):
             width = self.num_spec_tokens + 1
             tokens = out.num_scheduled_tokens
             self._last_mixed = (
-                len(tokens) >= (16 if self.num_spec_tokens else 4)
+                (not self.num_spec_tokens or len(tokens) >= 16)
                 and any(t > width for t in tokens.values())
                 and any(t <= width for t in tokens.values())
             )
@@ -135,10 +136,6 @@ class AscendCopyScheduler(AsyncScheduler):
             and 0 < num_new_tokens <= self.num_spec_tokens + 1
         ):
             self._ready_decodes += 1
-            # Count only decodes already admitted this turn. A short drain
-            # should free slots before charging new requests an extra step.
-            if not self.num_spec_tokens and request.max_tokens - request.num_output_tokens <= 2:
-                self._retiring_decodes += 1
         # Let a final MTP verification drain a cohort without a short prefill
         # tail in the same batch. No block allocation has happened for the
         # tail yet. Charge the turn so the next step must admit it.
@@ -156,7 +153,6 @@ class AscendCopyScheduler(AsyncScheduler):
         if (
             self._give_decode_turn
             and self._ready_decodes
-            and (self.num_spec_tokens or 2 * self._retiring_decodes >= self._ready_decodes)
             and not request.num_computed_tokens
             and num_new_local_computed_tokens
             and not num_external_computed_tokens
