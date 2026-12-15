@@ -233,38 +233,27 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         full_num_tokens = positions.shape[-1]
 
         is_gdn = self.layer_type == "linear_attention"
-        in_proj = self.linear_attn.in_proj_qkvz if is_gdn else self.self_attn.qkv_proj
 
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+        elif use_sp or is_gdn:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
         else:
-            if use_sp or is_gdn:
-                hidden_states, residual = self.input_layernorm(hidden_states, residual)
-            else:
-                hidden_states, residual = maybe_fused_add_norm_quant(
-                    hidden_states,
-                    residual,
-                    self.input_layernorm,
-                    in_proj,
-                )
+            hidden_states, residual = maybe_fused_add_norm_quant(
+                hidden_states, residual, self.input_layernorm, self.self_attn.qkv_proj
+            )
 
-        fused_input = None
-        if use_sp and self.layer_type == "linear_attention":
-            fused_input = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens)
+        fused_input = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens) if use_sp and is_gdn else None
         if use_sp and fused_input is None:
-            # Attention (full and GDN) needs the full token sequence; the
-            # sequence-parallel output projection above it leaves partial
-            # sums that the reduce-scatter below completes on the shard.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
-        if self.layer_type == "linear_attention":
-            if fused_input is None:
-                hidden_states = self.linear_attn(hidden_states=hidden_states)
-            else:
-                # The BA projection still needs the gathered input.
-                hidden_states = self.linear_attn(hidden_states=fused_input[0], projected_qkvz=fused_input[1])
-                del fused_input
+        if fused_input is not None:
+            # BA consumes the gathered input. Release both buffers before the MLP.
+            hidden_states = self.linear_attn(hidden_states=fused_input[0], projected_qkvz=fused_input[1])
+            del fused_input
+        elif is_gdn:
+            hidden_states = self.linear_attn(hidden_states=hidden_states)
         elif self.layer_type == "full_attention":
             hidden_states = self.self_attn(
                 hidden_states=hidden_states,
@@ -348,7 +337,8 @@ def _install_attention_mmrs(layer, config: VllmConfig) -> bool:
         or proj.custom_op is not None
         or getattr(proj, "pcp_group", None) is not None
         or getattr(proj, "out_dtype", None) is not None
-        or getattr(getattr(proj, "weight", None), "shape", None) != _MMRS_WEIGHT_SHAPE
+        or getattr(proj, "weight", None) is None
+        or proj.weight.shape != _MMRS_WEIGHT_SHAPE
     ):
         return False
 

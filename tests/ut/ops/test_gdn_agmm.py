@@ -41,7 +41,10 @@ def case(monkeypatch):
     return SimpleNamespace(layer=layer, shard=shard, op=op, meta=meta, context=context, profile=profile)
 
 
-def test_gathered_input_and_projection_order(case):
+@pytest.mark.parametrize("has_gather_output", [True, False])
+def test_gathered_input_and_projection_order(case, has_gather_output):
+    if not has_gather_output:
+        del case.layer.in_proj_qkvz.gather_output
     projected, gathered = case.op.return_value
     assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384) == (gathered, projected)
     args, kwargs = case.op.call_args
@@ -50,6 +53,18 @@ def test_gathered_input_and_projection_order(case):
     assert args[1]._base is case.layer.in_proj_qkvz.weight
     assert args[2:] == ("tp", 8)
     assert kwargs == {"gather_output": True, "comm_mode": "ccu"}
+
+
+def test_plain_linear_falls_back(case):
+    case.layer.in_proj_qkvz = torch.nn.Linear(4096, 2560, bias=False, device="meta", dtype=torch.bfloat16)
+    assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384) is None
+    case.op.assert_not_called()
+
+
+def test_gather_output_falls_back(case):
+    case.layer.in_proj_qkvz.gather_output = True
+    assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384) is None
+    case.op.assert_not_called()
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 16383, 16385])
@@ -89,7 +104,8 @@ def test_decoder_reuses_gathered_input(monkeypatch):
     monkeypatch.setattr(patch_qwen3_5, "sp_all_gather", gather)
     monkeypatch.setattr(patch_qwen3_5, "sp_reduce_scatter", lambda x: x)
     monkeypatch.setattr(patch_qwen3_5, "_sequence_parallel_dense_mlp_forward", lambda _, x: x)
-    layer = SimpleNamespace(
+    layer = Mock(
+        spec=patch_qwen3_5.AscendQwen3_5DecoderLayer,
         use_attn_reduce_scatter_for_moe=True,
         layer_type="linear_attention",
         layer_scale=False,

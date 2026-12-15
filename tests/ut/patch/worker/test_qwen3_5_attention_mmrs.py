@@ -86,9 +86,9 @@ def test_projection_owns_exactly_one_reduction(case, kind, key, mode, monkeypatc
         return case.proj.custom_op.apply(hidden_states[:, :1024])[0]
 
     # Exercise the output projection independently of the packed GDN input layout.
-    attention.vllm_config = case.config
-    attention.gqa_interleaved_layout = True
-    layer.linear_attn = layer.self_attn = attention
+    layer.linear_attn = layer.self_attn = Mock(
+        side_effect=attention, vllm_config=case.config, gqa_interleaved_layout=True
+    )
     result, _ = qwen.AscendQwen3_5DecoderLayer.forward(layer, shard, None, torch.arange(rows))
     assert result is shard
     external.assert_not_called()
