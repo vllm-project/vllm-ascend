@@ -62,6 +62,14 @@ def test_explicit_session_survives_history_compaction():
     assert proxy.conversation_affinity_key(original) != proxy.conversation_affinity_key(compacted)
 
 
+@pytest.mark.parametrize("field", ["session_id", "vllm_xargs"])
+def test_routing_uses_explicit_vllm_session_before_user(field):
+    request = {**chat(), "user": "shared-account"}
+    request[field] = "chat-1" if field == "session_id" else {"session_id": "chat-1"}
+    expected = {"model": request["model"], "user": "chat-1"}
+    assert proxy.conversation_affinity_key(request) == proxy.conversation_affinity_key(expected)
+
+
 def test_structured_unicode_content_and_dictionary_order():
     request = {"model": "model", "messages": [{"role": "user", "content": [{"type": "text", "text": "你好"}]}]}
     reordered = {"messages": [{"content": [{"text": "你好", "type": "text"}], "role": "user"}], "model": "model"}
@@ -151,12 +159,18 @@ def test_endpoint_order_and_python_hash_seed_do_not_affect_routes():
     assert routes[0] == routes[1]
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_session_header_precedence_only_when_enabled(monkeypatch, enabled):
+@pytest.mark.parametrize(
+    "enabled, body_session, expected",
+    [(False, None, None), (True, None, "header-session"), (True, "explicit", "explicit")],
+)
+def test_session_header_precedence_only_when_enabled(monkeypatch, enabled, body_session, expected):
     received = []
+    payload = {**chat(), "user": "body-session", "vllm_xargs": {"session_id": "fallback"}}
+    if body_session:
+        payload["session_id"] = body_session
 
     async def receive():
-        return {"type": "http.request", "body": json.dumps({**chat(), "user": "body-session"}).encode()}
+        return {"type": "http.request", "body": json.dumps(payload).encode()}
 
     async def capture_assignment(api, req_data, request_length, *, is_initial_request):
         received.append(req_data)
@@ -169,6 +183,13 @@ def test_session_header_precedence_only_when_enabled(monkeypatch, enabled):
     with pytest.raises(RuntimeError, match="stop after inspecting"):
         asyncio.run(proxy.handle_completions_impl("/v1/chat/completions", request))
     assert received[0]["user"] == ("header-session" if enabled else "body-session")
+    # Both legs construct fresh headers. Check the bodies passed to vLLM.
+    assert received[0].get("session_id") == expected
+    assert proxy.build_prefill_request(received[0]).get("session_id") == expected
+    if enabled:
+        assert proxy.conversation_affinity_key(received[0]) == proxy.conversation_affinity_key(
+            {"model": payload["model"], "user": expected}
+        )
 
 
 @pytest.mark.parametrize("initial", [False, True])

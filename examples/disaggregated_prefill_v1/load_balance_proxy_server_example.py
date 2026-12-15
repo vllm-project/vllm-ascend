@@ -348,9 +348,14 @@ def setup_logging(log_level: str) -> None:
 
 def conversation_affinity_key(req_data: dict) -> str | None:
     """Identify a conversation without hashing its growing message history."""
-    user = req_data.get("user")
-    if isinstance(user, str) and user:
-        identity = [req_data.get("model"), "session", user]
+    session_id = req_data.get("session_id")
+    xargs = req_data.get("vllm_xargs")
+    if not session_id and isinstance(xargs, dict):
+        session_id = xargs.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        session_id = req_data.get("user")
+    if isinstance(session_id, str) and session_id:
+        identity = [req_data.get("model"), "session", session_id]
     else:
         messages = req_data.get("messages") or []
         first_user_index = next((i for i, message in enumerate(messages) if message.get("role") == "user"), None)
@@ -1200,6 +1205,10 @@ async def handle_completions_impl(api: str, request: Request):
     try:
         req_data = await request.json()
         if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
+            # Upstream requests use fresh headers. Preserve the explicit session
+            # in vLLM's body field, which takes precedence over the HTTP header.
+            if not req_data.get("session_id"):
+                req_data["session_id"] = session_id
             req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
             req_data["request_id"] = request_id

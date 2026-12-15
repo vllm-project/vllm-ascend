@@ -13,7 +13,7 @@ import numpy as np
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
-    affinity_session_id_of,
+    session_ids_for_write,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -245,13 +245,11 @@ class DSparkPrefixCache:
                 continue
             allocated: list[str] = []
             try:
-                # Session-affinity placement: the draft prefix blocks of this
-                # request share one session id and land on the same node.
                 gvas = self.backend.batch_alloc(
                     missing,
                     [self.page_bytes] * len(missing),
                     _LEASE_TTL_MS,
-                    [affinity_session_id_of(request)] * len(missing),
+                    session_ids_for_write(self.backend, request, len(missing)),
                 )
                 if gvas is not None:
                     allocated = [
