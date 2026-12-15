@@ -18,6 +18,8 @@
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import logger
 
+from vllm_ascend.utils import vllm_version_is
+
 
 def _register_with_class_name_alias(name: str, module_path: str, class_name: str, *, override: bool = False) -> None:
     """Register a connector under its config name and, when they differ, under
@@ -99,6 +101,11 @@ def register_connector():
         "MooncakeSFACompatibleConnector",
     )
 
+    # vLLM main registers MooncakePullConnector itself, so its entry must be
+    # removed before overriding it with the Ascend connector; release 0.34.0
+    # does not register it, so the pop does not apply there.
+    if not vllm_version_is("0.34.0"):
+        KVConnectorFactory._registry.pop("MooncakePullConnector", None)
     KVConnectorFactory.register_connector(
         "MooncakePullConnector",
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",

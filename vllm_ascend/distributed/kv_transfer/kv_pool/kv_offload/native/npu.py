@@ -48,6 +48,11 @@ class _NPUWorkerMixin:
 class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
     """Single CPU-tier offloading with pinned host tensors and NPU DMA."""
 
+    # vLLM main validates kv_connector_extra_config against the spec's declared
+    # keys; Ascend additionally accepts pin_shared_mmap. Read the parent set
+    # defensively because v0.34.0 has no such class attribute (and no validation).
+    extra_config_keys = getattr(_CPUOffloadingSpec, "extra_config_keys", frozenset()) | {"pin_shared_mmap"}
+
     @override
     def create_worker(
         self,
@@ -65,6 +70,9 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
 
 class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     """CPU primary tier plus vLLM secondary tiers on Ascend NPU."""
+
+    # See NPUOffloadingSpec.extra_config_keys: Ascend also accepts pin_shared_mmap.
+    extra_config_keys = getattr(_TieringOffloadingSpec, "extra_config_keys", frozenset()) | {"pin_shared_mmap"}
 
     _manager: OffloadingManager | None
 

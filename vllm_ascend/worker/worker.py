@@ -573,6 +573,10 @@ class NPUWorker(GPUWorker):
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
+        worker_sentinel = getattr(self, "worker_sentinel", None)
+        if worker_sentinel is not None and not vllm_version_is("0.34.0"):
+            # Mirror upstream Worker.shutdown: finish communicator retirement.
+            worker_sentinel.shutdown()
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:
@@ -1152,8 +1156,9 @@ class NPUWorker(GPUWorker):
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
 
-        if self.worker_sentinel is not None:
-            self.worker_sentinel.init_num_local_experts()
+        worker_sentinel = getattr(self, "worker_sentinel", None)
+        if worker_sentinel is not None:
+            worker_sentinel.init_num_local_experts()
 
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (

@@ -275,7 +275,13 @@ class BaseKVPoolWorker(ABC):
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
         self.num_kv_cache_groups = len(self.grouped_block_size)
-        self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
+        # Classify families from the whole-model groups: plan_kv_cache projects a
+        # worker's groups onto its PP stage, which would otherwise show only the
+        # local layers' ratios and diverge from the scheduler.
+        family_groups = kv_cache_groups
+        if not vllm_version_is("0.34.0") and kv_cache_config is not None:
+            family_groups = getattr(kv_cache_config, "global_kv_cache_groups", None) or kv_cache_groups
+        self.kv_cache_group_families = infer_group_cache_families(family_groups, self.compress_ratios, self.hf_config)
         self.group_uses_align_state = self._infer_group_uses_align_state()
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self.cache_transfer_granularity = infer_cache_transfer_granularity(

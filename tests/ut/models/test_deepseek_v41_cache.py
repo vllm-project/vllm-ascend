@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 
+import copy
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
@@ -393,7 +394,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
     views = {name: layer.kv_cache for name, layer in layers.items()}
-    assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
+    assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride  # type: ignore[union-attr]
     views[folded][1].fill_(7)
     assert torch.count_nonzero(views[long_kv]) == 0
     assert all(torch.count_nonzero(part) == 0 for part in views[index])
@@ -524,7 +525,10 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    if vllm_version_is("0.34.0"):
+        scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])  # type: ignore[attr-defined]
+    else:
+        scheduler_config = copy.deepcopy(config)
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 
@@ -1779,7 +1783,14 @@ def test_c2_launch_bounds_do_not_change_graph_metadata(monkeypatch, rows):
     )
     metadata = SimpleNamespace(max_query_len=6, c2_ring_metadata=torch.empty(5, 1, dtype=torch.int32))
     kv = torch.empty(rows, 8)
-    DeepseekV41Compressor.pool_projected(compressor, kv, kv, metadata, prev_rows=None, prev_row_indices=None)
+    DeepseekV41Compressor.pool_projected(
+        compressor,  # type: ignore[arg-type]
+        kv,
+        kv,
+        metadata,
+        prev_rows=None,
+        prev_row_indices=None,
+    )
     assert launch.call_args.kwargs["max_query_len"] == min(6, rows)
     assert metadata.max_query_len == 6
 

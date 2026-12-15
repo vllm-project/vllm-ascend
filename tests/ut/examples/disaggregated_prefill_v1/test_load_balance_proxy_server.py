@@ -29,18 +29,23 @@ PROXY_SCRIPT = REPO_ROOT / "examples" / "disaggregated_prefill_v1" / "load_balan
 
 
 def _worker_port(port: int) -> int:
-    """Offset fixed ports per xdist worker so parallel workers never share ports.
+    """Offset fixed ports per concurrent pytest process so lanes never share.
 
-    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes;
-    without it (serial runs) the base ports are used unchanged.
+    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes.
+    The UT gate also runs the main and release lanes as two concurrent pytest
+    processes over the same files, and only the release lane exports
+    ``VLLM_VERSION`` — without a per-process offset both lanes bind the same
+    fixed ports, so one proxy cannot start and the survivor answers the other
+    lane's requests from the wrong script.
     """
+    offset = 0
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     if worker.startswith("gw"):
-        try:
-            return port + int(worker[2:]) * 200
-        except ValueError:
-            pass
-    return port
+        with contextlib.suppress(ValueError):
+            offset += int(worker[2:]) * 200
+    if os.environ.get("VLLM_VERSION"):
+        offset += 400
+    return port + offset
 
 
 # The 200-port step also separates the layerwise proxy's 191xx ports.
@@ -120,16 +125,33 @@ def _wait_health(url: str, timeout: int = 30) -> bool:
 
 
 def _kill_port(port: int) -> None:
-    """Kill any process listening on *port* (uses netstat; lsof may not exist)."""
+    """Kill whatever listens on *port* (netstat/ss/lsof may all be absent).
+
+    Leftover listeners from an earlier run either serve stale scripts to the
+    next run or make the freshly started proxy fail to bind.  psutil is
+    already a dependency, so use it instead of shelling out to a tool that may
+    not exist, and tear down the listener's whole process group plus its
+    descendant tree (a bare spawn child would otherwise be respawned by its
+    supervisor).
+    """
+    own_pgid = os.getpgid(0)
+    pids: set[int] = set()
     try:
-        out = subprocess.check_output(["netstat", "-tlnp"], stderr=subprocess.DEVNULL, text=True)
-        for line in out.splitlines():
-            if f":{port} " in line and "LISTEN" in line:
-                pid = line.split()[-1].split("/")[0]
-                with contextlib.suppress(Exception):
-                    os.kill(int(pid), signal.SIGKILL)
-    except Exception:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.laddr and conn.laddr.port == port and conn.status == psutil.CONN_LISTEN and conn.pid:
+                with contextlib.suppress(psutil.Error):
+                    proc = psutil.Process(conn.pid)
+                    pids.add(proc.pid)
+                    pids.update(child.pid for child in proc.children(recursive=True))
+    except (psutil.Error, OSError):
         pass
+    for pid in pids:
+        with contextlib.suppress(OSError, psutil.Error):
+            pgid = os.getpgid(pid)
+            if pgid != own_pgid:
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signal.SIGKILL)
+            os.kill(pid, signal.SIGKILL)
 
 
 def _post(

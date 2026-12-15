@@ -55,7 +55,7 @@ def registration():
     )
     offloading = ModuleType("vllm.v1.kv_offload.factory")
     offloading.OffloadingSpecFactory = SimpleNamespace(_registry={}, register_spec=Mock())  # type: ignore[attr-defined]
-    scope: dict[str, Any] = {"KVConnectorFactory": factory, "logger": Mock()}
+    scope: dict[str, Any] = {"KVConnectorFactory": factory, "logger": Mock(), "vllm_version_is": vllm_version_is}
     execute("__init__.py", scope, method="_register_with_class_name_alias")
     execute("__init__.py", scope, method="register_connector")
     with patch.dict(sys.modules, {offloading.__name__: offloading}):

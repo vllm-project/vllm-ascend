@@ -28,7 +28,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -135,6 +135,7 @@ def _stub_torch_npu():
             patch.dict(v2_utils.breakable_cudagraph.__dict__),
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(torch, "empty", _fake_empty),
+            patch.object(torch.accelerator, "device_index", nullcontext),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
             patch.object(torch, "Event", MagicMock()),
@@ -984,7 +985,7 @@ def _assert_packed_roundtrip(backend, tensors, buffer_size):
     return chunk_count
 
 
-@pytest.mark.parametrize("buffer_size", [1, 8, 128] if vllm_version_is("0.34.0") else [16, 32, 128])
+@pytest.mark.parametrize("buffer_size", [16, 32, 128])
 def test_packed_broadcast_roundtrip_mixed_scalar_empty_and_unaligned(buffer_size):
     tensors = [
         ("byte", torch.tensor([7], dtype=torch.uint8)),
@@ -1311,7 +1312,7 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     expected = [streams[i % num_buffers] for i in range(7)]
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
     contexts = [call.args[0] for call in context.call_args_list]
-    assert contexts[:7] == expected if vllm_version_is("0.34.0") else contexts[1::2] == expected
+    assert contexts[:7] == expected
     assert active == []
     assert pending == []
     assert packed_items == 7

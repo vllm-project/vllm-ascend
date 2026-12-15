@@ -579,9 +579,15 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
+        # A worker's groups are projected onto its PP stage; use the whole-model
+        # groups so the per-group representative spec stays stage-invariant.
+        if vllm_version_is("0.34.0"):
+            spec_groups = kv_cache_config.kv_cache_groups
+        else:
+            spec_groups = getattr(kv_cache_config, "global_kv_cache_groups", None) or kv_cache_config.kv_cache_groups
         self.kv_cache_specs = [
-            next(iter(group.distinct_specs), None) if not vllm_version_is("0.34.0") else group.kv_cache_spec
-            for group in kv_cache_config.kv_cache_groups
+            group.kv_cache_spec if vllm_version_is("0.34.0") else next(iter(group.kv_cache_specs.values()), None)
+            for group in spec_groups
         ]
         self.block_size = self.vllm_config.cache_config.block_size
         self.num_layers = self.model_config.hf_text_config.num_hidden_layers
@@ -1465,7 +1471,7 @@ class MooncakeConnectorScheduler:
         self.group_block_size = []
         for group in kv_cache_config.kv_cache_groups:
             if not vllm_version_is("0.34.0"):
-                specs = list(group.distinct_specs)
+                specs = list(dict.fromkeys(group.kv_cache_specs.values()))
                 block_size = group.block_size
                 window = group.sliding_window_reach
             else:
