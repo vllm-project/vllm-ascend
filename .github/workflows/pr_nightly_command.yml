@@ -89,6 +89,7 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
           ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          PUBLISH_ALLOWED_USERS: ${{ vars.PRESMOKE_PUBLISH_ALLOWED_USERS }}
         run: |
           ROLE_NAME=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq '.role_name')
           case "$ROLE_NAME" in
@@ -103,11 +104,34 @@ jobs:
           esac
 
           # --publish writes the presmoke build into the standard nightly
-          # repositories, so it requires a stronger role than triage+.
+          # repositories, so it requires more than the triage+ needed to
+          # trigger the command. write is included because a write member can
+          # already merge code; publishing the image is not a higher risk.
+          # PRESMOKE_PUBLISH_ALLOWED_USERS is a comma- or space-separated
+          # allowlist of GitHub logins that may use --publish regardless of
+          # role (for example a triage member). Matching is exact and
+          # case-insensitive; invalid entries are ignored. The variable is
+          # unset by default, which keeps the role-based behavior.
           PUBLISH_ROLE_OK="false"
           case "$ROLE_NAME" in
-            maintain|admin)
+            write|maintain|admin)
               PUBLISH_ROLE_OK="true"
+              ;;
+            *)
+              PUBLISH_ACTOR="$(echo "$ACTOR" | tr '[:upper:]' '[:lower:]')"
+              for ALLOWED_USER in $(echo "$PUBLISH_ALLOWED_USERS" | tr ',' ' '); do
+                case "$ALLOWED_USER" in
+                  *[!A-Za-z0-9-]*)
+                    echo "::warning::Ignoring invalid entry in PRESMOKE_PUBLISH_ALLOWED_USERS: $ALLOWED_USER"
+                    continue
+                    ;;
+                esac
+                if [ "$(echo "$ALLOWED_USER" | tr '[:upper:]' '[:lower:]')" = "$PUBLISH_ACTOR" ]; then
+                  echo "User $ACTOR is listed in PRESMOKE_PUBLISH_ALLOWED_USERS; --publish authorized."
+                  PUBLISH_ROLE_OK="true"
+                  break
+                fi
+              done
               ;;
           esac
           echo "publish_role_ok=$PUBLISH_ROLE_OK" >> "$GITHUB_OUTPUT"
