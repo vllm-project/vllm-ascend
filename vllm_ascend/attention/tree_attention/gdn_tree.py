@@ -58,7 +58,7 @@ from vllm.third_party.flash_linear_attention.ops.l2norm import USE_DEFAULT_FLA_N
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata, AttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.gdn import (
     AscendGatedDeltaNetAttention,
@@ -75,8 +75,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBuilder,
     GDNChunkedPrefillMetadata,
-    GDNCausalConv1dMetadata,
-    GDNPrefillMetadata,
     GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
     _build_actual_seq_lengths,
@@ -110,7 +108,7 @@ from vllm_ascend.ops.triton.spec_decode.tree.visit_order import (
     RECOVERSSM_VISIT_ORDER,
     _tree_visit_order_kernel,
 )
-from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
     TreeRecoverBuffers,
     TreeRecoverTables,
@@ -1257,44 +1255,6 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._tree_row_mask_true_extent = 0
         self._resize_spec_buffers_for_tree(device)
 
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec) -> int | None:
-        # Only adaptive verification advertises variable-length graph replay.
-        # Long fixed queries can share the strided recurrent kernel while
-        # retaining uniform graph dispatch.
-        spec_config = vllm_config.speculative_config
-        if spec_config is None or not spec_config.enable_adaptive_verification:
-            return None
-        if vllm_version_is("0.34.0"):
-            return 1 + spec_config.num_speculative_tokens
-        return 1 + vllm_config.num_spec_tokens_for_verification
-
-
-    def _init_reorder_batch_threshold(
-        self,
-        reorder_batch_threshold: int | None = 1,
-        supports_spec_as_decode: bool = False,
-        supports_dcp_with_varlen: bool = False,
-    ) -> None:
-        super()._init_reorder_batch_threshold(
-            reorder_batch_threshold,
-            supports_spec_as_decode,
-            True,
-        )
-        if self.reorder_batch_threshold != 1:  # type: ignore
-            speculative_config = self.vllm_config.speculative_config
-            method = getattr(speculative_config, "method", None)
-            num_spec = getattr(speculative_config, "num_speculative_tokens", None)
-            if num_spec is not None and method in ("dflash", "dspark"):
-                # The target-model verification query always contains the
-                # base token plus N speculative tokens. DSpark's
-                # sample_from_anchor only makes the draft-model forward use N
-                # queries; it must not change target batch reordering.
-                if not vllm_version_is("0.34.0"):
-                    num_spec = self.vllm_config.num_spec_tokens_for_verification
-                self.reorder_batch_threshold = 1 + num_spec
-
-
     def _copy_sequence_indices_to_device(
         self,
         spec_sequence_masks_cpu: torch.Tensor,
@@ -1844,40 +1804,6 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         else:
             _TREE_ORDER_REFRESH_STATE.pop(key, None)
         return self.tree_recover_buffers.visit_order[:row_count]
-
-
-    def _attach_non_spec_prefill_metadata(
-        self,
-        attn_metadata: GDNAttentionMetadata,
-        chunk_metadata: GDNChunkedPrefillMetadata | None,
-        non_spec_cache_indices: torch.Tensor | None,
-    ) -> GDNAttentionMetadata:
-        attn_metadata.non_spec_prefill_metadata = None
-        if not self._USE_COMMON_KERNEL_METADATA or attn_metadata.num_prefills <= 0:
-            return attn_metadata
-
-        if attn_metadata.non_spec_query_start_loc is None:
-            raise RuntimeError("Expected attn_metadata.non_spec_query_start_loc for Ascend GDN non-spec prefill path.")
-        if attn_metadata.prefill_query_start_loc is None:
-            raise RuntimeError("Expected attn_metadata.prefill_query_start_loc for Ascend GDN non-spec prefill path.")
-        if chunk_metadata is None:
-            raise RuntimeError("Expected chunk metadata for Ascend GDN non-spec prefill path.")
-
-        initial_state_mode = attn_metadata.has_initial_state
-        if non_spec_cache_indices is None:
-            raise RuntimeError("Expected non_spec_cache_indices for Ascend GDN prefill conv1d path.")
-        prefill_num_rows = attn_metadata.non_spec_query_start_loc.size(0) - 1
-        # MRV2 builds complete request metadata for recurrent attention.
-        # Fresh requests must ignore reused convolution state on every rank.
-        attn_metadata.non_spec_prefill_metadata = GDNPrefillMetadata(
-            causal_conv1d=GDNCausalConv1dMetadata(
-                query_start_loc=attn_metadata.non_spec_query_start_loc,
-                cache_indices=non_spec_cache_indices[:prefill_num_rows],
-                initial_state_mode=initial_state_mode,
-            ),
-            chunk=chunk_metadata,
-        )
-        return attn_metadata
 
 
     def _attach_spec_decode_metadata(
