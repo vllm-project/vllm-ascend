@@ -176,9 +176,7 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
     @staticmethod
     def get_runtime_shapes_and_dtypes(spec, num_blocks, layout, kernel_block_size=None):
         del layout
-        blocks, heads, tokens, content_bytes = compute_layer_kv_cache_shape_bytes(
-            spec, num_blocks, kernel_block_size
-        )
+        blocks, heads, tokens, content_bytes = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
         dtype = spec.dtype
         return ((blocks, tokens, heads, content_bytes // get_dtype_size(dtype)),), (dtype,)
 
