@@ -20,7 +20,7 @@ from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
 )
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_metadata
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.block_table.format_dsa_slots import format_dsa_slots
+from vllm_ascend.ops.triton.block_table.format_dsa_slots import DSA_SLOT_BLOCK_SIZES, format_dsa_slots
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 
@@ -192,7 +192,7 @@ class DsaAttnKvPlan:
             and slot_mapping.is_contiguous()
             and slot_mapping.dtype in (torch.int32, torch.int64)
             and isinstance(block_size, int)
-            and block_size in (8, 16, 32, 64, 128, 256)
+            and block_size in DSA_SLOT_BLOCK_SIZES
             and get_current_hardware_profile().supports(HardwareCapability.DSA_FUSED_SLOT_FORMAT)
         ):
             return format_dsa_slots(slot_mapping, block_size)

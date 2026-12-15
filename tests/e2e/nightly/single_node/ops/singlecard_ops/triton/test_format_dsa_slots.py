@@ -46,6 +46,15 @@ def test_format_dsa_slot_mapping_fallbacks(plan):
         torch.testing.assert_close(actual.cpu(), _reference(value, reference_size), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_format_dsa_slot_mapping_contiguous_offset_view(plan, dtype):
+    cpu = torch.arange(-17, 115, dtype=dtype)
+    slots = cpu.npu()[1:]
+    assert slots.is_contiguous()
+    actual = plan.format_dsa_slot_mapping(slots, 128)
+    torch.testing.assert_close(actual.cpu(), _reference(cpu[1:], 128), rtol=0, atol=0)
+
+
 def test_format_dsa_slot_mapping_graph_refresh(plan):
     initial = torch.arange(131, dtype=torch.int64) + 125
     updated = initial * 163 - 32_000

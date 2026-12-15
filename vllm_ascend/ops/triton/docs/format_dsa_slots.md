@@ -19,6 +19,8 @@
 
 The DSA KV plan uses this path for power-of-two scalar block sizes from 8 to 256. Other shapes, sizes, devices, or configurations without Triton use the existing plan behavior. Pairs use the same int32 conversion as the PyTorch path. An empty input returns an empty result without a launch.
 
+During cache initialization the DSA metadata builder registers its storage block size. When JIT warmup is enabled, both slot dtypes and input alignment classes are compiled before serving. Runtime calls use the same launcher, with slot count as a runtime argument.
+
 ## Origin and Differences
 
 - **Origin** [DeepInfer's fused decode metadata](https://github.com/deepseek-ai/DeepInfer/blob/5393484725695547dbe5e84f28688ea5b11ea762/deepinfer/model_executor/layers/tilelang_ops/asc/prepare_v4_decode_metadata.py) computes physical cache coordinates on device.
