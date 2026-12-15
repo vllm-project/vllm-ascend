@@ -19,7 +19,7 @@ Each program handles 1024 channels in a row. It loads a coefficient adjustment o
 
 ## Constraints
 
-The NPU path handles BF16 two-tap DFlash2 layers. The broadcast kernel requires complete channel tiles, groups that divide a tile, contiguous hidden states and base weights, and contiguous groups within each coefficient row. The row stride can include the other side of the projection. Other layouts use vLLM's grouped convolution with contiguous tensors. Other tap counts, input types and CPU execution retain the existing tensor implementation. The number of requests and speculative width are independent of tensor parallelism.
+The optimized path handles BF16 two-tap DFlash2 layers using a uniform causal window with the A3 MLA sink. The broadcast kernel requires complete channel tiles, groups that divide a tile, contiguous hidden states and base weights, and contiguous groups within each coefficient row. The row stride can include the other side of the projection. Other layouts use vLLM's grouped convolution with contiguous tensors. Other attention backends, tap counts, input types and CPU execution retain the existing tensor implementation. The number of requests and speculative width are independent of tensor parallelism.
 
 ## Origin and Differences
 

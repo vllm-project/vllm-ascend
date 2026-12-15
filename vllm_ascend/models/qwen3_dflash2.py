@@ -89,9 +89,11 @@ direct_register_custom_op(
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
+    use_two_tap = False
+
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
         base = self.base_kernel[side]
-        if self.taps == 2 and hidden_states.device.type == "npu" and hidden_states.dtype == torch.bfloat16:
+        if self.use_two_tap and hidden_states.device.type == "npu" and hidden_states.dtype == torch.bfloat16:
             return torch.ops.vllm.ascend_dflash2_two_tap_conv(
                 hidden_states, delta, base, self.block_size, self.group_size
             )
@@ -433,26 +435,23 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
             eps=config.rms_norm_eps,
         )
         self._init_convs(vllm_config, config, quant_config, prefix)
+        if uniform_causal and getattr(self.self_attn.impl, "use_a3_mla_sink", False):
+            self.attention_conv.use_two_tap = self.mlp_conv.use_two_tap = self.attention_conv.taps == 2
 
 
-def _can_project_context_kv_only(attn: AscendKimiMLAAttention) -> bool:
-    """Check the loaded, unsharded [Q, KV] layout before graph capture."""
-    # The MLA constructor fixes the [Q, KV] layout, disables TP and omits bias.
-    # A direct weight slice must still respect the loaded format and any hooks.
-    proj = attn.fused_qkv_a_proj
-    return (
-        type(proj) is AscendMergedColumnParallelLinear
-        and type(proj.quant_method) is AscendUnquantizedLinearMethod
-        and proj.weight.shape == (sum(proj.output_sizes), attn.hidden_size)
-        and proj.weight.dtype == torch.bfloat16
-        and proj.weight.is_contiguous()
-        and not is_internal_npu_format(proj.weight)
-        and not proj._forward_hooks
-        and not proj._forward_pre_hooks
-        and "forward" not in vars(proj)
-        and "apply" not in vars(proj.quant_method)
-        and proj._compiled_call_impl is None
-    )
+def _can_project_context_kv_only(proj: nn.Module) -> bool:
+    """A raw KV slice must preserve the loaded projection and its module callbacks."""
+    if (
+        type(proj) is not AscendMergedColumnParallelLinear
+        or type(proj.quant_method) is not AscendUnquantizedLinearMethod
+    ):
+        return False
+    if proj._forward_hooks or proj._forward_pre_hooks or proj._compiled_call_impl is not None:
+        return False
+    if "forward" in vars(proj) or "apply" in vars(proj.quant_method):
+        return False
+    weight = proj.weight
+    return weight.dtype == torch.bfloat16 and weight.is_contiguous() and not is_internal_npu_format(weight)
 
 
 class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
@@ -547,7 +546,7 @@ class DFlash2Qwen3ForCausalLM(UpstreamDFlash2Qwen3ForCausalLM):
                 and isinstance(get_offloader(), NoopOffloader)
                 and not nn.modules.module._global_forward_hooks
                 and not nn.modules.module._global_forward_pre_hooks
-                and all(_can_project_context_kv_only(layer.self_attn) for layer in self.model.layers)
+                and all(_can_project_context_kv_only(layer.self_attn.fused_qkv_a_proj) for layer in self.model.layers)
             )
             # Both the dense RoPE writer and direct PROLOG_V3 take int64
             # indices. Keep int32 for paths that may scatter from a workspace.

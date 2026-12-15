@@ -826,8 +826,8 @@ class FlashMLAMetadataBuilder:
                 flash.cache_lens.masked_fill_(flash.used_q == 0, 0)
             flash.block_table[real_rows].copy_(common.block_table_tensor[:num_decodes])
             slots = common.slot_mapping[:num_decode_tokens]
-            if slots.numel() < tokens:
-                flash.slots[slots.numel() :].fill_(-1)
+            if not reuse_full_window or slots.numel() != tokens:
+                flash.slots.fill_(-1)
             flash.slots[: slots.numel()].copy_(slots)
             current = flash.current
             if self._split_window_queries:
@@ -850,8 +850,8 @@ class FlashMLAMetadataBuilder:
             if padding is not None:
                 flash.slots.masked_fill_(padding, -1)
             positions = common.positions[:num_decode_tokens]
-            if positions.numel() < tokens:
-                flash.positions[positions.numel() :].zero_()
+            if not reuse_full_window or positions.numel() != tokens:
+                flash.positions.zero_()
             flash.positions[: positions.numel()].copy_(positions)
             if self.use_rope:
                 assert flash.cos is not None and flash.sin is not None
