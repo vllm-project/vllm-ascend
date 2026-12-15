@@ -25,6 +25,7 @@ def test_textgr_legacy_padding_shard_and_numel(shard_ids):
         self.config = SimpleNamespace(hc_per_branch_norm=True)
         self.use_combine, self.pad_size = True, pad_size
         self.input_mix_weight_down_block_inject = down
+        self.input_mix_weight_up = SimpleNamespace()
 
     with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
         AscendTextGatedResidual()
