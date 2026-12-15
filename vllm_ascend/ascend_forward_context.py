@@ -16,7 +16,11 @@ from vllm_ascend.device.hardware_profile import (
     MoECommPolicy,
     get_current_hardware_profile,
 )
-from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
+from vllm_ascend.quantization.quant_type import (
+    A2_A3_SUPPORT_FUSED_MC2_QUANT_TYPES,
+    A5_SUPPORT_MEGA_MOE_QUANT_TYPES,
+    QuantType,
+)
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
     has_layer_idx,
@@ -113,7 +117,7 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     profile = get_current_hardware_profile()
     draft_config = get_mrv2_draft_routing_config()
     model_is_moe = is_moe_model
-    if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+    if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE):
         # Loaders can pass the target config while loading draft experts.
         # Use the draft predicate as the target predicate caches its answer.
         vllm_config = draft_config
@@ -363,6 +367,27 @@ def get_mc2_mask():
     return _reserved_mc2_mask
 
 
+def supports_fused_mc2_quant_type(
+    quant_type: QuantType,
+    *,
+    deepgemm_mega_moe: bool = False,
+) -> bool:
+    """Return whether the active platform's FUSED_MC2 kernels support `quant_type`."""
+    if deepgemm_mega_moe:
+        return quant_type == QuantType.W4A8MXFP
+    if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        return quant_type in A5_SUPPORT_MEGA_MOE_QUANT_TYPES
+    return quant_type in A2_A3_SUPPORT_FUSED_MC2_QUANT_TYPES
+
+
+def _resolve_moe_model_config(vllm_config: VllmConfig, is_draft_model: bool):
+    if is_draft_model and vllm_config.speculative_config is not None:
+        draft_config = vllm_config.speculative_config.draft_model_config
+        if draft_config is not None:
+            return draft_config
+    return vllm_config.model_config
+
+
 def _select_capacity_and_expert_density_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
@@ -372,12 +397,14 @@ def _select_capacity_and_expert_density_moe_comm_method(
 ) -> MoECommType:
     # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
     # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
-    # dispatch_ffn_combine path.
-    if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        return MoECommType.FUSED_MC2
-    num_experts = vllm_config.model_config.get_num_experts()
+    # dispatch_ffn_combine path. Draft MoE layers with unsupported weight
+    # quantization fall through to standard EP communication.
+    if not is_draft_model or supports_fused_mc2_quant_type(draft_moe_quant_type):
+        if use_cann_megamoe(vllm_config):
+            return MoECommType.FUSED_MC2
+        if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+            return MoECommType.FUSED_MC2
+    num_experts = _resolve_moe_model_config(vllm_config, is_draft_model).get_num_experts()
     ep_world_size = (
         vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
     )
@@ -398,10 +425,11 @@ def _select_fused_or_capacity_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
-        return MoECommType.FUSED_MC2
+    if not is_draft_model or supports_fused_mc2_quant_type(draft_moe_quant_type):
+        if use_cann_megamoe(vllm_config):
+            return MoECommType.FUSED_MC2
+        if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+            return MoECommType.FUSED_MC2
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
         return MoECommType.MC2
@@ -417,23 +445,12 @@ def _select_capacity_and_world_size_moe_comm_method(
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
     if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
-        if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
+        if not is_draft_model or supports_fused_mc2_quant_type(draft_moe_quant_type, deepgemm_mega_moe=True):
             return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1:
-        if is_mega_moe_supported():
-            if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
-                # The A5 mega moe (FUSED_MC2) operator only supports a subset of
-                # quantized weight layouts. An unquantized (or unsupported-quantized)
-                # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
-                # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
-                pass
-            else:
-                return MoECommType.FUSED_MC2
-    draft_config = None
-    if is_draft_model:
-        speculative_config = getattr(vllm_config, "speculative_config", None)
-        draft_config = getattr(speculative_config, "draft_model_config", None)
-    model_config = draft_config if draft_config is not None else vllm_config.model_config
+    if get_ascend_config().enable_fused_mc2 == 1 and is_mega_moe_supported():
+        if not is_draft_model or supports_fused_mc2_quant_type(draft_moe_quant_type):
+            return MoECommType.FUSED_MC2
+    model_config = _resolve_moe_model_config(vllm_config, is_draft_model)
     text_config = model_config.hf_text_config
     num_experts_per_tok = getattr(
         text_config,
@@ -537,7 +554,12 @@ def select_draft_moe_comm_routes(
     default_route = select_moe_comm_method(
         num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
     )
-    if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+    fused_mc2_active = (
+        get_ascend_config().enable_fused_mc2 == 1
+        or get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        or use_cann_megamoe(vllm_config)
+    )
+    if len(quant_types) <= 1 or not fused_mc2_active:
         return default_route, {}
 
     routes = {

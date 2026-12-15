@@ -47,6 +47,7 @@ def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, qu
     )
     speculator = _make_speculator(
         vllm_config=config,
+        draft_vllm_config=config,
         device="cpu",
         num_speculative_steps=3,
         speculative_config=SimpleNamespace(enforce_eager=False),
@@ -170,3 +171,32 @@ def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_s
     mock_parent.assert_called_once_with(
         2, batch_desc, query_start_loc_np, seq_lens_cpu_upper_bound, 0, True, None, None
     )
+
+
+def test_multi_module_mtp_scopes_draft_moe_routing():
+    from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    expert = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    torch.nn.Module.__init__(expert)
+    expert.layer_name = "mtp.layers.0.experts"
+    expert.quant_method = SimpleNamespace(quant_type=QuantType.NONE)
+    draft_model = torch.nn.Module()
+    draft_model.add_module("experts", expert)
+    draft_cfg = SimpleNamespace(model_config=SimpleNamespace())
+    speculator = _make_speculator(vllm_config=SimpleNamespace(), draft_vllm_config=draft_cfg)
+    speculator._create_draft_vllm_config = lambda: draft_cfg
+
+    with patch.object(speculator_module, "load_eagle_model", return_value=draft_model):
+        assert speculator.load_draft_model(torch.nn.Module(), set()) is draft_model
+    assert draft_cfg.model_config.draft_moe_quant_types == {"mtp.layers.0.experts": QuantType.NONE}
+
+    out = (torch.zeros(2, 4), torch.zeros(2, 4))
+    with patch.object(
+        MultiModuleMTPSpeculator,
+        "_run_model",
+        side_effect=lambda *args, **kwargs: out if get_mrv2_draft_routing_config() is draft_cfg else None,
+    ):
+        assert speculator._run_model(2, None, None, None, 0) is out
+    assert get_mrv2_draft_routing_config() is None

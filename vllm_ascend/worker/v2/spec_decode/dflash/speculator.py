@@ -19,10 +19,12 @@ from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculato
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.ascend_config import draft_config_context
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.ops.fused_moe.routed_experts import extract_draft_moe_quant_types
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -135,11 +137,18 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
+        quant_types = extract_draft_moe_quant_types(model)
+        if quant_types and self.vllm_config.speculative_config is not None:
+            self.vllm_config.speculative_config.draft_model_config.__dict__["draft_moe_quant_types"] = quant_types
         # QuaRot targets require draft weights to be aligned after sharing
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
         return model
+
+    def _run_model(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        with mrv2_draft_routing_context(self.vllm_config):
+            return super()._run_model(*args, **kwargs)
 
     def _build_attn_metadata(
         self,

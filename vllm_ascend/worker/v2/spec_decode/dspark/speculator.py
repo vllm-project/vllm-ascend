@@ -32,12 +32,14 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
+from vllm_ascend.ops.fused_moe.routed_experts import extract_draft_moe_quant_types
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -99,6 +101,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
+        quant_types = extract_draft_moe_quant_types(model)
+        if quant_types and self.vllm_config.speculative_config is not None:
+            self.vllm_config.speculative_config.draft_model_config.__dict__["draft_moe_quant_types"] = quant_types
         from vllm_ascend.ops.fused_moe.mega_moe_context import try_share_dspark_mega_moe_buffer
 
         try_share_dspark_mega_moe_buffer(
@@ -116,6 +121,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self._lmhead_tp_wrap_draft_logits(model)
 
         return model
+
+    def _run_model(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        with mrv2_draft_routing_context(self.vllm_config):
+            return super()._run_model(*args, **kwargs)
 
     def _lmhead_tp_wrap_draft_logits(self, model: torch.nn.Module) -> None:
         """Pad/trim the DSpark draft LM head around its collectives.

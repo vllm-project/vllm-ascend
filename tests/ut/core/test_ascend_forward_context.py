@@ -80,6 +80,7 @@ def _make_vllm_config(
             recompute_scheduler_enable=recompute_scheduler_enable,
         ),
         kv_transfer_config=kv_transfer_config,
+        speculative_config=None,
     )
 
 
@@ -535,8 +536,9 @@ def test_select_moe_comm_method_a5_unquantized_draft_four_cards_topk_ten(monkeyp
     )
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("target_is_moe", [True, False])
-def test_a5_draft_megamoe_uses_its_own_model_identity(monkeypatch, target_is_moe):
+def test_draft_megamoe_uses_its_own_model_identity(monkeypatch, device_type, target_is_moe):
     from vllm_ascend import utils
 
     def model_config(is_moe):
@@ -550,7 +552,7 @@ def test_a5_draft_megamoe_uses_its_own_model_identity(monkeypatch, target_is_moe
     draft.speculative_config = SimpleNamespace(method="mtp", draft_model_config=draft.model_config)
     monkeypatch.setattr(utils, "_IS_MOE_MODEL", None)
     monkeypatch.setattr(utils, "_IS_DRAFTER_MOE_MODEL", None)
-    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
@@ -559,6 +561,89 @@ def test_a5_draft_megamoe_uses_its_own_model_identity(monkeypatch, target_is_moe
     with afc.mrv2_draft_routing_context(draft):
         assert afc.use_cann_megamoe(target) is not target_is_moe
     assert afc.use_cann_megamoe(target) is target_is_moe
+
+
+@pytest.mark.parametrize(
+    ("device_type", "ep_world_size", "num_tokens", "cann_megamoe", "draft_quant", "expected"),
+    [
+        (AscendDeviceType.A2, 8, 128, False, QuantType.NONE, MoECommType.ALLGATHER),
+        (AscendDeviceType.A2, 16, 128, True, QuantType.NONE, MoECommType.MC2),
+        (AscendDeviceType.A2, 16, 4096, False, QuantType.W4A16, MoECommType.ALLGATHER),
+        (AscendDeviceType.A2, 8, 4096, False, QuantType.W8A8, MoECommType.FUSED_MC2),
+        (AscendDeviceType.A3, 8, 128, False, QuantType.NONE, MoECommType.MC2),
+        (AscendDeviceType.A3, 8, 4096, True, QuantType.NONE, MoECommType.ALLTOALL),
+        (AscendDeviceType.A3, 8, 128, False, QuantType.W4A16, MoECommType.MC2),
+        (AscendDeviceType.A3, 8, 4096, True, QuantType.W4A8, MoECommType.FUSED_MC2),
+    ],
+)
+def test_select_moe_comm_method_a2_a3_draft_quant_guard(
+    monkeypatch,
+    device_type,
+    ep_world_size,
+    num_tokens,
+    cann_megamoe,
+    draft_quant,
+    expected,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=device_type,
+        capacity=128,
+        ep_world_size=ep_world_size,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: cann_megamoe)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    vllm_config = _make_vllm_config(world_size=ep_world_size, num_experts=512, quant_type="w8a8")
+    vllm_config.speculative_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(get_num_experts=lambda: 128),
+    )
+
+    assert (
+        afc.select_moe_comm_method(
+            num_tokens,
+            vllm_config,
+            is_draft_model=True,
+            draft_moe_quant_type=draft_quant,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("device_type", "num_tokens", "bf16_expected"),
+    [
+        (AscendDeviceType.A2, 128, MoECommType.MC2),
+        (AscendDeviceType.A2, 129, MoECommType.ALLGATHER),
+        (AscendDeviceType.A3, 128, MoECommType.MC2),
+        (AscendDeviceType.A3, 129, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_draft_moe_comm_routes_a2_a3_mixed_quant_layers(
+    monkeypatch,
+    device_type,
+    num_tokens,
+    bf16_expected,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=device_type,
+        capacity=128,
+        ep_world_size=16,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    draft_model_config = SimpleNamespace(
+        get_num_experts=lambda: 128,
+        draft_moe_quant_types={"w8a8": QuantType.W8A8, "bf16": QuantType.NONE},
+    )
+    vllm_config = _make_vllm_config(world_size=16, num_experts=512, quant_type="w8a8")
+    vllm_config.speculative_config = SimpleNamespace(draft_model_config=draft_model_config)
+
+    default_route, layer_routes = afc.select_draft_moe_comm_routes(num_tokens, vllm_config)
+    assert default_route == bf16_expected
+    assert layer_routes == {"w8a8": MoECommType.FUSED_MC2, "bf16": bf16_expected}
 
 
 @pytest.mark.parametrize(("device_type", "expected"), [(AscendDeviceType.A3, False), (AscendDeviceType.A5, True)])

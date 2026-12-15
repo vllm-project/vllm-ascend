@@ -16,7 +16,7 @@
 #
 from collections.abc import Iterable
 from functools import lru_cache
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch_npu
@@ -29,16 +29,17 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_draft_config_context
 from vllm_ascend.ascend_forward_context import (
     _EXTRA_CTX,
     MoECommType,
     bind_draft_moe_layer,
     get_moe_comm_type_for_layer,
     get_mrv2_draft_routing_config,
+    select_moe_comm_method,
+    supports_fused_mc2_quant_type,
     use_cann_megamoe,
 )
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -147,25 +148,26 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # npu_format_cast. At that point, the operator should be able to handle weights
         # in their native format without explicit casting here.
         if enable_fused_mc2:
-            use_megamoe = use_cann_megamoe(get_current_vllm_config())
-            if not use_megamoe:
+            vllm_config = get_current_vllm_config()
+            is_draft_moe = (
+                is_draft_config_context()
+                or get_mrv2_draft_routing_config() is not None
+                or vllm_config.model_config.runner_type == "draft"
+            )
+            if is_draft_moe:
+                layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
+                layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
+            elif use_cann_megamoe(vllm_config):
+                logger.warning_once(
+                    "Unquantized MoE weights are not supported by the CANN mega moe "
+                    "(FUSED_MC2) operator. Falling back to the original MoE "
+                    "computation for this layer."
+                )
+                layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
+                layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
+            else:
                 layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
                 layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
-            if use_megamoe:
-                if use_megamoe and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-                    logger.warning_once(
-                        "Unquantized MoE weights are not supported by the A5 mega moe "
-                        "(FUSED_MC2) operator. Falling back to the original MoE "
-                        "computation for this layer."
-                    )
-                    layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
-                    layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
-                else:
-                    layer.w13_weight_list = [weight.clone() for weight in layer.w13_weight.data.unbind(dim=0)]
-                    layer.w2_weight_list = [weight.clone() for weight in layer.w2_weight.data.unbind(dim=0)]
-                    del layer.w13_weight
-                    del layer.w2_weight
-                    torch.npu.empty_cache()
         else:
             layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)
             layer.w2_weight.data = maybe_trans_nz(layer.w2_weight.data)
@@ -703,7 +705,19 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         enable_force_load_balance = _EXTRA_CTX.in_profile_run
 
         lora_context = getattr(self, "_ascend_moe_lora_context", None)
-        moe_comm_method = get_moe_comm_method(_EXTRA_CTX.moe_comm_type, self.moe_config)
+        moe_comm_type = _EXTRA_CTX.moe_comm_type
+        if moe_comm_type == MoECommType.FUSED_MC2 and not supports_fused_mc2_quant_type(
+            self.quant_type,
+            deepgemm_mega_moe=hasattr(self, "_deepgemm_mega_moe"),
+        ):
+            draft_routing_config = get_mrv2_draft_routing_config()
+            moe_comm_type = select_moe_comm_method(
+                _EXTRA_CTX.max_tokens_across_dp,
+                draft_routing_config or get_current_vllm_config(),
+                is_draft_model=True,
+                draft_moe_quant_type=self.quant_type,
+            )
+        moe_comm_method = get_moe_comm_method(moe_comm_type, self.moe_config)
         _EXTRA_CTX.moe_comm_method = moe_comm_method
         assert moe_comm_method is not None
         if lora_context is not None:
@@ -854,3 +868,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         # The vLLM FusedMoE forward_impl does not return events.
         return routed_out
+
+
+def extract_draft_moe_quant_types(draft_model: Any) -> dict[str, QuantType]:
+    """Collect per-layer quantization types from loaded draft routed experts."""
+    if not isinstance(draft_model, torch.nn.Module):
+        return {}
+    return {
+        layer.layer_name: layer.quant_type for layer in draft_model.modules() if isinstance(layer, AscendRoutedExperts)
+    }

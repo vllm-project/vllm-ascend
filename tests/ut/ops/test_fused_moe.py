@@ -547,6 +547,42 @@ def test_process_weights_after_loading_uses_new_storage_before_non_fused_nz_cast
         torch.testing.assert_close(weight, checkpoint_weight.transpose(1, 2))
 
 
+@pytest.mark.parametrize(("in_draft_ctx", "use_megamoe"), [(True, False), (False, True)])
+def test_process_weights_after_loading_preserves_unquantized_weights_under_draft_or_megamoe(
+    monkeypatch,
+    in_draft_ctx,
+    use_megamoe,
+):
+    method = _build_unquantized_method()
+    layer = _build_weight_layer()
+    ascend_config = SimpleNamespace(enable_fused_mc2=1, weight_nz_mode=0)
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
+
+    monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(routed_experts_module, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(routed_experts_module, "is_draft_config_context", lambda: in_draft_ctx)
+    monkeypatch.setattr(routed_experts_module, "use_cann_megamoe", lambda _: use_megamoe)
+    maybe_trans = MagicMock(side_effect=lambda weight: weight)
+    format_cast = MagicMock(side_effect=lambda weight, _: weight)
+    monkeypatch.setattr(routed_experts_module, "maybe_trans_nz", maybe_trans)
+    monkeypatch.setattr(routed_experts_module.torch_npu, "npu_format_cast", format_cast)
+    monkeypatch.setattr(
+        AscendUnquantizedFusedMoEMethod.__mro__[2],
+        "process_weights_after_loading",
+        lambda self, layer: None,
+        raising=False,
+    )
+
+    method.process_weights_after_loading(layer)
+
+    assert format_cast.call_count == 0
+    assert maybe_trans.call_count == 2
+    assert hasattr(layer, "w13_weight") and layer.w13_weight.shape == (2, 4, 3)
+    assert hasattr(layer, "w2_weight") and layer.w2_weight.shape == (2, 3, 4)
+    assert not hasattr(layer, "w13_weight_list")
+    assert not hasattr(layer, "w2_weight_list")
+
+
 @pytest.mark.parametrize("moe_comm_type", [MoECommType.ALLGATHER, MoECommType.FUSED_MC2])
 def test_unquantized_apply_builds_current_fused_experts_input(monkeypatch, moe_comm_type):
     method = _build_unquantized_method()

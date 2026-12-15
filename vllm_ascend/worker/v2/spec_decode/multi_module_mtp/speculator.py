@@ -14,6 +14,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from typing import Any
+
 import torch
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
@@ -25,8 +27,11 @@ from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
 )
 
+from vllm_ascend.ascend_config import draft_config_context
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.compilation.updatable_graph import SharedSource
+from vllm_ascend.ops.fused_moe.routed_experts import extract_draft_moe_quant_types
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -67,6 +72,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             device=device,
         )
         self.update_stream = None
+        self.draft_vllm_config = self._create_draft_vllm_config()
 
     def _fixup_draft_model_config(self) -> None:
         # Transformers validates Step3.5 layer_types against num_hidden_layers
@@ -101,13 +107,19 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         )
         return draft_vllm_config
 
+    @draft_config_context()
     def load_draft_model(
         self,
         target_model: torch.nn.Module,
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         self.draft_vllm_config = self._create_draft_vllm_config()
-        return load_eagle_model(target_model, self.draft_vllm_config)
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            draft_model = load_eagle_model(target_model, self.draft_vllm_config)
+        quant_types = extract_draft_moe_quant_types(draft_model)
+        if quant_types:
+            self.draft_vllm_config.model_config.__dict__["draft_moe_quant_types"] = quant_types
+        return draft_model
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Mirror the upstream mode selection: piecewise is unsupported for
@@ -119,13 +131,14 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
                 CUDAGraphMode.FULL_DECODE_ONLY if cudagraph_mode.has_full_cudagraphs() else CUDAGraphMode.NONE
             )
         decode_query_lens = self.vllm_config.get_decode_cudagraph_query_lens(self.vllm_config.uniform_decode_query_len)
-        self.cudagraph_manager = AutoRegressiveAclGraphManager(
-            self.vllm_config,
-            self.device,
-            cudagraph_mode,
-            decode_query_lens,
-            is_draft_model_prefill=True,
-        )
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            self.cudagraph_manager = AutoRegressiveAclGraphManager(
+                self.vllm_config,
+                self.device,
+                cudagraph_mode,
+                decode_query_lens,
+                is_draft_model_prefill=True,
+            )
         # The Ascend manager needs this speculator to rebuild draft metadata
         # and FIA graph-update params on replay (mirrors
         # AscendTargetDependentARSpeculator.init_cudagraph_manager).
@@ -152,6 +165,10 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
             self.kv_cache_config,
             progress_bar_desc="Capturing multi-module MTP ACL graphs",
         )
+
+    def _run_model(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            return super()._run_model(*args, **kwargs)
 
     def propose(self, input_batch: InputBatch, *args, **kwargs):
         self.input_batch = input_batch

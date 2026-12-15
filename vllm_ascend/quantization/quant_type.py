@@ -38,6 +38,14 @@ class QuantType(Enum):
     W8A8FP8_BLOCK = 9  # W and A are FP8 with 128x128 block-wise weight scales
 
 
+# Quant types whose weight layouts the A2/A3 FUSED_MC2 operators support.
+A2_A3_SUPPORT_FUSED_MC2_QUANT_TYPES = frozenset(
+    {
+        QuantType.W8A8,
+        QuantType.W4A8,
+    }
+)
+
 # Quant types whose weight layouts the A5 MegaMoe (FUSED_MC2) operator supports.
 A5_SUPPORT_MEGA_MOE_QUANT_TYPES = frozenset(
     {
