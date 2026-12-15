@@ -353,6 +353,15 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
     return {output, lse};
 }
 
+at::Tensor npu_hy4_kv_quant_sparse_flash_attention_meta(
+    const at::Tensor& query, const at::Tensor&, const at::Tensor&, const at::Tensor&, double,
+    const c10::optional<at::Tensor>&) {
+    TORCH_CHECK(query.dim() == 4, "HY4 sparse attention expects a BSND query");
+    auto shape = query.sym_sizes().vec();
+    shape[3] = 512;
+    return at::empty_symint(shape, query.options());
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attention_vllm_meta(
     const at::Tensor &query,
     const at::Tensor &key,
@@ -376,8 +385,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attenti
     int64_t quant_scale_repo_mode,
     int64_t tile_size,
     int64_t rope_head_dim,
-    bool return_softmax_lse,
-    const c10::optional<at::Tensor> &sinks)
+    bool return_softmax_lse)
 {
     constexpr int64_t DIM_0 = 0;
     constexpr int64_t DIM_1 = 1;
@@ -1732,6 +1740,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
+    ops.impl("npu_hy4_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
     // Fused sparse attention overlap

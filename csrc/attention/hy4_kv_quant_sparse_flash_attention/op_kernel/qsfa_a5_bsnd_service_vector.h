@@ -4,7 +4,6 @@
 
 namespace qsfa_a5_bsnd {
 namespace R = AscendC::MicroAPI;
-constexpr float InitialMax = -3.402823466e38F;
 constexpr float Excluded = -__builtin_inff();
 constexpr R::CastTrait BfRound{R::RegLayout::ZERO, R::SatMode::NO_SAT, R::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
 constexpr R::CastTrait ExpandFp8{R::RegLayout::ZERO, R::SatMode::UNKNOWN, R::MaskMergeMode::ZEROING,
@@ -17,7 +16,7 @@ constexpr R::CastTrait BfRoundOdd{R::RegLayout::ONE, R::SatMode::NO_SAT, R::Mask
 
 // Convert logical IDs to bounded record numbers. Keep their original lane order,
 // including duplicates. The last occupied tile may follow arbitrary empty tiles.
-template <bool Trim, bool SortPairs = false>
+template <bool Trim>
 __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias, __ubuf__ int32_t *count,
                                    uint32_t visible) {
     auto all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
@@ -31,14 +30,6 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
     R::Duplicate(minusInf, Excluded);
     for (uint16_t c = 0; c < TopK / 64; ++c) {
         R::LoadAlign(id, ids + c * 64);
-        if constexpr (SortPairs) {
-            // QK, the mask and PV use the same permutation within this 128-column tile.
-            R::RegTensor<uint32_t> even, odd, lo, hi, upper;
-            R::DeInterleave(even, odd, id, id);
-            R::Min(lo, even, odd, all);
-            R::Max(hi, even, odd, all);
-            R::Interleave(id, upper, lo, hi);
-        }
         R::CompareScalar<uint32_t, CMPMODE::LT>(live, id, visible, all);
         R::Select(safe, id, invalid, live);
         R::Select(w, noBias, minusInf, live);
@@ -54,12 +45,11 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
         R::Reduce<R::ReduceType::MAX, uint32_t, uint32_t, R::MaskMergeMode::ZEROING>(selected, latest, all);
         R::StoreAlign<uint32_t, R::StoreDist::DIST_FIRST_ELEMENT_B32>((__ubuf__ uint32_t *)count, selected, all);
     }
-    R::LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    R::LocalMemBar<R::MemType::VEC_STORE, R::MemType::VEC_LOAD>();
 }
 
 // 16 records, NZ block pitch 17. Zero excluded lanes before the Cube sees K/V,
 // including the case where the gathered dummy record contains a NaN.
-template <bool AdjacentBytes>
 __simd_vf__ inline void PackRecords(__ubuf__ uint8_t *raw, __ubuf__ BF *dst, __ubuf__ float *bias) {
     auto all = R::CreateMask<float, R::MaskPattern::ALL>();
     auto b16 = R::CreateMask<BF, R::MaskPattern::ALL>();
@@ -67,67 +57,36 @@ __simd_vf__ inline void PackRecords(__ubuf__ uint8_t *raw, __ubuf__ BF *dst, __u
     auto ropeMask = R::CreateMask<BF, R::MaskPattern::VL64>();
     R::RegTensor<float> scale, x, y;
     R::RegTensor<BF> a, b, packed, rope, zero;
-    R::MaskReg valid16;
     R::Duplicate<uint16_t>((R::RegTensor<uint16_t> &)zero, static_cast<uint16_t>(0));
     for (uint16_t row = 0; row < 16; ++row) {
         auto rec = raw + row * RawPitch;
 
-        // Bias is +0 or -inf. Its upper 16 bits distinguish the two values.
-        R::RegTensor<uint16_t> tag16;
-        if constexpr (!AdjacentBytes) {
-            R::LoadAlign<uint16_t, R::LoadDist::DIST_BRC_B16>(tag16, (__ubuf__ uint16_t *)(bias + row) + 1);
-            R::CompareScalar<uint16_t, CMPMODE::EQ>(valid16, tag16, static_cast<uint16_t>(0), b16);
-        }
         R::MaskReg live32;
-        if constexpr (AdjacentBytes) {
-            R::RegTensor<uint32_t> tag32;
-            R::LoadAlign<uint32_t, R::LoadDist::DIST_BRC_B32>(tag32, (__ubuf__ uint32_t *)(bias + row));
-            R::CompareScalar<uint32_t, CMPMODE::EQ>(live32, tag32, 0U, all);
-        }
+        R::RegTensor<uint32_t> tag;
+        R::LoadAlign<uint32_t, R::LoadDist::DIST_BRC_B32>(tag, (__ubuf__ uint32_t *)(bias + row));
+        R::CompareScalar<uint32_t, CMPMODE::EQ>(live32, tag, 0U, all);
 #pragma unroll
         for (int group = 0; group < 4; ++group) {
             R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(scale, (__ubuf__ float *)(rec + 640) + group);
-            if constexpr (AdjacentBytes) {
-                // One 16-bit load supplies two FP8 lanes per 32-bit slot. A byte mask
-                // enables both source positions, including the odd byte selected by ONE.
-                R::RegTensor<uint16_t> pair;
-                R::LoadAlign<uint16_t, R::LoadDist::DIST_UNPACK_B16>(pair, (__ubuf__ uint16_t *)(rec + group * 128));
-                R::Cast<float, fp8_e4m3fn_t, ExpandFp8>(x, (R::RegTensor<fp8_e4m3fn_t> &)pair, bytes);
-                R::Cast<float, fp8_e4m3fn_t, ExpandFp8Odd>(y, (R::RegTensor<fp8_e4m3fn_t> &)pair, bytes);
-                R::Mul(x, x, scale, all);
-                R::Mul(y, y, scale, all);
-                R::Cast<BF, float, BfRound>(a, x, live32);
-                R::Cast<BF, float, BfRoundOdd>(b, y, live32);
-                R::Or((R::RegTensor<uint16_t> &)packed, (R::RegTensor<uint16_t> &)a, (R::RegTensor<uint16_t> &)b, b16);
-            } else {
-                R::RegTensor<fp8_e4m3fn_t> f0, f1;
-                R::RegTensor<BF> other;
-                R::LoadAlign<int8_t, R::LoadDist::DIST_UNPACK4_B8>((R::RegTensor<int8_t> &)f0,
-                                                                   (__ubuf__ int8_t *)rec + group * 128);
-                R::LoadAlign<int8_t, R::LoadDist::DIST_UNPACK4_B8>((R::RegTensor<int8_t> &)f1,
-                                                                   (__ubuf__ int8_t *)rec + group * 128 + 64);
-                R::Cast<float, fp8_e4m3fn_t, ExpandFp8>(x, f0, all);
-                R::Cast<float, fp8_e4m3fn_t, ExpandFp8>(y, f1, all);
-                R::Mul(x, x, scale, all);
-                R::Mul(y, y, scale, all);
-                R::Cast<BF, float, BfRound>(a, x, all);
-                R::Cast<BF, float, BfRound>(b, y, all);
-                R::DeInterleave(packed, other, a, b);
-                R::Select<uint16_t>((R::RegTensor<uint16_t> &)packed, (R::RegTensor<uint16_t> &)packed,
-                                    (R::RegTensor<uint16_t> &)zero, valid16);
-            }
+            // One 16-bit load supplies two FP8 lanes per 32-bit slot. A byte mask
+            // enables both source positions, including the odd byte selected by ONE.
+            R::RegTensor<uint16_t> pair;
+            R::LoadAlign<uint16_t, R::LoadDist::DIST_UNPACK_B16>(pair, (__ubuf__ uint16_t *)(rec + group * 128));
+            R::Cast<float, fp8_e4m3fn_t, ExpandFp8>(x, (R::RegTensor<fp8_e4m3fn_t> &)pair, bytes);
+            R::Cast<float, fp8_e4m3fn_t, ExpandFp8Odd>(y, (R::RegTensor<fp8_e4m3fn_t> &)pair, bytes);
+            R::Mul(x, x, scale, all);
+            R::Mul(y, y, scale, all);
+            R::Cast<BF, float, BfRound>(a, x, live32);
+            R::Cast<BF, float, BfRoundOdd>(b, y, live32);
+            R::Or((R::RegTensor<uint16_t> &)packed, (R::RegTensor<uint16_t> &)a, (R::RegTensor<uint16_t> &)b, b16);
             auto out = dst + group * 128 * 17 + row * 16;
             R::StoreAlign<BF, R::DataCopyMode::DATA_BLOCK_COPY, R::PostLiteral::POST_MODE_UPDATE>(out, packed, 17, 1,
                                                                                                   b16);
         }
         R::LoadAlign(rope, (__ubuf__ BF *)(rec + 512));
-        if constexpr (AdjacentBytes) {
-            R::Select<uint32_t>((R::RegTensor<uint32_t> &)rope, (R::RegTensor<uint32_t> &)rope,
-                                (R::RegTensor<uint32_t> &)zero, live32);
-        } else {
-            R::Select<uint16_t>((R::RegTensor<uint16_t> &)rope, (R::RegTensor<uint16_t> &)rope,
-                                (R::RegTensor<uint16_t> &)zero, valid16);
-        }
+        R::Select<uint32_t>((R::RegTensor<uint32_t> &)rope, (R::RegTensor<uint32_t> &)rope,
+                            (R::RegTensor<uint32_t> &)zero, live32);
+
         auto out = dst + 512 * 17 + row * 16;
         R::StoreAlign<BF, R::DataCopyMode::DATA_BLOCK_COPY, R::PostLiteral::POST_MODE_UPDATE>(out, rope, 17, 1,
                                                                                               ropeMask);
@@ -135,7 +94,7 @@ __simd_vf__ inline void PackRecords(__ubuf__ uint8_t *raw, __ubuf__ BF *dst, __u
 }
 
 // Statistics occupy two alternating banks. Each AIV owns 16 query heads.
-template <bool First, bool WithSink>
+template <bool First>
 __simd_vf__ inline void Softmax(__ubuf__ float *scores, __ubuf__ float *bias, __ubuf__ BF *prob, __ubuf__ float *old,
                                 __ubuf__ float *next, float scale, __ubuf__ float *sinks) {
     auto all = R::CreateMask<float, R::MaskPattern::ALL>();
@@ -146,13 +105,8 @@ __simd_vf__ inline void Softmax(__ubuf__ float *scores, __ubuf__ float *bias, __
     R::LoadAlign(w1, bias + 64);
     for (uint16_t h = 0; h < HalfHeads; ++h) {
         if constexpr (First) {
-            if constexpr (WithSink) {
-                R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevMax, sinks + h);
-                R::Duplicate(prevSum, 1.F);
-            } else {
-                R::Duplicate(prevMax, InitialMax);
-                R::Duplicate(prevSum, 0.F);
-            }
+            R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevMax, sinks + h);
+            R::Duplicate(prevSum, 1.F);
         } else {
             R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevMax, old + h);
             R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(prevSum, old + 16 + h);
@@ -186,7 +140,7 @@ __simd_vf__ inline void Softmax(__ubuf__ float *scores, __ubuf__ float *bias, __
         auto p = prob + h * 16;
         R::StoreAlign<BF, R::DataCopyMode::DATA_BLOCK_COPY, R::PostLiteral::POST_MODE_UPDATE>(p, packed, 16, 1, b16);
     }
-    R::LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    R::LocalMemBar<R::MemType::VEC_STORE, R::MemType::VEC_LOAD>();
 }
 
 template <bool First, bool Last>
@@ -205,7 +159,7 @@ __simd_vf__ inline void Finish(__ubuf__ float *pv, __ubuf__ float *acc, __ubuf__
         R::Max(den, den, one, activeHeads);
         R::Div(inv, one, den, activeHeads);
         R::StoreAlign(stats + inverseOffset, inv, activeHeads);
-        R::LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+        R::LocalMemBar<R::MemType::VEC_STORE, R::MemType::VEC_LOAD>();
     }
     for (uint16_t h = 0; h < HalfHeads; ++h) {
         if constexpr (!First) {
@@ -240,6 +194,6 @@ __simd_vf__ inline void Finish(__ubuf__ float *pv, __ubuf__ float *acc, __ubuf__
             }
         }
     }
-    R::LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+    R::LocalMemBar<R::MemType::VEC_STORE, R::MemType::VEC_LOAD>();
 }
 } // namespace qsfa_a5_bsnd

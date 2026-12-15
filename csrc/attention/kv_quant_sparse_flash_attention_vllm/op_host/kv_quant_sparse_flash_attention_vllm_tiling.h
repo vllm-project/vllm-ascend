@@ -34,7 +34,6 @@ constexpr uint32_t VALUE_DEQUANT_SCALE_INPUT_INDEX = 3;
 constexpr uint32_t BLOCK_TABLE_INPUT_INDEX = 6;
 constexpr uint32_t ACT_SEQ_LEN_Q_INPUT_INDEX = 7;
 constexpr uint32_t ACT_SEQ_LEN_KV_INPUT_INDEX = 8;
-constexpr uint32_t SINKS_INPUT_INDEX = 9;
 // Outputs Index
 constexpr uint32_t OUTPUT_INDEX = 0;
 constexpr uint32_t SOFTMAXMAX_INDEX = 1;
@@ -125,7 +124,6 @@ struct QSFAParaInfo {
     QSFAOptionalParaInfo blockTable = {nullptr, nullptr};
     QSFAOptionalParaInfo actualSeqLengthsQ = {nullptr, nullptr};
     QSFAOptionalParaInfo actualSeqLengths = {nullptr, nullptr};
-    QSFAOptionalParaInfo sinks = {nullptr, nullptr};
     QSFAOptionalParaInfo queryRope = {nullptr, nullptr};
     QSFAOptionalParaInfo keyRope = {nullptr, nullptr};
     QSFAOptionalParaInfo keyDequantScale = {nullptr, nullptr};

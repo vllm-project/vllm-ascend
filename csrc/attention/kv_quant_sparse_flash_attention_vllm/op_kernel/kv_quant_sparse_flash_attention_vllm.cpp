@@ -17,7 +17,6 @@
 #include "kv_quant_sparse_flash_attention_vllm_template_tiling_key.h"
 #if (__CCE_AICORE__ == 310)
 #include "arch35/kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
-#include "arch35/qsfa_a5_bsnd_kernel.h"
 #else
 #include "kv_quant_sparse_flash_attention_vllm_kernel_mla.h"
 #endif
@@ -190,8 +189,8 @@ template<int FLASH_DECODE, int PAGE_ATTENTION, int LAYOUT_T, int KV_LAYOUT_T, in
 kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key, __gm__ uint8_t *value,
                        __gm__ uint8_t *sparseIndices, __gm__ uint8_t* keyScale, __gm__ uint8_t* valueScale,
                        __gm__ uint8_t *blocktable, __gm__ uint8_t *actualSeqLengthsQuery,
-                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *sinks,
-                       __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
+                       __gm__ uint8_t *actualSeqLengthsKV, __gm__ uint8_t *attentionOut,
+                       __gm__ uint8_t *softmaxMax, __gm__ uint8_t *softmaxSum,
                        __gm__ uint8_t *workspace, __gm__ uint8_t *tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -199,79 +198,6 @@ kv_quant_sparse_flash_attention_vllm(__gm__ uint8_t *query, __gm__ uint8_t *key,
     TPipe tPipe;
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
 #if (__CCE_AICORE__ == 310)
-    if constexpr (TEMPLATE_MODE == QSFA_BSND_SINK_PREFILL_TEMPLATE ||
-                  TEMPLATE_MODE == QSFA_BSND_SINK_DECODE_TEMPLATE) {
-        GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, data, tiling);
-        const auto &p = data.baseParams;
-        if constexpr (TEMPLATE_MODE == QSFA_BSND_SINK_DECODE_TEMPLATE) {
-            qsfa_a5_bsnd::Run<true, true, false, true>(query, key, sparseIndices, actualSeqLengthsKV, attentionOut, user,
-                                                      p.batchSize, 1, p.seqSize, p.scaleValue, sinks);
-        } else {
-            qsfa_a5_bsnd::Run<false, false, false, true>(query, key, sparseIndices, nullptr, attentionOut, user,
-                                                       1, p.qSeqSize, p.seqSize, p.scaleValue, sinks);
-        }
-        return;
-    }
-    if constexpr (TEMPLATE_MODE == QSFA_BSND_DECODE_TEMPLATE) {
-        GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, bsndTiling, tiling);
-        const auto &p = bsndTiling.baseParams;
-        auto lengths = p.isActualLenDimsKVNull ? nullptr : actualSeqLengthsKV;
-        // Short caches often leave whole trailing tiles empty. Full-capacity lists
-        // still mask each sparse ID and use the live device length on every replay.
-        if (p.seqSize < qsfa_a5_bsnd::TopK) {
-            qsfa_a5_bsnd::Run<true, true>(query, key, sparseIndices, lengths, attentionOut, user,
-                                          p.batchSize, 1, p.seqSize, p.scaleValue);
-        } else {
-            qsfa_a5_bsnd::Run<false, true>(query, key, sparseIndices, lengths, attentionOut, user,
-                                           p.batchSize, 1, p.seqSize, p.scaleValue);
-        }
-        return;
-    }
-    if constexpr (TEMPLATE_MODE == QSFA_BSND_LONG_PACKED_TEMPLATE) {
-        GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, bsndTiling, tiling);
-        const auto &p = bsndTiling.baseParams;
-        qsfa_a5_bsnd::Run<false, false, true>(query, key, sparseIndices, nullptr, attentionOut, user,
-                                              1, p.qSeqSize, p.seqSize, p.scaleValue);
-        return;
-    }
-    if constexpr (TEMPLATE_MODE == QSFA_BSND_SKIP_PREFIX_TEMPLATE) {
-        GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, bsndTiling, tiling);
-        const auto &p = bsndTiling.baseParams;
-        const uint64_t emptyRows = p.qSeqSize - p.seqSize;
-        constexpr uint64_t qRowBytes = 32 * 576 * sizeof(bfloat16_t);
-        constexpr uint64_t idRowBytes = 2048 * sizeof(int32_t);
-        constexpr uint64_t outputRowElements = 32 * 512;
-        if ASCEND_IS_AIV {
-            const uint64_t workers = 2 * GetBlockNum();
-            const uint64_t rowsPerWorker = (emptyRows + workers - 1) / workers;
-            const uint64_t first = static_cast<uint64_t>(GetBlockIdx()) * rowsPerWorker;
-            if (first < emptyRows) {
-                const uint64_t count = (rowsPerWorker < emptyRows - first) ? rowsPerWorker : emptyRows - first;
-                GlobalTensor<bfloat16_t> zeros;
-                zeros.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(attentionOut) + first * outputRowElements);
-                AscendC::Fill<bfloat16_t>(zeros, count * outputRowElements, static_cast<bfloat16_t>(0));
-                // Finish MTE3 reads before the suffix kernel reuses this worker's UB.
-                auto event = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
-                SetFlag<HardEvent::MTE3_V>(event);
-                WaitFlag<HardEvent::MTE3_V>(event);
-                GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_V>(event);
-            }
-        }
-        const int live = static_cast<int>(p.seqSize);
-        // For local suffix row j, the original causal endpoint is j + 1.
-        qsfa_a5_bsnd::Run<true>(query + emptyRows * qRowBytes, key, sparseIndices + emptyRows * idRowBytes,
-                                nullptr, attentionOut + emptyRows * outputRowElements * sizeof(bfloat16_t),
-                                user, 1, live, live, p.scaleValue);
-        return;
-    }
-    if constexpr (TEMPLATE_MODE == QSFA_BSND_TRIM_TEMPLATE || TEMPLATE_MODE == QSFA_BSND_FULL_TEMPLATE) {
-        GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, bsndTiling, tiling);
-        const auto &p = bsndTiling.baseParams;
-        qsfa_a5_bsnd::Run<TEMPLATE_MODE != QSFA_BSND_FULL_TEMPLATE>(query, key, sparseIndices,
-            p.isActualLenDimsKVNull ? nullptr : actualSeqLengthsKV, attentionOut, user,
-            p.batchSize, p.qSeqSize, p.seqSize, p.scaleValue);
-        return;
-    }
     DispatchKernelDtype310<FLASH_DECODE, PAGE_ATTENTION, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, IS_SPLIT_G>(
         query, key, value, sparseIndices, keyScale, valueScale, blocktable,
         actualSeqLengthsQuery, actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, tiling, tPipe);
