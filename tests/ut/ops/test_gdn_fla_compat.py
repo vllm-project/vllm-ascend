@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -85,3 +85,31 @@ def test_fla_checkpoint_requires_compatible_cache_and_operator(state_dtype, has_
     kernel = with_h if has_intermediate else without_h
     assert _fla_prefill_exports_checkpoints(kernel, state_dtype) is supported
     assert _fla_prefill_exports_checkpoints(None, torch.bfloat16) is False
+
+
+@pytest.mark.parametrize(
+    ("device", "unit", "dtype", "spec", "exports", "expected"),
+    [
+        (AscendDeviceType.A5, 32, torch.bfloat16, None, True, 32),
+        (AscendDeviceType.A5, 32, torch.float32, None, True, 64),
+        (AscendDeviceType.A5, 32, torch.bfloat16, None, False, 64),
+        (AscendDeviceType.A5, 32, torch.bfloat16, object(), True, 64),
+        (AscendDeviceType.A5, 64, torch.bfloat16, None, True, 64),
+        (AscendDeviceType.A5, None, torch.bfloat16, None, True, 64),
+        (AscendDeviceType.A3, 32, torch.bfloat16, None, True, 64),
+    ],
+)
+def test_checkpoint_alignment_requires_chunk32_export(device, unit, dtype, spec, exports, expected):
+    from vllm_ascend.ops.gdn_checkpoint import _checkpoint_alignment
+
+    config = SimpleNamespace(cache_config=SimpleNamespace(prefix_match_unit=unit), speculative_config=spec)
+    layer = SimpleNamespace(vllm_config=config, get_state_dtype=lambda: (torch.bfloat16, dtype))
+
+    def kernel(*, return_intermediate_states=False):
+        pass
+
+    with (
+        patch("vllm_ascend.ops.gdn_checkpoint.get_current_hardware_profile", return_value=get_hardware_profile(device)),
+        patch("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", return_value=kernel if exports else None),
+    ):
+        assert _checkpoint_alignment(layer) == expected

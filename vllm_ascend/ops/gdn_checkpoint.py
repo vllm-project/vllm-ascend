@@ -21,6 +21,24 @@ def _supports_checkpoint_boundary_policy(config) -> bool:
     return config.kv_transfer_config is None
 
 
+def _checkpoint_alignment(layer) -> int:
+    # Only advertise sub-64 boundaries when every prefill can export a
+    # CHUNK32 snapshot. The Triton fallback must retain its 64-token grid.
+    config = layer.vllm_config
+    if (
+        getattr(config.cache_config, "prefix_match_unit", None) != 32
+        or config.speculative_config is not None
+        or not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+        or not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+    ):
+        return GDN_CHECKPOINT_ALIGNMENT
+    from vllm_ascend.attention.gdn import _fla_prefill_exports_checkpoints, _get_fla_gdn_prefill_op
+
+    if _fla_prefill_exports_checkpoints(_get_fla_gdn_prefill_op(), layer.get_state_dtype()[1]):
+        return 32
+    return GDN_CHECKPOINT_ALIGNMENT
+
+
 def initialize_gdn_checkpoints(layer) -> None:
     if not get_ascend_config().gdn_internal_prefill_checkpoints:
         return
@@ -43,7 +61,7 @@ def initialize_gdn_checkpoints(layer) -> None:
 
     layer._ascend_internal_checkpoint_enabled = True
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
-    layer._checkpoint_alignment = GDN_CHECKPOINT_ALIGNMENT
+    layer._checkpoint_alignment = _checkpoint_alignment(layer)
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
     layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_kernel_size - 1)
 
