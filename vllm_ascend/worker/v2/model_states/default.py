@@ -57,6 +57,8 @@ from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
+_SLOT_MAPPING_ROW_CACHE_SIZE = 32
+
 
 class _IdleDPAttnMetadata(ModelSpecificAttnMetadata):
     """Add the idle DP marker for builders that consume it."""
@@ -106,6 +108,7 @@ class AscendModelState(DefaultModelState):
     kvpp_is_dummy_run: bool = False
     is_runtime_idle_dp_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
+    _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
     attn_metadata: dict[str, Any]
@@ -119,6 +122,24 @@ class AscendModelState(DefaultModelState):
         """Join auxiliary metadata work even if input preparation failed."""
         if self.device_metadata is not None:
             self.device_metadata.finish()
+
+    # TODO(vllm-project/vllm#74277): Remove local slot-mapping row caching
+    # (_SLOT_MAPPING_ROW_CACHE_SIZE / _slot_mapping_rows / _get_slot_mapping_rows)
+    # and inherit DefaultModelState._get_slot_mapping_rows once the upstream vLLM PR is merged.
+    def _get_slot_mapping_rows(self, slot_mappings: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        cache = self._slot_mapping_rows
+        if cache is None:
+            cache = {}
+            self._slot_mapping_rows = cache
+        slot_id = id(slot_mappings)
+        entry = cache.get(slot_id)
+        if entry is not None and entry[0] is slot_mappings:
+            return entry[1]
+        if len(cache) >= _SLOT_MAPPING_ROW_CACHE_SIZE:
+            cache.pop(next(iter(cache)))
+        rows = tuple(slot_mappings[i] for i in range(slot_mappings.shape[0]))
+        cache[slot_id] = (slot_mappings, rows)
+        return rows
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
@@ -712,6 +733,14 @@ class AscendModelState(DefaultModelState):
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
+        slot_mapping_rows = (
+            self._get_slot_mapping_rows(slot_mappings)
+            if cudagraph_mode == CUDAGraphMode.FULL
+            and not for_capture
+            and pcp_context is None
+            and isinstance(slot_mappings, torch.Tensor)
+            else None
+        )
         self.attn_metadata = build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -727,6 +756,7 @@ class AscendModelState(DefaultModelState):
             max_seq_len=self.max_model_len,
             block_tables=block_tables,
             slot_mappings=slot_mappings,
+            slot_mapping_rows=slot_mapping_rows,
             kv_cache_config=kv_cache_config,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,

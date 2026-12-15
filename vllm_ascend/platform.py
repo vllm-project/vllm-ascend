@@ -33,6 +33,11 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.context_parallel.generic_dcp import (
+    get_producer_dcp_validator,
+    is_pooled_pcp_producer,
+    validate_producer_dcp_config,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -334,6 +339,26 @@ class NPUPlatform(Platform):
     @classmethod
     def is_pin_memory_available(cls):
         return True
+
+    @classmethod
+    def get_moe_backends(cls) -> dict[str, type[Any]]:
+        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
+
+        return {
+            DEEPGEMM_MEGA_MOE_OPT_BACKEND: DeepGemmExperts,
+        }
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(cls, cpu_tensor: torch.Tensor) -> torch.Tensor:
+        if not cpu_tensor.is_pinned():
+            raise RuntimeError("NPU UVA requires pinned host memory")
+
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(cpu_tensor)
+        if view is None:
+            raise RuntimeError("NPU UVA requires PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True")
+        return view
 
     @classmethod
     def get_hisparse_backend_cls(cls) -> str:
@@ -1998,6 +2023,9 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
 
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, cp_kv_cache_interleave_size)
     interleave_hint = (
         "Set --cp-kv-cache-interleave-size to the final KV cache block size "
         "or omit it to use that size automatically. "
@@ -2081,6 +2109,9 @@ def adjust_dcp_kv_cache_interleave_size(
     else:
         block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
         block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, block_size)
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
@@ -2546,12 +2577,10 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
             raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")
         if not get_current_hardware_profile().supports(HardwareCapability.CROSS_DP_HBM_ENGRAM):
             raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
-    if (
-        parallel_config.enable_elastic_ep
-        or parallel_config.tensor_parallel_size not in (1, 2, 4, 8)
-        or parallel_config.decode_context_parallel_size != 1
-    ):
-        raise ValueError("Ascend Engram requires TP=1/2/4/8 with DCP=1.")
+    if parallel_config.enable_elastic_ep or parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
+        raise ValueError("Ascend Engram requires TP=1/2/4/8.")
+    if parallel_config.decode_context_parallel_size > 1 and not is_pooled_pcp_producer(vllm_config):
+        raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
@@ -2591,9 +2620,13 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
-    if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
-        vllm_config.model_config
-    ):
+    if vllm_config.parallel_config.decode_context_parallel_size <= 1:
+        return
+
+    model_config = vllm_config.model_config
+    if (validator := get_producer_dcp_validator(model_config)) is not None:
+        validate_producer_dcp_config(vllm_config, validator)
+    elif not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
         )

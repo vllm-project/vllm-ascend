@@ -379,6 +379,20 @@ def test_truncated_remote_draft_proof(length, lookahead, sample, computed, expec
     assert params.get("_ascend_defer_mtp_tail_cache", False) is replay
 
 
+@pytest.mark.parametrize(("virtual", "expected"), [(False, 0), (True, 16)])
+def test_missing_proof_only_defers_real_prefill(virtual, expected):
+    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.need_truncate = True
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
+    params = {"do_remote_prefill": True, "do_virtual": virtual}
+    request = make_request(prompt_token_ids=list(range(33)), num_prompt_tokens=33, kv_transfer_params=params)
+
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (expected, expected > 0)
+    assert params["num_computed_tokens"] == 16
+    assert params.get("_ascend_defer_mtp_tail_cache", False) is not virtual
+
+
 @pytest.mark.parametrize(("producer", "consumer"), [(0, 1), (1, 0), (2, 1), (True, 1)])
 def test_remote_lookahead_mismatch_replays_locally(producer, consumer):
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)

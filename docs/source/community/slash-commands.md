@@ -179,6 +179,8 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 | `/presmoke all` | Build every chip |
 | `/presmoke ... --branch <name>` | Choose the branch whose standard tag is built (default `main`) |
 | `/presmoke ... --publish` | Also publish into the standard nightly image repositories (maintain/admin only) |
+| `/presmoke ... --os ubuntu\|openeuler` | Build only the selected OS variant instead of both (`all`, the default) |
+| `/presmoke ... --module <name>` | Append a module suffix to the published image tag, e.g. `nightly-ci-main-a2-cann`. `<name>` uses lowercase letters, digits, and hyphens only and must start with a letter or digit; omit the option to keep the standard tag. Names `openeuler` and `openeuler-*` are reserved for the openEuler variant |
 
 **Examples:**
 
@@ -193,11 +195,11 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 /presmoke all --publish
 ```
 
-Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (Ubuntu and openEuler on amd64 and arm64). Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
 
 By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires maintain/admin on top of the triage+ the command itself needs.
 
-To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images.
+To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images. Add `--module <name>` to both commands to build and test a module-suffixed image tag (for example `/presmoke a2 --module cann` followed by `/nightly test_custom_op --presmoke --module cann`); on `/nightly`, `--module` is only valid together with `--presmoke`.
 
 ### /weekly
 
@@ -458,16 +460,18 @@ The authoritative decision is made by the `ci-gate` job itself (`.github/workflo
 
 ### /ai-review family
 
-An allowlisted operator starts AI review by applying the `ai-review` label.
-Reapplying `ai-review` on a PR with an existing summary only resets the round
-quota without running AI. See [AI Code Review](ai-review.md).
+Users with Triage access or higher (triage+) can apply the
+`ai-review` label to start AI review. Reapplying it on a PR with an existing
+summary only resets the round quota without running AI. While the label is
+present, the PR author and users with triage+ can request reviews and waive
+findings. See [AI Code Review](ai-review.md).
 
 | Command | Effect |
 |---|---|
 | `/ai-review [focus note]` | Review the current PR and new thread replies. The preprocessor explains on the command what it scheduled or declined. |
 | `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive matching open findings (reason required), resolve their threads and update the summary without running AI. |
-| `/ai-review-restart [focus note]` | Start a fresh review session from Round 1 with a new summary comment (allowlisted operators only). |
-| `/ai-review-clean` | Delete all AI review comments and threads on this PR (allowlisted operators only). |
+| `/ai-review-restart [focus note]` | Start a fresh review session from Round 1 with a new summary comment (triage+ only). |
+| `/ai-review-clean` | Delete all AI review comments and threads on this PR, even after the label is removed (triage+ only). |
 
 Post commands as new PR comments. Reply to findings inside their review
 threads. Each command receives status updates on the original comment.
@@ -541,9 +545,9 @@ use the general dispatcher flow:
 | `/weekly` | Users with triage+ permission on the repository only |
 | `/ignore-owner` / `/ignore-owner-clear` | Users with write+ permission on the repository only (no PR-author exception) |
 | `/wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
-| `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-waive` | PR author or allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-restart` | Allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-clean` | Allowlisted operators |
+| `/ai-review` | PR author or users with triage+, while `ai-review` is enabled |
+| `/ai-review-waive` | PR author or users with triage+, while `ai-review` is enabled |
+| `/ai-review-restart` | Users with triage+ only, while `ai-review` is enabled |
+| `/ai-review-clean` | Users with triage+ only |
 
 Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
