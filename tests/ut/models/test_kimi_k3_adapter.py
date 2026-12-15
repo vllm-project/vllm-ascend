@@ -738,6 +738,8 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_pro
 
     monkeypatch.setattr(kimi_k3, "sp_all_gather", fake_all_gather)
     monkeypatch.setattr(kimi_k3, "sp_reduce_scatter", fake_reduce_scatter)
+    monkeypatch.setattr(kimi_k3, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(kimi_k3, "pad_rows", lambda x, n: torch.nn.functional.pad(x, (0, 0, 0, n)))
     layer.prepare_attn_residual = MethodType(lambda self, prefix, bank, **kwargs: (prefix, prefix, prefix), layer)
 
     def fake_fused(prefix, addend, bank, *_args, **_kwargs):
@@ -761,7 +763,7 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_pro
 
     expected_collectives = [("gather", torch.Size([2, 2]))]
     if not fused_o_proj:
-        expected_collectives.append(("reduce_scatter", torch.Size([3, 2])))
+        expected_collectives.append(("reduce_scatter", torch.Size([4, 2])))
     assert collective_shapes == expected_collectives
     assert returned_residual.shape == torch.Size([2, 1, 2])
 
@@ -846,7 +848,9 @@ def test_kimi_model_passes_deferred_add_to_next_layer(monkeypatch, device_type, 
             super().__init__()
             self.is_first = is_first
 
-        def forward(self, *, positions, hidden_states, residual, prefix_delta, defer_shared_add):
+        def forward(
+            self, *, positions, hidden_states, residual, prefix_delta, defer_shared_add, aux_hidden_states=None
+        ):
             if self.is_first:
                 assert defer_shared_add is should_defer
                 assert prefix_delta is None
@@ -902,8 +906,9 @@ def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
             self.self_attention_res_proj = SimpleNamespace(weight=torch.ones(1, 1))
             self.self_attention_res_norm = SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-5)
 
-        def forward(self, *, positions, hidden_states, residual, prefix_delta=None, **kwargs):
-            del positions
+        def forward(self, *, positions, hidden_states, residual, prefix_delta=None, aux_hidden_states=None, **kwargs):
+            if aux_hidden_states is not None:
+                aux_hidden_states.append(fake_fused(hidden_states, prefix_delta, return_materialized=True)[2])
             return hidden_states + 10, residual, torch.full_like(hidden_states, 5)
 
     expected_materialized = torch.tensor([[1016.0]])
