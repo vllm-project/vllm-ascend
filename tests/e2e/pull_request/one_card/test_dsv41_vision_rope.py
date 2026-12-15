@@ -134,7 +134,7 @@ def test_dsv41_vision_rotary_dispatch_and_fallback(device, dtype, contiguous, op
     attention._rotate_projected_qkv = rotate
     attention.wqkv = nn.Identity()
     attention.wo = nn.Identity()
-    received = []
+    received: list[torch.Tensor] = []
 
     def attend(q, k, v, **kwargs):
         received.extend((q.squeeze(0), k.squeeze(0), v.squeeze(0)))
