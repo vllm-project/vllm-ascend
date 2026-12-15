@@ -17,6 +17,7 @@ from vllm_ascend.lora import triton_ops
         (8, 8, 8, torch.bfloat16, True),  # GLM narrow projection
         (32, 8, 12, torch.float32, True),  # partial reduction
         (128, 16, 257, torch.float32, True),  # partial dot tile
+        (128, 32, 257, torch.bfloat16, True),  # masked addition with low-precision output
         (128, 64, 256, torch.float16, False),
     ],
 )

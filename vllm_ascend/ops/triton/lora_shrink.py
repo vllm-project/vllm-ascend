@@ -116,11 +116,13 @@ def _bgmv_dot_kernel(
 def _segment(ids_ptr, lengths_ptr, seq, rows):
     # Use the same length prefix in both projections. A replay can have
     # fewer live segments than capture, leaving stale offsets and slots.
-    first = tl.full((), 0, tl.int64)
+    # Keep the reduction outside the dynamic loop. A5 cannot lower a
+    # loop-local reduction in the segmented dot kernels.
+    partial = tl.zeros((128,), tl.int64)
     for begin in range(0, seq, 128):
         i = begin + tl.arange(0, 128)
-        lengths = tl.load(lengths_ptr + i, mask=i < seq, other=0)
-        first += tl.sum(lengths, axis=0)
+        partial += tl.load(lengths_ptr + i, mask=i < seq, other=0)
+    first = tl.sum(partial, axis=0)
     size = tl.minimum(tl.load(lengths_ptr + seq), rows - first)
     slot = tl.load(ids_ptr + seq, mask=size > 0, other=-1)
     return first, size.to(tl.int32), slot

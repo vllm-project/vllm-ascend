@@ -207,7 +207,9 @@ def try_lora_expand(
     if rows * cols > 2**31 - 1:
         return False
     if lengths is None:
-        block_m = 32 if rank == 64 else 64
+        # Keep the FP32 accumulator and masked read-modify-write within
+        # A5's unified buffer, including partial tiles of a narrow slice.
+        block_m = 32
         blocks = triton.cdiv(rows, block_m) * triton.cdiv(width, 128)
         if rows >= 64 and slots <= 2 and rank >= 16 and width >= 256 and blocks <= _MAX_GRID:
             _expand_bgmv_dot_kernel[(blocks,)](
