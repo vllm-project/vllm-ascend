@@ -61,8 +61,6 @@ env_common: &env_common
   HCCL_BUFFSIZE: "1024"
   PYTHONHASHSEED: "0"
   ACL_OP_INIT_MODE: "1"
-  LD_LIBRARY_PATH: "/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib:/usr/local/python3.12.13/lib:$LD_LIBRARY_PATH"
-  MMC_LOCAL_CONFIG_PATH: "/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf"
 
 templates:
   - node_index: 0
