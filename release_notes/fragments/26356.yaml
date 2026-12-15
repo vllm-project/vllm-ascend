@@ -1,0 +1,11 @@
+# Release note fragment for PR 26356.
+pr: 26356
+entries:
+  - category: bugfix
+    text: >
+      Runtime Guard KV dumps now write each shard atomically (via a temporary
+      `.pt.part` then rename), so a crash mid-write no longer leaves a truncated
+      final `.pt`. Auto-dump cooldown uses monotonic time so wall-clock jumps
+      cannot shorten or stretch the quota window. In-flight dumps keep the
+      `dump_dir` that was active when the dump was armed, even if the config
+      changes before drain.
