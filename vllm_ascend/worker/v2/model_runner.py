@@ -23,6 +23,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -120,6 +121,7 @@ from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProces
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
+from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import refresh_mxfp_v_scale
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -745,21 +747,24 @@ class NPUModelRunner(GPUModelRunner):
             refresh_scale = None
             shared_pages = isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
             if shared_pages:
-                scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
+                scale_param, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
+                if hasattr(layer, "_v_cache_scale"):
+                    refresh_scale = partial(refresh_mxfp_v_scale, layer)
             else:
                 getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
                 entry = getter(layer) if getter is not None else None
                 if entry is None:
                     continue
-                scale, value_scale_cache, refresh_scale = entry
+                scale_param, value_scale_cache, refresh_scale = entry
+            scale = getattr(layer, "_v_cache_scale", scale_param)
             # MRV2 can assign layer.kv_cache directly, bypassing the layer's bind hook.
             fill_mxfp_v_scale_cache(scale, value_scale_cache)
             assert value_scale_cache.shape[0] % num_blocks == 0
             kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-            # Keep a host copy so kv_cache wake-up does not read weights-pool
-            # memory that may still be unmapped or discarded (level-2 sleep).
+            # A KV-only wake can precede the remapping of the weights pool.
             self._c8_mxfp_v_scale_caches.append(
                 C8VScaleCacheEntry(
+                    scale_param=scale_param,
                     value_scale=scale,
                     value_scale_cache=value_scale_cache,
                     kernel_blocks_per_page=kernel_blocks_per_page,
@@ -769,17 +774,20 @@ class NPUModelRunner(GPUModelRunner):
                 )
             )
 
-    def restore_c8_mxfp_scale_weights(self) -> None:
-        # Seed discarded parameters before a partial update. This lets the layer
-        # distinguish an omitted scale from a valid, even entirely zero, calibration.
+    def prepare_weight_update(self) -> None:
+        # Seed once before loading so an omitted scale keeps its runtime value
+        # while an explicitly supplied zero can overwrite it.
         for entry in self._c8_mxfp_v_scale_caches:
             if entry.refresh_scale is not None:
-                entry.value_scale.copy_(entry.value_scale_cpu)
+                entry.scale_param.copy_(entry.value_scale)
+
+    def post_weight_update(self, *, kv_resident: bool) -> None:
+        self.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=kv_resident)
 
     def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
         """Refresh host copies and resident dedicated scale banks after weight reload/update."""
         for entry in self._c8_mxfp_v_scale_caches:
-            refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
+            refreshed = entry.scale_param.detach().to(device="cpu", copy=True)
             if torch.equal(refreshed, entry.value_scale_cpu):
                 continue
             if entry.refresh_scale is not None:
@@ -788,7 +796,7 @@ class NPUModelRunner(GPUModelRunner):
                 entry.refresh_scale(kv_resident)
                 refreshed.copy_(entry.value_scale)
             elif not bool((refreshed != 0).all()):
-                # Dense scales may still be discarded after a partial update.
+                # Without a quantizer hook, keep the last valid calibration.
                 continue
             entry.value_scale_cpu = refreshed
 

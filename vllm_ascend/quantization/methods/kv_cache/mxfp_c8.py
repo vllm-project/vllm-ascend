@@ -1,7 +1,6 @@
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
-from vllm.model_executor.utils import replace_parameter
 
 from ..base import AscendAttentionScheme
 
@@ -56,6 +55,25 @@ def normalize_mxfp_v_scale(raw: torch.Tensor) -> None:
     signed.masked_fill_(signed == 0, 127)
 
 
+def update_mxfp_v_scale(layer: torch.nn.Module, raw: torch.Tensor, dtype: torch.dtype, reciprocal_name: str) -> None:
+    """Keep runtime scales independent of the discardable checkpoint parameter."""
+    normalize_mxfp_v_scale(raw)
+    reciprocal = torch.exp2(127 - raw.float()).to(dtype)
+    if hasattr(layer, "_v_cache_scale"):
+        # Captured graphs and page refillers retain both addresses.
+        layer._v_cache_scale.copy_(raw)
+        getattr(layer, reciprocal_name).copy_(reciprocal)
+    else:
+        layer.register_buffer("_v_cache_scale", raw.detach().clone(), persistent=False)
+        layer.register_buffer(reciprocal_name, reciprocal, persistent=False)
+
+
+def refresh_mxfp_v_scale(layer: torch.nn.Module, _kv_resident: bool) -> None:
+    # Dense pages can be shared with Mamba. Refill them on KV wake or page reuse.
+    dtype = layer.v_cache_scale_float_reciprocal.dtype
+    update_mxfp_v_scale(layer, layer.v_cache_scale, dtype, "v_cache_scale_float_reciprocal")
+
+
 class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
     """MXFP8 KV cache storage for dense-attention models.
 
@@ -95,18 +113,8 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
         weight_param.weight_loader = _quant_weight_loader
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        vllm_config = get_current_vllm_config()
-        target_dtype = vllm_config.model_config.dtype
-        raw = layer.v_cache_scale.data
-        normalize_mxfp_v_scale(raw)
-        exponent = raw.to(torch.float32) - 127
-        # Only the reciprocal is consumed (npu_quantize needs 1/scale); the
-        # raw E8M0 bytes are broadcast into the V-scale cache as-is.
-        replace_parameter(
-            layer,
-            "v_cache_scale_float_reciprocal",
-            (1 / torch.exp2(exponent)).to(target_dtype),
-        )
+        dtype = get_current_vllm_config().model_config.dtype
+        update_mxfp_v_scale(layer, layer.v_cache_scale, dtype, "v_cache_scale_float_reciprocal")
 
     def apply(
         self,

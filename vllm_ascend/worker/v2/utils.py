@@ -105,12 +105,13 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
 
 # TODO(vllm-project/vllm-ascend#24634): Remove this entry and the surrounding
 # C8 V-scale refill/zeroer workarounds once quant_flash_attn supports passing
-# static per-channel layer.v_cache_scale directly instead of reading it from
+# static per-channel layer._v_cache_scale directly instead of reading it from
 # paged 6-D kv_cache[3] blocks.
 @dataclass(slots=True)
 class C8VScaleCacheEntry:
-    """Per-layer C8_MXFP static V-scale source, paged cache view, and host copy."""
+    """C8_MXFP checkpoint parameter, runtime scale, paged cache view, and host copy."""
 
+    scale_param: torch.Tensor
     value_scale: torch.Tensor
     value_scale_cache: torch.Tensor
     kernel_blocks_per_page: int
