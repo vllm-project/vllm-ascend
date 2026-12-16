@@ -1376,12 +1376,15 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         )
         for name in ("g0", "g1")
     }
+    # Only 0.34 stores the reservation on the spec. Newer Core planners
+    # derive the checkpoint alignment from the layers in the context.
+    legacy = vllm_version_is("0.34.0")
     spec = LegacyMambaSpec(
         block_size=128,
         shapes=((1,), (1,)),
         dtypes=(torch.float32,),
-        num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=16,
+        num_prefill_checkpoint_blocks=int(legacy),
+        prefill_checkpoint_alignment=16 if legacy else None,
     )
     offsets = []
     for name, page in (("g0", NULL_BLOCK_ID), ("g1", 42)):

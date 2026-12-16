@@ -40,6 +40,7 @@ def _make_scheduler(
     speculative_method=None,
     num_speculative_tokens=2,
     eagle_block_drop=True,
+    checkpoint_alignment=None,
 ):
     def finalize_config(**kwargs):
         # Set fixture inputs before VllmConfig resolves connector capabilities
@@ -94,7 +95,14 @@ def _make_scheduler(
         groups.append(
             KVCacheGroupSpec(
                 ["state"],
-                LegacyMambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode=cache_mode),
+                LegacyMambaSpec(
+                    block_size=16,
+                    shapes=((1,),),
+                    dtypes=(torch.float32,),
+                    mamba_cache_mode=cache_mode,
+                    num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
+                    prefill_checkpoint_alignment=checkpoint_alignment,
+                ),
             )
         )
     kv_cache_config = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups)
@@ -193,41 +201,34 @@ def test_single_module_mtp_consumer_prefill_keeps_checkpoints_and_progress(
     assert all(49 - end >= 1 for _, end in intervals[:-1])
 
 
+@pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
 @pytest.mark.parametrize(
-    "start,end,partial,junction,budget,expected",
+    "start,budget,alignment,junction,expected",
     [
-        (0, 8012, False, 0, 8012, 8012),
-        (2048, 3512, False, 0, 1464, 1464),
-        (7168, 8012, False, 0, 844, None),
-        (0, 8012, True, 0, 8012, None),
-        (0, 8012, False, 2048, 8012, None),
-        (0, 8012, False, 0, 4096, None),
+        (0, 49, 16, 0, 49),  # Export at 48 in the final prefill.
+        (16, 33, 16, 0, 33),  # Restore a full local APC block.
+        (48, 1, 16, 0, 1),  # No new checkpoint after the hit.
+        (0, 49, None, 0, 48),  # Backend cannot export.
+        (0, 49, 32, 0, 48),  # Offset 48 is not aligned.
+        (0, 49, 16, 16, 16),  # Preserve a required shared-prefix stop.
+        (0, 35, 16, 0, 32),  # The prompt does not fit the budget.
     ],
 )
-def test_internal_checkpoint_split(start, end, partial, junction, budget, expected):
-    from vllm_ascend.core.internal_checkpoint_scheduler import InternalCheckpointScheduler
-
-    scheduler = object.__new__(InternalCheckpointScheduler)
-    scheduler.cache_config = Mock(block_size=1024, enable_prefix_caching=True)
-    scheduler.block_size = scheduler.hash_block_size = 1024
-    scheduler.mamba_has_prefill_checkpoint_blocks = True
-    scheduler.mamba_prefill_checkpoint_alignment = 32
-    scheduler.mamba_partial_cache_hit = partial
-    scheduler.connector = None
-    scheduler.num_spec_tokens = scheduler.num_hash_lookahead_tokens = 0
-    scheduler.use_eagle_block_drop = False
-    request = Mock(
-        num_computed_tokens=0,
-        has_encoder_inputs=False,
-        shared_prefix_boundary=junction,
-        num_prompt_tokens=end,
-        num_tokens=end,
+def test_local_apc_uses_core_checkpoint_plan(
+    monkeypatch, tmp_path, scheduler_cls, start, budget, alignment, junction, expected
+):
+    scheduler = _make_scheduler(
+        monkeypatch,
+        tmp_path,
+        scheduler_cls,
+        has_mamba=True,
+        cache_mode="align",
+        budget=64,
+        role=None,
+        checkpoint_alignment=alignment,
     )
-    with patch.object(AsyncScheduler, "_mamba_block_aligned_split", return_value=17) as fallback:
-        result = scheduler._mamba_block_aligned_split(request, budget, start)
-    if expected is None:
-        fallback.assert_called_once_with(request, budget, start, 0)
-        assert result == 17
-    else:
-        fallback.assert_not_called()
-        assert result == expected
+    request = create_request(402, num_tokens=49, block_size=16)
+    request.shared_prefix_boundary = junction
+    assert scheduler.hash_block_size == scheduler.block_size == 16
+    assert not scheduler.mamba_partial_cache_hit
+    assert scheduler._mamba_block_aligned_split(request, budget, start) == expected

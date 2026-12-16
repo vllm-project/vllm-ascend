@@ -551,13 +551,18 @@ KV transfer configurations and legacy EAGLE/MTP block dropping without
 lookahead hashes fall back to existing prefill scheduling: the scheduler and
 worker cannot safely assume the same internal checkpoint boundary in these modes.
 
-Checkpoint-bearing prefill uses the existing Triton recurrence instead of the
-AscendC FwdH implementation to export only selected FP32 chunk-start states.
-Convolution history and recurrent state are written through the shared upstream
-checkpoint exporter. Enabled layers use the same Triton recurrence for cold
-prefills and cache-hit tails, including tails without a new checkpoint. At an
-exported boundary, the cold FP32 accumulator is rounded to the configured SSM
-cache dtype before continuing, matching the state restored by a cache hit.
+For local APC, use the default vLLM scheduler with `--enable-prefix-caching`.
+No `--prefix-match-unit` or custom scheduler is required. Core selects the
+checkpoint boundary and reserves the destination page. If the remaining
+prompt fits in the current step and the backend can export the checkpoint,
+Core can skip the stop at that boundary. Token budgets and shared-prefix
+junctions can still require separate steps.
+
+With `--mamba-ssm-cache-dtype bfloat16` and a compatible FLA operator,
+the fused prefill returns intermediate states only for batches with a
+checkpoint target. Otherwise, unsupported operators and wider state caches
+use the Triton checkpoint path. The upstream exporter saves convolution
+history and recurrent state to the selected pages.
 Decode is unchanged. This backend change needs numerical
 and performance qualification; skipping a model forward does not guarantee a
 net speedup. A persistent FP32 scratch buffer is allocated during profiling, of size
