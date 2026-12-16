@@ -1102,6 +1102,12 @@ that includes that change to get the optimization with the same serving flags.
     `LOCAL_IP`, `NIC_NAME`, and `MODEL_PATH` to the Prefill node's service IP,
     network interface, and local checkpoint path.
 
+    The `--eplb-config` settings below use `window_size: 100` and
+    `step_interval: 200` for short benchmark runs. These smaller values provide
+    faster load feedback and more frequent expert rearrangements. For production
+    deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
+    behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     ```shell
     #!/usr/bin/env bash
 
@@ -1136,6 +1142,12 @@ that includes that change to get the optimization with the same serving flags.
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size": 100,
+            "step_interval": 200,
+            "num_redundant_experts": 16
+        }' \
         --seed 1024 \
         --served-model-name dsv41 \
         --max-model-len 1048576 \
@@ -1318,6 +1330,24 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
       containers must include `fastokens>=0.3.5`.
+    - `--enable-eplb` enables expert parallel load balancing on Prefill.
+      `--eplb-config` configures the following parameters:
+
+        - `window_size: 100`: Number of recent steps used to record expert load.
+        - `step_interval: 200`: Number of steps between expert rearrangement
+          attempts. When this exceeds `window_size`, only metrics from the last
+          `window_size` steps are used.
+        - `num_redundant_experts: 16`: Total number of redundant physical experts
+          across the EP group, not per rank. Redundant experts consume additional
+          device memory, and `(num_experts + num_redundant_experts)` must be
+          divisible by the expert-parallel size.
+
+        As in Section 5.2.1.2, `window_size: 100` and `step_interval: 200` are
+        intended for short benchmark runs, providing faster load feedback and
+        more opportunities for expert rearrangement. For production deployments,
+        use `window_size: 1000` and `step_interval: 3000` for more stable behavior.
+        See [Expert Parallel Load Balancing](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     - `--data-parallel-size`, `--prefill-context-parallel-size`, and
       `--tensor-parallel-size` define DP4/PCP4/TP1 on Prefill and DP16/PCP1/TP1
       on Decode. The launcher assigns four logical devices to each Prefill
@@ -2145,7 +2175,7 @@ Select the tab for the target hardware.
     `MultiConnector`.
 
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
-    Prefill DP4/PCP4/TP1, Decode DP16/TP1 with a 432-token budget and
+    Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
     include `fastokens>=0.3.5`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
@@ -2275,6 +2305,12 @@ Select the tab for the target hardware.
     Set `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`, and
     `MEMCACHE_CONFIG_DIR` for the local environment.
 
+    The `--eplb-config` settings below use `window_size: 100` and
+    `step_interval: 200` for short benchmark runs. These smaller values provide
+    faster load feedback and more frequent expert rearrangements. For production
+    deployments, use `window_size: 1000` and `step_interval: 3000` for more stable
+    behavior, as recommended in the [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+
     ```shell
     #!/usr/bin/env bash
 
@@ -2314,6 +2350,12 @@ Select the tab for the target hardware.
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
         --enable-expert-parallel \
+        --enable-eplb \
+        --eplb-config '{
+            "window_size": 100,
+            "step_interval": 200,
+            "num_redundant_experts": 16
+        }' \
         --seed 1024 \
         --served-model-name dsv41 \
         --max-model-len 1048576 \
@@ -3326,14 +3368,13 @@ for parameter details.
 
 #### 9.2.2 Prefill EPLB
 
-Expert parallel load balancing (EPLB) is an optional Prefill configuration for
-short peak-performance benchmarks on A3 and 950DT. Start with the Prefill script
-for your hardware and deployment mode.
+The A3 [standard](#deepseek-v41-a3-prefill) and [Memcache](#deepseek-v41-a3-memcache-prefill)
+Prefill commands already enable EPLB. The following optional settings apply
+only to 950DT.
 
-- Standard 1P1D on [A3](#deepseek-v41-a3-prefill) or [950DT](#deepseek-v41-950dt-prefill).
-- Memcache 1P1D on [A3](#deepseek-v41-a3-memcache-prefill) or [950DT](#deepseek-v41-950dt-memcache-prefill).
-
-For both A3 and 950DT, add the following options in the `vllm serve` command
+For short peak-performance benchmarks on 950DT, start with the
+[standard](#deepseek-v41-950dt-prefill) or [Memcache](#deepseek-v41-950dt-memcache-prefill)
+Prefill script. Add the following options to the `vllm serve` command
 immediately after the existing `--enable-expert-parallel` flag.
 
 ```shell
