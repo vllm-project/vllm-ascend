@@ -248,7 +248,7 @@ def _apply_patch() -> None:
             return original_step(self)
         return _pp_step(self, state)
 
-    step_with_batch_queue._ascend_pp_scheduling = True
+    step_with_batch_queue._ascend_pp_scheduling = True  # type: ignore[attr-defined]
     Scheduler.add_request = add_request
     EngineCore.step_with_batch_queue = step_with_batch_queue
 
