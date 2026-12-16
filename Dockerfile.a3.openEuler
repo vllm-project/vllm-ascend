@@ -436,6 +436,16 @@ RUN printf '%s\n' \
     '    cp -r /tmp/msgpack/include/. /usr/local/include/ &&' \
     '    rm -rf /tmp/msgpack /tmp/msgpack.tar.gz' \
     '  fi &&' \
+    '  if [ ! -e /usr/local/lib/libyaml-cpp.so ] && [ ! -e /usr/lib64/libyaml-cpp.so ] && [ ! -e /usr/lib/libyaml-cpp.so ]; then' \
+    '    echo "INFO: 系统 yaml-cpp 只有非 PIC 静态库，源码编译 PIC 共享版（否则 libmooncake_common.so 链接报 relocation 错误）"' \
+    '    git clone --depth 1 -b 0.8.0 https://github.com/jbeder/yaml-cpp.git /tmp/yaml-cpp &&' \
+    '    cmake -S /tmp/yaml-cpp -B /tmp/yaml-cpp/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_SHARED_LIBS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DYAML_CPP_BUILD_TESTS=OFF -DYAML_CPP_BUILD_TOOLS=OFF -DYAML_CPP_BUILD_CONTRIB=OFF &&' \
+    '    cmake --build /tmp/yaml-cpp/build -j"${MAX_JOBS:-$(nproc)}" &&' \
+    '    cmake --install /tmp/yaml-cpp/build &&' \
+    '    rm -f /usr/lib64/libyaml-cpp.a /usr/lib/libyaml-cpp.a &&' \
+    '    rm -rf /usr/lib64/cmake/yaml-cpp /usr/lib64/yaml-cpp /usr/lib/cmake/yaml-cpp /usr/lib/yaml-cpp &&' \
+    '    rm -rf /tmp/yaml-cpp && ldconfig' \
+    '  fi &&' \
     '  cd /tmp/Mooncake && mkdir -p build && cd build &&' \
     '  MPI_ARGS="" &&' \
     '  for d in /usr/lib64/mpich /usr/lib64/openmpi /usr/lib/x86_64-linux-gnu/openmpi /usr/lib/aarch64-linux-gnu/openmpi; do' \
