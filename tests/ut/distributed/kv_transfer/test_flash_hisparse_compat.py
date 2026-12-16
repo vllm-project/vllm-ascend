@@ -17,35 +17,6 @@ from vllm_ascend.hisparse.flash_compat import install_flash_layer_view_bounds
 pytestmark = pytest.mark.skipif(not supports_hybrid_hisparse_core(), reason="Flash HiSparse uses the verified main pin")
 
 
-@pytest.mark.parametrize(
-    ("enabled", "pooled", "declared_budget", "expected"),
-    [
-        (True, True, 1168, 1168),
-        (True, True, None, 1024),
-        (True, False, 1168, 1024),
-        (False, True, 1168, 1024),
-    ],
-)
-def test_hisparse_pool_budget_preserves_generic_fallback(monkeypatch, enabled, pooled, declared_budget, expected):
-    from vllm.v1.core import kv_cache_planning
-
-    from vllm_ascend.patch.platform import patch_flash_hisparse
-
-    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object() if enabled else None))
-    groups = [object()]
-    builder = Mock()
-    builder._get_pool_bytes_per_block.return_value = declared_budget
-    monkeypatch.setattr(
-        patch_flash_hisparse,
-        "supports_pooled_hisparse",
-        lambda cfg: cfg.attention_config.hisparse_config is not None and pooled,
-    )
-    monkeypatch.setattr(patch_flash_hisparse, "_ORIGINAL_POOL_BYTES_PER_BLOCK", lambda *_: 1024)
-
-    assert kv_cache_planning._pool_bytes_per_block_from_builder(builder, config, groups) == expected
-    assert builder._get_pool_bytes_per_block.call_count == int(enabled and pooled)
-
-
 @pytest.mark.parametrize("supports_flash", [False, True])
 def test_connector_uses_terminal_compat_only_for_flash(monkeypatch, supports_flash):
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector

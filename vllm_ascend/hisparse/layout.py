@@ -200,8 +200,8 @@ def regroup_pooled_hisparse_kda(layer_configs, groups: list[KVCacheGroupSpec]) -
     mamba_specs = {name: spec for name, spec in kv_cache_spec.items() if isinstance(spec, MambaSpec)}
     if not mamba_specs:
         return groups
-    # Cap state layers per physical block so C8 retains enough global IDs
-    # after charging for both the device slab and the compact KPool region.
+    # The widest device group sets the stride for every block, including
+    # KPool. Bound the KDA group width to retain enough block IDs for C8.
     max_layers_per_group = 6
     native_groups = group_interleaved_mamba_layers(kv_cache_spec, mamba_specs)
     split_groups = [
