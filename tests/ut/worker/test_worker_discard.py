@@ -173,6 +173,28 @@ def test_wake_without_a_sleep_skips_extra_cleanup(monkeypatch, worker, calls):
     calls.model_runner.restore_c8_mxfp_v_scale_caches.assert_called_once_with()
 
 
+@pytest.mark.parametrize("tags", [None, ["weights"], ["kv_cache"]])
+@pytest.mark.parametrize("v2", [False, True])
+def test_wake_only_clears_after_kv_restore(monkeypatch, worker, calls, tags, v2):
+    monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
+    worker._extra_cleanup_pending = True
+    if not v2:
+        worker.model_runner = Mock()
+    worker.model_runner._zero_null_block.side_effect = calls.zero
+
+    worker.wake_up(tags)
+
+    expected = [call.backend.resume(tags)]
+    if tags is None or "kv_cache" in tags:
+        if v2:
+            expected.append(call.model_runner.restore_c8_mxfp_v_scale_caches())
+        expected.extend([call.connector.restore_kv_caches(), call.global_te.reregister_buffer()])
+        if v2:
+            expected.append(call.zero())
+    assert calls.mock_calls == expected + [call.sleep_wakeup_manager.wakeup(tags), call.synchronize_device()]
+
+
 def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, calls):
     monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
@@ -283,6 +305,7 @@ def _make_c8_mxfp_runner():
     layer.kv_cache = views
     runner = object.__new__(NPUModelRunner)
     runner.model = layer
+    runner.kv_block_zeroer = None
     runner.get_draft_model = lambda: None
     runner.kv_cache_config = SimpleNamespace(num_blocks=num_pages)
     runner.compilation_config = SimpleNamespace(static_forward_context={"attn": layer})

@@ -15,7 +15,6 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -33,7 +32,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     make_slab_view,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
@@ -859,17 +857,12 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     groups = _groups()
     layer = "model.layers.48.self_attn.attn"
     attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
-    if vllm_version_is("0.34.0"):
-        sliding = SlidingWindowSpec(**attention, sliding_window=1024)
-        draft = KVCacheGroupSpec([layer], sliding, is_eagle_group=True)
-        target = KVCacheGroupSpec([layer], sliding)
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
-        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-        spec = AttentionSpec(**attention)
-        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
-        target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
+    spec = AttentionSpec(**attention)
+    draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+    target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
 
     with pytest.raises(ValueError, match="unsupported"):
         build_qwen4_kv_cache_layout([*groups, target], num_blocks=3)
@@ -885,7 +878,7 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     assert builder._get_pool_bytes_per_block(config, groups) == pool_bytes
     # On main, Core passes the settled block count to the materializer.
     expected_blocks = override if override is not None else 3
-    num_blocks = 3 if vllm_version_is("0.34.0") else expected_blocks
+    num_blocks = expected_blocks
     result = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
     assert result.num_blocks == expected_blocks
@@ -970,15 +963,12 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
 
 def _create_qsa_metadata_builders(group, cache_group, runtime_config, device, kernel_block_size):
     kwargs = {}
-    if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        from tests.ut.kvpp_utils import make_layer_cache_configs
-        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 
-        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(
-            make_layer_cache_configs(get_group_layer_layouts(cache_group))
-        )
+    kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(cache_group)))
     group.create_metadata_builders(runtime_config, device, kernel_block_size=kernel_block_size, **kwargs)
 
 
@@ -1459,10 +1449,9 @@ def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
     )
     from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
-    from vllm_ascend.utils import vllm_version_is
 
     builder = AscendKVCacheConfigBuilder()
-    aligned_inputs = aligned if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned)
+    aligned_inputs = make_layer_cache_configs(aligned)
     groups = builder.get_kv_cache_groups(vllm_config, aligned_inputs)
     plan = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=5)
 
@@ -1534,10 +1523,9 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
         attention_config=SimpleNamespace(hisparse_config=None),
     )
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.utils import vllm_version_is
 
-    raw_inputs = raw_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(raw_specs)
-    aligned_inputs = aligned_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(aligned_specs)
+    raw_inputs = make_layer_cache_configs(raw_specs)
+    aligned_inputs = make_layer_cache_configs(aligned_specs)
     raw_snapshot = dict(raw_inputs)
     aligned_snapshot = dict(aligned_inputs)
 
