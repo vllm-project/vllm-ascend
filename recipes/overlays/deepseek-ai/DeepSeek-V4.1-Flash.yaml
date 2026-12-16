@@ -54,6 +54,12 @@ strategy_hardware:
     ascend_910b: supported
     ascend_910c: supported
     ascend_950dt: supported
+strategy_overrides:
+  # Keep the single-node buffer out of the DP8 Decode environment.
+  single_node_dep:
+    hardware_overrides:
+      ascend_950dt:
+        extra_env: &dsv41_950dt_rc_buffer {HCCL_BUFFSIZE: '1600'}
 features:
   spec_decoding:
     hardware_overrides:
@@ -262,7 +268,6 @@ variants:
         extra_env:
           VLLM_USE_V2_MODEL_RUNNER: '1'
           HCCL_OP_EXPANSION_MODE: CCU_SCHED
-          HCCL_BUFFSIZE: '1600'
           HCCL_CONNECT_TIMEOUT: '1200'
           HCCL_EXEC_TIMEOUT: '3600'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
@@ -680,6 +685,12 @@ presets:
       direct:
         label: DP8 Prefill and DP8 Decode
         default: true
+        roles:
+          decode: &dsv41_950dt_dp8_decode
+            args: ['--max-num-batched-tokens', '1024', '--max-num-seqs', '86']
+            json_args:
+              '--compilation-config':
+                max_decode_cudagraph_capture_requests: 86
       pcp8:
         label: DP1/PCP8 Prefill (experimental)
         description: One Prefill endpoint on port 7100 and eight Decode endpoints.
@@ -694,6 +705,7 @@ presets:
               '--kv-transfer-config': &pcp_transfer
                 kv_connector_extra_config: {}
           decode:
+            env: *dsv41_950dt_rc_buffer
             json_args:
               '--kv-transfer-config': *pcp_transfer
       wide_ep:
@@ -704,6 +716,7 @@ presets:
             nodes: 2
             args: ['--host', '$LOCAL_IP']
             env:
+              <<: *dsv41_950dt_rc_buffer
               HCCL_IF_IP: $NODE_IP
               VLLM_HOST_IP: $LOCAL_IP
     roles:
@@ -770,9 +783,9 @@ presets:
             kv_port: 27010
             kv_connector_extra_config: null
     source:
-      label: v0.34 RC 950DT 1P1D tutorial
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L347-L844
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+      label: v0.34 950DT DP8 Prefill and DP8 Decode
+      href: https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L408-L855
+      revision: &dsv41_950dt_dp8_revision 2f3a99760213fbd3661f5d0c134e97453966a378
     runbook: >-
       Export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on every host before
       starting Docker. By default the supervisor starts eight endpoints per role on
@@ -795,11 +808,11 @@ presets:
       features: {tool_calling: true, reasoning: true, spec_decoding: true, encoder_parallel: false}
     source:
       label: DeepSeek-V4.1-Flash §5.3.1 · 950DT Memcache
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool
-      revision: &dsv41_pool_revision a201a3291b3fb925d58f099c480f2f969a763f9a
+      href: https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1756-L2135
+      revision: *dsv41_950dt_dp8_revision
     router_port: 1999
     pd_launch:
-      setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache
+      setup_url: https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1778-L1864
       hosts: [p, d]
       proxy: {host: p, args: [--workers, '4']}
       model_path: ${MODEL_PATH}
@@ -849,7 +862,7 @@ presets:
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_urma
             ock.mmc.local_service.dram.size = 25GB
-            ock.mmc.local_service.max.dram.size = 25GB
+            ock.mmc.local_service.max.dram.size = 128GB
             ock.mmc.local_service.hbm.size = 0GB
             ock.mmc.local_service.max.hbm.size = 0GB
             ock.mmc.local_service.storage.enabled = false
@@ -871,8 +884,16 @@ presets:
       dram:
         label: DRAM
         default: true
+        roles: &dsv41_950dt_dp8_memcache_roles
+          prefill:
+            json_args:
+              --kv-transfer-config:
+                AscendStoreConnector:
+                  kv_connector_extra_config: {use_layerwise: true}
+          decode: *dsv41_950dt_dp8_decode
       ssd:
         label: DRAM + SSD
+        roles: *dsv41_950dt_dp8_memcache_roles
         pd_launch:
           memcache_storage: ssd
           container:
@@ -896,7 +917,7 @@ presets:
                 ock.mmc.local_service.world_size = 256
                 ock.mmc.local_service.protocol = device_urma
                 ock.mmc.local_service.dram.size = 25GB
-                ock.mmc.local_service.max.dram.size = 25GB
+                ock.mmc.local_service.max.dram.size = 128GB
                 ock.mmc.local_service.hbm.size = 0GB
                 ock.mmc.local_service.max.hbm.size = 0GB
                 ock.mmc.local_service.storage.enabled = true
@@ -999,11 +1020,10 @@ presets:
             {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":27010},
             {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}
         env:
-          HCCL_BUFFSIZE: '1600'
           MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
     runbook: |
       Prepare both hosts with the [Memcache backend guide](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html#scenario-2-memcache-backend).
-      For SSD, commission the dedicated empty device on each host as described in [§5.3.1.1](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache).
+      For SSD, commission the dedicated empty device on each host as described in [§5.3.1.1](https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1778-L1864).
       Every reused SSD LocalService configuration must explicitly set `ubsio.standalone.force_new_disk = false`.
 
       Wait for MetaService, then run one native multi-port DP launch on each host to start its eight workers. Check every backend at `/health` on ports 7100–7107
@@ -1012,7 +1032,7 @@ presets:
       with the same prefix and different suffixes. Across the eight Prefill endpoints, confirm `external_prefix_cache_hits_total`
       increases and the Prefill log reports a successful external load. On MetaService's port 18000, confirm
       `memcache_get_hits_dram_total` increases. Restore `--enable-prefix-caching` after the check.
-      [Verification commands (§5.3.1.4)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5314-start-the-proxy-and-verify-pooling).
+      [Verification commands (§5.3.1.4)](https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L2071-L2135).
   ascend_950dt_memcache_pcp8:
     label: Memcache 1P1D(DP1/PCP8, experimental + DP8/TP1)
     hardware: ascend_950dt
@@ -1033,7 +1053,7 @@ presets:
     source:
       label: DeepSeek-V4.1-Flash · 950DT PCP Prefill with Memcache
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L855-L904
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+      revision: &dsv41_pool_revision a201a3291b3fb925d58f099c480f2f969a763f9a
     router_port: 1999
     pd_launch:
       setup_url: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#5311-prepare-memcache
