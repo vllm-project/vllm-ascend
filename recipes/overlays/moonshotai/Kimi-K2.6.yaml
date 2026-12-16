@@ -68,11 +68,11 @@ variants:
               git clone --depth 1 --branch v0.30.0 https://github.com/vllm-project/vllm-ascend.git
               cd vllm-ascend
               git submodule update --init --recursive
-              pip install -e . --extra-index-url https://download.pytorch.org/whl/cpu/ --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+              pip install -e . --extra-index-url https://download.pytorch.org/whl/cpu/ --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
               cd ..
 
               pip uninstall -y triton triton-ascend
-              pip install --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "triton-ascend==3.6.0.post2"
+              pip install --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly "triton-ascend==3.6.0+dev20261215"
               pip install --no-deps --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "flash-linear-attention-npu-a3==26.9.1"
               pip check
               python -c 'import torch, vllm, vllm_ascend; assert torch.npu.is_available(); print("vLLM Ascend environment: OK")'
@@ -103,11 +103,11 @@ variants:
               git clone --depth 1 --branch v0.30.0 https://github.com/vllm-project/vllm-ascend.git
               cd vllm-ascend
               git submodule update --init --recursive
-              pip install -e . --extra-index-url https://download.pytorch.org/whl/cpu/ --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+              pip install -e . --extra-index-url https://download.pytorch.org/whl/cpu/ --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
               cd ..
 
               pip uninstall -y triton triton-ascend
-              pip install --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "triton-ascend==3.6.0.post2"
+              pip install --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly "triton-ascend==3.6.0+dev20261215"
               pip install --no-deps --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "flash-linear-attention-npu-a5==26.9.1"
               pip check
               python -c 'import torch, vllm, vllm_ascend; assert torch.npu.is_available(); print("vLLM Ascend environment: OK")'

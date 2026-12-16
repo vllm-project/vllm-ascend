@@ -129,7 +129,7 @@ class MemoryStore:
 def aligned_tensor(shape):
     alignment = 2 * 1024 * 1024
     size = int(np.prod(shape)) * 4
-    backing = np.zeros(size + alignment, dtype=np.uint8)
+    backing: np.ndarray = np.zeros(size + alignment, dtype=np.uint8)
     offset = -backing.ctypes.data % alignment
     return torch.from_numpy(backing[offset : offset + size]).view(torch.float32).view(shape)
 

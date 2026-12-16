@@ -196,7 +196,9 @@ def test_pp_payload_round_trips_between_different_local_blocks(dcp_size):
         writer = _worker(entries, offset=23, total_layers=45, dcp_size=dcp_size, dcp_rank=rank)
         reader = _worker(entries, offset=23, total_layers=45, dcp_size=dcp_size, dcp_rank=rank)
         lengths = writer.group_block_len[0]
-        source = [np.arange(6 * size, dtype=np.uint8) + rank * 50 + i * 7 for i, size in enumerate(lengths)]
+        source: list[np.ndarray] = [
+            np.arange(6 * size, dtype=np.uint8) + rank * 50 + i * 7 for i, size in enumerate(lengths)
+        ]
         restored = [np.full_like(data, 255) for data in source]
         writer.group_kv_caches_base_addr[0] = [data.ctypes.data for data in source]
         reader.group_kv_caches_base_addr[0] = [data.ctypes.data for data in restored]
