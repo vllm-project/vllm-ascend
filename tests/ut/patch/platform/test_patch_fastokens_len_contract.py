@@ -28,11 +28,13 @@ def patch_module():
 
 
 class _ToyBackend:
-    """base vocab 0..9; added ids 10, 11 reachable and 12 unreachable
-    (id_to_token() == None), mirroring the fastokens shim exposure."""
+    """Mirrors the released fastokens shim (0.3.6/0.3.7): get_vocab_size
+    ignores ``with_added_tokens`` and returns the same capacity number for
+    both flags. Token ids 0..11 are reachable, id 12 is not
+    (id_to_token() == None)."""
 
     def get_vocab_size(self, with_added_tokens=True):
-        return 13 if with_added_tokens else 10
+        return 13
 
     def id_to_token(self, token_id):
         if token_id >= 10:
@@ -43,9 +45,9 @@ class _ToyBackend:
         return ""
 
 
-def _make_shim(backend, base, reported):
-    """A stand-in for the fastokens Rust shim: capacity semantics with
-    unreachable trailing ids. type(...).__module__ must start with
+def _make_shim(backend, reported):
+    """A stand-in for the fastokens Rust shim: the reported size ignores
+    the with_added_tokens flag, and type(...).__module__ must start with
     'fastokens' for the patched __len__ to recognize it."""
 
     class ShimTokenizer:
@@ -54,12 +56,10 @@ def _make_shim(backend, base, reported):
             self.probes = 0
 
         def get_vocab_size(self, with_added_tokens=True):
-            return reported if with_added_tokens else base
+            return reported
 
         def id_to_token(self, token_id):
             self.probes += 1
-            if token_id >= self._inner.get_vocab_size(with_added_tokens=True):
-                return None
             return self._inner.id_to_token(token_id)
 
     cls = type("ShimTokenizer", (ShimTokenizer,), {"__module__": "fastokens._native"})
@@ -73,16 +73,18 @@ def _patched_len(shim):
     return TokenizersBackend.__len__(SimpleNamespace(_tokenizer=shim))
 
 
-def test_len_contract_counts_only_reachable_ids(patch_module):
-    """base=10, added ids 10 and 11 reachable, 12 unreachable: the shim
-    reports 13, the restored contract reports base + reachable = 12."""
-    shim = _make_shim(_ToyBackend(), base=10, reported=13)
+def test_len_contract_derived_from_reachable_ids(patch_module):
+    """The shim reports 13 for both flags while id 12 is unreachable: the
+    restored contract is the highest reachable id + 1 = 12."""
+    shim = _make_shim(_ToyBackend(), reported=13)
     assert _patched_len(shim) == 12
 
 
-def test_reported_not_above_base_returns_reported(patch_module):
-    shim = _make_shim(_ToyBackend(), base=10, reported=10)
-    assert _patched_len(shim) == 10
+def test_shim_with_no_unreachable_ids_keeps_reported(patch_module):
+    """A shim whose full reported range is reachable keeps its reported
+    size untouched."""
+    shim = _make_shim(_ToyBackend(), reported=12)
+    assert _patched_len(shim) == 12
 
 
 def test_native_backend_passthrough(patch_module):
@@ -120,8 +122,8 @@ def test_missing_tokenizer_attribute_hits_original(patch_module):
         TokenizersBackend.__len__(SimpleNamespace())
 
 
-def test_probe_cached_per_shape(patch_module):
-    shim = _make_shim(_ToyBackend(), base=10, reported=13)
+def test_probe_cached_per_instance(patch_module):
+    shim = _make_shim(_ToyBackend(), reported=13)
     _patched_len(shim)
     probes_after_first = shim.probes
     assert probes_after_first > 0

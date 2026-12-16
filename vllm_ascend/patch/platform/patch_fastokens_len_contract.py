@@ -39,6 +39,7 @@ identical when fastokens is not installed or not enabled.
 """
 
 import logging
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +54,9 @@ def apply_fastokens_len_contract_patch() -> None:
         return
 
     orig_len = TokenizersBackend.__len__
-    # (base_vocab, reported_len) -> reachable added-token count. The probe
-    # walks the reported-but-unreachable id range once per tokenizer shape.
-    reachable_cache: dict[tuple[int, int], int] = {}
+    # tokenizer instance id -> (instance, len-contract value). Holding the
+    # instance keeps id() stable across lookups.
+    contract_cache: dict[int, tuple[Any, int]] = {}
 
     def _fastokens_len(self) -> int:
         inner = getattr(self, "_tokenizer", None)
@@ -72,23 +73,33 @@ def apply_fastokens_len_contract_patch() -> None:
         ):
             return orig_len(self)
 
-        base = inner.get_vocab_size(with_added_tokens=False)
+        # The released shim ignores ``with_added_tokens``: both flags return
+        # the same capacity number, so it cannot be split into base/added
+        # and the reported size cannot be trusted. Derive the contract from
+        # the ids the backend actually exposes: len() counts up to the
+        # highest id that ``id_to_token()`` can resolve, which is what the
+        # transformers contract means and what a checkpoint's
+        # engram_compressed_vocab_size was derived from. Normally only a
+        # handful of trailing ids are unreachable, so the downward scan is
+        # short; the result is cached per instance.
         reported = inner.get_vocab_size(with_added_tokens=True)
-        if reported <= base:
-            return reported
-
-        cache_key = (base, reported)
-        if cache_key not in reachable_cache:
-            reachable = sum(1 for token_id in range(base, reported) if inner.id_to_token(token_id) is not None)
-            reachable_cache[cache_key] = reachable
-            logger.info(
-                "fastokens shim reports len=%d with %d unreachable trailing "
-                "ids; restoring the transformers len() contract to %d",
-                reported,
-                reported - base - reachable,
-                base + reachable,
-            )
-        return base + reachable_cache[cache_key]
+        cache_key = id(inner)
+        if cache_key not in contract_cache:
+            max_reachable = None
+            for token_id in range(reported - 1, -1, -1):
+                if inner.id_to_token(token_id) is not None:
+                    max_reachable = token_id
+                    break
+            contract = reported if max_reachable is None else max_reachable + 1
+            contract_cache[cache_key] = (inner, contract)
+            if contract != reported:
+                logger.info(
+                    "fastokens shim reports len=%d with unreachable trailing "
+                    "ids; restoring the transformers len() contract to %d",
+                    reported,
+                    contract,
+                )
+        return contract_cache[cache_key][1]
 
     # Assigning an attribute to a plain Callable needs an ignore for mypy.
     _fastokens_len._fastokens_len_contract = True  # type: ignore[attr-defined]
