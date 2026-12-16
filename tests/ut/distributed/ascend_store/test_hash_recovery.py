@@ -4,7 +4,7 @@
 import ctypes
 import importlib
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -15,6 +15,7 @@ from vllm.v1.core.sched.output import KVConnectorBlockState
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
@@ -575,6 +576,7 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
 )
 def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
     send = object.__new__(KVCacheStoreSendingThread)
+    send.host_memory_group_ids = frozenset()
     send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
     send.m_store = SimpleNamespace(
         requires_exists_before_put=requires_exists,
@@ -602,8 +604,30 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
         send.m_store.exists.assert_not_called()
 
 
+@pytest.mark.parametrize("device_result", [[True], [False], [], None])
+def test_mixed_boundary_put_routes_host_and_device_and_checks_results(device_result):
+    send = object.__new__(KVCacheStoreSendingThread)
+    send.host_memory_group_ids = frozenset({0})
+    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(side_effect=[[True], device_result]))
+    send._get_block_size = Mock(return_value=16)
+    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    req = metadata.ReqMeta(
+        "boundary",
+        session_id="conversation-A",
+        block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
+        boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
+    )
+    assert send._store_boundary_puts(req) is (device_result == [True])
+    assert send.m_store.put.call_args_list == [
+        call(["g0-0101010101010101"], [[100]], [[16]], ["conversation-A"], memory_location=MemoryLocation.HOST),
+        call(["g1-0202020202020202"], [[200]], [[16]], ["conversation-A"], memory_location=MemoryLocation.DEVICE),
+    ]
+
+
 def test_boundary_put_keeps_session_affinity():
     send = object.__new__(KVCacheStoreSendingThread)
+    send.host_memory_group_ids = frozenset()
     send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
     send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
     send._get_block_size = Mock(return_value=16)

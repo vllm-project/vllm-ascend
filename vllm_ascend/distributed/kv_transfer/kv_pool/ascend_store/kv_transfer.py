@@ -772,23 +772,46 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
-            boundary_values[key] = (addrs, sizes)
+            boundary_values[key] = (group, addrs, sizes)
         keys = list(boundary_values)
         missing_indices = self._get_missing_indices(keys)
         if not missing_indices:
             return True
-        keys = [keys[index] for index in missing_indices]
-        adds = [boundary_values[key][0] for key in keys]
-        sizes = [boundary_values[key][1] for key in keys]
-        # Boundary keys belong to the same conversation as normal saves,
-        # so keep session affinity for their placement as well.
-        session_ids = [req_meta.affinity_session_id] * len(keys)
-        result = self.m_store.put(keys, adds, sizes, session_ids)
-        if isinstance(result, list):
-            if len(result) != len(keys) or not all(result):
+
+        batches: dict[MemoryLocation | None, list[str]]
+        if not self.host_memory_group_ids:
+            batches = {None: [keys[index] for index in missing_indices]}
+        else:
+            # Each PUT takes one memory location, even when a boundary spans both.
+            batches = {}
+            for index in missing_indices:
+                key = keys[index]
+                group, _, _ = boundary_values[key]
+                location = MemoryLocation.HOST if group in self.host_memory_group_ids else MemoryLocation.DEVICE
+                batches.setdefault(location, []).append(key)
+
+        for location, batch_keys in batches.items():
+            batch_addrs = []
+            batch_sizes = []
+            for key in batch_keys:
+                _, addrs, sizes = boundary_values[key]
+                batch_addrs.append(addrs)
+                batch_sizes.append(sizes)
+
+            session_ids = [req_meta.affinity_session_id] * len(batch_keys)
+            if location is None:
+                result = self.m_store.put(batch_keys, batch_addrs, batch_sizes, session_ids)
+            else:
+                result = self.m_store.put(
+                    batch_keys, batch_addrs, batch_sizes, session_ids, memory_location=location
+                )
+                if result is None:
+                    return False
+            if isinstance(result, list):
+                if len(result) != len(batch_keys) or not all(result):
+                    return False
+            elif result is False:
                 return False
-        elif result is False:
-            return False
         return True
 
     def _build_cpu_stored_events(
