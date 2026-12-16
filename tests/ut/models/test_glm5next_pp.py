@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 from vllm_ascend.models.glm5next import model as glm5next_model
 from vllm_ascend.models.glm5next.model import Glm5NextModel
+from vllm_ascend.models.glm5next.mtp import Glm5NextMTP
 from vllm_ascend.utils import vllm_version_is
 
 HIDDEN_SIZE = 8
@@ -95,6 +96,7 @@ class _DeferredStateLayer(nn.Module):
         pytest.param(2, None, False, id="last-stage-skips-without-draft"),
         pytest.param(2, "DFlashDraftModel", True, id="last-stage-shares-with-dflash"),
         pytest.param(2, "DFlash2DraftModel", True, id="last-stage-shares-with-dflash2"),
+        pytest.param(2, "Glm5NextMTP", True, id="last-stage-shares-with-glm5next-mtp"),
     ],
 )
 def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draft_arch, has_embedding):
@@ -102,9 +104,21 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
     monkeypatch.setattr(glm5next_model, "get_pp_group", lambda: group)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
     if vllm_version_is("0.35.0"):
+        from vllm.model_executor.models.registry import _ModelInfo
+
         monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: group.world_size > 1)
+        may_use_target_embed = (
+            _ModelInfo.from_model_cls(Glm5NextMTP).may_use_target_embed if draft_arch == "Glm5NextMTP" else True
+        )
     else:
-        monkeypatch.setattr(model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=False))
+        monkeypatch.setattr(
+            model_loader_utils,
+            "get_model_cls",
+            lambda cfg: (
+                Glm5NextMTP if cfg.architectures == ["Glm5NextMTP"] else SimpleNamespace(has_own_embed_tokens=False)
+            ),
+        )
+        may_use_target_embed = True
     monkeypatch.setattr(glm5next_model, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(glm5next_model, "make_layers", lambda *args, **kwargs: (0, 0, nn.ModuleList()))
     monkeypatch.setattr(glm5next_model, "RMSNorm", lambda *args, **kwargs: nn.Identity())
@@ -128,9 +142,11 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         speculative_config=(
             SimpleNamespace(
-                method="dflash",
+                method="mtp" if draft_arch == "Glm5NextMTP" else "dflash",
                 uses_target_hidden_states=True,
-                draft_model_config=SimpleNamespace(architectures=[draft_arch], may_use_target_embed=True),
+                draft_model_config=SimpleNamespace(
+                    architectures=[draft_arch], may_use_target_embed=may_use_target_embed
+                ),
             )
             if draft_arch is not None
             else None
