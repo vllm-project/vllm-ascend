@@ -14,7 +14,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import KVTransferConfig, VllmConfig
 
 
 _GDN_MODEL_TYPES = frozenset(
@@ -62,6 +62,38 @@ def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
 
 
+def _validate_qwen4_memcache_pd(transfer: "KVTransferConfig") -> None:
+    """Only Prefill reads and writes the pool. Decode receives committed state via Mooncake."""
+    role = transfer.kv_role
+    children = transfer.kv_connector_extra_config.get("connectors")
+    required = {"MooncakeConnectorV2", "AscendStoreConnector"}
+    if transfer.kv_connector_module_path or role not in ("kv_producer", "kv_consumer"):
+        raise ValueError("Qwen4 RecoverSSM MemCache PD requires a built-in MultiConnector with a P/D role")
+    if not isinstance(children, list) or len(children) != len(required):
+        raise ValueError("Qwen4 RecoverSSM MemCache PD requires exactly MooncakeConnectorV2 and AscendStoreConnector")
+
+    options = {}
+    for child in children:
+        if not isinstance(child, dict) or child.get("kv_role") != role or child.get("kv_connector_module_path"):
+            raise ValueError("Qwen4 RecoverSSM MemCache PD requires built-in connectors with matching P/D roles")
+        name = child.get("kv_connector")
+        if not isinstance(name, str) or name not in required or name in options:
+            raise ValueError(
+                "Qwen4 RecoverSSM MemCache PD requires one MooncakeConnectorV2 and one AscendStoreConnector"
+            )
+        extra = child.get("kv_connector_extra_config", {})
+        if not isinstance(extra, dict) or extra.get("use_layerwise", False):
+            raise ValueError("Qwen4 RecoverSSM MemCache PD requires whole-block transfers on both connectors")
+        options[name] = extra
+
+    store = options["AscendStoreConnector"]
+    is_prefill = role == "kv_producer"
+    if store.get("backend") != "memcache" or "store_tp_size" in store or store.get("load_async", False):
+        raise ValueError("Qwen4 RecoverSSM requires synchronous MemCache pooling without store_tp_size")
+    if store.get("save_decode_cache", False) or store.get("enable_lookup", is_prefill) is not is_prefill:
+        raise ValueError("Qwen4 RecoverSSM requires Prefill-only MemCache lookup and no Decode writes")
+
+
 def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
     if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
         raise ValueError("Qwen GDN RecoverSSM (--use-replayssm) is not supported on Ascend 310P")
@@ -87,7 +119,9 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
     ) != (1, 1, 1):
         raise ValueError("Qwen GDN RecoverSSM requires PP=PCP=DCP=1")
     transfer = config.kv_transfer_config
-    if transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
+    if transfer is not None and transfer.kv_connector == "MultiConnector" and is_qwen4_exp_gdn_model(config):
+        _validate_qwen4_memcache_pd(transfer)
+    elif transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
         raise ValueError("Qwen GDN RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")
     hf = config.model_config.hf_text_config
     if (
