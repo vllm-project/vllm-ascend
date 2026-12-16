@@ -86,6 +86,10 @@ cpu_ut_leaked = sorted(cpu_ut_files & existing_et_keys)
 # 3. Correctness of runner_mapping
 # ============================================================
 all_expanded_files = e2e_files | ut_files
+# runner_mapping also routes nightly suites (selected via --curated), which the
+# pull_request tree above does not cover: an A5 nightly directory entry would
+# otherwise be reported as matching 0 tests.
+all_expanded_files |= {str(f) for f in Path("tests/e2e").rglob("test_*.py")}
 rm_errors: list[str] = []
 for pattern_str, runner_config in sorted(_rm.items()):
     try:

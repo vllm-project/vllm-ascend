@@ -30,8 +30,8 @@ Environment variables (all optional; "" means unset):
 
 Job results and selection outputs:
   PRE_COMMIT_RESULT (also reports the lint-image skip), CPU_UT_RESULT, SELECT_TESTS_RESULT,
-  RUN_SELECTED_TESTS_RESULT, RUN_SELECTED_TESTS_A5_RESULT,
-  HAS_TESTS, HAS_UT, HAS_TESTS_A5            (raw select-tests outputs)
+  RUN_SELECTED_TESTS_RESULT, RUN_SELECTED_TESTS_A5_RESULT, RUN_SELECTED_TESTS_A5_SN_RESULT,
+  HAS_TESTS, HAS_UT, HAS_TESTS_A5, HAS_TESTS_A5_SN            (raw select-tests outputs)
   SRC_FILTER, NON_UT_SRC_FILTER, CI_PIPELINE_LOGIC_FILTER, UT_RELEVANT,
   SELECTION_SOURCE, MATCHED_MODULES, COVERAGE_CONFIG_ERRORS
 Gate step outcomes and waiver facts:
@@ -212,6 +212,7 @@ def print_summary(env: Mapping[str, str], has_nightly_failure: str) -> None:
     print(f"select-tests: {selection_result} (source: {env.get('SELECTION_SOURCE') or 'unknown'})")
     print(f"has_tests: {'true' if env.get('HAS_TESTS') == 'true' else 'false'}")
     print(f"has_tests_a5: {'true' if env.get('HAS_TESTS_A5') == 'true' else 'false'}")
+    print(f"has_tests_a5_sn: {'true' if env.get('HAS_TESTS_A5_SN') == 'true' else 'false'}")
     print(
         "labels: "
         f"main2main={env.get('HAS_MAIN2MAIN', '')} "
@@ -328,7 +329,7 @@ def validate_selection_outputs(env: Mapping[str, str], reasons: list[str]) -> No
     gate through the reported reason alone instead of silently meaning
     "no tests selected".
     """
-    for key in ("HAS_TESTS", "HAS_UT", "HAS_TESTS_A5"):
+    for key in ("HAS_TESTS", "HAS_UT", "HAS_TESTS_A5", "HAS_TESTS_A5_SN"):
         value = env.get(key, "")
         if value not in ("true", "false"):
             add_reason(reasons, f"Invalid or missing {key.lower()} output: '{value}'")
@@ -359,7 +360,7 @@ def report_unlabeled(env: Mapping[str, str], reasons: list[str]) -> None:
 
 
 def report_npu_e2e(env: Mapping[str, str], reasons: list[str]) -> None:
-    """Judge the E2E suites a labeled run selected: main+release and A5.
+    """Judge the E2E suites a labeled run selected: main+release, A5, A5 single-node ops.
 
     A job that exceeds timeout-minutes is reported by GitHub as 'cancelled',
     not 'failure' (the selected-tests job timeout defaults to 120 minutes in
@@ -398,6 +399,18 @@ def report_npu_e2e(env: Mapping[str, str], reasons: list[str]) -> None:
                 f"The A5 test suite ended as '{a5_result}', expected 'success'"
                 f" ({RUN_SELECTED_TESTS_TIMEOUT_NOTE}). Open the"
                 " run-selected-tests-a5 job above for details.",
+            )
+    if env.get("HAS_TESTS_A5_SN") == "true":
+        a5_sn_result = env.get("RUN_SELECTED_TESTS_A5_SN_RESULT", "")
+        print(f"run-selected-tests-a5-sn: {a5_sn_result}")
+        if a5_sn_result == "skipped" and env.get("HAS_READY_PRECISE") != "true":
+            print("::notice::run-selected-tests-a5-sn was skipped because ready-precise is not set")
+        elif a5_sn_result != "success":
+            add_reason(
+                reasons,
+                f"The A5 single-node ops suite ended as '{a5_sn_result}', expected 'success'"
+                f" ({RUN_SELECTED_TESTS_TIMEOUT_NOTE}). Open the"
+                " run-selected-tests-a5-sn job above for details.",
             )
 
 

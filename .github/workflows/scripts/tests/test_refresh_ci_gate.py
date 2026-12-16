@@ -513,6 +513,7 @@ class TestHelpers:
             ("cpu-ut (vllm@x) / cpu-ut card-1", True),
             ("cpu-ut (vllm@x) / upload-coverage-to-obs", False),
             ("run-selected-tests (vllm@x) / a2-1 card-part", True),
+            ("run-selected-tests-a5-sn (vllm@x) / a5-1 card-(part 1-1)", True),
             ("run-selected-tests-upstream (vllm@x) / e2e-upstream_pr", False),
             ("ci-gate", False),
         ],

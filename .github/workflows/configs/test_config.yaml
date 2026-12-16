@@ -65,6 +65,10 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_attention.py
     - tests/e2e/pull_request/one_card/test_hisparse_integration.py
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
+  # A5 single-node operator suite: the nightly singlecard_ops directory, run on
+  # the dedicated one-card A5 label so these operator tests get PR coverage.
+  single-node-ops:
+    - tests/e2e/nightly/single_node/ops/singlecard_ops
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -176,6 +180,10 @@ runner_mapping:
   tests/e2e/pull_request/four_card:
     default: a3-4
     310p: 310p-4
+  # Nightly single-node operator tests are single-card; run them on the
+  # dedicated one-card A5 label instead of occupying a four-card machine.
+  tests/e2e/nightly/single_node/ops/singlecard_ops:
+    default: a5-1
 
 # === Partition Configuration ===
 # Maps logical test buckets to exact labels from runner_label.json and controls
@@ -185,6 +193,10 @@ partition:
     # The dedicated A5 pool (linux-aarch64-a5-4) was retired; route the logical
     # a5-4 bucket to the 4-card a5-fed runner that now backs A5 testing.
     runner_label: linux-aarch64-a5-fed-4
+    count: 1
+  a5-1:
+    # Single-card A5 bucket for the single-node operator suite.
+    runner_label: linux-aarch64-a5-1
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1

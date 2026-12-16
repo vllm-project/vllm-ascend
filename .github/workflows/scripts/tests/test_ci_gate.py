@@ -42,6 +42,7 @@ def base_env(**overrides):
         "HAS_TESTS": "true",
         "HAS_UT": "false",
         "HAS_TESTS_A5": "false",
+        "HAS_TESTS_A5_SN": "false",
         "SRC_FILTER": "true",
         "NON_UT_SRC_FILTER": "true",
         "CI_PIPELINE_LOGIC_FILTER": "false",
@@ -253,6 +254,28 @@ class TestE2EAndUt:
         )
         assert run_gate(monkeypatch, tmp_path, unrequested)[0] == 0
         assert "ready-a5 is not set" in capsys.readouterr().out
+
+    def test_a5_single_node_ops_skipped_with_ready_precise_is_a_failure(self, monkeypatch, tmp_path, capsys):
+        """The a5 single-node suite is gated by ready-precise, not ready-a5."""
+        # Skipped although ready-precise is set: the job was skipped by something
+        # else (e.g. the label missing at dispatch), which must not pass silently.
+        skipped = base_env(HAS_TESTS_A5_SN="true", RUN_SELECTED_TESTS_A5_SN_RESULT="skipped")
+        code, text = run_gate(monkeypatch, tmp_path, skipped)
+        assert code == 1
+        assert "The A5 single-node ops suite ended as 'skipped'" in reasons_in(text)[0]
+
+        # Without ready-precise the job is skipped on purpose: notice, no reason.
+        # main2main drives the E2E judgement here so the unlabeled branch is not
+        # the one under test.
+        capsys.readouterr()
+        unrequested = base_env(
+            HAS_TESTS_A5_SN="true",
+            RUN_SELECTED_TESTS_A5_SN_RESULT="skipped",
+            HAS_READY_PRECISE="false",
+            HAS_MAIN2MAIN="true",
+        )
+        assert run_gate(monkeypatch, tmp_path, unrequested)[0] == 0
+        assert "ready-precise is not set" in capsys.readouterr().out
 
 
 class TestCodeowners:
