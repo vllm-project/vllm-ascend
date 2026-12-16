@@ -79,6 +79,7 @@ env_common: &env_common
   VLLM_USE_V2_MODEL_RUNNER: "1"
   PYTHONHASHSEED: "0"
   ACL_OP_INIT_MODE: "1"
+  VLLM_USE_MODELSCOPE: "true"
 
 env_prefill: &env_prefill
   <<: *env_common
