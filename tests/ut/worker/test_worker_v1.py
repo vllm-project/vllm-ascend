@@ -1842,6 +1842,31 @@ class TestNPUWorkerWeightUpdate(TestBase):
         if has_incomplete_update is not None:
             self.assertFalse(has_incomplete_update())
 
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_failed_weight_preparation_releases_session_for_retry(self, mock_get_ascend_config):
+        mock_get_ascend_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        release = MagicMock()
+        worker._weight_update_kv_cache_loan.callback(release)
+
+        with (
+            patch.object(worker, "_prepare_weight_update", side_effect=RuntimeError("prepare failed")),
+            self.assertRaisesRegex(RuntimeError, "prepare failed"),
+        ):
+            worker.start_weight_update()
+
+        self.assertFalse(worker._weight_update_active)
+        self.assertTrue(worker.has_incomplete_weight_update())
+        release.assert_called_once_with()
+        engine.reset_weight_update_target.assert_called_once_with()
+        engine.finish_weight_update.assert_not_called()
+        self._model_refresh_hook(worker).assert_not_called()
+
+        worker.start_weight_update()
+        worker.finish_weight_update()
+        self.assertFalse(worker.has_incomplete_weight_update())
+
     def test_update_weights_requires_start(self):
         engine = MagicMock()
         worker = self._make_worker(engine=engine)

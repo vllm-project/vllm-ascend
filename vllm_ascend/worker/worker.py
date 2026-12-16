@@ -516,7 +516,11 @@ class NPUWorker(GPUWorker):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         super()._start_weight_update(is_draft=is_draft)
-        self._prepare_weight_update()
+        try:
+            self._prepare_weight_update()
+        except BaseException:
+            self._end_weight_update(refresh=False)
+            raise
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
