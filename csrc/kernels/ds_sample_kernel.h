@@ -39,6 +39,10 @@ struct SampleLaunchParams {
     uint32_t splits;
     uint32_t filtered_cap;
     uint32_t rng_draw_index;
+    uint64_t seed_count;
+    uint64_t temperature_count;
+    uint64_t top_p_count;
+    uint64_t top_k_count;
     uint32_t rng_stream_id;
     bool is_drafting;
     bool use_internal_rng;

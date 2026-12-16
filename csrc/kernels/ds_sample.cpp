@@ -23,10 +23,14 @@ using namespace AscendC;
 
 namespace ds_topk {
 namespace sample {
-
 static constexpr uint32_t NUM_AIV = 40;
 static constexpr float NEG_INF_F = -3.402823466e+38f;
+static constexpr uint32_t INVALID_TOKEN_ID = 0xFFFFFFFFu;
 
+__aicore__ inline float neg_inf_exact() {
+    uint32_t u = 0xFF800000u;  // IEEE-754 -infinity
+    return *reinterpret_cast<float*>(&u);
+}
 __aicore__ inline uint32_t align_up_u32(uint32_t x, uint32_t a) {
     return ((x + a - 1u) / a) * a;
 }
@@ -66,9 +70,9 @@ __aicore__ inline void sync_v_to_s() {
 }
 
 template <typename T>
-__aicore__ inline void load_gm_to_ub(LocalTensor<T>& dst, GlobalTensor<T>& src, uint32_t offset, uint32_t count) {
-    constexpr uint32_t ELEMS_PER_BLK = 32u / sizeof(T);
-    if ((offset % ELEMS_PER_BLK == 0) && (count % ELEMS_PER_BLK == 0)) {
+__aicore__ inline void load_gm_to_ub(LocalTensor<T>& dst, GlobalTensor<T>& src, uint64_t offset, uint32_t count) {
+    constexpr uint64_t ELEMS_PER_BLK = 32ULL / sizeof(T);
+    if ((offset % ELEMS_PER_BLK == 0ULL) && (count % static_cast<uint32_t>(ELEMS_PER_BLK) == 0u)) {
         DataCopy(dst, src[offset], count);
     } else {
         DataCopyExtParams copyParams{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
@@ -78,9 +82,9 @@ __aicore__ inline void load_gm_to_ub(LocalTensor<T>& dst, GlobalTensor<T>& src, 
 }
 
 template <typename T>
-__aicore__ inline void store_ub_to_gm(GlobalTensor<T>& dst, LocalTensor<T>& src, uint32_t offset, uint32_t count) {
-    constexpr uint32_t ELEMS_PER_BLK = 32u / sizeof(T);
-    if ((offset % ELEMS_PER_BLK == 0) && (count % ELEMS_PER_BLK == 0)) {
+__aicore__ inline void store_ub_to_gm(GlobalTensor<T>& dst, LocalTensor<T>& src, uint64_t offset, uint32_t count) {
+    constexpr uint64_t ELEMS_PER_BLK = 32ULL / sizeof(T);
+    if ((offset % ELEMS_PER_BLK == 0ULL) && (count % static_cast<uint32_t>(ELEMS_PER_BLK) == 0u)) {
         DataCopy(dst[offset], src, count);
     } else {
         DataCopyExtParams copyParams{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
@@ -88,7 +92,37 @@ __aicore__ inline void store_ub_to_gm(GlobalTensor<T>& dst, LocalTensor<T>& src,
     }
 }
 
+__aicore__ inline void StoreRowOutput(
+    uint32_t row_id,
+    TBuf<QuePosition::VECCALC>& scalarBuf,
+    GlobalTensor<int32_t>& outTokGm,
+    GlobalTensor<float>& outProbGm,
+    bool out_int64,
+    int32_t tok,
+    float prob) {
+    LocalTensor<float> scF = scalarBuf.Get<float>();
+    LocalTensor<int32_t> scI = scalarBuf.Get<int32_t>();
+    scI.SetValue(0, tok);
+    if (out_int64) {
+        scI.SetValue(1, tok < 0 ? -1 : 0);
+    }
+    scF.SetValue(8, prob);
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    DataCopyExtParams cp4{1, 4, 0, 0, 0};
+    if (out_int64) {
+        DataCopyExtParams cp8{1, 8, 0, 0, 0};
+        DataCopyPad(outTokGm[static_cast<uint64_t>(row_id) * 2ULL], scI, cp8);
+    } else {
+        DataCopyPad(outTokGm[static_cast<uint64_t>(row_id)], scI, cp4);
+    }
+    DataCopyPad(outProbGm[static_cast<uint64_t>(row_id)], scF[8], cp4);
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+}
+
 // Shared UB-native O(M) hardware GatherMask compactor (k <= 512, proof-safe +32 headroom)
+// Enforces deterministic lexicographic order: (-logit, token_id).
 __aicore__ inline void CompactLinearFp32(
     LocalTensor<float>& candVal,
     LocalTensor<uint32_t>& candIdx,
@@ -98,6 +132,7 @@ __aicore__ inline void CompactLinearFp32(
     uint32_t& candCnt,
     uint32_t k,
     float& threshold,
+    uint32_t& threshold_idx,
     bool has_prev_thr
 ) {
     if (candCnt <= k) {
@@ -105,6 +140,16 @@ __aicore__ inline void CompactLinearFp32(
             ReduceMin<float>(tmpVal, candVal, tmpIdx.ReinterpretCast<float>(), candCnt, false);
             sync_v_to_s();
             threshold = tmpVal.GetValue(0);
+            uint32_t max_eq_id = 0u;
+            for (uint32_t i = 0; i < candCnt; ++i) {
+                if (candVal.GetValue(i) == threshold) {
+                    uint32_t id = candIdx.GetValue(i);
+                    if (id != INVALID_TOKEN_ID && id > max_eq_id) {
+                        max_eq_id = id;
+                    }
+                }
+            }
+            threshold_idx = max_eq_id;
         }
         return;
     }
@@ -112,10 +157,13 @@ __aicore__ inline void CompactLinearFp32(
     LocalTensor<uint32_t> maskU32 = maskU8.ReinterpretCast<uint32_t>();
     GatherMaskParams gmParams{1, 1, 8, 8};
 
+    float pad_val = neg_inf_exact();
     uint32_t cmp_len = align_up_u32(candCnt, 64);
     if (candCnt < cmp_len) {
+        sync_v_to_s();
         for (uint32_t i = candCnt; i < cmp_len; ++i) {
-            candVal.SetValue(i, NEG_INF_F);
+            candVal.SetValue(i, pad_val);
+            candIdx.SetValue(i, INVALID_TOKEN_ID);
         }
         sync_s_to_v();
     }
@@ -150,6 +198,17 @@ __aicore__ inline void CompactLinearFp32(
             ReduceMin<float>(candVal, tmpVal, candIdx.ReinterpretCast<float>(), k, false);
             sync_v_to_s();
             threshold = candVal.GetValue(0);
+            uint32_t max_eq_id = 0u;
+            for (uint32_t i = 0; i < k; ++i) {
+                if (tmpVal.GetValue(i) == threshold) {
+                    uint32_t id = tmpIdx.GetValue(i);
+                    if (id != INVALID_TOKEN_ID && id > max_eq_id) {
+                        max_eq_id = id;
+                    }
+                }
+            }
+            threshold_idx = max_eq_id;
+            sync_s_to_v();
             uint32_t copy_k = align_up_u32(k, 8);
             DataCopy(candVal, tmpVal, copy_k);
             DataCopy(candIdx, tmpIdx, copy_k);
@@ -183,18 +242,58 @@ __aicore__ inline void CompactLinearFp32(
         uint32_t eq_off = align_up_u32(n_gt, 8);
         uint64_t rsvdEqIdx = 0;
         GatherMask(tmpIdx[eq_off], candIdx, maskU32, true, cmp_len, gmParams, rsvdEqIdx);
-        Duplicate(tmpVal[eq_off], exact_thr, align_up_u32(need, 8));
         PipeBarrier<PIPE_V>();
-        if (eq_off != n_gt) {
-            sync_v_to_s();
-            for (uint32_t i = n_gt; i < eq_off && i < k; ++i) {
-                tmpVal.SetValue(i, exact_thr);
+        uint32_t n_eq = static_cast<uint32_t>(rsvdEqIdx);
+        sync_v_to_s();
+        // Deterministically select the `need` smallest valid token IDs via a bounded max-heap in candIdx[0..need-1].
+        uint32_t heap_sz = 0;
+        for (uint32_t i = 0; i < n_eq; ++i) {
+            uint32_t id = tmpIdx.GetValue(eq_off + i);
+            if (id == INVALID_TOKEN_ID) {
+                continue;
             }
-            for (uint32_t i = 0; i < need; ++i) {
-                tmpIdx.SetValue(n_gt + i, tmpIdx.GetValue(eq_off + i));
+            if (heap_sz < need) {
+                uint32_t pos = heap_sz++;
+                candIdx.SetValue(pos, id);
+                while (pos > 0) {
+                    uint32_t parent = (pos - 1u) >> 1;
+                    uint32_t p_val = candIdx.GetValue(parent);
+                    if (p_val >= id) break;
+                    candIdx.SetValue(pos, p_val);
+                    candIdx.SetValue(parent, id);
+                    pos = parent;
+                }
+            } else if (id < candIdx.GetValue(0)) {
+                candIdx.SetValue(0, id);
+                uint32_t pos = 0;
+                while (true) {
+                    uint32_t left = (pos << 1) + 1u;
+                    if (left >= need) break;
+                    uint32_t right = left + 1u;
+                    uint32_t largest = left;
+                    uint32_t best_val = candIdx.GetValue(left);
+                    if (right < need) {
+                        uint32_t r_val = candIdx.GetValue(right);
+                        if (r_val > best_val) {
+                            largest = right;
+                            best_val = r_val;
+                        }
+                    }
+                    if (id >= best_val) break;
+                    candIdx.SetValue(pos, best_val);
+                    candIdx.SetValue(largest, id);
+                    pos = largest;
+                }
             }
-            sync_s_to_v();
         }
+        threshold_idx = (heap_sz > 0) ? candIdx.GetValue(0) : INVALID_TOKEN_ID;
+        for (uint32_t i = 0; i < heap_sz; ++i) {
+            tmpVal.SetValue(n_gt + i, exact_thr);
+            tmpIdx.SetValue(n_gt + i, candIdx.GetValue(i));
+        }
+        sync_s_to_v();
+    } else {
+        threshold_idx = INVALID_TOKEN_ID;
     }
 
     uint32_t copy_k = align_up_u32(k, 8);
@@ -203,8 +302,6 @@ __aicore__ inline void CompactLinearFp32(
     PipeBarrier<PIPE_V>();
     candCnt = k;
 }
-
-// ============================================================================
 // In-UB Fused Sort + Temperature + Safe Softmax + Top-P + Inverse-CDF Sampling
 // Zero intermediate HBM writes! (k <= 512)
 // ============================================================================
@@ -229,13 +326,19 @@ __aicore__ inline void SampleFromTopKInUB(
     }
 
     if (temp <= 0.0f) {
-        // Greedy argmax over the k candidates in UB
-        ReduceMax<float>(tmpVal, candVal, workBuf, k, true);
+        // Canonical greedy argmax: highest logit, smallest token_id on ties
         sync_v_to_s();
-        float idx_f = tmpVal.GetValue(1);
-        uint32_t max_pos = *reinterpret_cast<uint32_t*>(&idx_f);
-        if (max_pos >= k) max_pos = 0;
-        out_tok = static_cast<int32_t>(candIdx.GetValue(max_pos));
+        float best_val = candVal.GetValue(0);
+        uint32_t best_id = candIdx.GetValue(0);
+        for (uint32_t i = 1; i < k; ++i) {
+            float v = candVal.GetValue(i);
+            uint32_t id = candIdx.GetValue(i);
+            if (v > best_val || (v == best_val && id < best_id)) {
+                best_val = v;
+                best_id = id;
+            }
+        }
+        out_tok = static_cast<int32_t>(best_id);
         out_prob = 1.0f;
         return;
     }
@@ -244,8 +347,8 @@ __aicore__ inline void SampleFromTopKInUB(
     uint32_t pad_k = align_up_u32(k, 32);
     if (k < pad_k) {
         for (uint32_t i = k; i < pad_k; ++i) {
-            candVal.SetValue(i, NEG_INF_F);
-            candIdx.SetValue(i, 0u);
+            candVal.SetValue(i, neg_inf_exact());
+            candIdx.SetValue(i, INVALID_TOKEN_ID);
         }
         sync_s_to_v();
     }
@@ -378,7 +481,7 @@ __aicore__ inline float philox4x32_10_uniform(
     return static_cast<float>(static_cast<int32_t>(c0 >> 8)) * (1.0f / 16777216.0f);
 }
 
-__aicore__ inline void LoadRowSamplingParams(
+__aicore__ inline bool LoadRowSamplingParams(
     uint32_t row_id,
     TBuf<QuePosition::VECCALC>& scalarBuf,
     GlobalTensor<float>& tempGm,
@@ -387,6 +490,9 @@ __aicore__ inline void LoadRowSamplingParams(
     GlobalTensor<uint32_t>& seedsU32Gm,
     GlobalTensor<uint32_t>& posU32Gm,
     GlobalTensor<int32_t>& mapGm,
+    uint64_t seed_count,
+    uint64_t temperature_count,
+    uint64_t top_p_count,
     bool use_internal_rng,
     bool has_mapping,
     bool index_params_by_mapping,
@@ -413,7 +519,7 @@ __aicore__ inline void LoadRowSamplingParams(
     int32_t req_idx = static_cast<int32_t>(row_id);
     if (has_mapping) {
         // Slot 0 (offset 0)
-        DataCopyPad(scI, mapGm[row_id], cp4, padI);
+        DataCopyPad(scI, mapGm[static_cast<uint64_t>(row_id)], cp4, padI);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         req_idx = scI.GetValue(0);
@@ -423,20 +529,27 @@ __aicore__ inline void LoadRowSamplingParams(
         t_val = 0.0f;
         p_val = 1.0f;
         u_val = 0.0f;
-        return;
+        return true;
+    }
+
+    uint64_t u_req = static_cast<uint64_t>(req_idx);
+    uint64_t param_idx = index_params_by_mapping ? u_req : static_cast<uint64_t>(row_id);
+    if (param_idx >= temperature_count || param_idx >= top_p_count) {
+        return false;
+    }
+    if (use_internal_rng && u_req >= seed_count) {
+        return false;
     }
 
     // Issue all remaining loads into disjoint 32-byte UB slots (offsets 8, 16, 24, 32)
     // and wait on a single MTE2_S barrier (eliminates S->MTE2 WAR hazards & cuts latency).
-    uint32_t param_idx = index_params_by_mapping ? static_cast<uint32_t>(req_idx) : row_id;
     DataCopyPad(scF[8], tempGm[param_idx], cp4, padF);
     DataCopyPad(scF[16], toppGm[param_idx], cp4, padF);
     if (use_internal_rng) {
-        uint32_t seed_req = static_cast<uint32_t>(req_idx);
-        DataCopyPad(scU[24], seedsU32Gm[seed_req * 2u], cp8, padU);
-        DataCopyPad(scU[32], posU32Gm[row_id * 2u], cp8, padU);
+        DataCopyPad(scU[24], seedsU32Gm[u_req * 2ULL], cp8, padU);
+        DataCopyPad(scU[32], posU32Gm[static_cast<uint64_t>(row_id) * 2ULL], cp8, padU);
     } else {
-        DataCopyPad(scF[24], randGm[row_id], cp4, padF);
+        DataCopyPad(scF[24], randGm[static_cast<uint64_t>(row_id)], cp4, padF);
     }
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -458,44 +571,75 @@ __aicore__ inline void LoadRowSamplingParams(
     } else {
         u_val = scF.GetValue(24);
     }
+    return true;
 }
 
-__aicore__ inline uint32_t LoadRowTopK(
+__aicore__ inline bool LoadRowTopK(
     uint32_t row_id,
     TBuf<QuePosition::VECCALC>& scalarBuf,
     GlobalTensor<int32_t>& topkGm,
     GlobalTensor<int32_t>& mapGm,
     uint32_t max_k,
+    uint64_t seed_count,
+    uint64_t temperature_count,
+    uint64_t top_p_count,
+    uint64_t top_k_count,
+    bool use_internal_rng,
     bool has_per_row_topk,
     bool has_mapping,
-    bool index_params_by_mapping) {
-    if (!has_per_row_topk) {
-        return max_k;
-    }
+    bool index_params_by_mapping,
+    uint32_t& out_row_k) {
     LocalTensor<int32_t> scI = scalarBuf.Get<int32_t>();
-    SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
-    WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
-    DataCopyExtParams cp4{1, 4, 0, 0, 0};
-    DataCopyPadExtParams<int32_t> padI{false, 0, 0, 0};
-
     int32_t req_idx = static_cast<int32_t>(row_id);
     if (has_mapping) {
-        DataCopyPad(scI, mapGm[row_id], cp4, padI);
+        SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
+        DataCopyExtParams cp4{1, 4, 0, 0, 0};
+        DataCopyPadExtParams<int32_t> padI{false, 0, 0, 0};
+        DataCopyPad(scI, mapGm[static_cast<uint64_t>(row_id)], cp4, padI);
         SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
         req_idx = scI.GetValue(0);
     }
     if (req_idx < 0) {
-        return 1u;
+        out_row_k = has_per_row_topk ? 1u : max_k;
+        return true;
     }
-    uint32_t param_idx = index_params_by_mapping ? static_cast<uint32_t>(req_idx) : row_id;
+
+    uint64_t u_req = static_cast<uint64_t>(req_idx);
+    uint64_t param_idx = index_params_by_mapping ? u_req : static_cast<uint64_t>(row_id);
+    if (param_idx >= temperature_count || param_idx >= top_p_count) {
+        out_row_k = 1u;
+        return false;
+    }
+    if (use_internal_rng && u_req >= seed_count) {
+        out_row_k = 1u;
+        return false;
+    }
+    if (!has_per_row_topk) {
+        out_row_k = max_k;
+        return true;
+    }
+    if (param_idx >= top_k_count) {
+        out_row_k = 1u;
+        return false;
+    }
+
+    SetFlag<HardEvent::S_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
+    DataCopyExtParams cp4{1, 4, 0, 0, 0};
+    DataCopyPadExtParams<int32_t> padI{false, 0, 0, 0};
     DataCopyPad(scI[40], topkGm[param_idx], cp4, padI);
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     int32_t raw_k = scI.GetValue(40);
-    if (raw_k < 1) return 1u;
+    if (raw_k < 1) {
+        out_row_k = 1u;
+        return true;
+    }
     uint32_t uk = static_cast<uint32_t>(raw_k);
-    return (uk > max_k) ? max_k : uk;
+    out_row_k = (uk > max_k) ? max_k : uk;
+    return true;
 }
 
 template <bool INPUT_IS_BF16>
@@ -511,6 +655,8 @@ public:
                                 GM_ADDR ws_val_gm, GM_ADDR ws_idx_gm,
                                 uint32_t batch_size, uint32_t vocab_size, uint32_t top_k,
                                 uint32_t splits, uint32_t filtered_cap, uint32_t is_stage1_to_ws_u,
+                                uint64_t seed_count, uint64_t temperature_count,
+                                uint64_t top_p_count, uint64_t top_k_count,
                                 uint32_t rng_draw_index, uint32_t rng_stream_id, uint32_t rng_flags) {
         this->batch_size = batch_size;
         this->vocab_size = vocab_size;
@@ -518,6 +664,10 @@ public:
         this->splits = splits;
         this->filtered_cap = filtered_cap;
         this->is_stage1_to_ws = (is_stage1_to_ws_u != 0u);
+        this->seed_count = seed_count;
+        this->temperature_count = temperature_count;
+        this->top_p_count = top_p_count;
+        this->top_k_count = top_k_count;
         this->rng_draw_index = rng_draw_index;
         this->rng_stream_id = rng_stream_id;
         this->use_internal_rng = ((rng_flags & 1u) != 0u);
@@ -580,18 +730,29 @@ public:
         LocalTensor<uint8_t> maskU8 = maskBuf.Get<uint8_t>();
         LocalTensor<uint32_t> maskU32 = maskU8.ReinterpretCast<uint32_t>();
 
-        uint32_t row_base = row_id * vocab_size;
+        uint32_t row_k = k;
+        bool row_valid = LoadRowTopK(
+            row_id, scalarBuf, topkGm, mapGm, k,
+            seed_count, temperature_count, top_p_count, top_k_count,
+            use_internal_rng, has_per_row_topk, has_mapping, index_params_by_mapping, row_k);
+        if (!row_valid) {
+            if (!is_stage1_to_ws) {
+                StoreRowOutput(row_id, scalarBuf, outTokGm, outProbGm, out_int64, -1, 0.0f);
+            }
+            return;
+        }
+
+        uint64_t row_base = static_cast<uint64_t>(row_id) * static_cast<uint64_t>(vocab_size);
         uint32_t base_chunk = vocab_size / splits;
         uint32_t rem = vocab_size % splits;
         uint32_t chunk_start = split_id * base_chunk + (split_id < rem ? split_id : rem);
         uint32_t chunk_len = base_chunk + (split_id < rem ? 1u : 0u);
 
-        uint32_t row_k = LoadRowTopK(
-            row_id, scalarBuf, topkGm, mapGm, k,
-            has_per_row_topk, has_mapping, index_params_by_mapping);
         uint32_t candCnt = 0;
-        float threshold = NEG_INF_F;
+        float threshold = neg_inf_exact();
+        uint32_t threshold_idx = INVALID_TOKEN_ID;
         bool has_threshold = false;
+        float pad_val = neg_inf_exact();
         GatherMaskParams gmParams{1, 1, 8, 8};
 
         if (chunk_len <= CAND_CAP) {
@@ -599,15 +760,16 @@ public:
             while (loaded < chunk_len) {
                 uint32_t cnt = chunk_len - loaded;
                 if (cnt > BLOCK_SIZE) cnt = BLOCK_SIZE;
+                uint64_t gm_off = row_base + static_cast<uint64_t>(chunk_start) + static_cast<uint64_t>(loaded);
                 if constexpr (INPUT_IS_BF16) {
                     LocalTensor<bfloat16_t> b0 = bf16InBuf0.Get<bfloat16_t>();
-                    load_gm_to_ub(b0, inGmBf16, row_base + chunk_start + loaded, cnt);
+                    load_gm_to_ub(b0, inGmBf16, gm_off, cnt);
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     Cast(in0, b0, RoundMode::CAST_NONE, align_up_u32(cnt, 16));
                     PipeBarrier<PIPE_V>();
                 } else {
-                    load_gm_to_ub(in0, inGm, row_base + chunk_start + loaded, cnt);
+                    load_gm_to_ub(in0, inGm, gm_off, cnt);
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 }
@@ -621,7 +783,8 @@ public:
             }
             candCnt = chunk_len;
             if (candCnt > row_k) {
-                CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, false);
+                CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                                  threshold, threshold_idx, false);
             }
         } else {
             uint32_t num_pages = (chunk_len + BLOCK_SIZE - 1u) / BLOCK_SIZE;
@@ -634,11 +797,12 @@ public:
             uint32_t p0_off = cur_pid * BLOCK_SIZE;
             uint32_t p0_len = chunk_len - p0_off;
             if (p0_len > BLOCK_SIZE) p0_len = BLOCK_SIZE;
+            uint64_t p0_gm_off = row_base + static_cast<uint64_t>(chunk_start) + static_cast<uint64_t>(p0_off);
             if constexpr (INPUT_IS_BF16) {
                 LocalTensor<bfloat16_t> b0 = bf16InBuf0.Get<bfloat16_t>();
-                load_gm_to_ub(b0, inGmBf16, row_base + chunk_start + p0_off, p0_len);
+                load_gm_to_ub(b0, inGmBf16, p0_gm_off, p0_len);
             } else {
-                load_gm_to_ub(in0, inGm, row_base + chunk_start + p0_off, p0_len);
+                load_gm_to_ub(in0, inGm, p0_gm_off, p0_len);
             }
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
@@ -660,11 +824,12 @@ public:
                     uint32_t np_off = nxt_pid * BLOCK_SIZE;
                     uint32_t np_len = chunk_len - np_off;
                     if (np_len > BLOCK_SIZE) np_len = BLOCK_SIZE;
+                    uint64_t np_gm_off = row_base + static_cast<uint64_t>(chunk_start) + static_cast<uint64_t>(np_off);
                     if constexpr (INPUT_IS_BF16) {
                         LocalTensor<bfloat16_t> bn = (cur_slot == 0) ? bf16InBuf1.Get<bfloat16_t>() : bf16InBuf0.Get<bfloat16_t>();
-                        load_gm_to_ub(bn, inGmBf16, row_base + chunk_start + np_off, np_len);
+                        load_gm_to_ub(bn, inGmBf16, np_gm_off, np_len);
                     } else {
-                        load_gm_to_ub(nxtBuf, inGm, row_base + chunk_start + np_off, np_len);
+                        load_gm_to_ub(nxtBuf, inGm, np_gm_off, np_len);
                     }
                     SetFlag<HardEvent::MTE2_V>(ev_nxt);
                 }
@@ -681,7 +846,11 @@ public:
                     uint32_t al = align_up_u32(p_len, 8);
                     uint32_t dst_off = align_up_u32(candCnt, 8);
                     if (candCnt < dst_off) {
-                        for (uint32_t g = candCnt; g < dst_off; ++g) candVal.SetValue(g, NEG_INF_F);
+                        sync_v_to_s();
+                        for (uint32_t g = candCnt; g < dst_off; ++g) {
+                            candVal.SetValue(g, pad_val);
+                            candIdx.SetValue(g, INVALID_TOKEN_ID);
+                        }
                         sync_s_to_v();
                         candCnt = dst_off;
                     }
@@ -692,24 +861,40 @@ public:
                     PipeBarrier<PIPE_V>();
                     candCnt += p_len;
                     if (candCnt > row_k) {
-                        CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, false);
+                        CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                                          threshold, threshold_idx, false);
                         has_threshold = true;
                     }
                 } else {
+                    uint32_t cmp_len = align_up_u32(p_len, 64);
                     uint32_t aligned_cand = align_up_u32(candCnt, 8);
-                    if (aligned_cand + p_len > CAND_CAP) {
-                        CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, true);
+                    if (aligned_cand + cmp_len > CAND_CAP) {
+                        CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                                          threshold, threshold_idx, true);
                         aligned_cand = align_up_u32(candCnt, 8);
                     }
-                    uint32_t cmp_len = align_up_u32(p_len, 64);
                     if (p_len < cmp_len) {
-                        for (uint32_t i = p_len; i < cmp_len; ++i) curBuf.SetValue(i, NEG_INF_F);
+                        sync_v_to_s();
+                        for (uint32_t i = p_len; i < cmp_len; ++i) {
+                            curBuf.SetValue(i, pad_val);
+                        }
                         sync_s_to_v();
                     }
-                    CompareScalar(maskU8, curBuf, threshold, CMPMODE::GT, cmp_len);
+                    // If this page contains token IDs smaller than threshold_idx, equal-logit ties
+                    // can displace the current cutoff candidate under (-logit, token_id) order.
+                    uint32_t page_start = chunk_start + p_off;
+                    if (page_start < threshold_idx) {
+                        CompareScalar(maskU8, curBuf, threshold, CMPMODE::GE, cmp_len);
+                    } else {
+                        CompareScalar(maskU8, curBuf, threshold, CMPMODE::GT, cmp_len);
+                    }
                     PipeBarrier<PIPE_V>();
                     if (candCnt < aligned_cand) {
-                        for (uint32_t g = candCnt; g < aligned_cand; ++g) candVal.SetValue(g, NEG_INF_F);
+                        sync_v_to_s();
+                        for (uint32_t g = candCnt; g < aligned_cand; ++g) {
+                            candVal.SetValue(g, pad_val);
+                            candIdx.SetValue(g, INVALID_TOKEN_ID);
+                        }
                         sync_s_to_v();
                         candCnt = aligned_cand;
                     }
@@ -717,14 +902,22 @@ public:
                     GatherMask(candVal[candCnt], curBuf, maskU32, true, cmp_len, gmParams, rsvdCnt);
                     PipeBarrier<PIPE_V>();
                     if (rsvdCnt > 0) {
-                        Adds(blkIdx, iota, static_cast<int32_t>(chunk_start + p_off), cmp_len);
+                        Adds(blkIdx, iota, static_cast<int32_t>(page_start), cmp_len);
                         PipeBarrier<PIPE_V>();
+                        if (p_len < cmp_len) {
+                            sync_v_to_s();
+                            for (uint32_t i = p_len; i < cmp_len; ++i) {
+                                blkIdx.SetValue(i, static_cast<int32_t>(INVALID_TOKEN_ID));
+                            }
+                            sync_s_to_v();
+                        }
                         uint64_t rsvdIdx = 0;
                         GatherMask(candIdx[candCnt], blkIdx.ReinterpretCast<uint32_t>(), maskU32, true, cmp_len, gmParams, rsvdIdx);
                         PipeBarrier<PIPE_V>();
                         candCnt += static_cast<uint32_t>(rsvdCnt);
                         if (candCnt >= row_k + filtered_cap) {
-                            CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, true);
+                            CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                                              threshold, threshold_idx, true);
                         }
                     }
                 }
@@ -741,12 +934,15 @@ public:
                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
             }
             if (candCnt > row_k) {
-                CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, has_threshold);
+                CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                                  threshold, threshold_idx, has_threshold);
             }
         }
 
         if (is_stage1_to_ws) {
-            uint32_t out_off = row_id * splits * k + split_id * k;
+            uint64_t out_off =
+                (static_cast<uint64_t>(row_id) * static_cast<uint64_t>(splits) + static_cast<uint64_t>(split_id)) *
+                static_cast<uint64_t>(k);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             store_ub_to_gm(wsValGm, candVal, out_off, row_k);
@@ -756,53 +952,39 @@ public:
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         } else {
             // Load per-row temp, top_p, and uniform (external or in-kernel Philox4x32-10)
-            LocalTensor<float> scF = scalarBuf.Get<float>();
-            LocalTensor<int32_t> scI = scalarBuf.Get<int32_t>();
             float t_val = 0.0f, p_val = 1.0f, u_val = 0.0f;
-            LoadRowSamplingParams(
+            bool params_valid = LoadRowSamplingParams(
                 row_id, scalarBuf, tempGm, toppGm, randGm, seedsU32Gm, posU32Gm, mapGm,
+                seed_count, temperature_count, top_p_count,
                 use_internal_rng, has_mapping, index_params_by_mapping,
                 rng_draw_index, rng_stream_id, is_drafting,
                 t_val, p_val, u_val);
+            if (!params_valid) {
+                StoreRowOutput(row_id, scalarBuf, outTokGm, outProbGm, out_int64, -1, 0.0f);
+                return;
+            }
             int32_t tok = 0;
             float prob = 1.0f;
             auto workF = blkIdx.ReinterpretCast<float>();
             SampleFromTopKInUB(candVal, candIdx, tmpVal, tmpIdx, workF,
                                row_k, t_val, p_val, u_val, tok, prob);
-
-            // Store 1 int32 or int64 token_id & 1 float prob to GM
-            scI.SetValue(0, tok);
-            if (out_int64) {
-                scI.SetValue(1, tok < 0 ? -1 : 0);
-            }
-            scF.SetValue(8, prob);
-            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
-            WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-            DataCopyExtParams cp4{1, 4, 0, 0, 0};
-            if (out_int64) {
-                DataCopyExtParams cp8{1, 8, 0, 0, 0};
-                DataCopyPad(outTokGm[row_id * 2u], scI, cp8);
-            } else {
-                DataCopyPad(outTokGm[row_id], scI, cp4);
-            }
-            DataCopyPad(outProbGm[row_id], scF[8], cp4);
-            SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
-            WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            StoreRowOutput(row_id, scalarBuf, outTokGm, outProbGm, out_int64, tok, prob);
         }
     }
 
     __aicore__ inline void Process() {
         uint32_t core_id = GetBlockIdx();
         uint32_t num_cores = GetBlockNum();
-        uint32_t total_tasks = batch_size * splits;
+        uint64_t total_tasks = static_cast<uint64_t>(batch_size) * static_cast<uint64_t>(splits);
 
         LocalTensor<int32_t> iota = iotaBuf.Get<int32_t>();
         CreateVecIndex(iota, static_cast<int32_t>(0), BLOCK_SIZE);
         PipeBarrier<PIPE_V>();
 
-        for (uint32_t task = core_id; task < total_tasks; task += num_cores) {
-            uint32_t row_id = task / splits;
-            uint32_t split_id = task % splits;
+        for (uint64_t task = static_cast<uint64_t>(core_id); task < total_tasks;
+             task += static_cast<uint64_t>(num_cores)) {
+            uint32_t row_id = static_cast<uint32_t>(task / static_cast<uint64_t>(splits));
+            uint32_t split_id = static_cast<uint32_t>(task % static_cast<uint64_t>(splits));
             ProcessTask(row_id, split_id, iota);
         }
     }
@@ -822,6 +1004,7 @@ private:
     GlobalTensor<uint32_t> seedsU32Gm, posU32Gm;
 
     uint32_t batch_size = 0, vocab_size = 0, k = 0, splits = 1, filtered_cap = 1024;
+    uint64_t seed_count = 0, temperature_count = 0, top_p_count = 0, top_k_count = 0;
     uint32_t rng_draw_index = 0, rng_stream_id = 0;
     bool is_stage1_to_ws = false, use_internal_rng = false, has_mapping = false;
     bool index_params_by_mapping = false, is_drafting = false, has_per_row_topk = false, out_int64 = false;
@@ -840,11 +1023,17 @@ public:
                                 GM_ADDR seeds_gm, GM_ADDR pos_gm, GM_ADDR map_gm, GM_ADDR topk_gm,
                                 GM_ADDR out_tok_gm, GM_ADDR out_prob_gm,
                                 uint32_t batch_size, uint32_t splits, uint32_t top_k,
+                                uint64_t seed_count, uint64_t temperature_count,
+                                uint64_t top_p_count, uint64_t top_k_count,
                                 uint32_t rng_draw_index, uint32_t rng_stream_id, uint32_t rng_flags) {
         this->batch_size = batch_size;
         this->splits = splits;
         this->total_cands = splits * top_k;
         this->k = top_k;
+        this->seed_count = seed_count;
+        this->temperature_count = temperature_count;
+        this->top_p_count = top_p_count;
+        this->top_k_count = top_k_count;
         this->rng_draw_index = rng_draw_index;
         this->rng_stream_id = rng_stream_id;
         this->use_internal_rng = ((rng_flags & 1u) != 0u);
@@ -893,34 +1082,46 @@ public:
         LocalTensor<uint32_t> tmpIdx = tmpIdxBuf.Get<uint32_t>();
         LocalTensor<float> work = workBuf.Get<float>();
         LocalTensor<uint8_t> maskU8 = maskBuf.Get<uint8_t>();
-        uint32_t row_k = LoadRowTopK(
+        uint32_t row_k = k;
+        bool row_valid = LoadRowTopK(
             row_id, scalarBuf, topkGm, mapGm, k,
-            has_per_row_topk, has_mapping, index_params_by_mapping);
-        uint32_t base = row_id * total_cands;
+            seed_count, temperature_count, top_p_count, top_k_count,
+            use_internal_rng, has_per_row_topk, has_mapping, index_params_by_mapping, row_k);
+        if (!row_valid) {
+            StoreRowOutput(row_id, scalarBuf, outTokGm, outProbGm, out_int64, -1, 0.0f);
+            return;
+        }
+        uint64_t base = static_cast<uint64_t>(row_id) * static_cast<uint64_t>(total_cands);
         uint32_t candCnt = 0;
-        float threshold = NEG_INF_F;
+        float threshold = neg_inf_exact();
+        uint32_t threshold_idx = INVALID_TOKEN_ID;
         bool has_thr = false;
+        float pad_val = neg_inf_exact();
 
         if (!has_per_row_topk) {
             uint32_t offset = 0;
             while (offset < total_cands) {
                 uint32_t cnt = total_cands - offset;
                 if (cnt > MERGE_BLK) cnt = MERGE_BLK;
-                load_gm_to_ub(inVal, wsValGm, base + offset, cnt);
-                load_gm_to_ub(inIdx, wsIdxGm, base + offset, cnt);
+                load_gm_to_ub(inVal, wsValGm, base + static_cast<uint64_t>(offset), cnt);
+                load_gm_to_ub(inIdx, wsIdxGm, base + static_cast<uint64_t>(offset), cnt);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
                 uint32_t aligned_cand = align_up_u32(candCnt, 8);
                 if (aligned_cand + cnt > CAND_CAP) {
-                    CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, has_thr);
+                    CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                                      threshold, threshold_idx, has_thr);
                     has_thr = true;
                     aligned_cand = align_up_u32(candCnt, 8);
                 }
                 if (candCnt < aligned_cand) {
                     SetFlag<HardEvent::V_S>(EVENT_ID0);
                     WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                    for (uint32_t g = candCnt; g < aligned_cand; ++g) candVal.SetValue(g, NEG_INF_F);
+                    for (uint32_t g = candCnt; g < aligned_cand; ++g) {
+                        candVal.SetValue(g, pad_val);
+                        candIdx.SetValue(g, INVALID_TOKEN_ID);
+                    }
                     sync_s_to_v();
                     candCnt = aligned_cand;
                 }
@@ -935,21 +1136,26 @@ public:
             }
         } else {
             for (uint32_t s = 0; s < splits; ++s) {
-                load_gm_to_ub(inVal, wsValGm, base + s * k, row_k);
-                load_gm_to_ub(inIdx, wsIdxGm, base + s * k, row_k);
+                uint64_t split_off = base + static_cast<uint64_t>(s) * static_cast<uint64_t>(k);
+                load_gm_to_ub(inVal, wsValGm, split_off, row_k);
+                load_gm_to_ub(inIdx, wsIdxGm, split_off, row_k);
                 SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
                 uint32_t aligned_cand = align_up_u32(candCnt, 8);
                 if (aligned_cand + row_k > CAND_CAP) {
-                    CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, has_thr);
+                    CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                                      threshold, threshold_idx, has_thr);
                     has_thr = true;
                     aligned_cand = align_up_u32(candCnt, 8);
                 }
                 if (candCnt < aligned_cand) {
                     SetFlag<HardEvent::V_S>(EVENT_ID0);
                     WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                    for (uint32_t g = candCnt; g < aligned_cand; ++g) candVal.SetValue(g, NEG_INF_F);
+                    for (uint32_t g = candCnt; g < aligned_cand; ++g) {
+                        candVal.SetValue(g, pad_val);
+                        candIdx.SetValue(g, INVALID_TOKEN_ID);
+                    }
                     sync_s_to_v();
                     candCnt = aligned_cand;
                 }
@@ -963,37 +1169,25 @@ public:
             }
         }
         if (candCnt > row_k) {
-            CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k, threshold, has_thr);
+            CompactLinearFp32(candVal, candIdx, tmpVal, tmpIdx, maskU8, candCnt, row_k,
+                              threshold, threshold_idx, has_thr);
         }
-        LocalTensor<float> scF = scalarBuf.Get<float>();
-        LocalTensor<int32_t> scI = scalarBuf.Get<int32_t>();
         float t_val = 0.0f, p_val = 1.0f, u_val = 0.0f;
-        LoadRowSamplingParams(
+        bool params_valid = LoadRowSamplingParams(
             row_id, scalarBuf, tempGm, toppGm, randGm, seedsU32Gm, posU32Gm, mapGm,
+            seed_count, temperature_count, top_p_count,
             use_internal_rng, has_mapping, index_params_by_mapping,
             rng_draw_index, rng_stream_id, is_drafting,
             t_val, p_val, u_val);
+        if (!params_valid) {
+            StoreRowOutput(row_id, scalarBuf, outTokGm, outProbGm, out_int64, -1, 0.0f);
+            return;
+        }
 
         int32_t tok = 0;
         float prob = 1.0f;
         SampleFromTopKInUB(candVal, candIdx, tmpVal, tmpIdx, work, row_k, t_val, p_val, u_val, tok, prob);
-        scI.SetValue(0, tok);
-        if (out_int64) {
-            scI.SetValue(1, tok < 0 ? -1 : 0);
-        }
-        scF.SetValue(8, prob);
-        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopyExtParams cp4{1, 4, 0, 0, 0};
-        if (out_int64) {
-            DataCopyExtParams cp8{1, 8, 0, 0, 0};
-            DataCopyPad(outTokGm[row_id * 2u], scI, cp8);
-        } else {
-            DataCopyPad(outTokGm[row_id], scI, cp4);
-        }
-        DataCopyPad(outProbGm[row_id], scF[8], cp4);
-        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
-        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+        StoreRowOutput(row_id, scalarBuf, outTokGm, outProbGm, out_int64, tok, prob);
     }
 
     __aicore__ inline void Process() {
@@ -1016,6 +1210,7 @@ private:
     GlobalTensor<int32_t> outTokGm, mapGm, topkGm;
 
     uint32_t batch_size = 0, splits = 1, total_cands = 0, k = 0;
+    uint64_t seed_count = 0, temperature_count = 0, top_p_count = 0, top_k_count = 0;
     uint32_t rng_draw_index = 0, rng_stream_id = 0;
     bool use_internal_rng = false, has_mapping = false;
     bool index_params_by_mapping = false, is_drafting = false, has_per_row_topk = false, out_int64 = false;
@@ -1031,10 +1226,12 @@ __global__ __aicore__ void ds_sample_fp32_kernel(
     GM_ADDR out_tok, GM_ADDR out_prob, GM_ADDR ws_val, GM_ADDR ws_idx,
     uint32_t batch_size, uint32_t vocab_size, uint32_t top_k,
     uint32_t splits, uint32_t filtered_cap, uint32_t is_ws,
+    uint64_t seed_count, uint64_t temperature_count, uint64_t top_p_count, uint64_t top_k_count,
     uint32_t rng_draw_index, uint32_t rng_stream_id, uint32_t rng_flags) {
     ds_topk::sample::DsSampleKernel<false> op;
     op.Init(logits, temp, topp, rand, seeds, pos, mapping, topk, out_tok, out_prob, ws_val, ws_idx,
             batch_size, vocab_size, top_k, splits, filtered_cap, is_ws,
+            seed_count, temperature_count, top_p_count, top_k_count,
             rng_draw_index, rng_stream_id, rng_flags);
     op.Process();
 }
@@ -1045,10 +1242,12 @@ __global__ __aicore__ void ds_sample_bf16_kernel(
     GM_ADDR out_tok, GM_ADDR out_prob, GM_ADDR ws_val, GM_ADDR ws_idx,
     uint32_t batch_size, uint32_t vocab_size, uint32_t top_k,
     uint32_t splits, uint32_t filtered_cap, uint32_t is_ws,
+    uint64_t seed_count, uint64_t temperature_count, uint64_t top_p_count, uint64_t top_k_count,
     uint32_t rng_draw_index, uint32_t rng_stream_id, uint32_t rng_flags) {
     ds_topk::sample::DsSampleKernel<true> op;
     op.Init(logits, temp, topp, rand, seeds, pos, mapping, topk, out_tok, out_prob, ws_val, ws_idx,
             batch_size, vocab_size, top_k, splits, filtered_cap, is_ws,
+            seed_count, temperature_count, top_p_count, top_k_count,
             rng_draw_index, rng_stream_id, rng_flags);
     op.Process();
 }
@@ -1058,18 +1257,22 @@ __global__ __aicore__ void ds_sample_merge_kernel(
     GM_ADDR seeds, GM_ADDR pos, GM_ADDR mapping, GM_ADDR topk,
     GM_ADDR out_tok, GM_ADDR out_prob,
     uint32_t batch_size, uint32_t splits, uint32_t top_k,
+    uint64_t seed_count, uint64_t temperature_count, uint64_t top_p_count, uint64_t top_k_count,
     uint32_t rng_draw_index, uint32_t rng_stream_id, uint32_t rng_flags) {
     ds_topk::sample::DsSampleMergeKernel op;
     op.Init(ws_val, ws_idx, temp, topp, rand, seeds, pos, mapping, topk, out_tok, out_prob,
-            batch_size, splits, top_k, rng_draw_index, rng_stream_id, rng_flags);
+            batch_size, splits, top_k,
+            seed_count, temperature_count, top_p_count, top_k_count,
+            rng_draw_index, rng_stream_id, rng_flags);
     op.Process();
 }
 
 namespace ds_topk {
 
 void launch_ds_sample(const SampleLaunchParams& p) {
-    uint32_t total_tasks = p.batch_size * p.splits;
-    uint32_t block_dim = (total_tasks < sample::NUM_AIV) ? total_tasks : sample::NUM_AIV;
+    uint64_t total_tasks = static_cast<uint64_t>(p.batch_size) * static_cast<uint64_t>(p.splits);
+    uint32_t block_dim =
+        (total_tasks < static_cast<uint64_t>(sample::NUM_AIV)) ? static_cast<uint32_t>(total_tasks) : sample::NUM_AIV;
     GM_ADDR in_ptr   = (GM_ADDR)(const_cast<void*>(p.logits));
     GM_ADDR t_ptr    = (GM_ADDR)(const_cast<float*>(p.temperatures));
     GM_ADDR p_ptr    = (GM_ADDR)(const_cast<float*>(p.top_p));
@@ -1097,12 +1300,14 @@ void launch_ds_sample(const SampleLaunchParams& p) {
                 in_ptr, t_ptr, p_ptr, u_ptr, s_ptr, pos_ptr, map_ptr, topk_ptr,
                 ot_ptr, op_ptr, nullptr, nullptr,
                 p.batch_size, p.vocab_size, p.top_k, 1, p.filtered_cap, 0u,
+                p.seed_count, p.temperature_count, p.top_p_count, p.top_k_count,
                 p.rng_draw_index, p.rng_stream_id, rng_flags);
         } else {
             ds_sample_fp32_kernel<<<block_dim, nullptr, p.stream>>>(
                 in_ptr, t_ptr, p_ptr, u_ptr, s_ptr, pos_ptr, map_ptr, topk_ptr,
                 ot_ptr, op_ptr, nullptr, nullptr,
                 p.batch_size, p.vocab_size, p.top_k, 1, p.filtered_cap, 0u,
+                p.seed_count, p.temperature_count, p.top_p_count, p.top_k_count,
                 p.rng_draw_index, p.rng_stream_id, rng_flags);
         }
     } else {
@@ -1112,17 +1317,20 @@ void launch_ds_sample(const SampleLaunchParams& p) {
                 in_ptr, t_ptr, p_ptr, u_ptr, s_ptr, pos_ptr, map_ptr, topk_ptr,
                 ot_ptr, op_ptr, wv_ptr, wi_ptr,
                 p.batch_size, p.vocab_size, p.top_k, p.splits, p.filtered_cap, 1u,
+                p.seed_count, p.temperature_count, p.top_p_count, p.top_k_count,
                 p.rng_draw_index, p.rng_stream_id, rng_flags);
         } else {
             ds_sample_fp32_kernel<<<block_dim, nullptr, p.stream>>>(
                 in_ptr, t_ptr, p_ptr, u_ptr, s_ptr, pos_ptr, map_ptr, topk_ptr,
                 ot_ptr, op_ptr, wv_ptr, wi_ptr,
                 p.batch_size, p.vocab_size, p.top_k, p.splits, p.filtered_cap, 1u,
+                p.seed_count, p.temperature_count, p.top_p_count, p.top_k_count,
                 p.rng_draw_index, p.rng_stream_id, rng_flags);
         }
         ds_sample_merge_kernel<<<merge_dim, nullptr, p.stream>>>(
             wv_ptr, wi_ptr, t_ptr, p_ptr, u_ptr, s_ptr, pos_ptr, map_ptr, topk_ptr,
             ot_ptr, op_ptr, p.batch_size, p.splits, p.top_k,
+            p.seed_count, p.temperature_count, p.top_p_count, p.top_k_count,
             p.rng_draw_index, p.rng_stream_id, rng_flags);
     }
 }
@@ -1152,6 +1360,10 @@ void ds_sample_impl(
     uint32_t top_k,
     uint32_t splits,
     uint32_t filtered_cap,
+    uint64_t seed_count,
+    uint64_t temperature_count,
+    uint64_t top_p_count,
+    uint64_t top_k_count,
     uint32_t rng_draw_index,
     uint32_t rng_stream_id,
     bool is_drafting,
@@ -1176,6 +1388,10 @@ void ds_sample_impl(
     params.top_k = top_k;
     params.splits = splits;
     params.filtered_cap = filtered_cap;
+    params.seed_count = seed_count;
+    params.temperature_count = temperature_count;
+    params.top_p_count = top_p_count;
+    params.top_k_count = top_k_count;
     params.rng_draw_index = rng_draw_index;
     params.rng_stream_id = rng_stream_id;
     params.is_drafting = is_drafting;

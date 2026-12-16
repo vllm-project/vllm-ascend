@@ -772,8 +772,8 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
                 "logits must be float32 or bfloat16");
     TORCH_CHECK(logits.size(0) > 0 && logits.size(1) > 0, "logits must have non-empty batch and vocabulary dimensions");
     TORCH_CHECK(logits.size(0) <= std::numeric_limits<uint32_t>::max() &&
-                    logits.size(1) <= std::numeric_limits<uint32_t>::max(),
-                "logits dimensions exceed the DS-Sample kernel's uint32 range");
+                    logits.size(1) <= std::numeric_limits<int32_t>::max(),
+                "logits dimensions exceed the DS-Sample kernel's supported range");
     TORCH_CHECK(top_k >= 1 && top_k <= 512 && top_k <= logits.size(1),
                 "top_k must be in [1, min(512, vocab_size)]");
     TORCH_CHECK(filtered_cap >= 1 && filtered_cap <= 4096, "filtered_cap must be in [1, 4096]");
@@ -808,16 +808,15 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
     TORCH_CHECK(use_internal_rng || has_uniform, "provide either (seeds, positions) or uniform for stochastic rows");
     TORCH_CHECK(!index_params_by_mapping || has_mapping,
                 "index_params_by_mapping=True requires expanded_idx_mapping");
-
     const auto batch_or_request_count_ok = [batch_size_i64, index_params_by_mapping](const at::Tensor& tensor) {
         // Request-indexed arrays can be shorter than the expanded token batch;
-        // the caller guarantees every non-negative mapping entry is in range.
+        // device kernels validate each mapped request index against explicit lengths.
         return index_params_by_mapping ? tensor.numel() >= 1 : tensor.numel() == batch_size_i64;
     };
     TORCH_CHECK(batch_or_request_count_ok(temperatures),
-                "temperatures must have B entries, or at least B request entries when indexed by mapping");
+                "temperatures must have B entries, or at least 1 request entry when indexed by mapping");
     TORCH_CHECK(batch_or_request_count_ok(top_p),
-                "top_p must have B entries, or at least B request entries when indexed by mapping");
+                "top_p must have B entries, or at least 1 request entry when indexed by mapping");
 
     const int32_t* mapping_ptr = nullptr;
     if (has_mapping) {
@@ -890,6 +889,11 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
     const AscendType dtype = logits.scalar_type() == at::kBFloat16 ? AscendType::BF16 : AscendType::FP32;
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 
+    const uint64_t seed_count = use_internal_rng ? static_cast<uint64_t>(seeds->numel()) : 0ULL;
+    const uint64_t temperature_count = static_cast<uint64_t>(temperatures.numel());
+    const uint64_t top_p_count = static_cast<uint64_t>(top_p.numel());
+    const uint64_t top_k_count = has_per_row_topk ? static_cast<uint64_t>(top_k_per_row->numel()) : 0ULL;
+
     at_npu::native::OpCommand cmd;
     cmd.Name("ds_sample");
     cmd.SetCustomHandler([=]() -> int {
@@ -897,6 +901,7 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
             dtype, stream, logits_ptr, temperatures_ptr, top_p_ptr, uniform_ptr, seeds_ptr, positions_ptr,
             mapping_ptr, topk_ptr, out_token_ids_ptr, out_probs_ptr, ws_values_ptr, ws_indices_ptr,
             batch_size, vocab_size, kernel_top_k, splits, static_cast<uint32_t>(filtered_cap),
+            seed_count, temperature_count, top_p_count, top_k_count,
             static_cast<uint32_t>(rng_draw_index), static_cast<uint32_t>(rng_stream_id), is_drafting,
             use_internal_rng, index_params_by_mapping, out_int64);
         return 0;

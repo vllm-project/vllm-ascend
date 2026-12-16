@@ -487,3 +487,209 @@ def test_ds_sample_distribution_tv_against_fp64_reference(dtype):
     empirical = counts.double() / (batch * rounds)
     tv = float(0.5 * (empirical - reference).abs().sum().item())
     assert tv < 0.025, f"Distribution TV too high for {dtype}: {tv:.5f}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("splits", [1, 2])
+def test_ds_sample_deterministic_tie_breaking_k1_across_pages_and_splits(dtype, splits):
+    device = torch.device("npu:0")
+    vocab = 32768
+    logits = torch.full((1, vocab), -5.0, dtype=dtype, device=device)
+    logits[0, 4096] = 10.0
+    logits[0, 28672] = 10.0
+    temperatures = torch.tensor([1.0], dtype=torch.float32, device=device)
+    top_p = torch.tensor([1.0], dtype=torch.float32, device=device)
+    uniform = torch.tensor([0.5], dtype=torch.float32, device=device)
+
+    sampled, probs = _ds_sample(logits, 1, temperatures, top_p, uniform=uniform, splits=splits)
+    torch.npu.synchronize()
+    ref_tokens, ref_probs = _categorical_reference(logits, temperatures, top_p, uniform, top_k=1)
+
+    assert int(sampled.item()) == 4096
+    assert int(ref_tokens.item()) == 4096
+    torch.testing.assert_close(probs.cpu(), ref_probs, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("splits", [1, 2, 8])
+def test_ds_sample_deterministic_tie_breaking_matrix(dtype, splits):
+    device = torch.device("npu:0")
+    vocab = 32768
+    # Row 0: same-page cutoff ties (page 0)
+    # Row 1: cross-page cutoff ties (pages 0, 1, 5, 7)
+    # Row 2: cross-split cutoff ties (spread across 8 splits)
+    # Row 3: many equal max ties (16 tied max tokens) with K > 1
+    logits = torch.full((4, vocab), -4.0, dtype=dtype, device=device)
+
+    # Row 0: 2 strictly larger + 6 tied at cutoff 5.0 within page 0 (K=4 -> keeps smallest 2 tied IDs: 11, 23)
+    logits[0, 100] = 9.0
+    logits[0, 200] = 8.0
+    for idx in (11, 23, 300, 900, 2048, 4095):
+        logits[0, idx] = 5.0
+
+    # Row 1: 1 strictly larger + 6 tied at cutoff 6.0 across pages (K=4 -> keeps smallest 3 tied IDs: 17, 4096, 8193)
+    logits[1, 30000] = 9.5
+    for idx in (17, 4096, 8193, 20480, 28672, 32700):
+        logits[1, idx] = 6.0
+
+    # Row 2: 2 strictly larger + 8 tied across all 8 splits (K=5 -> keeps smallest 3 tied IDs: 10, 4100, 8200)
+    logits[2, 500] = 11.0
+    logits[2, 17000] = 10.0
+    for s in range(8):
+        logits[2, s * 4096 + 10 + s * 4] = 7.0
+
+    # Row 3: 16 tied max tokens across pages/splits (greedy temp=0 and K=6)
+    for idx in (5, 77, 4096, 4097, 8192, 12288, 16384, 20480, 24576, 28672, 30000, 32767):
+        logits[3, idx] = 8.5
+
+    top_k = 5
+    temperatures = torch.tensor([1.0, 1.0, 1.0, 0.0], dtype=torch.float32, device=device)
+    top_p = torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32, device=device)
+
+    # Sweep uniforms across all K probability intervals to verify every kept candidate matches stable reference
+    for u_val in (0.01, 0.25, 0.55, 0.85, 0.99):
+        uniform = torch.full((4,), u_val, dtype=torch.float32, device=device)
+        sampled, probs = _ds_sample(logits, top_k, temperatures, top_p, uniform=uniform, splits=splits)
+        torch.npu.synchronize()
+        # Check stochastic rows 0..2 against FP64 stable reference
+        ref_tokens, ref_probs = _categorical_reference(
+            logits[:3], temperatures[:3], top_p[:3], uniform[:3], top_k=top_k
+        )
+        assert torch.equal(sampled[:3].cpu(), ref_tokens), (
+            f"Mismatch for dtype={dtype}, splits={splits}, u={u_val}: "
+            f"got {sampled[:3].cpu().tolist()} vs ref {ref_tokens.tolist()}"
+        )
+        torch.testing.assert_close(probs[:3].cpu(), ref_probs, rtol=1e-3, atol=1e-3)
+        # Check greedy tie row 3 always picks smallest tied max token ID (5)
+        assert int(sampled[3].item()) == 5
+        assert float(probs[3].item()) == pytest.approx(1.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("splits", [1, 2])
+@pytest.mark.parametrize("out_int64", [True, False])
+def test_ds_sample_mapping_bounds_checks(splits, out_int64):
+    device = torch.device("npu:0")
+    vocab = 1024
+    expected_dtype = torch.int64 if out_int64 else torch.int32
+    torch.manual_seed(20261220)
+
+    # 1. mapping=[0, 1], seeds length 1 (index_params_by_mapping=False; seeds still indexed by req_idx)
+    logits2 = torch.randn((2, vocab), dtype=torch.float32, device=device)
+    temps2 = torch.tensor([0.8, 0.8], dtype=torch.float32, device=device)
+    topp2 = torch.tensor([0.9, 0.9], dtype=torch.float32, device=device)
+    seeds1 = torch.tensor([1234], dtype=torch.int64, device=device)
+    pos2 = torch.tensor([3, 4], dtype=torch.int64, device=device)
+    map01 = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+    tok, prob = _ds_sample(
+        logits2, 16, temps2, topp2,
+        seeds=seeds1, positions=pos2, expanded_idx_mapping=map01,
+        index_params_by_mapping=False, splits=splits, out_int64=out_int64,
+    )
+    torch.npu.synchronize()
+    assert tok.dtype == expected_dtype
+    u0 = torch.tensor([_philox4x32_10_uniform_ref(1234, 3)], dtype=torch.float32)
+    ref0, refp0 = _categorical_reference(logits2[:1], temps2[:1], topp2[:1], u0, top_k=16)
+    assert int(tok[0].item()) == int(ref0[0].item())
+    torch.testing.assert_close(prob[:1].cpu(), refp0, rtol=1e-4, atol=1e-4)
+    assert int(tok[1].item()) == -1
+    assert float(prob[1].item()) == 0.0
+
+    # 2. mapping=[0, 1], top_k_per_row length 1, index_params_by_mapping=True
+    temps_req2 = torch.tensor([0.8, 0.9], dtype=torch.float32, device=device)
+    topp_req2 = torch.tensor([0.9, 0.95], dtype=torch.float32, device=device)
+    seeds_req2 = torch.tensor([1234, 5678], dtype=torch.int64, device=device)
+    topk1 = torch.tensor([8], dtype=torch.int32, device=device)
+    tok, prob = _ds_sample(
+        logits2, 16, temps_req2, topp_req2,
+        seeds=seeds_req2, positions=pos2, expanded_idx_mapping=map01,
+        index_params_by_mapping=True, top_k_per_row=topk1, splits=splits, out_int64=out_int64,
+    )
+    torch.npu.synchronize()
+    ref0_k8, refp0_k8 = _categorical_reference(logits2[:1], temps_req2[:1], topp_req2[:1], u0, top_k=8)
+    assert int(tok[0].item()) == int(ref0_k8[0].item())
+    torch.testing.assert_close(prob[:1].cpu(), refp0_k8, rtol=1e-4, atol=1e-4)
+    assert int(tok[1].item()) == -1
+    assert float(prob[1].item()) == 0.0
+
+    # 3. temperatures length insufficient (len=1), index_params_by_mapping=True
+    temps1 = torch.tensor([0.8], dtype=torch.float32, device=device)
+    tok, prob = _ds_sample(
+        logits2, 16, temps1, topp_req2,
+        seeds=seeds_req2, positions=pos2, expanded_idx_mapping=map01,
+        index_params_by_mapping=True, splits=splits, out_int64=out_int64,
+    )
+    torch.npu.synchronize()
+    assert int(tok[0].item()) == int(ref0[0].item())
+    assert int(tok[1].item()) == -1
+    assert float(prob[1].item()) == 0.0
+
+    # 4. top_p length insufficient (len=1), index_params_by_mapping=True
+    topp1 = torch.tensor([0.9], dtype=torch.float32, device=device)
+    tok, prob = _ds_sample(
+        logits2, 16, temps_req2, topp1,
+        seeds=seeds_req2, positions=pos2, expanded_idx_mapping=map01,
+        index_params_by_mapping=True, splits=splits, out_int64=out_int64,
+    )
+    torch.npu.synchronize()
+    assert int(tok[0].item()) == int(ref0[0].item())
+    assert int(tok[1].item()) == -1
+    assert float(prob[1].item()) == 0.0
+
+    # 5. Maximum valid request ID + negative -1 padding + out-of-bounds positive ID
+    logits3 = torch.randn((3, vocab), dtype=torch.float32, device=device)
+    temps_req3 = torch.tensor([0.7, 0.8, 0.9], dtype=torch.float32, device=device)
+    topp_req3 = torch.tensor([0.85, 0.9, 0.95], dtype=torch.float32, device=device)
+    seeds_req3 = torch.tensor([11, 22, 33], dtype=torch.int64, device=device)
+    topk_req3 = torch.tensor([4, 8, 12], dtype=torch.int32, device=device)
+    pos3 = torch.tensor([5, 6, 7], dtype=torch.int64, device=device)
+    map_mixed = torch.tensor([-1, 2, 3], dtype=torch.int32, device=device)
+
+    tok, prob = _ds_sample(
+        logits3, 16, temps_req3, topp_req3,
+        seeds=seeds_req3, positions=pos3, expanded_idx_mapping=map_mixed,
+        index_params_by_mapping=True, top_k_per_row=topk_req3, splits=splits, out_int64=out_int64,
+    )
+    torch.npu.synchronize()
+    assert tok.dtype == expected_dtype
+    # Row 0: -1 padding preserves greedy argmax semantics
+    assert int(tok[0].item()) == int(torch.argmax(logits3[0]).item())
+    assert float(prob[0].item()) == pytest.approx(1.0, abs=1e-6)
+    # Row 1: req_idx == 2 (max valid index for len=3)
+    u2 = torch.tensor([_philox4x32_10_uniform_ref(33, 6)], dtype=torch.float32)
+    ref2, refp2 = _categorical_reference(logits3[1:2], temps_req3[2:3], topp_req3[2:3], u2, top_k=12)
+    assert int(tok[1].item()) == int(ref2[0].item())
+    torch.testing.assert_close(prob[1:2].cpu(), refp2, rtol=1e-4, atol=1e-4)
+    # Row 2: req_idx == 3 (out-of-bounds for len=3) -> invalid row output (-1, 0.0)
+    assert int(tok[2].item()) == -1
+    assert float(prob[2].item()) == 0.0
+
+
+def test_ds_sample_64bit_gm_offsets_over_uint32():
+    device = torch.device("npu:0")
+    free_bytes, _ = torch.npu.mem_get_info(device)
+    # B=32769, V=131072, bf16 => B*V = 4,295,098,368 > 2^32 (~8.0 GiB logits tensor).
+    # Require >= 14 GiB free HBM to avoid OOM on smaller-memory devices.
+    if free_bytes < 14 * (1024 ** 3):
+        pytest.skip(f"Insufficient free NPU memory for >2^32-element stress test: {free_bytes / (1024 ** 3):.1f} GiB")
+
+    batch = 32769
+    vocab = 131072
+    assert batch * vocab > (1 << 32)
+    logits = torch.full((batch, vocab), -4.0, dtype=torch.bfloat16, device=device)
+    logits[0, 17] = 10.0
+    logits[32767, 100001] = 10.0
+    logits[32768, 131000] = 10.0
+    temperatures = torch.zeros((batch,), dtype=torch.float32, device=device)
+    top_p = torch.ones((batch,), dtype=torch.float32, device=device)
+    uniform = torch.zeros((batch,), dtype=torch.float32, device=device)
+
+    sampled, probs = _ds_sample(logits, 1, temperatures, top_p, uniform=uniform, splits=1)
+    torch.npu.synchronize()
+
+    assert int(sampled[0].item()) == 17
+    assert int(sampled[32767].item()) == 100001
+    assert int(sampled[32768].item()) == 131000
+    assert float(probs[32768].item()) == pytest.approx(1.0, abs=1e-6)
+    del logits
+    torch.npu.empty_cache()
