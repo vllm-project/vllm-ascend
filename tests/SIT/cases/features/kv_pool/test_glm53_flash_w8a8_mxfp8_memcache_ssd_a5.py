@@ -143,7 +143,6 @@ def _memcache_ssd_leg(use_pool: bool, case_name: str):
             # Hybrid align state needs local caching in both legs. The pool
             # leg resets local cache before hit rounds and timed perf waves.
             "enable_prefix_caching": True,
-            "mamba_cache_mode": "align",
             "use_replayssm": False,
             "disable_log_stats": False,
             "enforce_eager": False,

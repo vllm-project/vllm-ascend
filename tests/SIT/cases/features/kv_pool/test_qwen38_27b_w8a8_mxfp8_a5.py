@@ -96,7 +96,6 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
             "max_num_seqs": CONCURRENCY,
             "max_num_batched_tokens": 4096,
             "enable_prefix_caching": True,
-            "mamba_cache_mode": "align",
             "disable_hybrid_kv_cache_manager": False,
             "disable_log_stats": False,
             "enable_chunked_prefill": True,
