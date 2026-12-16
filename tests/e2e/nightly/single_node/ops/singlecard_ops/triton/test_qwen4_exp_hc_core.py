@@ -10,6 +10,7 @@ import torch_npu  # noqa: F401
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 
 import vllm_ascend.models.qwen4_exp.model  # noqa: F401
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -24,8 +25,6 @@ HIDDEN_SIZE = 2560
 HYPER_HIDDEN_SIZE = HC_COUNT * HIDDEN_SIZE
 LOWRANK_SIZE = 320
 DTYPE = torch.bfloat16
-ATOL = 3e-2
-RTOL = 3e-2
 
 
 def test_qwen4_exp_hc_model_binding_and_custom_op_registration() -> None:
@@ -94,12 +93,12 @@ def assert_close(name: str, actual: torch.Tensor, expected: torch.Tensor) -> Non
     max_abs = difference.max().item() if difference.numel() else 0.0
     denominator = expected_cpu.abs().clamp_min(1e-6)
     max_rel = (difference / denominator).max().item() if difference.numel() else 0.0
-    torch.testing.assert_close(actual_cpu, expected_cpu, atol=ATOL, rtol=RTOL)
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         raise AssertionError(
             f"{name}: metadata mismatch actual={actual.shape}/{actual.dtype}, "
             f"expected={expected.shape}/{expected.dtype}"
         )
+    assert_dcp_close(actual, expected)
     print(f"PASS {name:<42} shape={tuple(actual.shape)!s:<16} max_abs={max_abs:.6g} max_rel={max_rel:.6g}")
 
 

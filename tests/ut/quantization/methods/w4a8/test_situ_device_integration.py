@@ -145,6 +145,7 @@ def test_w4a8_gmm1_act_quant_dispatch(as_list, group_type, case, k, n):
     projected = torch.linspace(-5, 5, 4 * n, dtype=torch.bfloat16).reshape(4, n)
     projected[-1].fill_(torch.nan)
     with (
+        patch(f"{METHOD_MODULE}.enable_fusion_gmmswigluquant", return_value=True) as fusion_enabled,
         patch("vllm_ascend.ops.fused_moe.moe_mlp.maybe_record_event") as event,
         patch.object(method, "apply_gmm2") as gmm2,
         patch(f"{METHOD_MODULE}.get_current_hardware_profile", return_value=get_hardware_profile(device)),
@@ -161,11 +162,13 @@ def test_w4a8_gmm1_act_quant_dispatch(as_list, group_type, case, k, n):
     gmm2.assert_called_once_with(inputs, *expected)
     dispose.assert_called_once_with(x)
     if case == "silu":
+        fusion_enabled.assert_called_once_with()
         swiglu.assert_called_once()
         fused.assert_not_called()
         gmm.assert_not_called()
         act_quant.assert_not_called()
         return
+    fusion_enabled.assert_not_called()
     swiglu.assert_not_called()
     if case in ("a3", "no_assist"):
         fused.assert_called_once()

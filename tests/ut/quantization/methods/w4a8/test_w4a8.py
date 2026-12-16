@@ -7,6 +7,7 @@ import torch
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEActivation
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
@@ -33,6 +34,14 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         )
         get_current_vllm_config.return_value = mock_vllm_config
         self.quant_method = AscendW4A8DynamicFusedMoEMethod()
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.enable_fusion_gmmswigluquant", return_value=True)
+    def test_silu_fused_activation_honors_enabled_config(self, mock_enable_fusion):
+        self.assertTrue(self.quant_method.supports_fused_activation(MoEActivation.SILU))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.enable_fusion_gmmswigluquant", return_value=False)
+    def test_silu_fused_activation_honors_disabled_config(self, mock_enable_fusion):
+        self.assertFalse(self.quant_method.supports_fused_activation(MoEActivation.SILU))
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")

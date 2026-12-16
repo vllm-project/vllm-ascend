@@ -8,10 +8,16 @@ import torch.nn.functional as F
 import torch_npu  # noqa: F401
 from torch import nn
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 
 pytest.importorskip("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
+
+
+def _assert_accuracy(actual, expected):
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert_dcp_close(actual, expected)
 
 
 def make_hc(use_combine, hc_per_branch_norm=True):
@@ -25,6 +31,7 @@ def make_hc(use_combine, hc_per_branch_norm=True):
     module.use_combine = use_combine
     module._textgr_enabled = hc_per_branch_norm
     module._textgr_gamma = None
+    module._textgr_nz_down = module._textgr_nz_up = None
     module.hc_norm = nn.Linear(10240, 1, bias=False, dtype=torch.bfloat16, device="npu")
     module.hc_norm.weight.data = torch.randn(10240, device="npu", dtype=torch.bfloat16) * 0.1
     down = nn.Linear(10240, 336 if use_combine else 320, bias=False, dtype=torch.bfloat16, device="npu")
@@ -64,9 +71,9 @@ def test_mix_and_pending_combine(tokens, use_combine):
     expected, expected_injection = reference_mix(module, x)
     residual, mixed, injection = module.mix(x)
     assert residual is x
-    torch.testing.assert_close(mixed, expected, atol=0.02, rtol=0.02)
+    _assert_accuracy(mixed, expected)
     if use_combine:
-        torch.testing.assert_close(injection, expected_injection, atol=0.02, rtol=0.02)
+        _assert_accuracy(injection, expected_injection)
     else:
         assert injection is None
 
@@ -76,7 +83,7 @@ def test_mix_and_pending_combine(tokens, use_combine):
     combined = combined.flatten(1).to(x.dtype)
     actual_residual, actual_mixed, _ = module.combine_and_mix(x, block, final_injection)
     torch.testing.assert_close(actual_residual, combined, atol=0, rtol=0)
-    torch.testing.assert_close(actual_mixed, reference_mix(module, combined)[0], atol=0.02, rtol=0.02)
+    _assert_accuracy(actual_mixed, reference_mix(module, combined)[0])
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 7])
