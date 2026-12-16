@@ -169,7 +169,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
         use_triton_indexer = self._should_use_triton_indexer(input_batch, cudagraph_mode, for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+        prefill_kv_lengths = None if full_graph else self._qsa_prefill_kv_lengths(input_batch)
+        with qsa_metadata_build_scope(
+            full_graph=full_graph,
+            use_triton_indexer=use_triton_indexer,
+            prefill_kv_lengths=prefill_kv_lengths,
+        ):
             metadata = super().prepare_attn(
                 input_batch,
                 cudagraph_mode,
@@ -183,6 +188,32 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             )
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
+
+    def _qsa_prefill_kv_lengths(self, batch: Any) -> tuple[tuple[int, int] | None, ...] | None:
+        if batch is None or getattr(batch, "is_dummy", False) or not batch.has_prefill:
+            return None
+
+        config = self.vllm_config
+        parallel = config.parallel_config
+        if (
+            config.scheduler_config.async_scheduling is not False
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or config.kv_transfer_config is not None
+        ):
+            return None
+
+        lengths = []
+        drafts = batch.num_draft_tokens_per_req
+        for i in range(batch.num_reqs):
+            q_len = int(batch.num_scheduled_tokens[i])
+            kv_len = int(batch.num_computed_prefill_tokens_np[i]) + q_len
+            # Prompt-only rows have no speculative tokens to roll back.
+            if batch.is_prefilling_np[i] and (drafts is None or drafts[i] == 0) and kv_len <= batch.prefill_len_np[i]:
+                lengths.append((q_len, kv_len))
+            else:
+                lengths.append(None)
+        return tuple(lengths)
 
     def _uses_global_mamba_pcp(self) -> bool:
         return True
