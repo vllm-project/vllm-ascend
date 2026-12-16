@@ -47,7 +47,7 @@ config:
     port_start: 7100
     dp_rpc_port: 12321
     dp_size: 16
-    dp_size_local: 16
+    dp_size_local: 8
     dp_rank_start: 0
     tp_size: 2
     dp_address: "${NODE_2_IP}"
@@ -56,8 +56,8 @@ config:
     port_start: 7100
     dp_rpc_port: 12321
     dp_size: 16
-    dp_size_local: 16
-    dp_rank_start: 16
+    dp_size_local: 8
+    dp_rank_start: 8
     tp_size: 2
     dp_address: "${NODE_2_IP}"
 
