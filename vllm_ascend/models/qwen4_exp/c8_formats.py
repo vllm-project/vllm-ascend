@@ -29,7 +29,7 @@ import torch
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP4_VALUES_PER_BYTE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MX_GROUP_SIZE, MXFP4_VALUES_PER_BYTE
 
 from .qsa_quantization import modelslim_layer_recipe
 
@@ -98,6 +98,13 @@ class QSAMXSpec(FullAttentionSpec):
     # The layerwise allocator exposes one window and cannot address the separate scale banks.
     supports_layerwise_reuse = False
     values_per_byte: ClassVar[int] = 1
+
+
+def qsa_mx_slot_bytes(num_kv_heads: int, head_size: int, values_per_byte: int) -> int:
+    """Return packed payload + E8M0 scale bytes per token for one K or V slot."""
+    if head_size % MX_GROUP_SIZE:
+        raise ValueError(f"QSA MX head size must be a multiple of {MX_GROUP_SIZE}, got {head_size}")
+    return num_kv_heads * (head_size // values_per_byte + head_size // MX_GROUP_SIZE)
 
 
 @dataclass(frozen=True)

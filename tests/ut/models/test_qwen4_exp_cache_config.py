@@ -9,7 +9,7 @@ from vllm.config import CUDAGraphMode
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
-from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -465,6 +465,197 @@ def test_qsa_block_alignment_reuses_vllm_for_whole_gdn_page(monkeypatch, cache_m
     assert cache.mamba_page_size_padded == 896 * 1024
 
 
+@pytest.mark.parametrize(
+    ("cache_dtype", "probe_dtype", "kv_format", "expected_per_token"),
+    [
+        ("mxfp8", torch.float8_e4m3fn, "MXFP8_C8", 2 * 2 * (256 + 256 // 32)),
+        ("mxfp4", torch.uint8, "MXFP4_C4", 2 * 2 * (256 // 2 + 256 // 32)),
+    ],
+)
+def test_mx_one_token_probe_matches_layer_page_size(cache_dtype, probe_dtype, kv_format, expected_per_token):
+    from vllm.config.vllm import set_current_vllm_config
+
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend, AscendQwen4ExpQSAAttention
+
+    block_size = 896
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            cache_dtype=cache_dtype,
+            block_size=block_size,
+            kv_cache_dtype_skip_layers=[],
+        ),
+        quant_config=None,
+    )
+    probe_spec = AttentionSpec(
+        block_size=1,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=probe_dtype,
+    )
+    bf16_probe = AttentionSpec(
+        block_size=1,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=torch.bfloat16,
+    )
+    layer = SimpleNamespace(
+        qsa_kv_format=getattr(QSAKVCacheFormat, kv_format),
+        num_kv_heads=2,
+        head_dim=256,
+    )
+    real_spec = AscendQwen4ExpQSAAttention.get_kv_cache_spec(layer, vllm_config)
+    with set_current_vllm_config(vllm_config):
+        main_probe = AscendQSABackend.customize_spec(probe_spec)
+        delegated_probe = AscendQSAIndexerBackend.customize_spec(probe_spec)
+        skipped_probe = AscendQSABackend.customize_spec(bf16_probe)
+
+    assert main_probe.page_size_bytes == delegated_probe.page_size_bytes == expected_per_token
+    assert main_probe.page_size_bytes * block_size == real_spec.page_size_bytes
+    assert delegated_probe.page_size_bytes * block_size == real_spec.page_size_bytes
+    # Skipped/draft BF16 probes must retain BF16 sizing.
+    assert skipped_probe.page_size_bytes == 2 * 2 * 256 * 2
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "kv_format", "expected_block_size", "expected_per_token"),
+    [
+        ("mxfp8", "MXFP8_C8", 896, 2 * 2 * (256 + 256 // 32)),
+        ("mxfp4", "MXFP4_C4", 1536, 2 * 2 * (256 // 2 + 256 // 32)),
+    ],
+)
+@pytest.mark.parametrize(("layout_name", "layout"), [("LBNHC", KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC)])
+@pytest.mark.parametrize("include_skipped_bf16_target", [False, True])
+def test_mx_hybrid_block_alignment_and_grouping(
+    monkeypatch,
+    cache_dtype,
+    kv_format,
+    expected_block_size,
+    expected_per_token,
+    layout_name,
+    layout,
+    include_skipped_bf16_target,
+):
+    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend, AscendQwen4ExpQSAAttention
+
+    # 798 KiB GDN state (30 KiB conv + 768 KiB SSM) with MXFP8/MXFP4 (2 KV heads, head_size=256).
+    gdn_base = MambaSpec(block_size=128, shapes=((6, 2560), (12, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
+    model_class = SimpleNamespace(get_mamba_specs_from_config=lambda config: [gdn_base])
+    monkeypatch.setattr(ModelRegistry, "resolve_model_cls", lambda *args, **kwargs: (model_class, "test"))
+    cache = SimpleNamespace(
+        cache_dtype=cache_dtype,
+        block_size=128,
+        mamba_cache_mode="align",
+        enable_prefix_caching=True,
+        mamba_block_size=None,
+        user_specified_mamba_block_size=False,
+        mamba_page_size_padded=None,
+        kv_cache_dtype_skip_layers=[],
+        kv_cache_layout=layout_name,
+        get_resolved_kv_cache_layout=lambda: layout,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            use_mla=False,
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", indexer_compress_ratio=4),
+            architecture="Qwen4ExpForConditionalGeneration",
+            dtype=torch.bfloat16,
+            get_num_kv_heads=lambda cfg: 2,
+            get_head_size=lambda: 256,
+            get_mamba_chunk_size=lambda: 64,
+            supports_kv_cache_grouping=False,
+        ),
+        cache_config=cache,
+        speculative_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=8),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        quant_config=None,
+    )
+    monkeypatch.setattr(
+        NPUPlatform,
+        "_find_non_ssm_backends",
+        classmethod(lambda cls, cfg: [AscendQSAIndexerBackend, AscendQSABackend]),
+    )
+    NPUPlatform._align_hybrid_block_size(config, AscendQSAIndexerBackend)
+    assert cache.block_size == expected_block_size
+    assert cache.mamba_page_size_padded == expected_block_size * expected_per_token
+
+    layer = SimpleNamespace(qsa_kv_format=getattr(QSAKVCacheFormat, kv_format), num_kv_heads=2, head_dim=256)
+    main_spec = AscendQwen4ExpQSAAttention.get_kv_cache_spec(layer, config)
+    assert main_spec.page_size_bytes == cache.mamba_page_size_padded
+    compressed_spec = MLAAttentionSpec(
+        block_size=cache.block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    raw_spec = CircularBufferSpec(
+        block_size=8,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    specs = {
+        "model.layers.0.linear_attn": replace(
+            gdn_base,
+            block_size=cache.block_size,
+            page_size_padded=cache.mamba_page_size_padded,
+        ),
+        "model.layers.11.self_attn.attn": main_spec,
+        "model.layers.11.self_attn.indexer.compressed_key_cache": compressed_spec,
+        "model.layers.11.self_attn.indexer.raw_key_cache": raw_spec,
+    }
+    if include_skipped_bf16_target:
+        bf16_spec = FullAttentionSpec(
+            block_size=cache.block_size,
+            num_kv_heads=2,
+            head_size=256,
+            dtype=torch.bfloat16,
+        )
+        specs.update(
+            {
+                "model.layers.23.self_attn.attn": bf16_spec,
+                "model.layers.23.self_attn.indexer.compressed_key_cache": compressed_spec,
+                "model.layers.23.self_attn.indexer.raw_key_cache": raw_spec,
+            }
+        )
+    builder = AscendKVCacheConfigBuilder()
+    if vllm_version_is("0.34.0"):
+        groups = builder.get_kv_cache_groups(config, specs)
+    else:
+        from tests.ut.kvpp_utils import make_layer_cache_configs
+
+        groups = builder.get_kv_cache_groups(config, make_layer_cache_configs(specs))
+    layer_layouts = {}
+    for group in groups:
+        layer_layouts.update(get_group_layer_layouts(group))
+    assert layer_layouts["model.layers.11.self_attn.attn"].page_size_bytes == main_spec.page_size_bytes
+    assert layer_layouts["model.layers.11.self_attn.attn"].page_size_padded is None
+    assert (
+        layer_layouts["model.layers.11.self_attn.indexer.compressed_key_cache"].page_size_bytes
+        == compressed_spec.page_size_bytes
+    )
+    assert layer_layouts["model.layers.11.self_attn.indexer.compressed_key_cache"].page_size_padded is None
+    assert layer_layouts["model.layers.11.self_attn.indexer.raw_key_cache"].page_size_bytes == raw_spec.page_size_bytes
+    assert layer_layouts["model.layers.0.linear_attn"].page_size_padded is None
+    assert layer_layouts["model.layers.0.linear_attn"].page_size_bytes == gdn_base.real_page_size_bytes
+    if include_skipped_bf16_target:
+        assert layer_layouts["model.layers.23.self_attn.attn"].page_size_bytes == bf16_spec.page_size_bytes
+        assert layer_layouts["model.layers.23.self_attn.attn"].page_size_padded is None
+        assert (
+            layer_layouts["model.layers.23.self_attn.indexer.compressed_key_cache"].page_size_bytes
+            == compressed_spec.page_size_bytes
+        )
+
+
 def test_large_ple_uses_one_private_bank_without_expanding_shared_slots() -> None:
     groups = _groups()
     groups[4] = KVCacheGroupSpec(
@@ -505,8 +696,8 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
             config,
             {
                 name: (
-                    replace(spec, page_size_padded=33280)
-                    if isinstance(spec, (CircularBufferSpec, MLAAttentionSpec))
+                    replace(spec, page_size_padded=65536)
+                    if isinstance(spec, (AttentionSpec, MambaSpec)) and spec.page_size_bytes < 65536
                     else spec
                 )
                 for name, spec in original_specs.items()
@@ -725,8 +916,10 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     assert allocator_calls == [config]
     source = "model.layers.11.self_attn"
     keys, values = caches[f"{source}.attn"]
-    (raw,) = caches[f"{source}.indexer.raw_key_cache"]
-    (compressed,) = caches[f"{source}.indexer.compressed_key_cache"]
+    raw = caches[f"{source}.indexer.raw_key_cache"]
+    compressed = caches[f"{source}.indexer.compressed_key_cache"]
+    assert isinstance(raw, torch.Tensor)
+    assert isinstance(compressed, torch.Tensor)
     conv, ssm = caches["model.layers.0.linear_attn"]
     (ple,) = caches["model.ple"]
     hidden = caches["model.cache_only_layers.0"]
@@ -903,7 +1096,8 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     raw_name = next(
         name for group in config.kv_cache_groups for name in group.layer_names if name.endswith(".raw_key_cache")
     )
-    (raw_tensor,) = caches[raw_name]
+    raw_tensor = caches[raw_name]
+    assert isinstance(raw_tensor, torch.Tensor)
     raw_layer = qsa.AscendQSARawKeyCache(
         head_size=32,
         dtype=raw_tensor.dtype,
@@ -983,7 +1177,8 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, block_sizes)
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
-    (compressed_tensor,) = caches[name]
+    compressed_tensor = caches[name]
+    assert isinstance(compressed_tensor, torch.Tensor)
     bind_kv_cache_to_layers({name: caches[name]}, {name: layer})
     assert layer.kv_cache is compressed_tensor
     keys_per_page = kernel_block_size // 4
@@ -1154,7 +1349,8 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
 
     key, value = caches[main_group.layer_names[0]]
     assert key.shape == value.shape == (config.num_blocks * expected_main_factor, 128, 1, 64)
-    (compressed_cache,) = caches[compressed_group.layer_names[0]]
+    compressed_cache = caches[compressed_group.layer_names[0]]
+    assert isinstance(compressed_cache, torch.Tensor)
     expected_keys_per_page = (manager_block_size // expected_compressed_factor) // 4
     assert compressed_cache.shape == (config.num_blocks * expected_compressed_factor, expected_keys_per_page, 1, 32)
     _assert_qsa_compressed_page_boundary(compressed_cache, compressed_metadata, manager_table, manager_block_size)
@@ -1180,7 +1376,8 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     )
     name = compressed_group.layer_names[0]
     compressed = config.compilation_config.static_forward_context[name]
-    (cache,) = caches[name]
+    cache = caches[name]
+    assert isinstance(cache, torch.Tensor)
     assert cache.size(1) == keys_per_page
     config.parallel_config.cp_kv_cache_interleave_size = manager_block_size
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)

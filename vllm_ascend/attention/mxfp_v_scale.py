@@ -118,12 +118,14 @@ class MXFPVScale:
 class QSAMXFPVScale(MXFPVScale):
     """Restore QSA's scale pages and refresh its reciprocal on weight updates."""
 
-    @property
-    def shared_pages(self) -> bool:
+    shared_pages = False
+
+    def __init__(self, layer: Any) -> None:
+        super().__init__(layer)
         # Block-packed QSA MXFP pages share physical slots with Mamba/GDN,
         # so recycled blocks must have their static V scales restored.
-        backend = self.layer.get_attn_backend() if hasattr(self.layer, "get_attn_backend") else None
-        return backend is not None and not getattr(backend, "uses_contiguous_cache_components", False)
+        backend = layer.get_attn_backend() if hasattr(layer, "get_attn_backend") else None
+        self.shared_pages = backend is not None and not getattr(backend, "uses_contiguous_cache_components", False)
 
     @property
     def value_scale(self) -> torch.Tensor:

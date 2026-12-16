@@ -478,24 +478,29 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
+
     # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
     # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
-    # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
-    # mamba_page_size; pad them here before upstream get_default_groups runs
+    # QSACompressedKeyCache's MLAAttentionSpec) and quantized MX/GDN layers can
+    # be smaller than a skipped BF16 target layer; temporarily pad each bucket
+    # to its largest page size before upstream get_default_groups runs
     # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
-    # with NotImplementedError and would scale a circular buffer's block_size).
-    mamba_page_size = max(
-        (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
-        default=0,
-    )
-    aligned_specs = {
-        name: (
-            replace(spec, page_size_padded=mamba_page_size)
-            if isinstance(spec, AttentionSpec) and spec.page_size_bytes < mamba_page_size
-            else spec
+    # with NotImplementedError and would scale a circular buffer's block_size),
+    # then restore compact specs below.
+    def _align_bucket(bucket: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
+        max_page_size = max(
+            (spec.page_size_bytes for spec in bucket.values() if isinstance(spec, (AttentionSpec, MambaSpec))),
+            default=0,
         )
-        for name, spec in kv_cache_spec.items()
-    }
+        return {
+            name: (
+                replace(spec, page_size_padded=max_page_size)
+                if isinstance(spec, (AttentionSpec, MambaSpec)) and spec.page_size_bytes < max_page_size
+                else spec
+            )
+            for name, spec in bucket.items()
+        }
+
     compact_specs = kv_cache_spec.copy()
     strip_padding = is_qwen4_exp_model(vllm_config)
     if strip_padding:
@@ -512,11 +517,11 @@ def get_qwen4_exp_kv_cache_groups(
             assert isinstance(spec, (AttentionSpec, MambaSpec))
             if spec.page_size_padded is not None:
                 compact_specs[name] = replace(spec, page_size_padded=None)
-    draft_specs = {name: spec for name, spec in aligned_specs.items() if getattr(spec, "is_draft", False)}
-    target_specs = {name: spec for name, spec in aligned_specs.items() if name not in draft_specs}
-    groups = get_default_groups(vllm_config, target_specs)
+    draft_specs = {name: spec for name, spec in kv_cache_spec.items() if getattr(spec, "is_draft", False)}
+    target_specs = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
+    groups = get_default_groups(vllm_config, _align_bucket(target_specs))
     if draft_specs:
-        groups.extend(get_default_groups(vllm_config, draft_specs))
+        groups.extend(get_default_groups(vllm_config, _align_bucket(draft_specs)))
     if strip_padding:
         unpadded_groups: list[KVCacheGroupSpec] = []
         for group in groups:

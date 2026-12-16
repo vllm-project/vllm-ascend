@@ -97,6 +97,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
     INDEXER_MXFP4_KEY_BYTES,
     INDEXER_MXFP4_SCALE_BYTES,
+    MX_GROUP_SIZE,
     MX_SCALE_PACK_SIZE,
 )
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
@@ -117,6 +118,7 @@ from .c8_formats import (
     QSAMXSpec,
     QSAStaticInt8VParameters,
     layer_kv_format,
+    qsa_mx_slot_bytes,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
     uses_qsa_int8_c8_target_layers,
@@ -1863,22 +1865,49 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         if spec.head_size != spec.head_size_v:
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         if isinstance(spec, QSAMXSpec):
-            return spec
-        if (
-            spec.block_size == 1
-            and not isinstance(spec, QSAInt8C8Spec)
-            and spec.head_size % INT8_C8_SCALE_BYTES == 0
-            and (vllm_config := get_current_vllm_config_or_none()) is not None
-            and getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", "auto") == "auto"
-            and uses_qsa_int8_c8_target_layers(getattr(vllm_config, "quant_config", None))
-        ):
-            return QSAInt8C8Spec(
-                block_size=1,
-                num_kv_heads=spec.num_kv_heads,
-                head_size=spec.head_size,
-                head_size_v=spec.head_size_v,
-                dtype=torch.int8,
+            slot_bytes = qsa_mx_slot_bytes(spec.num_kv_heads, spec.head_size, spec.values_per_byte)
+            if spec.num_head_slots == 2 and spec.state_content_bytes == slot_bytes:
+                return spec
+            mx_spec: AttentionSpec = spec
+            return replace(
+                mx_spec,
+                num_head_slots=2,
+                state_content_bytes=slot_bytes,
             )
+        if spec.block_size == 1 and not isinstance(spec, QSAInt8C8Spec):
+            vllm_config = get_current_vllm_config_or_none()
+            cache_config = getattr(vllm_config, "cache_config", None) if vllm_config is not None else None
+            cache_dtype = getattr(cache_config, "cache_dtype", "auto")
+            if cache_dtype in ("mxfp4", "mxfp8") and spec.head_size % MX_GROUP_SIZE == 0:
+                expected_dtype = torch.uint8 if cache_dtype == "mxfp4" else torch.float8_e4m3fn
+                if spec.dtype == expected_dtype:
+                    spec_type = QSAMXFP4Spec if cache_dtype == "mxfp4" else QSAMXFP8Spec
+                    return spec_type(
+                        block_size=1,
+                        num_kv_heads=spec.num_kv_heads,
+                        head_size=spec.head_size,
+                        head_size_v=spec.head_size_v,
+                        dtype=expected_dtype,
+                        num_head_slots=2,
+                        state_content_bytes=qsa_mx_slot_bytes(
+                            spec.num_kv_heads,
+                            spec.head_size,
+                            spec_type.values_per_byte,
+                        ),
+                    )
+            if (
+                spec.head_size % INT8_C8_SCALE_BYTES == 0
+                and vllm_config is not None
+                and cache_dtype == "auto"
+                and uses_qsa_int8_c8_target_layers(getattr(vllm_config, "quant_config", None))
+            ):
+                return QSAInt8C8Spec(
+                    block_size=1,
+                    num_kv_heads=spec.num_kv_heads,
+                    head_size=spec.head_size,
+                    head_size_v=spec.head_size_v,
+                    dtype=torch.int8,
+                )
         storage_head_size = spec.storage_head_size if isinstance(spec, QSAInt8C8Spec) else spec.head_size
         slot_bytes = spec.num_kv_heads * storage_head_size * get_dtype_size(spec.dtype)
         if spec.num_head_slots == 2 and spec.state_content_bytes == slot_bytes:
@@ -1902,6 +1931,7 @@ class AscendQSAIndexerBackend(QSAIndexerBackend):
 
     uses_descriptor_cache_view = True
     uses_contiguous_cache_components = True
+    unwrap_single_component_cache_view = True
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -2009,20 +2039,10 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 
 
 class _QSAIndexerCacheBinding:
-    """Keep Ascend's single-component tuple adaptation local to QSA."""
+    """Expose Ascend's indexer backend for unified cache planning and view creation."""
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return AscendQSAIndexerBackend
-
-    @property
-    def kv_cache(self) -> torch.Tensor | tuple[torch.Tensor, ...]:
-        return self._ascend_kv_cache
-
-    @kv_cache.setter
-    def kv_cache(self, cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
-        if isinstance(cache, tuple) and len(cache) == 1:
-            cache = cache[0]
-        self._ascend_kv_cache = cache
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
@@ -2458,8 +2478,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 head_size_v=self.head_dim,
                 dtype=torch.uint8 if kv_format is QSAKVCacheFormat.MXFP4_C4 else torch.float8_e4m3fn,
                 num_head_slots=2,
-                state_content_bytes=self.num_kv_heads
-                * (self.head_dim // spec_type.values_per_byte + self.head_dim // 32),
+                state_content_bytes=qsa_mx_slot_bytes(
+                    self.num_kv_heads,
+                    self.head_dim,
+                    spec_type.values_per_byte,
+                ),
             )
         if kv_format is QSAKVCacheFormat.INT8_C8:
             return QSAInt8C8Spec(

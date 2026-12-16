@@ -617,21 +617,13 @@ def test_mxfp4_writers_reject_missing_rows_before_launch():
 def test_unified_fp8_indexer_binding_and_int8_c8_views(monkeypatch) -> None:
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec
 
-    # FP8 indexer returns a 2-tuple (fp8_key, fp32_scale); single-component caches unwrap to a tensor.
-    binding = qsa._QSAIndexerCacheBinding()
-    fp8_key = torch.empty(6, 32, 1, 128, dtype=torch.float8_e4m3fn)
-    fp8_scale = torch.empty(6, 32, 1, 1, dtype=torch.float32)
-    binding.kv_cache = (fp8_key, fp8_scale)
-    assert binding.kv_cache == (fp8_key, fp8_scale)
-    single = torch.empty(6, 32, 1, 132, dtype=torch.int8)
-    binding.kv_cache = (single,)
-    assert binding.kv_cache is single
-
-    # INT8 C8 main cache allocates (int8 K, int8 V, 4D HND fp32 K-scale) through unified_allocate_kv_cache.
+    # Single-component QSA indexer views unwrap to a tensor in create_kv_cache_runtime_views,
+    # while two-component quantized indexers keep their (key, scale) tuple.
     groups = _groups()
     groups[0].kv_cache_spec = QSAInt8C8Spec(
         block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.int8
     )
+    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, head_size=132, dtype=torch.uint8)
     config = _three_block_config(groups)
     caches = _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
     for name in groups[0].layer_names:
@@ -640,3 +632,9 @@ def test_unified_fp8_indexer_binding_and_int8_c8_views(monkeypatch) -> None:
         assert ks.dtype == torch.float32
         assert k.shape == v.shape == (6, 2, 128, 256)
         assert ks.shape == (6, 2, 128, 1)
+    for name in groups[1].layer_names:
+        assert isinstance(caches[name], torch.Tensor)
+    for name in groups[2].layer_names:
+        fp8_k, fp8_scale = caches[name]
+        assert fp8_k.dtype == torch.float8_e4m3fn and fp8_k.shape == (6, 32, 1, 128)
+        assert fp8_scale.dtype == torch.float32 and fp8_scale.shape == (6, 32, 1, 1)
