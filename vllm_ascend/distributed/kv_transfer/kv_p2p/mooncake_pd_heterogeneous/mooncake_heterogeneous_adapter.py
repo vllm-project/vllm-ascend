@@ -18,10 +18,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.moonca
     HeterogeneousPeerMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.mooncake_layout import (
-    DEEPSEEK_V4_FLASH_FP8_PACKED,
-    DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8,
     LAYOUT_METADATA_VERSION,
     KVCacheConverter,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.model_layouts.deepseek_v4 import (
+    DEEPSEEK_V4_FLASH_FP8_PACKED,
+    DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8,
 )
 
 STAGING_ALIGNMENT_BYTES = 2 * 1024 * 1024

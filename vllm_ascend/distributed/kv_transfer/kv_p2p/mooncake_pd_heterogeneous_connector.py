@@ -70,6 +70,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.moonca
     build_layout_kind,
     resolve_metadata_route,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.model_layouts import (
+    BUILTIN_CACHE_LAYOUT_REGISTRY,
+    CACHE_LAYOUT_PLUGINS,
+    resolve_cache_layout,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
@@ -477,6 +482,7 @@ class PDHeterogeneousKVCacheSendingThread(threading.Thread):
                             target_heterogeneous_enabled=peer.get("heterogeneous_enabled", False),
                             source_metadata_version=self.metadata.metadata_version,
                             target_metadata_version=peer.get("metadata_version", 1),
+                            registry=BUILTIN_CACHE_LAYOUT_REGISTRY,
                         )
                         response = encoder.encode(
                             (
@@ -1357,6 +1363,7 @@ class PDHeterogeneousKVCacheRecvingThread(threading.Thread):
                 target_heterogeneous_enabled=self.heterogeneous_enabled,
                 source_metadata_version=agent_meta.metadata_version,
                 target_metadata_version=self.local_metadata_version,
+                registry=BUILTIN_CACHE_LAYOUT_REGISTRY,
             )
             if route.mode == "unsupported":
                 raise RuntimeError(
@@ -2298,7 +2305,9 @@ class MooncakePDHeterogeneousConnectorWorker:
         else:
             raise TypeError("Mooncake connector does not support this type kv_cache now.")
 
-        self.layout_kind = build_layout_kind(self.vllm_config, self.tensor_layouts)
+        self.layout_kind = build_layout_kind(
+            resolve_cache_layout(self.vllm_config, self.tensor_layouts, CACHE_LAYOUT_PLUGINS)
+        )
         self.layout_metadata_version = LAYOUT_METADATA_VERSION if self.group_tensor_layouts else 1
 
         register_regions = (
