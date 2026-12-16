@@ -2,21 +2,33 @@
 
 ## Feature Introduction
 
-KV Cache Pool (Ascend Store) is a cross-node KV Cache pooling storage feature provided by vLLM-Ascend. It writes KV Cache to external storage backends (Mooncake / Memcache / Yuanrong) via `AscendStoreConnector`, and works with the PD (Prefill/Decode) disaggregation architecture to share and reuse KV Cache across multiple vLLM instances, avoiding redundant recomputation of identical prefixes.
+Since vLLM-Ascend v0.23.0, `AscendStoreConnector` can store attention keys and values (KV) in an external pool. Instances serving compatible models and cache layouts can reuse a shared prompt prefix after it leaves local NPU memory. Each reused block saves prefill computation, which can reduce time to first token for requests with long, repeated prefixes.
 
-Key benefits include: memory decoupling between Prefill and Decode nodes in PD disaggregation deployments with independent scaling; cross-request/cross-node KV reuse reducing redundant Prefill computation; SSD Offload support for extended KV capacity; and transfer QoS priority control.
+### Working Principle
 
-Supported since vLLM-Ascend v0.23.0 (using the latest version is recommended).
+```text
+Request -> check local prefix cache -> look up remaining prefix in pool
+                                              |
+                                              v
+           compute remaining tokens <- load matching KV blocks into HBM
+                      |
+                      v
+           save eligible KV blocks to the pool for later requests
+```
+
+1. The scheduler checks how much of the prompt is available locally. The connector looks up additional prefix blocks in the configured backend.
+2. Workers load matching blocks from the pool. Prefill computes the remaining prompt tokens, and a writer can publish newly computed blocks for other requests.
+3. In a disaggregated deployment, the PD connector also transfers the current request's KV from Prefill to Decode. Inspect pool reuse on Prefill when testing reuse across requests.
 
 ### Usage Scenarios
 
-KV Cache supports the following three external storage backends, choose the storage backend according to your workload requirements:
+Choose one storage backend for instances that need to share cached prefixes.
 
 | Scenario | Selection Guidance |
 | :--- | :--- |
-| Mooncake backend | Default backend. Mooncake is Moonshot AI's open-source distributed KV Cache system for LLM inference; choose it when SSD Offload for extended KV capacity or multi-tenant quota management is needed. |
-| Memcache backend | Based on MemFabric; choose it when A3 HCCS high-speed interconnect for lower transfer latency, or layer-by-layer KV transfer (`use_layerwise`), is needed. |
-| Yuanrong backend | Based on openyuanrong-datasystem (an openEuler open-source distributed foundation for integrated training and inference); choose it when multi-node deployment, Remote H2D transfer, or openEuler ecosystem integration is needed. |
+| [Mooncake backend](#scenario-1-mooncake-backend) | Default backend. Mooncake is Moonshot AI's open-source distributed KV Cache system for LLM inference; choose it when SSD Offload for extended KV capacity or multi-tenant quota management is needed. |
+| [Memcache backend](#scenario-2-memcache-backend) | Based on MemFabric; choose it when A3 HCCS high-speed interconnect for lower transfer latency, or layer-by-layer KV transfer (`use_layerwise`), is needed. |
+| [Yuanrong backend](#scenario-3-yuanrong-backend) | Based on openyuanrong-datasystem (an openEuler open-source distributed foundation for integrated training and inference); choose it when multi-node deployment, Remote H2D transfer, or openEuler ecosystem integration is needed. |
 
 ### Constraints and Limitations
 
@@ -82,13 +94,9 @@ pass `--prefix-cache-retention-interval None`; omitting the argument selects `0`
 To migrate an intended interval of `4096`, pass `--prefix-cache-retention-interval 4096`
 on the same instances that previously exported the environment variable.
 
-## Scenario 1: Mooncake Backend
+## Feature Usage
 
-With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
-
-### Configuration Examples
-
-#### Environment Preparation
+### Environment Preparation
 
 You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
 
@@ -106,7 +114,15 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     export PYTHONHASHSEED=0
     ```
 
-#### Step 1: Software Installation
+### Usage Example
+
+Follow the steps for your selected backend.
+
+#### Scenario 1: Mooncake Backend
+
+With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
+
+##### Step 1: Software Installation
 
 1. Check the Mooncake wheel dependency (for the glibc version requirement, see Software Dependencies in Constraints and Limitations):
 
@@ -120,7 +136,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     python3 -m pip show mooncake-transfer-engine-npu
     ```
 
-#### Step 2: Configure mooncake.json and Start mooncake_master
+##### Step 2: Configure mooncake.json and Start mooncake_master
 
 > The following Mooncake guides are optional in-depth references; you can complete the deployment in this document without reading them:
 >
@@ -232,7 +248,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     session through the last layerwise read. Verify the setting under
     representative load.
 
-#### Step 3: (Optional) Multi-Tenant Configuration
+##### Step 3: (Optional) Multi-Tenant Configuration
 
 1. To enable strict multi-tenant isolation, start with:
 
@@ -272,7 +288,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     curl -s "http://<master_host>:9003/api/v1/tenant_quotas?tenant_id=tenant-a"
     ```
 
-#### Step 4: Start vLLM inference service
+##### Step 4: Start vLLM inference service
 
 === "PD Disaggregation Scenario"
 
@@ -409,7 +425,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
             --decoder-hosts localhost \
             --decoder-ports 8200
         ```
-  
+
     3. To save complete Decode KV blocks from the Decode node, set `save_decode_cache: true` on `AscendStoreConnector`. KV received from Prefill is not saved during the Prefill phase. On the first Decode save, missing Prefill ancestor blocks are filled so the new Decode blocks form a reusable prefix. If Prefill enables PP, also set `prefill_pp_size` or `prefill_pp_layer_partition`:
 
         ```json
@@ -519,10 +535,10 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     # Example warm-up request
     curl -s http://localhost:8100/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Hello.", "max_completion_tokens": 1, "temperature":0.0 }'
     ```
-    
+
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 5: MooncakeStore SSD Offload (Embedded Real Client Mode)
+##### Step 5: MooncakeStore SSD Offload (Embedded Real Client Mode)
 
 In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no separate `mooncake_client` process required.
 
@@ -574,180 +590,11 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 </details>
 
-### Verification
-
-=== "PD Disaggregation Scenario"
-
-    Short question:
-
-    ```shell
-    curl -s http://localhost:8000/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Hello. I have a question. The president of the United States is", "max_completion_tokens": 200, "temperature":0.0 }'
-    ```
-
-    Long question:
-
-    ```shell
-    curl -s http://localhost:8000/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Given the accelerating impacts of climate change\u2014including rising sea levels, increasing frequency of extreme weather events, loss of biodiversity, and adverse effects on agriculture and human health\u2014there is an urgent need for a robust, globally coordinated response. However, international efforts are complicated by a range of factors: economic disparities between high-income and low-income countries, differing levels of industrialization, varying access to clean energy technologies, and divergent political systems that influence climate policy implementation. In this context, how can global agreements like the Paris Accord be redesigned or strengthened to not only encourage but effectively enforce emission reduction targets? Furthermore, what mechanisms can be introduced to promote fair and transparent technology transfer, provide adequate financial support for climate adaptation in vulnerable regions, and hold nations accountable without exacerbating existing geopolitical tensions or disproportionately burdening those with historically lower emissions?", "max_completion_tokens": 256, "temperature":0.0 }'
-    ```
-
-    Expected output: Returns a JSON response conforming to the OpenAI Completions API specification, containing `id`, `choices` (with `text` and `finish_reason`), `usage`, and other fields.
-
-=== "PD-Mixed Scenario"
-
-    Short question:
-
-    ```shell
-    curl -s http://localhost:8100/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Hello. I have a question. The president of the United States is", "max_completion_tokens": 200, "temperature":0.0 }'
-    ```
-
-    Long question:
-
-    ```shell
-    curl -s http://localhost:8100/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Given the accelerating impacts of climate change\u2014including rising sea levels, increasing frequency of extreme weather events, loss of biodiversity, and adverse effects on agriculture and human health\u2014there is an urgent need for a robust, globally coordinated response. However, international efforts are complicated by a range of factors: economic disparities between high-income and low-income countries, differing levels of industrialization, varying access to clean energy technologies, and divergent political systems that influence climate policy implementation. In this context, how can global agreements like the Paris Accord be redesigned or strengthened to not only encourage but effectively enforce emission reduction targets? Furthermore, what mechanisms can be introduced to promote fair and transparent technology transfer, provide adequate financial support for climate adaptation in vulnerable regions, and hold nations accountable without exacerbating existing geopolitical tensions or disproportionately burdening those with historically lower emissions?", "max_completion_tokens": 256, "temperature":0.0 }'
-    ```
-
-    Expected output: Returns a JSON response in OpenAI Completions API format.
-
-### Tuning
-
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-#### Mooncake Host Segment Registration with Huge Pages (`MC_STORE_USE_HUGEPAGE`)
-
-> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the fabric-mem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. A5 (950PR&950DT) does not need it — A5 host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on A5.
-
-**Q: What does `MC_STORE_USE_HUGEPAGE` do?**
-
-A: It is an environment variable consumed by the Mooncake **store** (`libmooncake_store.so`, Ascend path), not the transfer engine. Host segment memory is allocated via `aclrtMallocHost` by default, or via hugepage-backed `mmap(MAP_HUGETLB)` (`allocate_buffer_mmap_memory()`) when the variable is set; the segment is then registered with the HCCL RoCE layer (`HcommMemReg` / `hrtRaRegGlobalMr`). The switch is enabled by **presence**, not by value — `HugepageConfig::IsEnabledFromEnvironment()` checks `has_value()`, so even `MC_STORE_USE_HUGEPAGE=0` turns it on. Disable it with `unset MC_STORE_USE_HUGEPAGE`.
-
-**Q: When is it needed?**
-
-A: MR registration pressure scales with the number of pages, not bytes. A 25GB segment spans ~6.5M pages at 4KB versus ~12.8K pages at 2MB — a 512x reduction. Field reports on A2 (e.g. [issue #21406](https://github.com/vllm-project/vllm-ascend/issues/21406), 8-node 1P1D, 25GB segments) show that without huge pages, single-card 25GB registration is **unstable** — it may succeed or fail intermittently with `Failed to mount segment: INVALID_PARAMS` (underlying errors: `RaHdcTypicalMrReg ret(-13)` / `hrtRaRegGlobalMr` 128102 / `ret=-600`). With 2MB huge pages enabled, 25GB segments register reliably.
-
-**Q: How to enable it?**
-
-1. Reserve huge pages **on the host** (or from a privileged container): writing `/proc/sys/vm/nr_hugepages` requires host root; a non-privileged container fails with `Permission denied` (visible unless output is redirected):
-
-   ```shell
-   # Host: the reservation is PER HOST, and with the switch on the pages
-   # also back the Mooncake client buffer. Reserve at least
-   # (ranks on this host x (global_segment_size + local_buffer_size)) / 2MB
-   # (+ headroom). e.g. 8 ranks x 25GB segments = 102400 pages; 200000 (~400GB)
-   # is the generic default used by the Mooncake launch scripts above and
-   # covers a typical 8-rank A2 node with headroom.
-   echo 200000 > /proc/sys/vm/nr_hugepages
-
-   # Verify: HugePages_Total x Hugepagesize must cover the total segment budget
-   grep -E "HugePages_Total|Hugepagesize|HugePages_Free" /proc/meminfo
-   ```
-
-   Note: on memory-fragmented hosts the reservation may only partially succeed (writing 200000 may yield fewer); check `HugePages_Total` after the write.
-
-2. Enable the Mooncake switch in every process that contributes a host segment — vLLM workers and standalone holders / `mooncake_client` clients alike (see the standalone holder guidance above):
-
-   ```shell
-   export MC_STORE_USE_HUGEPAGE=1
-   ```
-
-   **Note:** the two Mooncake-scenario launch scripts above reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused. The scripts' `echo` line runs inside the container, so it assumes a privileged container (or host execution); without privileges it fails with `Permission denied` and no pages are reserved — and with the switch set but no reserved pool, segment allocation fails at startup (the store does not fall back to 4KB pages), so complete the host reservation first. The Memcache-scenario scripts below reserve pages for Memcache and intentionally do not set this Mooncake-only switch.
-
-   **Caveats:**
-
-   - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
-   - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
-   - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
-   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
-   - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
-
-3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
-
-#### Mooncake SSD Offload Parameter Tuning
-
-- Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` when `BUFFER_OVERFLOW` occurs, but do not exceed the `Available KV cache memory` value in vLLM Worker logs. Use byte literals only (e.g., `10737418240`); `10G`/`10GB` is not supported.
-- On A3 with `ASCEND_ENABLE_USE_FABRIC_MEM=1`, `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` must be aligned to 1GB (multiple of 1073741824); avoid unaligned values such as `1280MB`, `512MB`, or `1.5GB`. `local_buffer_size` in `mooncake.json` is not used under fabric mem mode.
-- Fabric mem budget formula (per rank):
-  
-  ```text
-  fabric_memory.max_capacity >= global_segment_size + MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES (+ headroom)
-  ```
-
-  If quota is insufficient, some ranks may fail with `Memory_Allocation_Failure(EL0004)` after `global_segment_size` succeeds but `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` allocation fails.
-- `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` defaults to 2TB which far exceeds real disk capacity. Always set it to the actual per-rank budget. For example, with 800GB disk and 8 TP ranks:
-
-  ```shell
-  export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((100 * 1024 * 1024 * 1024))
-  export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=$((100 * 1024 * 1024 * 1024))
-  export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru
-  export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824   # 1GB
-  ```
-
-- Host memory budget:
-
-  ```text
-  host_memory_for_mooncake ~ TP x (global_segment_size + MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES + local_buffer_size)
-  ```
-
-- Verify after tuning: each rank prints `AlignedClientBufferAllocator: allocated <N> bytes` at startup; no `BUFFER_OVERFLOW` / `Failed to get ... keys out of ... error_codes=[-10]` under load. If failures persist with a large buffer, check overlapping loads (`load_async`).
-
-#### MooncakeStore Warm-up
-
-For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
-
-## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
+#### Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
 With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
-### Configuration Examples
-
-#### Environment Preparation
-
-You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
-
-1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
-
-    ```bash
-    cat /etc/hccn.conf
-    ```
-
-    950PR&950DT Products requires extra device and config mounts: `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, `/etc/hccl_rootinfo.json`.
-
-2. Synchronize `PYTHONHASHSEED` across all nodes:
-
-    ```bash
-    export PYTHONHASHSEED=0
-    ```
-
-#### Step 1: Prerequisite Checks
+##### Step 1: Prerequisite Checks
 
 1. **Check memory:**
 
@@ -818,7 +665,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     echo "${LOOP_DEV}"
     ```
 
-#### Step 2: Software Installation
+##### Step 2: Software Installation
 
 The Memcache backend requires both `memcache-hybrid >= 1.3.0` and `memfabric-hybrid >= 1.3.0`.
 
@@ -827,7 +674,7 @@ pip install "memfabric-hybrid>=1.3.0"
 pip install "memcache-hybrid>=1.3.0"
 ```
 
-#### Step 3: Configure Memcache Config File
+##### Step 3: Configure Memcache Config File
 
 Find the installation path:
 
@@ -837,7 +684,7 @@ pip show memcache_hybrid
 
 Use `{INSTALL_PATH}` to denote the `Location` value in the output.
 
-##### mmc-meta.conf
+###### mmc-meta.conf
 
 ```ini
 ock.mmc.meta_service_url = tcp://<meta_service_ip>:5000
@@ -863,7 +710,7 @@ ock.mmc.evict_threshold_low = 60
 
 </details>
 
-##### mmc-local.conf
+###### mmc-local.conf
 
 ```ini
 ock.mmc.meta_service_url = tcp://<meta_service_ip>:5000
@@ -903,7 +750,7 @@ When using Memcache on A3, apply the [standalone configuration changes in Step 6
 
 </details>
 
-#### Step 4: Run MetaService
+##### Step 4: Run MetaService
 
 ```shell
 export MMC_META_CONFIG_PATH={INSTALL_PATH}/memcache_hybrid/config/mmc-meta.conf
@@ -913,7 +760,7 @@ python -c "from memcache_hybrid import MetaService; MetaService.main()"
 
 Expected output: MetaService starts successfully with no errors.
 
-#### Step 5: Start vLLM inference service
+##### Step 5: Start vLLM inference service
 
 Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
 
@@ -1136,7 +983,7 @@ When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-S
 
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 6: Memcache and vLLM Separated Deployment {: #Memcache-and-vLLM-Separated-Deployment }
+##### Step 6: Memcache and vLLM Separated Deployment {: #Memcache-and-vLLM-Separated-Deployment }
 
 On A3, the Memcache backend requires a standalone LocalService to provide KV pool capacity in both PD Disaggregation and PD-Mixed deployments. Start the provider before vLLM so it can reserve pool memory before model weights are loaded.
 
@@ -1194,11 +1041,11 @@ The startup check only validates the worker's capacity and local SSD settings; i
 
 Startup script reference: [Memcache + vLLM + A3 Separated Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
 
-#### Step 7: Enable Memcache SSD Cache
+##### Step 7: Enable Memcache SSD Cache
 
 When enabling SSD Cache in the separated deployment scenario, refer to the following configurations:
 
-##### mmc-local.conf (used by the vLLM process, contributing no DRAM)
+###### mmc-local.conf (used by the vLLM process, contributing no DRAM)
 
 ```ini
 ock.mmc.meta_service_url = tcp://<meta_service_ip>:5000
@@ -1212,7 +1059,7 @@ ock.mmc.local_service.hbm.size = 0GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-##### mmc-local-standalone.conf (used by the standalone Memcache process)
+###### mmc-local-standalone.conf (used by the standalone Memcache process)
 
 ```ini
 ock.mmc.meta_service_url = tcp://<meta_service_ip>:5000
@@ -1242,108 +1089,9 @@ For the scenario of separate deployment of Memcache, it is recommended to config
 
 For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM + SSD Multi-level Pooling Configuration Guide](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md).
 
-### Verification
+#### Scenario 3: Yuanrong Backend
 
-=== "PD Disaggregation Scenario"
-
-    Short question:
-
-    ```shell
-    curl -s http://localhost:8000/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Hello. I have a question. The president of the United States is", "max_completion_tokens": 200, "temperature":0.0 }'
-    ```
-
-    Long question:
-
-    ```shell
-    curl -s http://localhost:8000/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Given the accelerating impacts of climate change\u2014including rising sea levels, increasing frequency of extreme weather events, loss of biodiversity, and adverse effects on agriculture and human health\u2014there is an urgent need for a robust, globally coordinated response. However, international efforts are complicated by a range of factors: economic disparities between high-income and low-income countries, differing levels of industrialization, varying access to clean energy technologies, and divergent political systems that influence climate policy implementation. In this context, how can global agreements like the Paris Accord be redesigned or strengthened to not only encourage but effectively enforce emission reduction targets? Furthermore, what mechanisms can be introduced to promote fair and transparent technology transfer, provide adequate financial support for climate adaptation in vulnerable regions, and hold nations accountable without exacerbating existing geopolitical tensions or disproportionately burdening those with historically lower emissions?", "max_completion_tokens": 256, "temperature":0.0 }'
-    ```
-
-    Expected output: Returns a JSON response conforming to the OpenAI Completions API specification, containing `id`, `choices` (with `text` and `finish_reason`), `usage`, and other fields.
-
-=== "PD-Mixed Scenario"
-
-    Short question:
-
-    ```shell
-    curl -s http://localhost:8100/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Hello. I have a question. The president of the United States is", "max_completion_tokens": 200, "temperature":0.0 }'
-    ```
-
-    Long question:
-
-    ```shell
-    curl -s http://localhost:8100/v1/completions -H "Content-Type: application/json" -d '{ "model": "qwen3", "prompt": "Given the accelerating impacts of climate change\u2014including rising sea levels, increasing frequency of extreme weather events, loss of biodiversity, and adverse effects on agriculture and human health\u2014there is an urgent need for a robust, globally coordinated response. However, international efforts are complicated by a range of factors: economic disparities between high-income and low-income countries, differing levels of industrialization, varying access to clean energy technologies, and divergent political systems that influence climate policy implementation. In this context, how can global agreements like the Paris Accord be redesigned or strengthened to not only encourage but effectively enforce emission reduction targets? Furthermore, what mechanisms can be introduced to promote fair and transparent technology transfer, provide adequate financial support for climate adaptation in vulnerable regions, and hold nations accountable without exacerbating existing geopolitical tensions or disproportionately burdening those with historically lower emissions?", "max_completion_tokens": 256, "temperature":0.0 }'
-    ```
-
-    Expected output: Returns a JSON response in OpenAI Completions API format.
-
-### Tuning
-
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-#### Memcache UBS IO Memory Pool Tuning
-
-- `ubsio.mem.size_in_gb` upper limit formula:
-
-  ```text
-  maximum ubsio.mem.size_in_gb = min(3072, floor(available node memory for UBS IO (GB) / number of DRAM-enabled local services))
-  ```
-
-- Separated deployment recommended: 50GB per process; other scenarios: 10GB.
-- To use L2.5 memory caching, increase `ubsio.mem.size_in_gb` within the limit and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level).
-
-## Scenario 3: Yuanrong Backend
-
-### Configuration Examples
-
-#### Environment Preparation
-
-You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
-
-1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
-
-    ```bash
-    cat /etc/hccn.conf
-    ```
-
-    950PR&950DT Products requires extra device and config mounts: `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, `/etc/hccl_rootinfo.json`.
-
-2. Synchronize `PYTHONHASHSEED` across all nodes:
-
-    ```bash
-    export PYTHONHASHSEED=0
-    ```
-
-#### Step 1: Install Yuanrong Datasystem
+##### Step 1: Install Yuanrong Datasystem
 
 ```bash
 pip install openyuanrong-datasystem
@@ -1358,7 +1106,7 @@ Expected output:
 
 If the prebuilt package does not match the CANN or driver version, build Yuanrong Datasystem from source: [Yuanrong Datasystem](https://atomgit.com/openeuler/yuanrong-datasystem).
 
-#### Step 2: Choose a Service Discovery Backend
+##### Step 2: Choose a Service Discovery Backend
 
 === "Option 1: Start Coordinator"
 
@@ -1412,7 +1160,7 @@ If the prebuilt package does not match the CANN or driver version, build Yuanron
 
     For production environments, refer to the official etcd clustering documentation: [etcd clustering guide](https://etcd.io/docs/v3.7/op-guide/clustering/).
 
-##### Multi-node deployment
+###### Multi-node deployment
 
 Install Yuanrong Datasystem on every node. Each node runs one Datasystem Worker with a unique, reachable `worker_address`. All Workers must use the same service discovery backend and backend address.
 
@@ -1457,7 +1205,7 @@ For both backends:
 
 For production control-plane high availability, deploy multiple Coordinators with static Raft peers, a unique `coordinator_address` and `coordinator_raft_data_dir` for each Coordinator, and the same `coordinator_raft_initial_peers` list. See the [Yuanrong Datasystem dscli documentation](https://atomgit.com/openeuler/yuanrong-datasystem/blob/master/docs/source_zh_cn/deployment/dscli.md#coordinator-%E5%A4%9A%E8%8A%82%E7%82%B9%E9%83%A8%E7%BD%B2).
 
-#### Step 3: Start Datasystem Worker
+##### Step 3: Start Datasystem Worker
 
 ```bash
 COORDINATOR_ADDRESS="<coordinator_ip>:31511"
@@ -1517,7 +1265,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 
 </details>
 
-#### Step 4: Configure Environment Variables and yuanrong.json
+##### Step 4: Configure Environment Variables and yuanrong.json
 
 ```bash
 export PYTHONHASHSEED=0
@@ -1581,7 +1329,7 @@ Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 
 `worker_addr` must match the local `dscli start --worker_address` value.
 
-##### Remote H2D Requirements and Verification
+###### Remote H2D Requirements and Verification
 
 Set `DS_ENABLE_REMOTE_H2D` to `1` (or `enable_remote_h2d` to `true` in `yuanrong.json`) only when Remote Host-to-Device transfer is enabled and verified in the Yuanrong Datasystem deployment:
 
@@ -1658,7 +1406,7 @@ hccn_tool -i <local_npu_id> -ping -g address <remote_npu_ip>
 
 If these checks fail, keep `DS_ENABLE_REMOTE_H2D=0` and use the default Datasystem transfer path.
 
-#### Step 5: Run AscendStoreConnector (Yuanrong Backend)
+##### Step 5: Run AscendStoreConnector (Yuanrong Backend)
 
 ```bash
 python3 -m vllm.entrypoints.openai.api_server \
@@ -1693,24 +1441,44 @@ The `kv_connector_extra_config` fields used in the script above are documented i
 
 Expected output: vLLM starts successfully, OpenAI API service is ready.
 
-### Verification
+### Verifying the Feature
 
-Refer to the verification operations in Steps 1-5 of Configuration Examples.
+Use an idle deployment so other traffic does not affect the counters. For disaggregated serving, send requests to the proxy and read metrics on the Prefill instance that handles the request. For colocated serving, use the vLLM instance for both endpoints.
 
-### Tuning
+1. Set the URLs and select the model ID advertised by the service. These commands use the colocated example port. For the PD examples, set `API_URL` to the proxy on port 8000.
 
-#### Yuanrong Worker Parameter Tuning
+    ```bash
+    API_URL=http://localhost:8100
+    PREFILL_URL=http://localhost:8100
+    MODEL=$(curl -fsS "$PREFILL_URL/v1/models" | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["id"])')
+    ```
 
-- Thread counts such as `rpc_thread_num` and `oc_thread_num` are tuning starting points. Adjust them according to available CPU cores and measured request throughput.
-- With `shared_memory_size_mb=40960`, reserve at least 20480 2 MiB huge pages:
-  
-  ```bash
-  grep -E "HugePages_Total|HugePages_Free|Hugepagesize" /proc/meminfo
-  ```
+2. Warm the pool with a prompt spanning several cache blocks. Keep the same payload for the second request.
 
-- Worker `-w` consumes subsequent command-line arguments. All `dscli start` options (e.g., `--timeout`) must be placed before `-w`.
+    ```bash
+    payload=$(python3 -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "prompt": "Shared prefix for pool verification. " * 256, "max_tokens": 1, "temperature": 0}))' "$MODEL")
+    complete() {
+        curl -fsS "$API_URL/v1/completions" -H 'Content-Type: application/json' -d "$payload"
+    }
+    complete
+    ```
 
-## Reference
+    Expect a completion with a nonempty `choices` array. Allow the worker to finish writing the prefix to the pool.
+
+3. Replay the request and compare the external prefix-cache counters before and after it. If local prefix caching is enabled, route the replay to a compatible replica that shares the pool and has a cold local cache. Point `PREFILL_URL` at the receiving instance before taking the first snapshot and `API_URL` at the endpoint that routes to it.
+
+    ```bash
+    pool_metrics() {
+        curl -fsS "$PREFILL_URL/metrics" | grep -E '^vllm:external_prefix_cache_(queries|hits)_total'
+    }
+    pool_metrics
+    complete
+    pool_metrics
+    ```
+
+    A successful replay with an increase in external hit tokens shows that the instance reused a pooled prefix. If only query tokens increase, check that the writer finished saving and both instances use the same pool, namespace, model and KV layout. A prefix served entirely from local HBM can leave both external counters unchanged.
+
+## Configuration Parameters
 
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
 
@@ -1776,7 +1544,182 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
 
 Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). Configuring `qos_priority` creates `ASCEND_GLOBAL_RESOURCE_CONFIG` if it is absent. For Memcache, an explicit `qos_priority` sets `MF_DEVICE_UB_QOS`.
 
-## FAQ
+## Tuning Suggestions
+
+### Mooncake Backend
+
+#### Huge Page Cleanup and Setup
+
+On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
+
+```shell
+# Clean up 1GB huge pages
+for n in 0 1 2 3; do
+    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
+done
+
+# Clean up 2MB huge pages
+for n in 0 1 2 3; do
+    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
+done
+```
+
+Verify after cleanup:
+
+```shell
+# Verify 1GB huge pages are clean
+for n in 0 1 2 3; do
+    echo -n "node$n: "
+    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
+done
+
+# Verify 2MB huge pages are clean
+for n in 0 1 2 3; do
+    echo -n "node$n: "
+    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
+done
+```
+
+#### Mooncake Host Segment Registration with Huge Pages (`MC_STORE_USE_HUGEPAGE`)
+
+> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the fabric-mem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. A5 (950PR&950DT) does not need it — A5 host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on A5.
+
+**Q: What does `MC_STORE_USE_HUGEPAGE` do?**
+
+A: It is an environment variable consumed by the Mooncake **store** (`libmooncake_store.so`, Ascend path), not the transfer engine. Host segment memory is allocated via `aclrtMallocHost` by default, or via hugepage-backed `mmap(MAP_HUGETLB)` (`allocate_buffer_mmap_memory()`) when the variable is set; the segment is then registered with the HCCL RoCE layer (`HcommMemReg` / `hrtRaRegGlobalMr`). The switch is enabled by **presence**, not by value — `HugepageConfig::IsEnabledFromEnvironment()` checks `has_value()`, so even `MC_STORE_USE_HUGEPAGE=0` turns it on. Disable it with `unset MC_STORE_USE_HUGEPAGE`.
+
+**Q: When is it needed?**
+
+A: MR registration pressure scales with the number of pages, not bytes. A 25GB segment spans ~6.5M pages at 4KB versus ~12.8K pages at 2MB — a 512x reduction. Field reports on A2 (e.g. [issue #21406](https://github.com/vllm-project/vllm-ascend/issues/21406), 8-node 1P1D, 25GB segments) show that without huge pages, single-card 25GB registration is **unstable** — it may succeed or fail intermittently with `Failed to mount segment: INVALID_PARAMS` (underlying errors: `RaHdcTypicalMrReg ret(-13)` / `hrtRaRegGlobalMr` 128102 / `ret=-600`). With 2MB huge pages enabled, 25GB segments register reliably.
+
+**Q: How to enable it?**
+
+1. Reserve huge pages **on the host** (or from a privileged container): writing `/proc/sys/vm/nr_hugepages` requires host root; a non-privileged container fails with `Permission denied` (visible unless output is redirected):
+
+   ```shell
+   # Host: the reservation is PER HOST, and with the switch on the pages
+   # also back the Mooncake client buffer. Reserve at least
+   # (ranks on this host x (global_segment_size + local_buffer_size)) / 2MB
+   # (+ headroom). e.g. 8 ranks x 25GB segments = 102400 pages; 200000 (~400GB)
+   # is the generic default used by the Mooncake launch scripts above and
+   # covers a typical 8-rank A2 node with headroom.
+   echo 200000 > /proc/sys/vm/nr_hugepages
+
+   # Verify: HugePages_Total x Hugepagesize must cover the total segment budget
+   grep -E "HugePages_Total|Hugepagesize|HugePages_Free" /proc/meminfo
+   ```
+
+   Note: on memory-fragmented hosts the reservation may only partially succeed (writing 200000 may yield fewer); check `HugePages_Total` after the write.
+
+2. Enable the Mooncake switch in every process that contributes a host segment — vLLM workers and standalone holders / `mooncake_client` clients alike (see the standalone holder guidance above):
+
+   ```shell
+   export MC_STORE_USE_HUGEPAGE=1
+   ```
+
+   **Note:** the two Mooncake-scenario launch scripts above reserve pages with `echo 200000 > /proc/sys/vm/nr_hugepages` **and** export `MC_STORE_USE_HUGEPAGE=1` in their A2 / A3-RoCE branch. Both steps are required: reserving pages alone is not enough — without `MC_STORE_USE_HUGEPAGE=1` Mooncake still allocates segments from regular 4KB pages and the reserved pages go unused. The scripts' `echo` line runs inside the container, so it assumes a privileged container (or host execution); without privileges it fails with `Permission denied` and no pages are reserved — and with the switch set but no reserved pool, segment allocation fails at startup (the store does not fall back to 4KB pages), so complete the host reservation first. The Memcache-scenario scripts below reserve pages for Memcache and intentionally do not set this Mooncake-only switch.
+
+   **Caveats:**
+
+   - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
+   - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
+   - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
+   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
+   - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
+
+3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
+
+#### Mooncake SSD Offload Parameter Tuning
+
+- Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` when `BUFFER_OVERFLOW` occurs, but do not exceed the `Available KV cache memory` value in vLLM Worker logs. Use byte literals only (e.g., `10737418240`); `10G`/`10GB` is not supported.
+- On A3 with `ASCEND_ENABLE_USE_FABRIC_MEM=1`, `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` must be aligned to 1GB (multiple of 1073741824); avoid unaligned values such as `1280MB`, `512MB`, or `1.5GB`. `local_buffer_size` in `mooncake.json` is not used under fabric mem mode.
+- Fabric mem budget formula (per rank):
+
+  ```text
+  fabric_memory.max_capacity >= global_segment_size + MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES (+ headroom)
+  ```
+
+  If quota is insufficient, some ranks may fail with `Memory_Allocation_Failure(EL0004)` after `global_segment_size` succeeds but `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` allocation fails.
+- `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` defaults to 2TB which far exceeds real disk capacity. Always set it to the actual per-rank budget. For example, with 800GB disk and 8 TP ranks:
+
+  ```shell
+  export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((100 * 1024 * 1024 * 1024))
+  export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=$((100 * 1024 * 1024 * 1024))
+  export MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=lru
+  export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824   # 1GB
+  ```
+
+- Host memory budget:
+
+  ```text
+  host_memory_for_mooncake ~ TP x (global_segment_size + MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES + local_buffer_size)
+  ```
+
+- Verify after tuning: each rank prints `AlignedClientBufferAllocator: allocated <N> bytes` at startup; no `BUFFER_OVERFLOW` / `Failed to get ... keys out of ... error_codes=[-10]` under load. If failures persist with a large buffer, check overlapping loads (`load_async`).
+
+#### MooncakeStore Warm-up
+
+For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
+
+### Memcache Backend
+
+#### Huge Page Cleanup and Setup
+
+On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
+
+```shell
+# Clean up 1GB huge pages
+for n in 0 1 2 3; do
+    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
+done
+
+# Clean up 2MB huge pages
+for n in 0 1 2 3; do
+    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
+done
+```
+
+Verify after cleanup:
+
+```shell
+# Verify 1GB huge pages are clean
+for n in 0 1 2 3; do
+    echo -n "node$n: "
+    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
+done
+
+# Verify 2MB huge pages are clean
+for n in 0 1 2 3; do
+    echo -n "node$n: "
+    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
+done
+```
+
+#### Memcache UBS IO Memory Pool Tuning
+
+- `ubsio.mem.size_in_gb` upper limit formula:
+
+  ```text
+  maximum ubsio.mem.size_in_gb = min(3072, floor(available node memory for UBS IO (GB) / number of DRAM-enabled local services))
+  ```
+
+- Separated deployment recommended: 50GB per process; other scenarios: 10GB.
+- To use L2.5 memory caching, increase `ubsio.mem.size_in_gb` within the limit and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level).
+
+### Yuanrong Backend
+
+#### Yuanrong Worker Parameter Tuning
+
+- Thread counts such as `rpc_thread_num` and `oc_thread_num` are tuning starting points. Adjust them according to available CPU cores and measured request throughput.
+- With `shared_memory_size_mb=40960`, reserve at least 20480 2 MiB huge pages:
+
+  ```bash
+  grep -E "HugePages_Total|HugePages_Free|Hugepagesize" /proc/meminfo
+  ```
+
+- Worker `-w` consumes subsequent command-line arguments. All `dscli start` options (e.g., `--timeout`) must be placed before `-w`.
+
+## FAQs
 
 For fault isolation, log sources, error codes, and performance checks across Memcache and Mooncake stacks, see [KV Cache Pool Troubleshooting](../../developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md).
 
@@ -1823,7 +1766,7 @@ Public FAQ references:
 
 **Root Cause Analysis:** On A3 with `ASCEND_ENABLE_USE_FABRIC_MEM=1`, each fabric mem allocation must be an integer multiple of 1GB. Mooncake does not round sizes up, and the default 1.25GB is not aligned.
 
-**Resolution Steps:** For buffer alignment and fabric memory quota configuration, see "Tuning - Mooncake SSD Offload Parameter Tuning".
+**Resolution Steps:** For buffer alignment and fabric memory quota configuration, see [Mooncake SSD Offload Parameter Tuning](#mooncake-ssd-offload-parameter-tuning).
 
 ### Issue 4: MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES Too Small (BUFFER_OVERFLOW)
 
@@ -1831,7 +1774,7 @@ Public FAQ references:
 
 **Root Cause Analysis:** With `enable_ssd_offload=true`, Mooncake allocates a separate per-rank SSD read/write buffer. This buffer is independent of `global_segment_size` in `mooncake.json` — increasing the segment does not fix `BUFFER_OVERFLOW`.
 
-**Resolution Steps:** For how to increase the buffer and how to verify after tuning, see "Tuning - Mooncake SSD Offload Parameter Tuning".
+**Resolution Steps:** For how to increase the buffer and how to verify after tuning, see [Mooncake SSD Offload Parameter Tuning](#mooncake-ssd-offload-parameter-tuning).
 
 ### Issue 5: Memcache Related Issues
 
