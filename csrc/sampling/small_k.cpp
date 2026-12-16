@@ -20,7 +20,6 @@ using Result = std::tuple<at::Tensor, at::Tensor>;
 int64_t vector_cores() {
   int32_t device = 0;
   TORCH_CHECK(aclrtGetDevice(&device) == ACL_SUCCESS);
-  // A worker can change devices. Cache only the last successful lookup on this thread.
   static thread_local int32_t last_device = -1;
   static thread_local int64_t last_cores = 0;
   if (device == last_device && last_cores > 0) {
@@ -44,7 +43,6 @@ Result moon_meta(const at::Tensor& logits, const at::Tensor& k, const std::optio
   };
   check(k, at::kInt);
   if (p) check(*p, at::kFloat);
-  // One 32-byte status block and 9216 bytes of scratch per row in a single allocation.
   auto state = at::empty_symint(c10::SymDimVector{rows * kRowWords}, logits.options().dtype(at::kInt));
   return {at::empty_like(logits), state};
 }
@@ -62,7 +60,7 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
   };
   uint32_t rows = logits.size(0);
   // Queue only addresses. Capturing tensor handles here retains entire batches
-  // in the NPU command queue. The buffers are allocated on the launch stream.
+  // in the NPU command queue.
   auto input = ptr(logits);
   auto output = ptr(std::get<0>(result));
   auto state = ptr(std::get<1>(result));
@@ -75,7 +73,7 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
   cmd.Run();
   return result;
 }
-}  // namespace
+}
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def("_try_moon(Tensor logits, Tensor k, Tensor? p) -> (Tensor, Tensor)");

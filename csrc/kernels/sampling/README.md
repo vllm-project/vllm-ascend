@@ -6,7 +6,7 @@ Moon scans 248,320 FP32 logits per row using 32 lanes. Each lane retains 32 scor
 
 On the enabled NPU route, call `moon_or_stock(logits, k, p, apply_top_k_top_p, batch_invariant=batch_invariant)`. Pass the registered `apply_top_k_top_p` from `vllm_ascend.worker.v2.sample.apply_top_k_top_p`. Its private NPU helper does not accept `mask_value`. This experimental entry leaves default routing unchanged. The CMake extension targets A2 and A3. The 950PR measurements below use the standalone build.
 
-The eager entry checks contiguous FP32 scores, int32 K, optional FP32 P, device, alignment and batch 1–128. Inputs must be finite or negative infinity. Compilation, graph capture, custom fills, standalone Top-P, batch-invariant execution, missing extensions and unsupported metadata use stock directly.
+The eager entry checks contiguous FP32 scores, int32 K, optional FP32 P, device, alignment and batch 1–128. Inputs must be finite or negative infinity. Compilation, TorchScript tracing, FX `make_fx` tracing, graph capture, custom fills, standalone Top-P, batch-invariant execution, missing extensions and unsupported metadata use stock directly.
 
 Each row needs 9,216 scratch bytes and 32 status bytes. Only the status prefix is copied to the host, once per batch. A zero status indicates an incomplete shortlist or unsupported parameter. Each row must return eight identical counts in the range 1–31. The kernel writes all eight words even on decline. The status allocation is uninitialized, so this check cannot detect a skipped write that leaves a valid-looking block. The wrapper discards the candidate and runs stock on the original logits for every row. The raw output of a declined row is uninitialized. Never sample it.
 

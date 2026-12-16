@@ -13,7 +13,6 @@ def test_fp32_top_p_boundary_with_per_row_top_k() -> None:
 
     actual = apply_top_k_top_p(logits.to("npu"), k=k, p=p).cpu()
 
-    # Raising p must admit token 2, unless top-k already excluded it.
     expected = torch.full_like(logits, -torch.inf)
     expected[:, :2] = logits[:, :2]
     expected[2, 2] = logits[2, 2]
