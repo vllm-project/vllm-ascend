@@ -1,0 +1,9 @@
+pr: 26461
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next and Qwen4-35B-A3B can use RecoverSSM with MemCache
+      prefix pooling on Prefill and Mooncake P/D transfer. Enable
+      `--use-replayssm` on both roles, combine `MooncakeConnectorV2` and
+      `AscendStoreConnector` with `backend=memcache` under `MultiConnector`,
+      and keep PP, PCP and DCP at 1.
