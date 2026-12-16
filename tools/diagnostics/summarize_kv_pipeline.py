@@ -59,9 +59,10 @@ def analyze_file(path):
             orphan_jobs=0,
             admissions=[],
             admission_windows=[],
+            worker_coverage=None,
         )
     session = next((r for r in rows if r["event"] == "session"), rows[0])
-    identity = {key: session.get(key) for key in ["host", "pid", "role", "dp", "tp", "pcp"]}
+    identity = {key: session.get(key) for key in ["host", "pid", "role", "dp", "tp", "pcp", "pp"]}
     identity["file"] = path.name
     begins = {r["span"]: r for r in rows if r["event"] == "begin"}
     ends = {r["span"]: r for r in rows if r["event"] == "end"}
@@ -305,6 +306,20 @@ def analyze_file(path):
         dropped=max((r.get("dropped", 0) for r in rows), default=0),
         incomplete=len(set(begins) - set(ends)),
         orphan_jobs=orphan_jobs,
+        worker_coverage=(
+            dict(
+                **identity,
+                trace_source=session.get("trace_source", "unknown"),
+                kv_transfer_configured=session.get("kv_transfer_configured"),
+                store_io_coverage={"ascend_store": "enabled", "runner": "not_attached"}.get(
+                    session.get("trace_source"), "unknown"
+                ),
+                execution_rows=len(executions),
+                padding_records=len(status),
+            )
+            if session.get("role") == "worker"
+            else None
+        ),
     )
 
 
@@ -352,6 +367,7 @@ def main():
         active_worker_dp=active,
         missing_active_worker_dp=sorted(set(range(expected)) - set(active)),
         worker_dp_with_padding_records=padding,
+        worker_coverage=[r["worker_coverage"] for r in result if r["worker_coverage"] is not None],
         dropped=sum(r["dropped"] for r in result),
         malformed=sum(r["malformed"] for r in result),
         incomplete_spans=sum(r["incomplete"] for r in result),
@@ -367,6 +383,8 @@ def main():
             "Replay synchronization is nested in metadata; do not add nested durations.",
             "Local execution counters alone do not align collective rounds across ranks.",
             "Cross-host wall times require clock alignment; monotonic times are process-local across hosts.",
+            "Store GET/PUT zeros do not describe local HBM KV access. Check worker_coverage.store_io_coverage.",
+            "DP coverage alone does not establish complete TP/PCP/PP coverage; inspect worker_coverage.",
         ],
     )
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

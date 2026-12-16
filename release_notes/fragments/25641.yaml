@@ -6,6 +6,9 @@ entries:
       additional_config.kv_pipeline_diagnostics, allowing users to distinguish
       exhausted prefill token budgets from KV admission or transfer waits and
       correlate scheduler decisions with Worker execution. Diagnostics are
+      available for local-only PD mixed deployments without a KV connector;
+      whole-block AscendStore additionally provides transfer observations.
+      No KV tensor contents are recorded. Diagnostics are
       disabled by default; set output_dir and create its ENABLE file to capture.
       Direct ordinary-Core waiting reasons additionally require the compatible
       paired source probes described in the diagnostic guide.

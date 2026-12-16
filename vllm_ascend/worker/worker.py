@@ -113,6 +113,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.observability.kv_pipeline_diagnostics import initialize_runner_trace
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -1346,6 +1347,16 @@ class NPUWorker(GPUWorker):
                 reuse_layout.independent_layers,
             )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+        initialize_runner_trace(
+            self.model_runner,
+            get_kv_transfer_group,
+            dp=self.parallel_config.data_parallel_rank,
+            dp_size=self.parallel_config.data_parallel_size,
+            tp=get_tp_group().rank_in_group,
+            tp_size=self.parallel_config.tensor_parallel_size,
+            pcp=get_pcp_group().rank_in_group,
+            pp=get_pp_group().rank_in_group,
+        )
         # Restrict the discardable kv_cache pool to backing cache allocations.
         # Persistent metadata created during initialize_kv_cache must stay
         # outside this pool so sleep/wake does not drop its contents.

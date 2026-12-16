@@ -356,6 +356,12 @@ class SchedulerAdmissionDiagnostics:
                 self.active = False
             self.last_schedule_return = self.clock()
             elapsed_ms = (self.last_schedule_return - start) * _MILLISECONDS_PER_SECOND
+            # SchedulerOutput is an ordinary dataclass sent through the executor
+            # pickle transport. A diagnostic-only attribute survives that copy
+            # without installing a connector or changing any scheduling fields.
+            # Restricted/custom outputs may reject attributes; keep the Store
+            # metadata fallback and never fail a schedule for diagnostics.
+            self._safe(setattr, output, "pipeline_diag_step", self.step_id)
             self._safe(_tag_metadata, getattr(output, "kv_connector_metadata", None), self.step_id)
             self._safe(self._finish, elapsed_ms, output)
             return output

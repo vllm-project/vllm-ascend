@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 MODULE_PATH = ROOT / "vllm_ascend/observability/kv_pipeline_diagnostics.py"
@@ -26,8 +27,13 @@ SPEC.loader.exec_module(diag)
 
 class DiagnosticsTest(unittest.TestCase):
     def test_scheduler_dispatch_identity_survives_metadata_copy_and_joins_worker(self):
+        self.check_scheduler_worker_join(with_store=True)
+
+    def test_without_connector_dispatch_survives_pickle_and_joins_worker(self):
+        self.check_scheduler_worker_join(with_store=False)
+
+    def check_scheduler_worker_join(self, with_store):
         self.arm()
-        import copy
 
         spec = importlib.util.spec_from_file_location(
             "admission_joint_cpu", ROOT / "vllm_ascend/core/scheduler_admission_diagnostics.py"
@@ -43,7 +49,7 @@ class DiagnosticsTest(unittest.TestCase):
             num_scheduled_tokens={"private": 12},
             total_num_scheduled_tokens=12,
             scheduled_new_reqs=[],
-            kv_connector_metadata=metadata,
+            kv_connector_metadata=metadata if with_store else None,
         )
         scheduler = SimpleNamespace(
             running=[object()],
@@ -64,17 +70,23 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertIs(scheduler.schedule(), result)
         # An independent metadata copy, rather than a local counter or timestamp,
         # carries the scheduler identity to a separate Worker invocation.
-        received = copy.deepcopy(result)
+        received = pickle.loads(pickle.dumps(result))
         connector = SimpleNamespace(connector_worker=SimpleNamespace(_kv_pipeline_trace=self.trace))
 
         class Runner:
-            vllm_config = SimpleNamespace(additional_config={"kv_pipeline_diagnostics": {"output_dir": "x"}})
+            vllm_config = self.runner_config()
 
-            @diag.trace_runner_phase(lambda: connector, "execute_model")
+            @diag.trace_runner_phase(lambda: connector if with_store else None, "execute_model")
             def execute_model(self, scheduler_output):
                 return "same"
 
-        self.assertEqual(Runner().execute_model(received), "same")
+        runner = Runner()
+        if not with_store:
+            diag.initialize_runner_trace(runner, lambda: None, dp=2, dp_size=4, tp=0, tp_size=1, pcp=0, pp=0)
+            self.addCleanup(runner._kv_pipeline_trace.close)
+        self.assertEqual(runner.execute_model(received), "same")
+        if not with_store:
+            runner._kv_pipeline_trace.close()
         self.trace.close()
         scheduler_trace.close()
         output = self.directory / "joint-summary"
@@ -93,6 +105,12 @@ class DiagnosticsTest(unittest.TestCase):
         summary = json.loads((output / "summary.json").read_text())
         self.assertEqual(summary["admission_step_rows"], 1)
         self.assertEqual(summary["worker_executions_joined_to_admission"], 1)
+        if not with_store:
+            worker = next(r for r in summary["worker_coverage"] if r["trace_source"] == "runner")
+            self.assertFalse(worker["kv_transfer_configured"])
+            self.assertEqual(worker["store_io_coverage"], "not_attached")
+            self.assertEqual(worker["execution_rows"], 1)
+            self.assertEqual((summary["backend_get_calls"], summary["backend_put_calls"]), (0, 0))
         windows = json.loads((output / "admission_windows.json").read_text())
         # Queued payload samples must survive resetting the in-memory window.
         self.assertEqual(len(windows[0]["branch_samples"]), 1)
@@ -113,6 +131,108 @@ class DiagnosticsTest(unittest.TestCase):
 
     def arm(self):
         (self.directory / diag.ARM_FILE).touch()
+
+    def runner_config(self):
+        return SimpleNamespace(
+            additional_config={"kv_pipeline_diagnostics": {"output_dir": str(self.directory)}},
+            cache_config=SimpleNamespace(enable_prefix_caching=True),
+            kv_transfer_config=None,
+        )
+
+    def test_independent_runner_sink_supports_late_enable_and_pause(self):
+        result = object()
+        resolver = Mock(side_effect=AssertionError("no KV connector"))
+
+        class Runner:
+            vllm_config = self.runner_config()
+
+            @diag.trace_runner_phase(resolver, "execute_model")
+            def execute_model(self, scheduler_output, dummy_run=False):
+                with diag.phase("metadata_prepare"), diag.phase("replay_dp_sync"):
+                    pass
+                with diag.phase("dp_dispatch"):
+                    pass
+                return result
+
+            @diag.trace_runner_phase(resolver, "sample_tokens")
+            def sample_tokens(self):
+                return result
+
+        runner = Runner()
+        identity = dict(dp=2, dp_size=4, tp=3, tp_size=4, pcp=0, pp=0)
+        diag.initialize_runner_trace(runner, resolver, **identity)
+        trace = runner._kv_pipeline_trace
+        self.addCleanup(trace.close)
+        self.assertFalse(trace.armed())
+        diag.initialize_runner_trace(runner, resolver, **identity)
+        resolver.assert_called_once_with()
+        output = SimpleNamespace(num_scheduled_tokens={"private-id": 6})
+        self.assertIs(runner.execute_model(output), result)
+        self.arm()
+        self.assertIs(runner.execute_model(output, dummy_run=True), result)
+        self.assertIs(runner.sample_tokens(), result)
+        (self.directory / diag.ARM_FILE).unlink()
+        self.assertIs(runner.execute_model(output), result)
+        self.assertIs(runner.sample_tokens(), result)
+        self.assertIsNone(runner._kv_pipeline_trace_context)
+        self.assertIsNone(diag._CONTEXT.get())
+        resolver.assert_called_once_with()
+        trace.close()
+        rows = [json.loads(line) for line in trace.path.read_text().splitlines()]
+        session = rows[0]
+        self.assertEqual((session["trace_source"], session["dp"], session["tp"]), ("runner", 2, 3))
+        self.assertEqual(session["tp_size"], 4)
+        begins = [r for r in rows if r["event"] == "begin"]
+        self.assertEqual(
+            [r["phase"] for r in begins],
+            ["execute_model", "metadata_prepare", "replay_dp_sync", "dp_dispatch", "sample_tokens"],
+        )
+        self.assertTrue(begins[0]["dummy"])
+        self.assertNotIn("private-id", trace.path.read_text())
+
+    def test_store_runner_reuses_transfer_sink_without_new_writer(self):
+        runner = SimpleNamespace(vllm_config=self.runner_config())
+        connector = SimpleNamespace(connector_worker=SimpleNamespace(_kv_pipeline_trace=self.trace))
+        with patch.object(diag.PipelineTrace, "create", side_effect=AssertionError("duplicate writer")):
+            diag.initialize_runner_trace(runner, lambda: connector, dp=2, tp=0)
+        self.assertIs(runner._kv_pipeline_trace, self.trace)
+
+    def test_disabled_runner_does_not_resolve_connector_or_start_writer(self):
+        resolver = Mock(side_effect=AssertionError("disabled"))
+        for raw in (None, {}):
+            runner = SimpleNamespace(vllm_config=SimpleNamespace(additional_config=raw))
+            with patch.object(diag.PipelineTrace, "create", side_effect=AssertionError("disabled")):
+                diag.initialize_runner_trace(runner, resolver)
+            self.assertFalse(hasattr(runner, "_kv_pipeline_trace"))
+        resolver.assert_not_called()
+
+    def test_configured_non_store_connector_gets_independent_execution_sink(self):
+        runner = SimpleNamespace(vllm_config=self.runner_config())
+        runner.vllm_config.kv_transfer_config = object()
+        diag.initialize_runner_trace(runner, lambda: SimpleNamespace(), dp=2, tp=0)
+        self.addCleanup(runner._kv_pipeline_trace.close)
+        self.assertTrue(runner._kv_pipeline_trace.identity["kv_transfer_configured"])
+        self.assertEqual(runner._kv_pipeline_trace.identity["trace_source"], "runner")
+
+    def test_independent_runner_preserves_exception_and_clears_context(self):
+        error = RuntimeError("original failure")
+
+        class Runner:
+            vllm_config = self.runner_config()
+
+            @diag.trace_runner_phase(lambda: None, "execute_model")
+            def execute_model(self, scheduler_output):
+                raise error
+
+        runner = Runner()
+        diag.initialize_runner_trace(runner, lambda: None, dp=2, tp=0)
+        self.addCleanup(runner._kv_pipeline_trace.close)
+        self.arm()
+        with self.assertRaises(RuntimeError) as found:
+            runner.execute_model(SimpleNamespace(num_scheduled_tokens={}))
+        self.assertIs(found.exception, error)
+        self.assertIsNone(runner._kv_pipeline_trace_context)
+        self.assertIsNone(diag._CONTEXT.get())
 
     def test_config_validation_and_disabled_factory(self):
         with self.assertRaises(ValueError):

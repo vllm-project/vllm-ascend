@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Opt-in CPU timelines for external KV lookup, save fences and DP padding.
+"""Opt-in CPU timelines for model execution, KV transfer and DP padding.
 
 No device queries, device reads or new collectives are introduced. Trace state is
 instance-owned; the ContextVar only propagates an execution through its current
@@ -276,6 +276,35 @@ def metadata_step(metadata):
     return None
 
 
+def initialize_runner_trace(runner, resolver, **identity):
+    """Bind one worker sink after KV connector initialization, before warmup.
+
+    A Store worker already owns a sink shared with its transfer threads. Reuse
+    it; otherwise the runner owns an independent sink, including when no KV
+    connector is configured. No device state is inspected here.
+    """
+    if hasattr(runner, "_kv_pipeline_trace"):
+        return
+    raw = (runner.vllm_config.additional_config or {}).get("kv_pipeline_diagnostics")
+    if not raw:
+        return
+    try:
+        trace = find_trace(resolver())
+    except Exception:
+        # get_kv_transfer_group asserts when there is no connector.
+        trace = None
+    if trace is None:
+        trace = PipelineTrace.create(
+            runner.vllm_config,
+            role="worker",
+            trace_source="runner",
+            kv_transfer_configured=getattr(runner.vllm_config, "kv_transfer_config", None) is not None,
+            local_prefix_caching=bool(runner.vllm_config.cache_config.enable_prefix_caching),
+            **identity,
+        )
+    runner._kv_pipeline_trace = trace
+
+
 def trace_runner_phase(resolver, name):
     def decorate(function):
         signature = inspect.signature(function)
@@ -294,19 +323,23 @@ def trace_runner_phase(resolver, name):
             raw = (self.vllm_config.additional_config or {}).get("kv_pipeline_diagnostics")
             if not raw:
                 return function(self, *args, **kwargs)
-            try:
-                trace = find_trace(resolver())
-            except Exception:
-                trace = None
+            trace = getattr(self, "_kv_pipeline_trace", None)
+            if trace is None:
+                try:
+                    trace = find_trace(resolver())
+                except Exception:
+                    trace = None
             if trace is None or not trace.armed():
                 self._kv_pipeline_trace_context = None
                 return function(self, *args, **kwargs)
             bound = signature.bind(self, *args, **kwargs).arguments
-            scheduled = bound["scheduler_output"].num_scheduled_tokens
+            output = bound["scheduler_output"]
+            scheduled = output.num_scheduled_tokens
+            step = metadata_step(output) or metadata_step(getattr(output, "kv_connector_metadata", None))
             context = _TraceContext(
                 trace,
                 execution=trace.next_id(),
-                scheduler_step=metadata_step(getattr(bound["scheduler_output"], "kv_connector_metadata", None)),
+                scheduler_step=step,
             )
             self._kv_pipeline_trace_context = context
             try:
@@ -315,7 +348,7 @@ def trace_runner_phase(resolver, name):
                     context=context,
                     dummy=bool(bound.get("dummy_run", False)),
                     profile=bool(bound.get("is_profile", False)),
-                    scheduler_step=metadata_step(getattr(bound["scheduler_output"], "kv_connector_metadata", None)),
+                    scheduler_step=step,
                     scheduled_reqs=len(scheduled),
                     scheduled_tokens=sum(scheduled.values()),
                     token_counts=list(scheduled.values())[:MAX_REQUESTS],

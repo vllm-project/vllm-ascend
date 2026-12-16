@@ -43,6 +43,9 @@ CHECK_IMPORTS = {
             "vllm_ascend/distributed/kv_transfer/kv_pool/cpu_offload/metadata.py",
             "vllm_ascend/distributed/weight_transfer/npu_ipc_engine.py",
             "tests/ut/distributed/test_hccl_weight_transfer.py",
+            # CPU-only round trips of self-constructed scheduler outputs verify
+            # IDs survive the existing executor transport; no external payloads.
+            "tests/ut/diagnostics/test_kv_pipeline_diagnostics.py",
         },
     ),
     "re": ForbiddenImport(

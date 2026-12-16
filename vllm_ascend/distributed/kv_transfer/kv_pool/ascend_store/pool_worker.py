@@ -137,9 +137,12 @@ class BaseKVPoolWorker(ABC):
         self._kv_pipeline_trace = PipelineTrace.create(
             vllm_config,
             role="worker",
+            trace_source="ascend_store",
+            kv_transfer_configured=True,
             dp=self.dp_rank,
             tp=self.tp_rank,
             pcp=self.pcp_rank,
+            pp=self.pp_rank,
             dp_size=parallel_config.data_parallel_size,
             tp_size=self.tp_size,
             local_prefix_caching=bool(vllm_config.cache_config.enable_prefix_caching),

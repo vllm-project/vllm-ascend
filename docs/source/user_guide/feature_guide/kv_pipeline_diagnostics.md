@@ -22,9 +22,51 @@ Merge this into the existing `--additional-config` on every participating servic
 The default configuration has no output directory and creates no diagnostic
 writer. With an output directory configured, scheduler observations share the
 Store scheduler sink when available. MRV2 worker observations use the existing
-whole-block AscendStore connector. Scheduler snapshots also work without Store;
-Worker save/GET observations require Store. Keep deployment settings unchanged
-for the initial diagnostic run.
+whole-block AscendStore sink when available, or an independent runner sink when
+there is no Store. Both paths record execution, sampling, existing CPU DP
+coordination and instrumented metadata/replay phases. Keep deployment settings
+unchanged for the initial diagnostic run.
+
+### PD mixed deployment, with or without Store
+
+| Deployment | Configuration | Available observations |
+| --- | --- | --- |
+| Local HBM KV only | Keep `--kv-transfer-config` absent; add the diagnostic config above. | Scheduler admission, Worker execution, sampling, DP padding and instrumented metadata/replay phases. |
+| Whole-block AscendStore | Keep the diagnostic config; configure the actual Store service and connector. | The above, plus Store lookup/load/save/fence and backend GET/PUT. |
+
+For a PD mixed instance using Mooncake Store, the connector can use `kv_both`:
+
+```json
+{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "backend": "mooncake",
+    "lookup_rpc_port": "10001",
+    "use_layerwise": false
+  }
+}
+```
+
+Pass this JSON through `--kv-transfer-config` only for the Store experiment.
+It requires a working Mooncake backend/master and the corresponding runtime
+configuration; it does not enable an in-process local-cache diagnostic mode.
+Use separate output directories for Store and local-only runs.
+
+The Worker sink is initialized after connector initialization and before cache
+registration/warmup, even when `ENABLE` is absent. Store reuses its transfer sink
+rather than creating a duplicate execution sink. Source changes require one
+service restart; subsequent `ENABLE` changes do not.
+
+For DP4 x TP4 without PCP/PP, a normally initialized service should have 16
+Worker session files, covering every `(dp, tp)` pair, plus scheduler files.
+Startup sessions alone are insufficient: run traffic with `ENABLE` present and
+check `execution_rows`, `active_worker_dp` and each `worker_coverage` entry.
+`trace_source=runner` / `store_io_coverage=not_attached` is expected without
+Store; zero backend GET/PUT does not mean local KV was unused. Store-enabled
+runs can also have zero GET: local hits take precedence, or no backend load
+occurred during the capture. These traces do not record KV tensor contents or
+per-layer HBM cache reads.
 
 ### Core branch coverage
 
@@ -83,15 +125,18 @@ python3 tools/diagnostics/summarize_kv_pipeline.py \
 | --- | --- |
 | `admission_steps.csv` | Per-schedule running/waiting counts, actual scheduled tokens/requests, limits, direct stop reasons and schedule timing. Ordinary, KV-holding and async-KV queues are separate. |
 | `admission_windows.json` | Rate-limited helper outcomes/timings, branch counts, entered implementations and bounded samples. |
-| `executions.csv` | Worker host phases, joined to admission through a diagnostic ID carried in Store connector metadata. Unmatched executions remain unmatched. |
+| `executions.csv` | Worker host phases, joined to admission through a diagnostic ID carried on the scheduler output, with Store metadata as a compatibility fallback. Unmatched executions remain unmatched. |
 | `jobs.csv`, `batches.csv` | Save queue delay, existing readiness-event wait, grouped PUT bytes/time and completion/fence timing. |
 | `transfers.csv`, `loads.csv`, `lookups.csv` | Actual backend GET/PUT calls/results, worker load plans and scheduler external matches. |
 | `padding_status.json` | Bounded CPU all-reduce input/results and timestamps; separate from replay coordination. |
-| `summary.json` | File/active-worker/padding coverage, joined execution count, dropped records, malformed lines and incomplete spans. Startup files alone do not establish execution coverage. |
+| `summary.json` | DP coverage and per-Worker DP/TP/PCP/PP, sink source, Store instrumentation coverage, execution/padding counts, joined executions and malformed/incomplete/dropped records. Old files without sink markers retain `unknown` coverage. |
 
 The dispatch ID links one scheduler output to its Worker invocation. It does
 not align collective rounds across different DP ranks. Cross-host wall times
 require clock alignment; monotonic timestamps cannot be compared across hosts.
+The normal executor pickle transport preserves the diagnostic output attribute.
+Custom outputs/transports that discard it may leave local-only executions
+unmatched; the summarizer does not infer joins from counters or timestamps.
 
 ## Interpret an unfilled request batch
 
