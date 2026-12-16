@@ -28,6 +28,14 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_fastokens.py:
+#   Target: vllm.tokenizers.hf.get_cached_tokenizer.
+#   Why: ModelScope can bypass the Fastokens loader for Qwen3.5 and leave
+#        a native tokenizer paired with a Fastokens streaming decoder.
+#   How: Wrap the native backend before caching when both flags are set.
+#   Related PR: https://github.com/Zoezxb/vllm/pull/1
+#   Future plan: Remove when vLLM handles ModelScope subclass loaders.
+#
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
