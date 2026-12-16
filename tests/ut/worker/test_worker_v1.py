@@ -28,7 +28,7 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
+from vllm_ascend.utils import get_potential_max_tokens
 from vllm_ascend.worker import worker as worker_module
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
@@ -1087,7 +1087,7 @@ class TestNPUWorker(TestBase):
             # non_kv = 1000 + (9000-0) + 500 = 10500; upstream no longer clamps to 0
             ("negative_result", 1000, 9000, 9000, 0.8, 8500, 2000, int(8000 - 10500)),
             # AOT compilation resets the raw peak on main, but the tracker retains the earlier peak.
-            ("pre_compile_peak", 1000, 3200, 2000, 0.8, 8000, 6500, 4500 if vllm_version_is("0.35.0") else 3300),
+            ("pre_compile_peak", 1000, 3200, 2000, 0.8, 8000, 6500, 3300),
         )
         for name, non_torch, tracked_peak, raw_peak, gpu_util, init_free, after_free, expected in cases:
             with self.subTest(case=name):
@@ -1127,7 +1127,7 @@ class TestNPUWorker(TestBase):
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
-                self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.35.0") else tracked_peak)
+                self.assertEqual(worker.peak_activation_memory, tracked_peak)
                 self.assertEqual(result, expected)
                 worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
 
@@ -1359,16 +1359,11 @@ class TestNPUWorker(TestBase):
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
             mock_allocator.get_current_usage.assert_called_once()
-            if vllm_version_is("0.35.0"):
-                mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-                mock_context.__enter__.assert_called_once()
-                worker.model_runner.load_model.assert_called_once_with()
-            else:
-                assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
-                mock_context.__enter__.assert_not_called()
-                worker.model_runner.load_model.assert_called_once_with(
-                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
-                )
+            assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
+            mock_context.__enter__.assert_not_called()
+            worker.model_runner.load_model.assert_called_once_with(
+                weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+            )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):

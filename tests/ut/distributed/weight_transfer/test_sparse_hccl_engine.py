@@ -78,6 +78,8 @@ def test_upstream_broadcast_filters_empty_patches_and_syncs_npu(empty_only):
         patch("torch.cuda.is_available", return_value=False),
         patch.object(torch.npu, "is_available", return_value=True),
         patch.object(torch.npu, "current_stream", return_value=stream),
+        # v0.36.0rc0 reads the caller stream through torch.accelerator.
+        patch.object(torch.accelerator, "current_stream", return_value=stream),
     ):
         engine._broadcast_chunk([empty] if empty_only else [empty, full])
     if empty_only:

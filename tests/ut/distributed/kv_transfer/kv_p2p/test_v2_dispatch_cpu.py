@@ -114,8 +114,6 @@ def test_v2_hisparse_selection_uses_explicit_flag():
 @pytest.mark.parametrize(("chosen", "range_load"), [(-1, False), (0, False), (1, False), (0, True)])
 @pytest.mark.parametrize("num_external_tokens", [0, 16])
 def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_external_tokens):
-    if range_load and vllm_version_is("0.35.0"):
-        pytest.skip("Range loading was introduced by vLLM #54240")
     classes = facade()
     push = object.__new__(classes["MooncakePushConnector"])
     scheduler = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True), _reqs_need_send_layerwise={})

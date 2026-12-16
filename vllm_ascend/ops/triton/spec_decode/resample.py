@@ -8,7 +8,6 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
-from vllm_ascend.utils import vllm_version_is
 
 _RESAMPLE_BLOCK_SIZE = 1024
 
@@ -443,11 +442,8 @@ def resample(
         if draft_logits.stride(-1) != 1:
             raise ValueError("draft_logits vocabulary dimension must be contiguous")
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.35.0"):
-            vocab_size = min(vocab_size, draft_vocab_size)
-        else:
-            # Main treats target-only tokens as having zero draft mass.
-            assert draft_vocab_size <= vocab_size
+        # Main treats target-only tokens as having zero draft mass.
+        assert draft_vocab_size <= vocab_size
     elif draft_logits is None:
         draft_logits = target_logits.new_empty(1, 1, 1)
 

@@ -51,7 +51,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.utils import model_supports_dcp, vllm_version_is
+from vllm_ascend.utils import model_supports_dcp
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
@@ -454,11 +454,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         self.on_prefill_end(self.max_num_reqs)
 
         # A prefill producer can keep a multi-step drafter but verify no drafts.
-        verification_width = (
-            self.num_speculative_steps
-            if vllm_version_is("0.35.0")
-            else self.vllm_config.num_spec_tokens_for_verification
-        )
+        verification_width = self.vllm_config.num_spec_tokens_for_verification
         if verification_width <= 1:
             return
 

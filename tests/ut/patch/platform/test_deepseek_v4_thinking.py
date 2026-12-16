@@ -5,8 +5,6 @@ from unittest.mock import MagicMock
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers import deepseek_v4
 
-from vllm_ascend.utils import vllm_version_is
-
 
 class FakeTokenizer:
     vocab_size = 1
@@ -30,9 +28,6 @@ def test_deepseek_v4_reasoning_effort_accepts_latest_values():
 
 def test_reasoning_effort_enables_thinking_unless_user_overrides():
     def resolve(request: ChatCompletionRequest):
-        if vllm_version_is("0.35.0"):
-            return request.build_chat_params(None, "auto")
-
         from vllm.renderers.base import BaseRenderer
 
         renderer = MagicMock(chat_template_config=None)

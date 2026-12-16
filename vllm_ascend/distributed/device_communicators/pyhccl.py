@@ -16,6 +16,8 @@
 #
 
 
+from typing import Any
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
@@ -137,6 +139,21 @@ class PyHcclCommunicator:
             torch.npu.synchronize(self.device)
             self.hccl.hcclCommDestroy(self.comm)
 
+    def _resolve_acl_stream(self, stream: Any | None) -> aclrtStream_t:
+        """Resolve the aclrtStream handle, adapting generic torch.Stream objects.
+
+        vLLM weight-transfer engines obtain the caller stream via
+        ``torch.accelerator.current_stream()``, which returns a base
+        ``torch.Stream`` on NPU without the torch_npu handle. Falling back to
+        ``torch.npu.current_stream(self.device)`` keeps the same current-stream
+        semantics while exposing ``npu_stream``.
+        """
+        if stream is None:
+            stream = current_stream()
+        elif not hasattr(stream, "npu_stream"):
+            stream = torch.npu.current_stream(self.device)
+        return aclrtStream_t(stream.npu_stream)
+
     def all_reduce(self, in_tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None) -> torch.Tensor:
         if self.disabled:
             return None
@@ -151,8 +168,6 @@ class PyHcclCommunicator:
 
         out_tensor = torch.empty_like(in_tensor)
 
-        if stream is None:
-            stream = current_stream()
         self.hccl.hcclAllReduce(
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
@@ -160,7 +175,7 @@ class PyHcclCommunicator:
             hcclDataTypeEnum.from_torch(in_tensor.dtype),
             hcclRedOpTypeEnum.from_torch(op),
             self.comm,
-            aclrtStream_t(stream.npu_stream),
+            self._resolve_acl_stream(stream),
         )
         return out_tensor
 
@@ -172,8 +187,6 @@ class PyHcclCommunicator:
         assert tensor.device == self.device, (
             f"this hccl communicator is created to work on {self.device}, but the input tensor is on {tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
         buffer = buffer_type(tensor.data_ptr())
         self.hccl.hcclBroadcast(
             buffer,
@@ -181,5 +194,5 @@ class PyHcclCommunicator:
             hcclDataTypeEnum.from_torch(tensor.dtype),
             src,
             self.comm,
-            aclrtStream_t(stream.npu_stream),
+            self._resolve_acl_stream(stream),
         )

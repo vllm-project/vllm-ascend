@@ -20,6 +20,13 @@ def config():
     from vllm.config import KVTransferConfig
 
     return NS(
+        attention_config=NS(
+            hisparse_config=NS(
+                device_buffer_size=None,
+                eager_host_mirror=True,
+                auto_total_host_mem_gib=None,
+            )
+        ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_both",

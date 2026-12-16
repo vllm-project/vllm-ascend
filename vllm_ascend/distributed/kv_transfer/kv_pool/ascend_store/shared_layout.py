@@ -19,7 +19,6 @@ from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
-from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,12 +387,7 @@ class SharedPoolLayout:
     def _make_layout(self, specs):
         # Mooncake computes addresses for this group. SharedPoolLayout.key
         # builds the external keys, so the layer range is local to the group.
-        if not vllm_version_is("0.35.0"):
-            metadata = store_layout.KeyMetadata(
-                self.metadata.model_name, self.rank, 0, 0, layer_range=(0, len(self.specs))
-            )
-        else:
-            metadata = store_layout.KeyMetadata(self.metadata.model_name, self.rank, 0, 0, pp_rank=0)
+        metadata = store_layout.KeyMetadata(self.metadata.model_name, self.rank, 0, 0, layer_range=(0, len(self.specs)))
         kwargs = dict(
             metadata=metadata,
             block_size=self.block_size,

@@ -43,7 +43,6 @@ from vllm_ascend.attention.mxfp_v_scale import (
 )
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -447,19 +446,9 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
     )
-    if vllm_version_is("0.35.0"):
-        # Release looks up each count by request ID after sorting.
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(
-                {"req-0": 3, "req-1": 1, "req-2": 0, "req-3": 0},
-                {"req-0": 1, "req-1": 1, "req-2": 4, "req-3": 1},
-                2,
-            )
-        )
-    else:
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
-        )
+    runner.adaptive_verification = SimpleNamespace(
+        _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
+    )
 
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, None)):
         gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
@@ -467,9 +456,6 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
     scheduled, base, budget = runner.adaptive_verification._batch_budget
     assert budget == 2
-    if vllm_version_is("0.35.0"):
-        scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
-        base = [base[req_id] for req_id in gathered.req_ids]
     np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
     np.testing.assert_array_equal(base, [1, 1, 1, 4])
 
@@ -1457,9 +1443,6 @@ def test_pcp_manager_cls():
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.35.0"):
-        return SimpleNamespace(broadcast_group=group)
-
     from vllm.distributed.pp_transport import NcclBroadcast
 
     device = torch.device("cpu")
@@ -1472,8 +1455,6 @@ def _pp_handler_with_group(group):
 
 
 def _pp_handler_groups(handler):
-    if vllm_version_is("0.35.0"):
-        return (handler.broadcast_group,)
     return tuple(channel.group for channel in handler.broadcasts.values())
 
 
@@ -2204,10 +2185,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.35.0"):
-            assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
-        else:
-            batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
+        batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
@@ -2221,8 +2199,7 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.35.0"):
-        assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
+    assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
 
@@ -3465,11 +3442,7 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
 
 def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
-        _batch_budget=(
-            ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
-            if vllm_version_is("0.35.0")
-            else (np.array([2, 1]), np.array([1, 4]), 1)
-        ),
+        _batch_budget=(np.array([2, 1]), np.array([1, 4]), 1),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),
         _stale_confidences=[SimpleNamespace(np=np.array([[0.5, 0.01], [0.9, 0.8]]))],
         _stale_idx=0,

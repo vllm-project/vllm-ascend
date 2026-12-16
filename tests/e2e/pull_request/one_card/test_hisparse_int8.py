@@ -12,7 +12,7 @@ from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.binding import _quantized_indexer_views, write_hisparse_indexer_c8
 from vllm_ascend.hisparse.c8 import pack_c8_components
-from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_ascend_device_type, vllm_version_is
+from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_ascend_device_type
 
 
 @pytest.fixture(autouse=True)
@@ -128,10 +128,7 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
     runtime.hot_block_table = table
     runtime.request_state_indices = torch.zeros(1, dtype=torch.int32, device="npu")
     runtime.max_union_rows = hot_size
-    if vllm_version_is("0.35.0"):
-        runtime.region_stride = hot_size
-    else:
-        runtime.hot_buffer_stride = hot_size
+    runtime.hot_buffer_stride = hot_size
     runtime.index_group = SimpleNamespace(
         device_global_indices=tags,
         lru_slots=lru,
@@ -147,12 +144,8 @@ def test_int8_resolver_refill_attention(capture, clip_capacity):
     )
     resident_handle = SimpleNamespace(block_table=resident, view=runtime.hot)
 
-    if vllm_version_is("0.35.0"):
-        launch_residency_kernel = runtime._resolve_residency
-        handle_arg = {"resident": resident_handle}
-    else:
-        launch_residency_kernel = runtime._launch_residency_kernel
-        handle_arg = {"device_handle": resident_handle}
+    launch_residency_kernel = runtime._launch_residency_kernel
+    handle_arg = {"device_handle": resident_handle}
 
     def forward():
         launch_residency_kernel(

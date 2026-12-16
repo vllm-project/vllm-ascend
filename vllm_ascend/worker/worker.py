@@ -52,6 +52,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -136,14 +137,8 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
-else:
-    from vllm.distributed.pp_transport import AsyncIntermediateTensors
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -894,10 +889,6 @@ class NPUWorker(GPUWorker):
         ):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
-            if vllm_version_is("0.35.0"):
-                peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
-                release_peak_increase = peak - profile_result.before_profile.torch_peak
-
         # On main, memory_profiling has already included any pre-compile peak.
         # Graph capture runs later in compile_or_warm_up_model().
         if release_peak_increase is not None:
@@ -1132,7 +1123,7 @@ class NPUWorker(GPUWorker):
             empty_cache_context = nullcontext()
 
         with empty_cache_context, set_current_vllm_config(self.vllm_config):
-            if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
+            if self.vllm_config.model_config.enable_sleep_mode:
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
                     weights_allocation_context=context,
@@ -1660,7 +1651,7 @@ class NPUWorker(GPUWorker):
                 uniform_decode=True,
                 is_idle_dp=True,
                 num_active_loras=0,
-                **({} if vllm_version_is("0.35.0") else {"allow_skip_drafts": True}),
+                allow_skip_drafts=True,
             )
 
     def probe_forward(self) -> str | None:

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import copy
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -12,6 +13,31 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import register_kvpp_draft_layers
+from vllm_ascend.utils import vllm_version_is
+
+
+def scheduler_config_for_worker(worker_config):
+    """Scheduler-side view of one worker config.
+
+    vLLM main derives it by deep-copying the worker config
+    (``generate_scheduler_kv_cache_config``); v0.36.0rc0 builds the scheduler
+    config inside ``plan_kv_cache``, so the deep copy is the faithful
+    equivalent for these contract tests.
+    """
+    if vllm_version_is("0.36.0rc0"):
+        return copy.deepcopy(worker_config)
+    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+    return generate_scheduler_kv_cache_config([worker_config])
+
+
+def project_groups_to_worker(groups, worker_layer_configs):
+    """Project whole-model KV cache groups onto one worker's layers."""
+    if vllm_version_is("0.36.0rc0"):
+        return [group.for_layers(worker_layer_configs) for group in groups]
+    from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+
+    return _project_kv_cache_groups_to_worker(groups, worker_layer_configs)
 
 
 def layer_name(index):

@@ -208,3 +208,15 @@ class NPUCommunicator(DeviceCommunicatorBase):
             return self.quantized_ar.all_reduce(input_)
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())
+
+    def retire_device_collectives(self):
+        """Keep the NPU communicator live after a fault-tolerant scale-down.
+
+        vLLM v0.36.0rc0 wraps retired device collectives in FTOnlyCommunicator,
+        which rejects the Ascend all2all manager because it does not expose the
+        upstream NCCL dispatch/combine methods. Ascend expert-parallel all2all
+        (MC2/MegaMoe) masks dead ranks on the host side instead of retiring
+        NCCL collectives, and the pre-rc0 lane never retired them, so returning
+        the communicator unchanged preserves the supported scale-down path.
+        """
+        return self

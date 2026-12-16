@@ -36,7 +36,6 @@ from tests.e2e.pull_request.utils import (
     _check_prefill_token,
     _run_speculative_decoding,
 )
-from vllm_ascend.utils import vllm_version_is
 
 QWEN36_DENSE_MODEL = os.getenv("PR20361_TARGET_MODEL", "Qwen/Qwen3.6-27B")
 QWEN36_DSPARK_DRAFT_MODEL = os.getenv("PR20361_DRAFT_MODEL", "rainney/Qwen3.6-27B-DSpark")
@@ -133,8 +132,6 @@ def test_qwen36_27b_dspark_acceptance_tp2(
 
 
 def _count_verification_tokens(scheduled, drafts):
-    if vllm_version_is("0.35.0"):
-        return sum(scheduled.values()), sum(len(drafts.get(req_id, ())) for req_id in scheduled)
     return int(scheduled.sum()), int(drafts.sum())
 
 

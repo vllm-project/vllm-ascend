@@ -10,8 +10,6 @@ from collections.abc import Sequence
 
 from vllm.v1.core.single_type_kv_cache_manager import KVCacheBlock, MambaManager
 
-from vllm_ascend.utils import vllm_version_is
-
 _original_get_num_blocks_to_allocate = MambaManager.get_num_blocks_to_allocate
 
 
@@ -40,11 +38,7 @@ class AscendMambaManager(MambaManager):
             if num_local_computed_tokens is not None
             else len(new_computed_blocks) * self.block_size
         )
-        retention_kwargs = (
-            {}
-            if vllm_version_is("0.35.0")
-            else {"num_prompt_tokens": num_prompt_tokens, "retention_interval": retention_interval}
-        )
+        retention_kwargs = {"num_prompt_tokens": num_prompt_tokens, "retention_interval": retention_interval}
         num_new_blocks = _original_get_num_blocks_to_allocate(
             self,
             request_id,
@@ -65,7 +59,7 @@ class AscendMambaManager(MambaManager):
         # what local prefix-cache hits cover; sync loading when
         # num_tokens_main_model exceeds total_computed_tokens.)
         # vLLM #70743 includes the transferred state in new prefix-cache admissions.
-        if not vllm_version_is("0.35.0") and self.prefix_caching and not self.req_to_blocks[request_id]:
+        if self.prefix_caching and not self.req_to_blocks[request_id]:
             return num_new_blocks
         has_external_tokens = total_computed_tokens > local_hit_tokens
         has_new_scheduled_tokens = num_tokens_main_model > total_computed_tokens

@@ -11,6 +11,33 @@ from dataclasses import dataclass, field, fields
 
 from vllm.v1 import kv_cache_interface as kvi
 
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.36.0rc0"):
+    # v0.36.0rc0 dropped ``KVCacheGroup.distinct_specs`` (the deduplicated
+    # per-layer spec tuple); Ascend pool scheduling and the layerwise key
+    # builders still consume it, so restore the main-lane property.
+    setattr(  # noqa: B010
+        kvi.KVCacheGroup,
+        "distinct_specs",
+        property(lambda self: tuple(dict.fromkeys(self.kv_cache_specs.values()))),
+    )
+
+    # v0.36.0rc0 turned ``KVCacheConfig.needs_kv_cache_zeroing`` into a plain
+    # field that the planner resolves; main derives it in ``__post_init__``
+    # from the cache groups. Ascend builds cache configs directly in several
+    # places (the KVCacheConfigBuilder and the copied schedulers), so restore
+    # main's derivation on construction. The planner still overwrites the
+    # field afterwards when it knows every pipeline stage.
+    _kvcacheconfig_init = kvi.KVCacheConfig.__init__
+
+    def _kvcacheconfig_init_with_zeroing(self, *args: object, **kwargs: object) -> None:
+        _kvcacheconfig_init(self, *args, **kwargs)
+        if self.needs_kv_cache_zeroing is False:
+            self.needs_kv_cache_zeroing = self.has_mamba_layers or self.has_mixed_precision_kv_cache
+
+    kvi.KVCacheConfig.__init__ = _kvcacheconfig_init_with_zeroing  # type: ignore[method-assign]
+
 
 @dataclass(frozen=True, kw_only=True)
 class LegacyMambaSpec(kvi.MambaSpec):

@@ -22,7 +22,6 @@ from vllm.v1.kv_offload.tiering.spec import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 class _NPUWorkerMixin:
@@ -126,10 +125,9 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
 
             tier_context: Any = primary_tier.get_kv_memoryview()
             manager_kwargs: dict[str, Any] = dict(primary_tier=primary_tier, secondary_tiers=secondary_tiers)
-            if not vllm_version_is("0.35.0"):
-                tier_context = tiering_spec.ParentContext(lock=Lock(), kv_view=tier_context)
-                # The factory and manager share the lock for deferred CPU allocations.
-                manager_kwargs["lock"] = tier_context.lock
+            tier_context = tiering_spec.ParentContext(lock=Lock(), kv_view=tier_context)
+            # The factory and manager share the lock for deferred CPU allocations.
+            manager_kwargs["lock"] = tier_context.lock
             for i, tier_config in enumerate(self.secondary_tier_configs):
                 tier = tiering_spec.SecondaryTierFactory.create_secondary_tier(tier_config, tier_context, self)
                 secondary_tiers.append(tier)

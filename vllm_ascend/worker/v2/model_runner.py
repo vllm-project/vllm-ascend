@@ -34,6 +34,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.pp_transport import NcclBroadcast
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
@@ -130,7 +131,6 @@ from vllm_ascend.utils import (
     lmhead_tp_pad_rows,
     requires_lmhead_dp_sync,
     should_skip_allreduce_across_dp_group,
-    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
@@ -141,11 +141,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
-
-if not vllm_version_is("0.35.0"):
-    from vllm.distributed.pp_transport import NcclBroadcast
-
-
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -223,15 +218,12 @@ class NPUModelRunner(GPUModelRunner):
         if self.use_pp:
             assert self.pp_handler is not None
             broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.35.0"):
-                old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
-            else:
-                sampled_broadcast = self.pp_handler.broadcasts["sampled"]
-                assert isinstance(sampled_broadcast, NcclBroadcast)
-                old_broadcast_group = sampled_broadcast.group
-                for channel in self.pp_handler.broadcasts.values():
-                    assert isinstance(channel, NcclBroadcast) and channel.group is old_broadcast_group
-                    broadcasts.append(channel)
+            sampled_broadcast = self.pp_handler.broadcasts["sampled"]
+            assert isinstance(sampled_broadcast, NcclBroadcast)
+            old_broadcast_group = sampled_broadcast.group
+            for channel in self.pp_handler.broadcasts.values():
+                assert isinstance(channel, NcclBroadcast) and channel.group is old_broadcast_group
+                broadcasts.append(channel)
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
@@ -241,11 +233,8 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.35.0"):
-                    self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
-                else:
-                    for channel in broadcasts:
-                        channel.group = broadcast_group
+                for channel in broadcasts:
+                    channel.group = broadcast_group
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
@@ -349,9 +338,7 @@ class NPUModelRunner(GPUModelRunner):
             from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
-        verification_width = (
-            self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
-        )
+        verification_width = vllm_config.num_spec_tokens_for_verification
         self.decode_query_len = verification_width + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -1050,8 +1037,7 @@ class NPUModelRunner(GPUModelRunner):
             req_ids = batch_state.req_ids
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
             if (
-                not vllm_version_is("0.35.0")
-                and self.adaptive_verification is not None
+                self.adaptive_verification is not None
                 and batch_state.num_draft_tokens_np is not None
                 and batch_state.req_ids != req_ids
             ):
@@ -1207,10 +1193,7 @@ class NPUModelRunner(GPUModelRunner):
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
             self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
-            if vllm_version_is("0.35.0"):
-                reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
-            else:
-                reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
+            reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
             cu_num_logits, query_start_loc, total_num_draft_tokens, num_admitted_draft_tokens = reallocated
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
@@ -1830,13 +1813,8 @@ class NPUModelRunner(GPUModelRunner):
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
-        if vllm_version_is("0.35.0"):
-            slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
-            capacities = np.array(list(scheduled.values()))
-            base_tokens = sum(non_draft.values())
-        else:
-            capacities = scheduled
-            base_tokens = int(non_draft.sum())
+        capacities = scheduled
+        base_tokens = int(non_draft.sum())
         confidence = manager._stale_confidences[manager._stale_idx].np[slots].astype(np.float64)
         num_reqs = len(capacities)
         valid = np.arange(manager.num_speculative_steps)[None, :] < capacities[:, None]

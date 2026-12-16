@@ -28,7 +28,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -43,6 +43,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
+from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.packed_tensor"
 _ALIGNED_CAPACITY = 16
@@ -136,6 +137,9 @@ def _stub_torch_npu():
             patch.object(torch, "empty", _fake_empty),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
+            # v0.36.0rc0 wraps the packing loop in torch.accelerator.device_index;
+            # a CPU host has no accelerator, so neutralize the context manager.
+            patch.object(torch.accelerator, "device_index", lambda *a, **kw: nullcontext()),
             patch.object(torch, "Event", MagicMock()),
             patch.object(torch.Tensor, "record_stream", return_value=None),
         ):
@@ -1303,7 +1307,15 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     expected = [streams[i % num_buffers] for i in range(7)]
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
     contexts = [call.args[0] for call in context.call_args_list]
-    assert contexts[1::2] == expected
+    # v0.36.0rc0 enters the caller stream directly (through
+    # torch.accelerator.device_index + the stream object) instead of
+    # torch.cuda.stream, so every recorded context is a broadcast slot;
+    # the main lane records the packing context first and the broadcast
+    # slot second.
+    if vllm_version_is("0.36.0rc0"):
+        assert contexts == expected
+    else:
+        assert contexts[1::2] == expected
     assert active == []
     assert pending == []
     assert packed_items == 7
