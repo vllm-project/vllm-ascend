@@ -1077,7 +1077,10 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
         "d": _decode_index_layer(aliases[1], c8=c8),
     }
     state = FlashModelState.__new__(FlashModelState)
-    state.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+    )
     state.device = torch.device("cpu")
     state.initialize_kv_cache(
         SimpleNamespace(
@@ -1102,6 +1105,8 @@ def test_decode_index_pages_are_shared_by_physical_cache(c8):
     else:
         assert layers["a"].decode_index_scales is None
         assert layers["b"].decode_index_scales is None
+        assert all(layer.pool_refresh is state._pool_refresh for layer in layers.values())
+        torch.testing.assert_close(state._pool_refresh, torch.zeros(8, dtype=torch.int32))
 
 
 @pytest.mark.parametrize("c8", [False, True])
