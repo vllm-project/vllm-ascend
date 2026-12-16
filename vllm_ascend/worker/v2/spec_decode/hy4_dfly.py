@@ -52,12 +52,13 @@ class AscendHY4DFlySpeculator(AscendDFlashSpeculator):
             snapshot = torch.full_like(attention.topk_indices_buffer, -1)
             self._target_snapshots[index] = snapshot
 
-            def capture(module, args, kwargs, output, buffer=snapshot):
-                hidden = kwargs.get("hidden_states", args[1] if len(args) > 1 else None)
-                count = hidden.shape[0]
+            def capture(module, args, output, buffer=snapshot):
+                # HYV4MLAAttention returns one row per token regardless of
+                # whether its inputs were passed by position or by keyword.
+                count = output.shape[0]
                 buffer[:count].copy_(module.topk_indices_buffer[:count])
 
-            self._snapshot_hooks.append(attention.register_forward_hook(capture, with_kwargs=True))
+            self._snapshot_hooks.append(attention.register_forward_hook(capture))
         for draft, index in zip(model.model.layers, model.config.target_kv_layers, strict=True):
             source = layers[index].self_attn.mla_attn.mla_attn
             dest = draft.self_attn.mla_attn.mla_attn
