@@ -10,10 +10,10 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.models.qwen4_exp.common.ops.ple import ple_conv as upstream_ple_conv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.models.qwen4_exp import ple as ple_adapter
 from vllm_ascend.models.qwen4_exp.ple import _ple_conv_ascend, patch_upstream_ple_short_conv
@@ -103,12 +103,13 @@ def test_internal_checkpoint_matches_prefill_resume(monkeypatch):
     from vllm.model_executor.layers.mamba import mamba_utils
 
     patch_upstream_ple_short_conv()
-    layer_cls = ple_adapter.AscendQwen4ExpPLELayer
+    layer_cls = ple_adapter.AscendPLELayer
     layer = layer_cls.__new__(layer_cls)
     torch.nn.Module.__init__(layer)
     layer.prefix = "ple"
     layer.short_conv_dilation = 3
     layer.conv_state_len = 9
+    layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_state_len)
     layer.num_spec_tokens = 3
     channels = 8192  # Qwen4-35B-A3B: four residual streams of width 2048.
     layer.hc_hidden_size = channels
@@ -156,14 +157,14 @@ def test_internal_checkpoint_matches_prefill_resume(monkeypatch):
     prefill_start = 5  # One regular decode token and four speculative tokens.
     checkpoint_slot, active_slot = 4, 2
     spec = layer.get_kv_cache_spec(config)
-    legacy_checkpoint_spec = "num_prefill_checkpoint_blocks" in MambaSpec.__dataclass_fields__
+    detached = "mamba_prefill_checkpoints" in CommonAttentionMetadata.__dataclass_fields__
     table = [
         [1, 0, 0, 0, 0],
         [3, 0, 0, 0, 0],
-        [checkpoint_slot if legacy_checkpoint_spec else NULL_BLOCK_ID, active_slot, 0, 0, 0],
+        [NULL_BLOCK_ID if detached else checkpoint_slot, active_slot, 0, 0, 0],
     ]
     common = _common_metadata([1, 4, prefill_len], [65, 68, prefill_len], table, [False, False, True])
-    if not legacy_checkpoint_spec:
+    if detached:
         # Main receives detached pages from the scheduler; the release builder
         # selects its checkpoint page directly from the untrimmed block table.
         common.mamba_prefill_checkpoints = {2: (boundary, checkpoint_slot)}
