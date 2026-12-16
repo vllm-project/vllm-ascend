@@ -908,6 +908,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
         validate_turboquant(vllm_config)
+        _align_final_prefill_skip_layers(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
 
@@ -946,7 +947,7 @@ class NPUPlatform(Platform):
     @classmethod
     def set_additional_forward_context(
         cls,
-        attn_metadata: dict[str, Any],
+        attn_metadata: dict[str, Any] | None,
         vllm_config: VllmConfig,
         dp_metadata,
         num_tokens: int = 0,
@@ -958,7 +959,7 @@ class NPUPlatform(Platform):
         """set additional forward context for ascend npus.
 
         Args:
-            attn_metadata (dict[str, Any]): attention metadata for all layers.
+            attn_metadata (dict[str, Any] | None): attention metadata for all layers.
             vllm_config (VllmConfig): configuration of vllm.
             dp_metadata (Dpmetadata): metadata for data parallelism.
                 lack of typehint because of circular import.
@@ -1128,6 +1129,37 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
         ", ".join(gqa_layer_ids),
         cache_config.cache_dtype,
     )
+
+
+def _align_final_prefill_skip_layers(vllm_config) -> None:
+    """final-prefill export requires identical P/D logical layouts.
+
+    TurboQuant boundary protection (first/last N attention layers kept at the
+    native dtype) creates a mixed-dtype page pool that the export ABI cannot
+    represent. When final-prefill export is enabled, reject unsupported
+    connectors before touching the skip list, then clear it so the decode side
+    keeps a single dtype and layouts match the producer.
+    """
+    cc = getattr(vllm_config, "cache_config", None)
+    tc = getattr(vllm_config, "kv_transfer_config", None)
+    if cc is None or tc is None:
+        return
+    extra = getattr(tc, "kv_connector_extra_config", None) or {}
+    if not isinstance(extra, dict) or not extra.get("final_prefill_export"):
+        return
+    connector = getattr(tc, "kv_connector", None)
+    if connector != "MooncakeConnectorV1":
+        raise ValueError(f"Final-prefill export requires MooncakeConnectorV1; got {connector!r}")
+    if not str(getattr(cc, "cache_dtype", "")).startswith("turboquant_"):
+        return
+    skip = list(getattr(cc, "kv_cache_dtype_skip_layers", None) or [])
+    if skip:
+        cc.kv_cache_dtype_skip_layers = []
+        logger.warning(
+            "final-prefill export: cleared %d turboquant boundary skip layers "
+            "so P/D layouts match (accuracy impact expected; verify with an accuracy run)",
+            len(skip),
+        )
 
 
 def _normalize_sleep_backend(model_config) -> None:

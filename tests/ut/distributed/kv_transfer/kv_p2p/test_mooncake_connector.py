@@ -5589,5 +5589,23 @@ def test_head_reformat_preserves_token_head_order_at_scatter_boundary(monkeypatc
     assert captured[0]["cache_mode"] == "Norm"
 
 
+def test_export_kv_cache_requires_local_metadata():
+    receiver = types.SimpleNamespace(
+        remote_export_metadata={("engine", 18081): types.SimpleNamespace()},
+        export_metadata=None,
+    )
+    req_meta = {"remote_host": "127.0.0.1", "remote_handshake_port": 18081, "remote_engine_id": "engine"}
+    with pytest.raises(AssertionError):
+        KVCacheRecvingThread._export_kv_cache(receiver, req_meta)
+
+
+def test_save_kv_layer_requires_send_thread():
+    connector = types.SimpleNamespace(
+        connector_worker=types.SimpleNamespace(final_prefill_exporter=object(), kv_send_thread=None)
+    )
+    with pytest.raises(AssertionError):
+        MooncakeConnector.save_kv_layer(connector, "layer", object(), object())
+
+
 if __name__ == "__main__":
     unittest.main()

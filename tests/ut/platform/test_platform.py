@@ -26,6 +26,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
+    _align_final_prefill_skip_layers,
     _fix_upstream_eplb_config,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
@@ -3256,3 +3257,71 @@ def test_mxfp_block_size(backends, size, expected):
 def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
     with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
         _resolve_mxfp_size(backends, size, hybrid=True)
+
+
+# These exercise the startup hook called from Platform.check_and_update_config.
+# Do not replace them with direct final_prefill_mode() calls: V2/Hybrid never
+# reach that function.
+def _final_prefill_config(
+    connector, *, export="c8_to_tq4", cache_dtype="turboquant_4bit_nc", skip=("layer.0", "layer.1")
+):
+    extra = {"final_prefill_export": export} if export is not None else {}
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            cache_dtype=cache_dtype,
+            kv_cache_dtype_skip_layers=list(skip),
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector=connector,
+            kv_connector_extra_config=extra,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "connector",
+    ["MooncakeConnectorV2", "MooncakeHybridConnector", "MooncakeLayerwiseConnector", None],
+)
+def test_final_prefill_rejects_non_v1_before_clearing(connector):
+    config = _final_prefill_config(connector)
+    with pytest.raises(ValueError, match="MooncakeConnectorV1"):
+        _align_final_prefill_skip_layers(config)
+    assert config.cache_config.kv_cache_dtype_skip_layers == ["layer.0", "layer.1"]
+
+
+def test_final_prefill_rejects_non_v1_before_dtype_check():
+    config = _final_prefill_config("MooncakeConnectorV2", cache_dtype="bfloat16")
+    with pytest.raises(ValueError, match="MooncakeConnectorV1"):
+        _align_final_prefill_skip_layers(config)
+    assert config.cache_config.kv_cache_dtype_skip_layers == ["layer.0", "layer.1"]
+
+
+def test_final_prefill_rejects_non_v1_with_empty_skip_layers():
+    config = _final_prefill_config("MooncakeConnectorV2", skip=())
+    with pytest.raises(ValueError, match="MooncakeConnectorV1"):
+        _align_final_prefill_skip_layers(config)
+    assert config.cache_config.kv_cache_dtype_skip_layers == []
+
+
+def test_final_prefill_v1_clears_turboquant_skip_layers():
+    config = _final_prefill_config("MooncakeConnectorV1")
+    _align_final_prefill_skip_layers(config)
+    assert config.cache_config.kv_cache_dtype_skip_layers == []
+
+
+def test_final_prefill_v1_non_turboquant_leaves_skip_layers():
+    config = _final_prefill_config("MooncakeConnectorV1", cache_dtype="bfloat16")
+    _align_final_prefill_skip_layers(config)
+    assert config.cache_config.kv_cache_dtype_skip_layers == ["layer.0", "layer.1"]
+
+
+def test_final_prefill_without_export_leaves_skip_layers():
+    config = _final_prefill_config("MooncakeConnectorV2", export=None)
+    _align_final_prefill_skip_layers(config)
+    assert config.cache_config.kv_cache_dtype_skip_layers == ["layer.0", "layer.1"]
+
+
+def test_final_prefill_v1_empty_skip_layers_is_noop():
+    config = _final_prefill_config("MooncakeConnectorV1", skip=())
+    _align_final_prefill_skip_layers(config)
+    assert config.cache_config.kv_cache_dtype_skip_layers == []
