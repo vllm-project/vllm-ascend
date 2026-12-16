@@ -140,7 +140,11 @@ def _stage(monkeypatch, partitions: tuple[tuple[int, int], ...], rank: int, shar
     config = _config()
     runtime = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=4),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=len(partitions), prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=len(partitions),
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=1,
+        ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(v41_model, "get_pp_indices", lambda layers, r, size: partitions[r])
@@ -300,7 +304,14 @@ def test_all_dependencies_survive_multiple_stage_forwarding(runtime, monkeypatch
 @pytest.mark.parametrize("draft_layers", [0, 3])
 def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monkeypatch, lengths, draft_layers):
     config = make_cache_config(17, head_size=8, index_size=4, draft_layers=draft_layers)
-    global_specs = {n: s for g in config.kv_cache_groups for n, s in g.kv_cache_spec.kv_cache_specs.items()}
+    global_groups = config.kv_cache_groups
+    global_specs = {n: s for g in global_groups for n, s in g.kv_cache_spec.kv_cache_specs.items()}
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    global_groups = [
+        KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size, group.dcp_sharded)
+        for group in global_groups
+    ]
     partitions = _partitions(lengths)
     planner = SimpleNamespace(
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
@@ -317,7 +328,7 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
             or (".mtp." in "." + name and end == 40)
             or (".layers." in name and start <= int(name.split(".layers.")[1].split(".")[0]) < end)
         }
-        stage_groups = [_project_kv_cache_groups_to_worker(config.kv_cache_groups, local)]
+        stage_groups = [_project_kv_cache_groups_to_worker(global_groups, local)]
         if not draft_layers:
             # Also cover stage-local backbone grouping used for profiling.
             stage_groups.append(make_cache_groups(group_cache_specs(local)))
@@ -391,7 +402,7 @@ class _ModelLayer(torch.nn.Module):
         self.layer_idx = index
         self.engram = None
 
-    def forward(self, positions, hidden, pre_mix, scaling, input_ids=None):
+    def forward(self, positions, hidden, pre_mix, scaling, input_ids=None, **kwargs):
         del positions, scaling, input_ids
         hidden = (hidden.float() + pre_mix.unsqueeze(-1) * (self.layer_idx + 1)).to(hidden.dtype)
         return hidden, pre_mix + (self.layer_idx + 1) / 8
@@ -492,7 +503,7 @@ def test_replay_preserves_pp_states_and_full_source_writes(runtime, monkeypatch,
         }
         for layer in model.layers[start:end]:
 
-            def forward(positions, hidden, mix, unused, input_ids=None, layer=layer):
+            def forward(positions, hidden, mix, unused, input_ids=None, layer=layer, **kwargs):
                 n, index = len(positions), layer.layer_idx
                 calls[index] = positions.tolist()
                 if index == 2:

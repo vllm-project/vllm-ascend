@@ -689,28 +689,24 @@ def test_client_handler_mismatch(server_config):
         mock_addr = ("192.168.1.1", 12345)
 
         # Send mismatched data
-        mismatch_data = {
-            "label": "JOIN",
-            "content": {
-                "device_id": 1,  # mismatched ID
-                "model_path": "/wrong/model",
-                "tp": 2,
-                "pp": 2,
-                "port": 9090,
-            },
+        mismatch_content: dict[str, object] = {
+            "device_id": 1,  # mismatched ID
+            "model_path": "/wrong/model",
+            "tp": 2,
+            "pp": 2,
+            "port": 9090,
         }
+        mismatch_data = {"label": "JOIN", "content": mismatch_content}
         mock_conn.recv.return_value = json.dumps(mismatch_data).encode("utf-8")
 
         server.register_handler(mock_conn, mock_addr)
 
-        assert isinstance(mismatch_data["content"], dict)
-
         # Verify response
         mismatch_tuple = (
-            mismatch_data["content"]["device_id"],
-            mismatch_data["content"]["model_path"],
-            mismatch_data["content"]["tp"],
-            mismatch_data["content"]["pp"],
+            mismatch_content["device_id"],
+            mismatch_content["model_path"],
+            mismatch_content["tp"],
+            mismatch_content["pp"],
         )
 
         server_tuple = (

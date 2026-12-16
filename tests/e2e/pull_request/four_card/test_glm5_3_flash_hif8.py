@@ -148,7 +148,6 @@ def test_glm53flash_hif8_tp4(tmp_path, monkeypatch, prefix_caching):
         block_size=128,
         enable_chunked_prefill=True,
         enable_prefix_caching=prefix_caching,
-        mamba_cache_mode="align" if prefix_caching else "none",
         kv_cache_dtype="hif8",
         gpu_memory_utilization=0.8,
         seed=1024,

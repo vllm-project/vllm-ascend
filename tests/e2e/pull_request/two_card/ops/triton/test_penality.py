@@ -55,7 +55,7 @@ def pack_prompt_bin_mask(
     Bit-pack per-request prompt token sets into int32 words.
     """
     num_packed = (vocab_size + 31) // 32
-    dense = np.zeros((num_status, num_packed * 32), dtype=np.uint8)
+    dense: np.ndarray = np.zeros((num_status, num_packed * 32), dtype=np.uint8)
     for row, ids in enumerate(prompt_token_ids):
         dense[row, ids] = 1
     packed = np.packbits(dense, axis=-1, bitorder="little")
@@ -215,7 +215,7 @@ def create_test_data(
     if spec_decode_groups:
         rows_per_req = num_speculative_tokens + 1
         flat_req = np.minimum(np.arange(num_tokens) // rows_per_req, num_status - 1)
-        flat_pos = np.arange(num_tokens) % rows_per_req
+        flat_pos: np.ndarray = np.arange(num_tokens) % rows_per_req
         idx_mapping = torch.from_numpy(flat_req.astype(np.int32)).to(device)
         expanded_local_pos = torch.from_numpy(flat_pos.astype(np.int32)).to(device)
     else:

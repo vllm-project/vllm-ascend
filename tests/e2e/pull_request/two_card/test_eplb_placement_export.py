@@ -121,7 +121,7 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
             consumed_event=upstream.CpuGpuEvent(),
             is_last_result=layer == len(old) - 1,
         )
-        upstream._move_to_workspace(model_state=model_state, ep_rank=rank)
+        upstream.EplbState.model_state_cls._move_to_workspace(model_state, ep_rank=rank)
         torch.testing.assert_close(weights[layer][0].cpu(), weight_for(target, layer), rtol=0, atol=0)
 
     # 2. Improved ratio (1.04) before second rearrangement: rank 0 writes target, worse ratio (1.6) keeps it.

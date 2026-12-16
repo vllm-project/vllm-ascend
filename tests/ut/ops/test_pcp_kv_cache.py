@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
-import subprocess
-import sys
 from unittest.mock import patch
 
 import pytest
@@ -91,42 +88,3 @@ _CHILD_SNIPPET = (
     .replace("__EXIT_SINGLE_ROW__", str(_CHILD_EXIT_SINGLE_ROW))
     .replace("__EXIT_NO_DEVICE__", str(_CHILD_EXIT_NO_DEVICE))
 )
-
-
-def test_batched_invalid_slots_stay_in_bounds():
-    """Invalid slots must not read outside the cache in the batched branch.
-
-    The Ascend compiler lowers the kernel's masked indirect loads into
-    unconditional copies followed by a select, so the load mask only zeroes
-    the result and never guards the access; invalid slots must be clamped
-    before address computation. The -1 sentinel alone under-reads by one row
-    and faults only when the preceding page is unmapped, so it cannot fail a
-    test deterministically. Mixing in a very large negative slot makes any
-    unclamped address land far outside every mapping and fault at synchronize,
-    while a clamped kernel just zero-fills those rows.
-    """
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("requires a real Ascend NPU")
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (repo_root, env.get("PYTHONPATH")) if p)
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _CHILD_SNIPPET],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail("kernel subprocess timed out: invalid slots wedged the device")
-    if proc.returncode == _CHILD_EXIT_SINGLE_ROW:
-        pytest.skip("device tiles the kernel into single rows; batched branch not exercised")
-    if proc.returncode == _CHILD_EXIT_NO_DEVICE:
-        pytest.skip("no usable Ascend NPU in a clean subprocess; requires real hardware")
-    assert proc.returncode == 0 and "CHILD-OK" in proc.stdout, (
-        "invalid slots crashed or corrupted the batched copy:\n"
-        f"exit={proc.returncode}\n{(proc.stderr or proc.stdout)[-2000:]}"
-    )

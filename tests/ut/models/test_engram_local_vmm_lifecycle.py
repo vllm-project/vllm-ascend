@@ -2,6 +2,7 @@
 """A missing consumer must not cause the owner to release its backing."""
 
 import ctypes
+import gc
 import importlib.util
 import sys
 import types
@@ -84,7 +85,7 @@ def test_combined_codes_and_scales_share_one_allocation(monkeypatch, tmp_path):
         codes.publish(0, torch.zeros((1, 8), dtype=torch.int8))
 
 
-def _group_worker(rank, rendezvous, directory, log_path, mode):
+def _check_group_lifecycle(rank, rendezvous, directory, log_path, mode):
     with pytest.MonkeyPatch.context() as monkeypatch:
         module = load_module(monkeypatch)
         dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
@@ -145,6 +146,13 @@ def _group_worker(rank, rendezvous, directory, log_path, mode):
                     assert tuple(module._failed_initializations) == ()
         finally:
             dist.destroy_process_group()
+
+
+def _group_worker(rank, rendezvous, directory, log_path, mode):
+    try:
+        _check_group_lifecycle(rank, rendezvous, directory, log_path, mode)
+    finally:
+        gc.collect()
 
 
 @pytest.mark.parametrize("mode", ["missing0", "missing1", "cleanup", "retry"])

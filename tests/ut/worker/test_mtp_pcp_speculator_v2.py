@@ -30,9 +30,10 @@ from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator_module
 
 from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
+from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
-from vllm_ascend.platform import _validate_eplb_config
+from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import (
     AscendMTPSpeculator,
@@ -46,7 +47,6 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import (
 
 @pytest.fixture(autouse=True)
 def _stub_pp_group(monkeypatch):
-    # v0.34.0's draft loader resolves the PP-safe load config via get_pp_group().
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
         lambda: SimpleNamespace(world_size=1),
@@ -164,13 +164,17 @@ def eplb_worker_config(tmp_path):
 @pytest.fixture
 def validate_eplb_on_cpu(monkeypatch):
     # The real platform hook skips Ascend validation for this fixture's CPU
-    # device. Run the actual EPLB validator during reconstruction.
+    # device. Run the EPLB checks on the derived config during reconstruction,
+    # in the same order as check_and_update_config.
     platform = current_platform
     original_check = platform.check_and_update_config
 
     def check_and_update_config(config):
         original_check(config)
-        _validate_eplb_config(config)
+        eplb_config = EplbConfig.from_additional_config((config.additional_config or {}).get("eplb_config", {}))
+        ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), eplb_config=eplb_config)
+        ascend_config.derive_and_validate(config)
+        _fix_upstream_eplb_config(config, ascend_config)
 
     monkeypatch.setattr(platform, "check_and_update_config", check_and_update_config)
 
@@ -510,6 +514,7 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
 def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run) -> None:
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.enable_adaptive_verification = False
+    speculator.speculative_config = SimpleNamespace(enforce_eager=False)
     speculator.dp_size = 2
     speculator.pcp_manager = object() if pcp_enabled else None
     input_batch = object()
@@ -552,10 +557,12 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     assert attn_metadata["mtp"].decode.actual_seq_lengths_q == [4, 8]
 
 
-def test_capture_follows_upstream_contract() -> None:
-    speculator = object.__new__(AscendMTPSpeculator)
+@pytest.mark.parametrize("speculator_cls", [AscendMTPSpeculator, AscendEagleSpeculator])
+def test_capture_follows_upstream_contract(speculator_cls) -> None:
+    speculator = object.__new__(speculator_cls)
     events: list[tuple[str, object]] = []
     speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=3)
     speculator.max_num_reqs = 4
     speculator.last_token_indices = torch.full((4,), 7)
     speculator.idx_mapping = torch.full((4,), 9, dtype=torch.int32)
@@ -571,9 +578,13 @@ def test_capture_follows_upstream_contract() -> None:
     for hook in ("on_prefill_begin", "on_prefill_end", "on_multi_step_decode_begin", "on_multi_step_decode_end"):
         setattr(speculator, hook, lambda n, hook=hook: events.append((hook, n)))
 
+    def capture(name, fn, *args, **kwargs):
+        assert torch.all(speculator.idx_mapping == -1)
+        events.append((name, (fn, args, kwargs)))
+
     def manager(name):
         mgr = MagicMock(use_breakable_cg=False)
-        mgr.capture.side_effect = lambda fn, *args, **kwargs: events.append((name, (fn, args, kwargs)))
+        mgr.capture.side_effect = lambda fn, *args, **kwargs: capture(name, fn, *args, **kwargs)
         return mgr
 
     prefill_manager = manager("prefill")
@@ -584,7 +595,7 @@ def test_capture_follows_upstream_contract() -> None:
         speculator.capture()
 
     assert torch.all(speculator.last_token_indices == 0)
-    assert torch.all(speculator.idx_mapping == 0)
+    assert torch.all(speculator.idx_mapping == -1)
     names = [name for name, _ in events]
     assert names == [
         "on_prefill_begin",
@@ -635,3 +646,16 @@ def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_conf
     assert speculator.vllm_config is eplb_worker_config
     assert seen == ["eagle_head"]
     assert backends.model_tag == original_tag
+
+    # A dense EAGLE draft must not inherit the target's redundant experts: give the target
+    # a count and check the draft config built from it. Scoped so the target is unchanged.
+    target_eplb = eplb_worker_config.parallel_config.eplb_config
+    marker = "_vllm_ascend_eplb_auto_selected"
+    with patch.object(target_eplb, "num_redundant_experts", 16):
+        draft = speculator._create_draft_vllm_config().parallel_config
+        assert draft.enable_expert_parallel is False
+        assert draft.enable_eplb is False
+        assert draft.eplb_config.num_redundant_experts == 0
+        assert marker not in vars(draft.eplb_config)
+        assert target_eplb.num_redundant_experts == 16
+        assert vars(target_eplb)[marker] is True
