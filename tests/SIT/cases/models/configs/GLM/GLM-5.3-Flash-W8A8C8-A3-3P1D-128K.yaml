@@ -51,6 +51,7 @@ config:
     dp_address: "${NODE_3_IP}"
 
 env_common: &env_common
+  TORCH_EXTENSIONS_DIR: "/tmp/torch_extensions/glm53"
   VLLM_USE_MODELSCOPE: "true"
   VLLM_USE_FASTOKENS: "1"
   VLLM_SERVER_DEV_MODE: "1"
