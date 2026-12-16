@@ -21,10 +21,12 @@ from vllm_ascend.quantization.methods.base import AscendMoEScheme
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedMoEMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
 from .attention_backend import get_flash_attention_metadata
 from .config import uses_prefill_ops
+from .model import _ClampedW8A8MoE
 
 ROUTER_TILE_ROWS = 64
 
@@ -93,6 +95,8 @@ def _use_clamped_experts(routed):
         method.quant_method = _ClampedW4A4MoE(scheme)
     elif isinstance(scheme, AscendW8A8MXFP8DynamicFusedMoEMethod):
         method.quant_method = _ClampedMXFP8MoE(scheme)
+    elif isinstance(scheme, AscendW8A8DynamicFusedMoEMethod):
+        method.quant_method = _ClampedW8A8MoE()
 
 
 class _RouterWeightPreparation(UnquantizedLinearMethod):

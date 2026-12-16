@@ -22,6 +22,7 @@ from vllm.sequence import IntermediateTensors
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_prefill_batch
@@ -36,7 +37,14 @@ from .config import (
 )
 from .engram import FlashEngram, FlashNgramHashState
 from .ihc import FlashHCHeadLayer, FlashHCLayer
-from .model import AscendHYV4FlashForCausalLM as TargetForCausalLM
+from .model import (
+    AscendHYV4FlashForCausalLM as TargetForCausalLM,
+)
+from .model import (
+    _validate_a2_w8a8,
+    _verify_w8a8_loaded_parts,
+    _zero_omitted_w8a8_offsets,
+)
 from .moe import AscendFlashMoE
 from .native_attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .vocab import FlashLogitsProcessor, project_fp32_head
@@ -89,27 +97,43 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
         raise ValueError("HYV4 Flash Ascend does not support EPLB or dual batch overlap")
     if vllm_config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         raise ValueError("HYV4 Flash Ascend supports eager or FULL_DECODE_ONLY ACL graphs")
-    if model.dtype != torch.bfloat16:
-        raise ValueError("HYV4 Flash Ascend requires BF16 compute")
-    if not FlashAttentionBackend.supports_kv_cache_dtype(cast(CacheDType, vllm_config.cache_config.cache_dtype)):
-        raise ValueError("HYV4 Flash Ascend requires BF16 or FP8 KV cache")
-    if not model.enforce_eager and vllm_config.cache_config.cache_dtype != "fp8":
-        raise ValueError("HYV4 Flash target ACLGraph requires FP8 KV cache")
-    if model.quantization == "fp8":
-        block = getattr(vllm_config.quant_config, "weight_block_size", None)
-        if tuple(block or ()) != (128, 128):
-            raise ValueError("HYV4 Flash Ascend requires FP8 weights with 128x128 block scales")
-    elif model.quantization == "ascend":
-        description = getattr(vllm_config.quant_config, "quant_description", {})
-        recipe = description.get("model_quant_type")
-        supported = recipe == "W4A8_MXFP" or (recipe == "W4A4_MXFP4" and uses_prefill_ops(vllm_config))
-        if not is_950() or not supported or description.get("group_size", 32) != 32:
-            raise ValueError(
-                "HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950. "
-                "Dedicated prefill also supports W4A4_MXFP4 with the same constraints."
-            )
-    elif model.quantization is not None:
-        raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or supported ModelSlim checkpoints")
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    profile = get_current_hardware_profile()
+    fp16 = model.dtype == torch.float16 and profile.supports(HardwareCapability.HY4_FLASH_FP16)
+    if fp16:
+        if model.quantization is not None:
+            raise ValueError("HY4 Flash FP16 on A2 requires unquantized weights")
+        if cache_dtype not in ("auto", "float16"):
+            raise ValueError("HY4 Flash FP16 on A2 requires an FP16 KV cache")
+        if not model.enforce_eager:
+            raise ValueError("HY4 Flash target ACLGraph requires FP8 KV cache")
+    else:
+        w8a8 = model.quantization == "compressed-tensors" and profile.supports(HardwareCapability.HY4_FLASH_W8A8)
+        if model.dtype != torch.bfloat16:
+            raise ValueError("HYV4 Flash Ascend requires BF16 compute")
+        if cache_dtype == "float16" or not FlashAttentionBackend.supports_kv_cache_dtype(cast(CacheDType, cache_dtype)):
+            raise ValueError("HYV4 Flash Ascend requires BF16 or FP8 KV cache")
+        if not model.enforce_eager and cache_dtype != "fp8":
+            raise ValueError("HYV4 Flash target ACLGraph requires FP8 KV cache")
+        if w8a8:
+            arch_config = getattr(model, "model_arch_config", None)
+            checkpoint = getattr(arch_config, "quantization_config", None)
+            _validate_a2_w8a8(checkpoint)
+        elif model.quantization == "fp8":
+            block = getattr(vllm_config.quant_config, "weight_block_size", None)
+            if tuple(block or ()) != (128, 128):
+                raise ValueError("HYV4 Flash Ascend requires FP8 weights with 128x128 block scales")
+        elif model.quantization == "ascend":
+            description = getattr(vllm_config.quant_config, "quant_description", {})
+            recipe = description.get("model_quant_type")
+            supported = recipe == "W4A8_MXFP" or (recipe == "W4A4_MXFP4" and uses_prefill_ops(vllm_config))
+            if not is_950() or not supported or description.get("group_size", 32) != 32:
+                raise ValueError(
+                    "HYV4 Flash ModelSlim requires W4A8_MXFP with group size 32 on Ascend 950. "
+                    "Dedicated prefill also supports W4A4_MXFP4 with the same constraints."
+                )
+        elif model.quantization is not None:
+            raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or supported ModelSlim checkpoints")
     ascend = get_ascend_config()
     # Public mode 2 normalizes to 1. HY4's latent projections require the
     # shared expert to stay outside the routed MegaMoE operator.
@@ -379,10 +403,12 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     decoder_layer_cls = AscendHYV4FlashDecoderLayer
     engram_cls = FlashEngram
     engram_hash_cls = FlashNgramHashState
+    w8a8 = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        self.w8a8 = getattr(vllm_config.quant_config, "quant_format", None) == "int-quantized"
         self._init_mega_mhc_identity(vllm_config.scheduler_config.max_num_batched_tokens)
         if self.enable_ihc and get_pp_group().is_last_rank:
             self.hc_head = FlashHCHeadLayer(
@@ -454,10 +480,18 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         self.config = copy(config)
         self.config.engram_layer_ids = local_ids
 
+    def verify_loaded_parts(self) -> None:
+        super().verify_loaded_parts()
+        if self.w8a8:
+            _verify_w8a8_loaded_parts(self, self.loaded_parts)
+
     def load_weights(self, weights):
         if self.pipeline_parallel:
             weights = ((name, value) for name, value in weights if not is_pp_missing_parameter(name, self))
-        return super().load_weights(weights)
+        loaded = super().load_weights(weights)
+        if self.w8a8:
+            _zero_omitted_w8a8_offsets(self, loaded)
+        return loaded
 
     def forward(
         self,
