@@ -4,11 +4,16 @@ For example, [Quick Start](quick_start.md#quick-start-installation) starts its c
 
 Everything else stays as the tutorial you are adapting writes it: the weight and cache mounts, the ports, the HCCL and network settings, and any extra devices.
 
+Every tab below mounts the cache from `MODEL_CACHE="${HOME}/.cache"` instead of `/root/.cache`, so the commands work when `docker` is run by a non-root host user. The `-v` source is resolved on the host as the user running `docker`, and that user cannot read `/root`, whereas the process inside the container still runs as root and writes to `/root/.cache`, so no `--user` flag is required. If you also want the process inside the container to run as your own user, add `--user "$(id -u):$(id -g)"` and point both the cache mount and `HF_HOME` at a directory that user can write.
+
 === "Atlas A2 inference products"
 
     ```bash
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export CONTAINER_NAME=vllm-ascend
+    export MODEL_CACHE="${HOME}/.cache"
+
+    mkdir -p "$MODEL_CACHE"
 
     docker run --rm \
         --name ${CONTAINER_NAME} \
@@ -23,7 +28,7 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
         -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
         -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
         -v /etc/ascend_install.info:/etc/ascend_install.info \
-        -v /root/.cache:/root/.cache \
+        -v "$MODEL_CACHE:/root/.cache" \
         -it $IMAGE bash
     ```
 
@@ -32,6 +37,9 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
     ```bash
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
     export CONTAINER_NAME=vllm-ascend
+    export MODEL_CACHE="${HOME}/.cache"
+
+    mkdir -p "$MODEL_CACHE"
 
     docker run --rm \
         --name ${CONTAINER_NAME} \
@@ -47,7 +55,7 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
         -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
         -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
         -v /etc/ascend_install.info:/etc/ascend_install.info \
-        -v /root/.cache:/root/.cache \
+        -v "$MODEL_CACHE:/root/.cache" \
         -it $IMAGE bash
     ```
 
@@ -58,6 +66,9 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
     ```bash
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
     export CONTAINER_NAME=vllm-ascend
+    export MODEL_CACHE="${HOME}/.cache"
+
+    mkdir -p "$MODEL_CACHE"
 
     docker run --rm \
         --name ${CONTAINER_NAME} \
@@ -73,7 +84,7 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /etc/ascend_install.info:/etc/ascend_install.info \
-        -v /root/.cache:/root/.cache \
+        -v "$MODEL_CACHE:/root/.cache" \
         -it $IMAGE bash
     ```
 
@@ -82,6 +93,9 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
     ```bash
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-310p
     export CONTAINER_NAME=vllm-ascend
+    export MODEL_CACHE="${HOME}/.cache"
+
+    mkdir -p "$MODEL_CACHE"
 
     docker run --rm \
         --name ${CONTAINER_NAME} \
@@ -95,7 +109,7 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
         -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
         -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
         -v /etc/ascend_install.info:/etc/ascend_install.info \
-        -v /root/.cache:/root/.cache \
+        -v "$MODEL_CACHE:/root/.cache" \
         -p 8000:8000 \
         -it $IMAGE bash
     ```
@@ -107,6 +121,8 @@ Everything else stays as the tutorial you are adapting writes it: the weight and
     ```bash
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-310p
     export MODEL_CACHE="${HOME}/.cache"
+
+    mkdir -p "$MODEL_CACHE"
 
     docker run --rm \
         --name vllm-ascend \
