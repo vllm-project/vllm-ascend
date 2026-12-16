@@ -1,21 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Copy-SFA v2 routing: keyword-contract parity with v1 and loader guards."""
+"""Copy-SFA single-path contract: the compiled operator's keyword call.
 
-import sys
+The rewritten upstream operator (formerly routed as "v2") is now the only
+path: it ships inside the vllm-ascend wheel and the glue calls it directly.
+These tests pin the keyword contract the glue must keep passing and the
+loader guard when the extension lacks an operator.
+"""
+
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import vllm_ascend.hisparse.fused_ops as fused_ops
-from vllm_ascend.hisparse.fused_ops import (
-    _COPYSFA_V2_PACKAGE,
-    C8_ROW_BYTES,
-    LIM_CACHE_BLOCK_SIZE,
-    AscendHiSparseFusedOps,
-    FusedPlan,
-)
+from vllm_ascend.hisparse.fused_ops import C8_ROW_BYTES, LIM_CACHE_BLOCK_SIZE, AscendHiSparseFusedOps, FusedPlan
+
+_COPY_SFA_KEYS = {
+    "query",
+    "hbm_kv_bytes",
+    "dram_kv_bytes",
+    "source_block_table",
+    "resident_block_table",
+    "hot_block_table",
+    "actual_seq_lengths_query",
+    "actual_seq_lengths_key",
+    "is_first_fill",
+    "topk_src_ids",
+    "topk_dst_slots",
+    "topk_miss_counts",
+    "copy_src_ids",
+    "copy_dst_slots",
+    "copy_counts",
+    "scale_value",
+    "attention_out",
+    "resident_block_null_value",
+}
 
 
 class _Recorder:
@@ -28,16 +48,15 @@ class _Recorder:
         self.calls.append(kwargs)
 
 
-def _make_ops(v2: bool):
+def _make_ops():
     ops = AscendHiSparseFusedOps.__new__(AscendHiSparseFusedOps)
-    v1_copy_sfa = _Recorder()
+    copy_sfa = _Recorder()
+    host_views = []
     ops._native = SimpleNamespace(
-        hisparse_fused_copy_sfa_c8=v1_copy_sfa,
-        hisparse_c8_host_view=lambda dram, address, device: torch.zeros(1),
+        hisparse_fused_scatter_copy_quant_sparse_flash_attention=copy_sfa,
+        hisparse_c8_host_view=lambda dram, address, device: host_views.append(address) or torch.zeros(1),
     )
     ops.resident_null_block = 0
-    ops._copysfa_v2_requested = v2
-    ops._copysfa_v2 = None
     ops._ensure_payload = lambda dtype: ops.copy_out
     ops.copy_out = torch.zeros(4, 4, 1, 512)
     ops.topk_src = torch.zeros(4, 1, 8, dtype=torch.int32)
@@ -48,7 +67,7 @@ def _make_ops(v2: bool):
     ops.miss_counts = torch.zeros(2, dtype=torch.int32)
     ops._host_view_key = None
     ops._host_view_opened = False
-    return ops, v1_copy_sfa
+    return ops, copy_sfa, host_views
 
 
 def _make_inputs():
@@ -77,56 +96,38 @@ def _make_inputs():
     return plan, cache, torch.zeros(2, 1, 256), torch.zeros(2, 1, 256)
 
 
-def test_v2_keyword_contract_matches_v1(monkeypatch, tmp_path):
-    """The rewritten operator must receive exactly the v1 call, keys and values."""
-    vendor = tmp_path / "vendors" / "customize"
-    vendor.mkdir(parents=True)
-    v2_entry = _Recorder()
-    module = SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=v2_entry)
-    monkeypatch.setitem(sys.modules, _COPYSFA_V2_PACKAGE, module)
-    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(vendor))
-
+def test_copy_sfa_keyword_contract(monkeypatch):
+    """The compiled operator receives exactly the documented keyword set."""
     monkeypatch.setattr(fused_ops, "_stagger_step", lambda: 0)
-    ops_v1, v1_recorder = _make_ops(v2=False)
-    ops_v2, _ = _make_ops(v2=True)
+    ops, recorder, host_views = _make_ops()
     plan, cache, query, query_rope = _make_inputs()
 
-    ops_v1.copy_sfa(plan, cache, query, query_rope, 0.125)
-    ops_v2.copy_sfa(plan, cache, query, query_rope, 0.125)
+    out = ops.copy_sfa(plan, cache, query, query_rope, 0.125)
 
-    assert len(v1_recorder.calls) == 1
-    assert len(v2_entry.calls) == 1
-    v1_call, v2_call = v1_recorder.calls[0], v2_entry.calls[0]
-    assert set(v1_call) == set(v2_call)
-    for key, v1_value in v1_call.items():
-        v2_value = v2_call[key]
-        if isinstance(v1_value, torch.Tensor):
-            assert torch.equal(v1_value, v2_value), key
-        else:
-            assert v1_value == v2_value, key
+    assert len(recorder.calls) == 1
+    call = recorder.calls[0]
+    assert set(call) == _COPY_SFA_KEYS
+    # The host pool enters as the device-address view of its pinned mapping.
+    assert len(host_views) == 1
+    # Values pinned where the glue derives them, not just forwards them.
+    assert call["scale_value"] == 0.125
+    assert call["resident_block_null_value"] == 0
+    assert call["attention_out"] is out
+    assert torch.equal(call["source_block_table"], plan.source_table)
+    assert torch.equal(call["resident_block_table"], plan.resident_table)
+    assert torch.equal(call["hot_block_table"], plan.hot_table)
+    assert torch.equal(call["copy_src_ids"], ops.miss_src[: plan.num_decodes])
+    assert torch.equal(call["copy_counts"], ops.miss_counts[: plan.num_decodes])
 
 
-def test_v2_loader_rejects_import_time_opp(monkeypatch, tmp_path):
-    """A vendor dir appended after process start cannot be seen by CANN's
-    tiling scan; the loader must fail fast instead of deferring EZ1008."""
-    vendor = tmp_path / "appended"
-    vendor.mkdir()
-    monkeypatch.setitem(
-        sys.modules,
-        _COPYSFA_V2_PACKAGE,
-        SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=_Recorder()),
+def test_load_native_names_the_missing_operator(monkeypatch):
+    """A namespace without one operator fails with its name, not a KeyError."""
+    ops, _, _ = _make_ops()
+    ops._native = None
+    namespace = SimpleNamespace(
+        hisparse_fused_quant_lightning_indexer_manage=lambda **kwargs: None,
+        hisparse_c8_host_view=lambda host, address, device: torch.zeros(1),
     )
-    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(tmp_path / "elsewhere"))
-
-    ops, _ = _make_ops(v2=True)
-    with pytest.raises(RuntimeError, match="ASCEND_CUSTOM_OPP_PATH"):
-        ops._load_copysfa_v2()
-
-
-def test_switch_source(monkeypatch):
-    monkeypatch.delenv("VLLM_ASCEND_HISPARSE_COPYSFA_V2", raising=False)
-    assert fused_ops._copysfa_v2_requested() is False
-    monkeypatch.setenv("VLLM_ASCEND_HISPARSE_COPYSFA_V2", "1")
-    assert fused_ops._copysfa_v2_requested() is True
-    monkeypatch.setenv("VLLM_ASCEND_HISPARSE_COPYSFA_V2", "false")
-    assert fused_ops._copysfa_v2_requested() is False
+    monkeypatch.setattr(fused_ops, "_native_namespace", lambda: namespace)
+    with pytest.raises(RuntimeError, match="hisparse_fused_scatter_copy_quant_sparse_flash_attention"):
+        ops._load_native()

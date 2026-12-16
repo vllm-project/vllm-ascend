@@ -168,6 +168,26 @@ at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mappe
                                      0, keep_cpu_alive, cpu_tensor.options().device(device), device);
 }
 
+// HiSparse Copy-SFA host view: wraps an already-mapped Host-pool address
+// (the device VA the pool registered) as an int8 device tensor, taking
+// sizes/strides from the shadow CPU tensor. Unlike get_npu_view_from_cpu_tensor
+// this trusts the caller's explicit address — the pool owns the mapping
+// lifetime and keeps the shadow tensor alive through the deleter capture.
+// Grafted from the delivered nanovllm package (upstream 5305f58d).
+at::Tensor hisparse_c8_host_view(const at::Tensor& host, int64_t mapped_address,
+                                 c10::Device device)
+{
+    TORCH_CHECK(host.device().is_cpu() && host.is_contiguous() &&
+                    host.scalar_type() == at::kChar && host.numel() > 0 &&
+                    mapped_address > 0 && device.is_privateuseone() && device.has_index(),
+                "HiSparse requires an int8 Host view with a live device mapping.");
+    c10_npu::NPUGuard guard(device);
+    auto retain_host = [host](void*) {};
+    return at_npu::native::from_blob(reinterpret_cast<void*>(mapped_address),
+                                     host.sizes(), host.strides(), 0, retain_host,
+                                     host.options().device(device), device);
+}
+
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
 // not a vLLM local rank or an ASCEND_RT_VISIBLE_DEVICES entry.
 int64_t get_physical_device_id(int64_t user_device_id)
@@ -2972,6 +2992,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("get_physical_device_id(int user_device_id) -> int");
     ops.impl("get_physical_device_id", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_physical_device_id);
+    ops.def("hisparse_c8_host_view(Tensor host, int mapped_address, Device device) -> Tensor");
+    ops.impl("hisparse_c8_host_view", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::hisparse_c8_host_view);
 
     // vLLM-Ascend custom ops
     // Gemma RmsNorm
