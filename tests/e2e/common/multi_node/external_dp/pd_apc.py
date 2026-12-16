@@ -304,6 +304,7 @@ def _run_functional_arm(
     workload: tuple[list[PDProbe], list[PDProbe]] | None,
 ) -> tuple[tuple[list[PDProbe], list[PDProbe]], dict[str, CompletionResult], dict[str, str]]:
     output_tokens = 8
+    diagnostics = {"logprobs": 5, "return_tokens_as_token_ids": True} if chunked else {}
     results = {}
     pull_markers = {}
     with requests.Session() as session:
@@ -352,7 +353,7 @@ def _run_functional_arm(
                 probe.prompt,
                 salt,
                 output_tokens,
-                extra_body={"request_id": marker, "kv_transfer_params": transfer},
+                extra_body={**diagnostics, "request_id": marker, "kv_transfer_params": transfer},
             )
             delta = _satisfy_metrics(
                 session,
@@ -374,6 +375,10 @@ def _run_functional_arm(
 
         for probe in probes:
             results[probe.name] = _transfer(probe)
+            if chunked and enabled[0] and probe.expected_hits:
+                # Same prompt, fresh salt, no primer. Verify the full PD path again.
+                cold = replace(probe, name=f"{probe.name}-control", primer=None, expected_hits=0)
+                results[cold.name] = _transfer(cold)
 
         if mixed:
             # Submit a known hot prompt and an unrelated cold prompt together
@@ -381,7 +386,7 @@ def _run_functional_arm(
             def _local(probe: PDProbe) -> CompletionResult:
                 with requests.Session() as concurrent_session:
                     client = APCProbeClient(prefill, config.model, concurrent_session)
-                    return client.complete(probe.prompt, f"apc-pd-{probe.name}", output_tokens)
+                    return client.complete(probe.prompt, f"apc-pd-{probe.name}", output_tokens, extra_body=diagnostics)
 
             for probe in mixed:
                 if probe.primer is not None:
@@ -391,11 +396,72 @@ def _run_functional_arm(
                     expected = probe.expected_hits if enabled[0] else 0
                     assert_cache_hit(reply, expected, expected)
                     results[probe.name] = reply
+            for probe in mixed:
+                if enabled[0] and probe.expected_hits:
+                    cold = replace(probe, name=f"{probe.name}-control", primer=None, expected_hits=0)
+                    results[cold.name] = _local(cold)
+                    assert_cache_hit(results[cold.name], 0, 0)
         # Also exercise the production PD proxy with an independent cache
         # group. Direct requests above retain role-level attribution.
         proxy_client = APCProbeClient(proxy, config.model, session)
-        results["proxy-smoke"] = proxy_client.complete(probes[0].prompt, "apc-pd-proxy-smoke", output_tokens)
+        results["proxy-smoke"] = proxy_client.complete(
+            probes[0].prompt, "apc-pd-proxy-smoke", output_tokens, extra_body=diagnostics
+        )
     return workload, results, pull_markers
+
+
+def _first_difference(
+    name: str, left: str, candidate: CompletionResult, right: str, baseline: CompletionResult
+) -> dict[str, object] | None:
+    # Both completions have already been checked for the requested length.
+    for index, (a, b) in enumerate(zip(candidate.token_ids, baseline.token_ids, strict=True)):
+        if a == b:
+            continue
+        diff: dict[str, object] = {"scenario": name, "position_1based": index + 1}
+        for label, result in ((left, candidate), (right, baseline)):
+            assert result.top_logprobs is not None, f"Missing top_logprobs for {name} {label}"
+            diff[label] = {"token_id": result.token_ids[index], "top_logprobs": result.top_logprobs[index]}
+        return diff
+    return None
+
+
+def _compare_f3_outputs(on: dict[str, CompletionResult], off: dict[str, CompletionResult], output_dir: Path) -> None:
+    """Keep every complete generation and all first differences, even when the first probe fails."""
+    outputs = {}
+    for arm, results in (("on", on), ("off", off)):
+        outputs[arm] = {
+            name: {"token_ids": result.token_ids, "text": result.text, "response_cached_tokens": result.cached_tokens}
+            for name, result in results.items()
+        }
+        logger.info("F3 APC %s outputs: %s", arm, json.dumps(outputs[arm], ensure_ascii=False))
+
+    assert set(off) == {key for key in on if not key.endswith("-control")}, "F3 scenario sets differ"
+    differences = []
+    for name, reference in off.items():
+        pairs = [("on", on[name], "off", reference)]
+        control = on.get(f"{name}-control")
+        if control is not None:
+            pairs.extend([("on-cold", control, "off", reference), ("on", on[name], "on-cold", control)])
+        for pair in pairs:
+            if diff := _first_difference(name, *pair):
+                differences.append(diff)
+                logger.error("F3 first token difference: %s", json.dumps(diff))
+
+    # These probes use the same prompt but different batching and execution paths.
+    # Record their differences separately from the strict within-route comparisons.
+    route_differences = []
+    for label, results, suffix in (("off", off, ""), ("on", on, ""), ("on-cold", on, "-control")):
+        if "mixed-hot" + suffix in results:
+            if diff := _first_difference(label, "p", results["mixed-hot" + suffix], "pd", results["shared" + suffix]):
+                route_differences.append(diff)
+                logger.info("F3 P vs PD first token difference: %s", json.dumps(diff))
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report = {"outputs": outputs, "differences": differences, "route_differences": route_differences}
+    (output_dir / "apc-f3-comparison.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    assert not differences, f"APC output mismatch in {len(differences)} F3 comparisons: {differences}"
 
 
 async def run_pd_apc(
@@ -515,6 +581,8 @@ async def run_pd_apc(
             validate_apc_performance_pair(
                 phase_results["off"], phase_results["on"], options["performance_args"], output_dir=output_dir
             )
+        elif chunked:
+            _compare_f3_outputs(phase_results["on"], phase_results["off"], output_dir)
         else:
             for name, result in phase_results["on"].items():
                 try:
