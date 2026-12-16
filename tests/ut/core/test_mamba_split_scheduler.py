@@ -242,7 +242,8 @@ def test_single_module_mtp_consumer_prefill_keeps_checkpoints_and_progress(
 
 @pytest.mark.parametrize("drafts", [1, 2, 3, 4, 8])
 @pytest.mark.parametrize("limit", ["none", "short", "exact"])
-def test_cached_final_token_preserves_full_draft_width(monkeypatch, tmp_path, drafts, limit):
+@pytest.mark.parametrize("prompt_len", [29, 30, 31, 32, 33, 36])
+def test_cached_final_token_preserves_full_draft_width(monkeypatch, tmp_path, drafts, limit, prompt_len):
     from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
 
     scheduler = _make_scheduler(
@@ -259,8 +260,8 @@ def test_cached_final_token_preserves_full_draft_width(monkeypatch, tmp_path, dr
     width = 1 + drafts
     scheduler.scheduler_config.long_prefill_token_threshold = {"none": 0, "short": drafts, "exact": width}[limit]
     # Use the generic fixture connector, without a Mooncake-specific type.
-    scheduler.connector.get_num_new_matched_tokens.return_value = (31, False)
-    request = create_request(5, num_tokens=32, block_size=16)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (prompt_len - 1, False)
+    request = create_request(5, num_tokens=prompt_len, block_size=16)
     scheduler.add_request(request)
     output = scheduler.schedule()
     expected = 1 if limit == "short" else width

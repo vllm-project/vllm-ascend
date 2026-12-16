@@ -802,16 +802,20 @@ class RecomputeScheduler(Scheduler):
                         if num_new_tokens == 0:
                             break
                         if pad_spec_decode and num_new_tokens != padded_num_tokens:
-                            # Padding was admitted for exactly one real token. If it ends
-                            # the prompt at a block boundary, only draft slots cross it.
-                            # Do not undo an explicit chunk limit.
+                            # Only one real prompt token was admitted before padding.
+                            # A positive split keeps it, even if the boundary lands
+                            # inside the draft slots. Respect explicit chunk limits
+                            # and any shared-prefix checkpoint at the prompt end.
                             if (
-                                num_new_tokens == 1
+                                0 < num_new_tokens < padded_num_tokens
                                 and num_computed_tokens > 0
                                 and request.num_tokens == request.num_prompt_tokens
-                                and request.num_tokens % self.block_size == 0
                                 and not request.has_encoder_inputs
                                 and not 0 < threshold < padded_num_tokens
+                                and not (
+                                    self.mamba_shared_prefix_checkpoint
+                                    and request.shared_prefix_boundary == request.num_prompt_tokens
+                                )
                             ):
                                 num_new_tokens = padded_num_tokens
                             else:
