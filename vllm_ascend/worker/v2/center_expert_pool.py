@@ -9,7 +9,6 @@ import numpy as np
 import torch
 
 if TYPE_CHECKING:
-    from vllm_ascend.ascend_config import ExpertPoolConfig
     from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 
 UNRESTRICTED = 0
@@ -44,8 +43,11 @@ def build_roles(batch, protected_positions: int, verify_width: int, padded_rows:
 
 
 class CenterExpertPool:
-    def __init__(self, config: "ExpertPoolConfig", device, capacity: int, verify_width: int, tp_size: int):
-        self.config = config
+    def __init__(
+        self, device, capacity: int, verify_width: int, tp_size: int, *, protected_positions: int, suffix_experts: int
+    ):
+        self.protected_positions = protected_positions
+        self.suffix_experts = suffix_experts
         self.verify_width = verify_width
         self.tp_size = tp_size
         self.capturing = False
@@ -76,7 +78,7 @@ class CenterExpertPool:
                 or router.eplb_state is not None
                 or router.scoring_func not in ("sigmoid", "sqrtsoftplus")
                 or not 0 < router.top_k <= self._num_experts(router)
-                or self.config.suffix_experts > router.top_k
+                or self.suffix_experts > router.top_k
             ):
                 continue
             fused = isinstance(router, AscendFusedTopKRouter)
@@ -152,7 +154,7 @@ class CenterExpertPool:
         ends = batch.query_start_loc[1 : batch.num_reqs + 1, None]
         rows = ends - widths + self.verification_positions
         prefills = async_tensor_h2d(batch.is_prefilling_np[: batch.num_reqs], device=self.roles.device)[:, None]
-        protected = self.config.protected_positions
+        protected = self.protected_positions
         valid = (
             ~prefills
             & (widths > protected)
@@ -184,7 +186,7 @@ class CenterExpertPool:
             self._prepare_adaptive_roles(batch)
         else:
             try:
-                values = build_roles(batch, self.config.protected_positions, self.verify_width, capacity)
+                values = build_roles(batch, self.protected_positions, self.verify_width, capacity)
             except ValueError:
                 self.clear()
                 return
@@ -294,7 +296,7 @@ class CenterExpertPool:
                 zero_bias if bias is None else bias.to(dtype=torch.float32).contiguous(),
                 raw[: logits.shape[0]],
                 votes,
-                self.config.suffix_experts,
+                self.suffix_experts,
                 router.routed_scaling_factor,
                 reduce_votes=reduce_votes,
                 top_k=router.top_k,
@@ -308,7 +310,7 @@ class CenterExpertPool:
                 logits,
                 native_weights,
                 native_ids,
-                self.config.suffix_experts,
+                self.suffix_experts,
                 contributors=roles[:, None] == CONTRIBUTOR,
                 restricted=roles[:, None] == RESTRICTED,
                 reduce_votes=reduce_votes,

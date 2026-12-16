@@ -29,14 +29,17 @@ The reduction is omitted when the replica has one TP rank.
 ## Configuration and batch layout
 
 ```bash
---additional-config '{"expert_pool_config":{"enabled":true,"protected_positions":1,"suffix_experts":1}}'
+--additional-config '{"expert_offload_config":{"weight_offload_enabled":false,"protected_positions":1,"suffix_experts":1}}'
 ```
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `enabled` | bool | `false` | Opt in on a MoE target with speculative decoding. |
-| `protected_positions` | int | `1` | Protected prefix length including the anchor. |
-| `suffix_experts` | int | `1` | Candidates each restricted row contributes. Supported layers require this value to be at most their Top-K. |
+| `weight_offload_enabled` | bool | `false` | Keep weight offload disabled for resident expert pooling. |
+| `protected_positions` | int or null | `null` | Protected prefix length including the anchor. |
+| `suffix_experts` | int or null | `null` | Candidates each restricted row contributes. Supported layers require this value to be at most their Top-K. |
+
+Set both routing fields to opt in on a MoE target with speculative decoding.
+Omitting both keeps native routing. A suffix contribution of zero is valid.
 
 Role assignment follows actual target verification boundaries and admitted
 drafts. Prefill, padding and ordinary decode do not contribute. For routers

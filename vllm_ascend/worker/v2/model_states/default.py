@@ -196,7 +196,12 @@ class AscendModelState(DefaultModelState):
                 )
                 self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
-        if ascend_config.expert_pool_config.enabled:
+        offload = ascend_config.expert_offload_config
+        if (
+            not offload.weight_offload_enabled
+            and offload.protected_positions is not None
+            and offload.suffix_experts is not None
+        ):
             from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
 
             parallel = vllm_config.parallel_config
@@ -207,17 +212,17 @@ class AscendModelState(DefaultModelState):
                 or parallel.prefill_context_parallel_size > 1
                 or parallel.decode_context_parallel_size > 1
                 or parallel.enable_dbo
-                or ascend_config.expert_offload_config.enabled
                 or ascend_config.enable_force_eplb
             ):
                 logger.info("Expert pooling is inactive for this verification or expert-placement configuration")
             else:
                 pool = CenterExpertPool(
-                    ascend_config.expert_pool_config,
                     device,
                     self.max_num_tokens,
                     vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
                     parallel.tensor_parallel_size,
+                    protected_positions=offload.protected_positions,
+                    suffix_experts=offload.suffix_experts,
                 )
                 count = pool.bind(model)
                 if count:
