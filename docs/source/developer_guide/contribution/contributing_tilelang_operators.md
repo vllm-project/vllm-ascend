@@ -35,6 +35,12 @@ For a new or changed graph-visible operator, keep its schema, FakeTensor impleme
 The shared [clean code baseline](operator_quality_bar.md#clean-code-baseline)
 applies. In addition:
 
+### Operator layout
+
+A standalone operator can live directly under `vllm_ascend/ops/tilelang/`. Group related implementations by function or algorithm family. For example, KDA prefill and decode kernels that share state layout helpers can live together in `kda/`.
+
+A single production caller does not justify a model-specific directory. List the caller in the operator inventory and keep model-specific orchestration in the model layer or attention backend.
+
 ### Public interface and integration
 
 Model layers and attention backends call the operator's public Python wrapper. The wrapper handles input validation, output allocation, compile-key construction and tiling. Callers must not compile a `PrimFunc` or launch the compiled kernel directly.

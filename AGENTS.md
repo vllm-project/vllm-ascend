@@ -182,6 +182,7 @@ Before editing, trace a representative input from the production caller through 
 
 Apply the checks relevant to the change.
 
+- Standalone operators can live at the package root. Group related implementations by function or algorithm family. A single production caller does not justify a model-specific directory.
 - Check the [operator inventory](vllm_ascend/ops/tilelang/README.md), [documented interface](vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md) and supported devices against the production path. Match the `torch.compile` schema, FakeTensor behavior and declared mutations to the actual outputs, aliases and writes.
 - For 950PR&950DT Products, check the Cube/Vector split, L0C-to-UB transfer via `T.dual_copy` or workspace staging, and buffer lifetimes. Trace indexing changes through the last valid write of a boundary tile. Check accumulation and casts against an independent reference.
 - Follow the [JIT warmup guide](docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md). Use `HAS_TILELANG` for package detection and defer compiler imports. Register the selected `AscendTileLangJitKernel` in the active `JitWarmupRegistry` window. For each warmed key, verify that runtime calls reuse the same wrapper and executable without recompiling. Never compile during graph capture.

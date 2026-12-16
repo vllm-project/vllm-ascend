@@ -69,7 +69,10 @@ finding to a changed line and a concrete input or execution path.
   shapes, device and measurement methodology. Check that cold compilation,
   cache restoration and steady execution are separated, and persistent workspace
   or graph-buffer memory costs are accounted for.
-- `L2-tilelang#delivery-evidence` [Default: SHOULD-FIX]: Check that new or moved operators include an
+- `L2-tilelang#delivery-evidence` [Default: SHOULD-FIX]: Allow standalone operators
+  at the package root. Check that new subdirectories group implementations by
+  function or algorithm family, even when only one model uses them.
+  Check that new or moved operators include an
   operator document following `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`,
   update the inventory in `vllm_ascend/ops/tilelang/README.md`, and place
   new single-card accuracy tests under
