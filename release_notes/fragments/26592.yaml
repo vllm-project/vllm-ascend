@@ -1,0 +1,7 @@
+pr: 26592
+entries:
+  - category: feature
+    text: >-
+      Mooncake pull users can set `pull_receipt_dir` in request mode to check
+      for outstanding transfers, forced lease expiry and unreleased blocks.
+      Decode workers can also report the bytes read for a selected request.
