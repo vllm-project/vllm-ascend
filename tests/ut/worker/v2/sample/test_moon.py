@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the eager recovery contract on CPU without loading the NPU extension."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
 
@@ -37,17 +37,23 @@ class TestMoon(TestCase):
             self.addCleanup(patcher.stop)
 
     def test_batch_status(self):
-        for last in (0, -1, 32, 7, 31):
-            with self.subTest(last=last):
+        cases = (
+            ("declined", [0] * 8, False),
+            ("negative", [-1] * 8, False),
+            ("too large", [32] * 8, False),
+            ("inconsistent", [31] * 7 + [7], False),
+            ("maximum valid", [31] * 8, True),
+        )
+        for name, second_row, accepted in cases:
+            with self.subTest(name=name):
                 self.op.reset_mock()
                 self.stock.reset_mock()
                 candidate = object()
-                # Row one succeeds. Row two can decline, disagree, or return an invalid count.
-                flags = [1] * 8 + ([31] * 7 + [last] if last == 7 else [last] * 8)
+                flags = [1] * 8 + second_row
                 self.op.return_value = candidate, torch.tensor(flags + [0], dtype=torch.int32)
                 result = moon_or_stock(*self.args, self.stock, batch_invariant=False)
                 self.op.assert_called_once_with(*self.args)
-                if last == 31:
+                if accepted:
                     self.stock.assert_not_called()
                     self.assertIs(result, candidate)
                 else:
@@ -79,6 +85,30 @@ class TestMoon(TestCase):
     def test_compile(self):
         with patch.object(torch.compiler, "is_compiling", return_value=True):
             self.check_bypass()
+
+    def check_traced_fallback(self, trace):
+        logits, k, _ = self.args
+
+        def route(values):
+            def stock(*args, **kwargs):
+                return values.clone()
+
+            accepted = values < 32
+            self.op.return_value = torch.where(accepted, values, -1), accepted.int().repeat_interleave(8)
+            return moon_or_stock(logits, k, None, stock, batch_invariant=False)
+
+        valid = torch.tensor([1, 1], dtype=torch.int32)
+        mixed = torch.tensor([1, 32], dtype=torch.int32)
+        graph = trace(route, valid)
+        self.assertTrue(torch.equal(graph(mixed), mixed))
+        self.op.assert_not_called()
+
+    @skipUnless(hasattr(torch.jit, "trace"), "TorchScript tracer unavailable")
+    def test_jit_trace_routes_to_stock(self):
+        self.check_traced_fallback(lambda fn, values: torch.jit.trace(fn, values, check_trace=False))
+
+    def test_make_fx_routes_to_stock(self):
+        self.check_traced_fallback(lambda fn, values: make_fx(fn)(values))
 
     def test_metadata(self):
         self.args[1].dtype = torch.int64

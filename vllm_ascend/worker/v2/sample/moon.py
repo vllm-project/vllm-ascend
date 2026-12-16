@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental eager small-K filter. The caller supplies the original NPU route."""
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 _DMA_ALIGNMENT_BYTES = 32
-_STATUS_WORDS = _DMA_ALIGNMENT_BYTES // 4  # One block of int32 per row, before scratch.
-_MAX_COUNT = 31  # The final shortlist slot is reserved for a lower witness.
+_STATUS_WORDS = _DMA_ALIGNMENT_BYTES // 4
+_MAX_COUNT = 31
 
 
 def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=float("-inf"), has_topp_only_rows=True):
@@ -23,6 +23,8 @@ def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=floa
         or k is None
         or mask_value != float("-inf")
         or torch.compiler.is_compiling()
+        or torch.jit.is_tracing()
+        or get_proxy_mode() is not None
         or logits.device.type != "npu"
         or logits.requires_grad
         or logits.ndim != 2
@@ -45,7 +47,6 @@ def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=floa
         if op is None or capturing is None or capturing():
             return fallback()
         output, state = op(logits, k, p)
-        # One eager host wait per batch. Do not copy scratch or inspect logits on the host.
         flags = state[: _STATUS_WORDS * logits.shape[0]].view(-1, _STATUS_WORDS).cpu().tolist()
         if all(1 <= row[0] <= _MAX_COUNT and row == [row[0]] * _STATUS_WORDS for row in flags):
             return output
