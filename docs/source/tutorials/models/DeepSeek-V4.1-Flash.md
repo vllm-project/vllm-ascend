@@ -1644,17 +1644,21 @@ that includes that change to get the optimization with the same serving flags.
     [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
     Configure the proxy with Prefill endpoints `<PREFILL_NODE_IP>:7100` and
     `<PREFILL_NODE_IP>:7101`, and Decode endpoints `<DECODE_NODE_IP>:7100`
-    through `<DECODE_NODE_IP>:7107`. For example, run the load-balancing
-    proxy on the Prefill node:
+    through `<DECODE_NODE_IP>:7107`. Set `PREFILL_NODE_IP` and
+    `DECODE_NODE_IP` to the actual node IP addresses. For example, run the
+    load-balancing proxy on the Prefill node:
 
     ```shell
-    cd <vllm_ascend_repo>/examples/disaggregated_prefill_v1
+    PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+    DECODE_NODE_IP="<DECODE_NODE_IP>"
+
+    cd "<vllm_ascend_repo>/examples/disaggregated_prefill_v1"
 
     python3 load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 2999 \
-        --prefiller-hosts <PREFILL_NODE_IP> <PREFILL_NODE_IP> \
+        --prefiller-hosts "$PREFILL_NODE_IP" "$PREFILL_NODE_IP" \
         --prefiller-ports 7100 7101 \
-        --decoder-hosts <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> \
+        --decoder-hosts "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
