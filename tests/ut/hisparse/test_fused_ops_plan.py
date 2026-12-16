@@ -451,6 +451,22 @@ def test_long_decode_request_falls_back():
     assert ops.plan_for_batch(cache, leader, metadata) is not None
 
 
+def test_capture_fallback_reports_the_gate_that_fired(caplog):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
+    # [15, 1] trips the LIM query-row gate during a capture forward. The skip
+    # must name the gate and its values: a capture fallback bakes the resolver
+    # into the replayed graph, so the fused kernels would never run.
+    metadata = _make_metadata([15, 1], [256, 256])
+    metadata.max_decode_query_len = 15
+    metadata.hisparse_for_capture = True
+    with caplog.at_level("WARNING", logger="vllm_ascend.hisparse.fused_ops"):
+        assert ops.plan_for_batch(cache, leader, metadata) is None
+    assert "batch gates" in caplog.text
+    assert "num_decode=16" in caplog.text
+
+
 def test_payload_is_allocated_once_and_keeps_the_activation_dtype():
     ops = _make_ops()
     # The KV dtype primes the buffer so the memory is profiled.
