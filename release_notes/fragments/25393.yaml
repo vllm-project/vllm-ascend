@@ -1,0 +1,8 @@
+pr: 25393
+entries:
+  - category: performance
+    text: >-
+      Kimi K3.1 decoding with local projection tensor parallelism now overlaps
+      beta projection with QKV input quantization. Outside AIV and AIV_ONLY
+      modes, the QKV and beta exchange can also overlap G projection.
+      No configuration changes are required.
