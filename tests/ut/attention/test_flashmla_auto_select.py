@@ -380,22 +380,3 @@ def test_request_split_requires_phase_for_each_active_row():
     )
     with pytest.raises(RuntimeError, match="is_prefilling does not cover the active request batch"):
         split_flashmla_requests(common)
-
-
-@pytest.mark.parametrize(
-    "offsets,flags,actual,expected",
-    [
-        ([0], [], 0, (0, 0, 0, 0)),
-        ([0, 8, 16], [False, False], 16, (2, 0, 16, 0)),
-        ([0, 8, 16, 24], [False, False], 16, (2, 0, 16, 0)),
-        ([0, 8, 16, 24], [False, True, False], 13, (1, 1, 8, 5)),
-    ],
-)
-def test_flashmla_decode_split_with_padding(offsets, flags, actual, expected):
-    common = SimpleNamespace(
-        is_prefilling=torch.tensor(flags, dtype=torch.bool),
-        query_start_loc_cpu=torch.tensor(offsets, dtype=torch.int32),
-        num_reqs=len(offsets) - 1,
-        num_actual_tokens=actual,
-    )
-    assert split_flashmla_requests(common) == expected

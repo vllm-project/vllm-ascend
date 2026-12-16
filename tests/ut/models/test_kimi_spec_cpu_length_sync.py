@@ -103,7 +103,6 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
             runner.speculator.use_a3_mla_sink = supported
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
     assert runner._can_skip_spec_cpu_length_sync() is supported
-    assert runner.model_state._skip_dcp_cpu_lengths is (draft == "k3" and supported)
     assert runner.num_computed_tokens_stream.synchronize.call_count == int(supported)
     runner.num_computed_tokens_event = Mock()
     runner.req_states = SimpleNamespace(
@@ -190,6 +189,5 @@ def test_reinitialize_length_policy(runner, draft, change):
         runner.model_state.device_metadata = object()
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
     assert not runner.model_state.can_skip_spec_cpu_length_sync()
-    assert not runner.model_state._skip_dcp_cpu_lengths
     assert runner._can_skip_spec_cpu_length_sync() is (change == "a5")
     runner.num_computed_tokens_stream.synchronize.assert_called_once()

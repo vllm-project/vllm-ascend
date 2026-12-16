@@ -120,19 +120,8 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     offsets = common.query_start_loc_cpu[: common.num_reqs + 1]
     if flags is None or flags.device.type != "cpu" or offsets.device.type != "cpu":
         raise RuntimeError("FlashMLA requires CPU is_prefilling and query boundaries from the runner")
-    # Avoid a tensor allocation and a per-request loop for unpadded decode.
-    # Short prompts still require the explicit phase check.
-    boundaries = offsets.tolist()
+    boundaries = offsets.clamp_max(common.num_actual_tokens).tolist()
     stages = flags[: common.num_reqs].tolist()
-    if boundaries[-1] > common.num_actual_tokens:
-        boundaries = [min(end, common.num_actual_tokens) for end in boundaries]
-    elif (
-        common.num_reqs
-        and len(stages) == common.num_reqs
-        and boundaries[-2] < boundaries[-1] == common.num_actual_tokens
-        and not any(stages)
-    ):
-        return common.num_reqs, 0, common.num_actual_tokens, 0
     if len(stages) < common.num_reqs:
         if any(boundaries[i + 1] != boundaries[i] for i in range(len(stages), common.num_reqs)):
             raise RuntimeError("FlashMLA is_prefilling does not cover the active request batch")
@@ -560,6 +549,12 @@ class FlashMLAMetadataBuilder:
                 )
             )
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
+        self._reuse_draft_local_lengths = (
+            self.dcp_size > 1
+            and isinstance(adapter, A3MLAAdapter)
+            and getattr(impl, "_is_k3_dspark_draft", False)
+            and impl.vllm_config.model_config.hf_config.model_type == "kimi_k3"
+        )
         self.current_adapter = adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
@@ -775,15 +770,15 @@ class FlashMLAMetadataBuilder:
                 # Remove the query globally before interleave-aware sharding.
                 # Ordinary decode and noncausal draft see the entire local sequence.
                 lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
-            # DSpark already shards its rejection-corrected device lengths.
-            # A causal target must partition history after removing the current Q.
+            # The noncausal K3 draft already sharded its corrected sequence
+            # lengths. Causal verification must shard history after removing Q.
             local = getattr(common, "dcp_local_seq_lens", None)
             if (
-                self.dcp_size > 1
+                self._reuse_draft_local_lengths
                 and not common.causal
-                and isinstance(flash.adapter, A3MLAAdapter)
                 and local is not None
                 and local.device == lengths.device
+                and local.ndim == 1
                 and local.shape[0] >= num_decodes
             ):
                 lengths = local[:num_decodes]

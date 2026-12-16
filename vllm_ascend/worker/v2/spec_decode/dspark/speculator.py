@@ -302,7 +302,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # Keep the upstream length bound and leave the attention state unset.
             seq_lens_cpu = None
             attn_state = None
-        device_dcp = getattr(self, "use_a3_mla_sink", False) and getattr(self, "use_dcp", False)
         transform_model_metadata = getattr(getattr(self, "model_state", None), "with_idle_dp_attn_metadata", None)
         with (
             build_attn_metadata_wrapper(),
@@ -310,7 +309,6 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.input_buffers.positions,
                 num_tokens,
                 seq_lens_cpu=seq_lens_cpu,
-                skip_dcp_cpu_lengths=device_dcp,
                 attn_state=attn_state,
                 parallel_config=self.attn_vllm_config.parallel_config,
                 transform_model_metadata=transform_model_metadata,
@@ -325,8 +323,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 causal=causal,
                 dcp_local_seq_lens=dcp_local_seq_lens,
             )
-        # Only FIA graph tasks need padded Q lists and host replay metadata.
-        if device_dcp or self.attn_architecture not in ("GQA", "MLA"):
+        if self.attn_architecture not in ("GQA", "MLA"):
             return attn_metadata
         if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
             # FULL replay uses the captured padded Q, so FIA needs cumulative

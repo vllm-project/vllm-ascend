@@ -186,30 +186,6 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     return spec, target.clone(), device_lengths.clone()
 
 
-@pytest.mark.parametrize("padded", [2, 4])
-def test_a3_dspark_dcp_keeps_only_device_local_lengths(monkeypatch, padded):
-    spec, _, lengths = _speculator(monkeypatch, "dspark", "MLA", 4, padded, 4)
-    spec.use_a3_mla_sink = True
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("A3 MLA must not prepare FIA host metadata")
-
-    monkeypatch.setattr(attn_utils, "get_dcp_local_seq_lens", unexpected)
-    monkeypatch.setattr(spec, "_update_draft_attn_metadata", unexpected)
-    result = spec._build_uniform_attn_metadata(
-        batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded * 4, num_reqs=padded),
-        num_reqs=2,
-        num_query_per_req=4,
-        seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
-        step=4,
-        causal=spec._group_causal,
-    )
-    common = result["draft.layer"].common
-    assert common.dcp_local_seq_lens_cpu is None
-    torch.testing.assert_close(common.dcp_local_seq_lens, _local(lengths[:padded].tolist()))
-    assert spec.draft_graph_replay_metadata is None
-
-
 @pytest.mark.parametrize(
     "architecture,padded,width,uniform_entry",
     [("MLA", 2, 3, False), ("MLA", 4, 4, True), ("SFA", 4, 3, False), ("SFA", 2, 4, True)],

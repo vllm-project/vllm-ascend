@@ -213,9 +213,11 @@ def runtime(monkeypatch):
         pcp_size=1,
         sliding_window=None,
         a3_adapter=None,
+        k3_draft=False,
     ):
         impl = SimpleNamespace(
             a3_mla_adapter=a3_adapter,
+            _is_k3_dspark_draft=k3_draft,
             num_heads=heads,
             scale=0.125,
             dtype=dtype,
@@ -227,7 +229,7 @@ def runtime(monkeypatch):
             pcp_group=SimpleNamespace(world_size=pcp_size),
             vllm_config=SimpleNamespace(
                 parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=interleave),
-                model_config=SimpleNamespace(max_model_len=140000),
+                model_config=SimpleNamespace(max_model_len=140000, hf_config=SimpleNamespace(model_type="kimi_k3")),
                 speculative_config=SimpleNamespace(method="dspark") if speculative else None,
             ),
         )
@@ -712,7 +714,7 @@ def test_a3_dcp_reuses_only_noncausal_device_lengths(runtime, monkeypatch, causa
         None,
         lambda *args, **kwargs: torch.zeros(32, dtype=torch.uint8),
     )
-    builder = runtime.builder(size=2, rank=1, interleave=4, a3_adapter=adapter)
+    builder = runtime.builder(size=2, rank=1, interleave=4, a3_adapter=adapter, k3_draft=True)
     data = common([4, 6, 13], [2, 2, 2], tokens=8, causal=causal)
     partition = Mock(wraps=builder.build.__globals__["get_dcp_local_seq_lens"])
     monkeypatch.setitem(builder.build.__globals__, "get_dcp_local_seq_lens", partition)

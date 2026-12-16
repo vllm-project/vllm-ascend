@@ -84,6 +84,21 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
     assert dflash_module.detect_draft_attn_architecture([groups]) == ("MLA", *expected)
 
 
+@pytest.mark.parametrize("mla_first", [True, False])
+def test_mixed_draft_backends_keep_fia_metadata(monkeypatch, mla_first):
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+
+    for backend in (AscendMLABackend, AscendAttentionBackend):
+        monkeypatch.setattr(backend, "get_impl_cls", staticmethod(lambda: object))
+    mla = SimpleNamespace(
+        backend=AscendMLABackend, get_metadata_builder=lambda _: SimpleNamespace(use_a3_mla_sink=True)
+    )
+    fia = SimpleNamespace(backend=AscendAttentionBackend)
+    groups = [[mla], [fia]] if mla_first else [[fia], [mla]]
+    assert not dflash_module.detect_draft_attn_architecture(groups)[2]
+
+
 @pytest.mark.parametrize(
     "target_model_type,device,fa3_installed,expected_backend",
     [

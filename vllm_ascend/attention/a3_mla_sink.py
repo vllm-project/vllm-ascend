@@ -91,6 +91,29 @@ class A3MLAConfig:
             raise ValueError("query capacity must be nonnegative")
 
 
+def _supports_k3_dspark_dcp(impl, is_draft: bool) -> bool:
+    cfg = impl.vllm_config
+    spec = cfg.speculative_config
+    if spec is None or spec.method != "dspark" or not impl.use_dcp or impl.sliding_window is not None:
+        return False
+    # K3 constructs target layers with the nested kimi_linear config. Match
+    # the original target instead of inferring its identity from layer flags.
+    target = spec.target_model_config
+    draft = spec.draft_model_config
+    return (
+        target is not None
+        and target.architecture == "KimiK3ForConditionalGeneration"
+        and draft is not None
+        and "K3DSparkModel" in (draft.architectures or ())
+        and cfg.kv_transfer_config is None
+        and spec.target_parallel_config is not None
+        and spec.target_parallel_config.prefill_context_parallel_size == 1
+        and not spec.enable_adaptive_verification
+        and (is_draft or not impl.is_draft_model)
+        and supports_a3_mla_window()
+    )
+
+
 def supports_a3_mla(
     impl, *, is_a3: bool, is_draft: bool, supports_pd_layout: Callable[[Any], bool], dflash_draft_window: bool = False
 ) -> bool:
@@ -99,47 +122,17 @@ def supports_a3_mla(
         return False
     cfg = impl.vllm_config
     model_type = cfg.model_config.hf_config.model_type
-    spec = cfg.speculative_config
-    if is_draft:
-        if spec is None:
+    if model_type == "kimi_k31":
+        spec = cfg.speculative_config
+        if not is_draft or spec is None:
             return False
-        if model_type == "kimi_k3":
-            # K3 DSpark uses the wrapper config for the draft and the text
-            # config for the target. Both use the split-Q DCP adapter.
-            draft = getattr(spec, "draft_model_config", None)
-            if (
-                spec.method != "dspark"
-                or not impl.use_dcp
-                or impl.sliding_window is not None
-                or draft is None
-                or "K3DSparkModel" not in (draft.architectures or ())
-                or not supports_a3_mla_window()
-            ):
-                return False
-        elif model_type != "kimi_k31":
-            return False
-        elif spec.method == "dflash":
+        if spec.method == "dflash":
             if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
                 return False
         elif spec.method != "dspark":
             return False
-    else:
-        # The K3 target uses gathered heads for sharded history. Speculative
-        # verification also needs the replicated, causal current-KV pass.
-        # The multimodal wrapper constructs attention with its text config.
-        hf_config = cfg.model_config.hf_config
-        is_k3_text = (
-            model_type == "kimi_linear"
-            and getattr(hf_config, "mla_use_output_gate", False)
-            and bool(getattr(hf_config, "linear_attn_config", None))
-            and not getattr(type(hf_config), "is_kimi_k31", False)
-        )
-        if not (model_type == "kimi_k3" or is_k3_text) or not impl.use_dcp or impl.is_draft_model:
-            return False
-        if impl.sliding_window is not None or (spec is not None and spec.method not in ("dspark", "dflash")):
-            return False
-        if not supports_a3_mla_window():
-            return False
+    elif model_type not in ("kimi_k3", "kimi_linear") or not _supports_k3_dspark_dcp(impl, is_draft):
+        return False
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
         return False
     if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16) or impl.enable_kv_nz:

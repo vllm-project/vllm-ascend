@@ -172,42 +172,58 @@ def test_dflash_window_requires_compatible_provider(monkeypatch, version, eligib
     assert not sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=lambda _: True)
 
 
-@pytest.mark.parametrize(
-    "model_type,is_draft,method",
-    [
-        ("kimi_k31", True, "dspark"),
-        ("kimi_k3", True, "dspark"),
-        ("kimi_k3", False, None),
-        ("kimi_linear", False, None),
-        ("kimi_linear", False, "dspark"),
-        ("kimi_k3", False, "dspark"),
-        ("kimi_k3", False, "dflash"),
-    ],
-)
-def test_multi_rank_selection_requires_split_dcp_implementation(monkeypatch, model_type, is_draft, method):
-    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+def k3_dcp_impl():
     impl = selection_impl()
-    impl.use_dcp = True
-    impl.is_draft_model = is_draft
+    impl.use_dcp = impl.supports_split_query_dcp = True
+    impl.is_draft_model = False
     impl.sliding_window = None
-    impl.vllm_config.model_config.hf_config = SimpleNamespace(
-        model_type=model_type, mla_use_output_gate=True, linear_attn_config={"full_attn_layers": [4]}
+    cfg = impl.vllm_config
+    cfg.model_config.hf_config.model_type = "kimi_linear"
+    cfg.speculative_config = SimpleNamespace(
+        method="dspark",
+        target_model_config=SimpleNamespace(architecture="KimiK3ForConditionalGeneration"),
+        draft_model_config=SimpleNamespace(architectures=["K3DSparkModel"]),
+        target_parallel_config=cfg.parallel_config,
+        enable_adaptive_verification=False,
     )
-    impl.vllm_config.speculative_config = SimpleNamespace(method=method) if method else None
-    if model_type == "kimi_k3" and is_draft:
-        assert impl.vllm_config.speculative_config is not None
-        impl.vllm_config.speculative_config.draft_model_config = SimpleNamespace(architectures=["K3DSparkModel"])
+    return impl
+
+
+@pytest.mark.parametrize("model_type,is_draft", [("kimi_k31", True), ("kimi_k3", True), ("kimi_linear", False)])
+def test_multi_rank_selection_requires_split_dcp_implementation(monkeypatch, model_type, is_draft):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_dcp_impl()
+    impl.vllm_config.model_config.hf_config.model_type = model_type
+    impl.supports_split_query_dcp = False
     kwargs = dict(is_a3=True, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout)
     assert not sink.supports_a3_mla(impl, **kwargs)
     impl.supports_split_query_dcp = True
     assert sink.supports_a3_mla(impl, **kwargs)
-    if model_type == "kimi_k3" and is_draft:
-        assert impl.vllm_config.speculative_config is not None
-        impl.vllm_config.speculative_config.draft_model_config.architectures = ["OtherDraft"]
-        assert not sink.supports_a3_mla(impl, **kwargs)
-    if model_type == "kimi_linear":
-        impl.vllm_config.model_config.hf_config.mla_use_output_gate = False
-        assert not sink.supports_a3_mla(impl, **kwargs)
+
+
+@pytest.mark.parametrize("is_draft", [False, True])
+@pytest.mark.parametrize("case", ["no_spec", "dflash", "target", "draft", "pd", "pcp", "adaptive"])
+def test_k3_dcp_requires_standalone_dspark_pair(monkeypatch, is_draft, case):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_dcp_impl()
+    cfg = impl.vllm_config
+    cfg.model_config.hf_config.model_type = "kimi_k3" if is_draft else "kimi_linear"
+    spec = cfg.speculative_config
+    if case == "no_spec":
+        cfg.speculative_config = None
+    elif case == "dflash":
+        spec.method = "dflash"
+    elif case == "target":
+        spec.target_model_config.architecture = "KimiK31ForConditionalGeneration"
+    elif case == "draft":
+        spec.draft_model_config.architectures = ["OtherDraft"]
+    elif case == "pd":
+        cfg.kv_transfer_config = object()
+    elif case == "pcp":
+        spec.target_parallel_config.prefill_context_parallel_size = 2
+    elif case == "adaptive":
+        spec.enable_adaptive_verification = True
+    assert not sink.supports_a3_mla(impl, is_a3=True, is_draft=is_draft, supports_pd_layout=lambda _: True)
 
 
 @pytest.mark.parametrize(
@@ -224,12 +240,7 @@ def test_multi_rank_selection_requires_split_dcp_implementation(monkeypatch, mod
 )
 def test_k3_target_dcp_keeps_unsupported_paths_on_fia(monkeypatch, override):
     monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
-    impl = selection_impl()
-    impl.vllm_config.model_config.hf_config.model_type = "kimi_k3"
-    impl.vllm_config.speculative_config = None
-    impl.use_dcp = impl.supports_split_query_dcp = True
-    impl.is_draft_model = False
-    impl.sliding_window = None
+    impl = k3_dcp_impl()
     vars(impl).update(override)
     assert not sink.supports_a3_mla(
         impl, is_a3=True, is_draft=False, supports_pd_layout=use_component_major_mla_pd_layout

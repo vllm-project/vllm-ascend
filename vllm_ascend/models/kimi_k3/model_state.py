@@ -17,7 +17,6 @@ class AscendKimiModelState(AscendMambaHybridModelState):
     def initialize_spec_cpu_length_sync(self, runner: "NPUModelRunner") -> None:
         """Check length consumers after draft attention and KV-cache groups have been bound."""
         self._skip_spec_cpu_length_sync = False
-        self._skip_dcp_cpu_lengths = False
         spec = runner.speculative_config
         if (
             spec is None
@@ -38,13 +37,12 @@ class AscendKimiModelState(AscendMambaHybridModelState):
                     runner
                 ) or self._a3_dspark_uses_device_lengths(runner)
         elif (
-            architecture in ("KimiK3ForConditionalGeneration", "KimiK3ForCausalLM")
+            architecture == "KimiK3ForConditionalGeneration"
             and spec.method == "dspark"
             and runner.parallel_config.decode_context_parallel_size > 1
             and runner.vllm_config.kv_transfer_config is None
         ):
             uses_device_lengths = self._a3_dspark_uses_device_lengths(runner)
-            self._skip_dcp_cpu_lengths = uses_device_lengths
         if uses_device_lengths:
             # Drain a previous profiling copy before the runner stops waiting on its event.
             runner.num_computed_tokens_stream.synchronize()
