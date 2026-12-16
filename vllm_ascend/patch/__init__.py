@@ -459,6 +459,22 @@
 #       supports local drafter models with PP > 1, or moves the PP validation to a
 #       separate hook that can be overridden per-model-type.
 #
+# ** File: platform/patch_pp_scheduling.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. vllm.v1.engine.core.EngineCore.step_with_batch_queue and
+#      vllm.v1.core.sched.scheduler.Scheduler.add_request
+#    Why:
+#       On v0.34, idle steps can fill PP slots while new prompts wait.
+#    How:
+#       Track an unneeded empty step until an arrival or output (DP=1).
+#       Size chunkable PP prefills from the uncached backlog. Keep the
+#       standard v0.34 path for PP=1 and custom schedulers.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/68614
+#    Future Plan:
+#       Remove this backport and the Ascend scheduler option when the
+#       minimum vLLM version includes the upstream PP scheduling changes.
+#
 # ** 17a. File: platform/patch_responses_min_tokens.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.entrypoints.openai.responses.protocol.ResponsesRequest.to_sampling_params`

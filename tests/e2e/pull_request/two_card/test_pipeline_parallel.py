@@ -119,3 +119,23 @@ def test_models_pp2_tp2(model: str, tp_size: int, pp_size: int, distributed_exec
             name_0=f"{model}-tp{tp_size}pp{pp_size}",
             name_1="GOLDEN",
         )
+
+
+@patch.dict(os.environ, {"OMP_NUM_THREADS": "1"})
+@wait_until_npu_memory_free(target_free_percentage=0.6)
+def test_async_pp_single_token_prefills():
+    """Exercise split prefills and one-token outputs through the PP queue."""
+    with VllmRunner(
+        DS3,
+        pipeline_parallel_size=2,
+        distributed_executor_backend="mp",
+        async_scheduling=True,
+        enable_expert_parallel=True,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.7,
+        enforce_eager=True,
+        additional_config={"scheduler_config": {"pp_microbatch_min_tokens": 2}},
+    ) as runner:
+        outputs = runner.generate_greedy(prompts, 1)
+        # GOLDEN contains the prompt followed by 16 generated tokens.
+        assert [tokens for tokens, _ in outputs] == [tokens[:-15] for tokens, _ in GOLDEN]

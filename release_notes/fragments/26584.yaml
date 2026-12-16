@@ -1,0 +1,10 @@
+pr: 26584
+entries:
+  - category: performance
+    text: >-
+      With the standard pipeline-parallel scheduler on vLLM 0.34, a single
+      data-parallel replica can admit prompts into free slots while earlier
+      batches finish. The scheduler sizes chunked prefills according to the
+      uncached backlog to keep pipeline stages busy. Set
+      `scheduler_config.pp_microbatch_min_tokens` in `--additional-config`
+      to `0` to disable this sizing or adjust the default floor of `4096` tokens.

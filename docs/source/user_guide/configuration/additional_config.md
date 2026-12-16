@@ -227,10 +227,25 @@ also remove both forms of the option, since the default is `false`.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enable_balance_scheduling` | bool | `False` | **Deprecated as of v0.33.0**; planned for removal in a future release. Enabling balance scheduling emits a startup warning; keep `false` to use the normal scheduler path. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229). The legacy `VLLM_ASCEND_BALANCE_SCHEDULING` environment variable is no longer supported. |
+| `pp_microbatch_min_tokens` | int | `4096` | Minimum prefill chunk budget for the standard pipeline-parallel scheduler on vLLM 0.34. Set it to `0` to disable backlog-based sizing. |
 | `recompute_scheduler_enable` | bool | `False` | Whether to enable the recompute scheduler. **Only valid on PD-disaggregated D nodes** (`kv_role` is `kv_consumer`). **Do not enable on P nodes or in PD-mixed mode** (no `kv_transfer_config`, `kv_role` is `kv_producer`, or `kv_role` is `kv_both`); startup will fail with a clear error. |
 | `short_request_first_config` | dict | `{}` | Configuration options for ShortRequestFirst prefill scheduling on FCFS synchronous or asynchronous, PD-prefill (P), or PD-mixed nodes. |
 | `batch_job_sched_config` | dict | `{}` | Configuration options for the batch-job-aware scheduler. See [Batch-Job-Aware Scheduler](../feature_guide/batch_job_aware_scheduler.md) for details. |
 | `dyntra_lb_config` | dict | `{}` | Configuration options for DyntraLB load balancing on PD-disaggregated decode nodes. |
+
+**Pipeline parallelism on vLLM 0.34**
+
+For example, set `--additional-config '{"scheduler_config":{"pp_microbatch_min_tokens":4224}}'`
+to let a single 4,184-token prompt fit in one step if the scheduler budget permits.
+The prefill budget follows the uncached token backlog divided by the pipeline size,
+subject to the configured floor and the original scheduler limits. The cap is skipped
+when chunked prefill is disabled, multimodal inputs cannot be split, or Mamba
+requires block-aligned splits.
+
+With one data-parallel replica, new requests can also enter a free pipeline slot
+while an older batch is in flight. Setting the floor to zero keeps this admission
+behavior. Single-stage pipelines and custom schedulers keep their existing behavior.
+When vLLM provides native PP scheduling, use its `--pp-microbatch-min-tokens` option.
 
 **scheduler_config.dyntra_lb_config**
 
