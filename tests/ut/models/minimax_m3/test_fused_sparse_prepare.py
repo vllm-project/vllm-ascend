@@ -19,6 +19,7 @@ def make_layer():
     return SimpleNamespace(
         use_dspark=False,
         kv_cache_torch_dtype=torch.bfloat16,
+        indexer=SimpleNamespace(impl=SimpleNamespace(use_mxfp4=False)),
         indexer_proj=None,
         head_dim=128,
         idx_head_dim=128,
@@ -32,10 +33,10 @@ def make_layer():
 
 @pytest.mark.parametrize(
     "unsupported",
-    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype", "int8_cache"],
+    [None, "dtype", "cpu", "positions", "heads", "rope", "eps", "triton", "large_batch", "cache_dtype"],
 )
 @pytest.mark.parametrize("use_dspark", [False, True])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.int8])
 def test_fusion_guard(unsupported, use_dspark, cache_dtype):
     layer = make_layer()
     layer.use_dspark = use_dspark
@@ -58,8 +59,6 @@ def test_fusion_guard(unsupported, use_dspark, cache_dtype):
         hidden.shape = (262145, 128)
     elif unsupported == "cache_dtype":
         layer.kv_cache_torch_dtype = torch.float8_e5m2
-    elif unsupported == "int8_cache":
-        layer.kv_cache_torch_dtype = torch.int8
     with patch("vllm_ascend.models.minimax_m3.minimax_m3.HAS_TRITON", unsupported != "triton"):
         assert MiniMaxM3SparseAttention._can_fuse_sparse_prepare(layer, positions, hidden) == (unsupported is None)
 
@@ -168,6 +167,7 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
         return "topk"
 
     layer.indexer = Mock(side_effect=run_indexer)
+    layer.indexer.impl = SimpleNamespace(use_mxfp4=False)
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[index_cache])
     layer.impl = SimpleNamespace(forward=Mock(side_effect=lambda *args: order.append("attention")))
     layer._insert_kv = Mock(side_effect=AssertionError("duplicate cache insertion"))
@@ -214,6 +214,7 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
     )
     layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
     layer.indexer = Mock(return_value="topk")
+    layer.indexer.impl = SimpleNamespace(use_mxfp4=False)
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[torch.empty(2, 16, 128, dtype=index_dtype)])
     layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=use_union)
     slots = torch.arange(4)

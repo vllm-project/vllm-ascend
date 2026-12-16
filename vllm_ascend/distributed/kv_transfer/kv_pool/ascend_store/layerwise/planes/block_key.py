@@ -130,13 +130,16 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         key_slots: list[tuple[str, int | None, int]] = []
         for block_index in range(start_block, min(end_block, len(group_block_hashes))):
             key = worker._make_layerwise_full_key(0, block_hash_to_str(group_block_hashes[block_index]))
-            request.transfer.save_block_keys[block_index - start_block] = key
             key_slots.append((key, block_index - start_block, block_index))
 
         if request.partial_block_index is not None:
-            request.transfer.save_last_block_key = worker._make_layerwise_full_key(0, f"{request.req_id}_lastblock")
-            key_slots.append((request.transfer.save_last_block_key, None, request.partial_block_index))
+            key_slots.append(
+                (worker._make_layerwise_full_key(0, f"{request.req_id}_lastblock"), None, request.partial_block_index)
+            )
 
+        save_mask = worker._layerwise_save_mask(key for key, _, _ in key_slots)
+        if save_mask is not None:
+            key_slots = [entry for entry, owned in zip(key_slots, save_mask, strict=True) if owned]
         requested_keys = list(dict.fromkeys(key for key, _, _ in key_slots))
         if not requested_keys:
             return
@@ -166,13 +169,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 started.update(newly_started)
 
         for key, slot, _ in key_slots:
-            if key in started:
-                if slot is None:
-                    request.transfer.save_last_block_key = key
-            elif slot is None:
-                request.transfer.save_last_block_key = None
+            if key not in started:
+                continue
+            if slot is None:
+                request.transfer.save_last_block_key = key
             else:
-                request.transfer.save_block_keys[slot] = None
+                request.transfer.save_block_keys[slot] = key
         worker._layerwise_session_tracker.register_put_keys(
             request.req_id,
             ((key, block_index) for key, _, block_index in key_slots if key in started),
@@ -271,6 +273,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             )
             load_masks = None if resident_prefix else worker._compute_reachable_load_masks(request, cached_tokens)
             for group in worker.cacheable_group_ids:
+                if group not in worker.group_num_layers:
+                    raise RuntimeError(f"Mooncake layerwise: missing group_num_layers entry for cache group {group}")
+                if worker.group_num_layers[group] == 0:
+                    # PP projects global groups onto this stage; empty groups
+                    # have no local cache object to save or load.
+                    continue
                 # Skip private rings before deriving token hashes: their physical
                 # capacity need not even be divisible by the hash block size.
                 block_size = worker.grouped_block_size[group]
@@ -325,6 +333,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not request.can_save or not worker._is_layerwise_save_owner(group):
                     continue
                 key_indices = [(key(index), index) for index in range(start, end) if selected(store_mask, index)]
+                save_mask = worker._layerwise_save_mask((name for name, _ in key_indices), group)
+                if save_mask is not None:
+                    key_indices = [entry for entry, owned in zip(key_indices, save_mask, strict=True) if owned]
                 names = [name for name, _ in key_indices]
                 with worker._put_started_keys_lock:
                     started = set(names) & worker._put_started_keys

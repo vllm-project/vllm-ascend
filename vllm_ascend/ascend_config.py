@@ -67,13 +67,29 @@ class EngramOffloadConfig:
         return self
 
 
-def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
     kernel_config = getattr(vllm_config, "kernel_config", None)
-    return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
+    return getattr(kernel_config, "moe_backend", None)
+
+
+def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    if moe_backend != "deep_gemm_mega_moe_opt":
+        return False
+    from vllm.platforms import current_platform
+
+    get_moe_backends = getattr(current_platform, "get_moe_backends", None)
+    return callable(get_moe_backends) and moe_backend in get_moe_backends()
+
+
+def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    return _get_requested_moe_backend(vllm_config) == "deep_gemm_mega_moe" or is_optimized_deepgemm_mega_moe_requested(
+        vllm_config
+    )
 
 
 def is_mega_moe_supported() -> bool:
@@ -686,6 +702,7 @@ class AscendConfig:
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
+            "force_eplb_peak_to_mean": 1.0,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "mix_placement": false,
@@ -821,6 +838,7 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
+    force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
@@ -918,6 +936,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
+            raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
@@ -996,13 +1016,24 @@ class AscendConfig:
                 logger.error(message)
                 raise ValueError(message)
             engram_config.dp_shared_memory = True
+        if self.force_eplb_peak_to_mean > 1.0:
+            parallel_config = vc.parallel_config
+            if not parallel_config.enable_expert_parallel or not (vc.model_config and vc.model_config.is_moe):
+                raise ValueError("force_eplb_peak_to_mean > 1 requires expert parallelism and a MoE model")
+            if (
+                parallel_config.enable_eplb
+                or parallel_config.expert_placement_strategy != "linear"
+                or self.mix_placement
+            ):
+                raise ValueError(
+                    "force_eplb_peak_to_mean > 1 requires linear expert placement without EPLB or mix_placement"
+                )
         if self.enable_force_eplb:
             logger.warning(
-                "enable_force_eplb is enabled: it forces a deterministic round-robin "
-                "expert routing that replaces the real MoE router output. The model "
-                "results and accuracy are therefore invalid. This is an analysis-only "
-                "switch for measuring the EPLB performance ceiling and must not be "
-                "used in production."
+                "enable_force_eplb replaces the real MoE router output with synthetic routing "
+                "at target rank peak-to-mean ratio %g. Model outputs are invalid for accuracy evaluation. "
+                "This profiling mode must not be used in production.",
+                self.force_eplb_peak_to_mean,
             )
         self._derive_eplb_config(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
