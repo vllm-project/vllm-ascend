@@ -69,7 +69,6 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
                 parallel_config=PoolPDParallelConfig.from_parallel_config(vllm_config.parallel_config),
-                pcp_replica_compatible=groups.get("pcp_replica_compatible", False),
                 pcp_compatible=groups.get("pcp_compatible", False),
                 pcp_handoff_schema=groups.get("pcp_handoff_schema"),
             )

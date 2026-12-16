@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import Counter, deque
-from concurrent.futures import Future
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -100,159 +99,6 @@ def test_consumer_pcp_does_not_release_before_global_completion(monkeypatch):
     worker._release_handoff(request(), completed=True)
     worker._release_handoff(request(), completed=True)
     assert not backend.soft_pins
-
-
-def _handoff_producers(backend, pcp_size):
-    handoff = PoolPDRequest("p", 7, "prompt", [[1, 2]], [b"h2", b"h4", b"h6"], handoff_ttl_s=60, handoff_id="c" * 32)
-    workers, owned = [], []
-    for pcp_rank in range(pcp_size):
-        for tp_rank in range(4):
-            common, _ = transfer(backend, 4, tp_rank, False, True)
-            common.worker.pcp_size, common.worker.pcp_rank = pcp_size, pcp_rank
-            worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-            worker.handoff_store_tp = 4
-            worker.handoff_requests = [handoff]
-            workers.append(worker)
-            owned.append(set(worker._plans(handoff, tail_only=False, writing=True, keys_only=True)))
-    return workers, owned
-
-
-@pytest.mark.parametrize("pcp_size", [1, 2, 3])
-@pytest.mark.parametrize("missing_kind", ["full", "tail"])
-def test_handoff_rejects_missing_owned_objects_with_mock_soft_pins(monkeypatch, pcp_size, missing_kind):
-    backend = MemoryBackend()
-    # Match the native backend's temporary soft-pin stub: it cannot detect misses.
-    monkeypatch.setattr(backend, "soft_pin_add", lambda keys, ttl: [0] * len(keys))
-    workers, owned = _handoff_producers(backend, pcp_size)
-    keys = set().union(*owned)
-    missing = next(key for key in keys if ("partial_" in key) == (missing_kind == "tail"))
-    backend.readable.update(keys - {missing})  # Warm hits plus one skipped/evicted object.
-    owners = [worker for worker, local_keys in zip(workers, owned, strict=True) if missing in local_keys]
-    assert len(owners) == 1
-    try:
-        for worker in workers:
-            if worker is owners[0]:
-                with pytest.raises(RuntimeError, match="handoff contains unreadable objects"):
-                    worker.finish()
-            else:
-                worker.finish()  # A replica must check only its own elected keys.
-            assert not worker.handoff_requests and not worker.tails
-    finally:
-        for worker in workers:
-            worker.transfer.close()
-
-
-@pytest.mark.parametrize("response", [[True], [True, False], RuntimeError("readability RPC failed")])
-def test_handoff_readability_failure_precedes_pin(monkeypatch, response):
-    backend = MemoryBackend()
-    common, _ = transfer(backend, 4, 0, False, True)
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    worker.handoff_requests = [request()]
-    monkeypatch.setattr(worker, "_plans", lambda *a, **kw: ("first", "second"))
-    monkeypatch.setattr(backend, "soft_pin_add", lambda *a: pytest.fail("pinned an unverified handoff"))
-
-    def query(keys):
-        if isinstance(response, Exception):
-            raise response
-        return response
-
-    monkeypatch.setattr(backend, "batch_is_readable", query)
-    try:
-        with pytest.raises(RuntimeError):
-            worker.finish()
-        assert not worker.handoff_requests
-    finally:
-        common.close()
-
-
-def test_handoff_checks_unique_keys_but_preserves_reference_shares(monkeypatch):
-    backend = MemoryBackend()
-    backend.readable.add("mla")
-    common, _ = transfer(backend, 4, 0, False, True)
-    worker = PoolPDWorker(SimpleNamespace(shared_pool=common))
-    worker.handoff_requests = [replace(request(), handoff_ttl_s=60)]
-    queries = []
-    monkeypatch.setattr(worker, "_plans", lambda *a, **kw: ("mla",) * 4)
-    monkeypatch.setattr(backend, "batch_is_readable", lambda keys: queries.append(keys) or [True] * len(keys))
-    try:
-        worker.finish()
-        assert queries == [["mla"]] and backend.soft_pins == {"mla": 4}
-    finally:
-        common.close()
-
-
-class _WorkerResponseQueue:
-    def __init__(self):
-        self.response = Future()
-
-    def readable(self):
-        return self.response.done()
-
-    def dequeue(self, timeout=None):
-        return self.response.result(timeout)
-
-
-def _collect_worker_outputs(worker_count):
-    from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-
-    queues = [_WorkerResponseQueue() for _ in range(worker_count)]
-    messages = []
-    executor = SimpleNamespace(
-        rpc_broadcast_mq=SimpleNamespace(enqueue=messages.append),
-        response_mqs=queues,
-        futures_queue=deque(),
-        is_failed=False,
-        vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(enable_fault_tolerance=False)),
-    )
-    future = MultiprocExecutor.collective_rpc(
-        executor,
-        "execute_model",
-        unique_reply_rank=0,
-        non_block=True,
-        kv_output_aggregator=KVOutputAggregator(worker_count),
-    )
-    assert messages[0][-1] is None  # Even with output rank 0, every worker must reply.
-    return future, queues
-
-
-@pytest.mark.parametrize("pcp_size", [2, 3])
-@pytest.mark.parametrize("fail_last", [False, True])
-def test_core_waits_for_last_pcp_writer_before_returning_handoff_step(monkeypatch, pcp_size, fail_last):
-    from vllm.v1.executor.multiproc_executor import WorkerProc
-    from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-
-    backend = MemoryBackend()
-    workers, owned = _handoff_producers(backend, pcp_size)
-    backend.readable.update(set().union(*owned))
-    # Delay an elected owner outside PCP rank 0, rather than an idle replica.
-    delayed = next(index for index in range(4, len(workers)) if owned[index])
-    future, queues = _collect_worker_outputs(len(workers))
-    success, failure = WorkerProc.ResponseStatus.SUCCESS, WorkerProc.ResponseStatus.FAILURE
-    try:
-        for index, worker in enumerate(workers):
-            if index != delayed:
-                worker.finish()
-                output = ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput())
-                queues[index].response.set_result((success, output))
-        assert not future.poll() and not future.done()
-        if fail_last:
-            backend.readable.remove(next(iter(owned[delayed])))
-            with pytest.raises(RuntimeError, match="unreadable objects"):
-                workers[delayed].finish()
-            queues[delayed].response.set_result((failure, "handoff publication failed"))
-            assert future.poll()
-            with pytest.raises(RuntimeError, match="Worker failed"):
-                future.result()
-        else:
-            workers[delayed].finish()
-            output = ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput())
-            queues[delayed].response.set_result((success, output))
-            assert future.poll() and future.result() is not None
-        assert not workers[delayed].handoff_requests
-    finally:
-        for worker in workers:
-            worker.transfer.close()
 
 
 @pytest.mark.parametrize("producer_pcp", [2, 3])
@@ -538,14 +384,17 @@ def glm_pcp_transfer(
     return common, caches, backing.reshape(blocks, stride)[:, size:]
 
 
-@pytest.mark.parametrize("producer_pcp,consumer_tp", [(2, 1), (2, 2), (3, 2), (3, 4)])
-@pytest.mark.parametrize("cache_end", [4, 5, 7, 8, 9])
+# Exercise aligned, first-tail and last-tail tokens across the first two
+# blocks. Independent D-side PCP splits are covered in test_pcp_independent.
 @pytest.mark.parametrize(
-    "layerwise,mtp,kv_dtype,orientation",
+    "producer_pcp,consumer_tp,cache_end,layerwise,mtp,kv_dtype,orientation",
     [
-        (False, False, torch.bfloat16, "SD"),
-        (True, False, torch.int8, "DS"),
-        (True, True, torch.float8_e4m3fn, "SD"),
+        (2, 1, 4, False, False, torch.bfloat16, "SD"),
+        (2, 2, 5, True, False, torch.int8, "DS"),
+        (3, 2, 7, True, True, torch.float8_e4m3fn, "SD"),
+        (3, 4, 8, True, False, torch.int8, "DS"),
+        (2, 2, 9, False, False, torch.bfloat16, "SD"),
+        (3, 4, 9, True, True, torch.float8_e4m3fn, "SD"),
     ],
 )
 def test_glm_pcp_all_cache_components_restore_and_drain(
@@ -600,11 +449,7 @@ def test_glm_pcp_all_cache_components_restore_and_drain(
                 commons.append(common)
                 validate_shared_pool(common.worker.vllm_config, common.worker.kv_cache_config)
                 manifest = common.describe_groups()
-                assert manifest["pcp_compatible"] and not manifest["pcp_replica_compatible"]
-                state_component = next(item for item in manifest["components"] if item["kind"] == "recurrent")
-                assert state_component["pcp_ownership"] == "head_state"
-                assert state_component["head_shards"] == 4 * producer_pcp
-                assert state_component["global_state_heads"] == 24
+                assert manifest["pcp_compatible"]
                 schemas.add(manifest["pcp_handoff_schema"])
                 writer = PoolPDWorker(SimpleNamespace(shared_pool=common))
                 writer.handoff_store_tp = 4
@@ -670,7 +515,7 @@ def test_glm_pcp_all_cache_components_restore_and_drain(
             if rank == consumer_tp - 1:
                 missing = state_keys[-1]
                 backend.readable.remove(missing)
-                protected = backend.soft_pins
+                protected = backend.soft_pins.copy()
                 with pytest.raises(RuntimeError, match="key read failed"):
                     receiver._restore(incoming)
                 assert backend.soft_pins == protected

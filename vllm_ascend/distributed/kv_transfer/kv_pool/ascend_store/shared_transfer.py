@@ -58,44 +58,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import 
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 
-def describe_shared_component(spec, ordinary_dcp_size):
-    """Describe logical ownership without claiming a physical transfer adapter.
-
-    Dispatch each actual owner spec independently: a uniform allocation group
-    can contain components with different effective DCP sizes. This inventory
-    is additive metadata and does not change object keys or enable CP I/O.
-    """
-    if is_circular_kv_cache_spec(spec):
-        return {"kind": "circular", "sequence_shards": 1, "mapping": "snapshot"}
-    if isinstance(spec, MambaSpec):
-        return {
-            "kind": "recurrent",
-            "sequence_shards": 1,
-            "mapping": "state",
-            "tp_replicated": bool(getattr(spec, "tp_replicated", False)),
-        }
-    if not (isinstance(spec, MLAAttentionSpec) or type(spec) is FullAttentionSpec):
-        raise ValueError(f"Unknown shared pool component spec: {type(spec).__name__}")
-    shards = get_spec_dcp_size(spec, ordinary_dcp_size)
-    ratio = spec.tokens_per_state
-    if type(shards) is not int or shards < 1 or ratio < 1 or int(ratio) != ratio:
-        raise ValueError("Shared component needs positive sequence shards and integral tokens_per_state")
-    indexer = isinstance(spec, AscendSFAIndexerCacheSpec)
-    replication = spec.sfa_dcp_replicated_indexer_size if indexer else 1
-    indexer_cp = spec.indexer_cp_size if indexer else 1
-    simple = ratio == 1 and replication == 1 and indexer_cp == 1
-    # Like the existing Push path, generic GQA DCP needs a separate adapter.
-    simple = simple and (isinstance(spec, MLAAttentionSpec) or shards == 1)
-    return {
-        "kind": "indexer" if indexer else ("mla" if isinstance(spec, MLAAttentionSpec) else "attention"),
-        "sequence_shards": shards,
-        "tokens_per_state": int(ratio),
-        "indexer_replication": replication,
-        "indexer_cp_size": indexer_cp,
-        "mapping": "token_interleave" if simple else "component_adapter",
-    }
-
-
 def target_group_specs(group, draft_names=()):
     """Use runner-provided ownership to keep the target object schema stable."""
     return {
@@ -112,7 +74,7 @@ def shared_draft_names(cache_config, modules=None):
     as draft. Use the same main/indexer name relation as that runner instead
     of assuming the indexer flag is populated, or guessing from layer numbers.
     """
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 
     all_specs = {
         name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
@@ -723,63 +685,46 @@ class SharedPoolTransfer:
             return objects
         return tuple(plan for plan in objects if self.owns_write(layout, plan.key))
 
+    @staticmethod
+    def _pcp_schema(layouts):
+        """Compare logical KDA heads and KV encoding across different PCP sizes."""
+        logical, encoding = [], []
+        for gid, layout, draft, family in layouts:
+            if not layout.specs:
+                return None
+            for owner, spec in layout.specs.items():
+                if shared_pcp_component_kind(spec) is None:
+                    return None
+                if isinstance(spec, MLAAttentionSpec):
+                    encoding.append(
+                        (gid, draft, owner, str(spec.kv_quant_mode), getattr(spec, "cache_sparse_sfa_hif8", False))
+                    )
+            if getattr(layout, "pcp_head_sharded", False):
+                family = layout.global_state_schema()
+            logical.append((draft, gid, family))
+        if not logical:
+            return None
+        return hashlib.sha256(repr((sorted(logical), sorted(encoding))).encode()).hexdigest()
+
     def describe_groups(self, store_tp=None):
         if not self._registered:
             raise RuntimeError("Shared pool caches have not been registered")
         prefix_groups = set(self.layouts) | set(self.draft_layouts)
         state_groups = set(self.request_states) | set(self.draft_request_states)
         dcp_size = self.worker.vllm_config.parallel_config.decode_context_parallel_size
-        components = []
         all_layouts = [(gid, layout, draft, layout.family) for gid, layout, draft in self.prefix_layouts(store_tp)]
         for draft, states in ((False, self.request_states), (True, self.draft_request_states)):
             all_layouts.extend((gid, layout, draft, layout.metadata.cache_family) for gid, layout in states.items())
-        families = []
-        head_layouts = {}
-        pcp_encoding = []
-        for gid, layout, draft, family in all_layouts:
-            families.append((draft, gid, family))
-            head_sharded = getattr(layout, "pcp_head_sharded", False)
-            if head_sharded:
-                head_layouts[draft, gid] = layout
-            for owner, spec in layout.specs.items():
-                component = dict(group_id=gid, owner=owner, is_draft=draft, **describe_shared_component(spec, dcp_size))
-                if dcp_size == 1:
-                    component["pcp_ownership"] = shared_pcp_component_kind(spec)
-                    if isinstance(spec, MLAAttentionSpec):
-                        pcp_encoding.append(
-                            (gid, draft, owner, str(spec.kv_quant_mode), getattr(spec, "cache_sparse_sfa_hif8", False))
-                        )
-                    if head_sharded:
-                        component["head_shards"] = layout.local_tp
-                        component["global_state_heads"] = spec.shapes[1][0] * layout.local_tp
-                components.append(component)
-        replica_specs = [spec for _, layout, _, _ in all_layouts for spec in layout.specs.values()]
-        pcp_replica_compatible = (
-            dcp_size == 1
-            and bool(replica_specs)
-            and not state_groups
-            and not any(draft for _, _, draft, _ in all_layouts)
-            and all(shared_pcp_replica_spec(spec) for spec in replica_specs)
-        )
-        pcp_compatible = bool(components) and all(item.get("pcp_ownership") is not None for item in components)
-        pcp_schema = None
-        if pcp_compatible:
-            # Only head-sharded states need a topology-independent family.
-            logical = []
-            for draft, gid, family in families:
-                state = head_layouts.get((draft, gid))
-                logical.append((draft, gid, state.global_state_schema() if state is not None else family))
-            pcp_schema = hashlib.sha256(repr((sorted(logical), sorted(pcp_encoding))).encode()).hexdigest()
+        families = [(draft, gid, family) for gid, _, draft, family in all_layouts]
+        pcp_schema = self._pcp_schema(all_layouts) if dcp_size == 1 else None
         return {
             "version": 1,
             "handoff_schema": hashlib.sha256(repr(sorted(families)).encode()).hexdigest(),
             "group_count": len(self.worker.kv_cache_config.kv_cache_groups),
             "target_groups": sorted(prefix_groups | state_groups),
             "prefix_groups": sorted(prefix_groups),
-            "pcp_replica_compatible": pcp_replica_compatible,
-            "pcp_compatible": pcp_compatible,
+            "pcp_compatible": pcp_schema is not None,
             "pcp_handoff_schema": pcp_schema,
-            "components": sorted(components, key=lambda item: (item["group_id"], item["is_draft"], item["owner"])),
             "stateful": bool(state_groups)
             or any(
                 isinstance(spec, MambaSpec) or getattr(spec, "tokens_per_state", 1) != 1

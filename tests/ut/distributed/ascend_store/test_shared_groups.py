@@ -22,8 +22,6 @@ def description():
         "target_groups": [0, 2, 3],
         "prefix_groups": [0, 3],
         "stateful": True,
-        "components": [],
-        "pcp_replica_compatible": False,
         "pcp_compatible": False,
         "pcp_handoff_schema": None,
     }
@@ -40,8 +38,6 @@ def description():
         {"prefix_groups": [1]},
         {"prefix_groups": []},
         {"stateful": None},
-        {"pcp_replica_compatible": 1},
-        {"pcp_replica_compatible": "true"},
         {"pcp_compatible": 1},
         {"pcp_compatible": True},
         {"pcp_compatible": True, "pcp_handoff_schema": "bad"},

@@ -163,12 +163,6 @@ class PoolPDWorker:
         for request in self.handoff_requests:
             ttl_ms = int(request.handoff_ttl_s * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
-            # Full-prefix saves may have skipped an allocation failure. Check
-            # this replica's entire handoff, including earlier chunks and hits,
-            # before relying on soft pins (currently mocked by MemCache).
-            unique_keys = list(dict.fromkeys(keys))
-            if unique_keys and not all(self.transfer.io.batch_is_exist(unique_keys)):
-                raise RuntimeError(f"Pool PD handoff contains unreadable objects: req={request.request_id}")
             pin(self.transfer.io.backend, keys, ttl_ms)
             logger.info(
                 "Pool PD SOFT_PIN req=%s objects=%d ttl_s=%s", request.request_id, len(keys), request.handoff_ttl_s

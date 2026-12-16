@@ -35,7 +35,6 @@ class PoolPDScheduler:
         request_hash_block_size=None,
         hash_lookahead=0,
         parallel_config=None,
-        pcp_replica_compatible=False,
         pcp_compatible=False,
         pcp_handoff_schema=None,
     ):
@@ -47,19 +46,11 @@ class PoolPDScheduler:
         self.parallel_config = parallel_config or PoolPDParallelConfig(tp_size=local_tp)
         if self.parallel_config.tp_size != local_tp:
             raise ValueError("Pool PD local TP differs from parallel layout")
-        self.pcp_replica_compatible = pcp_replica_compatible is True
         self.pcp_compatible = pcp_compatible is True
         self.pcp_handoff_schema = pcp_handoff_schema
         if self.pcp_compatible and not self.pcp_handoff_schema:
             raise ValueError("Pool PD PCP components require a registered logical schema")
-        # Legacy replica-only workers publish the physical schema. Stateful
-        # and draft caches require the topology-independent component schema.
-        self.replica_only = (
-            self.pcp_replica_compatible and bool(handoff_schema) and not (need_truncate or transfer_mtp or mtp_tokens)
-        )
-        if self.parallel_config.pcp_size > 1 and (
-            self.parallel_config.dcp_size != 1 or not (self.pcp_compatible or self.replica_only)
-        ):
+        if self.parallel_config.pcp_size > 1 and (self.parallel_config.dcp_size != 1 or not self.pcp_compatible):
             raise ValueError("Pool PD producer PCP requires a registered compatible component schema")
         self.producer_parallel: dict[str, PoolPDParallelConfig | None] = {}
         self.pending_pcp_handoffs: dict[str, PoolPDRequest] = {}
@@ -95,17 +86,12 @@ class PoolPDScheduler:
         return source is not None and (source.pcp_size > 1 or self.parallel_config.pcp_size > 1)
 
     def _validate_source(self, params):
-        source = self.parallel_config.validate_receive(
-            params, allow_producer_pcp=self.pcp_replica_compatible or self.pcp_compatible
-        )
+        source = self.parallel_config.validate_receive(params, allow_producer_pcp=self.pcp_compatible)
         if not self._uses_pcp(source):
             return source
 
         # Even a full local hit needs the source layout to release its keys.
-        if self.pcp_compatible:
-            compatible = params.get("pool_pd_pcp_schema") == self.pcp_handoff_schema
-        else:
-            compatible = self.replica_only and params.get("pool_pd_schema") == self.handoff_schema
+        compatible = params.get("pool_pd_pcp_schema") == self.pcp_handoff_schema
         if not compatible or params["pool_pd_store_tp"] != self.store_tp:
             raise ValueError("Pool PD producer PCP requires matching registered cache schemas and Store TP")
         return source
@@ -140,7 +126,7 @@ class PoolPDScheduler:
             return f"Incompatible pool PD Store TP: producer {remote_tp!r}, consumer TP {self.local_tp}"
         # _validate_source already checked the topology-independent PCP
         # schema. Physical state objects can differ across PCP layouts.
-        if self.pcp_compatible and self._uses_pcp(receive.producer_parallel):
+        if self._uses_pcp(receive.producer_parallel):
             receive.handoff_schema = None
             return None
         if self.handoff_schema is None:

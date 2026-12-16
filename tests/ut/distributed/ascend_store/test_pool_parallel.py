@@ -247,69 +247,12 @@ class TestPoolPDParallelHandoff(unittest.TestCase):
                 scheduler.update_connector_output(SimpleNamespace(finished_recving={"d"}, failed_recving=set()))
                 self.assertFalse(scheduler.releases)
 
-    def test_pcp_handoff_requires_registered_local_capability_and_matching_schema(self):
-        source = PoolPDParallelConfig(4, 2)
-        for capability, schema in ((False, "schema"), (True, None), (True, "other")):
-            scheduler = self.scheduler_type(
-                MagicMock(), local_tp=2, store_tp=4, handoff_schema="schema", pcp_replica_compatible=capability
-            )
-            req = self.request("rejected", source)
-            if schema is not None:
-                req.kv_transfer_params["pool_pd_schema"] = schema
-            with self.subTest(capability=capability, schema=schema), self.assertRaises(ValueError):
-                scheduler.get_num_new_matched_tokens(req, 0)
-            self.assertNotIn(req.request_id, scheduler.matches)
-            self.assertNotIn(req.request_id, scheduler.producer_parallel)
-            scheduler.pool.update_state_after_alloc.assert_not_called()
-
-    def test_producer_pcp_schema_is_checked_even_for_a_complete_local_hit(self):
-        scheduler = self.scheduler_type(
-            MagicMock(), local_tp=2, store_tp=4, handoff_schema="schema", pcp_replica_compatible=True
-        )
-        req = self.request("hit", PoolPDParallelConfig(4, 2))
-        req.kv_transfer_params["pool_pd_schema"] = "wrong"
-        with self.assertRaisesRegex(ValueError, "matching registered"):
-            scheduler.get_num_new_matched_tokens(req, 2)
-        self.assertNotIn("hit", scheduler.matches)
-
-    def test_producer_pcp_uses_per_request_source_and_preserves_release_on_local_hit(self):
-        scheduler = self.scheduler_type(
-            MagicMock(), local_tp=2, store_tp=4, handoff_schema="schema", pcp_replica_compatible=True
-        )
-        blocks = SimpleNamespace(get_block_ids=lambda: [[1]], get_unhashed_block_ids_all_groups=lambda: [[1]])
-        for size, local in ((2, 0), (3, 2)):
-            source = PoolPDParallelConfig(4, size)
-            req = self.request(f"pcp{size}", source)
-            req.kv_transfer_params["pool_pd_schema"] = "schema"
-            self.assertEqual(scheduler.get_num_new_matched_tokens(req, local), (2 - local, local == 0))
-            scheduler.update_state_after_alloc(req, blocks, 2 - local)
-            pending = scheduler.receives if local == 0 else scheduler.releases
-            self.assertEqual(pending[req.request_id].producer_parallel, source)
-        self.assertEqual(scheduler.parallel_config, PoolPDParallelConfig(2))
-
-    def test_local_producer_pcp_requires_worker_verified_schema(self):
-        for capability, schema in ((False, "schema"), (True, None)):
-            with self.subTest(capability=capability, schema=schema), self.assertRaisesRegex(ValueError, "registered"):
+    def test_local_pcp_requires_worker_verified_schema(self):
+        for capability in (False, True):
+            with self.subTest(capability=capability), self.assertRaisesRegex(ValueError, "registered"):
                 self.scheduler_type(
-                    MagicMock(),
-                    local_tp=4,
-                    parallel_config=PoolPDParallelConfig(4, 2),
-                    handoff_schema=schema,
-                    pcp_replica_compatible=capability,
+                    MagicMock(), local_tp=4, parallel_config=PoolPDParallelConfig(4, 2), pcp_compatible=capability
                 )
-        scheduler = self.scheduler_type(
-            MagicMock(),
-            local_tp=4,
-            parallel_config=PoolPDParallelConfig(4, 2),
-            handoff_schema="schema",
-            pcp_replica_compatible=True,
-        )
-        req = self.request("p")
-        req.status, req.kv_transfer_params = "finished", {"do_remote_decode": True}
-        scheduler.tail_scheduled.add("p")
-        _, params = scheduler.request_finished(req, [[1]])
-        self.assertEqual(params["pool_pd_parallel"]["pcp_size"], 2)
-        self.assertEqual(params["pool_pd_schema"], "schema")
 
     def test_legacy_and_zero_copy_hit_keep_release_metadata(self):
         scheduler = self.scheduler_type(MagicMock(), local_tp=4, store_tp=8)

@@ -1202,7 +1202,7 @@ def test_registered_plain_attention_schema_is_independent_of_pcp_and_consumer_tp
             common.worker.vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
             descriptions.append(common.describe_groups())
             keys.append(common.layouts[0].objects(0, 1, "same-prefix")[0].key)
-        assert all(item["pcp_replica_compatible"] for item in descriptions)
+        assert all(item["pcp_compatible"] for item in descriptions)
         assert len({item["handoff_schema"] for item in descriptions}) == 1
         assert len(set(keys)) == 1
         consumer = PoolPDScheduler(
@@ -1210,7 +1210,8 @@ def test_registered_plain_attention_schema_is_independent_of_pcp_and_consumer_tp
             local_tp=2,
             store_tp=4,
             handoff_schema=descriptions[-1]["handoff_schema"],
-            pcp_replica_compatible=descriptions[-1]["pcp_replica_compatible"],
+            pcp_handoff_schema=descriptions[-1]["pcp_handoff_schema"],
+            pcp_compatible=descriptions[-1]["pcp_compatible"],
         )
         for pcp, description in zip((1, 2, 3), descriptions[:3], strict=True):
             source = PoolPDParallelConfig(tp_size=4, pcp_size=pcp)
@@ -1219,7 +1220,8 @@ def test_registered_plain_attention_schema_is_independent_of_pcp_and_consumer_tp
                 local_tp=4,
                 parallel_config=source,
                 handoff_schema=description["handoff_schema"],
-                pcp_replica_compatible=description["pcp_replica_compatible"],
+                pcp_handoff_schema=description["pcp_handoff_schema"],
+                pcp_compatible=description["pcp_compatible"],
             )
             req = SimpleNamespace(
                 request_id=f"pcp{pcp}",
@@ -1232,7 +1234,7 @@ def test_registered_plain_attention_schema_is_independent_of_pcp_and_consumer_tp
             assert consumer.get_num_new_matched_tokens(req, 0) == (6, True)
             assert consumer.producer_parallel[req.request_id] == source
         common.worker.vllm_config.parallel_config.decode_context_parallel_size = 2
-        assert not common.describe_groups()["pcp_replica_compatible"]
+        assert not common.describe_groups()["pcp_compatible"]
     finally:
         for common in transfers:
             common.close()
