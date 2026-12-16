@@ -519,29 +519,29 @@ def test_ds_sample_deterministic_tie_breaking_matrix(dtype, splits):
 def test_ds_sample_all_equal_logits_k512_tie_stress(dtype, splits):
     device = torch.device("npu:0")
     vocab, top_k = 32768, 512
-    # Worst-case all-equal logits: Top-K must retain exactly token IDs [0..511] in ascending order.
-    logits = torch.full((4, vocab), 1.5, dtype=dtype, device=device)
-    temperatures = torch.tensor([1.0, 1.0, 1.0, 0.0], dtype=torch.float32, device=device)
-    top_p = torch.ones(4, dtype=torch.float32, device=device)
-    # Probe first, middle, and last ranks of [0..511] via exact uniform midpoints (r + 0.5) / 512.
-    probe_ranks = [0, 255, 511]
-    uniform = torch.tensor(
-        [(r + 0.5) / top_k for r in probe_ranks] + [0.5],
-        dtype=torch.float32,
-        device=device,
-    )
+    # Worst-case all-equal logits: Top-K must retain all 512 smallest token IDs [0..511] in ascending order.
+    # Batch all 512 stochastic rank probes plus 1 greedy row into a single launch.
+    batch = top_k + 1
+    logits = torch.full((batch, vocab), 1.5, dtype=dtype, device=device)
+    temperatures = torch.ones(batch, dtype=torch.float32, device=device)
+    temperatures[top_k] = 0.0
+    top_p = torch.ones(batch, dtype=torch.float32, device=device)
+    # Probe every single rank r in [0, 511] via exact uniform midpoint (r + 0.5) / 512.
+    uniform = torch.empty(batch, dtype=torch.float32, device=device)
+    uniform[:top_k] = (torch.arange(top_k, dtype=torch.float32, device=device) + 0.5) / top_k
+    uniform[top_k] = 0.5
+
     sampled, probs = _ds_sample(logits, top_k, temperatures, top_p, uniform=uniform, splits=splits)
     torch.npu.synchronize()
-    assert sampled[:3].cpu().tolist() == probe_ranks
+    assert sampled[:top_k].cpu().tolist() == list(range(top_k))
     torch.testing.assert_close(
-        probs[:3].cpu(),
-        torch.full((3,), 1.0 / top_k, dtype=torch.float32),
+        probs[:top_k].cpu(),
+        torch.full((top_k,), 1.0 / top_k, dtype=torch.float32),
         rtol=1e-3,
         atol=1e-4,
     )
-    assert int(sampled[3].item()) == 0
-    assert float(probs[3].item()) == pytest.approx(1.0, abs=1e-6)
-
+    assert int(sampled[top_k].item()) == 0
+    assert float(probs[top_k].item()) == pytest.approx(1.0, abs=1e-6)
 
 @pytest.mark.parametrize("splits", [1, 2])
 @pytest.mark.parametrize("out_int64", [True, False])
