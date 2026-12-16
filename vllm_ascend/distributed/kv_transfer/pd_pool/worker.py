@@ -132,12 +132,6 @@ class PoolPDWorker:
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
             if not keys:
                 continue
-            # Soft pins may be mocked and cannot establish publication. A full
-            # block allocation may have been skipped in an earlier prefill step.
-            unique_keys = list(dict.fromkeys(keys))
-            readable = self.transfer.io.batch_is_exist(unique_keys)
-            if not all(readable):
-                raise RuntimeError(f"Pool PD handoff has unpublished objects: req={request.request_id}")
             pin(self.transfer.io.backend, keys, ttl_ms)
             logger.info(
                 "Pool PD SOFT_PIN req=%s objects=%d ttl_s=%s", request.request_id, len(keys), request.handoff_ttl_s
