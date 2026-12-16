@@ -3020,10 +3020,7 @@ public:
 
     __aicore__ inline int32_t CountMaskBits(uint32_t word)
     {
-        word -= (word >> 1) & 0x55555555U;
-        word = (word & 0x33333333U) + ((word >> 2) & 0x33333333U);
-        word = (word + (word >> 4)) & 0x0f0f0f0fU;
-        return int32_t((word * 0x01010101U) >> 24);
+        return static_cast<int32_t>(AscendC::ScalarGetCountOfValue<1>(word));
     }
 
     // Reuse the clamped indices and bit LUT from PartitionLru512Vec.
