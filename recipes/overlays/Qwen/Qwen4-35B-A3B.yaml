@@ -421,7 +421,7 @@ presets:
   ascend_950dt_pd:
     label: 950DT W4A8C8 MXFP8 direct 1P1D (one host)
     description: >-
-      Run Prefill on NPU 2 and Decode on NPU 3 of one 950DT host.
+      Run Prefill on NPU 0 and Decode on NPU 1 of one 950DT host.
       Set PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP.
     hardware: ascend_950dt
     strategy: pd_cluster
@@ -464,8 +464,8 @@ presets:
         dp: 1
         tp: 1
         pp: 1
-        devices: [2]
-        instances: [{engine_id: '2'}]
+        devices: [0]
+        instances: [{engine_id: '0'}]
         remove_args: ['--compilation-config']
         args:
           - '--host'
@@ -495,8 +495,8 @@ presets:
         dp: 1
         tp: 1
         pp: 1
-        devices: [3]
-        instances: [{engine_id: '3'}]
+        devices: [1]
+        instances: [{engine_id: '1'}]
         remove_args: ['--enable-prefix-caching']
         args:
           - '--host'
@@ -529,16 +529,16 @@ presets:
     runbook: |-
       Run both workers on one 950DT host even if the page counts two nodes.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
-      reachable service IP. Use NPU 2 for Prefill and NPU 3 for Decode (TP1 each).
+      reachable service IP. Use NPU 0 for Prefill and NPU 1 for Decode (TP1 each).
 
-      1. Start the container with `/etc/hixlep` mounted and ensure `ub_endpoint_npu_2.json` and `ub_endpoint_npu_3.json` are readable under `/etc/hixlep`. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L319-L321) in that container.
+      1. Start the container with `/etc/hixlep` mounted and ensure `ub_endpoint_npu_0.json` and `ub_endpoint_npu_1.json` are readable under `/etc/hixlep`. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L319-L321) in that container.
       2. Initialize CANN and ATB in each serving shell, unset proxy variables, and prepend the Mooncake library path:
 
          ```bash
          export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
          ```
 
-      3. Start Prefill (port `8111`, NPU `2`) and Decode (port `8112`, NPU `3`) in separate shells, then verify both backends list `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8`:
+      3. Start Prefill (port `8111`, NPU `0`) and Decode (port `8112`, NPU `1`) in separate shells, then verify both backends list `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8`:
 
          ```bash
          curl --fail "http://${PREFILL_NODE_1}:8111/v1/models"
