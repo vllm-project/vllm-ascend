@@ -486,6 +486,8 @@ class NPUWorker(GPUWorker):
             if has_kv_transfer_group():
                 get_kv_transfer_group().restore_kv_caches()
             global_te.reregister_buffer()
+            if isinstance(self.model_runner, NPUModelRunner):
+                self.model_runner._zero_null_block()
 
         # Restore only what a sleep tore down: a discard releases the KV pool
         # but leaves HCCL groups and ACL graphs valid.
