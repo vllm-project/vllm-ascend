@@ -1,0 +1,4 @@
+pr: 26459
+entries:
+  - category: feature
+    text: GLM-5.3-Flash deployments using LayerwisePoolConnector can use different prefill context parallel (PCP) sizes on prefill and decode workers with compatible cache layouts and PP and DCP set to 1.
