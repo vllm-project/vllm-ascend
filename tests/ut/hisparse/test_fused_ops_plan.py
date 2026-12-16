@@ -465,7 +465,7 @@ def test_lim_rejects_non_fp16_key_scales():
 
 
 def _ready_for_copy_sfa(monkeypatch, rank=0):
-    monkeypatch.setattr(fused_ops, "_rank_in_group", lambda: rank)
+    monkeypatch.setattr(fused_ops, "_stagger_step", lambda: rank)
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
@@ -507,6 +507,19 @@ def test_copy_sfa_call_passes_the_kernel_contract(monkeypatch):
     assert call["scale_value"] == 0.125
     # The kernel takes the Resident null marker separately from LIM's.
     assert call["resident_block_null_value"] == RESIDENT_NULL_BLOCK
+
+
+def test_stagger_follows_the_data_parallel_replicas(monkeypatch):
+    # A decode instance is 16 DP replicas of TP size 1: the TP rank is 0 on
+    # every process, so only the DP rank tells the processes apart.
+    tp = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(fused_ops, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(fused_ops, "get_dp_group", lambda: SimpleNamespace(rank_in_group=7))
+    assert fused_ops._stagger_step() == 7
+    # The TP peers of a replica get a step of their own.
+    monkeypatch.setattr(fused_ops, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1))
+    monkeypatch.setattr(fused_ops, "get_dp_group", lambda: SimpleNamespace(rank_in_group=3))
+    assert fused_ops._stagger_step() == 7
 
 
 def test_first_host_view_open_is_staggered_and_retried(monkeypatch):
