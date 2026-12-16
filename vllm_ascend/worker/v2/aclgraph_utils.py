@@ -25,6 +25,7 @@ import torch.nn as nn
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
@@ -47,7 +48,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import is_moe_model, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -65,6 +66,17 @@ def _get_graph_update_backend(
             if impl_cls is not None:
                 return backend
     raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
+
+
+def validate_full_graph_ep_lora(vllm_config: VllmConfig) -> None:
+    """Check the AllGather layout once when a MoE graph manager has FULL candidates."""
+    parallel = vllm_config.parallel_config
+    if vllm_config.lora_config is None or not parallel.enable_expert_parallel or get_ep_group().world_size == 1:
+        return
+    if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
+        raise ValueError("Full-graph EP LoRA requires MoE sequence parallelism off and PCP size 1.")
+    if parallel.expert_placement_strategy != "linear" or get_ascend_config().mix_placement:
+        raise ValueError("Full-graph EP LoRA requires linear expert placement.")
 
 
 class AscendGraphManagerMixin:
@@ -113,6 +125,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
+        if self._capture_descs.get(CUDAGraphMode.FULL) and is_moe_model(vllm_config):
+            validate_full_graph_ep_lora(vllm_config)
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream

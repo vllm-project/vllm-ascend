@@ -41,6 +41,7 @@ def _parent_init(
 
 def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
     return SimpleNamespace(
+        lora_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
         speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace()),
     )
@@ -48,6 +49,33 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
+
+
+@pytest.mark.parametrize(
+    ("sp", "pcp", "placement", "mixed", "error"),
+    [
+        (True, 1, "linear", False, "sequence parallelism"),
+        (False, 2, "linear", False, "PCP size"),
+        (False, 1, "round_robin", False, "linear expert placement"),
+        (False, 1, "linear", True, "linear expert placement"),
+    ],
+)
+def test_ep_lora_layout_checked_only_for_full_candidates(monkeypatch, sp, pcp, placement, mixed, error):
+    config = _graph_config(pcp)
+    config.lora_config = SimpleNamespace()
+    config.parallel_config.enable_expert_parallel = True
+    config.parallel_config.use_sequence_parallel_moe = sp
+    config.parallel_config.expert_placement_strategy = placement
+    monkeypatch.setattr(aclgraph_utils, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(aclgraph_utils, "get_ep_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(aclgraph_utils, "get_ascend_config", lambda: SimpleNamespace(mix_placement=mixed))
+
+    monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "__init__", _native_parent_init)
+    runner = SimpleNamespace(update_stream=None)
+    for mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
+        aclgraph_utils.ModelAclGraphManager(config, torch.device("cpu"), mode, {1: 4}, runner)
+    with pytest.raises(ValueError, match=error):
+        aclgraph_utils.ModelAclGraphManager(config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, {1: 4}, runner)
 
 
 @pytest.mark.parametrize(
@@ -97,7 +125,7 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
     capture_forward.assert_called_once_with(CUDAGraphMode.FULL)
 
 
-def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
+def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes=None, **kwargs):
     query_len, max_num_reqs = next(iter(decode_query_lens.items()))
     """Build native dispatch tables without allocating device graphs."""
     manager = SimpleNamespace(
@@ -249,7 +277,9 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
-    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1, mix_placement=False))
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    monkeypatch.setattr(aclgraph_utils, "get_ep_group", afc.get_ep_group)
+    monkeypatch.setattr(aclgraph_utils, "get_ascend_config", lambda: SimpleNamespace(mix_placement=False))
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", 1024)
     monkeypatch.setattr(

@@ -108,7 +108,6 @@ def _patch_select_moe_comm_method_deps(
         lambda: SimpleNamespace(
             enable_fused_mc2=enable_fused_mc2,
             megamoe_shared_expert_fusion=megamoe_shared_expert_fusion,
-            mix_placement=False,
         ),
     )
     # enable_fused_mc2=1 has no MegaMoe weights, whatever is installed.
@@ -259,8 +258,6 @@ def test_lora_ep_only_switches_to_allgather_for_full_batches(monkeypatch, device
     monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: capturing)
     config = _make_vllm_config(tensor_parallel_size=2, world_size=2)
     config.lora_config = SimpleNamespace()
-    config.parallel_config.use_sequence_parallel_moe = False
-    config.parallel_config.expert_placement_strategy = "linear"
     config.model_config.enforce_eager = False
     config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
 
@@ -276,11 +273,6 @@ def test_lora_ep_only_switches_to_allgather_for_full_batches(monkeypatch, device
     ):
         assert afc.select_moe_comm_method(1, config, cudagraph_runtime_mode=mode) == expected
         assert afc.select_draft_moe_comm_routes(1, config, cudagraph_runtime_mode=mode) == (expected, {})
-
-    config.parallel_config.use_sequence_parallel_moe = True
-    assert afc.select_moe_comm_method(1, config) == MoECommType.ALLTOALL
-    with pytest.raises(ValueError, match="sequence parallelism"):
-        afc.select_moe_comm_method(1, config, cudagraph_runtime_mode=CUDAGraphMode.FULL)
 
 
 def test_select_moe_comm_method_returns_none_for_non_moe(monkeypatch):

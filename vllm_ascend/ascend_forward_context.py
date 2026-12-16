@@ -507,21 +507,14 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and (
-        cudagraph_runtime_mode == CUDAGraphMode.FULL
+    elif lora_config is not None:
         # vLLM 0.34 and draft multi-step decode pass NONE while recording
         # FULL graphs. Only the recording stream captures AlltoAllV's host wait.
-        or (cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing())
-    ):
-        parallel = vllm_config.parallel_config
-        if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
-            raise ValueError("Full-graph EP LoRA requires MoE sequence parallelism off and PCP size 1.")
-        if parallel.expert_placement_strategy != "linear" or get_ascend_config().mix_placement:
-            raise ValueError("Full-graph EP LoRA requires linear expert placement.")
-        moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None:
+        full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL or (
+            cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
+        )
         # MC2 and FusedMC2 lack the routed expert LoRA hooks.
-        moe_comm_type = MoECommType.ALLTOALL
+        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
