@@ -1426,6 +1426,19 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             model_state.is_runtime_idle_dp_run = previous
 
+    @contextmanager
+    def _c2_calibration_context(self, enabled: bool):
+        model_state = getattr(self, "model_state", None)
+        if model_state is None:
+            yield
+            return
+        previous = getattr(model_state, "is_c2_calibration_run", False)
+        model_state.is_c2_calibration_run = enabled
+        try:
+            yield
+        finally:
+            model_state.is_c2_calibration_run = previous
+
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1459,6 +1472,7 @@ class NPUModelRunner(GPUModelRunner):
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
             self._runtime_idle_dp_context(is_idle_dp),
+            self._c2_calibration_context(profile_adaptive_tail and not is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):

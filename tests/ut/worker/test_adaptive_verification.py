@@ -102,6 +102,42 @@ def test_adaptive_tail_dummy_run_balances_moe_routing(adaptive_verification, con
 
 
 @pytest.mark.parametrize(
+    ("adaptive_verification", "context_len", "is_idle_dp", "expected"),
+    [
+        (object(), 8192, False, True),
+        (object(), 8192, True, False),
+        (object(), 0, False, False),
+        (None, 8192, False, False),
+    ],
+)
+def test_adaptive_tail_dummy_run_scopes_c2_calibration(adaptive_verification, context_len, is_idle_dp, expected):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
+    runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
+    runner.debugger = None
+    runner.adaptive_verification = adaptive_verification
+    runner.ascend_config = SimpleNamespace(xlite_graph_config=SimpleNamespace(enabled=False))
+    runner.eplb = Mock()
+    runner.eplb.idle_dummy_recording.return_value = nullcontext()
+    runner.model_state = SimpleNamespace(is_runtime_idle_dp_run=False, is_c2_calibration_run=False)
+    observed = []
+
+    def fake_dummy_run(*args, **kwargs):
+        observed.append(runner.model_state.is_c2_calibration_run)
+        return None, None
+
+    with (
+        patch.object(GPUModelRunner, "_dummy_run", side_effect=fake_dummy_run),
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+    ):
+        runner._dummy_run(256, context_len=context_len, is_idle_dp=is_idle_dp)
+
+    assert observed == [expected]
+    assert runner.model_state.is_c2_calibration_run is False
+
+
+@pytest.mark.parametrize(
     "local_reqs,dp_reqs,target_capacity,expected_reqs",
     [(1, 3, 16, 1), (0, 3, 16, 3), (0, 1, 8, 1)],
     ids=["real-rank", "idle-rank", "idle-rank-single-request"],

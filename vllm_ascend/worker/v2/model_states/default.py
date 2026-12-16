@@ -43,6 +43,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
+from vllm_ascend.core.kv_cache_compat import get_group_layout
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
@@ -57,6 +59,68 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32
+
+
+def _resolve_seq_lens_np(
+    input_batch: AscendInputBatch,
+    num_reqs: int,
+    num_actual_reqs: int,
+) -> npt.NDArray[np.int32] | None:
+    """Use staged CPU upper-bound lengths for synthetic-history dummy batches."""
+    seq_lens_np = input_batch.seq_lens_np
+    if not getattr(input_batch, "is_dummy", False):
+        return seq_lens_np
+    seq_lens_upper = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+    if seq_lens_upper is None or len(seq_lens_upper) < num_actual_reqs:
+        return seq_lens_np
+    staged: npt.NDArray[np.int32] = np.zeros(num_reqs, dtype=np.int32)
+    if num_actual_reqs > 0:
+        staged[:num_actual_reqs] = seq_lens_upper[:num_actual_reqs].detach().cpu().numpy().astype(np.int32, copy=False)
+    return staged
+
+
+def _is_capturing_npu_stream() -> bool:
+    npu_mod = getattr(torch, "npu", None)
+    is_capturing = getattr(npu_mod, "is_current_stream_capturing", None)
+    return bool(callable(is_capturing) and is_capturing())
+
+
+def _assign_c2_calibration_scratch_pages(
+    block_tables: tuple[torch.Tensor, ...],
+    kv_cache_config: KVCacheConfig,
+    num_reqs: int,
+    num_actual_reqs: int,
+) -> None:
+    """Assign distinct positive scratch ring pages (1..N) for C2 calibration."""
+    groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    if not groups or not block_tables:
+        return
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    num_blocks_per_group_fn = getattr(kv_cache_config, "num_blocks_per_group", None)
+    group_block_counts = (
+        num_blocks_per_group_fn(num_blocks)
+        if callable(num_blocks_per_group_fn) and num_blocks > 0
+        else [num_blocks] * len(groups)
+    )
+    circular_entries = [
+        (block_table, int(group_num_blocks) - 1)
+        for group, block_table, group_num_blocks in zip(groups, block_tables, group_block_counts)
+        if is_circular_kv_cache_spec(get_group_layout(group))
+        and block_table.ndim >= 2
+        and block_table.shape[0] >= num_reqs
+        and block_table.shape[1] > 0
+    ]
+    if not circular_entries:
+        return
+    min_available_pages = min(available_pages for _, available_pages in circular_entries)
+    for block_table, _ in circular_entries:
+        block_table[:num_reqs].zero_()
+        if num_actual_reqs <= 0 or num_actual_reqs > min_available_pages:
+            continue
+        # Distinct positive pages avoid concurrent writes to the same ring slot.
+        block_table[:num_actual_reqs, 0] = torch.arange(
+            1, num_actual_reqs + 1, dtype=block_table.dtype, device=block_table.device
+        )
 
 
 class _IdleDPAttnMetadata(ModelSpecificAttnMetadata):
@@ -106,6 +170,7 @@ class AscendModelState(DefaultModelState):
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
     is_runtime_idle_dp_run: bool = False
+    is_c2_calibration_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
@@ -721,6 +786,14 @@ class AscendModelState(DefaultModelState):
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
+        if (
+            self.is_c2_calibration_run
+            and getattr(input_batch, "is_dummy", False)
+            and not _is_capturing_npu_stream()
+            and not self.is_runtime_idle_dp_run
+            and kv_cache_config is not None
+        ):
+            _assign_c2_calibration_scratch_pages(block_tables, kv_cache_config, num_reqs, num_actual_reqs)
         # Retain this forward's inputs for UpdatableGraph task resolution.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
@@ -759,7 +832,7 @@ class AscendModelState(DefaultModelState):
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
             # extra attributes for ascend npus.
-            seq_lens_np=input_batch.seq_lens_np,
+            seq_lens_np=_resolve_seq_lens_np(input_batch, num_reqs, num_actual_reqs),
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             pcp_context=pcp_context,
