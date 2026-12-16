@@ -8,9 +8,12 @@ import torch.nn.functional as F
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.ir.ops import rms_norm
+from vllm.triton_utils import HAS_TRITON
+
+from vllm_ascend.device.device_config import is_950
 
 from .model import AscendInkling2ForConditionalGeneration, AscendInkling2Model
-from .sconv import GraphVisitCache, SplitVisitCache, request_write_indices, static_conv
+from .sconv import GraphVisitCache, PagedVisitCache, SplitVisitCache, request_write_indices, static_conv
 
 
 @eager_break_during_capture
@@ -33,6 +36,16 @@ def _refresh_requests(names, requests, indices):
             prefix = len(indices) + len(requests) * (taps - 1)
             indices[start:end].copy_(torch.where(rows >= start, rows, prefix + rows - start))
             start = end
+
+
+@eager_break_during_capture
+def _request_rows(layer_name, requests, starts):
+    md = get_forward_context().attn_metadata[layer_name]
+    boundaries = md.query_start_loc
+    rows = torch.arange(len(requests), device=requests.device, dtype=boundaries.dtype)
+    request = torch.searchsorted(boundaries[1:], rows, right=True)
+    starts.copy_(boundaries[request])
+    requests.copy_(request.masked_fill(rows >= md.num_actual_tokens, -1))
 
 
 def block_mix(blocks, query):
@@ -60,6 +73,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         if not config.attn_res_normalize_values or not config.use_value_norm_no_gamma:
             raise ValueError("Inkling Mini requires normalized AttnRes values and unweighted value normalization")
         super().__init__(config, quant_config)
+        self.use_paged = HAS_TRITON and is_950() and config.head_dim == config.swa_head_dim == 128
         self.core_layers = config.loop_core_layers
         visits = {
             visit: (i, p) for i in range(config.num_hidden_layers) for p, visit in enumerate(config.layer_visit_ids(i))
@@ -122,6 +136,20 @@ class AscendInkling2LoopModel(AscendInkling2Model):
 
     def forward(self, positions, inputs_embeds):
         if in_piecewise_cudagraph():
+            if self.use_paged and len(inputs_embeds) <= 16 and inputs_embeds.dtype == torch.bfloat16:
+                requests = torch.empty_like(positions, dtype=torch.int32)
+                starts = torch.empty_like(requests)
+                _request_rows(self.cache_names[0], requests, starts)
+                positions = positions.contiguous()
+
+                def paged_visit(i, p):
+                    layer = self.layers[i]
+                    return PagedVisitCache(
+                        layer.attn.cache_layers[p], layer.conv_states[p], positions, requests, starts
+                    )
+
+                return self._run_visits(inputs_embeds, paged_visit, 0)
+
             requests = []
             indices = torch.empty(
                 (len(inputs_embeds), self.cfg["sconv_kernel_size"]), device=inputs_embeds.device, dtype=torch.long

@@ -8,9 +8,10 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import divide, get_tp_group, tensor_model_parallel_all_reduce
+from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
 
-from .sconv import GraphVisitCache, kv_conv
+from .sconv import GraphVisitCache, PagedVisitCache, kv_conv
 
 _MAX_SCORE_ELEMENTS = 32 * 1024 * 1024
 
@@ -64,7 +65,7 @@ class AscendInkling2Attention(nn.Module):
         )
         pos = (
             cache.positions
-            if isinstance(cache, GraphVisitCache)
+            if isinstance(cache, (GraphVisitCache, PagedVisitCache))
             else torch.arange(offset, offset + len(xq), device=xq.device)
         )
         if not local:
@@ -73,13 +74,51 @@ class AscendInkling2Attention(nn.Module):
             r = (r.float() * tau[:, None, None]).bfloat16()
         projection = w["attn.rel_logits_proj.proj"]
         sink = project(xq, "attn_sink_proj")
-        if isinstance(cache, GraphVisitCache):
+        if isinstance(cache, PagedVisitCache):
+            attended = torch.empty_like(q, dtype=torch.float32)
+            self._paged_into(cache, q, k, v, r, projection, sink, attended)
+        elif isinstance(cache, GraphVisitCache):
             attended = torch.empty_like(q, dtype=torch.float32)
             self._attend_batch(cache, q, k, v, r, projection, sink, attended)
         else:
             attended = self._attend_cached(cache, q, k, v, r, projection, sink, offset)
         gated = attended.reshape(len(xq), -1) * project(xq, "gate_attn").float().sigmoid()
         return tensor_model_parallel_all_reduce(project(gated.bfloat16(), "wo_ud"))
+
+    @eager_break_during_capture
+    def _paged_into(self, cache, q, k, v, r, projection, sink, out):
+        from vllm_ascend.ops.triton.inkling2_paged import write_kv
+
+        owner = cache.owner
+        md = get_forward_context().attn_metadata[owner.layer_name]
+        kc, vc = owner.kv_cache
+        if owner.impl.use_bnsd_kv_cache:
+            kc, vc = kc.transpose(1, 2), vc.transpose(1, 2)
+        count = md.num_actual_tokens
+        if count:
+            write_kv(k[:count], v[:count], kc, vc, md.slot_mapping[:count])
+        window = owner.sliding_window or 0
+        # Tiled prefill reads only the prefix. Current rows may have no
+        # physical slot when the scheduler already evicted their window.
+        start = 0
+        for req, stop in enumerate(md.actual_seq_lengths_q):
+            stop = min(stop, md.num_actual_tokens)
+            if stop <= start:
+                continue
+            offset = md.seq_lens_list[req] - (stop - start)
+            first = max(0, offset - window + 1) if window else 0
+            rows = slice(start, stop)
+            keys, values = k[rows], v[rows]
+            if first < offset:
+                pos = torch.arange(first, offset, device=q.device)
+                pages = md.block_tables[req, pos // kc.shape[1]]
+                cols = pos % kc.shape[1]
+                keys = torch.cat((kc[pages, cols], keys))
+                values = torch.cat((vc[pages, cols], values))
+            attended = self._attend(q[rows], keys, values, r[rows], projection, sink[rows], offset)
+            out[rows].copy_(attended)
+            start = stop
+        out[start:].zero_()
 
     @eager_break_during_capture
     def _attend_batch(self, batch, q, k, v, r, projection, sink, out):

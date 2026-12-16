@@ -123,6 +123,8 @@ configuration rather than the runner input or sampling interface.
 | [glm5_next_kpool_tail_compress.py](glm5_next_kpool_tail_compress.py) | Model/attention primitive or shared utility |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
 | [glm5_next_lightning_indexer.py](glm5_next_lightning_indexer.py) | Model/attention primitive or shared utility |
+| [inkling2_paged.py](inkling2_paged.py) | Inkling 2 Mini [paged KV write](docs/inkling2_paged.md) |
+| [inkling2_short_conv.py](inkling2_short_conv.py) | Inkling 2 Mini [paged short convolution](docs/inkling2_short_conv.md) |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
 | [kda/chunked_verify.py](kda/chunked_verify.py) | GLM KDA RecoverSSM chunked verification. [Operator documentation](docs/kda_chunked_verify.md) |
 | [kda/conv_state.py](kda/conv_state.py) | KDA computation |

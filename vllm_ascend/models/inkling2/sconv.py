@@ -8,6 +8,7 @@ import torch
 from torch.nn import functional as F
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention import Attention
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState, InklingSconvBackend
 from vllm.v1.attention.backend import AttentionMetadata, AttentionMetadataBuilder
 
@@ -77,6 +78,42 @@ class RequestPages(dict):
             pos = torch.arange(first, end, device=table.device)
             self.reads[key] = table[request, pos // size], pos % size
         return self.reads[key]
+
+
+@dataclass
+class PagedVisitCache:
+    owner: Attention
+    state: AscendInklingConvState
+    positions: torch.Tensor
+    requests: torch.Tensor
+    starts: torch.Tensor
+
+    def conv(self, x, weight, name, dynamic=None):
+        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+        self._conv_into(x, weight, name, dynamic, out)
+        return out
+
+    @eager_break_during_capture
+    def _conv_into(self, x, weight, name, dynamic, out):
+        from vllm_ascend.ops.triton.inkling2_short_conv import paged_short_conv
+
+        state = self.state
+        offset, width = state.stream_ranges[STREAMS.index(name)]
+        md = get_forward_context().attn_metadata[state.prefix]
+        paged_short_conv(
+            x,
+            weight,
+            state.kv_cache,
+            self.positions,
+            md.block_table,
+            self.requests,
+            md.slot_mapping[: len(x)],
+            self.starts,
+            offset,
+            width,
+            out=out,
+            dynamic=dynamic,
+        )
 
 
 class SplitVisitCache(dict):
@@ -202,6 +239,8 @@ def conv_history(x, cache, name, width):
 
 
 def static_conv(x, weights, cache, name):
+    if isinstance(cache, PagedVisitCache):
+        return cache.conv(x, weights[:, 0], name)
     if isinstance(cache, GraphVisitCache):
         history = cache.history(name, x)
         total = x.float()
@@ -218,6 +257,8 @@ def kv_conv(x, source, weights, prefix, head_dim, cache):
     static = weights[prefix + ".static_w"].float()
     width = static.shape[0]
     dynamic = F.linear(source, weights[prefix + ".weight_proj"]).reshape(len(x), -1, width)
+    if isinstance(cache, PagedVisitCache):
+        return cache.conv(x, static, prefix, dynamic.flatten(1))
     graph = isinstance(cache, GraphVisitCache)
     history = cache.history(prefix, x) if graph else conv_history(x, cache, prefix, width).float()
     total = x.float()
