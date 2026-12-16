@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -72,6 +71,59 @@ def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
     project.assert_not_called()
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_native_draft_decode_write_uses_published_rows(published):
+    """The fused writer must take its coordinates from the published decode rows."""
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    calls = []
+    impl.kv_ops = SimpleNamespace(
+        idle_dp_step=lambda: False,
+        fused_norm_rope_write=lambda *args: calls.append(args),
+    )
+    decode_rows = None
+    write_slots = None
+    if published:
+        decode_rows = (
+            torch.zeros(2, 2, dtype=torch.int32),
+            torch.tensor([5, 6], dtype=torch.int32),
+            torch.zeros(2, dtype=torch.bool),
+            torch.zeros(2, dtype=torch.int32),
+        )
+        write_slots = torch.tensor([7, 8], dtype=torch.int32)
+    attn = SimpleNamespace(
+        is_native_flashmla_draft=True,
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=torch.empty(1))),
+        kv_norm=SimpleNamespace(weight=torch.ones(4)),
+        rotary_emb=SimpleNamespace(flashmla_rope_table=torch.zeros(16, 64)),
+    )
+    metadata = SimpleNamespace(
+        flashmla_decode_rows=decode_rows,
+        flashmla_write_slots=write_slots,
+        flat_slot_mapping=torch.tensor([11, 12], dtype=torch.int64),
+    )
+    latent = torch.zeros(2, 4, dtype=torch.bfloat16)
+    stale_positions = torch.tensor([99, 100], dtype=torch.int64)
+
+    if not published:
+        # Falling back to the per-step tensors would resurrect the stale-pointer bug.
+        with pytest.raises(RuntimeError, match="must publish flashmla_decode_rows"):
+            impl._write_decode_swa(attn, metadata, latent, stale_positions)
+        assert calls == []
+        return
+
+    impl._write_decode_swa(attn, metadata, latent, stale_positions)
+
+    assert len(calls) == 1
+    cache, slots, values, norm, positions, rope_table = calls[0]
+    assert cache is attn.dsa_attn.swa_cache_layer.kv_cache
+    assert write_slots is not None and decode_rows is not None
+    assert slots.data_ptr() == write_slots.data_ptr()
+    assert positions.data_ptr() == decode_rows[1].data_ptr()
+    assert values is latent
+    assert norm is attn.kv_norm
+    assert rope_table is attn.rotary_emb.flashmla_rope_table
+
+
 @pytest.mark.parametrize(
     ("has_weights", "prefills", "eligible"), [(True, 0, True), (True, 1, False), (False, 0, False)]
 )
@@ -102,7 +154,8 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     hidden = torch.ones(1, 4)
     q = torch.ones(1, 1, 4)
     projected = (hidden, hidden) if path == "projected" else None
-    metadata = SimpleNamespace(swa=SimpleNamespace(num_actual_tokens=1), rope=lambda *_: (None, None))
+    swa = SimpleNamespace(num_actual_tokens=1, num_decodes=0, global_metadata=None, positions=None)
+    metadata = SimpleNamespace(swa=swa, rope=lambda *_: (None, None))
     effects = Mock()
     effects.indexer.return_value = None
     parent_qkv = Mock(return_value=(q, hidden, effects.finish if path == "parent_callback" else None))
@@ -120,7 +173,8 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
         monkeypatch.setattr(dsa_v41_flashmla, "dsv4_dsa_overlap_stream", Mock())
         monkeypatch.setattr(dsa_v41_flashmla, "npu_stream_switch", lambda _: nullcontext())
         monkeypatch.setattr(impl, "_write_swa_cache_on_main_stream", lambda *_: True)
-        monkeypatch.setattr(impl, "_apply_rotary", lambda *_: None)
+        impl.supports_fused_q_norm = False
+        monkeypatch.setattr(type(impl), "_apply_rotary", staticmethod(lambda *_: None))
         wq_b = SimpleNamespace(quantize=lambda qr: (qr, None), matmul=Mock(return_value=q.flatten(1)))
         attn.dsa_attn = SimpleNamespace(dsa_attn=SimpleNamespace(impl=SimpleNamespace(cv_wq_b=wq_b)))
         attn.wq_b = SimpleNamespace(bias=None)
@@ -140,28 +194,66 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    ("backend", "impl_cls", "swa_bytes", "long_bytes"),
+    ("backend", "pcp", "dcp", "role", "impl_cls", "swa_bytes", "long_bytes"),
     [
-        (None, dsa_v41.AscendDSAV41Impl, 544, 320),
-        ("FLASHMLA_MEGA_ATTN_DSV41", dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
+        (None, 1, 1, "kv_producer", dsa_v41.AscendDSAV41Impl, 544, 320),
+        (None, 2, 1, "kv_producer", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
+        (None, 2, 2, "kv_producer", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
+        (None, 2, 1, "kv_consumer", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
+        (None, 2, 1, "kv_both", dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
+        (None, 2, 1, None, dsa_v41_cp.AscendDSAV41PCPImpl, 544, 320),
+        ("FLASHMLA_MEGA_ATTN_DSV41", 1, 1, None, dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, 528, 288),
     ],
 )
-def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, backend, impl_cls, swa_bytes, long_bytes):
+def test_v41_attention_config_selects_backend_and_cache_layout(
+    monkeypatch, backend, pcp, dcp, role, impl_cls, swa_bytes, long_bytes
+):
+    from vllm.config import KVTransferConfig
+    from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+
+    from vllm_ascend.models.layer.attention import layer as dsa_layer
+    from vllm_ascend.ops import dsa
+
     vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(backend=backend),
-        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
-        model_config=SimpleNamespace(max_model_len=4096),
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto", enable_prefix_caching=False),
+        model_config=SimpleNamespace(max_model_len=4096, architecture="DeepseekV41ForCausalLM", dtype=torch.bfloat16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": role,
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                ],
+            },
+        )
+        if role
+        else None,
+        speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
+            tensor_parallel_size=dcp,
             pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            cp_kv_cache_interleave_size=128,
             use_sequence_parallel_moe=False,
         ),
     )
     config = SimpleNamespace(
+        hidden_size=64,
+        q_lora_rank=32,
+        o_lora_rank=32,
+        o_groups=8,
+        rms_norm_eps=1e-6,
+        compress_rope_theta=10000,
+        rope_parameters={"factor": 1.0, "beta_fast": 32, "beta_slow": 1},
         head_dim=512,
         num_attention_heads=64,
         qk_rope_head_dim=64,
@@ -187,37 +279,54 @@ def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, back
     monkeypatch.setattr(model, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(model.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None)
     monkeypatch.setattr(model, "DeepseekV41Compressor", lambda *_: None)
-    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: False)
+    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: pcp > 1)
 
-    def init_without_weights(self, *, vllm_config, config, prefix, use_flashmla, **kwargs):
-        torch.nn.Module.__init__(self)
-        self.swa_cache = self.swa_cache_cls(
-            config.head_dim,
-            128,
-            torch.bfloat16,
-            f"{prefix}.swa_cache",
-            vllm_config.cache_config,
-            use_flashmla=use_flashmla,
-        )
-        projector = SimpleNamespace(
-            support_fp8_attention=True, wo_a=SimpleNamespace(weight_scale=torch.ones(1)), n_local_groups=8
-        )
-        self.dsa_attn = SimpleNamespace(dsa_attn=SimpleNamespace(impl=projector))
-
-    monkeypatch.setattr(model.DeepseekV41SWAAttention, "__init__", init_without_weights)
+    # Use the real target, wrapper, inner attention and cache constructors; stub weight and device allocation.
+    for name in (
+        "ReplicatedLinear",
+        "ColumnParallelLinear",
+        "RowParallelLinear",
+        "RMSNorm",
+        "ComplexExpRotaryEmbedding",
+    ):
+        monkeypatch.setattr(model, name, lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: dcp)
+    monkeypatch.setattr(dsa, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(dsa_layer, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(dsa_layer, "_init_kv_cache_quant", lambda *args: None)
+    projector = SimpleNamespace(
+        support_fp8_attention=True,
+        wo_a=SimpleNamespace(weight_scale=torch.ones(1)),
+        n_local_groups=8,
+        need_to_return_lse_for_decode=False,
+    )
+    monkeypatch.setattr(dsa_layer.AscendDSASWABackend, "get_impl_cls", lambda: lambda **kw: projector)
     # Skip the bundled library load in the CPU test, preserving base implementation setup.
     monkeypatch.setattr(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl, "__init__", dsa_v41.AscendDSAV41Impl.__init__)
-    layer = model.DeepseekV41Attention(vllm_config, config, prefix="model.layers.1.self_attn")
+    prefix = "model.layers.1.self_attn"
+    layer = model.DeepseekV41Attention(vllm_config, config, cache_config=vllm_config.cache_config, prefix=prefix)
+    context = vllm_config.compilation_config.static_forward_context
+    swa = layer.dsa_attn.swa_cache_layer
+    assert context[prefix] is layer.dsa_attn
+    assert context[f"{prefix}.v41_attn"] is layer
+    assert context[f"{prefix}.swa_cache"] is swa
+    assert context[f"{prefix}.long_kv_cache"] is layer.long_kv_cache
+    assert layer.dsa_attn.dsa_attn.impl is projector
+    if pcp > 1 and dcp > 1 and role == "kv_producer":
+        assert f"{prefix}.attn" not in context
+        check_attention_cp_compatibility(vllm_config)
+    else:
+        assert context[f"{prefix}.attn"] is layer.dsa_attn.dsa_attn
     assert type(layer.v41_impl) is impl_cls
-    assert layer.swa_cache.spec.head_size == swa_bytes
+    assert swa.spec.head_size == swa_bytes
     assert layer.long_kv_cache.spec.head_size == long_bytes
     if backend is None:
-        assert layer.swa_cache.get_attn_backend() is dsa_v41.DeepseekV41SWABackend
+        assert swa.get_attn_backend() is dsa_v41.DeepseekV41SWABackend
         assert layer.long_kv_cache.get_attn_backend() is dsa_v41.DeepseekV41AttentionBackend
     else:
         from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLALongBackend, FlashMLASWABackend
 
-        assert layer.swa_cache.get_attn_backend() is FlashMLASWABackend
+        assert swa.get_attn_backend() is FlashMLASWABackend
         assert layer.long_kv_cache.get_attn_backend() is FlashMLALongBackend
 
 
@@ -301,10 +410,14 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
     project_fp8 = Mock(return_value=rows.flatten(1))
     monkeypatch.setattr(dsa_v41_flashmla, "project_wo_from_fp8", project_fp8)
     swa = SimpleNamespace(
-        num_actual_tokens=1, num_actual_reqs=1, num_prefills=num_prefills, num_decodes=1 - num_prefills
+        num_actual_tokens=1,
+        num_actual_reqs=1,
+        num_prefills=num_prefills,
+        num_decodes=1 - num_prefills,
+        is_runtime_idle_dp=False,
     )
     impl._get_layer_metadata = Mock(return_value=SimpleNamespace(swa=swa, positions=torch.arange(1)))
-    impl.kv_ops = SimpleNamespace(idle_dp_step=lambda: False)
+    impl.kv_ops = SimpleNamespace()
     impl.role = SimpleNamespace(has_long_context=False)
     impl._prepare_inputs_and_caches = Mock(return_value=(rows, None))
     impl._select_sparse_indices = Mock(return_value=None)
@@ -502,12 +615,16 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
     positions = torch.tensor([5, 6, 8])
     swa_cache = torch.empty((4, 4, 1, 1))
     long_cache = torch.empty((4, 2, 1, 1))
+    starts = torch.tensor([0, 2, 2, 3])
+    lengths = torch.tensor([7, 3, 9])
     metadata = SimpleNamespace(
         swa=SimpleNamespace(
             num_actual_reqs=3,
             num_reqs=3,
-            query_start_loc_cpu=torch.tensor([0, 2, 2, 3]),
-            seq_lens_cpu=torch.tensor([7, 3, 9]),
+            query_start_loc_cpu=starts,
+            query_start_loc=starts,
+            seq_lens_cpu=lengths,
+            seq_lens=lengths,
             block_table=torch.tensor([[3, 1, 0], [0, 0, 0], [3, 2, 0]]),
         ),
         attention=SimpleNamespace(compress_ratio=2, block_table=torch.tensor([[2, 0], [0, 0], [1, 3]])),
@@ -530,9 +647,45 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
         launches.append((pos.tolist(), kwargs["kv"].flatten().tolist(), indices[:, :4].tolist()))
         return query, None
 
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.models.deepseek_v41.flashmla_kv.cache", SimpleNamespace(gather=gather)
-    )
+    # CPU stand-ins for the device ops. Keep grouping, workspace ownership and
+    # plan reuse in the real attention implementation.
+    def build_plan(starts, lengths, swa_pages, long_pages, group, window, ratio, swa_rows, long_rows):
+        swa_segments: list[list[int]] = []
+        long_segments: list[list[int]] = []
+        offset = 0
+        for req in group:
+            for segments, table, rows, first, end in (
+                (swa_segments, swa_pages, swa_rows, req.swa_start, req.swa_end),
+                (long_segments, long_pages, long_rows, 0, req.compressed_rows),
+            ):
+                while first < end:
+                    page, left = divmod(first, rows)
+                    count = min(rows - left, end - first)
+                    segments.append([int(table[req.request_id, page]), left, left + count, offset])
+                    first += count
+                    offset += count
+        return SimpleNamespace(
+            group=group, swa_segments=torch.tensor(swa_segments), long_segments=torch.tensor(long_segments)
+        )
+
+    def combine_indices(swa, swa_lens, long, long_lens, starts, plan, first_req, first_row, output):
+        output.fill_(-1)
+        offset = 0
+        for req in plan.group:
+            rows = slice(req.query_start - first_row, req.query_end - first_row)
+            for src, col, first, end in (
+                (swa, 0, req.swa_start, req.swa_end),
+                (long, swa.shape[1], 0, req.compressed_rows),
+            ):
+                indices = src[rows]
+                output[rows, col : col + src.shape[1]] = torch.where(
+                    (indices >= first) & (indices < end), indices - first + offset, -1
+                )
+                offset += end - first
+
+    impl.kv_ops = SimpleNamespace(gather=gather)
+    monkeypatch.setattr(dsa_v41_flashmla, "build_prefill_plan", build_plan)
+    monkeypatch.setattr(dsa_v41_flashmla, "combine_prefill_indices", combine_indices)
     impl._call_fused = fused
     monkeypatch.setattr(dsa_v41_flashmla, "project_wo_from_fp8", lambda _, values, scale: values.flatten(1))
     projector = SimpleNamespace()
@@ -598,3 +751,48 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
     manager.get_simultaneous(((3, 64), torch.int32), ((budget_rows, 1), q.dtype))
     call()
     assert descriptors() == [swa_gather, long_gather]
+
+
+@pytest.mark.parametrize("lengths", [(0, 0, 1), (4, 4, 8), (8, 8, 4)])
+def test_decode_replay_prefix_views_follow_size_and_storage(lengths):
+    cache = dsa_v41.DecodeReplayPrefixViews()
+    first = torch.arange(16, dtype=torch.int32).view(8, 2)
+    second = first.clone()
+    before, again, after = lengths
+
+    views = cache.get((first,), before)
+    assert cache.get((first,), again) is views
+    first.fill_(7)
+    torch.testing.assert_close(views[0], first[:before])
+
+    resized = cache.get((first,), after)
+    torch.testing.assert_close(resized[0], first[:after])
+    assert resized[0].stride() == first.stride()
+    rebound = cache.get((second,), after)
+    assert rebound[0].data_ptr() == second.data_ptr()
+    torch.testing.assert_close(rebound[0], second[:after])
+
+
+def test_decode_replay_prefix_views_cache_multiple_buckets_and_evict():
+    buf = torch.arange(16, dtype=torch.int32).view(8, 2)
+    cache = dsa_v41.DecodeReplayPrefixViews()
+    v2 = cache.get((buf,), 2)
+    v4 = cache.get((buf,), 4)
+    v8 = cache.get((buf,), 8)
+    assert cache.get((buf,), 2) is v2
+    assert cache.get((buf,), 4) is v4
+    assert cache.get((buf,), 8) is v8
+    assert v8[0] is buf
+
+    bounded = dsa_v41.DecodeReplayPrefixViews(max_size=2)
+    b1 = bounded.get((buf,), 1)
+    b2 = bounded.get((buf,), 2)
+    b4 = bounded.get((buf,), 4)
+    assert bounded.get((buf,), 2) is b2
+    assert bounded.get((buf,), 4) is b4
+    assert bounded.get((buf,), 1) is not b1
+
+    replacement = buf.clone()
+    rebound = cache.get((replacement,), 4)
+    assert rebound is not v4
+    assert rebound[0].data_ptr() == replacement.data_ptr()

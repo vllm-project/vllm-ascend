@@ -153,10 +153,28 @@ class LoadSpec:
         return max(start_block, self.pool_hit_tokens // block_size)
 
 
+def affinity_session_id_of(request: Any) -> str:
+    """Return the placement identity of ``request``.
+
+    Prefers the ``affinity_session_id`` property of :class:`ReqMeta`, then the
+    raw ``session_id``, and finally the request id. Lightweight request fakes
+    without these attributes fall back to ``req_id``.
+    """
+    affinity = getattr(request, "affinity_session_id", None)
+    if isinstance(affinity, str) and affinity:
+        return affinity
+    session_id = getattr(request, "session_id", None)
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return request.req_id
+
+
 @dataclass(init=False)
 class ReqMeta:
     # Request id
     req_id: str
+    # Conversation/session identity used for MemCache placement affinity.
+    session_id: str | None
     token_len_chunk: int
     # End token for full-block KV save.
     save_end_token: int
@@ -172,6 +190,8 @@ class ReqMeta:
     save_start_token: int = 0
     # Exact producer-computed boundary for an admitted shared PD handoff.
     published_prompt_end: int = 0
+    # Producer topology for PD continuation writes only. Ordinary reads use lookup's layout.
+    store_tp: int | None = None
     # Prefix found during admission, carried to later save-only steps as a hint.
     shared_pool_prefix_end: int = 0
 
@@ -232,10 +252,12 @@ class ReqMeta:
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
+        session_id: str | None = None,
         transfer: RequestTransferState | None = None,
         *,
         draft_key_suffixes: list[int | str] | None = None,
         published_prompt_end: int = 0,
+        store_tp: int | None = None,
         shared_pool_prefix_end: int = 0,
         **transfer_fields: Any,
     ) -> None:
@@ -245,11 +267,13 @@ class ReqMeta:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
         self.req_id = req_id
+        self.session_id = session_id
         self.token_len_chunk = token_len_chunk
         self.save_end_token = token_len_chunk if save_end_token is None else save_end_token
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
         self.published_prompt_end = published_prompt_end
+        self.store_tp = store_tp
         self.draft_key_suffixes = draft_key_suffixes or []
         self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens
@@ -289,6 +313,14 @@ class ReqMeta:
     @block_ids.setter
     def block_ids(self, block_ids: list[int] | list[list[int]]) -> None:
         self.block_ids_by_group = normalize_block_ids_by_group(block_ids)
+
+    @property
+    def affinity_session_id(self) -> str:
+        """Identity used to co-locate one conversation's KV in MemCache."""
+        session_id = getattr(self, "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            return session_id
+        return self.req_id
 
     def get_event_token_ids(self, start: int, end: int) -> list[int] | None:
         """Return token ids for an absolute request range.
@@ -359,6 +391,7 @@ class ReqMeta:
         )
         return ReqMeta(
             req_id=tracker.req_id,
+            session_id=tracker.session_id,
             token_len_chunk=decision.save_end_token,
             save_end_token=decision.save_end_token,
             target_token_len=decision.target_token_len,

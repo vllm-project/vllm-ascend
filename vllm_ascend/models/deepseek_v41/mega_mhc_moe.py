@@ -28,7 +28,8 @@ def mega_mhc_moe(
 
     runner = get_layer_from_name(layer_name)
     mx = runner.mega_mhc_mx_output(x, image_token_mask)
-    fp8, mx_scale = mx if mx is not None else (None, None)
+    fp8, mx_scale = mx[:2] if mx is not None else (None, None)
+    fp4, fp4_scale = mx[2:] if mx is not None and len(mx) == 4 else (None, None)
     # MegaMHC still emits BF16 for the gate. The same op owns both the
     # scratch write and the consumer, which run on the caller's stream.
     new_residual, hidden, new_post, new_comb, new_pre = mega_mhc_into(
@@ -46,6 +47,8 @@ def mega_mhc_moe(
         iterations,
         out_fp8=fp8,
         out_scale=mx_scale,
+        out_fp4=fp4,
+        out_fp4_scale=fp4_scale,
     )
     output = runner(hidden, hidden, input_ids=input_ids, prequantized_mx=mx, image_token_mask=image_token_mask)
     return new_residual, output, new_post, new_comb, new_pre

@@ -49,7 +49,7 @@ def causal_conv1d_update_varlen(
     batch = conv_state_indices.numel()
     if query_start_loc.numel() != batch + 1 or num_accepted_tokens.numel() != batch:
         raise ValueError("GDN convolution request boundaries and accepted counts must match cache indices")
-    pdl_keyword = "launch_pdl" if vllm_version_is("0.34.0") else "PDL_SUPPORTED"
+    pdl_keyword = "launch_pdl" if vllm_version_is("0.35.0") else "PDL_SUPPORTED"
     _causal_conv1d_update_kernel[(batch, triton.cdiv(dim, 256))](
         x,
         weight,
