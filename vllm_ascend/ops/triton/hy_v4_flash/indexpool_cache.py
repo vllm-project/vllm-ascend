@@ -169,12 +169,13 @@ def copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ra
         and (first_group + keys.shape[0]) * ratio <= block_table.numel() * block_size
         and keys.ndim == 2
         and keys.shape[1] == INDEX_DIM
-        and keys.is_contiguous()
         and keys.dtype in (torch.bfloat16, torch.float32)
         and keys.device == cache.device
-        and supports_paged_cache_copy(cache, block_table, block_size)
+        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128))
     ):
-        copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, write=True)
+        # The writer uses the actual page size, unlike the fixed-page gather.
+        # Avoid PTA IndexCopy on overlaid storage with a nonzero byte offset.
+        copy_pool_keys(cache, block_table, keys.contiguous(), first_group, block_size, ratio, write=True)
         return
     groups = torch.arange(keys.shape[0], device=cache.device) + first_group
     live = groups >= 0 if end_group is None else (groups >= 0) & (groups < end_group)

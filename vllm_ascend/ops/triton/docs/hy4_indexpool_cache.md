@@ -46,6 +46,11 @@ Smaller reads, writes and other devices retain 16-group tiles. This changes
 only the copy launch grid and the `GROUPS` specialization: addressing, zero
 padding, cache-write order and floating-point conversions remain unchanged.
 
+Dedicated Prefill writes reuse the Triton writer for 64/128-token pages and
+BF16/FP32 keys of width128. Strided keys are made contiguous before launch.
+Nonzero storage offsets in shared KV pools are supported. The range gather
+retains its fixed64-token read contract.
+
 ### JIT specialization and graph lifetime
 
 | Kernel/helper | Explicit compile-time arguments | Decorator controls |
@@ -64,7 +69,8 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The read wrapper uses the Ascend 950 tiling described above. The numerical kernel body, public signature, write geometry, output dtype and mutation contract are retained. The 64-group read specialization requires compilation when not cached; no standalone warmup registration or model-selection policy is added.
+- **Differences**: The read wrapper uses the Ascend 950 tiling described above. The numerical kernel body, public signature, write geometry, output dtype and mutation contract are retained. The 64-group read specialization requires compilation when not cached; no standalone warmup registration or model-selection policy is added. Prefill
+  writes additionally accept validated128-token pages without changing the copy kernel.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
@@ -91,6 +97,13 @@ visible groups, median copy time changed from 3222.867 to 2500.063 microseconds
 operator results using synthetic 1024-byte cache rows, not model ITL or a
 claim across all shapes. A 128-group
 candidate failed compilation due to UB overflow and is not used.
+
+Prefill copy and paged-field regression, including64/128 pages, strided keys,
+nonzero backing offsets and changed graph inputs:
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_gather_paged_field.py
+```
 
 Host/model regression entry:
 
