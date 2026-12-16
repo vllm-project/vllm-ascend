@@ -436,16 +436,14 @@ RUN printf '%s\n' \
     '    cp -r /tmp/msgpack/include/. /usr/local/include/ &&' \
     '    rm -rf /tmp/msgpack /tmp/msgpack.tar.gz' \
     '  fi &&' \
-    '  if [ ! -e /usr/local/lib/libyaml-cpp.so ] && [ ! -e /usr/lib64/libyaml-cpp.so ] && [ ! -e /usr/lib/libyaml-cpp.so ]; then' \
-    '    echo "INFO: 系统 yaml-cpp 只有非 PIC 静态库，源码编译 PIC 共享版（否则 libmooncake_common.so 链接报 relocation 错误）"' \
-    '    git clone --depth 1 -b 0.8.0 https://github.com/jbeder/yaml-cpp.git /tmp/yaml-cpp &&' \
-    '    cmake -S /tmp/yaml-cpp -B /tmp/yaml-cpp/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_SHARED_LIBS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DYAML_CPP_BUILD_TESTS=OFF -DYAML_CPP_BUILD_TOOLS=OFF -DYAML_CPP_BUILD_CONTRIB=OFF &&' \
-    '    cmake --build /tmp/yaml-cpp/build -j"${MAX_JOBS:-$(nproc)}" &&' \
-    '    cmake --install /tmp/yaml-cpp/build &&' \
-    '    rm -f /usr/lib64/libyaml-cpp.a /usr/lib/libyaml-cpp.a &&' \
-    '    rm -rf /usr/lib64/cmake/yaml-cpp /usr/lib64/yaml-cpp /usr/lib/cmake/yaml-cpp /usr/lib/yaml-cpp &&' \
-    '    rm -rf /tmp/yaml-cpp && ldconfig' \
-    '  fi &&' \
+    '  echo "INFO: 源码编译 PIC 共享版 yaml-cpp 0.8.0（麒麟只提供非 PIC 的 libyaml-cpp.a，链入共享库会报 relocation 错误）"' \
+    '  git clone --depth 1 -b 0.8.0 https://github.com/jbeder/yaml-cpp.git /tmp/yaml-cpp &&' \
+    '  cmake -S /tmp/yaml-cpp -B /tmp/yaml-cpp/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_SHARED_LIBS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DYAML_CPP_BUILD_TESTS=OFF -DYAML_CPP_BUILD_TOOLS=OFF -DYAML_CPP_BUILD_CONTRIB=OFF &&' \
+    '  cmake --build /tmp/yaml-cpp/build -j"${MAX_JOBS:-$(nproc)}" &&' \
+    '  cmake --install /tmp/yaml-cpp/build &&' \
+    '  rm -f /usr/lib64/libyaml-cpp.a /usr/lib/libyaml-cpp.a &&' \
+    '  rm -rf /usr/lib64/cmake/yaml-cpp /usr/lib64/yaml-cpp /usr/lib/cmake/yaml-cpp /usr/lib/yaml-cpp &&' \
+    '  rm -rf /tmp/yaml-cpp && ldconfig &&' \
     '  cd /tmp/Mooncake && mkdir -p build && cd build &&' \
     '  MPI_ARGS="" &&' \
     '  for d in /usr/lib64/mpich /usr/lib64/openmpi /usr/lib/x86_64-linux-gnu/openmpi /usr/lib/aarch64-linux-gnu/openmpi; do' \
@@ -455,12 +453,14 @@ RUN printf '%s\n' \
     '      break' \
     '    fi' \
     '  done &&' \
-    '  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Wno-maybe-uninitialized -Wno-stringop-overflow" -DWITH_TE=ON -DUSE_CUDA=OFF -DUSE_ASCEND_DIRECT=ON ${MPI_ARGS} &&' \
+    '  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local -DCMAKE_CXX_FLAGS="-Wno-maybe-uninitialized -Wno-stringop-overflow" -DWITH_TE=ON -DUSE_CUDA=OFF -DUSE_ASCEND_DIRECT=ON ${MPI_ARGS} &&' \
     '  make -j"${MAX_JOBS:-$(nproc)}" && make install && ldconfig' \
     '} > "$LOG" 2>&1; then' \
     '  echo MOONCAKE_BUILD_OK' \
     'else' \
     '  echo MOONCAKE_BUILD_FAILED' \
+    '  echo "----- yaml-cpp 相关日志 -----"' \
+    '  grep -n -i "yaml" "$LOG" | tail -n 8 | cut -c1-300 || true' \
     '  c=$(grep -n "collect2" "$LOG" | head -1 | cut -d: -f1);' \
     '  if [ -n "${c:-}" ]; then' \
     '    sed -n "$(( c>10 ? c-10 : 1 )),$((c))p" "$LOG" | cut -c1-300;' \
