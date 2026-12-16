@@ -1,0 +1,5 @@
+pr: 23834
+entries:
+  - category: performance
+    text: Enabled the FLA-NPU fused chunk32 prefill path for GLM-5.3-Flash KDA on A5, while preserving chunk64 on other hardware generations.
+    hardware: [A5]
