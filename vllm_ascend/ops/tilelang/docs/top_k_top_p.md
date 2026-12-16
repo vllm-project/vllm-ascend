@@ -48,13 +48,12 @@
      token's weight at this bound, skip the search. Otherwise probe three
      raw logit thresholds per round, for at most 16 rounds.
      Recompute weights to measure `D(t)` and compare it with `B`.
-     When the top-k cut is strictly above every third value, at most two
-     weights per lane can contribute to the normalization or a probe.
-     Both stages read only the first two cached vectors per chunk. This
-     also handles k=1 when multiple tokens tie for the maximum. Adding
-     two weights gives the same FP32 sum in either order. The lane
-     reduction and compensated chunk order stay unchanged. Other rows
-     use the full scan.
+     Each chunk tracks its largest third value across lanes. When the
+     top-k cut exceeds that value, normalization and probes read only
+     the first two cached vectors of the chunk. This also handles k=1
+     with multiple tied maxima. Adding two weights gives the same FP32
+     sum in either order. The lane reduction and compensated chunk
+     order stay unchanged. Only chunks that fail the test are rescanned.
      Using raw logits for comparisons preserves their order even if subtracting
      the row maximum rounds two distinct values to the same FP32 value.
   5. If the remaining budget at a lower bound cannot discard another eligible
@@ -91,8 +90,10 @@
   pipeline depth is capped at two stages. Vocabulary sizes that do not fit one
   stage in UB are rejected before warmup, so the caller falls back instead of
   compiling. Tie counts are packed into UINT16, so a chunk must not exceed
-  65535 elements. Caching uses 768 bytes per chunk and is disabled if
-  it would reduce the pipeline depth or if top-k is absent.
+  65535 elements. Caching uses 768 bytes per chunk. Combined filtering
+  also needs one FP32 bound per chunk, with the bound array rounded up
+  to 32 bytes. Caching is disabled if it would reduce the pipeline depth
+  or if top-k is absent.
 - The runner calls `configure_top_k_top_p` once per worker device and vocabulary.
   The worker registers one wrapper with the shared JIT registry. Memory profiling
   may compile the combined mode first. Warmup compiles only the missing modes

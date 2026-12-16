@@ -118,8 +118,12 @@ def top_k_top_p_tl(
     # Keep the three largest logits of each lane in each chunk, without
     # reducing pipeline depth. The first two vectors are also used by top-p.
     CANDIDATE_VECS = 3 * N_CHUNKS
+    # Append one third-place maximum per chunk, rounded to a 32-byte UB block.
+    THIRD_MAX_OFFSET = CANDIDATE_VECS * VL
+    bound_elems = T.ceildiv(N_CHUNKS, SCALAR_BUFFER_ELEMENTS) * SCALAR_BUFFER_ELEMENTS
+    CACHE_ELEMS = THIRD_MAX_OFFSET + (bound_elems if has_top_p else 0)
     pipeline_bytes = required_ub_bytes + (NUM_STAGES - 1) * BD * FP32_BYTES
-    CACHE_K = has_top_k and N_CHUNKS >= 4 and pipeline_bytes + CANDIDATE_VECS * VL * FP32_BYTES <= ub_bytes
+    CACHE_K = has_top_k and N_CHUNKS >= 4 and pipeline_bytes + CACHE_ELEMS * FP32_BYTES <= ub_bytes
     # Split reductions between two accumulators when the last chunk is even.
     ACC_GROUPS = 2 if vocab_size % (2 * VL) == 0 else 1
     assert NUM_STAGES >= 1, (
@@ -384,7 +388,7 @@ def top_k_top_p_tl(
     ) -> None:
         with T.Kernel(num_rows) as row:
             work_ub = T.alloc_shared((BD,), T.float32)
-            candidates_ub = T.alloc_shared((CANDIDATE_VECS * VL if CACHE_K else VL,), T.float32)
+            candidates_ub = T.alloc_shared((CACHE_ELEMS if CACHE_K else VL,), T.float32)
             mask_ub = T.alloc_shared((MASK_WORDS,), T.uint32)
             counts_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.int32)
             bounds_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.float32)
@@ -423,9 +427,8 @@ def top_k_top_p_tl(
             stats_ub[0] = neg_inf
             stats_ub[7] = 0.0
             if CACHE_K:
-                # The probe and normalization stages reuse these slots later.
+                # Top-p reuses this slot for its probe compensation.
                 stats_ub[3] = neg_inf  # Maximum fourth value over all lanes.
-                stats_ub[6] = neg_inf  # Maximum third value over all lanes.
 
             # Global max also determines whether the top-k threshold is negative.
             for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
@@ -482,8 +485,9 @@ def top_k_top_p_tl(
                         T.simd.vsts(candidates_ub[(2 * chunk + 1) * VL], second, full)
                         T.simd.vsts(candidates_ub[(chunk + 2 * N_CHUNKS) * VL], third, full)
                         if has_top_p:
-                            overflow = T.simd.vmax(T.simd.vld(stats_ub[6], "BRC_B32"), third, full)
-                            T.simd.vsts(stats_ub[6], T.simd.vcmax(overflow, full), one, "ONEPT_B32")
+                            T.simd.vsts(
+                                candidates_ub[THIRD_MAX_OFFSET + chunk], T.simd.vcmax(third, full), one, "ONEPT_B32"
+                            )
                         bound = T.simd.vmax(T.simd.vld(stats_ub[3], "BRC_B32"), fourth, full)
                         T.simd.vsts(stats_ub[3], T.simd.vcmax(bound, full), one, "ONEPT_B32")
                     chunk_max = T.simd.vdupv(
@@ -604,12 +608,8 @@ def top_k_top_p_tl(
                     top_k_thresholds_ub[0] = neg_inf
 
                 if top_p_active:
-                    # A strict cut above every third value leaves at most two
-                    # weights per lane. Their sum is independent of order, and
-                    # we still reduce the original lanes and chunks in sequence.
-                    use_cached_p = T.alloc_var(T.bool, False)
-                    if CACHE_K and top_k_active:
-                        use_cached_p = top_k_thresholds_ub[0] > stats_ub[6]
+                    # A chunk with at most two eligible values per lane has the same
+                    # FP32 lane sums in either order. Only rescan overflowing chunks.
                     # Use the same candidate pairs for normalization and probes.
                     # Group by raw logit. Use exp weights only to measure the
                     # discarded tail. The sign pivot keeps the bit-key span in int32.
@@ -619,13 +619,16 @@ def top_k_top_p_tl(
                     stats_ub[1] = 0.0
                     stats_ub[2] = 0.0
                     stats_ub[6] = 0.0
-                    if CACHE_K and use_cached_p:
-                        for chunk in T.serial(N_CHUNKS):
+                    for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
+                        if (
+                            CACHE_K
+                            and top_k_active
+                            and top_k_thresholds_ub[0] > candidates_ub[THIRD_MAX_OFFSET + chunk]
+                        ):
                             accumulate_top_p_stats(
                                 2 * chunk * VL, 2, candidates_ub, stats_ub, top_k_thresholds_ub, masses_ub
                             )
-                    else:
-                        for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
+                        else:
                             chunk_base = chunk * BD
                             length = T.min(BD, vocab_size - chunk_base)
                             load_logits_chunk(logits, row, chunk_base, length, work_ub)
@@ -709,8 +712,12 @@ def top_k_top_p_tl(
                                 )
                                 T.simd.vsts(top_k_quartiles_ub[2], from_right, one, "ONEPT_B32")
                             make_top_k_thresholds(p_negative, top_k_quartiles_ub, quartiles_ub)
-                            if CACHE_K and use_cached_p:
-                                for chunk in T.serial(N_CHUNKS):
+                            for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
+                                if (
+                                    CACHE_K
+                                    and top_k_active
+                                    and top_k_thresholds_ub[0] > candidates_ub[THIRD_MAX_OFFSET + chunk]
+                                ):
                                     accumulate_top_p_masses(
                                         2 * chunk * VL,
                                         2,
@@ -720,8 +727,7 @@ def top_k_top_p_tl(
                                         top_k_thresholds_ub,
                                         masses_ub,
                                     )
-                            else:
-                                for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
+                                else:
                                     chunk_base = chunk * BD
                                     length = T.min(BD, vocab_size - chunk_base)
                                     T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
