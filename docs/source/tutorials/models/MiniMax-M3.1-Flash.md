@@ -522,9 +522,9 @@ All three examples use a 1P1D topology. The A2 example uses six hosts: one Prefi
 
 The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; A2 and 950DT Decode keep the draft eager on all Decode hosts. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`).
+The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). The A2 Decode scripts also leave `max_cudagraph_capture_size` unset; with two local DP engines per host, follow the 950DT and A2 Decode graph capture sizing note below for all four A2 Decode hosts.
 
-Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3 hardware.
+Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3, 950DT, or A2 hardware.
 
 Start all Prefill and Decode hosts within a few seconds of each other, and start the proxy only after every HTTP-serving instance prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
 
@@ -626,11 +626,11 @@ All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K
 | Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
 | All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8192` |
 
-**950DT Decode graph capture sizing**
+**950DT and A2 Decode graph capture sizing**
 
-As with the A3 Decode scripts, the 950DT Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
+As with the A3 Decode scripts, the 950DT and A2 Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each 950DT or A2 Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
 
-If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT hardware.
+If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts or all four A2 Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT or A2 hardware.
 
 **Deployment scripts**
 
