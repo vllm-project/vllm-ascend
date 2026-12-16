@@ -318,6 +318,28 @@ def test_native_decode_drops_both_hot_bookkeepings(monkeypatch):
     assert resets == [None, None]
 
 
+def test_native_decode_skips_warmup_and_capture_forwards(monkeypatch):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    resets = []
+    cache.runtime.reset_hot_state = lambda: resets.append(None)
+    context = object()
+    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
+    ops.plan_for_forward(cache, leader, _make_metadata([1], [256]))
+    ops.plan_for_forward(cache, leader, _make_metadata([1], [257]))
+    # The warmup/capture forward's resolver runs on dummy rows: no history is
+    # dropped (the next plan stays incremental) and reset_hot_state never
+    # runs, so its cross-stream waits cannot break graph capture (EE1016).
+    ops.on_native_decode(cache.runtime, capture=True)
+    assert resets == []
+    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [258])).is_first_fill.tolist() == [0]
+    # A real fallback in the same forward still drops both bookkeepings.
+    ops.on_native_decode(cache.runtime)
+    assert resets == [None]
+    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [259])).is_first_fill.tolist() == [1]
+
+
 def test_hma_page_stride_scales_device_tables():
     # Two dense pages per block: resident and hot ids address the dense alias,
     # the host source table keeps raw block ids.

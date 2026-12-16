@@ -594,7 +594,7 @@ class AscendHiSparseFusedOps:
             self._group_plan = self.plan_for_batch(cache, leader, attn_metadata)
         return self._group_plan
 
-    def on_native_decode(self, runtime: HiSparseRuntime) -> None:
+    def on_native_decode(self, runtime: HiSparseRuntime, capture: bool = False) -> None:
         """A layer of this group resolved its decode rows through Core's swap_in.
 
         The resolver rewrote that layer's hot rows by its own bookkeeping,
@@ -602,7 +602,14 @@ class AscendHiSparseFusedOps:
         these rows afterwards, and Core's state is stale for the rows LIM
         manages. Drop LIM's history, so the next fused plan fills from
         scratch, and Core's hot bookkeeping, once per forward.
+
+        Warmup and graph-capture forwards pass ``capture=True``: their
+        resolver runs on dummy rows, so there is no history to drop, and the
+        cross-stream waits in ``reset_hot_state`` are rejected while a graph
+        is being captured (EE1016).
         """
+        if capture:
+            return
         self._seen_state.fill_(-1)
         if not self._native_decode_seen:
             self._native_decode_seen = True
