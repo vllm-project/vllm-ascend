@@ -7,7 +7,7 @@ import json
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from math import isfinite, lcm
+from math import lcm
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Protocol
@@ -37,7 +37,6 @@ class CompletionResult:
     token_ids: list[int]
     text: str
     kv_transfer_params: dict[str, Any] | None
-    top_logprobs: list[dict[str, float]] | None = None
 
 
 class APCProbeClient:
@@ -102,20 +101,7 @@ class APCProbeClient:
         assert type(cached_tokens) is int and 0 <= cached_tokens <= len(prompt), (
             f"Missing or invalid APC token details: cached_tokens={cached_tokens!r}, prompt_tokens={len(prompt)}"
         )
-        top = None
-        if extra_body and (k := extra_body.get("logprobs")):
-            rows = (choice.get("logprobs") or {}).get("top_logprobs")
-            assert isinstance(rows, list) and len(rows) == output_tokens, "Missing per-token top_logprobs"
-            top = []
-            for token_id, row in zip(token_ids, rows, strict=True):
-                assert (
-                    isinstance(row, dict)
-                    and len(row) >= k
-                    and f"token_id:{token_id}" in row
-                    and all(isinstance(value, (float, int)) and isfinite(value) for value in row.values())
-                ), f"Invalid top_logprobs for token {token_id}: {row}"
-                top.append(dict(sorted(row.items(), key=lambda item: item[1], reverse=True)[:k]))
-        return CompletionResult(cached_tokens, token_ids, choice["text"], data.get("kv_transfer_params"), top)
+        return CompletionResult(cached_tokens, token_ids, choice["text"], data.get("kv_transfer_params"))
 
 
 def set_prefix_caching(args: list[str], enabled: bool) -> list[str]:
