@@ -1,8 +1,0 @@
-pr: 26444
-entries:
-  - category: performance
-    text: >-
-      Kimi K3 and K3.1 prefill now use 64-token KDA V2 chunks with Q/K
-      normalization and beta sigmoid computed in the kernel on A2, A3 and A5.
-    model: kimi-k3
-    hardware: [A2, A3, A5]
