@@ -84,10 +84,15 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 upstream_model.sp_all_gather = sp_all_gather
 
 
+_GDN_COMBINED_SCATTER_DEVICES = (AscendDeviceType.A2, AscendDeviceType.A3)
+
+
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
-    """On A3, skip the decoder TP scatter when GDN already reduced TP x PCP."""
-    if get_ascend_device_type() == AscendDeviceType.A3 and get_pcp_group().world_size > 1:
-        metadata = get_forward_context().attn_metadata or {}
+    """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
+    if get_ascend_device_type() in _GDN_COMBINED_SCATTER_DEVICES and get_pcp_group().world_size > 1:
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return sp_reduce_scatter(x)
         local_rows = next(
             (
                 value.pcp_local_idx.shape[0]
@@ -157,7 +162,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             # Every PP stage uses the full layer list and creates groups before
             # constructing its own layers, including stages with no GDN.
             if (
-                get_ascend_device_type() == AscendDeviceType.A3
+                get_ascend_device_type() in _GDN_COMBINED_SCATTER_DEVICES
                 and upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
                 and "linear_attention" in text_config.layer_types
             ):
