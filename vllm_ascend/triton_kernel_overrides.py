@@ -79,6 +79,7 @@ from typing import Any
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.apply_grammar_bitmask import apply_grammar_bitmask_npu
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+from vllm_ascend.ops.triton.hy_v4_flash.build_dfly_reuse_indices import build_dfly_reuse_indices_kernel
 from vllm_ascend.ops.triton.kda.kda import (
     chunk_kda,
     chunk_kda_with_fused_gate,
@@ -288,10 +289,17 @@ def register_triton_kernels() -> None:
     # install its kernel overrides.
     from vllm.triton_utils.dispatcher import register_kernels
 
-    register_kernels(TRITON_KERNEL_OVERRIDES)
+    overrides = TRITON_KERNEL_OVERRIDES
+    if not vllm_version_is("0.34.0"):
+        overrides = {
+            **overrides,
+            # Triton-Ascend loads bool as i8; the upstream mask requires i1.
+            "vllm.models.hy_v4.common.dfly_inputs._build_dfly_reuse_indices_kernel": build_dfly_reuse_indices_kernel,
+        }
+    register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
-        len(TRITON_KERNEL_OVERRIDES),
+        len(overrides),
     )
 
 

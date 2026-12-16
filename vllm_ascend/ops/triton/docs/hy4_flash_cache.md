@@ -164,8 +164,7 @@ warms the variants used by the selected backend; there is no new registry.
 ModelState owns their preallocated buffers and fixed metadata layouts; the
 wrapper does not recheck those setup invariants on every decode step.
 
-CPU regression lives in the existing `test_hy_v4_flash.py` and
-`test_hy_v4_flash_engram.py` files. Single-card tests live in
+CPU regression lives in the existing `test_hy_v4_flash.py` file. Single-card tests live in
 `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`, with one file per
 operation. The existing A5 `singlecard-ops-a5` nightly entry collects this
 directory recursively. Device marks use `get_ascend_device_type()` and
