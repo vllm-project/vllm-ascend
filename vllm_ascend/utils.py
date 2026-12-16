@@ -1631,10 +1631,12 @@ def should_skip_allreduce_across_dp_group(
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.draft_model_config is not None
         and vllm_config.parallel_config.data_parallel_size > 1
-        and vllm_config.parallel_config.enable_expert_parallel
-        and is_drafter_moe_model(vllm_config)
     ):
-        return False
+        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
+            return False
+        # DFly also needs the group vote when only the embedding is sharded.
+        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
+            return False
 
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":

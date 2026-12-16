@@ -21,6 +21,7 @@ def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeyp
     owner.kv_cache = backing[::2].transpose(1, 2)
 
     state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+    state.recoverssm = None
     state.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config={}),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),

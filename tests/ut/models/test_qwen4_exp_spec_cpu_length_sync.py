@@ -81,10 +81,17 @@ def test_upstream_qsa_builder_remains_supported(runner):
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
 
 
-@pytest.mark.parametrize("multimodal", [False, True])
-def test_text_and_ordinary_multimodal_use_device_lengths(runner, multimodal):
+@pytest.mark.parametrize(
+    ("architecture", "multimodal"),
+    [
+        ("Qwen4ExpForCausalLM", False),
+        ("Qwen4ExpForConditionalGeneration", True),
+        ("Qwen4MoeForConditionalGeneration", True),
+    ],
+)
+def test_text_and_ordinary_multimodal_use_device_lengths(runner, architecture, multimodal):
+    runner.model_config.architecture = architecture
     if multimodal:
-        runner.model_config.architecture = "Qwen4ExpForConditionalGeneration"
         runner.supports_mm_inputs = True
         runner.model_state.encoder_runner = NS(is_realtime=False)
     assert policy.can_skip_qwen_cpu_length_sync(runner) is True
@@ -224,4 +231,26 @@ def test_dflash2_requires_device_length_draft_and_supported_target(runner, dflas
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
     draft.attn_groups = [[draft_group]]
     runner.attn_groups = [[runner_group]]
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+
+
+@pytest.mark.parametrize("consumer", ["gdn", "ple"])
+def test_recovery_only_skips_cpu_lengths_for_audited_builders(runner, consumer):
+    from vllm_ascend.attention.gdn_recoverssm_metadata import (
+        AscendGDNRecoverSSMAttentionBackend,
+        AscendGDNRecoverSSMMetadataBuilder,
+    )
+    from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
+
+    backend, builder = {
+        "gdn": (AscendGDNRecoverSSMAttentionBackend, AscendGDNRecoverSSMMetadataBuilder),
+        "ple": (AscendPLEBackend, AscendPLEMetadataBuilder),
+    }[consumer]
+    group = NS(backend=backend, get_metadata_builder=lambda _: object.__new__(builder))
+    runner.attn_groups[0].append(group)
+    runner.cache_config = NS(use_replayssm=False)
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.cache_config.use_replayssm = True
+    assert policy.can_skip_qwen_cpu_length_sync(runner)
+    group.get_metadata_builder = lambda _: object.__new__(type("Unaudited", (builder,), {}))
     assert not policy.can_skip_qwen_cpu_length_sync(runner)

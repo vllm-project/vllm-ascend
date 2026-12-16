@@ -73,7 +73,7 @@ tests/e2e/pull_request/four_card/_310p/  # 310P four card
 ```
 
 Which runner a given path runs on is decided by the `runner_mapping` patterns in
-`.github/workflows/scripts/test_config.yaml` combined with the partition-to-label
+`.github/workflows/configs/test_config.yaml` combined with the partition-to-label
 mapping. The canonical routing table lives in
 [Which runner a test runs on](./ci.md#which-runner-a-test-runs-on).
 

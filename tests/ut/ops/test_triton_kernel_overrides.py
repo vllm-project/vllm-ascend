@@ -102,15 +102,21 @@ def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
     overrides.register_triton_kernels.cache_clear()
     try:
         register_triton_kernels()
-        register.assert_called_once_with(TRITON_KERNEL_OVERRIDES)
-        registered = register.call_args.args[0]
-        assert registered is TRITON_KERNEL_OVERRIDES
+        expected = TRITON_KERNEL_OVERRIDES
+        if not vllm_version_is("0.34.0"):
+            expected = {
+                **expected,
+                "vllm.models.hy_v4.common.dfly_inputs._build_dfly_reuse_indices_kernel": (
+                    overrides.build_dfly_reuse_indices_kernel
+                ),
+            }
+        register.assert_called_once_with(expected)
         expected_key = (
             "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
             if vllm_version_is("0.35.0")
             else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
         )
-        assert registered[expected_key] is topk_topp_impl_module.apply_top_k_top_p
+        assert expected[expected_key] is topk_topp_impl_module.apply_top_k_top_p
     finally:
         overrides.register_triton_kernels.cache_clear()
 

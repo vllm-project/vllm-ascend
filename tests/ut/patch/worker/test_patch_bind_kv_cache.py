@@ -99,5 +99,20 @@ def test_bind_kv_cache_to_layers_dispatches_unpacking_layers(monkeypatch) -> Non
     assert plain_layer.kv_cache is plain_cache
 
 
+def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
+    from vllm_ascend.models.hy_v4_flash.attention import AscendHYV4FlashAttention
+
+    layer = AscendHYV4FlashAttention.__new__(AscendHYV4FlashAttention)
+    cache = torch.zeros(2, 1, 4, 8)
+    layer_name = "model.layers.0.self_attn"
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers(
+        {layer_name: (cache,)},
+        {layer_name: layer},
+    )
+
+    assert layer.kv_cache is cache
+
+
 def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
     assert not hasattr(patch_bind_kv_cache, "bind_kv_cache")

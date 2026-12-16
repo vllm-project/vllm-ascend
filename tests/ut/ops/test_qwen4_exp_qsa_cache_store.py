@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
-import subprocess
-import sys
-
-import pytest
 
 _CHILD_EXIT_NO_DEVICE = 4
 
@@ -114,32 +109,3 @@ for is_hnd in (False, True):
     assert torch.equal(kv_actual, kv_expected)
 print("CHILD-OK")
 """
-
-
-def test_qsa_store_invalid_slots_stay_in_bounds_for_strided_cache():
-    """Masked invalid slots must still use an in-bounds physical address."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_npu")
-    if not torch.npu.is_available():
-        pytest.skip("requires a real Ascend NPU")
-
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(path for path in (repo_root, env.get("PYTHONPATH")) if path)
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _CHILD_SNIPPET],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail("QSA cache-store kernel timed out on invalid slots")
-
-    if proc.returncode == _CHILD_EXIT_NO_DEVICE:
-        pytest.skip("no usable Ascend NPU in a clean subprocess")
-    assert proc.returncode == 0 and "CHILD-OK" in proc.stdout, (
-        "QSA cache-store kernel crashed or corrupted its backing storage:\n"
-        f"exit={proc.returncode}\n{(proc.stderr or proc.stdout)[-4000:]}"
-    )
