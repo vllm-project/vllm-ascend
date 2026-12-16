@@ -235,9 +235,6 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 
 
 class NPUWorker(GPUWorker):
-    # A weights-only wake can leave bound KV views pointing at unmapped memory.
-    _kv_cache_suspended = False
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -438,7 +435,6 @@ class NPUWorker(GPUWorker):
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
         backend.suspend(discardable)
-        self._kv_cache_suspended = True
         free_bytes_after_sleep, total = torch.npu.mem_get_info()
         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
         used_bytes = total - free_bytes_after_sleep
@@ -471,16 +467,12 @@ class NPUWorker(GPUWorker):
 
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
-        wake_weights = tags is None or "weights" in tags
-        if wake_weights:
+        if tags is None or "weights" in tags:
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
-        if wake_weights and isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.restore_c8_mxfp_scale_weights()
         if tags is None or "kv_cache" in tags:
             if isinstance(self.model_runner, NPUModelRunner):
                 self.model_runner.restore_c8_mxfp_v_scale_caches()
-            self._kv_cache_suspended = False
             # Reverse the sleep/discard unregister order (and match future
             # super().wake_up() in RFC #22572 P6): restore KV connector caches
             # before re-registering Mooncake buffers.
@@ -512,8 +504,6 @@ class NPUWorker(GPUWorker):
             self.synchronize_device()
             global_te.unregister_buffer()
         super().discard(tags)
-        if "kv_cache" in tags:
-            self._kv_cache_suspended = True
 
     def _check_nz_disabled(self) -> None:
         if get_ascend_config().weight_nz_mode:
@@ -527,11 +517,15 @@ class NPUWorker(GPUWorker):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         super()._start_weight_update(is_draft=is_draft)
+        try:
+            self._prepare_weight_update()
+        except BaseException:
+            self._end_weight_update(refresh=False)
+            raise
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
-        self._refresh_recurrent_gate_biases()
-        self._refresh_c8_mxfp_v_scale_cpu_copies()
+        self._post_weight_update()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -1697,16 +1691,27 @@ class NPUWorker(GPUWorker):
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
-    def _refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
+    def _prepare_weight_update(self) -> None:
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
         if isinstance(self.model_runner, NPUModelRunner):
-            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
+            self.model_runner.prepare_weight_update()
+
+    def _post_weight_update(self) -> None:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+        self._refresh_recurrent_gate_biases()
+        if isinstance(self.model_runner, NPUModelRunner):
+            # A weights-only wake can leave bound KV views pointing at unmapped memory.
+            kv_resident = True
+            if self.model_config.enable_sleep_mode:
+                kv_resident = CaMemAllocator.get_instance().is_tag_resident("kv_cache")
+            self.model_runner.post_weight_update(kv_resident=kv_resident)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        self._prepare_weight_update()
         self.model_runner.reload_weights(*args, **kwargs)
-        self._refresh_recurrent_gate_biases()
-        self._refresh_c8_mxfp_v_scale_cpu_copies()
+        self._post_weight_update()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)

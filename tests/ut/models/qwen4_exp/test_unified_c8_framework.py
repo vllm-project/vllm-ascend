@@ -339,7 +339,10 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     assert torch.equal(cache, expected)
     assert len(runner._c8_mxfp_v_scale_caches) == 1
     assert not runner._c8_mxfp_v_scale_caches[0].refill_on_reuse
-    reciprocal = owner.v_cache_scale_reciprocal
+    runtime = owner.get_buffer("_v_cache_scale")
+    assert runtime.data_ptr() != scale.data_ptr()
+    assert runner._c8_mxfp_v_scale_caches[0].value_scale is runtime
+    reciprocal = owner.get_buffer("v_cache_scale_reciprocal")
     before = reciprocal.clone()
     scale.add_(1)
     scale[0] = 0
@@ -348,12 +351,14 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     assert reciprocal[0] == 1 and torch.equal(reciprocal[1:], before[1:] / 2)
     updated = channels + 1
     updated[0] = 127
+    assert torch.equal(runtime, updated)
     assert torch.equal(cache, packed(updated))
 
-    # A weights-only wake must defer page writes until the KV pool is mapped.
+    # Seed only at update start and defer page writes until the KV pool is mapped.
     cache.zero_()
     scale.zero_()
-    runner.restore_c8_mxfp_scale_weights()
+    assert torch.equal(runtime, updated)
+    runner.prepare_weight_update()
     assert torch.equal(scale, updated)
     # An explicitly loaded all-zero calibration is valid, unlike discarded memory.
     scale.zero_()

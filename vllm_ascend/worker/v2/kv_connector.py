@@ -117,7 +117,7 @@ class C8VScaleKVConnector(KVConnector):
                 continue
             cache = layer.kv_cache[3]
             assert cache.shape[0] % num_blocks == 0
-            self._entries.append((layer.v_cache_scale, cache, cache.shape[0] // num_blocks, group_id))
+            self._entries.append((layer._v_cache_scale, cache, cache.shape[0] // num_blocks, group_id))
 
     @property
     def requires_restore(self) -> bool:

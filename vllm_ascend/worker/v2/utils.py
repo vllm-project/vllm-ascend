@@ -105,12 +105,13 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
 
 # TODO(vllm-project/vllm-ascend#24634): Remove this entry and the surrounding
 # C8 V-scale refill/zeroer workarounds once quant_flash_attn supports passing
-# static per-channel layer.v_cache_scale directly instead of reading it from
+# static per-channel layer._v_cache_scale directly instead of reading it from
 # paged 6-D kv_cache[3] blocks.
 @dataclass(slots=True)
 class C8VScaleCacheEntry:
-    """Per-layer C8_MXFP static V-scale source, paged cache view, and host copy."""
+    """C8_MXFP checkpoint parameter, runtime scale, paged cache view, and host copy."""
 
+    scale_param: torch.Tensor
     value_scale: torch.Tensor
     value_scale_cache: torch.Tensor
     kernel_blocks_per_page: int
@@ -143,7 +144,7 @@ class C8KVBlockZeroer:
         if warmup is not None:
             warmup(num_kv_blocks)
 
-    def zero_block_ids(self, block_ids: list[int]) -> None:
+    def zero_block_ids(self, block_ids: list[int], *, use_cpu_snapshot: bool = False) -> None:
         if not block_ids:
             return
         # Validate the whole batch before any device write: one range check replaces the
@@ -173,8 +174,8 @@ class C8KVBlockZeroer:
                 page_indices = (
                     (ids * ratio).unsqueeze(1) + torch.arange(ratio, device=ids.device).view(1, -1)
                 ).flatten()
-            value_scale = entry.value_scale
             value_scale_cache = entry.value_scale_cache
+            value_scale = entry.value_scale_cpu.to(value_scale_cache.device) if use_cpu_snapshot else entry.value_scale
             source = value_scale.view(
                 1, value_scale_cache.shape[1], value_scale_cache.shape[2], 1, value_scale_cache.shape[4], 1
             )

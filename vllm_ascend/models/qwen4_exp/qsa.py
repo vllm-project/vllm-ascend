@@ -95,7 +95,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_stor
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
-from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
+from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, update_mxfp_v_scale
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream
 
@@ -2283,20 +2283,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         scale = self.attn.v_cache_scale
         if bool((scale == 255).any()):
             raise ValueError("QSA MX requires loaded finite static E8M0 fa_v.scale for every KV channel")
-        normalize_mxfp_v_scale(scale)
         dtype = self._qsa_model_dtype
         if dtype == torch.float16 and layer_kv_format(self) is QSAKVCacheFormat.MXFP4_C4:
             # E8M0 reciprocals are powers of two. BF16 preserves their exponent
             # range even when the activations are FP16 (e.g. 2**16 overflows).
             dtype = torch.bfloat16
-        reciprocal = torch.exp2(127 - scale.float()).to(dtype)
-        if hasattr(self, "v_cache_scale_reciprocal"):
-            # Captured decode graphs retain the original quantizer input address.
-            self.v_cache_scale_reciprocal.copy_(reciprocal)
-        else:
-            self.register_buffer("v_cache_scale_reciprocal", reciprocal, persistent=False)
+        update_mxfp_v_scale(self, scale, dtype, "v_cache_scale_reciprocal")
         if kv_resident:
-            fill_mxfp_v_scale_cache(scale, self._v_scale_view(self.kv_cache))
+            fill_mxfp_v_scale_cache(self._v_cache_scale, self._v_scale_view(self.kv_cache))
 
     def _v_scale_view(self, cache: QSAKVCache | torch.Tensor) -> torch.Tensor:
         """Expose QSA channel pairs in the axis order expected by fill_mxfp_v_scale_cache."""
@@ -2463,7 +2457,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if layer_kv_format(self).is_mx:
             value_scale_cache = self._v_scale_view(kv_cache)
             if not getattr(self, "kv_sharing_target_layer_name", None):
-                fill_mxfp_v_scale_cache(self.attn.v_cache_scale, value_scale_cache)
+                fill_mxfp_v_scale_cache(self._v_cache_scale, value_scale_cache)
         elif isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
             # Core reserves both slots in every dense MTP cache block. GBSA
             # needs contiguous rows in each K and V page, even under BLNHC.

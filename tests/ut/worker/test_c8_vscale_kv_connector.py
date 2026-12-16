@@ -25,7 +25,8 @@ def _packet(ratio: int = 3):
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks * ratio, heads, dim, dim, block, page_stride_bytes=pitch)
     scale = torch.arange(heads * dim, dtype=torch.int32).remainder(251).to(torch.uint8)
     impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
-    layer = SimpleNamespace(impl=impl, kv_cache=views, v_cache_scale=scale)
+    # Pull must use the runtime buffer even if the checkpoint parameter was discarded.
+    layer = SimpleNamespace(impl=impl, kv_cache=views, v_cache_scale=torch.zeros_like(scale), _v_cache_scale=scale)
     runner = NPUModelRunner.__new__(NPUModelRunner)
     group = SimpleNamespace(layer_names=["attn"])
     runner.kv_cache_config = SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=[group])

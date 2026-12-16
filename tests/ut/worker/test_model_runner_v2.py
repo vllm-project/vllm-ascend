@@ -2364,6 +2364,7 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.speculator = None
+    runner.model_config = SimpleNamespace(enable_sleep_mode=False)
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=num_blocks, kv_cache_groups=[SimpleNamespace(layer_names=list(layers))]
     )

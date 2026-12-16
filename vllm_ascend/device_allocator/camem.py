@@ -268,6 +268,10 @@ class CaMemAllocator(CuMemAllocator):
         finally:
             data.is_asleep = True
 
+    def is_tag_resident(self, tag: str) -> bool:
+        """A pool is safe to write only when none of its allocations are asleep."""
+        return not any(data.tag == tag and data.is_asleep for data in self.pointer_to_data.values())
+
     def wake_up(self, tags: list[str] | None = None) -> None:
         """
         Wake up the allocator from sleep mode.

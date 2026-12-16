@@ -16,20 +16,26 @@
 #
 """NPUWorker.discard, the worker half of LLM.release_kv_cache_memory()."""
 
+from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
+from vllm.device_allocator import AllocationData
 from vllm.v1.worker import gpu_worker
 
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
+    fill_mxfp_v_scale_cache,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
+from vllm_ascend.quantization.methods.kv_cache import mxfp_c8
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -294,16 +300,26 @@ def _make_c8_mxfp_runner():
     raw = torch.zeros((num_pages * pitch,), dtype=torch.int8)
     views = mxfp_paged_cache_views(raw, num_pages, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
     layer = torch.nn.Module()
-    layer.register_parameter(
-        "v_cache_scale",
-        torch.nn.Parameter(
-            torch.arange(heads * v_dim, dtype=torch.int32).remainder(251).to(torch.uint8),
-            requires_grad=False,
+    layer.num_kv_heads, layer.head_size_v = heads, v_dim
+    method = mxfp_c8.AscendC8MXFPKVCacheAttentionMethod({}, "attn")
+    method.create_weights(layer)
+    scale = layer.v_cache_scale
+    channels = (torch.arange(scale.numel()) % 11 + 120).to(torch.uint8)
+    scale.weight_loader(scale, channels)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, quantization="ascend", enable_sleep_mode=True, sleep_preserve_parameter_names=[]
         ),
+        load_config=SimpleNamespace(device="cpu"),
+        lora_config=None,
     )
+    with patch.object(mxfp_c8, "get_current_vllm_config", return_value=config):
+        method.process_weights_after_loading(layer)
     layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
     layer.kv_cache = views
     runner = object.__new__(NPUModelRunner)
+    runner.vllm_config = config
+    runner.model_config = config.model_config
     runner.model = layer
     runner.kv_block_zeroer = None
     runner.get_draft_model = lambda: None
@@ -327,50 +343,178 @@ def test_discard_and_wake_up_restores_c8_mxfp_v_scale_bytes(worker, calls):
     assert torch.equal(raw, initial)
 
 
-def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(worker, calls):
+@pytest.fixture
+def c8_sleep_worker(worker, calls):
     raw, layer, runner = _make_c8_mxfp_runner()
-    initial = raw.clone()
-    scale_ptr = layer.v_cache_scale.untyped_storage().data_ptr()
+
+    saved_buffers = {}
 
     def suspend(discardable):
-        assert scale_ptr in discardable
-        # Level-2 sleep discards both weights-pool parameters and KV pages.
-        layer.v_cache_scale.data.zero_()
+        assert discardable == {layer.weight.data_ptr(), layer.v_cache_scale.data_ptr()}
+        for name, buffer in layer.named_buffers():
+            saved_buffers[name] = buffer.clone()
+            buffer.zero_()
+        layer.weight.zero_()
+        layer.v_cache_scale.zero_()
         raw.zero_()
 
+    def resume(tags):
+        if tags is None or "weights" in tags:
+            for name, buffer in layer.named_buffers():
+                buffer.copy_(saved_buffers[name])
+
     calls.backend.suspend.side_effect = suspend
-    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+    calls.backend.resume.side_effect = resume
+    layer.weight = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+    worker.model_config = runner.vllm_config.model_config
     worker.model_runner = runner
+    return worker, raw, layer
+
+
+def test_level2_sleep_and_full_wake_up_restores_c8_mxfp_v_scale_bytes(c8_sleep_worker):
+    worker, raw, layer = c8_sleep_worker
+    initial = raw.clone()
+    scales = (layer.v_cache_scale.clone(), layer.v_cache_scale_float_reciprocal.clone())
 
     worker.sleep(level=2)
     assert not torch.equal(raw, initial)
 
     worker.wake_up()
     assert torch.equal(raw, initial)
+    assert worker.model_config.sleep_preserve_parameter_names == []
+    assert torch.equal(layer._v_cache_scale, scales[0])
+    # Inference needs only the restored buffers. The checkpoint slot stays discarded.
+    assert torch.count_nonzero(layer.v_cache_scale) == 0
+    assert torch.equal(layer.v_cache_scale_float_reciprocal, scales[1])
 
 
-def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(worker, calls):
+@pytest.mark.parametrize("operation", ["reload", "transfer"])
+@pytest.mark.parametrize("update", [None, 129, 0], ids=["weights_only", "with_scale", "zero_scale"])
+def test_level2_partial_reload_preserves_c8_mxfp_scales(c8_sleep_worker, calls, update, operation):
+    worker, raw, layer = c8_sleep_worker
+    runner = worker.model_runner
+    scale, reciprocal = layer.v_cache_scale, layer.v_cache_scale_float_reciprocal
+    expected_scale, expected_reciprocal = scale.clone(), reciprocal.clone()
+    pointers = {name: p.data_ptr() for name, p in layer.named_parameters()}
+
+    calls.allocator.is_tag_resident.return_value = False
+    runner.reset_lora_state = runner.reset_encoder_cache = runner.reset_mm_cache = Mock()
+    worker._refresh_recurrent_gate_biases = Mock()
+
+    worker.sleep(level=2)
+    worker.wake_up(["weights"])
+    assert torch.count_nonzero(layer.weight) == 0
+    assert torch.count_nonzero(scale) == 0
+    assert torch.equal(layer._v_cache_scale, expected_scale)
+    weights = [("weight", torch.ones_like(layer.weight))]
+    if update is not None:
+        weights.append(("v_cache_scale", torch.full_like(scale, update)))
+        expected_scale.fill_(update or 127)
+        expected_reciprocal.fill_(0.25 if update else 1.0)
+    with patch.object(CaMemAllocator, "get_instance", return_value=calls.allocator):
+        if operation == "reload":
+            worker.reload_weights(weights_iterator=iter(weights), is_checkpoint_format=False)
+        else:
+            worker.vllm_config = runner.vllm_config
+            worker.vllm_config.speculative_config = None
+            worker._weight_update_active = False
+            worker._incomplete_weight_updates = set()
+            worker._kv_cache_reclaimable = False
+            worker._weight_update_kv_cache_loan = ExitStack()
+            worker.weight_transfer_engine = Mock(model=layer)
+
+            def load_chunk(chunk):
+                for name, value in chunk.items():
+                    layer.get_parameter(name).copy_(value)
+
+            worker.weight_transfer_engine.update_weights.side_effect = load_chunk
+            worker.start_weight_update()
+            for name, value in weights:
+                worker.update_weights({name: value})
+            worker.finish_weight_update()
+
+    assert torch.all(layer.weight == 1)
+    assert torch.equal(layer._v_cache_scale, expected_scale)
+    assert torch.equal(scale, expected_scale)
+    assert torch.equal(reciprocal, expected_reciprocal)
+    assert {name: p.data_ptr() for name, p in layer.named_parameters()} == pointers
+    assert layer.v_cache_scale.weight_loader is mxfp_c8._quant_weight_loader
+    assert torch.count_nonzero(raw) == 0
+    worker.wake_up(["kv_cache"])
+    assert torch.all(layer.kv_cache[3] == expected_scale.view(2, 4, 1, 16, 1))
+
+
+@pytest.mark.parametrize("missing", ["v_cache_scale", "weight"])
+def test_direct_reload_preserves_upstream_required_parameters(c8_sleep_worker, missing):
+    from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout, track_loaded_params
+
+    worker, _, layer = c8_sleep_worker
+
+    def load_weights(weights):
+        loaded = set()
+        for name, value in weights:
+            layer.get_parameter(name).copy_(value)
+            loaded.add(name)
+        return loaded
+
+    layer.load_weights = load_weights
+    checkpoint = {name: param.clone() for name, param in layer.named_parameters()}
+    track_loaded_params(layer)
+    layer.load_weights(checkpoint.items())
+    record_checkpoint_layout(layer)
+    worker.sleep(level=2)
+    worker.wake_up(["weights"])
+    checkpoint.pop(missing)
+
+    # Seeding the checkpoint slot must not count as delivery by the loader.
+    with pytest.raises(RuntimeError, match=rf"did not load 1 parameters.*'{missing}'"):
+        worker.reload_weights(weights_iterator=checkpoint.items())
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(monkeypatch, worker, calls, level):
     raw, layer, runner = _make_c8_mxfp_runner()
     initial = raw.clone()
+    worker.model_config = runner.model_config
+    worker.model_runner = runner
+    calls.allocator.is_tag_resident.return_value = False
+    monkeypatch.setattr(CaMemAllocator, "get_instance", lambda: calls.allocator)
 
     def suspend(_discardable):
-        # Weights stay unmapped during a subsequent KV-only wake-up.
-        layer.v_cache_scale.data.untyped_storage().resize_(0)
+        # Empty tensors fail on a scale read without dereferencing freed storage.
+        layer.v_cache_scale.set_(torch.empty(0, dtype=torch.uint8))
+        layer._v_cache_scale.set_(torch.empty(0, dtype=torch.uint8))
         raw.zero_()
 
-    calls.backend.suspend.side_effect = suspend
-    worker.model_runner = runner
+    def clear_null_block(block_ids):
+        # Shared page zeroing can overwrite the scales restored before registration.
+        assert block_ids == [0]
+        assert torch.equal(raw, initial)
+        layer.kv_cache[3][0].zero_()
 
-    worker.sleep(level=1)
+    delegate = Mock()
+    delegate.zero_block_ids.side_effect = clear_null_block
+    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache)
+    calls.backend.suspend.side_effect = suspend
+    worker.sleep(level=level)
     assert not torch.equal(raw, initial)
 
     worker.wake_up(["kv_cache"])
+    calls.allocator.is_tag_resident.assert_called_once_with("weights")
+    delegate.zero_block_ids.assert_called_once_with([0])
     assert torch.equal(raw, initial)
 
 
 @pytest.mark.parametrize("operation", ["reload_weights", "finish_weight_update"])
-def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monkeypatch, worker, calls, operation):
-    raw, layer, runner = _make_c8_mxfp_runner()
+def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(
+    monkeypatch, c8_sleep_worker, calls, operation
+):
+    worker, raw, layer = c8_sleep_worker
+    runner = worker.model_runner
+    refresh_scale = Mock(wraps=runner._c8_mxfp_v_scale_caches[0].refresh_scale)
+    runner._c8_mxfp_v_scale_caches[0].refresh_scale = refresh_scale
+    calls.allocator.is_tag_resident.return_value = False
+    monkeypatch.setattr(CaMemAllocator, "get_instance", lambda: calls.allocator)
     updated_scale = ((torch.arange(layer.v_cache_scale.numel(), dtype=torch.int32) + 29) % 250 + 1).to(torch.uint8)
     expected = torch.zeros_like(raw)
     expected_views = mxfp_paged_cache_views(
@@ -384,13 +528,6 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
     )
     expected_views[3].copy_(updated_scale.view(2, 64 // 16, 1, 16, 1))
 
-    def suspend(_discardable):
-        layer.v_cache_scale.data.zero_()
-        raw.zero_()
-
-    calls.backend.suspend.side_effect = suspend
-    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
-    worker.model_runner = runner
     monkeypatch.setattr(NPUWorker, "_refresh_recurrent_gate_biases", lambda self: None)
 
     worker.sleep(level=2)
@@ -407,10 +544,42 @@ def test_weight_update_refreshes_c8_mxfp_v_scale_snapshot_for_next_kv_wake(monke
         worker.finish_weight_update()
 
     # KV cache is still asleep until wake_up(["kv_cache"]); refresh must not touch it.
+    refresh_scale.assert_called_once_with(False)
     assert torch.count_nonzero(raw) == 0
 
     worker.wake_up(["kv_cache"])
     assert torch.equal(raw, expected)
+
+
+def test_scale_refresh_requires_all_kv_allocations_to_be_resident(monkeypatch, worker):
+    worker._refresh_recurrent_gate_biases = Mock()
+    worker.model_config = SimpleNamespace(enable_sleep_mode=True)
+    allocator = object.__new__(CaMemAllocator)
+    allocator.pointer_to_data = {
+        1: AllocationData((0, 32, 1, 0), "weights", is_asleep=True),
+        2: AllocationData((0, 32, 2, 0), "kv_cache"),
+        3: AllocationData((0, 32, 3, 0), "kv_cache", is_asleep=True),
+    }
+    monkeypatch.setattr(CaMemAllocator, "get_instance", lambda: allocator)
+
+    worker._post_weight_update()
+    allocator.pointer_to_data[3].is_asleep = False
+    worker._post_weight_update()
+
+    assert worker.model_runner.post_weight_update.call_args_list == [
+        call(kv_resident=False),
+        call(kv_resident=True),
+    ]
+
+
+def test_scale_refresh_without_sleep_mode_does_not_initialize_camem(monkeypatch, worker):
+    worker._refresh_recurrent_gate_biases = Mock()
+    worker.model_config = SimpleNamespace(enable_sleep_mode=False)
+    monkeypatch.setattr(CaMemAllocator, "get_instance", Mock(side_effect=AssertionError))
+
+    worker._post_weight_update()
+
+    worker.model_runner.post_weight_update.assert_called_once_with(kv_resident=True)
 
 
 def test_wake_up_skips_c8_mxfp_restore_for_non_npu_model_runner(worker, calls):

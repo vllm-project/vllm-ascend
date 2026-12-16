@@ -167,6 +167,8 @@ class TestCaMem(PytestBase):
 
         allocator.sleep(offload_tags="tag1")
 
+        assert not allocator.is_tag_resident("tag1")
+        assert not allocator.is_tag_resident("tag2")
         # only offload tag1, other tag2 call unmap_and_release
         assert data1.cpu_backup_tensor is not None
         assert data1.cpu_backup_tensor.nbytes == handle1[1]
@@ -273,8 +275,10 @@ class TestCaMem(PytestBase):
         data = AllocationData(handle, "tag1", cpu_backup_tensor=tensor, is_asleep=True)
         allocator.pointer_to_data = {1000: data}
 
+        assert not allocator.is_tag_resident("tag1")
         allocator.wake_up(tags=["tag1"])
 
+        assert allocator.is_tag_resident("tag1")
         mock_create_and_map.assert_called_once_with(handle)
         assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
