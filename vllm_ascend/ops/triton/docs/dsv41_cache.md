@@ -27,7 +27,7 @@ layout or operation; it does not enable a kernel on additional hardware.
 
 | Source / entry point | Current call path |
 | --- | --- |
-| `packed_cache_slot_mapping.py` | A5 packed cache only, selected by the packed cache backend. A3 keeps its existing slot mapping path. |
+| `packed_cache_slot_mapping.py` | A5 packed cache and A3 non-packed cache via `DSV41_FUSED_LEGACY_CACHE_SLOTS`. |
 | `build_window_indices.py` | A5 causal sliding-window indices through the packed cache backend. |
 | `c2_ring_metadata.py` | A5 packed cache compressor metadata branch with device RoPE inputs. |
 | `quantize_mxfp4_indexer.py` (query quantization and cache writes) | A5 MXFP4 packed indexer path. A3 uses its existing non-packed quantization path. |
@@ -89,3 +89,18 @@ destinations unique. Invalid requests/blocks, zero used lengths and empty writes
 are skipped. Pooling must finish before ring writes; graph replay retains buffers
 and compatible launch extents. `num_writes` / `num_requests` use
 `do_not_specialize`; width, ring geometry and allocation bounds remain specialized.
+
+## Non-packed slot mapping on A3
+
+The metadata builder passes `mask_all_padded_rows=False` to
+`build_packed_cache_slot_mapping`. For each nonnegative physical slot, only
+the last token in a compression group writes a row. The kernel divides its
+slot by the positive compression ratio, then splits that value into page
+and offset using the storage page size. Invalid entries write -1 to both
+the flat and coordinate buffers.
+
+C2 additionally checks the live query boundary, the skip flag and, when
+positions are available, odd token parity. Other non-packed planes rely on
+the block table producer to mark padding with -1. Packed callers retain
+the live query bound on every plane. The padding policy and position
+availability specialize the kernel independently of the request count.
