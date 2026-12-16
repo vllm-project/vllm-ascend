@@ -179,6 +179,7 @@ class AscendCompilationConfig:
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
     fuse_norm_quant: bool = True
+    # Legacy setting accepted for compatibility after removing the FX pass.
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
 
@@ -725,7 +726,6 @@ class AscendConfig:
                 "enable_npugraph_ex": true,
                 "enable_static_kernel": false,
                 "fuse_norm_quant": true,
-                "fuse_qknorm_rope": true,
                 "fuse_muls_add": true
             },
             "ascend_fusion_config": {

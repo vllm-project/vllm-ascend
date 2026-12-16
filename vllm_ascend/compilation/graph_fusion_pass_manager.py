@@ -63,11 +63,6 @@ class GraphFusionPassManager:
 
             self.passes.append(AddRMSNormQuantFusionPass(config))
 
-        if self.ascend_compilation_config.fuse_qknorm_rope:
-            from .passes.qknorm_rope_fusion_pass import QKNormRopeFusionPass
-
-            self.passes.append(QKNormRopeFusionPass(config))
-
         if self.ascend_compilation_config.fuse_muls_add and profile.supports(HardwareCapability.GRAPH_MULS_ADD_FUSION):
             from .passes.muls_add_pass import MulsAddFusionPass
 

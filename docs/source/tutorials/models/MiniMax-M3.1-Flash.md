@@ -1084,9 +1084,6 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
-            "ascend_compilation_config": {
-                "fuse_qknorm_rope": false
-            },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
@@ -1187,9 +1184,6 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
-            "ascend_compilation_config": {
-                "fuse_qknorm_rope": false
-            },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
@@ -2036,9 +2030,6 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
-            "ascend_compilation_config": {
-                "fuse_qknorm_rope": false
-            },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
@@ -2163,9 +2154,6 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
-            "ascend_compilation_config": {
-                "fuse_qknorm_rope": false
-            },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
@@ -2354,7 +2342,7 @@ Both platforms use a text-only 1P1D topology: one Prefill service on one host an
     | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
     | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
 
-    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
+    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
 
     Prefill uses `gpu-memory-utilization=0.85` and `HCCL_BUFFSIZE=512`; both Decode hosts use `0.92` and `1024`, respectively. KV memory is allocated from that budget, without an explicit `--kv-cache-memory-bytes` or CPU weight offload.
 
@@ -2462,8 +2450,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         "enable_cpu_binding": true,
         "ascend_compilation_config": {
             "enable_static_kernel": false,
-            "fuse_norm_quant": false,
-            "fuse_qknorm_rope": false
+            "fuse_norm_quant": false
         },
         "multistream_overlap_shared_expert": true,
         "weight_nz_mode": 1,
@@ -2580,8 +2567,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         "enable_cpu_binding": true,
         "ascend_compilation_config": {
             "enable_static_kernel": false,
-            "fuse_norm_quant": false,
-            "fuse_qknorm_rope": false
+            "fuse_norm_quant": false
         },
         "multistream_overlap_shared_expert": false,
         "weight_nz_mode": 0,
@@ -2787,8 +2773,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_norm_quant": false
             },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
@@ -2891,8 +2876,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_norm_quant": false
             },
             "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
