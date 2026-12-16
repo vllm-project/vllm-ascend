@@ -20,6 +20,7 @@ def patch_module():
 
     original = TokenizersBackend.__len__
     spec = importlib.util.spec_from_file_location("patch_fastokens_len_contract_under_test", _PATCH)
+    assert spec is not None and spec.loader is not None, f"cannot load {_PATCH}"
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     yield module
