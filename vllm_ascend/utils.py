@@ -1631,10 +1631,12 @@ def should_skip_allreduce_across_dp_group(
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.draft_model_config is not None
         and vllm_config.parallel_config.data_parallel_size > 1
-        and vllm_config.parallel_config.enable_expert_parallel
-        and is_drafter_moe_model(vllm_config)
     ):
-        return False
+        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
+            return False
+        # DFly also needs the group vote when only the embedding is sharded.
+        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
+            return False
 
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
@@ -2114,7 +2116,7 @@ def get_compressed_pos_and_indices(
 
         # Note(qcs): some models use compress_ratio=0 as non-compression tag.
         if compress_ratio > 1:
-            compressed_historical_len = num_computed_tokens // compress_ratio
+            compressed_historical_len: np.ndarray = num_computed_tokens // compress_ratio
             compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
         else:
             compressed_historical_len = num_computed_tokens
@@ -2130,7 +2132,7 @@ def get_compressed_pos_and_indices(
             pos_starts - prefix_offsets, num_new_compressed_pos
         )
 
-        req_indices_compressed = np.repeat(arrange_np, num_new_compressed_pos)
+        req_indices_compressed: np.ndarray = np.repeat(arrange_np, num_new_compressed_pos)
         req_indices_compressed_list.append(req_indices_compressed)
         positions_compressed_list.append(compressed_pos_ids)
         num_scheduled_tokens_compressed_list.append(num_new_compressed_pos)

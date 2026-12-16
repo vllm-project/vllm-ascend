@@ -33,16 +33,15 @@ The workflow and runner script that consume this directory live in
 ## Requesting a review
 
 Users with Triage access or higher (triage+) can apply labels.
-The `ai-review` label is required for all commands except `/ai-review-clean`.
+The `ai-review` label is a passive authorization label (adding or removing it does not trigger a workflow) and is required for **all** `/review` commands.
 
 | Trigger / Command | Who | Effect |
 | --- | --- | --- |
-| Add `ai-review` label | Users with triage+ | Starts the first review round and posts the usage guide. |
-| Reapply `ai-review` label (with existing summary) | Users with triage+ | Resets the 15-round quota without running AI. |
-| `/ai-review [focus note]` | PR author or users with triage+ | Runs the next review round. The bot responds to any focus note on the same comment before reviewers start. |
-| `/ai-review-waive F001 reason` (or `all reason`) | PR author or users with triage+ | Waives open findings immediately and closes their threads without running AI. |
-| `/ai-review-restart [focus note]` | Users with triage+ | Starts a fresh session with a new summary comment. |
-| `/ai-review-clean` | Users with triage+ | Deletes all AI review comments and threads on the PR (works even if `ai-review` is not set). |
+| `/review [focus note]` (or `/review run [focus note]`) | PR author or users with triage+ | Runs the next review round. The bot responds to any focus note on the same comment before reviewers start. |
+| `/review waive F001 reason` (or `all reason`) | PR author or users with triage+ | Waives open findings immediately and closes their threads without running AI. |
+| `/review restart [focus note]` | Users with triage+ | Starts a fresh session with a new summary comment. |
+| `/review clean` | Users with triage+ | Deletes all AI review comments and threads on the PR. |
+| `/review stop` | Users with triage+ | Stops AI review on the PR and removes the `ai-review` and `ai-review-passed` labels. |
 
 - **Pass condition and quota:** Each session allows up to 15 rounds. When a
   round finishes with no open `MUST-FIX` findings (`SHOULD-FIX` and `NIT` do not
@@ -57,9 +56,9 @@ The `ai-review` label is required for all commands except `/ai-review-clean`.
   Reply in a finding's thread or push a fix before requesting the next round.
   Each round reads each finding's full thread history, answers human replies
   posted after the bot's last reply, and resolves threads for fixed findings.
-- **Batch waivers:** Put `/ai-review-waive` on its own line, then write one
+- **Batch waivers:** Put `/review waive` on its own line, then write one
   open ID and its reason per line. All entries are checked before posting.
-  Use `/ai-review-waive all <reason>` for a single shared reason.
+  Use `/review waive all <reason>` for a single shared reason.
 
 ## How CI runs a review
 
@@ -102,7 +101,7 @@ Each run goes through three stages using the `dsh` agent CLI:
   Hidden state is compressed JSON encoded in Base64. The run artifact contains
   the readable `state.json`. Long summaries switch to a compact view with open
   blockers first. If the saved state or a referenced bot comment is missing,
-  a user with triage+ can start a new session with `/ai-review-restart`.
+  a user with triage+ can start a new session with `/review restart`.
 
 ## Run artifacts
 
