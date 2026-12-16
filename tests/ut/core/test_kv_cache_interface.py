@@ -8,8 +8,13 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
-from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, compute_layout_strides
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, HiddenStateCacheSpec, KVCacheGroup, compute_layout_strides
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -17,7 +22,9 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     KVCacheSpecRegistry,
     UniformTypeKVCacheSpecs,
+    bridge_attention_layout,
     is_kv_cache_spec_uniform,
+    legacy_group_view,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
@@ -39,6 +46,55 @@ from vllm_ascend.core.kv_cache_interface import (
 def test_may_override_num_blocks(override, expected):
     config = SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=override))
     assert may_override_num_blocks(config, 128) == expected
+
+
+@pytest.mark.parametrize("in_flight", [1, 2])
+def test_draft_window_keeps_tail_allocation_across_ascend_layouts(in_flight):
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    draft = DFlashSlidingWindowManager.layer_config(
+        spec, sliding_window=8, num_speculative_tokens=3, max_in_flight_steps=in_flight, num_lookahead_tokens=3
+    )
+    layout = bridge_attention_layout(replace(draft, is_draft=True))
+    native = KVCacheGroup.from_layers({"draft": replace(draft, spec=layout)})
+    group = legacy_group_view(native)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=512),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        max_in_flight_tokens=128,
+    )
+    assert group.max_allocated_blocks_per_request(config) == native.max_allocated_blocks_per_request(config)
+    assert layout.max_memory_usage_bytes(config) == draft.max_memory_usage_bytes(config)
+
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=False, hash_block_size=4)
+    manager = group.manager_cls(
+        kv_cache_group=group, block_pool=pool, enable_caching=False, kv_cache_group_id=0, scheduler_block_size=4
+    )
+    # 128 target tokens plus 3 lookahead slots. Rejected drafts may move the window back.
+    first = (128 - 8 - 3 * in_flight) // 4
+    needed = manager.get_num_blocks_to_allocate("req", 131, [], 0, 0, 128)
+    blocks = manager.allocate_new_blocks("req", 131, 128)
+    assert len(blocks) == 33
+    assert needed == 33 - first
+    assert all(block.is_null for block in blocks[:first])
+    assert all(not block.is_null for block in blocks[first:])
+
+
+def test_draft_window_uses_final_group_policy_after_planning():
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    draft = DFlashSlidingWindowManager.layer_config(spec, sliding_window=8, num_speculative_tokens=3)
+    layout = bridge_attention_layout(replace(draft, is_draft=True))
+    group = KVCacheGroup.from_layers({"draft": replace(draft, spec=layout)})
+    retained = replace(group, manager_config=group.manager_config.replace_params(extra_retained_tokens=2))
+    assert legacy_group_view(retained).manager_config == retained.manager_config
+    promoted = replace(group, manager_config=FullAttentionManager.config())
+    assert legacy_group_view(promoted).manager_cls is FullAttentionManager
+
+
+def test_plain_sliding_window_draft_keeps_its_manager():
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    layer = SlidingWindowManager.layer_config(spec, sliding_window=8)
+    group = KVCacheGroupSpec(["mtp"], bridge_attention_layout(replace(layer, is_draft=True)))
+    assert group.manager_cls is SlidingWindowManager
 
 
 def _mla_spec():

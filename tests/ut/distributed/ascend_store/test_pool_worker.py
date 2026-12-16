@@ -37,7 +37,12 @@ import torch
 from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -2390,6 +2395,85 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
 
         keys, addrs, sizes = worker.m_store.get.call_args.args
         self.assertEqual((len(keys), addrs, sizes), (1, [[1160]], [[160]]))
+
+    @staticmethod
+    def _draft_window_cache():
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+        groups = [
+            KVCacheGroup.from_layers({"model.layers.0.attn": FullAttentionManager.layer_config(spec)}),
+            KVCacheGroup.from_layers(
+                {
+                    "draft.layers.0.attn": DFlashSlidingWindowManager.layer_config(
+                        spec, sliding_window=28, num_speculative_tokens=3
+                    )
+                }
+            ),
+        ]
+        return KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
+
+    @staticmethod
+    def _draft_window_request():
+        # A 64-token external hit needs the last two draft pages at lookup.
+        # At 80 tokens the 28 + 3 token tail starts at 49, in page 3.
+        return ReqMeta(
+            req_id="draft",
+            token_len_chunk=80,
+            block_ids_by_group=[[1, 2, 3, 4, 5], [0, 0, 0, 6, 7]],
+            block_hashes=[b"h0", b"h1", b"h2", b"h3", b"h4"],
+            kv_cache_group_ids=[0, 1],
+            load_spec=LoadSpec(0, 64, can_load=True),
+            can_save=True,
+        )
+
+    def test_draft_window_load_skips_unbacked_prefix(self):
+        for asynchronous in (False, True):
+            with self.subTest(asynchronous=asynchronous):
+                worker = make_worker(
+                    self,
+                    kv_role="kv_consumer",
+                    kv_cache_config=self._draft_window_cache(),
+                    extra_config={"load_async": asynchronous},
+                )
+                worker.token_database.set_group_buffers({0: [1000], 1: [2000]}, {0: [16], 1: [16]})
+                worker.m_store.get = MagicMock(side_effect=lambda keys, *_: [0] * len(keys))
+                if asynchronous:
+                    with patch.object(KVCacheStoreRecvingThread, "start", lambda thread: thread.ready_event.set()):
+                        worker._start_kv_transfer_threads()
+                meta = AscendConnectorMetadata(set())
+                request = self._draft_window_request()
+                meta.add_request(request)
+                worker.start_load_kv(meta)
+                if asynchronous:
+                    recv = worker.kv_recv_thread
+                    recv._handle_request(recv.request_queue.get_nowait())
+                keys, addresses, _ = worker.m_store.get.call_args.args
+                self.assertEqual(addresses, [[1016], [1032], [1048], [1064], [2096]])
+                self.assertTrue(keys[-1].endswith(f"@{request.block_hashes[3].hex()}"))
+
+    def test_draft_window_layerwise_transfers_skip_null_pages(self):
+        worker = make_worker(
+            self, use_layerwise=True, kv_cache_config=self._draft_window_cache(), extra_config={"backend": "memcache"}
+        )
+        worker.group_block_len = {0: [64], 1: [64]}
+        worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+        worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
+        request = self._draft_window_request()
+        request.transfer.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
+        # The coordinator selects logical pages. The transfer plane filters null blocks.
+        for hit, draft_indices in ((48, []), (64, [3])):
+            request.load_spec = LoadSpec(0, hit, can_load=True)
+            plan = worker._data_plane._plan_load_gvas_for_request(request)
+            assert plan is not None
+            groups, _ = plan
+            self.assertEqual(groups[0].block_indices, list(range(hit // 16)))
+            self.assertEqual(groups[1].block_indices, draft_indices)
+
+        request.load_spec = None
+        request.transfer.store_masks = worker._compute_reachable_store_masks(request)
+        worker._data_plane._alloc_gvas_for_save([request])
+        target, draft = request.transfer.block_gvas_by_group_np
+        self.assertEqual(np.flatnonzero(target).tolist(), [0, 1, 2, 3, 4])
+        self.assertEqual(np.flatnonzero(draft).tolist(), [3, 4])
 
     def test_sync_load_failure_is_reported_by_worker(self):
         for ret in ([1], None):

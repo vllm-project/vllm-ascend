@@ -51,6 +51,8 @@ class SlidingWindowSpec(kvi.AttentionSpec):
     extra_retained_tokens: int = 0
     bounded_replay: bool = False
     is_draft: bool = field(default=False, compare=False)
+    # The window alone cannot reconstruct the in-flight draft and lookahead margins.
+    draft_manager_config: kvi.ManagerConfig | None = field(default=None, repr=False)
 
     @property
     def num_retained_tokens(self) -> int:
@@ -283,6 +285,8 @@ def legacy_manager_config(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
     if isinstance(spec, CircularBufferSpec):
         return CircularBufferManager.config()
     if isinstance(spec, SlidingWindowSpec):
+        if spec.draft_manager_config is not None:
+            return spec.draft_manager_config
         return SlidingWindowManager.config(
             sliding_window=spec.sliding_window,
             extra_retained_tokens=spec.extra_retained_tokens,
@@ -319,6 +323,13 @@ def legacy_block_table_width(spec: kvi.KVCacheSpec, vllm_config, max_len: int) -
 
 
 def _legacy_group_spec(group: kvi.KVCacheGroup, spec: kvi.KVCacheSpec) -> kvi.KVCacheSpec:
+    if type(spec) in (kvi.AttentionSpec, SlidingWindowSpec):
+        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+        # Core may update retention or promote the draft to full attention.
+        policy = spec.draft_manager_config if isinstance(spec, SlidingWindowSpec) else None
+        if policy != group.manager_config and (policy is not None or group.manager_cls is DFlashSlidingWindowManager):
+            return bridge_attention_layout(kvi.KVCacheLayerConfig(group.manager_config, spec, is_draft=True))
     if not isinstance(spec, kvi.MambaSpec):
         return spec
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -339,6 +350,7 @@ def bridge_attention_layout(config: kvi.KVCacheLayerConfig) -> kvi.KVCacheSpec:
     """Retain the layout tags read by Ascend's pre-#61452 cache consumers."""
     from vllm.v1.core.single_type_kv_cache_manager import (
         CircularBufferManager,
+        DFlashSlidingWindowManager,
         FullAttentionManager,
         SlidingWindowManager,
     )
@@ -357,6 +369,7 @@ def bridge_attention_layout(config: kvi.KVCacheLayerConfig) -> kvi.KVCacheSpec:
             extra_retained_tokens=params.extra_retained_tokens,
             bounded_replay=params.bounded_replay,
             is_draft=config.is_draft,
+            draft_manager_config=config.manager_config if config.manager_cls is DFlashSlidingWindowManager else None,
         )
     if config.manager_cls is CircularBufferManager:
         return CircularBufferSpec(**layout)
