@@ -31,7 +31,10 @@ class _Recorder:
 def _make_ops(v2: bool):
     ops = AscendHiSparseFusedOps.__new__(AscendHiSparseFusedOps)
     v1_copy_sfa = _Recorder()
-    ops._native = SimpleNamespace(hisparse_fused_copy_sfa_c8=v1_copy_sfa)
+    ops._native = SimpleNamespace(
+        hisparse_fused_copy_sfa_c8=v1_copy_sfa,
+        hisparse_c8_host_view=lambda dram, address, device: torch.zeros(1),
+    )
     ops.resident_null_block = 0
     ops._copysfa_v2_requested = v2
     ops._copysfa_v2 = None
@@ -39,11 +42,12 @@ def _make_ops(v2: bool):
     ops.copy_out = torch.zeros(4, 4, 1, 512)
     ops.topk_src = torch.zeros(4, 1, 8, dtype=torch.int32)
     ops.topk_dst = torch.zeros(4, 1, 8, dtype=torch.int32)
-    ops.no_miss = torch.zeros(4, dtype=torch.int32)
-    ops.no_copy = torch.full((2, 1, 8), -1, dtype=torch.int32)
-    ops.no_copy_counts = torch.zeros(2, dtype=torch.int32)
-    ops.dram_stub = torch.zeros(1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES, dtype=torch.int8)
-    ops._refill_hot = lambda plan, cache: None
+    ops.topk_miss_counts = torch.zeros(4, dtype=torch.int32)
+    ops.miss_src = torch.zeros(2, 1, 8, dtype=torch.int32)
+    ops.miss_dst = torch.zeros(2, 1, 8, dtype=torch.int32)
+    ops.miss_counts = torch.zeros(2, dtype=torch.int32)
+    ops._host_view_key = None
+    ops._host_view_opened = False
     return ops, v1_copy_sfa
 
 
@@ -64,7 +68,12 @@ def _make_inputs():
         hot_table=torch.zeros(2, 4, dtype=torch.int32),
     )
     hot = SimpleNamespace(attention_cache=torch.zeros(1, C8_ROW_BYTES, dtype=torch.int8))
-    cache = SimpleNamespace(runtime=SimpleNamespace(hot=hot))
+    runtime = SimpleNamespace(
+        hot=hot,
+        host_cache=torch.zeros(LIM_CACHE_BLOCK_SIZE, C8_ROW_BYTES, dtype=torch.int8),
+        cache_ops=SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda dram: 0)),
+    )
+    cache = SimpleNamespace(runtime=runtime)
     return plan, cache, torch.zeros(2, 1, 256), torch.zeros(2, 1, 256)
 
 
@@ -77,6 +86,7 @@ def test_v2_keyword_contract_matches_v1(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, _COPYSFA_V2_PACKAGE, module)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(vendor))
 
+    monkeypatch.setattr(fused_ops, "_rank_in_group", lambda: 0)
     ops_v1, v1_recorder = _make_ops(v2=False)
     ops_v2, _ = _make_ops(v2=True)
     plan, cache, query, query_rope = _make_inputs()
