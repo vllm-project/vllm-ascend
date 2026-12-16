@@ -25,7 +25,6 @@ from vllm_ascend.ops.linear import (
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-from vllm_ascend.utils import vllm_version_is
 
 
 class BaseLinearTest(unittest.TestCase):
@@ -367,12 +366,6 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
             kwargs: dict[str, Any] = dict(
                 input_size=8, output_sizes=[4, 6], bias=True, disable_tp=True, padding_size=padding_size
             )
-            if vllm_version_is("0.34.0") and padding_size:
-                # v0.34.0 lacks the upstream pad-fill helpers, so the layer
-                # refuses padded allocations instead of mismatching weights.
-                with self.assertRaisesRegex(ValueError, "requires the verified"):
-                    AscendMergedColumnParallelLinear(**kwargs)
-                continue
             layer = AscendMergedColumnParallelLinear(**kwargs)
             self.assertEqual(tuple(layer.weight.shape), (10 + padding_size, 8))
             for value in (1.0, 2.0):
@@ -760,6 +753,7 @@ class TestPrequantizedInput(unittest.TestCase):
         with patch.object(linear_op, collective) as collect:
             result = cls.forward(layer, activation)
         layer.quant_method.apply.assert_called_once_with(layer, activation, bias=None if skip or rank else layer.bias)
+        self.assertIs(layer.quant_method.apply.call_args.args[1], activation)
         output = layer.quant_method.apply.return_value
         if communicate and size > 1:
             collect.assert_called_once_with(output)
@@ -772,7 +766,12 @@ class TestPrequantizedInput(unittest.TestCase):
         self.assertIs(result, output)
 
     def test_column_contract(self):
-        self._check_forward(linear.AscendMergedColumnParallelLinear, self.activation, skip=True)
+        merged = linear.AscendMergedColumnParallelLinear
+        for shape in ((2, 4), (2, 3, 4)):
+            with self.subTest(shape=shape):
+                activation = (torch.ones(shape, dtype=torch.int8), torch.ones(shape[:-1]))
+                self._check_forward(merged, activation, skip=True)
+                self._check_forward(merged, linear.PreparedLinearInput(*activation, torch.bfloat16))
         self._check_forward(linear.AscendColumnParallelLinear, self.activation, size=1)
         self._check_forward(linear.AscendColumnParallelLinear, self.activation, communicate=False, return_bias=False)
 

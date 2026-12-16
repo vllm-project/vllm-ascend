@@ -21,7 +21,6 @@ import time
 import unittest
 from copy import copy
 from ctypes import addressof, c_ubyte, string_at
-from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, mock_open, patch
@@ -241,6 +240,7 @@ def make_worker(
     extra_config=None,
     use_layerwise=False,
     use_mla=False,
+    use_sparse=False,
     enable_kv_events=False,
     num_hidden_layers=None,
     use_kvpp=False,
@@ -264,11 +264,8 @@ def make_worker(
     start_patch(test, f"{module}.get_tensor_model_parallel_world_size", return_value=tp_size)
     pp_group = SimpleNamespace(rank_in_group=pp_rank, cpu_group=object())
     start_patch(test, f"{module}.get_pp_group", return_value=pp_group)
-    pcp_group = start_patch(test, f"{module}.get_pcp_group")
-    pcp_group.return_value.world_size = pcp_size
-    pcp_group.return_value.rank_in_group = pcp_rank
-    start_patch(test, f"{module}.get_decode_context_model_parallel_world_size", return_value=dcp_size)
-    start_patch(test, f"{module}.get_decode_context_model_parallel_rank", return_value=dcp_rank)
+    for name, size, rank in (("get_pcp_group", pcp_size, pcp_rank), ("get_dcp_group", dcp_size, dcp_rank)):
+        start_patch(test, f"{module}.{name}", return_value=SimpleNamespace(world_size=size, rank_in_group=rank))
     importlib = start_patch(test, f"{module}.importlib")
     importlib.import_module.return_value = MagicMock()
 
@@ -283,6 +280,8 @@ def make_worker(
     config.model_config.max_model_len = 1024
     config.model_config.use_mla = use_mla
     config.model_config.hf_text_config = MagicMock(spec=[])
+    if use_sparse:
+        config.model_config.hf_text_config.index_topk = 32
     if num_hidden_layers is not None:
         config.model_config.hf_text_config.num_hidden_layers = num_hidden_layers
     config.model_config.get_num_layers.return_value = num_layers
@@ -475,7 +474,7 @@ class TestPCPPoolWorker(unittest.TestCase):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
         start_patch(self, f"{module}.get_tensor_model_parallel_rank", return_value=0)
         start_patch(self, f"{module}.get_tensor_model_parallel_world_size", return_value=1)
-        start_patch(self, f"{module}.get_decode_context_model_parallel_world_size", return_value=1)
+        start_patch(self, f"{module}.get_dcp_group", return_value=SimpleNamespace(world_size=1, rank_in_group=0))
         pp_group = start_patch(self, f"{module}.get_pp_group").return_value
         pcp_group = start_patch(self, f"{module}.get_pcp_group").return_value
         pcp_group.world_size = 16
@@ -499,7 +498,7 @@ class TestPCPPoolWorker(unittest.TestCase):
                     self.assertEqual(worker.total_layers, 78)
 
     def test_pcp_allows_tp_replicas_but_keeps_dcp_save_leaders(self):
-        for dcp_size, tp_rank, expected in ((1, 3, True), (2, 1, True), (2, 3, False)):
+        for dcp_size, tp_rank, expected in ((1, 3, True), (2, 0, False), (2, 1, True), (2, 3, False)):
             with self.subTest(dcp_size=dcp_size, tp_rank=tp_rank):
                 worker = make_worker(
                     self,
@@ -511,8 +510,8 @@ class TestPCPPoolWorker(unittest.TestCase):
                     pcp_size=2,
                     pcp_rank=1,
                     dcp_size=dcp_size,
+                    dcp_rank=dcp_size - 1,
                 )
-                worker.dcp_rank = dcp_size - 1
                 self.assertEqual(worker._is_layerwise_save_owner(0), expected)
 
     def test_non_align_sharded_mamba_save_ownership_respects_write_role(self):
@@ -692,8 +691,8 @@ class TestPCPPoolWorker(unittest.TestCase):
                         "llama-7b@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@cache_family:default@h0",
                     )
                     worker._start_kv_transfer_threads()
-                    self.assertEqual(send_thread.call_args.args[4], pcp_rank)
-                    self.assertEqual(send_thread.call_args.args[5], pcp_size)
+                    self.assertEqual(send_thread.call_args.args[5], pcp_rank)
+                    self.assertEqual(send_thread.call_args.args[6], pcp_size)
                     self.assertEqual(recv_thread.call_args.args[3], worker.tp_rank)
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
@@ -1628,8 +1627,8 @@ class TestKVPPPoolWorker(unittest.TestCase):
                     worker._start_kv_transfer_threads()
                     # Layer owners are independent shards, so token striping
                     # over either PCP or replicated TP must be disabled.
-                    self.assertEqual(send_thread.call_args.args[4:6], (0, 1))
-                    self.assertEqual(send_thread.call_args.args[7], 1)
+                    self.assertEqual(send_thread.call_args.args[5:7], (0, 1))
+                    self.assertEqual(send_thread.call_args.args[8], 1)
                     self.assertIs(recv_thread.call_args.args[1], worker.token_database)
                     self.doCleanups()
 
@@ -1694,6 +1693,85 @@ class _SparseSWAHitManager(SlidingWindowManager):
             computed: tuple[list, ...] = tuple([] for _ in kv_cache_group_ids)
             return computed, (block_idx + 1) * block_size
         return tuple([] for _ in kv_cache_group_ids), 0
+
+
+class TestShardedMambaLookup(unittest.TestCase):
+    """Lookup expansion for head-sharded Mamba/KDA under PCP + DCP.
+
+    Each rank writes one (head_or_tp_rank = idx, dcp_rank = idx % dcp_size)
+    coordinate with idx = tp_rank * pcp_size + pcp_rank, so only the diagonal
+    of the head x dcp grid ever exists in the pool. Expanding the full cross
+    product demands phantom keys and fails the all-present hit check even
+    when every written shard is stored (PR 24102 review).
+    """
+
+    @staticmethod
+    def _key_coordinates(key: str) -> tuple[int, int]:
+        head = int(key.split("@head_or_tp_rank:")[1].split("@")[0])
+        dcp = int(key.split("@dcp:")[1].split("@")[0])
+        return head, dcp
+
+    def _make_kda_worker(self, tp_size, pcp_size, dcp_size):
+        worker = make_worker(
+            self,
+            tp_size=tp_size,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+            use_mla=True,
+        )
+        worker.sharded_mamba_group_ids = {0}
+        worker.group_uses_align_state = [False]
+        return worker
+
+    def test_expand_covers_written_diagonal_only(self):
+        # (tp, pcp, dcp, expected (head, dcp) pairs), hand-derived from the
+        # grouping rule; covers the two layouts raised in PR 24102 review.
+        layouts = [
+            (1, 2, 2, {(0, 0), (1, 1)}),
+            (2, 2, 4, {(0, 0), (1, 1), (2, 2), (3, 3)}),
+            (2, 4, 4, {(0, 0), (1, 1), (2, 2), (3, 3), (4, 0), (5, 1), (6, 2), (7, 3)}),
+            (2, 2, 1, {(0, 0), (1, 0), (2, 0), (3, 0)}),
+        ]
+        for tp_size, pcp_size, dcp_size, expected in layouts:
+            with self.subTest(tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size):
+                worker = self._make_kda_worker(tp_size, pcp_size, dcp_size)
+                key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+                expanded = worker._expand_lookup_keys_by_rank([key], 0)
+                self.assertEqual({self._key_coordinates(k) for k in expanded}, expected)
+                self.assertEqual(len(expanded), len(expected))
+
+    def test_lookup_hits_when_all_written_shards_exist(self):
+        # TP2/PCP2/DCP4 Kimi K3: the pool holds exactly the four written
+        # shards. The legacy cross product queried 16 keys, 12 of them
+        # permanently absent, and reported a miss for every block.
+        worker = self._make_kda_worker(2, 2, 4)
+        worker.m_store.exists.side_effect = lambda keys: [
+            int(self._key_coordinates(key)[0] == self._key_coordinates(key)[1]) for key in keys
+        ]
+        # token_len covers two full transfer-granularity blocks (2 x 64).
+        self.assertEqual(worker.lookup_scheduler(128, ["h0", "h1"]), StoreLookupResult(128))
+        queried = worker.m_store.exists.call_args.args[0]
+        self.assertEqual(len(queried), 8)  # 4 written coordinates x 2 blocks
+
+    def test_mla_and_align_state_expansion_unchanged(self):
+        # MLA under DCP: the head field is always 0; expansion stays one key
+        # per dcp shard, exactly like the legacy cross product.
+        worker = make_worker(self, tp_size=2, pcp_size=2, dcp_size=4, use_mla=True)
+        key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(0, 0), (0, 1), (0, 2), (0, 3)},
+        )
+        # Align-state with dcp == pcp: the full tp x dcp grid really is
+        # written, so the legacy expansion was already correct.
+        worker = make_worker(self, tp_size=2, pcp_size=4, dcp_size=4, use_mla=True)
+        worker.group_uses_align_state = [True]
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(head, dcp) for head in range(2) for dcp in range(4)},
+        )
 
 
 class TestKVPoolWorkerHelpers(unittest.TestCase):
@@ -1809,19 +1887,15 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
     def _make_sparse_swa_coordinator(self):
         import torch
 
-        from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec
+        from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
-        from vllm_ascend.utils import vllm_version_is
 
         spec = SlidingWindowSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=256)
-        if vllm_version_is("0.34.0"):
-            group = KVCacheGroupSpec(["layer.0"], spec)
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            group = KVCacheGroup.from_layers(
-                {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
-            )
+        group = KVCacheGroup.from_layers(
+            {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
+        )
 
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
@@ -1970,276 +2044,54 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
 class TestKVPoolWorkerInit(unittest.TestCase):
     """Test KVPoolWorker initialization with mocked dependencies."""
 
-    def _make_vllm_config(self, kv_role="kv_producer", extra_config=None, block_size=16):
-        config = MagicMock()
-        config.model_config.model = "org/llama-7b"
-        config.model_config.use_mla = False
-        config.model_config.hf_text_config = MagicMock(spec=[])  # no index_topk
-        config.model_config.get_num_layers.return_value = 32
-        config.model_config.get_total_num_kv_heads.return_value = 8
-        config.model_config.max_model_len = 1024
-        config.parallel_config.data_parallel_rank = 0
-        config.parallel_config.rank = 0
-        config.parallel_config.pipeline_parallel_size = 1
-        config.kv_transfer_config.kv_role = kv_role
-        config.kv_transfer_config.kv_connector_extra_config = extra_config or {"backend": "mooncake"}
-        config.cache_config.block_size = block_size
-        config.cache_config.prefix_match_unit = None
-        config.parallel_config.decode_context_parallel_size = 1
-        config.kv_events_config = None
-        return config
-
-    def _make_worker_with_parallel_mocks(
-        self,
-        mock_tp_rank,
-        mock_tp_size,
-        mock_pcp_group,
-        mock_dcp_ws,
-        mock_dcp_rank,
-        mock_importlib,
-        *,
-        tp_rank=0,
-        tp_size=1,
-        rank_in_group=None,
-        config=None,
-    ):
-        """Apply the default parallel-layout mocks and build a KVPoolWorker."""
-        mock_tp_rank.return_value = tp_rank
-        mock_tp_size.return_value = tp_size
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        if rank_in_group is not None:
-            pcp_group.rank_in_group = rank_in_group
-        mock_pcp_group.return_value = pcp_group
-        mock_dcp_ws.return_value = 1
-        mock_dcp_rank.return_value = 0
-        mock_importlib.import_module.return_value = MagicMock()
-
-        if config is None:
-            config = self._make_vllm_config()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
-        return config, worker
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_init_basic(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib):
-        _, worker = self._make_worker_with_parallel_mocks(
-            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, rank_in_group=0
-        )
-
+    def test_init_basic(self):
+        worker = make_worker(self, num_layers=32, num_kv_heads=8)
         self.assertEqual(worker.block_size, 16)
         self.assertEqual(worker.num_layers, 32)
         self.assertFalse(worker.use_layerwise)
         self.assertFalse(worker.use_mla)
         self.assertEqual(worker.tp_rank, 0)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_init_mla(self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib):
-        config = self._make_vllm_config()
-        config.model_config.use_mla = True
-        _, worker = self._make_worker_with_parallel_mocks(
-            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, config=config
-        )
+    def test_init_mla(self):
+        worker = make_worker(self, use_mla=True, num_kv_heads=8)
         self.assertTrue(worker.use_mla)
         self.assertEqual(worker.num_kv_head, 1)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_init_kv_head_less_than_tp(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
-    ):
-        config = self._make_vllm_config()
-        config.model_config.get_total_num_kv_heads.return_value = 4  # < tp_size=8
-        _, worker = self._make_worker_with_parallel_mocks(
-            mock_tp_rank,
-            mock_tp_size,
-            mock_pcp_group,
-            mock_dcp_ws,
-            mock_dcp_rank,
-            mock_importlib,
-            tp_rank=2,
-            tp_size=8,
-            config=config,
-        )
-        self.assertEqual(worker.put_step, 2)  # 8 / 4
-        self.assertEqual(worker.head_or_tp_rank, 1)  # 2 // 2
+    def test_init_kv_head_less_than_tp(self):
+        worker = make_worker(self, num_kv_heads=4, tp_rank=2, tp_size=8)
+        self.assertEqual(worker.put_step, 2)
+        self.assertEqual(worker.head_or_tp_rank, 1)
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_get_kv_events_empty(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
-    ):
-        _, worker = self._make_worker_with_parallel_mocks(
-            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
-        )
-        events = worker.get_kv_events()
-        self.assertEqual(events, [])
+    def test_get_kv_events(self):
+        event = object()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                worker = make_worker(self, enable_kv_events=enabled)
+                self.assertEqual(worker.get_kv_events(), [])
+                worker.kv_send_thread = MagicMock()
+                worker.kv_send_thread.get_kv_events.return_value = [event]
+                self.assertEqual(worker.get_kv_events(), [event] if enabled else [])
 
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_get_kv_events_with_send_thread(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
-    ):
-        config = self._make_vllm_config()
-        config.kv_events_config = MagicMock()
-        config.kv_events_config.enable_kv_cache_events = True
-        _, worker = self._make_worker_with_parallel_mocks(
-            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, config=config
-        )
-        worker.kv_send_thread = MagicMock()
-        worker.kv_send_thread.get_kv_events.return_value = [MagicMock()]
-        events = worker.get_kv_events()
-        self.assertEqual(len(events), 1)
-
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib")
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank"
-    )
-    @patch(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size"
-    )
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size")
-    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank")
-    def test_consumer_partition_config(
-        self, mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib
-    ):
-        config = self._make_vllm_config(
+    def test_consumer_partition_config(self):
+        worker = make_worker(
+            self,
             kv_role="kv_consumer",
+            num_layers=32,
+            num_hidden_layers=32,
             extra_config={
-                "backend": "mooncake",
                 "save_decode_cache": True,
                 "prefill_pp_layer_partition": "16,16",
                 "prefill_pp_size": "2",
             },
         )
-        config.model_config.hf_text_config.num_hidden_layers = 32
-        _, worker = self._make_worker_with_parallel_mocks(
-            mock_tp_rank, mock_tp_size, mock_pcp_group, mock_dcp_ws, mock_dcp_rank, mock_importlib, config=config
-        )
-        self.assertIsNotNone(worker.token_database.partitions)
         self.assertEqual(worker.token_database.partitions, [16, 16])
 
 
 class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
     """Test register_kv_caches, start_load_kv, wait_for_save, get_finished, lookup_scheduler."""
 
-    def _patch_all(self):
-        """Return a dict of started patches."""
-        self._stop_all()
-        patches = {
-            "tp_rank": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank",
-                return_value=0,
-            ),
-            "tp_size": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size",
-                return_value=1,
-            ),
-            "pcp_group": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group"),
-            "dcp_ws": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            "dcp_rank": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank",
-                return_value=0,
-            ),
-            "importlib": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib"),
-        }
-        mocks = {}
-        for name, p in patches.items():
-            mocks[name] = p.start()
-            self.addCleanup(p.stop)
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mocks["pcp_group"].return_value = pcp_group
-        mocks["importlib"].import_module.return_value = MagicMock()
-        self._patches = patches
-        return mocks
-
-    def _stop_all(self):
-        for p in self._patches.values():
-            p.stop()
-
-    def _make_config(self, kv_role="kv_producer", extra_config=None, block_size=16):
-        config = MagicMock()
-        config.model_config.model = "org/llama-7b"
-        config.model_config.use_mla = False
-        config.model_config.hf_text_config = MagicMock(spec=[])
-        config.model_config.max_model_len = 1024
-        config.model_config.get_num_layers.return_value = 2
-        config.model_config.get_total_num_kv_heads.return_value = 1
-        config.parallel_config.data_parallel_rank = 0
-        config.parallel_config.rank = 0
-        config.parallel_config.pipeline_parallel_size = 1
-        config.kv_transfer_config.kv_role = kv_role
-        config.kv_transfer_config.kv_connector_extra_config = extra_config or {"backend": "mooncake"}
-        config.cache_config.block_size = block_size
-        config.cache_config.prefix_match_unit = None
-        config.parallel_config.decode_context_parallel_size = 1
-        config.kv_events_config = None
-        return config
-
-    def _make_worker(self, kv_role="kv_producer", extra_config=None, use_layerwise=False):
-        self._patch_all()
-        config = self._make_config(kv_role=kv_role, extra_config=extra_config)
-        worker = create_kv_pool_worker(
-            config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=use_layerwise
-        )
-        return worker
-
-    def setUp(self):
-        self._patches = {}
-
-    def tearDown(self):
-        self._stop_all()
-
     def test_register_kv_caches_non_mla(self):
-        worker = self._make_worker()
+        worker = make_worker(self)
         worker.kv_cache_config.num_blocks = 100
         fake_cache = MagicMock()
         fake_cache.shape = [100, 16, 8, 64]
@@ -2267,7 +2119,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
 
         for container in (tuple, list):
             with self.subTest(container=container):
-                worker = self._make_worker()
+                worker = make_worker(self)
                 worker.use_hybrid = True
                 worker.kv_cache_config.kv_cache_groups[0].layer_names = ["layer.0"]
                 worker._transfer_threads_started = True
@@ -2297,7 +2149,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreRecvingThread")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreSendingThread")
     def test_transfer_threads_use_grouped_block_sizes(self, send_thread, recv_thread):
-        worker = self._make_worker(kv_role="kv_both", extra_config={"backend": "mooncake", "load_async": True})
+        worker = make_worker(self, kv_role="kv_both", extra_config={"backend": "mooncake", "load_async": True})
         worker.grouped_block_size = [128, 128, 128, 128, 8, 32]
 
         worker._start_kv_transfer_threads()
@@ -2311,7 +2163,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             thread.raise_if_failed.assert_called_once_with()
 
     def test_receive_startup_failure_releases_sender_and_allows_retry(self):
-        worker = self._make_worker(kv_role="kv_both", extra_config={"backend": "mooncake", "load_async": True})
+        worker = make_worker(self, kv_role="kv_both", extra_config={"backend": "mooncake", "load_async": True})
         worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
         error = RuntimeError("cannot bind receiver to device")
         worker.m_store.set_device.side_effect = [None, error]
@@ -2346,7 +2198,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             worker.shutdown()
 
     def test_register_kv_caches_initializes_layerwise_memcache(self):
-        worker = self._make_worker(extra_config={"backend": "memcache"}, use_layerwise=True)
+        worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True)
         cache = torch.empty((4, 16, 2, 8), dtype=torch.float16)
         worker._transfer_threads_started = True
 
@@ -2358,7 +2210,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         )
 
     def test_layerwise_shutdown_joins_threads_before_releasing_store(self):
-        worker = self._make_worker(extra_config={"backend": "memcache"}, use_layerwise=True)
+        worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True)
         lifecycle = MagicMock()
         worker.kv_send_thread = lifecycle.sender
         worker.kv_recv_thread = lifecycle.receiver
@@ -2399,7 +2251,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         meta.add_request(req)
         for backend, role in product(("mooncake", "memcache"), ("kv_producer", "kv_both")):
             with self.subTest(backend=backend, role=role):
-                worker = self._make_worker(kv_role=role, extra_config={"backend": backend, "load_async": False})
+                worker = make_worker(self, kv_role=role, extra_config={"backend": backend, "load_async": False})
                 operations = MagicMock()
                 operations.get.return_value = [0]
                 worker.m_store.get = operations.get
@@ -2413,7 +2265,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
 
     def test_start_load_kv_sync_uses_only_locally_projected_groups(self):
-        worker = self._make_worker(extra_config={"load_async": False})
+        worker = make_worker(self, extra_config={"load_async": False})
         worker.grouped_block_size = [16, 16]
         worker.m_store.get = MagicMock(return_value=[0])
         worker.token_database.set_group_buffers(
@@ -2439,7 +2291,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
     def test_sync_load_failure_is_reported_by_worker(self):
         for ret in ([1], None):
             with self.subTest(ret=ret):
-                worker = self._make_worker(extra_config={"backend": "mooncake", "load_async": False})
+                worker = make_worker(self, extra_config={"backend": "mooncake", "load_async": False})
                 worker.m_store.get = MagicMock(return_value=ret)
                 worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
                 req = ReqMeta(
@@ -2460,7 +2312,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         autospec=True,
     )
     def test_async_load_failure_is_reported_by_worker(self, start_thread):
-        worker = self._make_worker(kv_role="kv_consumer", extra_config={"load_async": True})
+        worker = make_worker(self, kv_role="kv_consumer", extra_config={"load_async": True})
         worker.m_store.get = MagicMock()
         worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
         worker.m_store.get.return_value = [1]
@@ -2494,7 +2346,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         ]
         for token_len, block_ids, hashes, load_spec, should_load in cases:
             with self.subTest(token_len=token_len, block_ids=block_ids, load_spec=load_spec):
-                worker = self._make_worker()
+                worker = make_worker(self)
                 worker.m_store.get = MagicMock()
                 worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
                 req = ReqMeta(
@@ -2515,7 +2367,8 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreRecvingThread")
     def test_async_recv_thread_shares_invalid_block_state(self, recv_thread_cls):
-        worker = self._make_worker(
+        worker = make_worker(
+            self,
             kv_role="kv_consumer",
             extra_config={"backend": "mooncake", "load_async": True},
         )
@@ -2531,7 +2384,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         self.assertEqual(worker.get_block_ids_with_load_errors(), {7})
 
     def test_wait_for_save_submits_batch_without_draining_queue(self):
-        worker = self._make_worker()
+        worker = make_worker(self)
         worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         worker.kv_send_thread.host_memory_group_ids = frozenset()
         worker.kv_send_thread.request_queue = MagicMock()
@@ -2614,7 +2467,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         send_event.synchronize.side_effect = synchronize_save_event
         mirror._enqueue_row_dma = enqueue_mirror
 
-        worker = self._make_worker()
+        worker = make_worker(self)
         backend = MagicMock(spec=MemcacheBackend)
         backend.requires_exists_before_put = False
         backend.put.side_effect = put
@@ -2711,7 +2564,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
     def test_hisparse_bulk_save_records_event_without_draft_dma(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse import draft_host_mirror as host_mirror
 
-        worker = self._make_worker()
+        worker = make_worker(self)
         worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         worker.kv_send_thread.host_memory_group_ids = frozenset({0})
         worker.kv_send_thread.request_queue = MagicMock()
@@ -2767,7 +2620,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         enqueue.assert_not_called()
 
     def test_wait_for_save_skip_non_save(self):
-        worker = self._make_worker()
+        worker = make_worker(self)
         worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         worker.kv_send_thread.request_queue = MagicMock()
 
@@ -2791,7 +2644,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.kv_send_thread.request_queue.join.assert_not_called()
 
     def test_drain_queued_saves_waits_until_queue_is_empty(self):
-        worker = self._make_worker()
+        worker = make_worker(self)
         request_queue: queue.Queue[str] = queue.Queue()
         request_queue.put("batch")
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
@@ -2817,7 +2670,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         self.assertEqual(request_queue.unfinished_tasks, 0)
 
     def test_drain_queued_saves_raises_when_dead_thread_leaves_work(self):
-        worker = self._make_worker()
+        worker = make_worker(self)
         request_queue: queue.Queue[str] = queue.Queue()
         request_queue.put("batch")
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
@@ -2831,7 +2684,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             worker.drain_queued_saves()
 
     def test_drain_queued_saves_raises_when_live_sender_stays_blocked(self):
-        worker = self._make_worker()
+        worker = make_worker(self)
         token_database = MagicMock()
         token_database.group_block_len = [[1]]
         send_thread = KVCacheStoreSendingThread(
@@ -2865,7 +2718,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         self.assertFalse(send_thread.is_alive())
 
     def test_drain_queued_saves_noop_without_store_send_thread(self):
-        worker = self._make_worker()
+        worker = make_worker(self)
         worker.kv_send_thread = None
         worker.drain_queued_saves()
 
@@ -2874,7 +2727,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.kv_send_thread.raise_if_failed.assert_not_called()
 
     def test_get_finished_producer_clears_request_level_completions(self):
-        worker = self._make_worker(kv_role="kv_producer")
+        worker = make_worker(self, kv_role="kv_producer")
 
         send_thread = MagicMock()
         send_thread.get_and_clear_finished_requests.return_value = {"r1"}
@@ -2887,7 +2740,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         send_thread.get_and_clear_finished_requests.assert_called_once_with()
 
     def test_get_finished_consumer(self):
-        worker = self._make_worker(kv_role="kv_consumer")
+        worker = make_worker(self, kv_role="kv_consumer")
         meta = AscendConnectorMetadata(set(), set())
         done_s, done_r = worker.get_finished(set(), meta)
         self.assertEqual(done_s, set())
@@ -2900,7 +2753,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         ]
         for name, exists, expected_scheduler, expected_lookup in cases:
             with self.subTest(name):
-                worker = self._make_worker()
+                worker = make_worker(self)
                 if isinstance(exists, Exception):
                     worker.m_store.exists.side_effect = exists
                 else:
@@ -2909,53 +2762,38 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 self.assertEqual(worker.lookup(32, ["h0", "h1"], use_layerwise=False), expected_lookup)
 
     def test_lookup_layerwise(self):
-        worker = self._make_worker(use_layerwise=True)
+        worker = make_worker(self, use_layerwise=True)
         worker.m_store.exists.return_value = [1, 1, 1, 1]
         for method in (worker.lookup, worker.lookup_scheduler):
             with self.subTest(method=method.__name__):
                 expected = 32 if method == worker.lookup else StoreLookupResult(32)
                 self.assertEqual(method(32, ["h0", "h1"], use_layerwise=True), expected)
 
-    def test_lookup_scheduler_multi_tp(self):
-        self._stop_all()
-        patches = {
-            "tp_rank": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank",
-                return_value=0,
-            ),
-            "tp_size": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size",
-                return_value=2,
-            ),
-            "pcp_group": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group"),
-            "dcp_ws": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            "dcp_rank": patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank",
-                return_value=0,
-            ),
-            "importlib": patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib"),
-        }
-        mocks = {}
-        for name, p in patches.items():
-            mocks[name] = p.start()
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mocks["pcp_group"].return_value = pcp_group
-        mocks["importlib"].import_module.return_value = MagicMock()
-        self._patches = patches
-
-        config = self._make_config()
-        config.model_config.get_total_num_kv_heads.return_value = 2
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-
-        worker = KVPoolWorker(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
-        # 2 blocks * 2 tp_ranks = 4 keys
-        worker.m_store.exists.return_value = [1, 1, 1, 1]
-        result = worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
-        self.assertEqual(result, StoreLookupResult(32))
+    def test_lookup_scheduler_requires_every_shard(self):
+        hashes = ["h0", "h1"]
+        for dcp_size, num_heads, block_size in ((1, 2, 16), (2, 1, 32)):
+            with self.subTest(dcp_size=dcp_size):
+                workers = [
+                    make_worker(
+                        self,
+                        tp_size=2,
+                        tp_rank=rank,
+                        num_kv_heads=num_heads,
+                        dcp_size=dcp_size,
+                        dcp_rank=rank % dcp_size,
+                    )
+                    for rank in range(2)
+                ]
+                # Start with the keys each worker actually produces for two blocks.
+                tokens = 2 * block_size
+                shards = [worker._build_lookup_keys(tokens, hashes, 0)[0] for worker in workers]
+                stored = set(shards[0] + shards[1])
+                self.assertEqual(len(stored), 4)
+                reader = workers[0]
+                reader.m_store.exists.side_effect = lambda keys, stored=stored: [int(key in stored) for key in keys]
+                self.assertEqual(reader.lookup_scheduler(tokens, hashes), StoreLookupResult(tokens))
+                stored.remove(shards[1][1])
+                self.assertEqual(reader.lookup_scheduler(tokens, hashes), StoreLookupResult(block_size))
 
 
 class TestKVPoolWorkerBuildConnectorWorkerMeta(unittest.TestCase):
@@ -3067,18 +2905,27 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
     def _make_worker(self):
         return make_worker(self, use_layerwise=True, extra_config={"backend": "memcache"})
 
-    def _make_gva_worker(self, num_groups=1):
-        worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True)
+    def _make_gva_worker(self, num_groups=1, *, dcp_size=1, dcp_rank=0):
+        worker = make_worker(
+            self,
+            extra_config={"backend": "memcache"},
+            use_layerwise=True,
+            # Memcache uses per-rank DCP keys for TP=1 and PCP=DCP.
+            pcp_size=dcp_size,
+            pcp_rank=dcp_rank,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+            pp_partition=(2,) if dcp_size > 1 else None,
+        )
         worker.layerwise_offload = True
         worker.num_kv_cache_groups = num_groups
         worker.cacheable_group_ids = list(range(num_groups))
         worker.group_uses_align_state = [False] * num_groups
         worker.metadata = worker.metadata * num_groups
-        worker.grouped_block_size = [16] * num_groups
+        worker.grouped_block_size = worker.grouped_block_size * num_groups
         worker.kv_cache_group_families = ["default"] * num_groups
         worker.group_block_len = {group_id: [64] for group_id in range(num_groups)}
         worker.group_num_layers = {group_id: 1 for group_id in range(num_groups)}
-        worker.hash_block_size = 16
         worker.page_size_bytes = 64
         worker.head_or_tp_rank = 0
         if num_groups > 1:
@@ -4422,14 +4269,14 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         )
 
     @staticmethod
-    def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save"):
-        block_ids = np.arange(len(block_hashes), dtype=np.int64)
+    def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save", *, block_size=16):
+        block_ids: np.ndarray = np.arange(len(block_hashes), dtype=np.int64)
         return ReqMeta(
             req_id=req_id,
-            token_len_chunk=16 * len(block_hashes),
+            token_len_chunk=block_size * len(block_hashes),
             save_start_token=0,
-            save_end_token=16 * len(block_hashes),
-            target_token_len=16 * len(block_hashes),
+            save_end_token=block_size * len(block_hashes),
+            target_token_len=block_size * len(block_hashes),
             block_hashes=block_hashes,
             can_save=True,
             block_ids_np=block_ids,
@@ -4455,25 +4302,20 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     worker.m_store.batch_alloc.assert_not_called()
 
     def test_save_hash_conversion_preserves_dcp_keys(self):
-        for num_groups in (1, 2):
-            for dcp_rank in (0, 1):
-                with self.subTest(groups=num_groups, rank=dcp_rank):
-                    worker = self._make_gva_worker(num_groups)
-                    worker.dcp_size, worker.dcp_rank = 2, dcp_rank
-                    worker.layerwise_keys = replace(worker.layerwise_keys, dcp_size=2)
-                    hashes = [b"h0", b"h1"]
-                    request = self._make_hash_save_request(hashes, num_groups)
-                    worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
-                    expected = [
-                        worker._make_layerwise_full_key(group, block_hash_to_str(value))
-                        for group in range(num_groups)
-                        for value in hashes
-                    ]
+        for num_groups, rank in product((1, 2), (0, 1)):
+            with self.subTest(groups=num_groups, rank=rank):
+                worker = self._make_gva_worker(num_groups, dcp_size=2, dcp_rank=rank)
+                hashes = [b"h0", b"h1"]
+                request = self._make_hash_save_request(hashes, num_groups, block_size=32)
+                worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
+                worker._data_plane._alloc_gvas_for_save([request])
 
-                    worker._data_plane._alloc_gvas_for_save([request])
-
-                    self.assertEqual(request.transfer.save_keys, expected)
-                    self.assertTrue(all(key.endswith(f"@dcp_size:2@dcp_rank:{dcp_rank}") for key in expected))
+                group_tags = [""] if num_groups == 1 else ["@0", "@1"]
+                expected = [f"llama-7b{tag}@{value.hex()}@0" for tag in group_tags for value in hashes]
+                keys = request.transfer.save_keys
+                self.assertEqual([key.split("@layout:")[0] for key in keys], expected)
+                for key in keys:
+                    self.assertTrue(key.endswith(f"@dcp_size:2@dcp_rank:{rank}"), key)
 
     def test_save_hash_conversion_shared_across_group_block_sizes(self):
         worker = self._make_gva_worker(3)
@@ -4849,61 +4691,6 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
     holds 2 heads/rank; effective_tp=4, decode num_sub_keys=2.
     """
 
-    def _make_vllm_config(self, kv_role="kv_consumer", extra_config=None, num_kv_heads=8, use_sparse=False):
-        config = MagicMock()
-        config.model_config.model = "qwen/qwen3-8b"
-        config.model_config.use_mla = False
-        if use_sparse:
-            config.model_config.hf_text_config = MagicMock()
-            config.model_config.hf_text_config.index_topk = 32
-        else:
-            config.model_config.hf_text_config = MagicMock(spec=[])  # no index_topk
-            config.model_config.hf_text_config.num_hidden_layers = 36
-        config.model_config.get_num_layers.return_value = 36
-        config.model_config.get_total_num_kv_heads.return_value = num_kv_heads
-        config.model_config.max_model_len = 4096
-        config.parallel_config.data_parallel_rank = 0
-        config.parallel_config.rank = 0
-        config.parallel_config.pipeline_parallel_size = 1
-        config.parallel_config.prefill_context_parallel_size = 1
-        config.kv_transfer_config.kv_role = kv_role
-        config.kv_transfer_config.kv_connector_extra_config = extra_config or {"backend": "mooncake"}
-        config.cache_config.block_size = 16
-        config.cache_config.prefix_match_unit = None
-        config.parallel_config.decode_context_parallel_size = 1
-        config.kv_events_config = None
-        return config
-
-    def _patches(self, tp_rank=0, tp_size=2):
-        return [
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_rank",
-                return_value=tp_rank,
-            ),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_tensor_model_parallel_world_size",
-                return_value=tp_size,
-            ),
-            patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pcp_group"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_world_size",
-                return_value=1,
-            ),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_decode_context_model_parallel_rank",
-                return_value=0,
-            ),
-            patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.importlib"),
-        ]
-
-    def _start(self, patches):
-        mocks = [p.start() for p in patches]
-        pcp_group = MagicMock()
-        pcp_group.world_size = 1
-        mocks[2].return_value = pcp_group  # get_pcp_group -> pcp_group
-        mocks[5].import_module.return_value = MagicMock()  # importlib.import_module
-        return mocks
-
     def _make_worker(
         self,
         *,
@@ -4916,19 +4703,19 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         use_layerwise=False,
         use_mla=False,
     ):
-        patches = self._patches(tp_rank=tp_rank, tp_size=tp_size)
-        self._start(patches)
-        try:
-            cfg = self._make_vllm_config(
-                kv_role=kv_role, extra_config=extra_config, num_kv_heads=num_kv_heads, use_sparse=use_sparse
-            )
-            cfg.model_config.use_mla = use_mla
-            return create_kv_pool_worker(
-                cfg, kv_cache_config=make_resolved_cache_config(cfg), use_layerwise=use_layerwise
-            )
-        finally:
-            for p in patches:
-                p.stop()
+        return make_worker(
+            self,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            kv_role=kv_role,
+            extra_config=extra_config,
+            num_kv_heads=num_kv_heads,
+            num_layers=36,
+            num_hidden_layers=36,
+            use_sparse=use_sparse,
+            use_layerwise=use_layerwise,
+            use_mla=use_mla,
+        )
 
     def _make_strided_worker(self, tp_rank=0):
         worker = self._make_worker(
@@ -5124,6 +4911,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
                         send_thread.is_live_store_job.return_value = True
                         send_thread.get_saved_offset.return_value = saved_offset
+                        # Production resolves sharding via the sending thread;
+                        # mirror the non-DCP PCP rotation (put_step == 1) here.
+                        send_thread.block_write_sharding.return_value = (pcp_rank, pcp_size)
                         send_thread.lookup.side_effect = lambda keys: [False] * len(keys)
                         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(
                             start, end
@@ -5225,6 +5015,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                 send_thread = MagicMock(spec=KVCacheStoreSendingThread)
                 send_thread.is_live_store_job.return_value = True
                 send_thread.get_saved_offset.return_value = 0
+                # Production resolves sharding via the sending thread; this
+                # worker is single-PCP so every block belongs to this rank.
+                send_thread.block_write_sharding.return_value = (0, 1)
                 send_thread.lookup.return_value = [False, True]
                 worker.kv_send_thread = send_thread
                 req = ReqMeta(
@@ -5251,6 +5044,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         send_thread.is_live_store_job.return_value = True
         send_thread.get_saved_offset.return_value = 0
+        # Production resolves sharding via the sending thread; this worker is
+        # single-PCP so every block belongs to this rank.
+        send_thread.block_write_sharding.return_value = (0, 1)
         # Two sub-keys per block: block 0 exists, block 1 is missing.
         send_thread.lookup.return_value = [True, True, False, False]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
@@ -5281,6 +5077,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
         send_thread.is_live_store_job.return_value = True
         send_thread.get_saved_offset.return_value = 0
+        # Production resolves sharding via the sending thread; this worker is
+        # single-PCP so every block belongs to this rank.
+        send_thread.block_write_sharding.return_value = (0, 1)
         # One missing sub-key in each block; only block 0 is repaired.
         send_thread.lookup.return_value = [False, True, False, True]
         send_thread.get_event_token_ids.side_effect = lambda req, start, end: req.get_event_token_ids(start, end)
@@ -5363,7 +5162,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                 )
                 masks = [checkpoint]
                 worker._apply_sliding_window_masks(request, [(0, 16, ids, slice(5, 7))], masks, include_checkpoint=True)
-                expected = np.zeros(len(ids), dtype=np.bool_)
+                expected: np.ndarray = np.zeros(len(ids), dtype=np.bool_)
                 expected[selected] = True
                 np.testing.assert_array_equal(masks[0], expected)
                 self.assertEqual(checkpoint, [True, True, False, True, True, True])

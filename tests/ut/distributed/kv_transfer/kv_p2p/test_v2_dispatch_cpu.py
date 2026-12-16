@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
+from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.config import validate_mooncake_sfa_config
 from vllm_ascend.utils import vllm_version_is
@@ -110,9 +111,11 @@ def test_v2_hisparse_selection_uses_explicit_flag():
     )
 
 
-@pytest.mark.parametrize("chosen", [-1, 0, 1])
+@pytest.mark.parametrize(("chosen", "range_load"), [(-1, False), (0, False), (1, False), (0, True)])
 @pytest.mark.parametrize("num_external_tokens", [0, 16])
-def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_tokens):
+def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_external_tokens):
+    if range_load and vllm_version_is("0.35.0"):
+        pytest.skip("Range loading was introduced by vLLM #54240")
     classes = facade()
     push = object.__new__(classes["MooncakePushConnector"])
     scheduler = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True), _reqs_need_send_layerwise={})
@@ -142,9 +145,22 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_token
     block_ids = ([2, 3], [8, 9])
     empty = SimpleNamespace(get_block_ids=lambda: ([], []))
     blocks = SimpleNamespace(get_block_ids=lambda: block_ids, new_empty=lambda: empty)
-    multi = SimpleNamespace(_requests_to_connector={"p": chosen}, _connectors=[Mock(), push])
-    scope = execute("ascend_multi_connector.py", {}, owner="AscendMultiConnector", method="update_state_after_alloc")
-    scope["update_state_after_alloc"](multi, request, blocks, num_external_tokens)
+    store = Mock(requires_full_blocks_on_update_after_alloc=False)
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [store, push]
+    multi._range_load = range_load
+    multi._requests_to_connector = {}
+    if range_load:
+        multi._load_plans = {}
+        if num_external_tokens:
+            store.get_loaded_kv_cache_group_ids_for_prefix.return_value = (0,)
+            multi._load_plans["p"] = multi._single_load_plan(request, chosen, 16, 32, (False, False))
+    else:
+        multi._requests_to_connector["p"] = chosen
+    scheduler.update_state_after_alloc = Mock(wraps=scheduler.update_state_after_alloc)
+    multi.update_state_after_alloc(request, blocks, num_external_tokens)
+    store.update_state_after_alloc.assert_called_once_with(request, blocks, num_external_tokens if chosen == 0 else 0)
+    scheduler.update_state_after_alloc.assert_called_once_with(request, blocks, num_external_tokens)
     assert scheduler._reqs_need_send_layerwise["p"][1] == block_ids
     metadata = execute(
         "kv_p2p/mooncake/metadata.py",

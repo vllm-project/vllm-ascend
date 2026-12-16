@@ -672,11 +672,37 @@ def _separate_cpu_ut_groups(test_groups: list[dict]) -> tuple[list[dict], list[d
     return ut_groups, other_groups
 
 
+def _assert_output_safe(value) -> None:
+    """Reject selection values that could break the consuming shell steps.
+
+    Collected paths come from the repository tree - including files a PR
+    adds - and are consumed later inside double-quoted shell contexts, so a
+    name carrying a shell metacharacter must fail the job here rather than
+    flow into the downstream steps.
+    """
+    unsafe_chars = "\"'`$;&|\\\n\r"
+    if isinstance(value, dict):
+        for item in value.values():
+            _assert_output_safe(item)
+    elif isinstance(value, list):
+        for item in value:
+            _assert_output_safe(item)
+    elif isinstance(value, str):
+        if value.startswith("-") or any(ch in unsafe_chars for ch in value):
+            print(f"::error::Refusing unsafe value in test selection output: {value!r}")
+            raise SystemExit(1)
+
+
 def _write_output(
     test_groups: list[dict],
     matched_modules: list[str],
     ut_groups: list[dict] | None = None,
 ) -> None:
+    _assert_output_safe(test_groups)
+    _assert_output_safe(matched_modules)
+    if ut_groups is not None:
+        _assert_output_safe(ut_groups)
+
     has_tests = len(test_groups) > 0
     groups_json = json.dumps(test_groups, separators=(",", ":"))
     cache_target_ids = sorted({group["csrc_cache_target"] for group in test_groups if group.get("csrc_cache_target")})
