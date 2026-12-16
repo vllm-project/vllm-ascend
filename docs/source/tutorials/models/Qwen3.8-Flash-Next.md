@@ -16,7 +16,7 @@ Qwen3.8-Flash-Next (experimental) was first supported in `vllm-ascend:v0.26.0rc`
 
 !!! warning
 
-    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching --mamba-cache-mode align` and revalidate NPU memory capacity for the target context length and concurrency.
+    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching` and revalidate NPU memory capacity for the target context length and concurrency.
 
 ## 2 Supported Features
 
@@ -333,7 +333,7 @@ Before starting:
 - All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
 - `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Use a checkpoint with supported n-gram layers and sufficient host memory.
 - CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
-- `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
+- `--enable-prefix-caching` enables reuse of aligned GDN and PLE state checkpoints. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
 === "A2 series"
@@ -361,7 +361,6 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.93 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --async-scheduling \
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
@@ -401,7 +400,6 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.93 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --async-scheduling \
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
@@ -534,7 +532,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -586,7 +583,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -694,7 +690,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -749,7 +744,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -877,7 +871,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --gpu-memory-utilization 0.90 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -947,7 +940,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --gpu-memory-utilization 0.90 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -1508,7 +1500,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -1562,7 +1553,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -1658,7 +1648,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -1710,7 +1699,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -1787,7 +1775,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -1827,7 +1814,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -2078,7 +2064,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -2139,7 +2124,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -2277,7 +2261,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enforce-eager \
@@ -2337,7 +2320,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -2475,7 +2457,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \
@@ -2515,7 +2496,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \

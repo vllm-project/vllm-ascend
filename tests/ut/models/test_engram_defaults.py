@@ -83,6 +83,112 @@ def test_remote_engram_rejects_conflicting_hixl_options():
         SharedEngramConfig(backend="a2", endpoints=["host:29500"], listen_port=26666, local_comm_res="ub.json")
 
 
+@pytest.mark.parametrize(
+    ("device", "cpu", "shared", "dtypes", "pool", "sleep", "tp", "pcp", "dp", "same_node", "wheel_ok", "expected"),
+    [
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, True),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, False, False),
+        (AscendDeviceType.A2, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, False, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, False, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("bf16", "bf16"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), True, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, True, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 2, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 2, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 1, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, False, True, False),
+    ],
+)
+def test_deep_ep_engram_host_offload_auto_selection(
+    monkeypatch, device, cpu, shared, dtypes, pool, sleep, tp, pcp, dp, same_node, wheel_ok, expected
+):
+    import torch
+
+    from vllm_ascend.models.deepseek_v41.engram import edp_buffer
+
+    dtype_map = {"fp8": torch.float8_e4m3fn, "bf16": torch.bfloat16}
+    group = SimpleNamespace(world_size=dp, device_group=object(), cpu_group=object()) if dp > 1 else None
+    monkeypatch.setattr(edp_buffer, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(edp_buffer, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(edp_buffer, "in_the_same_node_as", lambda _group: [same_node] * max(dp, 1))
+    monkeypatch.setattr(edp_buffer, "deep_ep_host_storage_supported", lambda: wheel_ok)
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=sleep),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, prefill_context_parallel_size=pcp, data_parallel_size=dp
+        ),
+    )
+    assert (
+        edp_buffer.should_use_deep_ep_host_offload(
+            vc,
+            cpu_offload=cpu,
+            dp_shared_memory=shared,
+            storage_dtypes=tuple(dtype_map[d] for d in dtypes),
+            has_shared_pool=pool,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("missing", False),
+        ("flag_true", True),
+        ("flag_false", False),
+        ("hbm_only", False),
+        ("legacy_no_kwarg", False),
+        ("probe_supported", True),
+    ],
+)
+def test_deep_ep_host_storage_probe(monkeypatch, mode, expected):
+    import sys
+
+    from vllm_ascend.models.deepseek_v41.engram.edp_buffer import deep_ep_host_storage_supported
+
+    if mode == "missing":
+        monkeypatch.setitem(sys.modules, "deep_ep", None)
+    else:
+        buffer_cls: type
+        if mode in ("flag_true", "flag_false"):
+
+            class FlaggedBuffer:
+                SUPPORTS_CPU_RDMA_STORAGE = mode == "flag_true"
+
+            buffer_cls = FlaggedBuffer
+        elif mode == "legacy_no_kwarg":
+
+            class LegacyBuffer:
+                def __init__(self, group, num_gpu_bytes, num_rdma_storage_bytes, num_allocated_qps, qp_depth):
+                    pass
+
+            buffer_cls = LegacyBuffer
+        else:
+
+            class ProbeBuffer:
+                def __init__(
+                    self,
+                    group,
+                    num_gpu_bytes,
+                    num_rdma_storage_bytes,
+                    use_cpu_rdma_storage,
+                    num_allocated_qps,
+                    qp_depth,
+                ):
+                    if mode == "hbm_only" and use_cpu_rdma_storage:
+                        raise NotImplementedError
+                    assert num_gpu_bytes > 0
+
+            buffer_cls = ProbeBuffer
+
+        monkeypatch.setitem(
+            sys.modules, "deep_ep", SimpleNamespace(EngramBuffer=buffer_cls, get_physical_domain_size=lambda _: (1, 8))
+        )
+
+    assert deep_ep_host_storage_supported() is expected
+
+
 def test_shared_reader_rejects_immediate_shutdown(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.ascend_config.get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)

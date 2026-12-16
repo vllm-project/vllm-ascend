@@ -87,11 +87,14 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache as VllmDeepseekV4SWACache
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA
+from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -99,6 +102,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoA
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
@@ -109,7 +113,6 @@ from vllm_ascend.utils import (
     extract_dsv4_layer_index,
     get_dsv4_compress_ratio,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
@@ -119,9 +122,6 @@ from vllm_ascend.worker.v2.pp_transport import (
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 sequence_parallel_chunk = sp_shard
 
@@ -142,11 +142,9 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
 
         self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            spec = self.get_kv_cache_spec(vllm_config)
-            return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # FP8 SWA cache row: quantMode=1 layout = 608 B/token (rope 128 +
@@ -498,6 +496,8 @@ class DeepseekV4Attention(nn.Module):
         reduce_results: bool = True,
     ) -> None:
         super().__init__()
+        if vllm_config.lora_config is not None:
+            AscendDeepseekV4GroupedWoAWithLoRA.validate_parallel_config(vllm_config.parallel_config)
         layer_idx = int(prefix.split(sep=".")[-2])
         self.layer_idx = layer_idx
         config_layer_idx = extract_dsv4_layer_index(config, prefix)
@@ -546,7 +546,7 @@ class DeepseekV4Attention(nn.Module):
             return_bias=False,
         )
         self.kv_norm = RMSNorm(self.head_dim, self.norm_eps)
-        self.wo_a = ColumnParallelLinear(
+        self.wo_a = AscendDeepseekV4GroupedWoA(
             self.n_heads * self.head_dim // self.n_groups,
             self.n_groups * config.o_lora_rank,
             bias=False,
@@ -678,6 +678,7 @@ class DeepseekV4Attention(nn.Module):
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
             prefix=f"{prefix}",
+            output_projection_owner=self,
         )
 
     def forward(
@@ -917,10 +918,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if (
             get_pp_group().is_last_rank
             and spec_config is not None
-            and (
-                speculator_uses_target_hidden_states(spec_config)
-                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
-            )
+            and speculator_uses_target_hidden_states(spec_config)
         ):
             # Bind the buffer before compilation: lazy allocation in forward
             # can leave FULL graph replay writing a different tensor from the
@@ -1124,6 +1122,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         # Set MoE hyperparameters
         self.num_moe_layers = self.config.num_hidden_layers
         self.set_moe_parameters()
+        if vllm_config.lora_config is not None:
+            register_lora_wrappers(AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA)
 
     def set_moe_parameters(self):
         self.expert_weights = []
