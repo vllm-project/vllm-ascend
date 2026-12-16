@@ -170,8 +170,8 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
                 )
 
             if pad_size > 0:
-                hidden_states = _pad_tokens_with_cat(hidden_states, self.num_tokens + pad_size)
-                router_logits = _pad_tokens_with_cat(router_logits, self.num_tokens + pad_size)
+                hidden_states = _pad_tokens_with_cat(hidden_states, self.num_tokens + pad_size, tp_size=self.tp_size)
+                router_logits = _pad_tokens_with_cat(router_logits, self.num_tokens + pad_size, tp_size=self.tp_size)
                 padded_hidden_states_shape = hidden_states.shape
 
             if self.tp_size > 1:
@@ -195,12 +195,13 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
     ):
         if not self.replace_allreduce:
             pad_size = self.tp_size - self.num_tokens
-            if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
-
-            if self.tp_size > 1:
-                input_ids = torch.tensor_split(input_ids, self.tp_size, dim=0)
-                input_ids = input_ids[self.tp_rank]
+            if pad_size > 0 and self.tp_size > 1:
+                input_ids = _pad_and_split_tokens(input_ids, self.num_tokens + pad_size, self.tp_size, self.tp_rank)
+            else:
+                if pad_size > 0:
+                    input_ids = _pad_tokens_with_cat(input_ids, self.num_tokens + pad_size, tp_size=self.tp_size)
+                if self.tp_size > 1:
+                    input_ids = torch.tensor_split(input_ids, self.tp_size, dim=0)[self.tp_rank]
         return input_ids
 
     def finalize(
@@ -365,8 +366,8 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
                 router_logits = _pad_and_split_tokens(router_logits, target_pad_length, self.tp_size, self.tp_rank)
             else:
                 if pad_size > 0:
-                    hidden_states = _pad_tokens_with_cat(hidden_states, target_pad_length)
-                    router_logits = _pad_tokens_with_cat(router_logits, target_pad_length)
+                    hidden_states = _pad_tokens_with_cat(hidden_states, target_pad_length, tp_size=self.tp_size)
+                    router_logits = _pad_tokens_with_cat(router_logits, target_pad_length, tp_size=self.tp_size)
                     padded_hidden_states_shape = hidden_states.shape
 
                 if self.tp_size > 1:
@@ -406,18 +407,19 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
             # already shard them. Align to the local hidden states first.
             if input_ids.numel() != self.num_tokens:
                 input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
-            pad_size = _EXTRA_CTX.padded_num_tokens // self.tp_size - self.num_tokens
-            if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+            target_local_len = _EXTRA_CTX.padded_num_tokens // self.tp_size
+            if target_local_len > input_ids.shape[0]:
+                input_ids = _pad_tokens_with_cat(input_ids, target_local_len, tp_size=self.tp_size)
         else:
             target_pad_length = _EXTRA_CTX.padded_num_tokens
             pad_size = target_pad_length - self.num_tokens
-            if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
-
-            if self.tp_size > 1:
-                input_ids = torch.tensor_split(input_ids, self.tp_size, dim=0)
-                input_ids = input_ids[self.tp_rank]
+            if pad_size > 0 and self.tp_size > 1:
+                input_ids = _pad_and_split_tokens(input_ids, target_pad_length, self.tp_size, self.tp_rank)
+            else:
+                if pad_size > 0:
+                    input_ids = _pad_tokens_with_cat(input_ids, target_pad_length, tp_size=self.tp_size)
+                if self.tp_size > 1:
+                    input_ids = torch.tensor_split(input_ids, self.tp_size, dim=0)[self.tp_rank]
         return input_ids
 
 
@@ -646,7 +648,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
             pad_size = max_tokens_across_dp - self.num_tokens
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                input_ids = _pad_tokens_with_cat(input_ids, max_tokens_across_dp)
 
             group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
             input_ids = group.all_gather(input_ids, 0)
@@ -655,7 +657,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
             pad_size = max_tokens_across_pcp - self.num_tokens_pcp
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                input_ids = _pad_tokens_with_cat(input_ids, max_tokens_across_pcp)
 
             input_ids = get_pcp_group().all_gather(input_ids, 0)
 

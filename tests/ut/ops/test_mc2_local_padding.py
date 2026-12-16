@@ -65,3 +65,22 @@ def test_fully_valid_shard_does_not_launch_padding(monkeypatch):
     result = moe_utils._pad_and_split_tokens(x, 4, 4, 0)
     assert result.data_ptr() == x.data_ptr()
     assert torch.equal(result, x)
+
+
+@pytest.mark.parametrize("tp_size,num_tokens,padded_len", [(2, 1, 8), (4, 3, 4), (4, 3, 16)])
+def test_1d_int64_padding_uses_cat_instead_of_f_pad(monkeypatch, tp_size, num_tokens, padded_len):
+    def forbid_f_pad(*args, **kwargs):
+        raise AssertionError("1D int64 padding must avoid nn.functional.pad (AI_CPU PadV3 fallback)")
+
+    monkeypatch.setattr(moe_utils.nn.functional, "pad", forbid_f_pad)
+    x = torch.arange(1, num_tokens + 1, dtype=torch.int64)
+    expected = torch.cat([x, torch.zeros(padded_len - num_tokens, dtype=torch.int64)], dim=0)
+
+    padded = moe_utils._pad_tokens_with_cat(x, padded_len, tp_size=tp_size)
+    assert padded.dtype == torch.int64
+    assert torch.equal(padded, expected)
+
+    for rank, expected_shard in enumerate(torch.tensor_split(expected, tp_size, dim=0)):
+        actual_shard = moe_utils._pad_and_split_tokens(x, padded_len, tp_size, rank)
+        assert actual_shard.dtype == torch.int64
+        assert torch.equal(actual_shard, expected_shard)
