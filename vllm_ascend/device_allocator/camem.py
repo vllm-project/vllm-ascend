@@ -391,9 +391,7 @@ class CaMemAllocator(CuMemAllocator):
                     setattr(module, name, original)
                 self._empty_cache_originals = {}
             if index != len(active):
-                raise RuntimeError(
-                    "CaMemAllocator.use_memory_pool() contexts must exit in reverse order of entry."
-                )
+                raise RuntimeError("CaMemAllocator.use_memory_pool() contexts must exit in reverse order of entry.")
 
     @staticmethod
     def _empty_cache_targets():

@@ -612,9 +612,7 @@ class TestCaMem(PytestBase):
         allocator._trim = lambda pool: trimmed.append(pool)
         try:
             with (
-                patch(
-                    "vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx
-                ),
+                patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx),
                 allocator.use_memory_pool(tag="weights"),
                 allocator.use_memory_pool(tag="runtime"),
                 allocator.use_memory_pool(tag="weights"),
