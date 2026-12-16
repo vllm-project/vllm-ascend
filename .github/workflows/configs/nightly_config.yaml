@@ -167,9 +167,6 @@ a3:
         size: 2
   single_node:
     test_config:
-      - name: dsv4-dspark-mrv2-four-card
-        os: linux-aarch64-a3-800i-4
-        tests: tests/e2e/nightly/single_node/model_runner_v2/test_deepseek_v4_dspark.py
       - name: dsv41-memcache-colocation-64k
         os: linux-aarch64-a3-800t-16
         tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py::test_dsv41_flash_memcache_colocation

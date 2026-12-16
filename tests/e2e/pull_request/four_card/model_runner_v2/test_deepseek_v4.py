@@ -106,16 +106,32 @@ def test_deepseek_v4_mtp_full_decode_only():
 
 
 @pytest.mark.parametrize("model", DSPARK_MAIN_MODEL)
+@pytest.mark.parametrize("max_tokens", [1024])
+@pytest.mark.parametrize("enforce_eager", [False])
+@pytest.mark.parametrize(
+    ("compilation_config", "enable_adaptive_verification"),
+    [
+        pytest.param(
+            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12]},
+            False,
+            id="full_decode_only",
+        ),
+        pytest.param({}, False, id="default_full_and_piecewise"),
+        pytest.param(
+            {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12]},
+            True,
+            id="full_decode_only-adaptive",
+        ),
+    ],
+)
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_dspark_spec_decoding(model: str) -> None:
-    run_dspark_spec_decoding(
-        model,
-        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12]},
-        enable_adaptive_verification=False,
-    )
-
-
-def run_dspark_spec_decoding(model: str, compilation_config: dict, enable_adaptive_verification: bool) -> None:
+def test_dspark_spec_decoding(
+    model: str,
+    max_tokens: int,
+    enforce_eager: bool,
+    enable_adaptive_verification: bool,
+    compilation_config: dict,
+) -> None:
     prompts = [
         "Hello, my name is",
         "The president of the United States is",
@@ -124,14 +140,14 @@ def run_dspark_spec_decoding(model: str, compilation_config: dict, enable_adapti
     ]
 
     num_speculative_tokens = 5
-    sampling_params = SamplingParams(max_tokens=1024, temperature=0.0)
+    sampling_params = SamplingParams(max_tokens=max_tokens, temperature=0.0)
     with VllmRunner(
         model,
         max_model_len=4096,
         max_num_seqs=len(prompts),
         tensor_parallel_size=4,
         enable_expert_parallel=True,
-        enforce_eager=False,
+        enforce_eager=enforce_eager,
         disable_log_stats=False,
         async_scheduling=True,
         attention_config={"indexer_kv_dtype": "int8"},
