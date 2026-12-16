@@ -364,11 +364,11 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 The A3 scripts use `MooncakeConnectorV2` on both sides. In `--kv-transfer-config`,
 set `kv_role` to `kv_producer` on P and `kv_consumer` on D. V2 discovers the peer
-topology automatically, so omit the `prefill` and `decode` entries.
+topology automatically. The model scripts retain the optional `prefill` and `decode` entries.
 
 Starting at `kv_port`, reserve one port per worker and one control port per
-DP rank. For Prefill (PP2, PCP8, TP2), reserve `36000–36032` across P0 and
-P1. For Decode (DP16, TP2), reserve `36100–36147` across D0 and D1.
+DP rank. For Prefill (PP2, PCP8, TP2), reserve `30000–30032` across P0 and
+P1. For Decode (DP16, TP2), reserve `30100–30147` across D0 and D1.
 Keep port `12321` free on P0 for the Prefill master and on D0 for DP RPC.
 
 #### Choosing kv_port
@@ -501,7 +501,7 @@ For example, set QoS on D for the A3 Pull deployment.
 {
   "kv_connector": "MooncakeConnectorV2",
   "kv_role": "kv_consumer",
-  "kv_port": 36100,
+  "kv_port": 30100,
   "kv_connector_extra_config": {"qos_priority": 1}
 }
 ```
@@ -532,7 +532,7 @@ Only D0 and D1 use the external DP launcher. On each Decode node, put
 [launch_online_dp.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
 and [run_dp_template.sh](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/run_dp_template.sh)
 in the same directory. Replace the generic template with the [Decode script](#a3-decode)
-before starting the launcher. P0 and P1 run `run_p.sh` directly.
+before starting the launcher. P0 and P1 run `run_p_node0.sh` and `run_p_node1.sh`, respectively.
 
 The launcher starts one Bash process per local DP rank. It passes nine
 positional arguments to `./run_dp_template.sh` by default. Use `--template PATH` to select
@@ -548,7 +548,7 @@ a different script.
 | `--dp-rpc-port` | `$6` | `12321` on both nodes |
 | `--tp-size` | `$7` | `2` devices per rank |
 | `--pcp-size` | `$8` | `1` |
-| `--pp-size` | `$9` | `1` (default) |
+| `--pp-size` | `$9` | `1` (default, unused by this template) |
 | `--dp-size-local` | Number of template invocations | `8` on each node |
 
 The launcher checks parallel sizes, the local rank range and the template path.
@@ -581,104 +581,108 @@ Check that devices and ports are available and that the two nodes cover all
 
 Use the same `DeepSeek-V4-Pro-0813-w4a8` checkpoint on all four nodes.
 It includes the DSpark draft weights. Both scripts use Model Runner V2 and
-five DSpark speculative tokens. Set `MODEL_PATH` and `nic_name` for each node.
+five DSpark speculative tokens. Replace the model path, IP addresses, and network interface names below with your environment's values.
 
 - **Non-layerwise (Pull, default)**. Use the scripts below as written. D reads KV after P finishes prefill.
-- **Layerwise (Push, experimental)**. For long prompts, Push can overlap KV transfer with prefill. On supported configurations, add `"kv_connector_extra_config": {"use_layerwise": true}` to `--kv-transfer-config` on both sides and use the Layerwise [proxy](#7-example-proxy-for-deployment).
+- **Layerwise (Push, experimental)**. For long prompts, Push can overlap KV transfer with prefill. On supported configurations, set `"use_layerwise": true` in the existing `kv_connector_extra_config` on both sides and use the Layerwise [proxy](#7-example-proxy-for-deployment).
 
 #### 6.1.1 Prefill on P0 and P1
 
-Save the following as `run_p.sh` on both nodes. Set `node0_ip` and `node1_ip`
-identically on both. Each PP stage uses 16 devices (PCP8, TP2). Only P0 serves HTTP.
+1. `run_p_node0.sh` on the master node:
 
-```shell
-#!/usr/bin/env bash
-set -euo pipefail
-nic_name="eth0"
-MODEL_PATH="/root/.cache/DeepSeek-V4-Pro-0813-w4a8"
-node0_ip="192.0.0.1"
-node1_ip="192.0.0.2"
-extra_args=()
-case "${1:-}" in
-    0) local_ip="$node0_ip" ;;
-    1) local_ip="$node1_ip"; extra_args=(--headless) ;;
-    *) echo "Usage: bash run_p.sh 0|1" >&2; exit 1 ;;
-esac
+    ```bash
+    #!/usr/bin/env bash
+    # nic_name is the network interface that owns local_ip on the current node.
+    nic_name="xxx"
+    local_ip="xxx"
 
-export HCCL_IF_IP="$local_ip"
-export GLOO_SOCKET_IFNAME="$nic_name"
-export TP_SOCKET_IFNAME="$nic_name"
-export HCCL_SOCKET_IFNAME="$nic_name"
-export VLLM_USE_V2_MODEL_RUNNER=1
-export HCCL_OP_EXPANSION_MODE="AIV"
-export HCCL_BUFFSIZE=1024
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_EXEC_TIMEOUT=3600
-export VLLM_RPC_TIMEOUT=3600000
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export VLLM_PP_LAYER_PARTITION="32,29"
+    # node0_ip must be the local_ip of the master node of this instance.
+    node0_ip="xxxx"
 
-exec vllm serve "$MODEL_PATH" \
-    --tensor-parallel-size 2 \
-    --prefill-context-parallel-size 8 \
-    --host 0.0.0.0 \
-    --port 8000 \
-    --nnodes 2 \
-    --node-rank "$1" "${extra_args[@]}" \
-    --master-addr "$node0_ip" \
-    --master-port 12321 \
-    --data-parallel-size 1 \
-    --pipeline-parallel-size 2 \
-    --decode-context-parallel-size 1 \
-    --served-model-name dsv4 \
-    --enable-expert-parallel \
-    --max-model-len 150000 \
-    --max-num-batched-tokens 4096 \
-    --max-num-seqs 16 \
-    --block-size 32 \
-    --gpu-memory-utilization 0.92 \
-    --enable-chunked-prefill \
-    --no-disable-hybrid-kv-cache-manager \
-    --enable-prefix-caching \
-    --enforce-eager \
-    --quantization ascend \
-    --tokenizer-mode deepseek_v4 \
-    --attention_config.indexer_kv_dtype int8 \
-    --tool-call-parser deepseek_v4 \
-    --enable-auto-tool-choice \
-    --reasoning-parser deepseek_v4 \
-    --trust-remote-code \
-    --seed 1024 \
-    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-    --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
-    --additional-config '{
-      "enable_cpu_binding": true,
-      "enable_flashcomm1": true,
-      "enable_fused_mc2": 1
-    }' \
-    --kv-transfer-config \
-    '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": 36000}'
-```
+    export HCCL_IF_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name"
+    export TP_SOCKET_IFNAME="$nic_name"
+    export HCCL_SOCKET_IFNAME="$nic_name"
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export HCCL_BUFFSIZE=1024
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_EXEC_TIMEOUT=3600
+    export VLLM_RPC_TIMEOUT=3600000
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export VLLM_PP_LAYER_PARTITION="32,29"
+
+    vllm serve /path/to/DeepSeek-V4-Pro-0813-w4a8 \
+        --tensor-parallel-size 2 \
+        --prefill-context-parallel-size 8 \
+        --host 0.0.0.0 \
+        --port $1 \
+        --nnodes 2 \
+        --node-rank 0 \
+        --master-addr $node0_ip \
+        --master-port 12321 \
+        --data-parallel-size 1 \
+        --pipeline-parallel-size 2 \
+        --decode-context-parallel-size 1 \
+        --served-model-name dsv4 \
+        --enable-expert-parallel \
+        --max-model-len 150000 \
+        --max-num-batched-tokens 4096 \
+        --max-num-seqs 16 \
+        --block-size 32 \
+        --gpu-memory-utilization 0.92 \
+        --enable-chunked-prefill \
+        --no-disable-hybrid-kv-cache-manager \
+        --enable-prefix-caching \
+        --enforce-eager \
+        --quantization ascend \
+        --tokenizer-mode deepseek_v4 \
+        --attention_config.indexer_kv_dtype int8 \
+        --tool-call-parser deepseek_v4 \
+        --enable-auto-tool-choice \
+        --reasoning-parser deepseek_v4 \
+        --trust-remote-code \
+        --seed 1024 \
+        --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+        --additional-config '{"enable_cpu_binding":true,"enable_flashcomm1":true,"enable_fused_mc2":1}' \
+        --kv-transfer-config \
+        '{
+          "kv_connector": "MooncakeConnectorV2",
+          "kv_role": "kv_producer",
+          "kv_port": 30000,
+          "kv_connector_extra_config": {
+            "prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 2, "pcp_size": 8},
+            "decode": {"dp_size": 16, "tp_size": 2, "pp_size": 1, "pcp_size": 1}
+          }
+        }'
+    ```
+
+2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
 
 #### 6.1.2 Decode on D0 and D1 {: #a3-decode}
 
-Save this as `run_dp_template.sh` beside the [launcher](#54-launcher-options)
-on both Decode nodes. The launcher assigns each TP2 rank a pair of devices
-and a separate HTTP port. `LOCAL_IP` is set in the launch commands below.
+Prepare `run_dp_template.sh` on both Decode nodes, in the same directory as [launch_online_dp.py](#54-launcher-options).
+
+Set `local_ip` and `nic_name` separately on each node. The launcher supplies the visible devices, service port, and parallel parameters.
 
 ```shell
-#!/usr/bin/env bash
-set -euo pipefail
-nic_name="eth0"
-MODEL_PATH="/root/.cache/DeepSeek-V4-Pro-0813-w4a8"
-local_ip="${LOCAL_IP:?Set LOCAL_IP to the local service IP}"
+local_ip="xx.xx.xx.x"
+nic_name="xxxx" # NIC that owns local_ip
 
 export HCCL_IF_IP="$local_ip"
 export GLOO_SOCKET_IFNAME="$nic_name"
 export TP_SOCKET_IFNAME="$nic_name"
 export HCCL_SOCKET_IFNAME="$nic_name"
 export ASCEND_RT_VISIBLE_DEVICES="$1"
+export SERVICE_PORT="$2"
+export DP_SIZE="$3"
+export DP_RANK="$4"
+export DP_MASTER_IP="$5"
+export DP_RPC_PORT="$6"
+export TP_SIZE="$7"
+export PCP_SIZE="$8"
 export VLLM_USE_V2_MODEL_RUNNER=1
 export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_BUFFSIZE=1800
@@ -688,16 +692,15 @@ export VLLM_RPC_TIMEOUT=3600000
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-exec vllm serve "$MODEL_PATH" \
+vllm serve /path/to/DeepSeek-V4-Pro-0813-w4a8 \
     --host 0.0.0.0 \
-    --port "$2" \
-    --data-parallel-address "$5" \
-    --data-parallel-rpc-port "$6" \
-    --data-parallel-size "$3" \
-    --data-parallel-rank "$4" \
-    --tensor-parallel-size "$7" \
-    --prefill-context-parallel-size "$8" \
-    --pipeline-parallel-size "$9" \
+    --port "$SERVICE_PORT" \
+    --data-parallel-address "$DP_MASTER_IP" \
+    --data-parallel-rpc-port "$DP_RPC_PORT" \
+    --data-parallel-size "$DP_SIZE" \
+    --data-parallel-rank "$DP_RANK" \
+    --tensor-parallel-size "$TP_SIZE" \
+    --prefill-context-parallel-size "$PCP_SIZE" \
     --decode-context-parallel-size 1 \
     --served-model-name dsv4 \
     --enable-expert-parallel \
@@ -721,44 +724,46 @@ exec vllm serve "$MODEL_PATH" \
     --seed 1024 \
     --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
     --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
-    --additional-config '{
-      "enable_cpu_binding": true,
-      "ascend_compilation_config": {
-        "enable_npugraph_ex": true,
-        "enable_static_kernel": false
-      },
-      "multistream_overlap_shared_expert": true,
-      "scheduler_config": {
-        "recompute_scheduler_enable": true
-      }
-    }' \
+    --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
     --kv-transfer-config \
-    '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": 36100}'
+    '{
+      "kv_connector": "MooncakeConnectorV2",
+      "kv_role": "kv_consumer",
+      "kv_port": 30100,
+      "kv_connector_extra_config": {
+        "prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 2, "pcp_size": 8},
+        "decode": {"dp_size": 16, "tp_size": 2, "pp_size": 1, "pcp_size": 1}
+      }
+    }'
 ```
 
 #### 6.1.3 Start the service {: #start-the-service}
 
-Run each command in a separate terminal on the indicated node. Start P0
-before P1. Start both Decode nodes from the directory containing the launcher
-and template. Keep the master processes running while the other nodes join.
+Start the service in separate terminals on the corresponding machines. Start the Prefill master node before its worker node. Replace `xx.xx.xx.3` with D0's service IP in both Decode commands.
 
-```bash
-# P0
-bash run_p.sh 0
+1. Prefill master node
 
-# P1
-bash run_p.sh 1
+    ```shell
+    bash run_p_node0.sh 8000
+    ```
 
-# D0
-LOCAL_IP=192.0.0.3 python3 launch_online_dp.py \
-    --dp-size 16 --tp-size 2 --pcp-size 1 --dp-size-local 8 \
-    --dp-rank-start 0 --dp-address 192.0.0.3 --dp-rpc-port 12321 --vllm-start-port 8000
+2. Prefill worker node: headless
 
-# D1
-LOCAL_IP=192.0.0.4 python3 launch_online_dp.py \
-    --dp-size 16 --tp-size 2 --pcp-size 1 --dp-size-local 8 \
-    --dp-rank-start 8 --dp-address 192.0.0.3 --dp-rpc-port 12321 --vllm-start-port 8000
-```
+    ```shell
+    bash run_p_node1.sh 8000
+    ```
+
+3. Decode node 0
+
+    ```shell
+    python launch_online_dp.py --dp-size 16 --tp-size 2 --pcp-size 1 --dp-size-local 8 --dp-rank-start 0 --dp-address xx.xx.xx.3 --dp-rpc-port 12321 --vllm-start-port 8000
+    ```
+
+4. Decode node 1
+
+    ```shell
+    python launch_online_dp.py --dp-size 16 --tp-size 2 --pcp-size 1 --dp-size-local 8 --dp-rank-start 8 --dp-address xx.xx.xx.3 --dp-rpc-port 12321 --vllm-start-port 8000
+    ```
 
 Wait for `GET /v1/models` to return `dsv4` on P0 port `8000` and on ports
 `8000–8007` of both D0 and D1. Then [start the proxy](#7-example-proxy-for-deployment).
