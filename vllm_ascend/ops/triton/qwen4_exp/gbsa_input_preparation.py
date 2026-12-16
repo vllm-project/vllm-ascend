@@ -112,7 +112,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     if not REQUEST_LAYOUT:
         tl.store(cu_query + row, row.to(tl.int64))
         if row == 0:
-            tl.store(cu_query + rows, rows)
+            tl.store(cu_query + rows, rows.to(tl.int64))
         page_columns = tl.arange(0, TABLE_BLOCK)
         stored_page = tl.load(
             table + request * table_row_stride + page_columns * table_column_stride,
