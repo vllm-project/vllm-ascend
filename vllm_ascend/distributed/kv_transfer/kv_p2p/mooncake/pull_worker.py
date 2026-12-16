@@ -771,6 +771,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 local_dcp_size > 1
                 and remote_dcp_size > 1
                 and not is_replicated_sfa_indexer
+                and remote_interleave > 0
                 and local_interleave >= remote_interleave
                 and local_interleave % remote_interleave == 0
             ):
