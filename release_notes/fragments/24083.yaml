@@ -1,0 +1,6 @@
+pr: 24083
+entries:
+  - category: performance
+    text: >-
+      Reduced host-side transfer setup work during layerwise MemCache offload by reusing
+      compatible cache-block transfer metadata across layers.
