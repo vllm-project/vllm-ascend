@@ -149,19 +149,19 @@ def prepare_qsa_union_batches(
                 if entry is None or entry[0] != end - start:
                     break
                 host_lengths.append(entry[1])
+        use_host_lengths = len(host_lengths) == len(request_indices)
         seq_lens_cpu = (
             torch.tensor(host_lengths, dtype=torch.int32, device="cpu")
-            if len(host_lengths) == len(request_indices)
+            if use_host_lengths
             else selected_lengths.to(device="cpu", dtype=torch.int32)
         )
-        widths = cu_q_cpu.diff()
         if len(request_indices) == 1:
             max_query_length = batch.query_end - batch.query_start
             fixed_q_length = max_query_length
-            fixed_kv_length = int(seq_lens_cpu[0])
+            fixed_kv_length = host_lengths[0] if use_host_lengths else int(seq_lens_cpu[0])
         else:
-            q_lengths = widths.tolist()
-            kv_lengths = seq_lens_cpu.tolist()
+            q_lengths = cu_q_cpu.diff().tolist()
+            kv_lengths = host_lengths if use_host_lengths else seq_lens_cpu.tolist()
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None

@@ -206,13 +206,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         lengths = []
         drafts = batch.num_draft_tokens_per_req
         for i in range(batch.num_reqs):
+            # Prompt-only rows have no speculative tokens to roll back.
+            if not batch.is_prefilling_np[i] or (drafts is not None and drafts[i] != 0):
+                lengths.append(None)
+                continue
             q_len = int(batch.num_scheduled_tokens[i])
             kv_len = int(batch.num_computed_prefill_tokens_np[i]) + q_len
-            # Prompt-only rows have no speculative tokens to roll back.
-            if batch.is_prefilling_np[i] and (drafts is None or drafts[i] == 0) and kv_len <= batch.prefill_len_np[i]:
-                lengths.append((q_len, kv_len))
-            else:
-                lengths.append(None)
+            lengths.append((q_len, kv_len) if kv_len <= batch.prefill_len_np[i] else None)
         return tuple(lengths)
 
     def _uses_global_mamba_pcp(self) -> bool:
