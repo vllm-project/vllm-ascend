@@ -459,8 +459,12 @@ class EchoGroup:
                 recent_floor=floor,
                 capacity=plan.capacity,
             )
-            starts = torch.cat((query_ends.new_zeros(1), query_ends[:-1])).long()
-            lengths = query_ends - starts
+            if self.direct is None:
+                starts = torch.cat((query_ends.new_zeros(1), query_ends[:-1])).long()
+                lengths = query_ends - starts
+            else:
+                starts = None
+                lengths = None
             permutation = None
             packed_row = None
             valid = None
@@ -536,13 +540,15 @@ class EchoDecode:
         self.side = torch.npu.Stream(device=device) if self.prefetch_mode != "serial" else None
 
         host_blocks = manager.k_caches_cpu[0].size(0)
+        # Synchronous owner-layer load runs alone on the main stream; use all 64 AIVs.
+        self.owner_load_aivs: int = int(getattr(cfg, "owner_load_aivs", 64))
         self.load = PagedPlanLoad(
             block_size=manager.block_size,
             host_blocks=host_blocks,
             k_bytes=manager.token_size_bytes_k,
             v_bytes=manager.token_size_bytes_v,
-            blocks=self.prolog_aivs,
-            need_slice=self.split_prefetch_enabled and 0 < self.split_pct < 100,
+            blocks=self.owner_load_aivs,
+            need_slice=self.split_prefetch_enabled and 0 < self.split_pct <= 100,
         )
         self._validate_cache_layout(manager, host_blocks)
 
@@ -755,12 +761,22 @@ class EchoDecode:
             or self.pending is None
             or self.partial_prefetched is not None
             or self.prefetched is not None
-            or not (0 < self.split_pct < 100)
+            or not (0 < self.split_pct <= 100)
         ):
             return False
         following, group, pages = self.pending
         if self.successor.get(pred_layer) != following:
             return False
+        if self.split_pct >= 100:
+            start_ev, done_ev = self.events[following]
+            start_ev.record(torch.npu.current_stream(self.device))
+            with torch.npu.stream(self.side):
+                self.side.wait_event(start_ev)
+                self.copy_slice(following, group, pages, EchoLoadSource.HISTORY, 0, 100, self.oproj_aivs)
+                done_ev.record(self.side)
+            self.prefetched = following
+            self.stage1_enqueued += 1
+            return True
         start_ev, done_ev = self.oproj_events[following]
         start_ev.record(torch.npu.current_stream(self.device))
         with torch.npu.stream(self.side):

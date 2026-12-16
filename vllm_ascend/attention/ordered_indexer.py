@@ -44,12 +44,45 @@ CUTOFF_BIT = 1 << 30
 ORDERED_INDEXER_TOPK = 2048
 
 
+try:
+    from vllm.triton_utils import HAS_TRITON, tl, triton
+except Exception:
+    HAS_TRITON = False
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _tag_cutoff_kernel(indices_ptr, scores_ptr, out_ptr, K: tl.constexpr):
+        row = tl.program_id(0)
+        base = row * K
+        last_idx = tl.load(indices_ptr + base + (K - 1))
+        col = tl.arange(0, K)
+        idx = tl.load(indices_ptr + base + col)
+        sc = tl.load(scores_ptr + base + col)
+        min_sc = tl.min(sc, axis=0)
+        mask = (sc == min_sc) & (last_idx >= 0)
+        idx = tl.where(mask, idx | 0x40000000, idx)
+        tl.store(out_ptr + base + col, idx)
+
+
 def tag_cutoff(indices: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
     """Tag cutoff-tie tokens with bit 30 so Echo can restore native SFA order.
 
     Short rows are returned in identity order and their unused score slots are
     unspecified, so all tags are suppressed when the final index is padding.
     """
+    if (
+        HAS_TRITON
+        and indices.device.type != "cpu"
+        and indices.is_contiguous()
+        and scores.is_contiguous()
+        and indices.shape == scores.shape
+        and indices.shape[-1] == ORDERED_INDEXER_TOPK
+    ):
+        out = torch.empty_like(indices)
+        rows = indices.numel() // ORDERED_INDEXER_TOPK
+        _tag_cutoff_kernel[(rows,)](indices, scores, out, ORDERED_INDEXER_TOPK)
+        return out
     equal = scores == scores.amin(-1, keepdim=True)
     tagged = equal & (indices[..., -1:] >= 0)
     return torch.where(tagged, indices.bitwise_or(CUTOFF_BIT), indices)
@@ -180,11 +213,19 @@ def select_ordered_indexer(
     num_reqs = actual_seq_lengths_key.numel()
     block_table = attn_metadata.block_table[:num_reqs]
 
+    q_prefix_cache = getattr(attn_metadata, "_ordered_q_prefix_cache", None)
+    q_prefix_key = (int(actual_seq_lengths_query.data_ptr()), int(actual_seq_lengths_query.numel()))
+    if q_prefix_cache is not None and q_prefix_cache[0] == q_prefix_key:
+        cached_q_prefix = q_prefix_cache[1]
+    else:
+        cached_q_prefix = torch.cat((actual_seq_lengths_query.new_zeros(1), actual_seq_lengths_query))
+        attn_metadata._ordered_q_prefix_cache = (q_prefix_key, cached_q_prefix)
+
     if not enable_sparse_li_c8 or q_li_scale is None:
         query = q_li.view(q_li_shape_ori) if (enable_sparse_li_c8 and q_li_shape_ori is not None) else q_li
         _ensure_bf16_ordered_ops(use_bf16_s2)
         if use_bf16_s2:
-            prefix = torch.cat((actual_seq_lengths_query.new_zeros(1), actual_seq_lengths_query))
+            prefix = cached_q_prefix
             op = torch.ops.bf_ordered_s2
             state = op.metadata(prefix, actual_seq_lengths_key, query.size(1), width, max_model_len)
             return op.ordered(
@@ -214,7 +255,7 @@ def select_ordered_indexer(
         raise TypeError("Ordered QLI V2 requires FP8 E4M3 query and key")
 
     metadata_op, compute_op = _load_ordered_qli_v2_ops()
-    q_prefix = torch.cat((actual_seq_lengths_query.new_zeros(1), actual_seq_lengths_query))
+    q_prefix = cached_q_prefix
     lengths = dict(cu_seqlens_q=q_prefix, seqused_k=actual_seq_lengths_key)
     layout = dict(layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=1, max_seqlen_q=width)
     state = metadata_op(

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sliced paged KV loader for two-stage cross-layer prefetch (e.g. 30% in o_proj + 70% in MoE gmm2).
+// Sliced paged KV loader for two-stage cross-layer prefetch (e.g. 60% in o_proj + 40% in MlaPrologV3).
+// Batches up to 8 rows per double-buffered UB slot to keep multiple H2D reads in flight per AIV.
 #include "kernel_operator.h"
 
 namespace {
 enum Source : unsigned { AllReady, HistoryOnly, TailOnly, DescriptorOnly };
+
+constexpr unsigned kPipelineBatch = 8;
+constexpr unsigned kQueueDepth = 4;
+constexpr unsigned kRowStride = 1024;
 
 struct PagedCopy {
     __gm__ uint8_t* hostK;
@@ -27,7 +32,7 @@ struct PagedCopy {
 class LoadPagedRowsSlice {
 public:
     __aicore__ inline void Run(const PagedCopy& cfg) {
-        pipe.InitBuffer(queue, 2, 1024);
+        pipe.InitBuffer(queue, kQueueDepth, kPipelineBatch * kRowStride);
         unsigned prefix = 0;
         const unsigned blocks = AscendC::GetBlockNum();
         const unsigned block = AscendC::GetBlockIdx();
@@ -66,7 +71,10 @@ public:
             }
             prefix = (prefix + length) % blocks;
         }
-        if (pending) Drain();
+        FlushCurrent();
+        while (pendingHead != pendingTail) {
+            DrainOne();
+        }
     }
 
 private:
@@ -77,41 +85,70 @@ private:
         if (physical >= cfg.hostBlocks) return;
         uint64_t src = static_cast<uint64_t>(physical) * cfg.pageSize + token % cfg.pageSize;
         uint64_t dst = static_cast<uint64_t>(req) * cfg.capacity + slot;
-        Copy(cfg.hostK + src * cfg.kBytes, cfg.hotK + dst * cfg.kBytes, cfg.kBytes);
+        EnqueueCopy(cfg.hostK + src * cfg.kBytes, cfg.hotK + dst * cfg.kBytes, cfg.kBytes);
         // Packed C8 stores latent, RoPE and scales in one row.
         if (cfg.vBytes != 0) {
-            Copy(cfg.hostV + src * cfg.vBytes, cfg.hotV + dst * cfg.vBytes, cfg.vBytes);
+            EnqueueCopy(cfg.hostV + src * cfg.vBytes, cfg.hotV + dst * cfg.vBytes, cfg.vBytes);
         }
     }
 
-    __aicore__ inline void Copy(GM_ADDR source, GM_ADDR dest, unsigned bytes) {
+    __aicore__ inline void EnqueueCopy(GM_ADDR source, GM_ADDR dest, unsigned bytes) {
+        if (!hasCur) {
+            if ((pendingTail - pendingHead) >= kQueueDepth) {
+                DrainOne();
+            }
+            curBuf = queue.AllocTensor<uint8_t>();
+            curCount = 0;
+            hasCur = true;
+        }
         AscendC::GlobalTensor<uint8_t> gm;
         gm.SetGlobalBuffer(source);
-        auto local = queue.AllocTensor<uint8_t>();
         AscendC::DataCopyExtParams params{1, bytes, 0, 0, 0};
         AscendC::DataCopyPadExtParams<uint8_t> padding{};
-        AscendC::DataCopyPad(local, gm, params, padding);
-        queue.EnQue(local);
-        if (pending) Drain();
-        destination = dest;
-        pendingBytes = bytes;
-        pending = true;
+        AscendC::DataCopyPad(curBuf[curCount * kRowStride], gm, params, padding);
+        unsigned slotIdx = pendingTail % kQueueDepth;
+        pendingDst[slotIdx][curCount] = dest;
+        pendingLen[slotIdx][curCount] = bytes;
+        curCount++;
+        if (curCount == kPipelineBatch) {
+            FlushCurrent();
+        }
     }
 
-    __aicore__ inline void Drain() {
+    __aicore__ inline void FlushCurrent() {
+        if (!hasCur || curCount == 0) return;
+        queue.EnQue(curBuf);
+        unsigned slotIdx = pendingTail % kQueueDepth;
+        pendingCounts[slotIdx] = curCount;
+        pendingTail++;
+        hasCur = false;
+        curCount = 0;
+    }
+
+    __aicore__ inline void DrainOne() {
         auto local = queue.DeQue<uint8_t>();
-        AscendC::GlobalTensor<uint8_t> gm;
-        gm.SetGlobalBuffer(destination);
-        AscendC::DataCopyExtParams params{1, pendingBytes, 0, 0, 0};
-        AscendC::DataCopyPad(gm, local, params);
+        unsigned slotIdx = pendingHead % kQueueDepth;
+        unsigned cnt = pendingCounts[slotIdx];
+        for (unsigned k = 0; k < cnt; ++k) {
+            AscendC::GlobalTensor<uint8_t> gm;
+            gm.SetGlobalBuffer(pendingDst[slotIdx][k]);
+            AscendC::DataCopyExtParams params{1, pendingLen[slotIdx][k], 0, 0, 0};
+            AscendC::DataCopyPad(gm, local[k * kRowStride], params);
+        }
         queue.FreeTensor(local);
+        pendingHead++;
     }
 
     AscendC::TPipe pipe;
-    AscendC::TQueBind<AscendC::TPosition::VECIN, AscendC::TPosition::VECOUT, 2> queue;
-    GM_ADDR destination = nullptr;
-    unsigned pendingBytes = 0;
-    bool pending = false;
+    AscendC::TQueBind<AscendC::TPosition::VECIN, AscendC::TPosition::VECOUT, kQueueDepth> queue;
+    AscendC::LocalTensor<uint8_t> curBuf;
+    bool hasCur = false;
+    unsigned curCount = 0;
+    unsigned pendingHead = 0;
+    unsigned pendingTail = 0;
+    unsigned pendingCounts[kQueueDepth];
+    GM_ADDR pendingDst[kQueueDepth][kPipelineBatch];
+    unsigned pendingLen[kQueueDepth][kPipelineBatch];
 };
 } // namespace
 
