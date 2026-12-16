@@ -627,15 +627,42 @@ prepare/fingerprint/alias its weights, register MoE boundaries or probe fused
 workspace. Resolved connector role properties also handle MultiConnector;
 any consumer role excludes the instance from fusion.
 
-The boundary `vllm::ascend_qwen_moe_eager` is registered in `splitting_ops`.
-Dynamo traces its fake output shapes; the real boundary executes outside
-capture and rechecks fusion eligibility on every call. The resulting sequence
-is **graph piece → eager norm/MoE → graph piece**. Unsupported auto-mode calls
-run the original norm/MoE inside that eager boundary. The boundary resolves its
-layer through the worker's `static_forward_context`; no process-global layer
-registry is introduced. The existing FlashInfer package can retain its
-`NOT_CAPTURABLE` declaration. Directly capturing the fused backend remains
-unsupported, and an accidental full capture fails before calling FlashInfer.
+The worker checks the installed FlashInfer registry for the A3 implementation
+`ascendc/fused_moe/qwen_add_rms_norm_moe/catlass/op_package/Ascend910C`.
+When it declares `CAPTURE_SAFE` with no graph parameter updates, the adapter pins
+that implementation and uses `vllm::ascend_qwen_moe_capture`. This opaque op is
+not a PIECEWISE splitting boundary: the fused MoE device work is captured and
+replayed inside its graph piece. The fake implementation preserves symbolic
+output shapes without tracing FlashInfer internals.
+
+Older packages, missing capability metadata and declarations requiring parameter
+updates keep `vllm::ascend_qwen_moe_eager` in `splitting_ops`: **graph piece →
+eager norm/MoE → graph piece**. They do not need a package upgrade to retain their
+existing behavior. Directly capturing this legacy boundary still fails before
+submitting FlashInfer work. Startup logs report `graph_capture_safe=True/False`
+for each prepared layer. Merely enabling PIECEWISE does not prove MoE capture.
+
+Both boundaries resolve layers through `static_forward_context`; unsupported
+`auto` calls select the original norm/MoE path before submission. For the
+capture-safe boundary, that selection happens during warmup/capture, and replay
+executes the recorded device path without rerunning Python eligibility checks.
+Weights, routing policy and the backend must remain fixed for the graph lifetime;
+restart the worker after changing them. Submitted device failures are never
+retried through the original path.
+
+The validated experimental package is
+`flashinfer_ascend_a3-0.1.0.dev0-1graph20261216-py3-none-linux_aarch64.whl`
+(SHA256 `05ebfc8dc1a19fbcf54124c2b366288cb3f2849fa85bfdadae59264b675e1dcd`).
+Its A3 declaration, frozen registry/spec and rebuilt AOT artifact must agree;
+editing only the Python declaration of an older wheel is insufficient. The
+external wheel is not bundled with vLLM Ascend.
+
+Capture sizes are deployment choices, not changed global defaults. To cover
+16k/32k prefill batches, add the existing `--compilation-config` key
+`prefill_cudagraph_capture_token_sizes: [1, 16, 128, 512, 16384, 32768]` and set
+`--max-num-batched-tokens 32768`. These sizes refer to scheduled batch tokens,
+not request length. Larger captured buckets require additional graph memory;
+the validated 40-layer deployment reported 5.22 GiB for these six sizes.
 
 The Gemma norm gamma is prepared as `1 + weight`. Before the original NZ
 conversion, W4 logical bytes are validated and fingerprinted one expert at a
@@ -679,8 +706,16 @@ original GMM results before/after aliasing and after fused execution, plus signe
 sparse weights against an independent CPU reference. The one-card model test requires the actual W4A8 checkpoint and
 checks 40 prepared layers on P and zero on D in eager and graph-enabled runs.
 D uses its original FULL_DECODE_ONLY graph setting in that test.
-The operator test uses the production FX partitioner, captures only the two
-surrounding pieces, and runs the eager MoE between replays with changed inputs. Two-card tests
-compare `auto` with `off` under TP2 with/without EP. Adding these tests does not
-establish PIECEWISE compatibility or performance gains until they pass on A3;
-collect actual layer/logit and latency evidence before production enablement.
+The operator test uses the production FX partitioner for both legacy and
+capture-safe boundaries at 1/128/16384/32768 tokens. It changes inputs across
+three replays, compares both outputs against eager execution, and verifies that
+the captured MoE does not re-enter its Python backend during replay. Two-card
+tests compare `auto` with `off` under TP2 with/without EP.
+
+A3 deployment validation of the capture path covered real-weight 16k/32k
+capture and three changed-input replays per size (output/residual maximum
+absolute difference zero), plus matching generated tokens on nine long-input
+requests. A 16k-input/1-output, concurrency-16, 64-request run completed without
+failures; a separate ten-second profile recorded graph execution and fused MoE
+device events. These smoke checks do not replace checkpoint quality evaluation,
+unsupported-configuration coverage or validation on other runtime versions.

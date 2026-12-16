@@ -1772,6 +1772,8 @@ def _setup_compile_backend(
             ]
         )
         if is_qwen_moe_prefill_node(vllm_config):
+            # Legacy FlashInfer stays outside capture. CAPTURE_SAFE adapters
+            # use ascend_qwen_moe_capture, which must not be a splitting op.
             compilation_config.splitting_ops.append("vllm::ascend_qwen_moe_eager")
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
