@@ -116,9 +116,6 @@ class AscendHiSparsePrefillStagingPlan(HiSparsePrefillStagingPlan):
             super().ensure_gpu_sources(resident_state_rows, state_indices, resident_block_size)
 
 
-_neg_capacity_logged = False
-
-
 def build_hisparse_prefill_staging_plan(
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -222,14 +219,12 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             # log the anomaly once instead of crashing the rank.
             valid_lens = prefill_lens[: metadata.num_prefills]
             if bool((valid_lens < 0).any()):
-                if not _neg_capacity_logged:
-                    _neg_capacity_logged = True
-                    logger.error(
-                        "[hisparse] negative prefill seq_lens num_decodes=%s num_prefills=%s seq_lens_cpu=%s",
-                        metadata.num_decodes,
-                        metadata.num_prefills,
-                        seq_lens_cpu.tolist()[:80],
-                    )
+                logger.error_once(
+                    "[hisparse] negative prefill seq_lens num_decodes=%s num_prefills=%s seq_lens_cpu=%s",
+                    metadata.num_decodes,
+                    metadata.num_prefills,
+                    seq_lens_cpu.tolist()[:80],
+                )
                 valid_lens = valid_lens.clamp_min(0)
             capacity = int(((valid_lens + metadata.block_size - 1) // metadata.block_size).sum())
             metadata.prefill = AscendHiSparsePrefillMetadata(

@@ -1026,9 +1026,10 @@ def prefill_mask_builder(monkeypatch):
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
 
-    def build(boundaries, rows, num_decodes=0, draft_index=None):
+    def build(boundaries, rows, num_decodes=0, draft_index=None, seq_lens=None):
         query = torch.tensor(boundaries, dtype=torch.int32)
         num_reqs = len(boundaries) - 1
+        lengths = torch.diff(query) if seq_lens is None else torch.tensor(seq_lens, dtype=torch.int32)
         metadata = NS(
             num_input_tokens=rows,
             num_actual_tokens=boundaries[-1],
@@ -1037,8 +1038,8 @@ def prefill_mask_builder(monkeypatch):
             num_decodes=num_decodes,
             num_decode_tokens=boundaries[num_decodes],
             num_prefills=num_reqs - num_decodes,
-            seq_lens_cpu=torch.diff(query),
-            seq_lens=torch.diff(query),
+            seq_lens_cpu=lengths,
+            seq_lens=lengths,
             block_table=torch.ones((num_reqs, 1), dtype=torch.int32),
             block_size=128,
             prefill_valid_token_mask=None,
@@ -1062,6 +1063,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     observed = []
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.ascend_hisparse_cache_handle = None
+    impl._fused_plan = None
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
@@ -1327,6 +1329,16 @@ def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_bu
 def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
     metadata = prefill_mask_builder([0, 1, 2], 8, num_decodes=2)
     assert metadata.prefill_valid_token_mask is None
+
+
+def test_negative_prefill_length_keeps_the_capacity_of_valid_rows(prefill_mask_builder, monkeypatch):
+    capacities = []
+    monkeypatch.setattr(
+        sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: capacities.append(args[3]) or NS()
+    )
+    # The dirty row is clamped to zero; the 130-token row still stages its two blocks.
+    prefill_mask_builder([0, 1, 5, 9], 9, num_decodes=1, seq_lens=[1, 130, -1])
+    assert capacities == [2]
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
