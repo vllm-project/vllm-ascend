@@ -1024,6 +1024,14 @@ class SparseKVOffloadManager:
             self._init_fused_overlap_planner()
         if self.use_echo_decode:
             self._init_echo_decode_backend(device)
+            if self.token_size_bytes_v == 0 and self.k_caches_cpu:
+                for layer_id, layer_name in enumerate(self.offload_layer_names):
+                    entry = kv_caches[layer_name]
+                    items = list(self._as_cache_tuple(entry))
+                    items[OFFLOAD_TOPK_BUFFER_K_INDEX] = self.topk_buffers_k[layer_id]
+                    if self.tp_rank == 0 or self.rank_local_host_pool:
+                        items[OFFLOAD_K_CACHE_CPU_INDEX] = self.k_caches_cpu[layer_id]
+                    kv_caches[layer_name] = tuple(items) if isinstance(entry, tuple) else items
 
     def _device_pool_address(self, host_address: int, *, tensor_name: str) -> int:
         if not self.use_echo_decode:
