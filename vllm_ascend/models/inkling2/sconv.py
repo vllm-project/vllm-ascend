@@ -53,7 +53,30 @@ def request_write_indices(mappings, start, end):
     counts = valid.sum(dim=1).tolist()
     active = rows.split(counts)
     targets = slots[groups, rows].split(counts)
-    return dict(zip(unique, zip(active, targets, strict=True), strict=True))
+    return RequestPages(zip(unique, zip(active, targets, strict=True), strict=True))
+
+
+class RequestPages(dict):
+    """Reuse physical indices only within this request and forward pass."""
+
+    def __init__(self, mappings):
+        super().__init__(mappings)
+        self.reads = {}
+        self.writes = {}
+
+    def write(self, mapping, size):
+        key = (mapping, size)
+        if key not in self.writes:
+            rows, slots = self[mapping]
+            self.writes[key] = rows, slots // size, slots % size
+        return self.writes[key]
+
+    def read(self, table, request, size, first, end):
+        key = (table, request, size, first, end)
+        if key not in self.reads:
+            pos = torch.arange(first, end, device=table.device)
+            self.reads[key] = table[request, pos // size], pos % size
+        return self.reads[key]
 
 
 class SplitVisitCache(dict):
@@ -69,35 +92,28 @@ class SplitVisitCache(dict):
             # Keep token-major views so reads and writes use the same slot arithmetic.
             self.attention = tuple(tensor.transpose(1, 2) for tensor in self.attention)
         key, value = self.attention
-        self.kv_indices = self._write_indices(indices[md.slot_mapping], key.shape[1])
-        self.conv_indices = self._write_indices(indices[conv_md.slot_mapping], state.cache_block_size)
+        self.kv_indices = indices.write(md.slot_mapping, key.shape[1])
+        self.conv_indices = indices.write(conv_md.slot_mapping, state.cache_block_size)
         if offset:
             window = owner.sliding_window
             first = max(0, offset - window + 1) if window is not None else 0
-            pos = torch.arange(first, offset, device=key.device)
-            block_size = key.shape[1]
-            blocks = md.block_tables[request, pos // block_size]
+            blocks, cols = indices.read(md.block_tables, request, key.shape[1], first, offset)
             for name, tensor in (("key", key), ("value", value)):
-                self[name] = tensor[blocks, pos % block_size]
+                self[name] = tensor[blocks, cols]
 
             taps = state.sliding_window - 1
             count = min(offset, taps)
             if count:
-                pos = torch.arange(offset - count, offset, device=key.device)
-                block_size = state.cache_block_size
-                blocks = conv_md.block_table[request, pos // block_size]
-                previous = state.kv_cache[blocks, :, pos % block_size]
+                blocks, cols = indices.read(
+                    conv_md.block_table, request, state.cache_block_size, offset - count, offset
+                )
+                previous = state.kv_cache[blocks, :, cols]
                 if prefix is not None:
                     prefix[-count:].copy_(previous)
                     return
                 for name, (begin, width) in zip(STREAMS, state.stream_ranges, strict=True):
                     rows = previous[..., begin : begin + width].flatten(1)
                     self[name] = F.pad(rows, (0, 0, taps - count, 0))
-
-    @staticmethod
-    def _write_indices(indices, block_size):
-        active, slots = indices
-        return active, slots // block_size, slots % block_size
 
     def write_kv(self, k, v):
         if self.attention is not None:
