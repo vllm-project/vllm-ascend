@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify the registered Moon operator and full-batch recovery on real NPU inputs."""
 
 import pytest
 import torch
@@ -34,7 +33,6 @@ def inputs(rows):
 @pytest.mark.parametrize(
     ("case", "rows"),
     [(case, rows) for case in ("combined", "k_only", "equal", "large_k") for rows in (1, 8, 96)]
-    # Top-P alone bypasses Moon. A mixed batch needs at least two rows.
     + [("p_only", 1), ("mixed", 8), ("mixed", 96)],
 )
 def test_filter_and_retry(moon, rows, case):
@@ -108,11 +106,9 @@ def test_capture_routes_to_stock(moon):
 
 
 def test_per_row_fp32_boundary(moon):
-    # Same rounding-sensitive scores as #25903. Stock on this device decides the exact cutoff.
     logits, k, p = fp32_boundary_inputs(-torch.inf)
     x = logits.npu()
     out, state = moon(x, k, p)
-    # A fallback would make the differential comparison vacuous.
     assert (state[:32].cpu() > 0).all()
     assert_same_bits(out, apply_top_k_top_p(x, k=k, p=p))
 
@@ -146,5 +142,4 @@ def test_queue_releases_outputs(moon):
     for _ in range(12):
         moon(x, k, p)
         torch.npu.synchronize()
-    # Allow allocator rounding and one outstanding output, but not a batch per call.
     assert torch.npu.memory_allocated() - baseline < 2 * x.numel() * x.element_size()
