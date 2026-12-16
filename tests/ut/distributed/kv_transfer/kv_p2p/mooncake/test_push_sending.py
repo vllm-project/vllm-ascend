@@ -493,15 +493,15 @@ def test_push_rotates_complete_dcp_groups(worker):
             assert owners == ([0, 1] if (dst + index) % 2 == 0 else [2, 3])
 
 
-def test_push_staggers_engines_and_keeps_chunk_selection(worker):
+def test_push_rotates_across_engines_and_keeps_chunk_selection(worker):
     worker.pcp_size = 4
-    for i, (engine, expected) in enumerate([("a", 0), ("b", 1), ("a", 1), ("b", 2)]):
+    for i, engine in enumerate(("a", "b", "a", "b", "a")):
         for computed in (0, 4):
             meta = MooncakeConnectorMetadata()
             params = dict(target_params(), remote_engine_id=engine, remote_request_id=f"d-{i}")
             meta.add_new_push_send_req(f"p-{i}", ([1, 2],), 8, computed, 4, params)
             worker.start_load_kv(meta)
-            assert worker._reqs_send_state[f"d-{i}"].selection_index == expected
+            assert worker._reqs_send_state[f"d-{i}"].selection_index == i
 
 
 def test_non_owner_sends_done_without_write(worker):

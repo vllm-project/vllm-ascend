@@ -316,8 +316,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 name: stage_indices[layout.cache_layer_indices[name]] for name in layout.reused_cache_names
             }
         self._remote_metadata: LRUCache[tuple[str, str], Future] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
-        self._replica_counters: LRUCache[str, int] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
-        self._next_engine_phase = 0
+        self._next_replica = 0
         self._transfer_partition_cache: LRUCache[
             str, tuple[MooncakeTransferMetadataGroups, dict[tuple[WorkerRank, int], dict[str, TransferPartition]]]
         ] = LRUCache(maxsize=self._remote_metadata.maxsize)
@@ -537,14 +536,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 sock.close(linger=0)
 
     def _prepare_destinations(self, state: SendReqInfo, request: PushSendReqMeta) -> None:
-        # All P workers see the same admission order. Stagger new D engines
-        # and advance only once per request, before asynchronous discovery.
-        index = self._replica_counters.get(request.remote_engine_id)
-        if index is None:
-            index = self._next_engine_phase
-            self._next_engine_phase += 1
-        state.selection_index = index
-        self._replica_counters[request.remote_engine_id] = index + 1
+        # P workers see the same admission order. Keep one index across all
+        # chunks and let each layer select a complete replica group.
+        state.selection_index = self._next_replica
+        self._next_replica += 1
         path = make_zmq_path("tcp", request.remote_host, request.remote_port)
         params = dict(
             request_id=request.request_id,
