@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from enum import Enum
 from typing import Any
 
 import numpy as np
@@ -18,14 +19,17 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
-    ChunkedTokenDatabase,
-    ReqMeta,
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
+    ChunkedTokenDatabase,
+)
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
+_MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
 
 
 def get_bulk_by_memory_location(
@@ -64,6 +68,117 @@ def get_bulk_by_memory_location(
     return results
 
 
+def dcp_write_layout(
+    tp_rank: int,
+    tp_size: int,
+    pcp_rank: int,
+    pcp_size: int,
+    dcp_size: int,
+    put_step: int,
+    align_state: bool = False,
+) -> tuple[int, int, int]:
+    """Return (shard_rank, shard_size, block_stored_factor) for DCP block writes.
+
+    DCP stores a block as ``dcp_size`` interleaved context shards, and a
+    lookup counts a hit only when all shards exist. Ranks are grouped by
+    transposing the PCP/TP dims and chunking ``tp_size * pcp_size`` ranks by
+    ``dcp_size`` ("DCP spans PCP first, then TP"), so one group covers every
+    shard of a block, while different groups are full replicas of each other
+    when all TP ranks hold identical KV (``put_step == tp_size``, e.g. MLA
+    with a single KV head). Block ownership then rotates across the replica
+    groups: every shard key gets exactly one writer, and ``factor = groups``
+    closes the BlockStored quorum exactly when the duty group's ``dcp_size``
+    members have each reported (``count * factor >= num_workers`` with
+    ``num_workers = tp*pcp*pp`` ⟺ ``count >= dcp*pp``).
+
+    Align-state groups key by ``tp_rank``, and models with
+    ``put_step < tp_size`` have per-rank-unique keys (or only a pre-existing
+    non-DCP replication overlap for ``1 < put_step < tp_size``): all ranks
+    write every block and the factor is 1.
+    """
+    if not align_state and put_step == tp_size:
+        assert (tp_size * pcp_size) % dcp_size == 0, (
+            f"dcp_size={dcp_size} must divide tp_size*pcp_size={tp_size * pcp_size}"
+        )
+        groups = (tp_size * pcp_size) // dcp_size
+        my_group = (tp_rank * pcp_size + pcp_rank) // dcp_size
+        return my_group, groups, groups
+    return 0, 1, 1
+
+
+class KeyHeadMode(Enum):
+    """How a cache group's ``head_or_tp_rank`` key field derives from a rank.
+
+    The write side (key metadata) and the lookup expansion must share this
+    single mapping: expanding the key fields independently of it invents
+    coordinates no rank ever writes.
+    """
+
+    # Regular attention: tp_rank // put_step (MLA collapses to 0 because
+    # put_step == tp_size).
+    TP_STEP = "tp_step"
+    # Align-state groups and layerwise sharded Mamba: tp_rank.
+    TP_RANK = "tp_rank"
+    # Head-sharded Mamba/KDA: the flattened TP-major index
+    # tp_rank * pcp_size + pcp_rank.
+    TP_PCP_IDX = "tp_pcp_idx"
+    # KVPP: the flattened PCP-major index pcp_rank * tp_size + tp_rank.
+    PCP_TP_IDX = "pcp_tp_idx"
+
+
+def key_head_or_tp_rank(
+    mode: KeyHeadMode,
+    tp_rank: int,
+    pcp_rank: int,
+    tp_size: int,
+    pcp_size: int,
+    put_step: int = 1,
+) -> int:
+    """Return one rank's ``head_or_tp_rank`` key field for a group."""
+    if mode is KeyHeadMode.TP_PCP_IDX:
+        return tp_rank * pcp_size + pcp_rank
+    if mode is KeyHeadMode.PCP_TP_IDX:
+        return pcp_rank * tp_size + tp_rank
+    if mode is KeyHeadMode.TP_RANK:
+        return tp_rank
+    return tp_rank // put_step
+
+
+def group_lookup_key_coordinates(
+    mode: KeyHeadMode,
+    tp_size: int,
+    pcp_size: int,
+    dcp_size: int,
+    put_step: int = 1,
+) -> list[tuple[int, int]]:
+    """Return the ``(head_or_tp_rank, dcp_rank)`` pairs ranks actually write.
+
+    A rank's DCP shard is ``idx % dcp_size`` with the same flattened index
+    ``idx = tp_rank * pcp_size + pcp_rank`` that DCP group creation uses
+    ("DCP spans PCP first, then TP"). For head-sharded Mamba/KDA both key
+    fields derive from that one index, so only the diagonal of the
+    head x dcp grid ever exists in the pool -- e.g. TP2/PCP2/DCP4 writes
+    exactly (0, 0), (1, 1), (2, 2), (3, 3). Lookup must check exactly this
+    set: the hit check requires every variant to exist, and a cross-product
+    expansion invents phantom pairs whose permanent absence structurally
+    zeroes the prefix hit rate.
+
+    Pairs are sorted by ``(dcp_rank, head_or_tp_rank)`` so the expansion
+    keeps the legacy shard ordering whenever the sets coincide.
+    """
+    pairs: set[tuple[int, int]] = set()
+    for tp_rank in range(tp_size):
+        for pcp_rank in range(pcp_size):
+            idx = tp_rank * pcp_size + pcp_rank
+            pairs.add(
+                (
+                    key_head_or_tp_rank(mode, tp_rank, pcp_rank, tp_size, pcp_size, put_step),
+                    idx % dcp_size,
+                )
+            )
+    return sorted(pairs, key=lambda pair: (pair[1], pair[0]))
+
+
 class KVTransferThread(threading.Thread):
     _invalid_block_ids: set[int]
     _invalid_block_ids_lock: threading.Lock
@@ -74,7 +189,6 @@ class KVTransferThread(threading.Thread):
         token_database: ChunkedTokenDatabase,
         block_size: int | list[int],
         tp_rank: int,
-        tp_size: int = 1,
         dcp_size: int = 1,
         ready_event: threading.Event | None = None,
         name: str = "KVTransferThread",
@@ -84,10 +198,8 @@ class KVTransferThread(threading.Thread):
         self.ready_event = ready_event or threading.Event()
         self.block_size = block_size
         self.tp_rank = tp_rank
-        self.tp_size = tp_size
         self.dcp_size = dcp_size
         self.token_database = token_database
-        self.num_addrs_per_block = len(token_database.group_block_len[0])
         self.done_task_lock = threading.Lock()
         # Serialize request submission with the transition to a fatal state.
         # Otherwise a producer can enqueue immediately after the failed
@@ -190,161 +302,88 @@ class KVTransferThread(threading.Thread):
         if self._fatal_error is not None:
             raise RuntimeError(f"{self.name} failed during asynchronous transfer") from self._fatal_error
 
+    def drain(self) -> None:
+        """Wait for copies before callers publish or release source buffers.
+
+        A failed worker may leave unstarted tasks queued. Join it first so no
+        native copy can still read the source, then discard those tasks. The
+        caller retains ownership of task resources and receives the failure.
+        """
+        pending = self.request_queue
+        with pending.all_tasks_done:
+            while pending.unfinished_tasks and self._fatal_error is None:
+                if not self.is_alive():
+                    raise RuntimeError(f"{self.name} stopped with pending transfers")
+                pending.all_tasks_done.wait(timeout=0.1)
+        if self._fatal_error is not None:
+            self.join()
+            while True:
+                try:
+                    pending.get_nowait()
+                except queue.Empty:
+                    break
+                pending.task_done()
+        self.raise_if_failed()
+
     def set_finished_request(self, req_id):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
-    @staticmethod
-    def _split_transfer_packets(
-        gvas: np.ndarray,
-        addrs: np.ndarray,
-        sizes: np.ndarray,
-        max_transfer_bytes: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if max_transfer_bytes <= 0:
-            return gvas, addrs, sizes
-
-        split_counts: np.ndarray = (sizes + max_transfer_bytes - 1) // max_transfer_bytes
-        total_splits = int(split_counts.sum())
-        if total_splits == sizes.shape[0]:
-            return gvas, addrs, sizes
-
-        split_indices: np.ndarray = np.arange(int(split_counts.max()), dtype=np.int64)
-        split_mask = split_indices[:, None] < split_counts[None, :]
-        entry_indices = np.broadcast_to(
-            np.arange(sizes.shape[0], dtype=np.int64),
-            split_mask.shape,
-        )[split_mask]
-        transfer_offsets = np.broadcast_to(
-            split_indices[:, None] * max_transfer_bytes,
-            split_mask.shape,
-        )[split_mask]
-
-        split_gvas = gvas[entry_indices] + transfer_offsets
-        split_addrs = addrs[entry_indices] + transfer_offsets
-        split_sizes = np.minimum(
-            max_transfer_bytes,
-            sizes[entry_indices] - transfer_offsets,
-        )
-        return split_gvas, split_addrs, split_sizes
-
-    def _batch_copy_with_limits(
+    def _batch_copy(
         self,
         gvas: np.ndarray,
         addrs: np.ndarray,
         sizes: np.ndarray,
         direction: int,
-        max_transfer_blocks: int,
-        max_transfer_bytes: int,
+        *,
+        uses_scheduler_lease: bool = False,
     ) -> int:
         if len(gvas) == 0:
             return 0
 
-        # direction: 0/SMEMB_COPY_L2G = save (write), 1/SMEMB_COPY_G2L = load (read)
-        dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
-        logger.debug(
-            "[KVPOOL] batch_copy %s gvas=%d total_bytes=%d",
-            dir_name,
-            len(gvas),
-            int(sizes.sum()) if len(sizes) else 0,
-        )
-
-        max_transfer_addrs = 0
-        if max_transfer_blocks > 0:
-            max_transfer_addrs = max_transfer_blocks * self.num_addrs_per_block
-        if max_transfer_addrs <= 0:
-            max_transfer_addrs = len(gvas)
-
         assert self.m_store.store is not None
-        for start in range(0, len(gvas), max_transfer_addrs):
-            end = start + max_transfer_addrs
-            split_gvas, split_addrs, split_sizes = self._split_transfer_packets(
-                gvas[start:end],
-                addrs[start:end],
-                sizes[start:end],
-                max_transfer_bytes,
-            )
-            logger.debug(
-                "[KVPOOL] batch_copy %s split_gvas=%s split_sizes=%s",
-                dir_name,
-                split_gvas.tolist(),
-                split_sizes.tolist(),
-            )
-            res = self.m_store.store.batch_copy(
-                split_gvas.tolist(),
-                split_addrs.tolist(),
-                split_sizes.tolist(),
-                direction,
-            )
-            if res != 0:
-                logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
-                return res
-        return 0
+        batch_copy = self.m_store.store.batch_copy
+        if uses_scheduler_lease and direction == 1:
+            res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
+        else:
+            res = batch_copy(gvas, addrs, sizes, direction)
+        if res != 0:
+            dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
+            logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
+        return res
 
     @staticmethod
-    def _range_transfer_batches(
+    def _normalize_transfer_ranges(
         keys: list[str],
         all_buffers: list[list[int]],
         all_sizes: list[list[int]],
         all_offsets: list[list[int]],
-        max_transfer_blocks: int,
-        max_transfer_bytes: int,
-    ) -> list[tuple[list[str], list[list[int]], list[list[int]], list[list[int]]]]:
-        """Split backend range calls by key count and per-segment byte size."""
-        row_count = len(keys)
-        if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == row_count):
+    ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
+        """Validate range metadata and omit zero-sized segments."""
+        if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == len(keys)):
             raise ValueError("Layerwise range metadata must contain one buffer/size/offset row per key")
-
-        # Default configuration (both limits unset) means one batch holding every
-        # key and no per-segment splitting, so every row passes through as-is
-        # unless it carries an empty or negative segment. Detect that case and
-        # hand back the caller's own lists: this runs once per key, per layer,
-        # per group, and rebuilding them element-wise was the receive thread's
-        # largest single block of exposed time.
-        if max_transfer_blocks <= 0 and max_transfer_bytes <= 0:
-            for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
-                if not (len(buffers) == len(sizes) == len(offsets)):
-                    raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
-                if sizes and min(sizes) >= 0 and 0 not in sizes:
-                    continue
-                break
-            else:
-                return [(keys, all_buffers, all_sizes, all_offsets)]
+        has_zero_size = False
+        for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
+            if not (len(buffers) == len(sizes) == len(offsets)):
+                raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
+            if sizes:
+                smallest = min(sizes)
+                if smallest < 0:
+                    raise ValueError(f"Layerwise range size must be non-negative, got {smallest}")
+                if smallest == 0:
+                    has_zero_size = True
+        if not has_zero_size:
+            return all_buffers, all_sizes, all_offsets
 
         normalized_buffers: list[list[int]] = []
         normalized_sizes: list[list[int]] = []
         normalized_offsets: list[list[int]] = []
         for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
-            if not (len(buffers) == len(sizes) == len(offsets)):
-                raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
-            split_buffers: list[int] = []
-            split_sizes: list[int] = []
-            split_offsets: list[int] = []
-            for buffer, size, offset in zip(buffers, sizes, offsets, strict=True):
-                if size < 0:
-                    raise ValueError(f"Layerwise range size must be non-negative, got {size}")
-                if size == 0:
-                    continue
-                packet_size = max_transfer_bytes if max_transfer_bytes > 0 else size
-                for packet_offset in range(0, size, packet_size):
-                    split_buffers.append(buffer + packet_offset)
-                    split_sizes.append(min(packet_size, size - packet_offset))
-                    split_offsets.append(offset + packet_offset)
-            normalized_buffers.append(split_buffers)
-            normalized_sizes.append(split_sizes)
-            normalized_offsets.append(split_offsets)
-
-        rows_per_batch = max_transfer_blocks if max_transfer_blocks > 0 else max(1, row_count)
-        return [
-            (
-                keys[start:end],
-                normalized_buffers[start:end],
-                normalized_sizes[start:end],
-                normalized_offsets[start:end],
-            )
-            for start in range(0, row_count, rows_per_batch)
-            for end in [min(start + rows_per_batch, row_count)]
-        ]
+            nonempty = [index for index, size in enumerate(sizes) if size > 0]
+            normalized_buffers.append([buffers[index] for index in nonempty])
+            normalized_sizes.append([sizes[index] for index in nonempty])
+            normalized_offsets.append([offsets[index] for index in nonempty])
+        return normalized_buffers, normalized_sizes, normalized_offsets
 
     def _set_os_thread_name(self) -> None:
         try:
@@ -528,18 +567,19 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         sharded_mamba_group_ids: set[int] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
+        num_hash_lookahead_tokens: int = 0,
     ):
         super().__init__(
             m_store,
             token_database,
             block_size,
             tp_rank,
-            tp_size,
             dcp_size,
             ready_event,
             name="KVCacheSendingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
+        self.tp_size = tp_size
         self.pcp_rank = pcp_rank
         self.pcp_size = pcp_size
         self.put_step = put_step
@@ -551,6 +591,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         self.group_uses_align_state = group_uses_align_state or []
         self.sharded_mamba_group_ids = sharded_mamba_group_ids or set()
         self.enable_kv_event = enable_kv_event
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.completed_events_lock = threading.Lock()
         self.completed_events: dict[int, int] = {}
         self.worker = worker
@@ -697,9 +738,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             retry = self._retry_token_ids.get(req_meta.req_id)
             if retry is not None:
                 retry_start, retry_ids = retry
-                if retry_start + len(retry_ids) == token_ids_start:
+                retry_end = retry_start + len(retry_ids)
+                if max(retry_start, retry_end - self.num_hash_lookahead_tokens) <= token_ids_start <= retry_end:
+                    token_ids = retry_ids[: token_ids_start - retry_start] + token_ids
                     token_ids_start = retry_start
-                    token_ids = retry_ids + token_ids
         token_ids_end = token_ids_start + len(token_ids)
         if start < token_ids_start or end > token_ids_end:
             return []
@@ -716,9 +758,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             retry = self._retry_token_ids.get(req_meta.req_id)
             if retry is not None:
                 retry_start, retry_ids = retry
-                if retry_start + len(retry_ids) == token_ids_start:
+                retry_end = retry_start + len(retry_ids)
+                if max(retry_start, retry_end - self.num_hash_lookahead_tokens) <= token_ids_start <= retry_end:
+                    token_ids = retry_ids[: token_ids_start - retry_start] + token_ids
                     token_ids_start = retry_start
-                    token_ids = retry_ids + token_ids
             self._retry_token_ids[req_meta.req_id] = (token_ids_start, token_ids)
 
     def _clear_retry_token_ids(self, req_meta: ReqMeta) -> None:
@@ -851,7 +894,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        # Boundary keys belong to the same conversation as normal saves,
+        # so keep session affinity for their placement as well.
+        session_ids = [req_meta.affinity_session_id] * len(keys)
+        result = self.m_store.put(keys, adds, sizes, session_ids)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -900,15 +946,19 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         for block_idx in sorted(stored_blocks):
             start = block_idx * group_block_size
             end = start + group_block_size
+            tokens = self.get_event_token_ids(req_meta, start, end + self.num_hash_lookahead_tokens)
+            if self.num_hash_lookahead_tokens and not tokens:
+                continue
             stored_event = BlockStored(
                 block_hashes=[all_hashes[block_idx]],
                 parent_block_hash=all_hashes[block_idx - 1] if block_idx > 0 else None,
-                token_ids=self.get_event_token_ids(req_meta, start, end),
+                token_ids=tokens[:group_block_size] if tokens is not None else None,
                 block_size=group_block_size,
                 lora_id=None,
                 medium="cpu",
                 lora_name=None,
                 group_idx=group_id,
+                lookahead_token_ids=[tokens[group_block_size:]] if self.num_hash_lookahead_tokens and tokens else None,
             )
             stored_events.append(stored_event)
             logger.debug("Built kv cache event '%s'", stored_event)
@@ -944,6 +994,43 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         if self.dcp_size > 1 or align_state_group:
             return 1
         return self.put_step
+
+    def block_write_sharding(self, group_id: int = 0) -> tuple[int, int]:
+        """Return (shard_rank, shard_size) selecting the blocks this rank publishes.
+
+        With DCP the mapping is shared with the BlockStored quorum (see
+        dcp_write_layout): when all TP ranks hold identical KV
+        (put_step == tp_size, e.g. MLA), block ownership rotates across the
+        DCP replica groups so every @dcp shard key has exactly one writer and
+        no two ranks race on the same key; otherwise every rank writes every
+        block under its own unique keys.
+
+        Without DCP, blocks are distributed across PCP ranks and KV-head TP
+        replicas (put_step) so that each block is written exactly once.
+        Ownership keys on the absolute block index (see _iter_token_chunks),
+        so it cannot shift when ranks' save frontiers diverge:
+            PCP=2, TP=4, KV heads=2, tp_replicas=2:
+            PCP  TP (KV 0 / KV 1)  shard_rank  owned block indices
+             0        0 / 2            0      0, 4, ...
+             0        1 / 3            1      1, 5, ...
+             1        0 / 2            2      2, 6, ...
+             1        1 / 3            3      3, 7, ...
+        """
+        if self.dcp_size > 1:
+            align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+            shard_rank, shard_size, _ = dcp_write_layout(
+                self.tp_rank,
+                self.tp_size,
+                self.pcp_rank,
+                self.pcp_size,
+                self.dcp_size,
+                self.put_step,
+                align_state=align_state_group,
+            )
+            return shard_rank, shard_size
+        tp_replicas = self._tp_replicas(group_id)
+        shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
+        return shard_rank, self.pcp_size * tp_replicas
 
     def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
         """Store missing KV chunks; log validation/PUT failures and return False."""
@@ -1009,19 +1096,11 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             ) -> bool:
                 return not should_skip(start, start + group_block_size, save_start)
 
-            tp_replicas = self._tp_replicas(group_id)
-            # PCP=2, TP=4, KV heads=2, tp_replicas=2:
-            # PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
-            #  0        0 / 2            0      0, 4, ...
-            #  0        1 / 3            1      1, 5, ...
-            #  1        0 / 2            2      2, 6, ...
-            #  1        1 / 3            3      3, 7, ...
             if group_id in self.sharded_mamba_group_ids:
                 # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
                 shard_rank, shard_size = 0, 1
             else:
-                shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
-                shard_size = self.pcp_size * tp_replicas
+                shard_rank, shard_size = self.block_write_sharding(group_id)
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,
                 req_meta.block_hashes,
@@ -1138,17 +1217,23 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 current_event.synchronize()
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
+            # Session-affinity placement: all keys in this batch belong to the
+            # same request/conversation. Prefer the vLLM session id so different
+            # turns of one conversation co-locate; fall back to req_id for
+            # legacy callers that do not provide a session.
+            affinity_id = req_meta.affinity_session_id
+            session_ids = [affinity_id] * len(keys)
             put_result: bool | list[bool] | None
             if self.host_memory_group_ids:
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids, memory_location=memory_location)
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
             else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
@@ -1179,7 +1264,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         token_database: ChunkedTokenDatabase,
         block_size: int | list[int],
         tp_rank: int,
-        tp_size: int = 1,
         dcp_size: int = 1,
         ready_event: threading.Event | None = None,
         invalid_block_ids: set[int] | None = None,
@@ -1193,7 +1277,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             token_database,
             block_size,
             tp_rank,
-            tp_size,
             dcp_size,
             ready_event,
             name="KVCacheStoreRecvingThread",

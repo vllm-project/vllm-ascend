@@ -1,0 +1,22 @@
+pr: 25711
+entries:
+  - category: feature
+    text: >-
+      Add experimental HY4 Flash text execution on Ascend with block-FP8 or
+      ModelSlim W4A8/W4A4 weights, BF16 KV cache and Model Runner V2. Use eager
+      execution for prefill and FULL_DECODE_ONLY target ACLGraphs with FP8 KV for
+      decode. MooncakeConnectorV2 pull-mode PD serving is supported; disable
+      image/video inputs and select --quantization ascend for ModelSlim weights.
+      The optional DFly runtime is supplied separately.
+    model: hy4-flash
+    hardware: [950DT]
+  - category: feature
+    text: >-
+      Support HY4 Flash BF16, FP8 and groupwise INT8 Engram tables with CPU
+      offload. Eligible BF16, FP8 and groupwise INT8 tables use mapped NPU lookup;
+      INT8 tables and FP32 group scales use read-only mappings with dequantization
+      on the NPU. Same-node
+      data-parallel replicas can share host tables with
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'.
+    model: hy4-flash
+    hardware: [950DT]

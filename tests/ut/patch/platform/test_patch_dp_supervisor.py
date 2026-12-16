@@ -16,6 +16,8 @@ def supervisor_args():
         pipeline_parallel_size=1,
         prefill_context_parallel_size=2,
         device_ids=None,
+        numa_bind_nodes=None,
+        numa_bind_cpus=None,
     )
 
 

@@ -54,7 +54,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         ]
         self.quant = QuantType
         self.activation_cls = type("AscendSiluAndMul", (), {})
-        self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
+        self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {"input_quant_key": lambda self: None})
         scheme_module = ModuleType("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8")
         setattr(scheme_module, self.scheme_cls.__name__, self.scheme_cls)
         patcher = patch.dict("sys.modules", {scheme_module.__name__: scheme_module})
@@ -81,6 +81,8 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "AscendSiluAndMul": self.activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
+            "as_quantized_activation": lambda x, key: None,
+            "kMxfp8Dynamic": object(),
         }
         self.load_ast(source, [paths, *constants, *methods])
         self.paths = self.namespace["SharedExpertMLPPath"]
@@ -225,6 +227,29 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 self.executor.quant_type = quant
                 self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
                 self.assertEqual(self.run_mlp(), 7)
+        self.fused.assert_not_called()
+
+    def test_mixed_shared_quantization_selects_its_own_path(self):
+        scheme = self.executor.layer.down_proj.quant_method.quant_method
+        scheme.quant_type = self.quant.W8A8MXFP
+        self.executor.layer.gate_up_proj.quant_method = SimpleNamespace(quant_method=scheme)
+        self.executor.quant_type = self.quant.W4A8MXFP
+        self.executor.swiglu_limit = 10.0
+        self.assertIs(self.executor._select_mlp_path(), self.paths.W8A8_MXFP_LINEAR)
+        self.assertEqual(self.run_mlp(), 7)
+        self.fused.assert_not_called()
+        self.executor.apply_activation.assert_called_once_with(self.gate_up)
+        self.executor.layer.down_proj.assert_called_once_with("original_activation")
+        self.assertIs(self.executor.quant_type, self.quant.W4A8MXFP)
+
+    def test_mixed_gate_up_and_down_schemes_keep_linear_wrappers(self):
+        scheme = self.executor.layer.down_proj.quant_method.quant_method
+        scheme.quant_type = self.quant.W8A8MXFP
+        self.executor.layer.gate_up_proj.quant_method = SimpleNamespace(
+            quant_method=SimpleNamespace(quant_type=self.quant.W4A8MXFP)
+        )
+        self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
+        self.assertEqual(self.run_mlp(), 7)
         self.fused.assert_not_called()
 
     def test_other_fused_paths_keep_their_finishers(self):

@@ -11,12 +11,12 @@ from copy import copy
 from typing import Any
 
 from vllm.config.utils import hash_config
-from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
 
 
 def make_block_key(
@@ -28,6 +28,11 @@ def make_block_key(
     if pp_rank:
         raise ValueError("Mooncake PP keys require a layout namespace")
     return f"{model_name}@{block_hash_or_tail}@{head_or_tp_rank}"
+
+
+def stacked_cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
+    return f"mooncake-cp-v1:{digest}"
 
 
 def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) -> str:
@@ -49,18 +54,11 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     model = vllm_config.model_config
     partitions = []
     previous_end = 0
-    pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
+    stage_stride = parallel.tensor_parallel_size * parallel.prefill_context_parallel_size
     for stage in range(parallel.pipeline_parallel_size):
-        if pcp_size > 1:
-            # vLLM 0.33.0 derives the PP stage from rank // TP, ignoring PCP.
-            # Fixed upstream: https://github.com/vllm-project/vllm/pull/65539
-            # TODO: Remove with BaseKVPoolWorker's PP/PCP workaround once vLLM
-            # 0.33.0 support is dropped.
-            start, end = get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
-        else:
-            stage_config = copy(parallel)
-            stage_config.rank = stage * parallel.tensor_parallel_size
-            start, end = model.get_layers_start_end_indices(stage_config)
+        stage_config = copy(parallel)
+        stage_config.rank = stage * stage_stride
+        start, end = model.get_layers_start_end_indices(stage_config)
         if start != previous_end or end <= start:
             raise ValueError("Mooncake PP requires contiguous, nonempty model layer partitions")
         partitions.append((start, end))
@@ -78,6 +76,16 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
         cache.block_size = min(
             size for group in kv_cache_config.kv_cache_groups for size in group_block_size_signature(group)
         )
+    # With KV transfer and no local APC, the worker platform rewrites
+    # mamba_block_size to the resolved block size after EngineCore has already
+    # hashed max_model_len. Normalize it like block_size, or the PP lookup and
+    # PUT namespaces split.
+    if (
+        hasattr(cache, "mamba_block_size")
+        and not getattr(cache, "enable_prefix_caching", True)
+        and getattr(cache, "mamba_cache_mode", None) == "align"
+    ):
+        cache.mamba_block_size = cache.block_size
     speculative = vllm_config.speculative_config
     # Normalized config copies must not use the object-identity hash cache.
     model_hash = hash_config(model)
@@ -95,23 +103,32 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     if kvpp_namespace:
         identity += (kvpp_namespace,)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return f"mooncake_pp_v3:{digest}"
+    return f"mooncake_pp_v4:{digest}"
 
 
-def validate_pp_groups(kv_cache_config: Any, parallel_config: Any) -> None:
-    """Fail closed when an all-stage readability check cannot be satisfied.
+def validate_pp_groups(
+    kv_cache_config: Any,
+    parallel_config: Any,
+    owner_stages: dict[int, tuple[int, ...]] | None = None,
+) -> None:
+    """Fail closed when an empty projected group has no known PP owner.
 
-    Empty projected groups need a group-owner manifest shared with the
-    scheduler. Until that protocol exists, do not silently report permanent
-    misses or ignore a group's state (including draft-only groups).
+    ``owner_stages`` is captured from all worker configs before the scheduler
+    projection. Missing metadata is treated as no known owner so an empty
+    projected group cannot silently look up the wrong stage.
     """
     if parallel_config.pipeline_parallel_size == 1 or kv_cache_config is None:
         return
-    empty = [index for index, group in enumerate(kv_cache_config.kv_cache_groups) if not group.layer_names]
+    owned = {group_id for group_id, stages in (owner_stages or {}).items() if stages}
+    empty = [
+        index
+        for index, group in enumerate(kv_cache_config.kv_cache_groups)
+        if not group.layer_names and index not in owned
+    ]
     if empty:
         raise ValueError(
-            f"Mooncake layerwise PP requires each stage to own layers in every KV cache group; empty groups: {empty}. "
-            "Use a partition covering all groups, or disable layerwise pooling. Draft-only groups are not supported."
+            f"Mooncake layerwise PP has empty cache groups without a known PP owner: {empty}. "
+            "Use a partition covering all groups, provide group ownership metadata, or disable layerwise pooling."
         )
 
 
