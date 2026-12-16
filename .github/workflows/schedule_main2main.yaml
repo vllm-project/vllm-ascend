@@ -223,7 +223,7 @@ jobs:
       GITHUB_REPO: vllm-project/vllm-ascend
       MAIN2MAIN_KEEP_BRANCH: 'true'
       MAIN2MAIN_WORKSPACE: /tmp/main2main_flow/workspace
-      MAIN2MAIN_CASES_FILE: .github/workflows/scripts/main2main_tests.json
+      MAIN2MAIN_CASES_FILE: .github/workflows/configs/main2main_tests.json
       # a3 dual-die chips require die-pair-aligned allocation.
       MAIN2MAIN_PAIR_ALIGNED_DEVICES: '1'
       MAIN2MAIN_TEST_TIMEOUT: '3600'
