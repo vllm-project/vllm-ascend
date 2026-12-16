@@ -722,23 +722,15 @@ def initialize_pp_cpu_count_sync(runner, scheduled_tokens):
         "Qwen3ForCausalLM",
     ],
 )
-@pytest.mark.parametrize("use_pp,num_speculative_steps", [(False, 0), (False, 7), (True, 0), (True, 7)])
-def test_pp_cpu_count_sync_is_scoped(architecture, use_pp, num_speculative_steps):
+@pytest.mark.parametrize("use_pp,scheduled_tokens", [(False, 0), (False, 7), (True, 0), (True, 7)])
+def test_pp_cpu_count_sync_is_scoped(architecture, use_pp, scheduled_tokens):
+    # Context-only workers configure a draft width but schedule zero tokens.
     runner = SimpleNamespace(
-        use_pp=use_pp,
-        model_config=SimpleNamespace(architecture=architecture),
+        use_pp=use_pp, model_config=SimpleNamespace(architecture=architecture), num_speculative_steps=7
     )
-    initialize_pp_cpu_count_sync(runner, num_speculative_steps)
+    initialize_pp_cpu_count_sync(runner, scheduled_tokens)
     enabled = architecture.startswith("Kimi") or architecture == "Qwen3_5ForConditionalGeneration"
-    assert runner.sync_spec_pp_cpu_counts is (enabled and use_pp and num_speculative_steps > 0)
-
-
-def test_pp_cpu_count_sync_asymmetric_scheduled_count():
-    runner = SimpleNamespace(
-        use_pp=True, model_config=SimpleNamespace(architecture="KimiK3ForCausalLM"), num_speculative_steps=7
-    )
-    initialize_pp_cpu_count_sync(runner, scheduled_tokens=0)
-    assert not runner.sync_spec_pp_cpu_counts
+    assert runner.sync_spec_pp_cpu_counts is (enabled and use_pp and scheduled_tokens > 0)
 
 
 @pytest.mark.parametrize("architecture", ["KimiK3ForCausalLM", "DeepseekV4ForCausalLM"])

@@ -18,11 +18,11 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.deepseek_v4 import dspark as dsv4
 from vllm_ascend.models.deepseek_v41 import dspark as dsv41
@@ -120,9 +120,6 @@ def _run_kv_cache_init(monkeypatch, names: tuple[str, ...], speculator: Any, spe
         get_builder_cls = staticmethod(_fn(Builder))
         get_impl_cls = staticmethod(_fn(object))
 
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16)
     groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}) for name in names]
 
@@ -164,40 +161,19 @@ def _build_metadata(r, blocks, slots):
         seq_lens=_t([1]),
         max_seq_len=1,
         block_tables=tuple(_t([[block]]) for block in blocks),
-        slot_mappings=_t(slots),
+        slot_mappings=_t(slots).view(-1, 1),
         kv_cache_config=r.kv_cache_config,
     )
 
 
-def test_mrv2_import_and_kv_init_without_speculation(monkeypatch):
-    """MRV2 modules import cleanly and KV init preserves the option-off path on both pins."""
-    import importlib
-
-    for module_name in (
-        "vllm_ascend.model_executor.warmup.kernel_warmup",
-        "vllm_ascend.worker.device_metadata",
-        "vllm_ascend.worker.v2.attn_utils",
-        "vllm_ascend.worker.v2.model_runner",
-        "vllm_ascend.worker.v2.model_states.mamba_hybrid",
-        "vllm_ascend.worker.v2.spec_decode.dflash.speculator",
-    ):
-        assert importlib.import_module(module_name) is not None
-
-    r, init_backend = _run_kv_cache_init(monkeypatch, ("target.0",), speculator=None, spec_cfg=None)
-    assert [len(g[0].metadata_builders) for g in r.attn_groups] == [1]
-    assert init_backend.call_args.kwargs["no_attn_metadata_layer_names"] == set()
-    meta = _build_metadata(r, blocks=[20], slots=[[7]])
-    assert meta == {"target.0": (20, 7)}
-
-
 @pytest.mark.parametrize(
-    ("prefill_only", "skip_verify", "expect_target_spec", "expect_draft_spec"),
+    "mode,target_steps,draft_steps",
     [
-        (False, False, 3, 3),
-        (True, False, 0, 0),
+        ("no-draft", 0, 0),
+        ("decode", 3, 3),
+        ("context-only", 0, 0),
         pytest.param(
-            False,
-            True,
+            "skip-verify",
             0,
             3,
             marks=pytest.mark.skipif(
@@ -206,61 +182,62 @@ def test_mrv2_import_and_kv_init_without_speculation(monkeypatch):
         ),
     ],
 )
-def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(
-    monkeypatch, prefill_only: bool, skip_verify: bool, expect_target_spec: int, expect_draft_spec: int
-):
+def test_initialize_kv_cache_preserves_target_mapping(monkeypatch, mode, target_steps, draft_steps):
     from vllm.config import VllmConfig
     from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
-    sc = NS(
-        num_speculative_tokens=3,
-        prefill_context_kv_only=prefill_only,
-        prefill_skip_draft_verification=skip_verify,
-    )
-    sc.speculator_config = DFlashSpeculatorConfig(sc)
-    vc = _new(VllmConfig, speculative_config=sc, diffusion_config=None)
-    assert vc.num_scheduled_spec_tokens == expect_target_spec
-    assert sc.speculator_config.num_scheduled_spec_tokens == expect_draft_spec
+    context_only = mode == "context-only"
+    sc = speculator = None
+    names = ("target.0",)
+    blocks, slots = [20], [7]
+    if mode != "no-draft":
+        sc = NS(
+            num_speculative_tokens=3,
+            prefill_context_kv_only=context_only,
+            prefill_skip_draft_verification=mode == "skip-verify",
+        )
+        sc.speculator_config = DFlashSpeculatorConfig(sc)
+        assert sc.speculator_config.num_scheduled_spec_tokens == draft_steps
+        speculator = _new(df_spec.AscendDFlashSpeculator, draft_attn_layer_names={"draft.0"}, speculative_config=sc)
+        names = ("draft.0", "target.0")
+        blocks, slots = [10, 20], [3, 7]
 
-    sp = _new(df_spec.AscendDFlashSpeculator, draft_attn_layer_names={"draft.0"}, speculative_config=sc)
-    r, init_backend = _run_kv_cache_init(monkeypatch, ("draft.0", "target.0"), speculator=sp, spec_cfg=sc)
-
-    expect_draft = 0 if prefill_only else 1
-    assert [len(g[0].metadata_builders) for g in r.attn_groups] == [expect_draft, 1]
-    assert init_backend.call_args.kwargs["draft_layer_names"] == {"draft.0"}
-    assert init_backend.call_args.kwargs["no_attn_metadata_layer_names"] == ({"draft.0"} if prefill_only else set())
-    meta = _build_metadata(r, blocks=[10, 20], slots=[[3], [7]])
-    assert meta == ({"draft.0": (10, 3), "target.0": (20, 7)} if expect_draft else {"target.0": (20, 7)})
-
-
-_DS_MODELS = [
-    (dsv4, dsv4.DeepseekV4DSparkModel, dsv4.DSparkDeepseekV4ForCausalLM, "DeepseekV4DecoderLayer"),
-    (dsv41, dsv41.DeepseekV41DSparkModel, dsv41.DSparkDeepseekV41ForCausalLM, "DeepseekV41DSparkDecoderLayer"),
-]
+    assert _new(VllmConfig, speculative_config=sc, diffusion_config=None).num_scheduled_spec_tokens == target_steps
+    runner, init = _run_kv_cache_init(monkeypatch, names, speculator, sc)
+    assert init.call_args.kwargs["draft_layer_names"] == ({"draft.0"} if speculator else None)
+    assert init.call_args.kwargs["no_attn_metadata_layer_names"] == ({"draft.0"} if context_only else set())
+    # Filtering draft group 0 must leave the target at its original block and slot.
+    expected_counts = [int(not context_only), 1] if speculator else [1]
+    assert [len(groups[0].metadata_builders) for groups in runner.attn_groups] == expected_counts
+    meta = _build_metadata(runner, blocks, slots)
+    assert meta == ({"draft.0": (10, 3), "target.0": (20, 7)} if draft_steps else {"target.0": (20, 7)})
 
 
-@pytest.mark.parametrize(("mod", "model_cls", "lm_cls", "lattr"), _DS_MODELS)
-def test_deepseek_dspark_prefill_keeps_context_kv_without_oproj(monkeypatch, mod, model_cls, lm_cls, lattr: str):
-    cfg = NS(hc_mult=2, hidden_size=4, vocab_size=8, draft_vocab_size=None, dspark_block_size=4, num_hidden_layers=2)
-    cfg.dspark_target_layer_ids, cfg.dspark_markov_rank, cfg.n_mtp_layers, cfg.head_dim = [0], 2, 1, 4
-    cfg.rms_norm_eps, cfg.hc_eps, cfg.quantization_config = 1e-6, 1e-5, None
-    sc = NS(prefill_context_kv_only=True, draft_model_config=NS(hf_config=cfg, hf_text_config=cfg))
-    vc = NS(speculative_config=sc, parallel_config=NS(use_sequence_parallel_moe=False), quant_config=None)
-    vc.model_config = NS(dtype=torch.float16)
-    impl = MagicMock(spec=AscendDSAImpl)
-    cache = _mod(impl=impl, swa_cache_layer=_lin(), k_scale=nn.Parameter(torch.ones(1)))
+@pytest.mark.parametrize(
+    "model_cls,lm_cls",
+    [
+        (dsv4.DeepseekV4DSparkModel, dsv4.DSparkDeepseekV4ForCausalLM),
+        (dsv41.DeepseekV41DSparkModel, dsv41.DSparkDeepseekV41ForCausalLM),
+    ],
+)
+def test_deepseek_dspark_prefill_keeps_context_kv(model_cls, lm_cls):
+    cache = _mod(swa_cache_layer=_lin(), k_scale=nn.Parameter(torch.ones(1)))
     attn = _mod(kv_norm=nn.LayerNorm(4), wq_a=_lin(), dsa_attn=_mod(dsa_attn=cache))
-    layer = _mod(use_sequence_parallel_moe=False, self_attn=attn, mlp=_lin())
-
-    if mod is dsv41:
-        monkeypatch.setattr(mod, "normalize_deepseek_v41_config", lambda c: c)
-    attrs = ["VocabParallelEmbedding", "MergedColumnParallelLinear", "ColumnParallelLinear", "RMSNorm"]
-    for attr in (*attrs, "DSparkMarkovHead", "DSparkConfidenceHead"):
-        monkeypatch.setattr(mod, attr, lambda *_a, **_kw: _lin())
-    monkeypatch.setattr(mod, lattr, _fn(layer))
-    dm = model_cls(vllm_config=vc, prefix="model")
-    impl.reserve_oproj_buffers.assert_not_called()
-    lm = _new(lm_cls, model=dm)
-    kept = (dm.main_proj.weight, dm.main_norm.weight, dm.context_wkv_proj.weight, attn.kv_norm.weight)
-    kept = (*kept, cache.swa_cache_layer.weight, cache.k_scale)
-    _assert_retained(lm, kept, (dm.embed_tokens.weight, attn.wq_a.weight, layer.mlp.weight))
+    layer = _mod(self_attn=attn, mlp=_lin())
+    model = _new(
+        model_cls,
+        layers=nn.ModuleDict({"0": layer}),
+        main_proj=_lin(),
+        main_norm=_lin(),
+        context_wkv_proj=_lin(),
+        embed_tokens=_lin(),
+    )
+    kept = (
+        model.main_proj.weight,
+        model.main_norm.weight,
+        model.context_wkv_proj.weight,
+        attn.kv_norm.weight,
+        cache.swa_cache_layer.weight,
+        cache.k_scale,
+    )
+    _assert_retained(_new(lm_cls, model=model), kept, (model.embed_tokens.weight, attn.wq_a.weight, layer.mlp.weight))

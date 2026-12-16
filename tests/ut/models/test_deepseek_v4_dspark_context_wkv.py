@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
@@ -10,7 +11,8 @@ from vllm_ascend.models.deepseek_v4 import dspark as dspark_module
 from vllm_ascend.models.deepseek_v4.dspark import DeepseekV4DSparkModel
 
 
-def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
+@pytest.mark.parametrize("context_only", [False, True])
+def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, context_only):
     config = SimpleNamespace(
         hc_mult=4,
         hidden_size=8,
@@ -29,7 +31,7 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
     quant_config = object()
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
-            prefill_context_kv_only=False,
+            prefill_context_kv_only=context_only,
             draft_model_config=SimpleNamespace(hf_config=config),
         ),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -58,6 +60,9 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
 
     assert len(draft_impls) == 3
     for impl in draft_impls:
+        if context_only:
+            impl.reserve_oproj_buffers.assert_not_called()
+            continue
         assert impl._oproj_buffer_pool is model._oproj_buffer_pool
         impl.reserve_oproj_buffers.assert_called_once_with(
             torch.device(dspark_module.current_platform.device_type), torch.float16

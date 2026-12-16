@@ -150,23 +150,16 @@ def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register)
 
 @patch("vllm_ascend.ops.triton.dspark_swa_indices.register_dspark_swa_indices_warmup")
 @patch.object(kw, "HAS_TRITON", True)
-def test_dspark_walker_skips_eager_builders(mock_register):
-    """Eager-path builders compile lazily at first call; no pre-capture key."""
-    worker, _ = _make_worker()
-    group, _ = _make_dspark_builder(device_metadata=False)
+@pytest.mark.parametrize("context_only", [False, True], ids=["eager", "context-only"])
+def test_dspark_walker_skips_unused_warmup(mock_register, context_only):
+    worker, _ = _make_worker(speculative_config=SimpleNamespace(prefill_context_kv_only=context_only))
+    group, _ = _make_dspark_builder(device_metadata=context_only)
     worker.model_runner.speculator = SimpleNamespace(attn_groups=[group])
 
     assert kw._register_dspark_swa_indices_warmup(worker) == 0
     mock_register.assert_not_called()
-
-
-def test_dspark_warmup_skips_context_only_prefill():
-    worker, _ = _make_worker(speculative_config=SimpleNamespace(prefill_context_kv_only=True))
-    group, _ = _make_dspark_builder()
-    worker.model_runner.speculator = SimpleNamespace(attn_groups=[group])
-
-    assert kw._register_dspark_swa_indices_warmup(worker) == 0
-    group.get_metadata_builder.assert_not_called()
+    if context_only:
+        group.get_metadata_builder.assert_not_called()
 
 
 def test_v2_initialize_kv_cache_upstream_holds_registry_window():

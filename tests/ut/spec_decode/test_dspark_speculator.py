@@ -165,70 +165,41 @@ def test_process_weight_preserves_the_unrotated_projection():
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=3e-6)
 
 
-@pytest.mark.parametrize("lmhead_enabled", [False, True])
-@pytest.mark.parametrize("num_rows", [0, 3, 8, 9])
-def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows, lmhead_enabled):
+@pytest.mark.parametrize(
+    "num_rows,mode",
+    [(rows, mode) for rows in (0, 3, 8, 9) for mode in ("disabled", "tp")] + [(3, "adaptive"), (3, "context-only")],
+)
+def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows, mode):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
-    spec.context_kv_only = False
-    spec.max_num_reqs, spec.num_speculative_steps = 4, 2
-    inputs_seen = []
-    weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-
-    def compute_logits(hidden):
-        inputs_seen.append(hidden.clone())
-        return hidden @ weight
-
-    model = SimpleNamespace(compute_draft_logits=compute_logits)
-    monkeypatch.setattr(dspark_module, "lmhead_tp_enable", lambda: lmhead_enabled)
-    spec._lmhead_tp_wrap_draft_logits(model)
-    hidden = torch.arange(num_rows * 2, dtype=torch.float32).reshape(num_rows, 2)
-
-    if lmhead_enabled and num_rows > 8:
-        with pytest.raises(ValueError, match="exceed the group-agreed capacity"):
-            model.compute_draft_logits(hidden)
-        assert inputs_seen == []
-    else:
-        torch.testing.assert_close(model.compute_draft_logits(hidden), hidden @ weight)
-        assert inputs_seen[0].shape == (8 if lmhead_enabled else num_rows, 2)
-        torch.testing.assert_close(inputs_seen[0][:num_rows], hidden)
-        assert torch.count_nonzero(inputs_seen[0][num_rows:]) == 0
-        if not lmhead_enabled:
-            assert model.compute_draft_logits is compute_logits
-
-
-@pytest.mark.parametrize("context_only", [False, True])
-def test_dspark_adaptive_verification_with_lmhead_tp(monkeypatch, context_only):
-    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = mode == "context-only"
     spec.max_num_reqs, spec.num_speculative_steps = 4, 2
     spec.use_local_argmax_reduction = False
-    spec.enable_adaptive_verification = True
-    spec.context_kv_only = context_only
+    spec.enable_adaptive_verification = mode == "adaptive"
     weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    inputs_seen = []
-
-    def compute_logits(hidden):
-        inputs_seen.append(hidden.clone())
-        return hidden @ weight
-
+    compute_logits = MagicMock(side_effect=lambda hidden: hidden @ weight)
     model = SimpleNamespace(compute_draft_logits=compute_logits)
-
-    monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: True)
-    monkeypatch.setattr(dspark_module, "lmhead_tp_enable", lambda: True)
-
-    spec._lmhead_tp_validate_draft_sampling()
+    for module in (dspark_module, lmhead_tp_utils):
+        monkeypatch.setattr(module, "lmhead_tp_enable", lambda: mode != "disabled")
+    if mode == "adaptive":
+        spec._lmhead_tp_validate_draft_sampling()
     spec._lmhead_tp_wrap_draft_logits(model)
-    if context_only:
-        assert model.compute_draft_logits is compute_logits
-        return
-    hidden = torch.arange(6, dtype=torch.float32).reshape(3, 2)
-    logits = model.compute_draft_logits(hidden)
 
-    assert len(inputs_seen) == 1
-    assert inputs_seen[0].shape == (8, 2)
-    torch.testing.assert_close(inputs_seen[0][:3], hidden)
-    assert torch.count_nonzero(inputs_seen[0][3:]) == 0
-    assert logits.shape == (3, 3)
-    torch.testing.assert_close(logits, hidden @ weight)
+    if mode in ("disabled", "context-only"):
+        assert model.compute_draft_logits is compute_logits
+    if spec.context_kv_only:
+        return
+    hidden = torch.arange(num_rows * 2, dtype=torch.float32).reshape(num_rows, 2)
+    if mode != "disabled" and num_rows > 8:
+        with pytest.raises(ValueError, match="exceed the group-agreed capacity"):
+            model.compute_draft_logits(hidden)
+        compute_logits.assert_not_called()
+        return
+    torch.testing.assert_close(model.compute_draft_logits(hidden), hidden @ weight)
+    compute_logits.assert_called_once()
+    padded = compute_logits.call_args.args[0]
+    assert padded.shape == (num_rows if mode == "disabled" else 8, 2)
+    torch.testing.assert_close(padded[:num_rows], hidden)
+    assert torch.count_nonzero(padded[num_rows:]) == 0
 
 
 def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):

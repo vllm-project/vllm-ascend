@@ -501,8 +501,8 @@ def test_v41_draft_context_store_routes_packed_a5_cache_to_device_writer():
     torch.testing.assert_close(updates, values.squeeze(1))
 
 
-@pytest.mark.parametrize("draft_vocab_size", [None, 16])
-def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab_size):
+@pytest.mark.parametrize("draft_vocab_size,context_only", [(None, False), (16, False), (None, True)])
+def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab_size, context_only):
     config = SimpleNamespace(
         hc_mult=4,
         hidden_size=8,
@@ -518,7 +518,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     quant_config = object()
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
-            prefill_context_kv_only=False,
+            prefill_context_kv_only=context_only,
             draft_model_config=SimpleNamespace(
                 hf_text_config=config,
                 hf_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
@@ -566,6 +566,9 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     assert model.layers["42"].markov_head is model.markov_head
     assert len(draft_impls) == 3
     for impl in draft_impls:
+        if context_only:
+            impl.reserve_oproj_buffers.assert_not_called()
+            continue
         assert impl._oproj_buffer_pool is model._oproj_buffer_pool
         impl.reserve_oproj_buffers.assert_called_once_with(torch.device(current_platform.device_type), torch.float16)
 

@@ -126,12 +126,9 @@ def _kv_cache_config(
     )
 
 
-def _group(spec: MambaSpec):
-    return SimpleNamespace(
-        kernel_block_size=None,
-        kv_cache_group_id=0,
-        kv_cache_spec=spec,
-        layer_names=["linear_attn"],
+def _group(spec, builder=None, *, name="linear_attn", group_id=0):
+    return attn_utils.AttentionGroup(
+        _FakeAttentionBackend, [name], spec, group_id, metadata_builders=[] if builder is None else [builder]
     )
 
 
@@ -617,10 +614,7 @@ def test_pcp_builds_metadata_in_one_device_lifecycle(graph_mode, for_capture, is
         defer_device_metadata=lambda **kwargs: nullcontext(),
         take_device_metadata_tasks=MagicMock(return_value=(task,)),
     )
-    groups = [
-        [SimpleNamespace(kv_cache_spec=spec, metadata_builders=[provider], get_metadata_builder=lambda _: provider)]
-        for spec in (object(), _mamba_spec())
-    ]
+    groups = [[_group(object(), provider)], [_group(_mamba_spec(), provider, group_id=1)]]
     local_batch = SimpleNamespace(is_dummy=is_dummy)
     use_global_mamba = not is_dummy or is_decode_sharded
     context = SimpleNamespace(
@@ -1524,8 +1518,8 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     indices = torch.arange(24 * 6 * 4, dtype=torch.int32).view(24, 6, 4)
     gather = MagicMock(return_value=indices)
     builders = [SimpleNamespace(mamba_aligned_state_indices=None) for _ in range(24)]
-    groups = [[SimpleNamespace(metadata_builders=[b], get_metadata_builder=lambda _, b=b: b)] for b in builders]
-    groups[0] = [SimpleNamespace(metadata_builders=[])]
+    spec = _mamba_spec()
+    groups = [[_group(spec, b if i else None, group_id=i)] for i, b in enumerate(builders)]
     state = _MetadataState(
         vllm_config=SimpleNamespace(num_speculative_tokens=3, num_scheduled_spec_tokens=3, parallel_config=None),
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
@@ -1583,19 +1577,13 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
         builder = object.__new__(cls)
         builder.supports_update_block_table = True
         builder.graph_state_updater = object()
-        return SimpleNamespace(
-            layer_names=[name],
-            kv_cache_spec=cache_spec,
-            metadata_builders=[builder],
-            get_metadata_builder=lambda _: builder,
-        )
+        return _group(cache_spec, builder, name=name)
 
     owner = group("owner", AscendGDNAttentionMetadataBuilder, spec)
     follower = group("follower", AscendGDNAttentionMetadataBuilder, spec)
     other_spec = group("other_spec", AscendGDNAttentionMetadataBuilder, replace(spec, block_size=spec.block_size * 2))
     host = group("host", AscendGDNHostMetadataBuilder, spec)
-    empty = SimpleNamespace(metadata_builders=[])
-    groups = [[owner], [empty], [other_spec, follower], [host]]
+    groups = [[owner], [_group(spec)], [other_spec, follower], [host]]
     built, followers = mamba_hybrid_module._partition_gdn_groups(groups)
     assert built == [[owner], [], [other_spec], [host]]
     assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(2, follower, "owner")]
@@ -1746,13 +1734,7 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     def make_group(group_id, name, builder):
         builder.build = MagicMock(side_effect=build)
         builder.build_for_cudagraph_capture = MagicMock(side_effect=lambda common: builder.build(0, common))
-        return attn_utils.AttentionGroup(
-            backend=_FakeAttentionBackend,
-            layer_names=[name],
-            kv_cache_spec=spec,
-            kv_cache_group_id=group_id,
-            metadata_builders=[builder],
-        )
+        return _group(spec, builder, name=name, group_id=group_id)
 
     gdn_builders = [object.__new__(AscendGDNAttentionMetadataBuilder) for _ in range(3)]
     groups = []
