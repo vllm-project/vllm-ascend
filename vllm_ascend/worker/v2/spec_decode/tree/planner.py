@@ -133,7 +133,7 @@ class BatchTreePlan:
     draft_tokens: torch.Tensor  # [M] int64 (token id per node, including root)
     parent: torch.Tensor  # [M] int32 request-relative parent (-1 for roots)
     query_start_loc: torch.Tensor  # [B + 1] int32 cumulative token counts
-    anc: torch.Tensor  # [M, D_MAX] int32 request-relative ancestor table
+    ancestors: torch.Tensor  # [M, D_MAX] int32 request-relative ancestor table
     depth: torch.Tensor  # [M] int32 depth (= RoPE offset relative to root)
     tree_mask_i8: torch.Tensor  # [M, T_MAX] int8 (1=ancestor/self, 0=masked)
     is_branched: torch.Tensor  # [B] bool (False = plain chain)
@@ -175,7 +175,7 @@ def plan_batch_trees(
             draft_tokens=torch.empty((0,), dtype=torch.long),
             parent=torch.empty((0,), dtype=torch.int32),
             query_start_loc=torch.zeros((1,), dtype=torch.int32),
-            anc=torch.empty((0, max_depth), dtype=torch.int32),
+            ancestors=torch.empty((0, max_depth), dtype=torch.int32),
             depth=torch.empty((0,), dtype=torch.int32),
             tree_mask_i8=torch.empty((0, t_max), dtype=torch.int8),
             is_branched=torch.empty((0,), dtype=torch.bool),
@@ -243,20 +243,20 @@ def plan_batch_trees(
     parent_t = torch.tensor(all_parents, dtype=torch.int32)
     qsl_t = torch.tensor(qsl, dtype=torch.int32)
     validate_tree(parent_t, qsl_t, t_max=t_max, max_depth=max_depth)
-    anc, depth = ancestor_table(parent_t, qsl_t, max_depth=max_depth)
+    ancestors, depth = ancestor_table(parent_t, qsl_t, max_depth=max_depth)
 
     total = parent_t.numel()
     mask_i8 = torch.zeros((total, t_max), dtype=torch.int8)
     for t in range(total):
         d = int(depth[t])
         for k in range(d + 1):
-            mask_i8[t, int(anc[t, k])] = 1
+            mask_i8[t, int(ancestors[t, k])] = 1
 
     return BatchTreePlan(
         draft_tokens=torch.tensor(all_tokens, dtype=torch.long),
         parent=parent_t,
         query_start_loc=qsl_t,
-        anc=anc,
+        ancestors=ancestors,
         depth=depth,
         tree_mask_i8=mask_i8,
         is_branched=torch.tensor(is_branched, dtype=torch.bool),

@@ -42,7 +42,7 @@ def _gdn_tree_conv1d_kernel(
     conv_state_ptr,
     conv_state_indices_ptr,
     query_start_loc_ptr,
-    anc_ptr,
+    ancestors_ptr,
     depth_ptr,
     hist_offset_ptr,
     out_ptr,
@@ -150,15 +150,17 @@ def _gdn_tree_conv1d_kernel(
         for w in tl.static_range(KERNEL_WIDTH):
             lag = (KERNEL_WIDTH - 1) - w
             w_val = w0 if w == 0 else (w1 if w == 1 else (w2 if w == 2 else (w3 if w == 3 else (w4 if w == 4 else w5))))
-            anc_idx = d_i - lag
-            if anc_idx >= 0:
-                mask_anc = anc_idx >= 0
-                src_pos = tl.load(anc_ptr + token * DMAX + tl.where(mask_anc, anc_idx, 0), mask=mask_anc, other=0).to(
-                    tl.int64
-                )
+            ancestors_idx = d_i - lag
+            if ancestors_idx >= 0:
+                mask_ancestors = ancestors_idx >= 0
+                src_pos = tl.load(
+                    ancestors_ptr + token * DMAX + tl.where(mask_ancestors, ancestors_idx, 0),
+                    mask=mask_ancestors,
+                    other=0,
+                ).to(tl.int64)
                 x_val = tl.load(x_base + src_pos * stride_x_token, mask=mask_d, other=0.0).to(tl.float32)
             else:
-                hist_idx = (KERNEL_WIDTH - 1) + anc_idx
+                hist_idx = (KERNEL_WIDTH - 1) + ancestors_idx
                 x_val = tl.where(hist_idx == 0, h0, zeros_d)
                 if KERNEL_WIDTH >= 3:
                     x_val = tl.where(hist_idx == 1, h1, x_val)
@@ -209,14 +211,14 @@ def gdn_tree_conv1d(
     activation: str | None = "silu",
     null_block_id: int = 0,
     out: torch.Tensor | None = None,
-    anc: torch.Tensor | None = None,
+    ancestors: torch.Tensor | None = None,
     depth: torch.Tensor | None = None,
     hist_offset: torch.Tensor | None = None,
     validate: bool = True,
 ) -> torch.Tensor:
     """Tree causal conv1d verify on Ascend NPU.
 
-    Pass precomputed device tensors ``anc`` (``[T, D_MAX]``) and ``depth``
+    Pass precomputed device tensors ``ancestors`` (``[T, D_MAX]``) and ``depth``
     (``[T]``) with ``validate=False`` in serving so no host sync occurs per
     layer and the launch remains ACL-graph capturable.
     """
@@ -238,15 +240,15 @@ def gdn_tree_conv1d(
     if query_start_loc.numel() != batch + 1:
         raise ValueError("query_start_loc length must equal batch + 1")
 
-    if validate or anc is None or depth is None:
+    if validate or ancestors is None or depth is None:
         if parent is None:
-            raise ValueError("`parent` is required when `validate=True` or `anc`/`depth` are omitted")
+            raise ValueError("`parent` is required when `validate=True` or `ancestors`/`depth` are omitted")
         p_cpu, qsl_cpu = parent.cpu(), query_start_loc.cpu()
         if validate:
             validate_tree(p_cpu, qsl_cpu, t_max=max_query_len)
-        if anc is None or depth is None:
-            anc, depth = ancestor_table(p_cpu, qsl_cpu, max_depth=D_MAX)
-    anc = anc.to(device=x.device, dtype=torch.int32)
+        if ancestors is None or depth is None:
+            ancestors, depth = ancestor_table(p_cpu, qsl_cpu, max_depth=D_MAX)
+    ancestors = ancestors.to(device=x.device, dtype=torch.int32)
     depth = depth.to(device=x.device, dtype=torch.int32)
 
     if out is None:
@@ -261,7 +263,7 @@ def gdn_tree_conv1d(
             conv_state_ptr=conv_state,
             conv_state_indices_ptr=conv_state_indices,
             query_start_loc_ptr=query_start_loc,
-            anc_ptr=anc,
+            ancestors_ptr=ancestors,
             depth_ptr=depth,
             hist_offset_ptr=hist_offset if hist_offset is not None else query_start_loc,
             out_ptr=out,

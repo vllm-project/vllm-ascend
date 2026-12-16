@@ -69,7 +69,7 @@ def _tree_conv1d_ref(
     qsl: torch.Tensor,
 ) -> torch.Tensor:
     width = weight.shape[0]
-    anc, depth = ancestor_table(parent, qsl, max_depth=D_MAX)
+    ancestors, depth = ancestor_table(parent, qsl, max_depth=D_MAX)
     out = torch.empty_like(x)
     qsl_list = qsl.tolist()
     for b in range(len(qsl_list) - 1):
@@ -81,7 +81,7 @@ def _tree_conv1d_ref(
             for w in range(width):
                 lag = (width - 1) - w
                 if d_i >= lag:
-                    val = x[bos + int(anc[tok, d_i - lag])]
+                    val = x[bos + int(ancestors[tok, d_i - lag])]
                 else:
                     val = hist[b, (width - 1) + (d_i - lag)]
                 acc = acc + weight[w] * val
@@ -101,9 +101,9 @@ def _conv_hist_after_accept_ref(
     qsl_list = qsl.tolist()
     for b in range(hist.shape[0]):
         bos = qsl_list[b]
-        clen = int(commit_lens[b])
+        commit_len = int(commit_lens[b])
         for h in range(hist_len):
-            step = clen + h - hist_len
+            step = commit_len + h - hist_len
             if step < 0:
                 out[b, h] = hist[b, hist_len + step]
             else:
@@ -152,7 +152,7 @@ def test_gdn_tree_verify_chain_and_deep_branches_bit_exact():
     ck2_d = ck2.to(DEV)
     rep2_d = torch.full((len(deep_parents) + 1, HV, T_MAX, V + K + 1), float("nan"), device=DEV)
     inp2_d = {k: v.to(DEV) for k, v in inp2.items()}
-    anc2, depth2 = ancestor_table(meta2["parent"], meta2["query_start_loc"], max_depth=D_MAX)
+    ancestors2, depth2 = ancestor_table(meta2["parent"], meta2["query_start_loc"], max_depth=D_MAX)
     out2 = gdn_tree_verify(
         **inp2_d,
         checkpoint_state=ck2_d,
@@ -161,7 +161,7 @@ def test_gdn_tree_verify_chain_and_deep_branches_bit_exact():
         state_indices=meta2["state_indices"].to(DEV),
         parent=meta2["parent"].to(DEV),
         spec_query_len=T_MAX,
-        anc=anc2.to(DEV),
+        ancestors=ancestors2.to(DEV),
         depth=depth2.to(DEV),
         validate=False,
     )
@@ -169,7 +169,7 @@ def test_gdn_tree_verify_chain_and_deep_branches_bit_exact():
     bos = 0
     for r, p in enumerate(deep_parents):
         for t in range(len(p)):
-            path = anc2[bos + t, : int(depth2[bos + t]) + 1].tolist()
+            path = ancestors2[bos + t, : int(depth2[bos + t]) + 1].tolist()
             g_idx = [bos + j for j in path]
             sub = {
                 k: (val[:, g_idx] if k in ("q", "k", "v") else val[g_idx]) if k in ("a", "b", "q", "k", "v") else val
@@ -199,7 +199,7 @@ def test_gdn_tree_conv1d_and_commit_align_mode_exact():
     qsl_cpu = _qsl(parents)
     tokens = int(qsl_cpu[-1])
     parent_cpu = torch.tensor(sum(parents, []), dtype=torch.int32)
-    anc_cpu, depth_cpu = ancestor_table(parent_cpu, qsl_cpu, max_depth=D_MAX)
+    ancestors_cpu, depth_cpu = ancestor_table(parent_cpu, qsl_cpu, max_depth=D_MAX)
 
     g = torch.Generator().manual_seed(11)
     dim = 512
@@ -222,7 +222,7 @@ def test_gdn_tree_conv1d_and_commit_align_mode_exact():
         max_query_len=T_MAX,
         bias=b_cpu.to(DEV),
         activation="silu",
-        anc=anc_cpu.to(DEV),
+        ancestors=ancestors_cpu.to(DEV),
         depth=depth_cpu.to(DEV),
         validate=False,
     )
@@ -264,7 +264,7 @@ def test_gdn_tree_conv1d_and_commit_align_mode_exact():
     rep_layers = [torch.zeros(cb + 1, HV, T_MAX, V + K + 1, device=DEV) for _ in range(2)]
     inp_d = {k: val.to(DEV) for k, val in inp.items()}
     si_c = torch.arange(1, cb + 1, dtype=torch.int32, device=DEV)
-    anc_c, depth_c = ancestor_table(meta["parent"], meta["query_start_loc"], max_depth=D_MAX)
+    ancestors_c, depth_c = ancestor_table(meta["parent"], meta["query_start_loc"], max_depth=D_MAX)
     for layer_idx in range(2):
         gdn_tree_verify(
             **inp_d,
@@ -275,7 +275,7 @@ def test_gdn_tree_conv1d_and_commit_align_mode_exact():
             replay_indices=si_c,
             parent=meta["parent"].to(DEV),
             spec_query_len=T_MAX,
-            anc=anc_c.to(DEV),
+            ancestors=ancestors_c.to(DEV),
             depth=depth_c.to(DEV),
             validate=False,
         )
@@ -283,7 +283,7 @@ def test_gdn_tree_conv1d_and_commit_align_mode_exact():
     c_paths = [[0, 6, 7, 8], [0, 1, 2, 4, 5], [0, 1, 2]]
     bnd_lens = [2, 3, 0]
     acc_d = torch.full((cb, D_MAX), -1, dtype=torch.int32, device=DEV)
-    clens_d = torch.tensor([len(p) for p in c_paths], dtype=torch.int32, device=DEV)
+    commit_lens_d = torch.tensor([len(p) for p in c_paths], dtype=torch.int32, device=DEV)
     for r, p in enumerate(c_paths):
         acc_d[r, : len(p)] = torch.tensor(p, dtype=torch.int32, device=DEV)
     bnd_idx = torch.tensor([cb + 1, cb + 2, 0], dtype=torch.int32, device=DEV)
@@ -302,7 +302,7 @@ def test_gdn_tree_conv1d_and_commit_align_mode_exact():
         table,
         si_c,
         acc_d,
-        clens_d,
+        commit_lens_d,
         si_c.clone(),
         bnd_idx,
         bnd_rec_lens,
