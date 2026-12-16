@@ -1,3 +1,6 @@
+import asyncio
+import time
+
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -67,31 +70,79 @@ def test_render_metrics_reflects_scheduler_state_and_request_timings():
     assert samples[("pd_proxy_prefill_seconds_bucket", (("le", "+Inf"),))] == 1.0
 
 
-def test_failures_and_cancellations_are_separated_by_result():
+def test_every_admitted_request_is_counted_once_in_requests_total():
     scheduler = build_scheduler()
-    # A request that never reached the decode backend: recorded without payload.
-    scheduler.record_failure("prefill")
-
-    for failed_stage, expected_result in (("decode_stream", "error"), ("cancelled", "cancelled")):
+    # Every stage a request can fail in, plus cancellation, which is a result of
+    # its own rather than a pipeline failure.
+    failures = ("prefill", "decode_pick", "decode_status", "decode_connect", "decode_stream", "cancelled")
+    for stage in failures:
         prefiller = scheduler.begin_request(10.0)
-        decoder = scheduler.pick_decoder(10.0)
         scheduler.finish_request(
             prefiller["key"],
             10.0,
-            decoder["key"],
-            10.0,
+            None,
+            0.0,
             True,
-            {"e2e_seconds": 1.0, "failed_stage": failed_stage},
+            {"failed_stage": stage, "e2e_seconds": 1.0},
         )
 
     samples = parse_samples(proxy.render_metrics(scheduler.metrics_snapshot()))
 
-    assert samples[("pd_proxy_requests_failed_total", (("stage", "prefill"),))] == 1.0
-    assert samples[("pd_proxy_requests_failed_total", (("stage", "decode_stream"),))] == 1.0
-    assert samples[("pd_proxy_requests_total", (("result", "error"),))] == 1.0
+    # An early failure in the prefiller leg is counted by the same finish_request
+    # call that releases it, so the result label always sums to the requests the
+    # proxy admitted.
+    assert sum(value for (name, _), value in samples.items() if name == "pd_proxy_requests_total") == len(failures)
+    assert samples[("pd_proxy_requests_total", (("result", "error"),))] == 5.0
     assert samples[("pd_proxy_requests_total", (("result", "cancelled"),))] == 1.0
-    # A cancelled request has no first decode chunk, so the KV leg is not sampled.
+    assert samples[("pd_proxy_requests_failed_total", (("stage", "prefill"),))] == 1.0
+    assert samples[("pd_proxy_requests_failed_total", (("stage", "decode_status"),))] == 1.0
+    assert samples[("pd_proxy_requests_failed_total", (("stage", "decode_stream"),))] == 1.0
+    assert samples.get(("pd_proxy_requests_failed_total", (("stage", "cancelled"),))) is None
+    # Failed requests still contribute the time they spent inside the proxy.
+    assert samples[("pd_proxy_request_seconds_count", ())] == float(len(failures))
+    # No first decode chunk ever arrived, so the KV leg was never sampled.
     assert samples[("pd_proxy_kv_wait_seconds_count", ())] == 0.0
+    assert samples[("pd_proxy_inflight_requests", ())] == 0.0
+
+
+class RecordingRuntime:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple, dict]] = []
+
+    async def schedule(self, method, /, *args, **kwargs):
+        self.calls.append((method, args, kwargs))
+
+
+def test_aborted_prefill_selection_reports_metrics_through_finish_request():
+    runtime = RecordingRuntime()
+    metrics = proxy._failure_metrics("decode_status", time.monotonic())
+
+    asyncio.run(
+        proxy._abort_prefill_selection(runtime, "127.0.0.1:19001", 5.0, is_initial_request=True, metrics=metrics)
+    )
+
+    method, args, kwargs = runtime.calls[0]
+    assert method == "finish_request"
+    assert args == ("127.0.0.1:19001", 5.0, None, 0.0)
+    assert kwargs["release_prefill_kv"] is True
+    assert kwargs["metrics"] is metrics
+
+
+def test_aborted_recompute_only_releases_its_prefill_reservation():
+    runtime = RecordingRuntime()
+
+    asyncio.run(proxy._abort_prefill_selection(runtime, "127.0.0.1:19001", 5.0, is_initial_request=False))
+
+    # The enclosing request reports once, so this path must not finish it.
+    assert [call[0] for call in runtime.calls] == ["release_prefill_kv"]
+
+
+def test_failure_metrics_carry_the_stage_and_the_elapsed_time():
+    metrics = proxy._failure_metrics("prefill", time.monotonic() - 1.5)
+    assert metrics["failed_stage"] == "prefill"
+    assert metrics["e2e_seconds"] >= 1.5
+    # A caller without a request timer still reports the stage.
+    assert proxy._failure_metrics("prefill", None) == {"failed_stage": "prefill"}
 
 
 def test_taint_waiting_and_scale_events_are_exposed():

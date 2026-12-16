@@ -117,6 +117,10 @@
 # aggregated inside the shared scheduler, so they stay correct with
 # `--workers > 1` and no PROMETHEUS_MULTIPROC_DIR setup is required.
 #
+# Every admitted request is counted once in `pd_proxy_requests_total`, including
+# one that fails in the prefiller leg or before the decode stream is opened, and
+# `pd_proxy_requests_failed_total{stage}` says where it stopped.
+#
 # A typical scrape configuration looks like:
 #
 #   - job_name: pd-proxy
@@ -379,6 +383,9 @@ PROXY_COUNTERS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 # Histogram families: name -> (help text, bucket upper bounds).
+# ``pd_proxy_request_seconds`` deliberately carries no ``result`` label: it
+# measures every admitted request, failures included, while the outcome split
+# comes from ``pd_proxy_requests_total`` without multiplying histogram series.
 PROXY_HISTOGRAMS: dict[str, tuple[str, tuple[float, ...]]] = {
     "pd_proxy_prefill_seconds": (
         "Proxy scheduling plus prefiller round trip, measured on the first attempt of a request.",
@@ -736,11 +743,6 @@ class SharedProxyScheduler:
             }
             snapshot.update(self.metrics.snapshot())
             return snapshot
-
-    def record_failure(self, stage: str) -> None:
-        """Count a request that failed before its metrics payload could be collected."""
-        with self._lock:
-            self.metrics.inc("pd_proxy_requests_failed_total", stage=stage)
 
     def _record_metrics_no_lock(self, metrics: dict[str, Any] | None) -> None:
         if not metrics:
@@ -1340,11 +1342,33 @@ async def _abort_prefill_selection(
     prefiller_score: float,
     *,
     is_initial_request: bool,
+    metrics: dict[str, Any] | None = None,
 ) -> None:
     if is_initial_request:
-        await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True)
+        # A failed initial request still has to leave the in-flight gauge and be
+        # counted in pd_proxy_requests_total, so its metrics payload is recorded
+        # by the same finish_request call that releases its reservations.
+        await runtime.schedule(
+            "finish_request",
+            prefiller_key,
+            prefiller_score,
+            None,
+            0.0,
+            release_prefill_kv=True,
+            metrics=metrics,
+        )
     else:
+        # A recompute is part of a request that is already being tracked, so its
+        # failure is reported once by that request's own finish_request.
         await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
+
+
+def _failure_metrics(stage: str, request_started_at: float | None) -> dict[str, Any]:
+    """Metrics payload for a request that fails before its decode stream starts."""
+    metrics: dict[str, Any] = {"failed_stage": stage}
+    if request_started_at is not None:
+        metrics["e2e_seconds"] = time.monotonic() - request_started_at
+    return metrics
 
 
 async def _finish_instance(
@@ -1379,6 +1403,7 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    request_started_at: float | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
@@ -1402,9 +1427,14 @@ async def assign_instances(
             base_delay=args.retry_delay,
         )
     except (Exception, asyncio.CancelledError) as exc:
-        if is_initial_request and not isinstance(exc, asyncio.CancelledError):
-            await runtime.schedule("record_failure", "prefill")
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+        stage = "cancelled" if isinstance(exc, asyncio.CancelledError) else "prefill"
+        await _abort_prefill_selection(
+            runtime,
+            prefiller_key,
+            prefiller_score,
+            is_initial_request=is_initial_request,
+            metrics=_failure_metrics(stage, request_started_at) if is_initial_request else None,
+        )
         raise
 
     response_json = response.json()
@@ -1420,9 +1450,14 @@ async def assign_instances(
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
     except (Exception, asyncio.CancelledError) as exc:
-        if is_initial_request and not isinstance(exc, asyncio.CancelledError):
-            await runtime.schedule("record_failure", "decode_pick")
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+        stage = "cancelled" if isinstance(exc, asyncio.CancelledError) else "decode_pick"
+        await _abort_prefill_selection(
+            runtime,
+            prefiller_key,
+            prefiller_score,
+            is_initial_request=is_initial_request,
+            metrics=_failure_metrics(stage, request_started_at) if is_initial_request else None,
+        )
         if decoder_key is not None:
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
         raise
@@ -1485,7 +1520,13 @@ async def handle_completions_impl(api: str, request: Request):
             req_data["request_id"] = request_id
         req_body = await request.body()
         request_length = len(req_body)
-        instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
+        instance_info = await assign_instances(
+            api,
+            req_data,
+            request_length,
+            is_initial_request=True,
+            request_started_at=request_started_at,
+        )
         prefill_done_at = time.monotonic()
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
@@ -1527,15 +1568,23 @@ async def handle_completions_impl(api: str, request: Request):
         except StopAsyncIteration:
             preopened_first = b""
         except httpx.HTTPStatusError as exc:
-            await runtime.schedule("record_failure", "decode_status")
-            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            await _finish_instance(
+                runtime,
+                instance_info,
+                release_prefill_kv=True,
+                metrics=_failure_metrics("decode_status", request_started_at),
+            )
             request_released = True
             return Response(
                 content=exc.response.content, status_code=exc.response.status_code, media_type="application/json"
             )
         except httpx.RequestError as exc:
-            await runtime.schedule("record_failure", "decode_connect")
-            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            await _finish_instance(
+                runtime,
+                instance_info,
+                release_prefill_kv=True,
+                metrics=_failure_metrics("decode_connect", request_started_at),
+            )
             request_released = True
             # Log details server-side only: the exception text can carry
             # request-controlled data and must not be echoed to the client.
@@ -1797,7 +1846,12 @@ async def handle_completions_impl(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print("".join(traceback.format_exception(*exc_info)))
         if not request_released and "instance_info" in locals():
-            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            await _finish_instance(
+                runtime,
+                instance_info,
+                release_prefill_kv=True,
+                metrics=_failure_metrics("proxy_error", request_started_at),
+            )
             request_released = True
         if isinstance(e, IncompleteNonStreamResponseError):
             return JSONResponse(
