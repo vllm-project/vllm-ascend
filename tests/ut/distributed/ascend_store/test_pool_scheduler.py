@@ -264,6 +264,7 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )

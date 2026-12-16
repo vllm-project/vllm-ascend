@@ -58,8 +58,10 @@ def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache
     from vllm.v1.core.kv_cache_planning import plan_kv_cache
 
     from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
+    from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages
 
     scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
+    scheduler.pp_group_owner_stages = attach_group_owner_stages(workers, vllm_config.parallel_config)
     # Core now builds a separate, tensor-free scheduler config. Only the
     # worker builder sees the transfer role and physical reuse allocation.
     if not is_qsa_hisparse_enabled(vllm_config):

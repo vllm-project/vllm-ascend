@@ -47,9 +47,10 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs`
+#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs` (v0.35.0)
+#   2. `vllm.v1.engine.core.plan_kv_cache` (main, via patch_engine_core)
 #    Why:
-#       The scheduler keeps only one worker's projected cache config, so it
+#       On v0.35.0 the scheduler keeps one worker's projected config and
 #       cannot tell which PP stage owns a group that is empty on that worker.
 #       This includes global-only layers such as PLE state and draft-only
 #       groups, not just one model.

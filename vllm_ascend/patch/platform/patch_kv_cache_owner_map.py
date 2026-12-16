@@ -3,10 +3,9 @@
 
 """Attach PP cache-group ownership to resolved KV cache configs.
 
-The scheduler receives only one worker's projected config, so it cannot tell
-which PP stage owns a group that is empty on that worker. Upstream exposes the
-complete worker config list to ``get_kv_cache_configs``; capture the ownership
-there and keep it on the config object for the layerwise key builder.
+Collect group owners from the worker projections before Mooncake builds keys.
+On v0.35 the scheduler receives one worker's projected config. On main the
+engine also needs the map on its separate scheduler config.
 """
 
 import functools
@@ -15,6 +14,8 @@ from typing import Any
 
 import vllm.v1.core.kv_cache_planning as _kv_cache_planning
 import vllm.v1.engine.core as _engine_core
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def collect_group_owner_stages(
@@ -55,33 +56,22 @@ def collect_group_owner_stages(
 def attach_group_owner_stages(
     kv_cache_configs: Sequence[Any],
     parallel_config: Any,
-) -> None:
-    """Attach the PP owner map to every resolved worker cache config."""
+) -> dict[int, tuple[int, ...]]:
+    """Attach the PP owner map to the workers and return it for the scheduler."""
     owner_stages = collect_group_owner_stages(kv_cache_configs, parallel_config)
     for config in kv_cache_configs:
         config.pp_group_owner_stages = owner_stages
+    return owner_stages
 
 
-_OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
-_PATCHED = False
+if vllm_version_is("0.35.0"):
+    _OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
 
+    @functools.wraps(_OriginalGetKVCacheConfigs)
+    def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
+        configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
+        attach_group_owner_stages(configs, vllm_config.parallel_config)
+        return configs
 
-@functools.wraps(_OriginalGetKVCacheConfigs)
-def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
-    # Keep the second parameter version-specific: vLLM main calls it
-    # layer_configs, while v0.34.0 calls it kv_cache_specs.
-    configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
-    attach_group_owner_stages(configs, vllm_config.parallel_config)
-    return configs
-
-
-def _apply_patch() -> None:
-    global _PATCHED
-    if _PATCHED:
-        return
-    _PATCHED = True
     _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
     _engine_core.get_kv_cache_configs = _get_kv_cache_configs
-
-
-_apply_patch()
