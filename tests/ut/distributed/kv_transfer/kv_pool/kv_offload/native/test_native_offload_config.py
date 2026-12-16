@@ -8,7 +8,7 @@ import pytest
 import torch
 from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build_offloading_config
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheStage
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.utils import refresh_block_size, vllm_version_is
@@ -26,6 +26,8 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
     )
     vllm_config = SimpleNamespace(
         cache_config=cache_config,
+        # build_offloading_config reads attention_config.hisparse_config to
+        # size the default offload capacity for an auto-configured HiSparse tier.
         attention_config=SimpleNamespace(hisparse_config=None),
         kv_transfer_config=transfer_config,
         parallel_config=ParallelConfig(),
@@ -51,17 +53,15 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
         head_size=3,
         dtype=torch.bfloat16,
     )
+    layer_names = frozenset({"model.layers.0.self_attn"})
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["model.layers.0.self_attn"], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=spec)],
     )
     if not vllm_version_is("0.35.0"):
-        from vllm.v1.kv_cache_interface import KVCacheStage
-
-        kv_cache_config.pipeline_stages = (
-            KVCacheStage(bytes_per_block=spec.page_size_bytes, layers=frozenset({"model.layers.0.self_attn"})),
-        )
+        # Main sizes the offload chunk from the stage with the largest blocks.
+        kv_cache_config.pipeline_stages = (KVCacheStage(bytes_per_block=spec.page_size_bytes, layers=layer_names),)
     with pytest.raises(ValueError, match=rf"must be a multiple.*\({NPU_BLOCK_SIZE} tokens\)"):
         build_offloading_config(vllm_config, kv_cache_config)
 

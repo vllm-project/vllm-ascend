@@ -51,6 +51,7 @@ from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV4MoE,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+from vllm_ascend.utils import vllm_version_is
 
 
 def _apply_dsv4_rope(
@@ -211,12 +212,14 @@ class DeepseekV4DSparkModel(nn.Module):
             ),
         )
 
-        self.confidence_head = DSparkConfidenceHead(
-            input_dim=config.hidden_size + config.dspark_markov_rank,
-            prefix=maybe_prefix(prefix, "confidence_head"),
-            bias=False,
-            with_markov=True,
-        )
+        self.confidence_head: DSparkConfidenceHead | None = None
+        if vllm_version_is("0.35.0") or getattr(config, "enable_confidence_head", True):
+            self.confidence_head = DSparkConfidenceHead(
+                input_dim=config.hidden_size + config.dspark_markov_rank,
+                prefix=maybe_prefix(prefix, "confidence_head"),
+                bias=False,
+                with_markov=True,
+            )
         last_layer = self.layers[str(last_layer_idx)]
         last_layer.norm = self.norm
         last_layer.markov_head = self.markov_head
@@ -687,6 +690,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, Support
         rest = m.group(2)
 
         if stage == self.model.num_dspark_layers - 1 and rest.startswith("confidence_head."):
+            if self.model.confidence_head is None:
+                return None
             return f"model.{rest}"
 
         if stage == 0 and rest == "embed.weight":

@@ -526,7 +526,7 @@ def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, re
 
 def test_no_zeroer_before_cache_initialization():
     runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.kv_block_zeroer = None
+    runner.kv_block_zeroer = None  # type: ignore[assignment]
     runner._zero_null_block()
 
 
@@ -1375,7 +1375,15 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     build = Mock(return_value={})
     monkeypatch.setattr(default, "build_attn_metadata", build)
     monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
-    state.prepare_attn(batch, CUDAGraphMode.FULL, (), torch.empty(0), [], None, for_capture=True)
+    state.prepare_attn(
+        batch,  # type: ignore[arg-type]
+        CUDAGraphMode.FULL,
+        (),
+        torch.empty(0),
+        [],
+        None,
+        for_capture=True,
+    )
     assert build.call_args.kwargs["max_query_len"] == expected
 
 
@@ -1467,6 +1475,8 @@ def _pp_handler_with_group(group):
     from vllm.distributed.pp_transport import NcclBroadcast
 
     device = torch.device("cpu")
+    # vLLM main's NcclBroadcast takes (specs, device) and resolves the PP
+    # broadcast group internally instead of taking it as an argument.
     return SimpleNamespace(
         broadcasts={
             "sampled": NcclBroadcast({"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
@@ -1489,6 +1499,8 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     self.use_pp = use_pp
     self.is_last_pp_rank = True
     self.pp_handler = SimpleNamespace() if use_pp else None
+    # vLLM main's __init__ builds this via pcp_manager_cls; NPUModelRunner reads it.
+    self.pcp_manager = None
     self.max_num_reqs = 2
     self.max_model_len = 32
     self.max_num_tokens = 8
@@ -1662,22 +1674,28 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if vllm_version_is("0.35.0") and backend_name == "hccl":
-        options = new_subgroups.call_args.kwargs["pg_options"]
-        new_subgroups.assert_called_once_with(
-            group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
-        )
-        assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
-        destroy_group.assert_called_once_with(old_group)
-        assert runner.pp_handler.broadcast_group is new_group
+    if vllm_version_is("0.35.0"):
+        if backend_name == "hccl":
+            options = new_subgroups.call_args.kwargs["pg_options"]
+            new_subgroups.assert_called_once_with(
+                group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
+            )
+            assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
+            destroy_group.assert_called_once_with(old_group)
+            if use_pp:
+                assert runner.pp_handler.broadcast_group is new_group
+        else:
+            new_subgroups.assert_not_called()
+            destroy_group.assert_not_called()
+            if use_pp:
+                assert pp_handler.broadcast_group is old_group
+        if use_pp:
+            get_backend.assert_called_once_with(old_group)
     else:
+        # Main's pp_broadcast GroupCoordinator already owns the HCCL group, so
+        # the runner neither re-creates nor destroys it.
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        if vllm_version_is("0.35.0"):
-            assert pp_handler.broadcast_group is old_group
-    if use_pp and vllm_version_is("0.35.0"):
-        get_backend.assert_called_once_with(old_group)
-    else:
         get_backend.assert_not_called()
     assert runner.pp_handler is (pp_handler if use_pp else None)
     if use_pp and not vllm_version_is("0.35.0"):
@@ -1766,6 +1784,8 @@ def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     assert copy_counts.call_count == int(scheduled_tokens > 0)
     assert runner.pp_handler is pp_handler
     if vllm_version_is("0.35.0"):
+        # 0.35.0 keeps sibling broadcast channels; main's pp_broadcast group
+        # has no per-channel object to compare.
         assert runner.pp_handler.broadcast_group is broadcast_group
     else:
         assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
@@ -2664,12 +2684,14 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner.kv_cache_config = SimpleNamespace(num_blocks=5856)
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
     exclusions = {("target", 4), ("target", 5), ("draft", 4), ("draft", 5)}
-    runner.sparse_kv_offload_manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
+    runner.sparse_kv_offload_manager = SimpleNamespace(  # type: ignore[assignment]
+        get_topk_cache_components=Mock(return_value=exclusions)
+    )
 
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
         runner._init_kv_zero_meta()
 
-    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()
+    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()  # type: ignore[attr-defined]
     assert cls.call_args.kwargs["excluded_cache_components"] == exclusions
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 

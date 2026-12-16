@@ -93,13 +93,13 @@ def _minimax_groups(config, tp):
     )
     shards = tp if config.attention_config.indexer_decode_cp else 1
     specs = {
-        "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
+        "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),  # type: ignore[arg-type]
         "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
         "main.index_cache": AscendSFAIndexerCacheSpec(
             block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args
         ),
     }
-    assert specs["main"].block_size == (
+    assert specs["main"].block_size == (  # type: ignore[union-attr]
         128 * shards if config.scheduler_config.disable_hybrid_kv_cache_manager else 128
     )
     draft = specs["draft"]

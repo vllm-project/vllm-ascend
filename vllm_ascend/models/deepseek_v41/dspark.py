@@ -58,7 +58,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     prepare_mega_gate_image_mask,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.utils import normalize_deepseek_v41_config
+from vllm_ascend.utils import normalize_deepseek_v41_config, vllm_version_is
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -267,12 +267,14 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             config.dspark_markov_rank,
             prefix=maybe_prefix(prefix, f"layers.{last_layer_idx}.markov_head"),
         )
-        self.confidence_head = DSparkConfidenceHead(
-            input_dim=config.hidden_size + config.dspark_markov_rank,
-            prefix=maybe_prefix(prefix, "confidence_head"),
-            bias=False,
-            with_markov=True,
-        )
+        self.confidence_head: DSparkConfidenceHead | None = None
+        if vllm_version_is("0.35.0") or getattr(config, "enable_confidence_head", True):
+            self.confidence_head = DSparkConfidenceHead(
+                input_dim=config.hidden_size + config.dspark_markov_rank,
+                prefix=maybe_prefix(prefix, "confidence_head"),
+                bias=False,
+                with_markov=True,
+            )
         last_layer = self.layers[str(last_layer_idx)]
         last_layer.norm = self.norm
         last_layer.markov_head = self.markov_head
@@ -557,6 +559,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
 
     def compute_confidence(self, head_hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
         """Per-position acceptance probability for each drafted token."""
+        assert self.model.confidence_head is not None
         return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
@@ -715,6 +718,8 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         rest = m.group(2)
 
         if stage == self.model.num_dspark_layers - 1 and rest.startswith("confidence_head."):
+            if self.model.confidence_head is None:
+                return None
             return f"model.{rest}"
 
         if stage == 0 and rest == "embed.weight":

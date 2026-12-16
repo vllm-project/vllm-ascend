@@ -470,7 +470,10 @@ def _get_native_replicated_draft_pools(groups):
         if (
             not group.dcp_sharded
             and issubclass(group.manager_cls, FullAttentionManager)
-            and all(not isinstance(spec, MLAAttentionSpec) for spec in group.kv_cache_specs.values())
+            and all(
+                not isinstance(spec, MLAAttentionSpec)
+                for spec in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
+            )
             and group.layer_names
         ):
             draft_pools.append([group])

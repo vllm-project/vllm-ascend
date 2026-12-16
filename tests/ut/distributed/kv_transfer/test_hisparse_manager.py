@@ -18,8 +18,12 @@ def core_hisparse_backend():
 @pytest.fixture
 def config():
     from vllm.config import KVTransferConfig
+    from vllm.config.attention import HiSparseConfig
 
     return NS(
+        # create_hisparse_layout reads attention_config.hisparse_config to size
+        # the auto-configured indexer offload tier.
+        attention_config=NS(hisparse_config=HiSparseConfig()),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_both",

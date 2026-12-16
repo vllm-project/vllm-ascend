@@ -17,6 +17,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.utils import vllm_version_is
 
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
@@ -141,7 +142,8 @@ def _get_layer_compress_ratio(
 def _get_group_spec_ratios(group: object) -> set[int | None]:
     if isinstance(group, KVCacheGroup):
         # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.kv_cache_specs.values()}
+        specs = group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()
+        return {getattr(spec, "compress_ratio", None) for spec in specs}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()

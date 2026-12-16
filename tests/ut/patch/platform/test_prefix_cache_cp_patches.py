@@ -122,6 +122,7 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         kv_cache_groups=[KVCacheGroupSpec([f"group{i}"], spec) for i, spec in enumerate(specs)],
     )
     if not vllm_version_is("0.35.0"):
+        # vLLM main resolves this during planning instead of in __post_init__.
         cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
     assert cfg.needs_kv_cache_zeroing
     coordinator = get_kv_cache_coordinator(
@@ -499,7 +500,7 @@ def _make_kimi_k3_dspark_kv_cache_specs(
             page_size_padded=page_size,
         )
         if draft_replication_size > 1:
-            draft_attention_spec = replace(draft_attention_spec, dcp_sharded=False)
+            draft_attention_spec = replace(draft_attention_spec, dcp_sharded=False)  # type: ignore[call-arg]
     mamba_spec = LegacyMambaSpec(
         block_size=mamba_block_size or block_size,
         shapes=((10, 2304), (6, 128, 128)),
@@ -650,7 +651,7 @@ def test_ascend_mla_merge_preserves_upstream_layout_fields() -> None:
         model_version="deepseek_v4",
         scale_dim=1,
         scale_dtype=torch.float16,
-        **_ratio_kwargs(4),
+        **_ratio_kwargs(4),  # type: ignore[arg-type]
     )
 
     merged = AscendMLAAttentionSpec.merge([spec, replace(spec)])
@@ -947,7 +948,7 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         specs = {f"{kind}.0": spec}
         if kind == "mamba":
             # Homogeneous Mamba groups may contain different per-layer layouts.
-            specs[f"{kind}.1"] = replace(mamba, shapes=((3, 2),))
+            specs[f"{kind}.1"] = replace(mamba, shapes=((3, 2),))  # type: ignore[call-arg]
         group_spec = UniformTypeKVCacheSpecs.from_specs(specs) if wrapped else spec
         assert group_spec is not None
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
@@ -957,7 +958,9 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         config.needs_kv_cache_zeroing = config.has_mamba_layers or config.has_mixed_precision_kv_cache
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
-    assert config.needs_kv_cache_zeroing is config.has_mamba_layers
+    # vLLM main resolves zeroing during planning instead of in __post_init__.
+    if vllm_version_is("0.35.0"):
+        assert config.needs_kv_cache_zeroing is config.has_mamba_layers
 
 
 @pytest.mark.parametrize("dcp", [1, 4])
@@ -973,7 +976,9 @@ def test_native_uniform_width_preserves_mamba_speculative_slots(dcp, num_specula
         num_speculative_blocks=num_speculative_blocks,
         mamba_cache_mode=cache_mode,
     )
-    wrapped = UniformTypeKVCacheSpecs.from_specs({"mamba.0": spec, "mamba.1": replace(spec, shapes=((3, 2),))})
+    wrapped = UniformTypeKVCacheSpecs.from_specs(
+        {"mamba.0": spec, "mamba.1": replace(spec, shapes=((3, 2),))}  # type: ignore[call-arg]
+    )
     assert wrapped is not None
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
@@ -1023,7 +1028,8 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
             worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
         )
     assert worker_config.has_mamba_layers
-    assert worker_config.needs_kv_cache_zeroing
+    if vllm_version_is("0.35.0"):
+        assert worker_config.needs_kv_cache_zeroing
     worker_mamba_widths = {
         group.kv_cache_spec.max_num_blocks_per_req(vllm_config, max_model_len) for group in groups[1:]
     }
@@ -1045,7 +1051,8 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     assert all(isinstance(spec, MambaSpec) for group in mamba_groups for spec in group.kv_cache_specs.values())
     scheduler_mamba_widths = {group.max_num_blocks_per_req(vllm_config, max_model_len) for group in mamba_groups}
     assert scheduler_mamba_widths == worker_mamba_widths
-    assert scheduler_config.needs_kv_cache_zeroing
+    if vllm_version_is("0.35.0"):
+        assert scheduler_config.needs_kv_cache_zeroing
 
 
 def test_kimi_k3_gqa_mixed_groups_use_expected_physical_layout(monkeypatch) -> None:
@@ -1670,7 +1677,7 @@ def test_swa_reachable_block_mask_sparse_with_lcm_alignment() -> None:
         head_size=512,
         dtype=torch.float32,
         sliding_window=128,  # DeepSeek V4 window
-        **_ratio_kwargs(1),
+        **_ratio_kwargs(1),  # type: ignore[arg-type]
     )
     alignment_tokens = 4096  # lcm_block_size
 

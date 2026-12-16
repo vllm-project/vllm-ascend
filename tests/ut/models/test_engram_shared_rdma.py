@@ -20,6 +20,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from vllm_ascend.utils import vllm_version_is
+
 
 @pytest.fixture
 def rdma():
@@ -859,6 +861,8 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
         "AscendEplbState": type("AscendEplbState", (), {}),
         "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
         "ensure_ec_transfer_shutdown": lambda: events.append("ec"),
+        "torch": torch,
+        "vllm_version_is": vllm_version_is,
     }
     exec(compile(ast.Module(body=[shutdown], type_ignores=[]), str(worker_file), "exec"), namespace)
     worker = SimpleNamespace(

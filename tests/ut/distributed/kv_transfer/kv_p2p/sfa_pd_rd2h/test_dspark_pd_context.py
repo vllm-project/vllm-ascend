@@ -401,7 +401,7 @@ def test_read_thread_pulls_p_draft_pages_before_ack_with_independent_group_ids()
     receiver.register_request(descriptor)
     source, dest = _cache_metadata(7, 1000), _cache_metadata(2, 4000)
     reader = MembPullReadThread.__new__(MembPullReadThread)
-    reader._state = SimpleNamespace(
+    reader._state = SimpleNamespace(  # type: ignore[assignment]
         dspark_context_receiver=receiver,
         dspark_draft_kv_metadata={"draft.self_attn": dest},
         dspark_draft_blocks_by_req={"request": {2: (4, 5)}},

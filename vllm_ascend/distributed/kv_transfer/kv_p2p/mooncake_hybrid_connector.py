@@ -67,7 +67,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     truncate_block_hashes_fallback,
     validate_register_region_count,
 )
-from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model
+from vllm_ascend.utils import enable_custom_op, get_kv_cache_tensor_layers, is_vl_model, vllm_version_is
 
 # isort: off
 if TYPE_CHECKING:
@@ -565,7 +565,11 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
         self.kv_cache_specs = [
-            next(iter(group.kv_cache_specs.values()), None) for group in kv_cache_config.kv_cache_groups
+            next(
+                iter(group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()),
+                None,
+            )
+            for group in kv_cache_config.kv_cache_groups
         ]
         self.block_size = self.vllm_config.cache_config.block_size
         self.num_layers = self.model_config.hf_text_config.num_hidden_layers
@@ -1452,7 +1456,11 @@ class MooncakeConnectorScheduler:
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
         for group in kv_cache_config.kv_cache_groups:
-            specs = list(dict.fromkeys(group.kv_cache_specs.values()))
+            specs = (
+                list(group.distinct_specs)
+                if vllm_version_is("0.35.0")
+                else list(dict.fromkeys(group.kv_cache_specs.values()))
+            )
             block_size = group.block_size
             window = group.sliding_window_reach
             self.kv_cache_specs.append(specs)

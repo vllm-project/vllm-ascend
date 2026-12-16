@@ -156,6 +156,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         global _sentinel
         self.device = device
         self.worker = worker
+        if not vllm_version_is("0.35.0"):
+            # Main's WorkerSentinel.shutdown() joins this executor; the Ascend
+            # constructor does not call the base __init__ that creates it.
+            self._device_cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FTDeviceCleanup")
         # Set when a device-touching method fails; cleared by retry. While set,
         # wrapped methods fail fast instead of using the device.
         self.worker_faulted = False

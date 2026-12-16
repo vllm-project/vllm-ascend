@@ -3,6 +3,7 @@
 """CPU request lifecycle; only device operations and the external store are fake."""
 
 import ctypes
+import socket
 import threading
 import time
 from tempfile import TemporaryDirectory
@@ -723,9 +724,12 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, b
             kv_connector_extra_config={"backend": backend},
         ),
     )
-    config.kv_events_config = KVEventsConfig(
-        enable_kv_cache_events=True, endpoint=f"ipc://{devices_and_store}/kv_events"
-    )
+    # Use an ephemeral publisher endpoint: the pre_ci main and release lanes
+    # run concurrently, and the default tcp://*:5557 collides between them.
+    with socket.socket() as probe:
+        probe.bind(("", 0))
+        events_port = probe.getsockname()[1]
+    config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True, endpoint=f"tcp://*:{events_port}")
     block_size = config.cache_config.block_size
     config.cache_config.num_gpu_blocks = 16
     spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
