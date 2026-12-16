@@ -349,13 +349,13 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 Read this section before starting any service. It collects the topology, port, connector and timeout decisions that the launch commands in Section 6 depend on.
 
-### 5.1 Port Planning and KV Transfer Settings {: #kv-transfer-settings}
+### 5.1 Port Planning and KV Transfer Settings
 
 Pass `--kv-transfer-config` as a JSON object to each `vllm serve` command.
 
 | Field | How to set it |
 | --- | --- |
-| `kv_connector` | Use the same connector on P and D. The [A3 examples](#a3-transfer-mode) show two alternatives. |
+| `kv_connector` | Use the same connector on P and D. |
 | `kv_role` | Use `kv_producer` on P and `kv_consumer` on D. |
 | `kv_port` | Base port for connector communication. Reserve the range described below separately from the HTTP and DP RPC ports. |
 | `kv_connector_extra_config` | In the A3 templates, describe both `prefill` and `decode` on each side. Set `dp_size` to the total ranks in that DP group and `tp_size` to the TP width of each rank. |
@@ -534,7 +534,7 @@ With `MultiConnector`, set `qos_priority` in the Mooncake P/D child connector's
 it does not configure or validate pooling backends or modify their `store`
 settings. Restart the serving processes after changing P/D QoS.
 
-### 5.4 Launcher Options {: #54-launcher-options}
+### 5.4 Launcher Options
 
 #### Prepare the A3 external DP launcher
 
@@ -587,21 +587,21 @@ the current directory by default. Use `--template PATH` to select another file.
 
 ## 6. Start Prefiller and Decoder
 
-### 6.1 A3 (2P1D) {: #a3-transfer-mode}
+### 6.1 A3 (2P1D)
 
-Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployment).
+Use the same transfer mode on all four nodes and select the matching proxy.
 
 | Mode | When to use it | Request flow |
 | --- | --- | --- |
 | Layerwise (`MooncakeLayerwiseConnector`) | Try this for long prompts when KV transfer adds to first-token latency. P can send each layer's KV while computing later layers. | The proxy contacts D first so D can reserve destination blocks before P sends KV. |
 | Non-layerwise (`MooncakeConnectorV1`) | Start here for a simpler setup or a baseline for measuring the benefit of overlap. | The proxy contacts P first, then forwards the transfer metadata to D. D pulls KV after prefill. |
 
-1. [Prepare the launcher and template](#54-launcher-options) on every node.
+1. Copy `launch_online_dp.py` and `run_dp_template.sh` to each node as described in Section 5.4.
 2. For the chosen mode, copy the script from the tab for this node into
    `run_dp_template.sh`, replacing the sample contents. Update `nic_name`,
    `local_ip` and the model path. Leave `$1` through `$7` in place for the launcher.
-3. From the directory containing the scripts, run the [launch command](#start-the-service)
-   for this node once. The launcher starts one process per local DP rank.
+3. In the directory containing both scripts, run the command for this node from
+   Section 6.1.3 once. The launcher starts one process per local DP rank.
 
 #### 6.1.1 Layerwise
 

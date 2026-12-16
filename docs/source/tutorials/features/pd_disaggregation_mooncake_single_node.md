@@ -138,7 +138,7 @@ release KV blocks if D does not report completion. For longer waits, set
 `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P before starting the service.
 For example, `1800` allows 30 minutes, but also holds memory longer if D fails.
 
-With `MooncakeConnectorV2`, default Pull uses [heartbeat-renewed KV leases](pd_disaggregation_mooncake_multi_node.md#mooncakeconnectorv2-kv-leases).
+With `MooncakeConnectorV2`, D sends heartbeats to renew KV leases in Pull mode.
 Layerwise Push still checks `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P and D.
 
 ### 5.2 KV transfer settings
@@ -149,8 +149,7 @@ on D. Use separate `kv_port` values (`30000` and `30100`) on this host.
 The proxy connects to the HTTP ports (`13700` and `13701`).
 
 Both servers describe the same `prefill` and `decode` topology in
-`kv_connector_extra_config`. For V2 and other topologies, see the
-[KV transfer settings](pd_disaggregation_mooncake_multi_node.md#kv-transfer-settings).
+`kv_connector_extra_config`.
 
 ## 6. Start Prefiller and Decoder
 
@@ -306,12 +305,11 @@ curl -i http://192.0.0.1:8080/v1/chat/completions \
     }'
 ```
 
-If you are troubleshooting a V2 deployment, you can also
-[probe D in isolation](#81-decode-health-probes-without-a-prefill-service).
+For a Decode-only health check with `MooncakeConnectorV2`, see Section 9.1.
 
 ## 9. FAQ
 
-### 9.1 How can I probe Decode without a Prefill service? {: #81-decode-health-probes-without-a-prefill-service}
+### 9.1 How can I probe Decode without a Prefill service?
 
 With `MooncakeConnectorV2`, send a request directly to D with
 `do_virtual: true` and `do_remote_prefill: true` in `kv_transfer_params` to
