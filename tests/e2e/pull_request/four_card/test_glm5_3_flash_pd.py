@@ -14,8 +14,8 @@ import pytest
 import requests
 from vllm.utils.network_utils import get_ip, get_open_port
 
-from tests.e2e.common.glm53flash_comm_res import comm_resource_signature, prepare_comm_resources
 from tests.e2e.common.glm53flash_pd_checks import check_checkpoint, check_completion, check_state_pulls
+from tests.e2e.common.hixl_comm_res import comm_resource_signature, prepare_comm_resources
 from tests.e2e.common.multi_node.utils import get_net_interface
 from tests.e2e.conftest import RemotePDServer, wait_until_npu_memory_free
 

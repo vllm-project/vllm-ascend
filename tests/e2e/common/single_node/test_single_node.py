@@ -15,6 +15,7 @@ import pytest
 import requests
 import vllm
 
+from tests.e2e.common.hixl_comm_res import prepare_hixl_pd_commands
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -37,6 +38,7 @@ from tests.e2e.conftest import (
     RemoteEPDServer,
     RemoteOpenAIServer,
     RemotePDServer,
+    _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
 from tools.aisbench import run_aisbench_cases
@@ -793,10 +795,14 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
             logger.warning("Profiling is not supported for the single-node PD service mode")
             (profile_root() / "serve_manifest.json").unlink(missing_ok=True)
         prefiller_ports, decoder_ports = _pd_ports_by_role(config.pd_server_cmds)
+        pd_cmds = config.pd_server_cmds
+        if config.extra_config.get("prepare_hixl_comm_resources") is True:
+            sizes = [_get_pd_server_required_devices(cmd) for cmd in pd_cmds]
+            pd_cmds = prepare_hixl_pd_commands(pd_cmds, config.envs, sizes)
         with (
             kv_pool_manager,
             RemotePDServer(
-                vllm_serve_args=config.pd_server_cmds,
+                vllm_serve_args=pd_cmds,
                 env_dict={**config.envs, **kv_pool_manager.server_envs},
                 env_dicts=config.pd_server_envs or None,
             ),

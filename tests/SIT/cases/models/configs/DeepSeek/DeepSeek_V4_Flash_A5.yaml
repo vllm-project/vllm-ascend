@@ -10,7 +10,7 @@
 #     load balancing) instead of 4 rank processes with external LB:
 #     RemotePDServer splits devices per instance (TP x PP x PCP x DP), so the
 #     per-rank-process style would be counted as 4 devices each (16 total).
-#   - kv ports stay distinct: prefill 30000, decode 30002 (engine_id 0/1).
+#   - kv ports stay distinct: prefill 30067, decode 30097 (engine_id 0/1).
 # ==========================================
 
 _envs: &envs
@@ -40,6 +40,8 @@ test_cases:
   - name: "DeepSeek-V4-Flash-0731-A5-PD-single-node"
     model: "deepseek-ai/DeepSeek-V4-Flash-0731"
     service_mode: "pd"
+    # Discover reciprocal endpoints while both halves of the allocation are visible.
+    prepare_hixl_comm_resources: true
     envs:
       <<: *envs
     pd_server_cmds:
