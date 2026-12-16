@@ -21,7 +21,6 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
     AscendModelSlimConfig,
-    _get_stacked_expert_quant_type,
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
@@ -1362,34 +1361,6 @@ class TestGetQuantTypeForLayer(TestBase):
         )
 
         self.assertIsNone(result)
-
-    def test_stacked_experts_reject_inconsistent_quant_types(self):
-        prefix = "model.layers.0.mlp.experts"
-        weights = ("w13_weight", "w2_weight")
-        quant_desc = {f"{prefix}.{name}{suffix}": "W4A8_MXFP" for name in weights for suffix in ("", "_scale")}
-        quant_desc[f"{prefix}.w2_weight_scale"] = "W8A8_MXFP8"
-
-        with self.assertRaisesRegex(ValueError, "Inconsistent stacked expert quantization"):
-            _get_stacked_expert_quant_type(quant_desc, prefix, weights)
-
-    def test_stacked_experts_reject_missing_scale(self):
-        prefix = "model.layers.0.mlp.experts"
-        weights = ("w13_weight", "w2_weight")
-        quant_desc = {
-            f"{prefix}.w13_weight": "W4A8_MXFP",
-            f"{prefix}.w13_weight_scale": "W4A8_MXFP",
-            f"{prefix}.w2_weight": "W4A8_MXFP",
-        }
-
-        with self.assertRaisesRegex(ValueError, "Incomplete stacked expert"):
-            _get_stacked_expert_quant_type(quant_desc, prefix, weights)
-
-    def test_stacked_experts_allow_float_weights_without_scales(self):
-        prefix = "model.layers.0.mlp.experts"
-        weights = ("w13_weight", "w2_weight")
-        quant_desc = {f"{prefix}.{name}": "FLOAT" for name in weights}
-        self.assertEqual(_get_stacked_expert_quant_type(quant_desc, prefix, weights), "FLOAT")
-        self.assertIsNone(_get_stacked_expert_quant_type({}, prefix, weights))
 
     def test_packed_experts_reject_partial_split_and_fused_description(self):
         quant_desc = {

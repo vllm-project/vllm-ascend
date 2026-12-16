@@ -59,7 +59,7 @@ def test_modelslim_resolves_muse_packed_modules(adapter, model_type):
     )
 
 
-def test_modelslim_resolves_muse_stacked_expert_weights():
+def test_modelslim_resolves_muse_exported_expert_layer_type():
     prefix = "model.layers.0.feed_forward.experts"
     config = AscendModelSlimConfig()
     config.quant_description = {
@@ -67,8 +67,7 @@ def test_modelslim_resolves_muse_stacked_expert_weights():
         f"{prefix}.w13_weight_scale": "W4A8_MXFP",
         f"{prefix}.w2_weight": "W4A8_MXFP",
         f"{prefix}.w2_weight_scale": "W4A8_MXFP",
-        f"{prefix}.gate_up_proj": "FLOAT",
-        f"{prefix}.down_proj": "FLOAT",
+        prefix: "W4A8_MXFP",
     }
     layer = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
     nn.Module.__init__(layer)

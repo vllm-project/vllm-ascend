@@ -283,8 +283,6 @@ class AscendMuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts, AscendRou
     the object the norm landed on.
     """
 
-    modelslim_stacked_expert_weights = ("w13_weight", "w2_weight")
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.adopt_mlp_stage()

@@ -390,27 +390,6 @@ def _resolve_fused_packed_shard_keys(
     return [gate_up_key, down_key]
 
 
-def _get_stacked_expert_quant_type(
-    quant_description: dict[str, Any], prefix: str, weight_names: tuple[str, str]
-) -> str | None:
-    """Resolve the weights actually consumed by a stacked expert loader."""
-    weight_keys = tuple(f"{prefix}.{name}" for name in weight_names)
-    scale_keys = tuple(f"{key}_scale" for key in weight_keys)
-    keys = (*weight_keys, *scale_keys)
-    if not any(key in quant_description for key in keys):
-        return None
-
-    values = [quant_description.get(key) for key in keys]
-    quant_type = values[0]
-    if quant_type == values[1] == "FLOAT" and not any(key in quant_description for key in scale_keys):
-        return "FLOAT"
-    if any(value is None for value in values):
-        raise ValueError(f"Incomplete stacked expert weight or scale description for {prefix}.")
-    if not isinstance(quant_type, str) or quant_type == "FLOAT" or any(value != quant_type for value in values[1:]):
-        raise ValueError(f"Inconsistent stacked expert quantization for {prefix}: {values}.")
-    return quant_type
-
-
 def get_quant_type_for_layer(
     quant_description: dict[str, Any],
     prefix: str,
@@ -937,18 +916,9 @@ class AscendModelSlimConfig(QuantizationConfig):
         runtime_prefix = prefix
         prefix = self.quant_prefix_mapper(model_type, prefix)
 
-        stacked_weights = getattr(type(layer), "modelslim_stacked_expert_weights", None)
-        stacked_quant_type = (
-            _get_stacked_expert_quant_type(self.quant_description, prefix, stacked_weights)
-            if stacked_weights is not None
-            else None
-        )
-
         # Kimi K3's mixed-precision packed KDA projection is split by the model
         # adapter, so it must be resolved BEFORE get_quant_type_for_layer.
-        if stacked_quant_type is not None:
-            quant_type = None if stacked_quant_type == "FLOAT" else stacked_quant_type
-        elif model_type in ("kimi_k3", "kimi_linear") and self.uses_kimi_k3_mixed_kda_projection(prefix):
+        if model_type in ("kimi_k3", "kimi_linear") and self.uses_kimi_k3_mixed_kda_projection(prefix):
             quant_type = None
         else:
             packed_modules_mapping = self.packed_modules_mapping
