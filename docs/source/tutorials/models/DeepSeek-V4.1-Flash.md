@@ -629,7 +629,6 @@ that includes that change to get the optimization with the same serving flags.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1600
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -653,8 +652,8 @@ that includes that change to get the optimization with the same serving flags.
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
         --max-model-len 1048576 \
-        --max-num-batched-tokens 384 \
-        --max-num-seqs 64 \
+        --max-num-batched-tokens 1024 \
+        --max-num-seqs 86 \
         --gpu-memory-utilization 0.92 \
         --block-size 128 \
         --quantization deepseek_v4_fp8 \
@@ -667,7 +666,7 @@ that includes that change to get the optimization with the same serving flags.
         --renderer-num-workers 4 \
         --enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_overlap_shared_expert": false,
@@ -844,7 +843,9 @@ that includes that change to get the optimization with the same serving flags.
     - On Decode, enable local prefix caching and set
       `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
       scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
-    - Set `--max-num-batched-tokens` to `8192` on Prefill and `384` on Decode.
+    - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
+    - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
+      to `86` so that graph capture covers the maximum number of concurrent requests.
     - Each launcher child starts one local DP engine. The templates therefore
       pass `--data-parallel-size-local 1`, while the launcher starts eight
       children with `--dp-size-local 8`.
@@ -1761,15 +1762,16 @@ Select the tab for the target hardware.
     `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
     `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
     stores reusable prefixes; Decode receives KV from Prefill. Set
-    `use_layerwise: false` in the `AscendStoreConnector` child on both
-    Prefill and Decode.
+    `use_layerwise` in the `AscendStoreConnector` child to `true` on Prefill
+    and `false` on Decode.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
     PD deployment. On Prefill, keep
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
-    On Decode, set `--max-num-batched-tokens` to `384`, enable local prefix
-    caching, and disable SWA bounded replay for the recompute scheduler.
+    On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
+    `86`. Keep local prefix caching and the recompute scheduler enabled,
+    and disable SWA bounded replay.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
@@ -1809,7 +1811,7 @@ Select the tab for the target hardware.
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.dram.size = 25GB
-    ock.mmc.local_service.max.dram.size = 25GB
+    ock.mmc.local_service.max.dram.size = 128GB
     ock.mmc.local_service.hbm.size = 0GB
     ock.mmc.local_service.max.hbm.size = 0GB
     ock.mmc.local_service.storage.enabled = false
@@ -1841,8 +1843,8 @@ Select the tab for the target hardware.
     40 GiB per node for UBS IO in addition to the 200 GiB DRAM pool. Check node
     memory and disk capacity before enabling this tier. See the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-    for supported limits; `max.dram.size: 25GB` is an upper bound, not a pool
-    allocation.
+    for supported limits. Each LocalService contributes `25GB` of DRAM even
+    though `max.dram.size` allows up to `128GB`.
 
     On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to find an
     unassigned NVMe disk with no partitions or mount points. Run
@@ -1883,7 +1885,6 @@ Select the tab for the target hardware.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1600
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -1910,8 +1911,8 @@ Select the tab for the target hardware.
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
         --max-model-len 1048576 \
-        --max-num-batched-tokens 384 \
-        --max-num-seqs 64 \
+        --max-num-batched-tokens 1024 \
+        --max-num-seqs 86 \
         --gpu-memory-utilization 0.92 \
         --block-size 128 \
         --quantization deepseek_v4_fp8 \
@@ -1924,7 +1925,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_overlap_shared_expert": false,
@@ -2054,7 +2055,7 @@ Select the tab for the target hardware.
                         "kv_connector_extra_config": {
                             "backend": "memcache",
                             "lookup_rpc_port": "0",
-                            "use_layerwise": false
+                            "use_layerwise": true
                         }
                     }
                 ]
