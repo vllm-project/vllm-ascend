@@ -187,6 +187,39 @@ def infer_group_cache_families(
     return families
 
 
+def infer_layerwise_attention_hooks(model_config: Any, kv_cache_config: Any | None) -> bool | None:
+    """Whether the model's attention path drives the per-layer layerwise hooks.
+
+    ``True``: a hooked family — MLA, the sparse-indexer family (SFA/DSA), or
+    models with non-plain cache groups (recurrent/indexer state), whose
+    backends or model code call ``wait_for_layer_load``/``save_kv_layer``.
+    ``False``: every cache group resolves to the plain GQA/MHA attention path
+    (the ``attention_v1`` family), which has no layerwise hook call sites, so
+    layerwise pooling would silently never transfer any KV. ``None``: not
+    enough information to decide — callers skip the check.
+    """
+    if getattr(model_config, "use_mla", False) is True:
+        return True
+    hf_text = getattr(model_config, "hf_text_config", None)
+    if getattr(hf_text, "index_topk", None):
+        return True
+    groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    if not groups:
+        return None
+    for group in groups:
+        spec = get_group_layout(group)
+        if spec is None:
+            return None
+        if type(spec) is not FullAttentionSpec:
+            return True
+    # Reject only on a positive identification of a real plain-attention
+    # model; mocked or partial configs stay undecided.
+    architectures = getattr(getattr(model_config, "hf_config", None), "architectures", None)
+    if not isinstance(architectures, (list, tuple)) or not architectures:
+        return None
+    return False
+
+
 def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[Any] | None) -> bool:
     return bool(
         kv_cache_groups

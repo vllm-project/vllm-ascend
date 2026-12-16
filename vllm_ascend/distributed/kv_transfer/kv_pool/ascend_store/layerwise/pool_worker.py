@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_group_block_size,
     infer_dcp_mismatch_info,
+    infer_layerwise_attention_hooks,
     is_kv_save_role,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import (
@@ -127,6 +128,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # backend; each branch of _init_layerwise_config resolves its
             # own default later.
             parse_layerwise_prefetch_layers(extra_config.get("layerwise_prefetch_layers"), default=1)
+            if infer_layerwise_attention_hooks(vllm_config.model_config, kv_cache_config) is False:
+                raise ValueError(
+                    "use_layerwise=true is not supported for this model: every KV cache "
+                    "group uses the plain GQA/MHA attention path (attention_v1 family), "
+                    "which has no layerwise hooks, so layerwise pooling would never "
+                    "transfer any KV. See the layerwise support matrix in the docs."
+                )
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
