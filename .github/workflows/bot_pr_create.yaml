@@ -129,10 +129,10 @@ jobs:
               '- `/ci e2e <paths...>` — run selected E2E tests (requires a `ready-precise` / `ready-a5` / `main2main` label).\n' +
               '- `/ci cancel` — cancel a running CI on this PR.\n' +
               '- `/image build [target]` / `/image nightly [target]` — run build-only release/nightly image verification (requires the `image-build` label).\n' +
-              '- `/ai-review` / `/ai-review-waive` — request another review or waive findings once the `ai-review` label is applied.\n' +
+              '- `/review [focus]` / `/review waive <ID|all> <reason>` — request an AI review round or waive findings (requires the `ai-review` label).\n' +
               '- `/pr cherry-pick <branch>` — backport this PR onto a release branch (creates a new PR).\n\n' +
               '**Triage permission or above only:**\n\n' +
-              '- `/ai-review-restart` / `/ai-review-clean` — restart an enabled AI review or delete its comments.\n' +
+              '- `/review restart [focus]` / `/review clean` / `/review stop` — restart, clean, or stop AI review on this PR (requires the `ai-review` label).\n' +
               '- `/ci nightly` / `/ci presmoke` / `/ci weekly` — run the corresponding large-scale tests (blocked during the nightly maintenance window).\n' +
               '- `/ci download` — download the models and datasets added by this PR into the CI caches (required before NPU tests can use a new model).\n\n' +
               '**Write permission or above (maintainers) only:**\n\n' +
@@ -144,7 +144,7 @@ jobs:
               '- none of these — only `pre-commit` and `cpu-ut` run.\n' +
               '- `skip_ci` — on [Revert] PRs, waive the repository CI checks; the label must be applied by a user with write permission or above.\n\n' +
               '**Other capability labels:**\n\n' +
-              '- `ai-review` — start the first AI review or reset the quota on an existing review.\n' +
+              '- `ai-review` — authorize `/review` commands on this PR (adding the label alone does not trigger a review).\n' +
               '- `image-build` — authorize build-only image verification via `/image build` or `/image nightly` (adding the label alone does not trigger a build).\n\n' +
               'PRs are also auto-labeled by changed paths (`documentation`, `recipe`, `ci/build`, `module:*`) — informational only.\n\n' +
               'See the [Slash Commands](https://docs.vllm.ai/projects/ascend/en/latest/community/slash-commands.html) guide for the full command reference.\n\n' +

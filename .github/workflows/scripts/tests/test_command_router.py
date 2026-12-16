@@ -84,6 +84,13 @@ def _make_pr(labels: list[str], number: int = 42) -> dict[str, Any]:
         ("/ci ignore-owner clear", "ignore-owner-clear-command", "", False),
         ("/image build a2", "image-build-command", "a2", False),
         ("/image nightly", "image-nightly-command", "", False),
+        ("/review", "review-command", "", False),
+        ("/review check error handling", "review-command", "check error handling", False),
+        ("/review run focus on memory", "review-command", "focus on memory", False),
+        ("/review restart", "review-command", "", False),
+        ("/review waive F001 intentional", "review-command", "F001 intentional", False),
+        ("/review clean", "review-command", "", False),
+        ("/review stop", "review-command", "", False),
         (
             "/pr cherry-pick releases/v0.18.0",
             "cherry-pick-command",
@@ -105,6 +112,10 @@ def _make_pr(labels: list[str], number: int = 42) -> dict[str, Any]:
         ("/ignore-owner-clear", "ignore-owner-clear-command", "", True),
         ("/cherry-pick releases/v0.18.0", "cherry-pick-command", "releases/v0.18.0", True),
         ("/wait-feedback", "wait-feedback-command", "", True),
+        ("/ai-review focus on memory", "review-command", "focus on memory", True),
+        ("/ai-review-restart", "review-command", "", True),
+        ("/ai-review-waive F001 reason", "review-command", "F001 reason", True),
+        ("/ai-review-clean", "review-command", "", True),
     ],
 )
 def test_parse_valid_commands(
@@ -125,7 +136,7 @@ def test_parse_valid_commands(
     [
         "looks good to me",
         "/usr/bin/python3 foo.py",
-        "/ai-review focus on memory",
+        "/unknown-top-level foo",
         "",
     ],
 )
@@ -153,6 +164,15 @@ def test_parse_domain_syntax_errors(body: str) -> None:
         ("/ci e2e tests/e2e/pull_request/a.py", ["ready-a5"], True),
         ("/ci e2e tests/e2e/pull_request/a.py", ["main2main"], True),
         ("/e2e tests/e2e/pull_request/a.py", [], False),
+        ("/review", [], False),
+        ("/review", ["ai-review"], True),
+        ("/review restart", [], False),
+        ("/review waive F001 ok", [], False),
+        ("/review clean", [], False),
+        ("/review stop", [], False),
+        ("/review stop", ["ai-review"], True),
+        ("/ai-review", [], False),
+        ("/ai-review-clean", [], False),
     ],
 )
 def test_handle_event_enforces_label_prerequisites(
