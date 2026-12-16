@@ -4,7 +4,7 @@ entries:
   - category: performance
     text: >-
       Categorical sampling now runs in a single fused Triton kernel on
-      A2/A3/A5 when the decode batch fits one token per vector core,
+      A2/A3 for vocabulary sizes up to 524288, regardless of batch size,
       collapsing the two-kernel prepare/sample pair into one launch and
       removing intermediate workspace allocations from the sampling path.
-      The gain is most visible in high-concurrency, long-context serving.
+      Larger vocabularies and A5 retain the optimized two-kernel path.

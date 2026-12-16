@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -833,15 +834,15 @@ def test_categorical_sample_use_fp64_is_not_supported():
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
 )
 def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
     """Fused and two-kernel paths must replay token-for-token under one seed.
 
     The fused kernel preserves the exact once-per-token RNG call order, so
-    shrinking the vector-core budget (which forces the two-kernel dispatch
-    guard to fail) must not change any sampled token id.
+    forcing the two-kernel path through the vocabulary bound must not change
+    any sampled token id.
     """
     torch.manual_seed(8)
     num_tokens = 16
@@ -872,9 +873,8 @@ def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
         apply_temperature=True,
     )
 
-    # 4 workers keeps both kernels valid while 16 tokens exceed the fused
-    # dispatch guard (num_tokens <= vector cores), selecting the two-kernel path.
-    monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
+    # A zero vocabulary bound forces the two-kernel path for the same inputs.
+    monkeypatch.setattr(categorical_sample_module, "_FUSED_MAX_NUM_BLOCKS", 0)
     sampled_two_kernel = _sample(
         logits,
         expanded_idx_mapping,
@@ -889,8 +889,8 @@ def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
 )
 @pytest.mark.parametrize("per_token_col", [False, True])
 @pytest.mark.parametrize("cache_present", [False, True])
@@ -972,7 +972,7 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
             is_drafting=True,
         )
 
-    monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
+    monkeypatch.setattr(categorical_sample_module, "_FUSED_MAX_NUM_BLOCKS", 0)
     sampled_two_kernel = _sample(
         logits,
         expanded_idx_mapping,
@@ -991,51 +991,62 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
 )
 @pytest.mark.parametrize(
-    "vocab_size,expect_fused",
+    "vocab_size,num_tokens,capability_enabled,expect_fused",
     [
-        (458752, True),  # 56 coarse blocks -> padded 64 == bound -> fused
-        (524289, False),  # 65 coarse blocks -> padded 128 > bound -> two-kernel
+        (458752, 1, True, True),  # 56 coarse blocks -> padded 64 == bound -> fused
+        (524289, 1, True, False),  # 65 coarse blocks -> padded 128 > bound -> two-kernel
+        (151936, 64, True, True),  # Batch size does not restrict fused dispatch.
+        (151936, 1, False, False),  # Unsupported hardware always uses two kernels.
     ],
 )
-def test_categorical_sample_padded_block_bound_dispatch(monkeypatch, vocab_size, expect_fused):
-    """Greedy stays exact across the NUM_BLOCKS compile-time bound (64).
+def test_categorical_sample_fused_dispatch(
+    monkeypatch, vocab_size, num_tokens, capability_enabled, expect_fused
+):
+    """Launch counting pins the hardware and vocabulary dispatch conditions.
 
     Vocabularies within the padded-block bound compile the fused kernel with
-    NUM_BLOCKS specialized; one block past the bound must fall back to the
-    two-kernel path. Launch counting pins which kernel actually runs on each
-    side of the boundary, and both paths must agree with the exact argmax.
+    NUM_BLOCKS specialized, regardless of batch size. One block past the bound
+    or a disabled hardware capability must fall back to the two-kernel path.
+    Every case must agree with the exact argmax.
     """
     num_blocks = (vocab_size + 8191) // 8192
-    assert expect_fused == ((1 << (num_blocks - 1).bit_length()) <= 64)
+    padded_num_blocks = 1 << (num_blocks - 1).bit_length()
+    assert expect_fused == (capability_enabled and padded_num_blocks <= 64)
 
     logits = torch.zeros(
-        1,
+        num_tokens,
         vocab_size,
         dtype=torch.float32,
         device=DEVICE,
     )
-    expected = torch.tensor(
-        [vocab_size - 1],
+    expected = torch.full(
+        (num_tokens,),
+        vocab_size - 1,
         dtype=torch.int64,
         device=DEVICE,
     )
-    logits[0, vocab_size - 1] = 3.0
-    logits[0, 0] = 2.0
-    expanded_idx_mapping = torch.zeros(
-        1,
+    logits[:, vocab_size - 1] = 3.0
+    logits[:, 0] = 2.0
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
         dtype=torch.int32,
         device=DEVICE,
     )
     temperature = torch.zeros(
-        1,
+        num_tokens,
         dtype=torch.float32,
         device=DEVICE,
     )
-    seed, pos = _seed_and_pos(1, 1)
+    seed, pos = _seed_and_pos(num_tokens, num_tokens)
+
+    profile = SimpleNamespace(supports=lambda _: capability_enabled)
+    monkeypatch.setattr(categorical_sample_module, "get_current_hardware_profile", lambda: profile)
+    # Four vector cores leave the 64-token case above the old batch threshold.
+    monkeypatch.setattr(categorical_sample_module, "_get_vectorcore_num", lambda: 4)
 
     fused_launches = [0]
     pair_launches = [0]
@@ -1085,8 +1096,8 @@ def test_categorical_sample_padded_block_bound_dispatch(monkeypatch, vocab_size,
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Requires Ascend A2/A3",
 )
 @pytest.mark.parametrize("path", ["fused", "two-kernel"])
 def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path):
@@ -1128,12 +1139,17 @@ def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path)
         dtype=torch.int64,
         device=DEVICE,
     )
-    # Fused dispatch needs num_tokens <= vector cores: 4096 virtual cores run
-    # it grid-stride, while 4 forces the two-kernel path for the same rows.
+    # Keep one token per program for the fused case. A zero vocabulary bound
+    # forces the two-kernel path now that batch size no longer affects dispatch.
     monkeypatch.setattr(
         categorical_sample_module,
         "_get_vectorcore_num",
         lambda: 4096 if path == "fused" else 4,
+    )
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_FUSED_MAX_NUM_BLOCKS",
+        64 if path == "fused" else 0,
     )
     support = {0, 896, 897, 898}
     for round_idx in range(num_rounds):

@@ -8,6 +8,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Hierarchical sampling: prepare 8K coarse-block masses once, then sample
@@ -28,6 +29,8 @@ _SUB_BLOCK_SIZE = tl.constexpr(_FINE_BLOCK_SIZE // _NUM_SUB_BLOCKS.value)
 # keeps the per-token hierarchical stats in registers instead of global
 # workspaces, so NUM_BLOCKS is compile-time specialized (bounded, see
 # _FUSED_MAX_NUM_BLOCKS).
+# 64 blocks = vocab <= 512K. Larger vocabularies use the two-kernel path to
+# bound per-token register/UB usage and avoid the measured small-batch regression.
 _FUSED_MAX_NUM_BLOCKS = 64
 
 
@@ -286,7 +289,10 @@ def _categorical_sample_kernel(
             NUM_FINE_BLOCKS,
         )
         min_cand_fine = tl.min(candidate_fine_blocks, axis=0)
-        fallback_fine = tl.max(tl.where(fine_mass_values > 0.0, fine_block_ids, 0), axis=0)
+        fallback_fine = tl.max(
+            tl.where(fine_mass_values > 0.0, fine_block_ids, 0),
+            axis=0,
+        )
         selected_fine_block = tl.where(min_cand_fine < NUM_FINE_BLOCKS, min_cand_fine, fallback_fine)
         prefix_before_fine = tl.sum(
             tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
@@ -628,12 +634,13 @@ def _categorical_sample(
 
     num_blocks_f = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
     padded_f = triton.next_power_of_2(num_blocks_f)
-    # The fused kernel is host-launch-bound, which only pays off while the
-    # grid covers one token per program (M <= vector cores). Past that,
-    # grid-stride serializes tokens per program and the two-kernel pair's
-    # token x block parallelism wins (measured crossover: M=64).
+    # Fusion is enabled only on validated hardware profiles. The vocabulary
+    # bound limits compile-time per-token state.
     vectorcore_num = _get_vectorcore_num()
-    if padded_f <= _FUSED_MAX_NUM_BLOCKS and num_tokens <= vectorcore_num:
+    if (
+        get_current_hardware_profile().supports(HardwareCapability.FUSED_CATEGORICAL_SAMPLING)
+        and padded_f <= _FUSED_MAX_NUM_BLOCKS
+    ):
         sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
         grid = (min(vectorcore_num, num_tokens),)
         # Mirror the two-kernel dispatch: the draft step is bound only when
