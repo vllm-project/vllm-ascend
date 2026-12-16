@@ -1120,8 +1120,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         return output
 
     def write_kv(self, hidden_states):
-        output = torch.empty(0, dtype=hidden_states.dtype, device=hidden_states.device)
-        dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
+        dsa_v41_write_kv(hidden_states, self.v41_layer_name)
 
 
 class MHCMixes(NamedTuple):
