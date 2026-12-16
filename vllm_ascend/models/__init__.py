@@ -1,4 +1,25 @@
+from importlib import import_module
+
 from vllm import ModelRegistry
+
+# Keep scheduler-side layout selection independent of the model's device code.
+_KV_TRANSFER_ADAPTERS = {
+    "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
+    "MiniMaxM3SparseForConditionalGeneration": ".minimax_m3.fp8_wire_cache",
+}
+
+
+def configure_kv_transfer(config) -> None:
+    """Select a model-specific producer through the standard connector factory."""
+    if getattr(getattr(config, "kv_transfer_config", None), "kv_role", None) != "kv_producer":
+        return
+    model = getattr(config, "model_config", None)
+    architectures = getattr(getattr(model, "hf_config", None), "architectures", None)
+    if isinstance(architectures, (list, tuple)):
+        for name in architectures:
+            if module := _KV_TRANSFER_ADAPTERS.get(name):
+                import_module(module, __name__).configure(config)
+                return
 
 
 def register_model():

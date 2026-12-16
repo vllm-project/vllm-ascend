@@ -943,6 +943,12 @@ class NPUPlatform(Platform):
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
+        # Resolve any model-owned transfer view before scheduler and worker configs diverge.
+        if vllm_config.kv_transfer_config is not None:
+            from vllm_ascend.models import configure_kv_transfer
+
+            configure_kv_transfer(vllm_config)
+
     @classmethod
     def set_additional_forward_context(
         cls,
