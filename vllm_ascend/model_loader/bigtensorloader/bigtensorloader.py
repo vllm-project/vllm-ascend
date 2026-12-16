@@ -24,7 +24,7 @@ from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.utils import initialize_model, process_weights_after_loading
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from vllm_ascend.model_loader.weight_state import iter_module_weight_states
+from vllm_ascend.model_loader.weight_state import decode_path_key, iter_module_weight_states
 from vllm_ascend.quantization.nz import bf16_nz, fp4_packed_nz, mxfp8_nz
 from vllm_ascend.utils import is_internal_npu_format
 
@@ -658,7 +658,36 @@ class BigTensorLoader(BigTensorDefaultLoader):
         # netloader's field-tested P2P transfer, incl. cycle protection and
         # skipping private runtime attrs.
         containers: dict[str, dict] = {}
-        for rec in iter_module_weight_states(model, deep_scan_all_objects=True, container_defs=containers):
+        skipped_keys: list[str] = []
+
+        def _note_unserializable_key(prefix: str, key: Any) -> None:
+            key_type = type(key)
+            skipped_keys.append(f"{prefix} (key type {key_type.__module__}.{key_type.__qualname__})")
+
+        # Enumerate the whole graph before copying anything: the walk only
+        # holds references, so a slot the walker cannot address is reported
+        # seconds after load instead of after the D2H of a large model.
+        records = list(
+            iter_module_weight_states(
+                model,
+                deep_scan_all_objects=True,
+                container_defs=containers,
+                on_unserializable_key=_note_unserializable_key,
+            )
+        )
+        if skipped_keys:
+            # Restore copies post-process tensors so process can be skipped;
+            # a slot under an unencodable key keeps its fresh-load value, so
+            # the owner must know the snapshot does not cover it.
+            logger.warning(
+                "save_snapshot rank=%d skipped %d tensor slot(s) under dict keys that "
+                "cannot be written to the snapshot; they are restored by fresh load "
+                "only: %s",
+                rank,
+                len(skipped_keys),
+                "; ".join(skipped_keys[:20]),
+            )
+        for rec in records:
             t = rec.tensor
             if t.numel() == 0:
                 continue  # runtime placeholder, no data to persist
@@ -1016,7 +1045,7 @@ class BigTensorLoader(BigTensorDefaultLoader):
             return [None] * max(length, container_index + 1)
 
         if "k" in step:
-            key = step["k"]
+            key = decode_path_key(step["k"])
             if not isinstance(parent, dict):
                 raise RuntimeError(
                     f"snapshot restore: slot for {name} is a {type(parent).__name__}, "
@@ -1126,7 +1155,7 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 )
             setattr(parent, sub, tensor)
         elif "k" in last:
-            key = last["k"]
+            key = decode_path_key(last["k"])
             if not isinstance(parent, dict):
                 raise RuntimeError(
                     f"snapshot restore: slot for {name} is a {type(parent).__name__}, "
