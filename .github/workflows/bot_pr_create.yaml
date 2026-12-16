@@ -124,16 +124,16 @@ jobs:
               '> **🤖 How to trigger CI**\n' +
               '> - CI runs automatically on PR open/reopen. **Pushing new commits does not re-run E2E** — comment `/ci run` after pushing so `ci-gate` can pass.\n' +
               '> - Capability labels (`image-build`, `ai-review`, etc.) authorize commands and do not trigger runs on their own.\n\n' +
-              '### Common PR Commands\n\n' +
-              '| Command | Required Label | Who | What it does |\n' +
-              '| :--- | :--- | :--- | :--- |\n' +
-              '| `/ci run` | `ready-precise` / `ready-a5` / `main2main` *(for NPU)* | Author / triage+ | Run PR CI gate on the latest commit (unlabeled runs `pre-commit` + `cpu-ut` only) |\n' +
-              '| `/ci rerun` | — | Author / triage+ | Retry only failed CI jobs on the latest commit |\n' +
-              '| `/ci cancel` | — | Author / triage+ | Cancel in-flight CI runs on this PR |\n' +
-              '| `/ci e2e <paths...>` | `ready-precise` / `ready-a5` / `main2main` | Author / triage+ | Run selected PR E2E test files |\n' +
-              '| `/image build [target]`<br>`/image nightly [target]` | `image-build` | Author / triage+ | Build-only release / nightly Docker image verification |\n' +
-              '| `/review [focus]`<br>`/review waive <ID\\|all> <reason>` | `ai-review` | Author / triage+ | Run an AI review round or waive findings |\n' +
-              '| `/pr cherry-pick <branch>` | — | Author / triage+ | Backport this PR onto a release branch |\n\n' +
+              '### Common PR Commands *(PR author or triage+)*\n\n' +
+              '| Command | Required Label | What it does |\n' +
+              '| :--- | :--- | :--- |\n' +
+              '| `/ci run` | `ready-precise` / `ready-a5` / `main2main` *(for E2E tests)* | Run PR CI gate on the latest commit (unlabeled runs `pre-commit` + `cpu-ut` only) |\n' +
+              '| `/ci rerun` | — | Retry only failed CI jobs on the latest commit |\n' +
+              '| `/ci cancel` | — | Cancel in-flight CI runs on this PR |\n' +
+              '| `/ci e2e <paths...>` | `ready-precise` / `ready-a5` / `main2main` | Run selected PR E2E test files |\n' +
+              '| `/image build [target]`<br>`/image nightly [target]` | `image-build` | Build-only release / nightly Docker image verification |\n' +
+              '| `/review [focus]`<br>`/review waive <ID\\|all> <reason>` | `ai-review` | Run an AI review round or waive findings |\n' +
+              '| `/pr cherry-pick <branch>` | — | Backport this PR onto a release branch |\n\n' +
               '<details>\n' +
               '<summary>More commands (triage+ / maintainers) &amp; PR label reference</summary>\n\n' +
               '#### Maintainer &amp; Triage+ Commands\n\n' +
