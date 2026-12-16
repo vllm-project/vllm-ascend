@@ -139,13 +139,14 @@ def tree_commit_kv_cache(
     if num_layers == 0 or batch == 0:
         return
 
-    use_per_layer_bt = block_table_addrs is not None
-    if use_per_layer_bt:
+    if block_table_addrs is not None:
+        use_per_layer_bt = True
         block_table_addrs = block_table_addrs.contiguous()
         if block_table_addrs.numel() != num_layers:
             raise ValueError("block_table_addrs length must equal num_layers")
         bt_addrs_arg = block_table_addrs
     else:
+        use_per_layer_bt = False
         bt_addrs_arg = k_cache_addrs
 
     dmax = accepted_pos.shape[1]
