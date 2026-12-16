@@ -31,6 +31,13 @@ DSPARK_MAIN_MODEL = ["UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test"]
 MODEL = "gdydems/DeepSeek-V4-Flash-w4a8-mtp"
 
 
+@pytest.fixture(autouse=True)
+def _set_hccl_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Limit collective waits when a peer fails, without overriding runner settings.
+    if "HCCL_EXEC_TIMEOUT" not in os.environ:
+        monkeypatch.setenv("HCCL_EXEC_TIMEOUT", "300")
+
+
 @pytest.mark.e2e_model(MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
