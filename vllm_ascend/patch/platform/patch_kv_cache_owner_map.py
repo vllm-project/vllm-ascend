@@ -5,8 +5,20 @@
 
 The scheduler receives only one worker's projected config, so it cannot tell
 which PP stage owns a group that is empty on that worker. Upstream exposes the
-complete worker config list to ``get_kv_cache_configs``; capture the ownership
+complete worker config list to the KV cache planner; capture the ownership
 there and keep it on the config object for the layerwise key builder.
+
+The planner API differs between the pinned lanes:
+
+- vLLM main (and v0.35.0) expose ``get_kv_cache_configs``, which returns the
+  per-worker config list, and the engine derives the scheduler config by
+  deep-copying the first worker config.
+- v0.36.0rc0 replaces it with ``plan_kv_cache``, which returns
+  ``(scheduler_config, worker_configs)`` and builds the scheduler config from
+  scratch. The scheduler config therefore loses the annotations the Ascend
+  builder stamps on the worker configs (dspark group ids, transfer config and
+  this patch's owner map); re-apply them here so the scheduler side keeps the
+  same contract as on the main lane.
 """
 
 import functools
@@ -15,6 +27,8 @@ from typing import Any
 
 import vllm.v1.core.kv_cache_planning as _kv_cache_planning
 import vllm.v1.engine.core as _engine_core
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def collect_group_owner_stages(
@@ -62,26 +76,72 @@ def attach_group_owner_stages(
         config.pp_group_owner_stages = owner_stages
 
 
-_OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
-_PATCHED = False
+# v0.36.0rc0 builds the scheduler config inside plan_kv_cache instead of
+# deriving it from a worker config; carry the Ascend-stamped annotations that
+# main lane's generate_scheduler_kv_cache_config used to copy implicitly.
+_SCHEDULER_ANNOTATIONS = (
+    "kv_transfer_config",
+    "dspark_context_group_ids",
+    "dspark_draft_only_group_ids",
+    "pp_group_owner_stages",
+)
 
 
-@functools.wraps(_OriginalGetKVCacheConfigs)
-def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
-    # Keep the second parameter version-specific: vLLM main calls it
-    # layer_configs, while v0.34.0 calls it kv_cache_specs.
-    configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
-    attach_group_owner_stages(configs, vllm_config.parallel_config)
-    return configs
+def _carry_scheduler_annotations(
+    scheduler_config: Any,
+    worker_configs: Sequence[Any],
+) -> None:
+    """Copy Ascend-stamped annotations from the first worker to the scheduler.
 
-
-def _apply_patch() -> None:
-    global _PATCHED
-    if _PATCHED:
+    Without this the Ascend scheduler loses the draft-only group ids, the
+    context group ids and the transfer config on the v0.36.0rc0 lane.
+    """
+    if not worker_configs:
         return
-    _PATCHED = True
-    _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
-    _engine_core.get_kv_cache_configs = _get_kv_cache_configs
+    source = worker_configs[0]
+    missing = object()
+    for name in _SCHEDULER_ANNOTATIONS:
+        value = getattr(source, name, missing)
+        if value is not missing:
+            setattr(scheduler_config, name, value)
+
+
+if vllm_version_is("0.36.0rc0"):
+    _OriginalPlanKVCache = _kv_cache_planning.plan_kv_cache
+    _PATCHED = False
+
+    @functools.wraps(_OriginalPlanKVCache)
+    def _plan_kv_cache(vllm_config: Any, *args: Any, **kwargs: Any):
+        scheduler_config, worker_configs = _OriginalPlanKVCache(vllm_config, *args, **kwargs)
+        attach_group_owner_stages(worker_configs, vllm_config.parallel_config)
+        _carry_scheduler_annotations(scheduler_config, worker_configs)
+        return scheduler_config, worker_configs
+
+    def _apply_patch() -> None:
+        global _PATCHED
+        if _PATCHED:
+            return
+        _PATCHED = True
+        _kv_cache_planning.plan_kv_cache = _plan_kv_cache
+        _engine_core.plan_kv_cache = _plan_kv_cache
+
+else:
+    _OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
+    _PATCHED = False
+
+    @functools.wraps(_OriginalGetKVCacheConfigs)
+    def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
+        configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
+        attach_group_owner_stages(configs, vllm_config.parallel_config)
+        return configs
+
+    def _apply_patch() -> None:
+        global _PATCHED
+        if _PATCHED:
+            return
+        _PATCHED = True
+        _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
+        _engine_core.get_kv_cache_configs = _get_kv_cache_configs
 
 
 _apply_patch()

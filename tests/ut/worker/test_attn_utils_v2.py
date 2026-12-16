@@ -66,7 +66,6 @@ from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2 import model_runner as v2_model_runner
@@ -212,7 +211,7 @@ def test_main_allocator_attention_layout(
     )
     vllm_config = SimpleNamespace(
         additional_config={},
-        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None),
+        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None, sliding_window_cache_dtype=None),
         kv_transfer_config=object() if kv_transfer else None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -305,7 +304,7 @@ def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffe
     sparse_cfg = SimpleNamespace(keep_device_kv_cache=False)
     vllm_config = SimpleNamespace(
         additional_config={},
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         kv_transfer_config=object(),
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
         parallel_config=SimpleNamespace(),
@@ -372,7 +371,7 @@ def test_hybrid_allocator_keeps_shared_backing_with_pa_configured(monkeypatch, p
         additional_config={},
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         quant_config=None,
     )
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled)
@@ -407,7 +406,7 @@ def test_hybrid_attention_layout_preserves_padding(monkeypatch):
     vllm_config = SimpleNamespace(
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None),
+        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_layout=None, sliding_window_cache_dtype=None),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: vllm_config)
@@ -458,7 +457,7 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         additional_config={},
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         quant_config=None,
     )
     impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
@@ -576,7 +575,7 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
 
     vllm_config = SimpleNamespace(
         additional_config={},
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         compilation_config=SimpleNamespace(static_forward_context={layer_name: attn_module}),
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
@@ -873,13 +872,15 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch, speculator):
     )
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.device = torch.device("cpu")
-    runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
+    runner.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None)
+    )
     runner.speculator = speculator
     runner.attn_groups = [[group]]
     runner.kernel_block_sizes = [4]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.kv_cache_config = SimpleNamespace(num_blocks=2)
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None)
     monkeypatch.setattr(v2_model_runner, "AscendV2KVBlockZeroer", RecordingZeroer)
 
     runner._init_kv_zero_meta()
@@ -974,7 +975,7 @@ def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
     runner.device = torch.device("cpu")
     runner.kernel_block_sizes = [4]
     runner.kv_cache_config = SimpleNamespace(num_blocks=3)
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None)
     runner.compilation_config = SimpleNamespace(static_forward_context=context)
     runner.attn_groups = [[AttentionGroup(AscendAttentionBackend, ["target"], full, 0)]]
     runner.speculator = SimpleNamespace(attn_groups=[[AttentionGroup(AscendAttentionBackend, ["draft"], swa, 0)]])
@@ -1102,7 +1103,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         additional_config={},
         kv_transfer_config=None,
         compilation_config=SimpleNamespace(static_forward_context=layers),
-        cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
+        cache_config=SimpleNamespace(prefix_cache_retention_interval=None, sliding_window_cache_dtype=None),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v4"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
@@ -1232,7 +1233,7 @@ def test_gqa_pcp_cache_keeps_tp_local_kv_heads(monkeypatch):
             decode_context_parallel_size=1,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
     )
     monkeypatch.setattr(
         attn_utils,
@@ -1279,7 +1280,7 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
             decode_context_parallel_size=2,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
     )
     monkeypatch.setattr(
         attn_utils,
@@ -1359,7 +1360,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
             prefill_context_parallel_size=1,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
-        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto", sliding_window_cache_dtype=None),
     )
     if dspark_active:
         # Only a DSpark draft protocol owns device-resident draft layers.
@@ -1473,7 +1474,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     resolved = MagicMock(side_effect=resolve)
     monkeypatch.setattr(upstream_binding, "resolve_hisparse_specs", resolved)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    cache_config = SimpleNamespace()
+    cache_config = SimpleNamespace(sliding_window_cache_dtype=None)
     if has_state_padding:
         cache_config.mamba_page_size_padded = state.page_size_padded
     config = SimpleNamespace(
@@ -1563,7 +1564,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
             prefill_context_parallel_size=1,
         ),
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
-        cache_config=SimpleNamespace(block_size=1536, cache_dtype="fp8"),
+        cache_config=SimpleNamespace(block_size=1536, cache_dtype="fp8", sliding_window_cache_dtype=None),
     )
     monkeypatch.setattr(
         attn_utils,
@@ -1623,6 +1624,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         block_size=32,
         cache_dtype="auto",
         get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        sliding_window_cache_dtype=None,
     )
     hf_config = SimpleNamespace(compress_ratios=[4], model_type="deepseek_v4")
     vllm_config = SimpleNamespace(
@@ -1873,7 +1875,7 @@ def test_v2_fused_offload_splits_target_and_draft_metadata_in_one_sfa_group(for_
         max_seq_len=4096,
         block_tables=(torch.zeros((1, 1), dtype=torch.int32),),
         slot_mappings=(torch.zeros(1, dtype=torch.int32),),
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace()]),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace()], sliding_window_cache_dtype=None),
         seq_lens_np=np.array([129], dtype=np.int32),
         draft_layer_names={"draft.layer"},
         copy_sfa_restore_tails=True,
@@ -1894,7 +1896,7 @@ def test_v2_fused_offload_prepares_request_ownership_and_restores_tails(monkeypa
     state.decoder_replay = None
     state.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
-        cache_config=SimpleNamespace(block_size=128),
+        cache_config=SimpleNamespace(block_size=128, sliding_window_cache_dtype=None),
     )
     # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
     # model_config.
@@ -2056,7 +2058,9 @@ def test_combined_attention_kv_cache_uses_v_head_size():
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_tq_batched_slots_use_builder_config_without_global_context(monkeypatch, for_capture, dtype):
     _, specs, calls, attn_groups, kv_cache_config = _make_dsa_metadata_groups()
-    config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="turboquant_4bit_nc"))
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="turboquant_4bit_nc", sliding_window_cache_dtype=None)
+    )
     for group, attn_group in zip(kv_cache_config.kv_cache_groups, attn_groups):
         group.kv_cache_spec = replace(group.kv_cache_spec, cache_dtype_str="turboquant_4bit_nc")
         attn_group[0].get_metadata_builder(0).vllm_config = config
@@ -2389,7 +2393,7 @@ def test_mrv2_allocates_and_reshapes_hidden_state_cache(monkeypatch):
             kv_transfer_config=None,
             model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3")),
             quant_config=None,
-            cache_config=SimpleNamespace(cache_dtype="auto"),
+            cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         ),
     )
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: False)
@@ -2502,7 +2506,9 @@ def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():
         block_tables=(torch.zeros((1, 1), dtype=torch.int32),) * 2,
         slot_mappings=slot_view,
         slot_mapping_rows=expected_rows,
-        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())] * 2),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())] * 2, sliding_window_cache_dtype=None
+        ),
         seq_lens_np=np.array([4], dtype=np.int32),
         positions=torch.arange(4, dtype=torch.int64),
     )
@@ -2671,7 +2677,7 @@ def test_kpool_sfa_c8_main_cache_spec(monkeypatch):
     vllm_config = SimpleNamespace(
         additional_config={},
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
-        cache_config=SimpleNamespace(block_size=16, cache_dtype="int8"),
+        cache_config=SimpleNamespace(block_size=16, cache_dtype="int8", sliding_window_cache_dtype=None),
         kv_transfer_config=None,
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
@@ -2702,7 +2708,7 @@ def test_v2_sparse_offload_marks_main_mla_cache_host_resident(monkeypatch):
     layer_name = "model.layers.0.self_attn.attn"
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
+        cache_config=SimpleNamespace(block_size=16, cache_dtype="auto", sliding_window_cache_dtype=None),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
@@ -2766,7 +2772,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
         additional_config={},
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
@@ -2917,7 +2923,7 @@ def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
         additional_config={},
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
@@ -3026,7 +3032,7 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
 
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
+        cache_config=SimpleNamespace(block_size=16, cache_dtype="auto", sliding_window_cache_dtype=None),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
@@ -3183,7 +3189,7 @@ def test_tq_groups_without_a_dsa_builder_skip_the_formatted_mapping(for_capture,
 def _c8_mxfp_vllm_config(cache_dtype: str = "mxfp8") -> SimpleNamespace:
     return SimpleNamespace(
         kv_transfer_config=None,
-        cache_config=SimpleNamespace(cache_dtype=cache_dtype, kv_cache_layout=None),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype, kv_cache_layout=None, sliding_window_cache_dtype=None),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_next")),
@@ -3368,7 +3374,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
         additional_config={},
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         quant_config=None,
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
@@ -3695,7 +3701,7 @@ def _step5_vllm_config(model_type: str) -> SimpleNamespace:
             hf_config=SimpleNamespace(model_type=model_type),
             hf_text_config=SimpleNamespace(model_type=model_type),
         ),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
+        cache_config=SimpleNamespace(cache_dtype="auto", sliding_window_cache_dtype=None),
         additional_config={},
         kv_transfer_config=None,
     )
@@ -3850,7 +3856,7 @@ def test_sfa_reshape_uses_each_layer_storage_format(monkeypatch, target_dtype, l
         cache_sparse_sfa_c8=packed,
     )
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype=target_dtype),
+        cache_config=SimpleNamespace(cache_dtype=target_dtype, sliding_window_cache_dtype=None),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
@@ -4089,12 +4095,8 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     import math
 
     from vllm.config.attention import HiSparseConfig
+    from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX as device_suffix
     from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
-
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as device_suffix
-    else:
-        from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX as device_suffix
     from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
     from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
     from vllm.v1.kv_cache_interface import SparseCacheRole
@@ -4146,7 +4148,9 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
 
     layers = {"layer_0.self_attn": source_layer, "layer_0.indexer": indexer_layer}
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype="int8" if use_c8 else "auto", block_size=128),
+        cache_config=SimpleNamespace(
+            cache_dtype="int8" if use_c8 else "auto", block_size=128, sliding_window_cache_dtype=None
+        ),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(model_type="deepseek_v3", kv_lora_rank=512, qk_rope_head_dim=64),
@@ -4254,7 +4258,7 @@ def test_hisparse_mla_excluded_from_mamba_page_padding(monkeypatch):
         ),
     }
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
         attention_config=AttentionConfig(
             indexer_kv_dtype="auto",
             hisparse_config=HiSparseConfig(device_buffer_size=2048),

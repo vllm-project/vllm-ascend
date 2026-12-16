@@ -11,10 +11,19 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages, collect_group_owner_stages
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestPatchKVCacheOwnerMap(unittest.TestCase):
-    def test_get_kv_cache_configs_attaches_owner_map(self):
+    def _planner_wrapper(self):
+        # The planner API split at v0.36.0rc0: plan_kv_cache returns a
+        # (scheduler_config, worker_configs) tuple, while the older
+        # get_kv_cache_configs returns the worker config list directly.
+        if vllm_version_is("0.36.0rc0"):
+            return patch_kv_cache_owner_map._plan_kv_cache, "_OriginalPlanKVCache", True
+        return patch_kv_cache_owner_map._get_kv_cache_configs, "_OriginalGetKVCacheConfigs", False
+
+    def test_planner_attaches_owner_map(self):
         configs = [
             SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[])]),
             SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"])]),
@@ -26,18 +35,20 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
                 prefill_context_parallel_size=1,
             )
         )
+        wrapper, original_name, returns_tuple = self._planner_wrapper()
+        original_return = (SimpleNamespace(), configs) if returns_tuple else configs
         for spec_kwarg in ("kv_cache_specs", "layer_configs"):
             with self.subTest(spec_kwarg=spec_kwarg):
-                with patch.object(
-                    patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs
-                ) as original:
-                    result = patch_kv_cache_owner_map._get_kv_cache_configs(
+                with patch.object(patch_kv_cache_owner_map, original_name, return_value=original_return) as original:
+                    result = wrapper(
                         vllm_config=vllm_config,
                         **{spec_kwarg: []},
                         available_memory=[],
                         global_kv_cache_groups=[],
                     )
                 original.assert_called_once()
+                if returns_tuple:
+                    result = result[1]
                 self.assertIs(result, configs)
                 self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
                 self.assertEqual(result[1].pp_group_owner_stages, {0: (1,)})
@@ -70,13 +81,17 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
                 prefill_context_parallel_size=1,
             )
         )
-        with patch.object(patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs):
-            result = patch_kv_cache_owner_map._get_kv_cache_configs(
+        wrapper, original_name, returns_tuple = self._planner_wrapper()
+        original_return = (SimpleNamespace(), configs) if returns_tuple else configs
+        with patch.object(patch_kv_cache_owner_map, original_name, return_value=original_return):
+            result = wrapper(
                 vllm_config=vllm_config,
                 layer_configs=[],
                 available_memory=[],
                 global_kv_cache_groups=[],
             )
+        if returns_tuple:
+            result = result[1]
         self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
         self.assertEqual(deepcopy(result[0]).pp_group_owner_stages, {0: (1,)})
 

@@ -77,7 +77,6 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
-from vllm_ascend.utils import vllm_version_is
 
 
 def _balance_scheduling_enabled(vllm_config) -> bool:
@@ -193,7 +192,7 @@ class BalanceScheduler(Scheduler):
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
-        hold = None if vllm_version_is("0.35.0") else self.prefill_hold
+        hold = self.prefill_hold
         defer_prefills = (
             hold.hold if hold is not None else throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
@@ -267,41 +266,23 @@ class BalanceScheduler(Scheduler):
             encoder_evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
-                if vllm_version_is("0.35.0"):
-                    (
-                        encoder_inputs_to_schedule,
-                        num_new_tokens,
-                        new_encoder_compute_budget,
-                        external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                    ) = self._try_schedule_encoder_inputs(
-                        request,
-                        request.num_computed_tokens,
-                        num_new_tokens,
-                        encoder_compute_budget,
-                        shift_computed_tokens=self.num_prefill_lookahead,
-                    )
-                else:
-                    (
-                        encoder_inputs_to_schedule,
-                        num_new_tokens,
-                        new_encoder_compute_budget,
-                        external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                        encoder_evictions,
-                    ) = self._plan_encoder_inputs(
-                        request,
-                        request.num_computed_tokens,
-                        num_new_tokens,
-                        encoder_compute_budget,
-                        shift_computed_tokens=self.num_prefill_lookahead,
-                        publication_inputs=publication_inputs,
-                    )
+                (
+                    encoder_inputs_to_schedule,
+                    num_new_tokens,
+                    new_encoder_compute_budget,
+                    external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                    encoder_evictions,
+                ) = self._plan_encoder_inputs(
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    encoder_compute_budget,
+                    shift_computed_tokens=self.num_prefill_lookahead,
+                    publication_inputs=publication_inputs,
+                )
 
-            if vllm_version_is("0.35.0"):
-                num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
-            else:
-                num_new_tokens = self._clip_prefill_chunk_end(request, request.num_computed_tokens, num_new_tokens)
+            num_new_tokens = self._clip_prefill_chunk_end(request, request.num_computed_tokens, num_new_tokens)
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -362,11 +343,7 @@ class BalanceScheduler(Scheduler):
 
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
-                            if (
-                                not vllm_version_is("0.35.0")
-                                and self.ec_connector is not None
-                                and not self.is_encoder_decoder
-                            ):
+                            if self.ec_connector is not None and not self.is_encoder_decoder:
                                 self.encoder_cache_manager.rollback_pending_loads(
                                     preempted_req, self.ec_connector.cancel_pending_load
                                 )
@@ -440,20 +417,13 @@ class BalanceScheduler(Scheduler):
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                 encoder_compute_budget = new_encoder_compute_budget
             if encoder_inputs_to_schedule or external_load_encoder_input:
-                if vllm_version_is("0.35.0"):
-                    self._allocate_encoder_inputs(
-                        request,
-                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                    )
-                else:
-                    self._allocate_encoder_inputs(
-                        request,
-                        encoder_inputs_to_schedule or [],
-                        external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                        encoder_evictions,
-                    )
+                self._allocate_encoder_inputs(
+                    request,
+                    encoder_inputs_to_schedule or [],
+                    external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                    encoder_evictions,
+                )
                 if self.policy == SchedulingPolicy.PRIORITY and encoder_evictions:
                     running_encoder_evictions[request.request_id] = encoder_evictions
 
@@ -528,7 +498,7 @@ class BalanceScheduler(Scheduler):
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = None
-                    if not vllm_version_is("0.35.0") and self.prefill_chunk_alignment > 1:
+                    if self.prefill_chunk_alignment > 1:
                         # A one-token tail would run on the decode kernel.
                         max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
                     # Get locally-cached tokens.
@@ -677,53 +647,32 @@ class BalanceScheduler(Scheduler):
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
-                        if vllm_version_is("0.35.0"):
-                            (
-                                encoder_inputs_to_schedule,
-                                num_new_tokens,
-                                new_encoder_compute_budget,
-                                external_load_encoder_input,
-                                duplicate_encoder_inputs,
-                            ) = self._try_schedule_encoder_inputs(
-                                request,
-                                num_computed_tokens,
-                                num_new_tokens,
-                                encoder_compute_budget,
-                                shift_computed_tokens=self.num_prefill_lookahead,
-                            )
-                        else:
-                            (
-                                encoder_inputs_to_schedule,
-                                num_new_tokens,
-                                new_encoder_compute_budget,
-                                external_load_encoder_input,
-                                duplicate_encoder_inputs,
-                                encoder_evictions,
-                            ) = self._plan_encoder_inputs(
-                                request,
-                                num_computed_tokens,
-                                num_new_tokens,
-                                encoder_compute_budget,
-                                shift_computed_tokens=self.num_prefill_lookahead,
-                                publication_inputs=publication_inputs,
-                            )
+                        (
+                            encoder_inputs_to_schedule,
+                            num_new_tokens,
+                            new_encoder_compute_budget,
+                            external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                            encoder_evictions,
+                        ) = self._plan_encoder_inputs(
+                            request,
+                            num_computed_tokens,
+                            num_new_tokens,
+                            encoder_compute_budget,
+                            shift_computed_tokens=self.num_prefill_lookahead,
+                            publication_inputs=publication_inputs,
+                        )
 
-                    if vllm_version_is("0.35.0"):
-                        num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
-                    else:
-                        num_new_tokens = self._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
+                    num_new_tokens = self._clip_prefill_chunk_end(request, num_computed_tokens, num_new_tokens)
                     if (
                         request.has_encoder_inputs
                         and not self.scheduler_config.enable_chunked_prefill
                         and not self.is_mm_encoder_only
                         and 0 < num_new_tokens < request.num_tokens - num_computed_tokens
-                        and not vllm_version_is("0.35.0")
                     ):
                         # Encoder cache pressure cannot split a prompt that requires full prefill.
                         num_new_tokens = 0
                     if num_new_tokens == 0:
-                        if vllm_version_is("0.35.0"):
-                            break
                         # Mismatch cleanup owns its references; encoder-decoder inputs have no cache hits.
                         if (
                             request.has_encoder_inputs
@@ -763,7 +712,7 @@ class BalanceScheduler(Scheduler):
                     delay_cache_blocks=load_kv_async,
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
-                        if load_kv_async and self.connector is not None and not vllm_version_is("0.35.0")
+                        if load_kv_async and self.connector is not None
                         else ()
                     ),
                     num_encoder_tokens=num_encoder_tokens,
@@ -777,7 +726,7 @@ class BalanceScheduler(Scheduler):
                     # The request cannot be scheduled.
 
                     # On main, encoder-decoder requests have no allocation to release yet.
-                    if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.35.0")):
+                    if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     break
 
@@ -864,20 +813,13 @@ class BalanceScheduler(Scheduler):
                         num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                     encoder_compute_budget = new_encoder_compute_budget
                 if encoder_inputs_to_schedule or external_load_encoder_input:
-                    if vllm_version_is("0.35.0"):
-                        self._allocate_encoder_inputs(
-                            request,
-                            (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                            duplicate_encoder_inputs,
-                        )
-                    else:
-                        self._allocate_encoder_inputs(
-                            request,
-                            encoder_inputs_to_schedule or [],
-                            external_load_encoder_input,
-                            duplicate_encoder_inputs,
-                            encoder_evictions,
-                        )
+                    self._allocate_encoder_inputs(
+                        request,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                        encoder_evictions,
+                    )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -893,14 +835,13 @@ class BalanceScheduler(Scheduler):
         if hold is not None and not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
 
-        if not vllm_version_is("0.35.0"):
-            self.encoder_cache_manager.restore_unused_evictions(
-                {
-                    mm_hash: size
-                    for request in preempted_reqs
-                    for mm_hash, size in running_encoder_evictions.get(request.request_id, ())
-                }
-            )
+        self.encoder_cache_manager.restore_unused_evictions(
+            {
+                mm_hash: size
+                for request in preempted_reqs
+                for mm_hash, size in running_encoder_evictions.get(request.request_id, ())
+            }
+        )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1005,12 +946,11 @@ class BalanceScheduler(Scheduler):
             scheduler_output.kv_connector_metadata = meta
 
         if self.ec_connector is not None:
-            if not vllm_version_is("0.35.0"):
-                # Commit only inputs that remain scheduled after same-step preemption.
-                for req_id, input_ids in scheduler_output.scheduled_encoder_inputs.items():
-                    request = self.requests[req_id]
-                    for input_id in input_ids:
-                        self.ec_connector.commit_local_encode(request, input_id)
+            # Commit only inputs that remain scheduled after same-step preemption.
+            for req_id, input_ids in scheduler_output.scheduled_encoder_inputs.items():
+                request = self.requests[req_id]
+                for input_id in input_ids:
+                    self.ec_connector.commit_local_encode(request, input_id)
             scheduler_output.ec_connector_metadata = self.ec_connector.build_connector_meta(scheduler_output)
         scheduler_output.kv_connector_block_state = None
 

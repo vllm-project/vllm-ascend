@@ -11,6 +11,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from tests.ut.kvpp_utils import scheduler_config_for_worker
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -80,8 +81,6 @@ def test_scheduler_does_not_require_dspark_groups_on_legacy_paths(method):
 
 
 def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
     host_spec = AscendMLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
@@ -114,7 +113,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
     assert physical.dspark_context_group_ids == (0,)
     assert physical.dspark_draft_only_group_ids == ()
-    scheduler_config = generate_scheduler_kv_cache_config([physical])
+    scheduler_config = scheduler_config_for_worker(physical)
     scheduler_group = scheduler_config.kv_cache_groups[0]
     assert scheduler_group.kv_cache_specs["target"].store_on_host is True
     assert scheduler_group.kv_cache_specs["draft"].store_on_host is False

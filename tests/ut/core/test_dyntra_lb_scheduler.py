@@ -35,6 +35,7 @@ from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SchedulerT = TypeVar("SchedulerT", bound=Scheduler)
 
@@ -231,7 +232,11 @@ def test_dyntra_lb_invalid_async_load_scans_kv_holding_waiting(monkeypatch):
         _capture_requests,
     )
 
-    assert scheduler._handle_invalid_blocks({1}, {}) == set()
+    # v0.36.0rc0 dropped the num_scheduled_tokens argument.
+    if vllm_version_is("0.36.0rc0"):
+        assert scheduler._handle_invalid_blocks({1}) == set()
+    else:
+        assert scheduler._handle_invalid_blocks({1}, {}) == set()
     assert scanned_requests[0] == [request]
 
 

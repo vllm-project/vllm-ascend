@@ -7,11 +7,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.kvpp_utils import scheduler_config_for_worker
 from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -197,7 +198,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert len({id(t) for t in raw.values()}) == len(specs) - len(pairs)
 
     coordinator = get_kv_cache_coordinator(
-        generate_scheduler_kv_cache_config([config]),
+        scheduler_config_for_worker(config),
         max_model_len=8192,
         max_in_flight_tokens=512,
         enable_caching=True,
@@ -255,7 +256,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
             assert layouts["main.index_cache"].block_size == 256 * shards
             assert layouts["main"].page_size_bytes == layouts["main.index_cache"].page_size_bytes == 2 * page_bytes
     built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
-    scheduler_cache = generate_scheduler_kv_cache_config([built])
+    scheduler_cache = scheduler_config_for_worker(built)
     assert scheduler_cache.num_blocks == built.num_blocks == 5
     config.cache_config.block_size = min(spec.block_size for spec in layouts.values())
     assert get_indexer_cp_size(config) == shards  # Final scheduling spans may exceed the initial 128-token page.
@@ -273,7 +274,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
 def test_minimax_group_admission_prefix_reuse_and_recycling(tp):
     config = _config(tp, 512)
     plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, _minimax_groups(config, tp), 8)
-    plan = generate_scheduler_kv_cache_config([plan])
+    plan = scheduler_config_for_worker(plan)
     block_size = 128 * tp
     coordinator = get_kv_cache_coordinator(
         kv_cache_config=plan,

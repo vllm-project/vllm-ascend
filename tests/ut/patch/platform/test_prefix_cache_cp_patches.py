@@ -12,7 +12,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
-    generate_scheduler_kv_cache_config,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -20,7 +19,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec, 
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import make_layer_cache_configs, scheduler_config_for_worker
 from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -769,7 +768,7 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
         ],
     )
     worker_config.kv_cache_groups = _native_groups_from_layouts(worker_config.kv_cache_groups)
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    scheduler_config = scheduler_config_for_worker(worker_config)
     full_group = scheduler_config.kv_cache_groups[0]
     assert full_group.kv_cache_specs == {"layer.main": main_spec, "layer.indexer": indexer_spec}
     scheduler_full_spec = full_group.kv_cache_specs["layer.main"]
@@ -1017,7 +1016,7 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     assert worker_mamba_widths == {354}
 
     worker_config.kv_cache_groups = _native_groups_from_layouts(groups)
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    scheduler_config = scheduler_config_for_worker(worker_config)
     full_group, *mamba_groups = scheduler_config.kv_cache_groups
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 

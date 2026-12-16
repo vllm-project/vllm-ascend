@@ -235,6 +235,8 @@ def _create_vllm_config_for_vwn(
     vllm_config.cache_config.block_size = 16
     vllm_config.cache_config.kv_cache_dtype_skip_layers = None
     vllm_config.cache_config.cache_dtype = "auto"
+    # v0.36.0rc0 reads the sliding-window cache dtype in block-size alignment.
+    vllm_config.cache_config.sliding_window_cache_dtype = None
 
     # scheduler_config
     vllm_config.scheduler_config = MagicMock()

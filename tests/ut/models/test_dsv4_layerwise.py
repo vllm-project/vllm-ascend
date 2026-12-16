@@ -30,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, independent=None, mtp=False):
@@ -61,6 +62,7 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
             enable_extensible_kv_cache=False,
+            kv_cache_layout=KVCacheLayout.LBHNC,
             gpu_memory_utilization=0.9,
         ),
         kv_transfer_config=KVTransferConfig(
@@ -306,10 +308,18 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     budget = required + block_cost  # Block zero is reserved even for a single request.
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
     layer_configs = make_layer_cache_configs(specs)
-    with pytest.raises(ValueError, match="KV cache"):
-        kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
-    budgets = [budget + 2 * block_cost, budget]
-    plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    if vllm_version_is("0.36.0rc0"):
+        # plan_kv_cache replaced get_kv_cache_configs on the release lane and
+        # returns (scheduler_config, worker_configs) instead of the list.
+        with pytest.raises(ValueError, match="KV cache"):
+            kv_cache_planning.plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
+        budgets = [budget + 2 * block_cost, budget]
+        _, plans = kv_cache_planning.plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
+    else:
+        with pytest.raises(ValueError, match="KV cache"):
+            kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
+        budgets = [budget + 2 * block_cost, budget]
+        plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
     expected = min(budgets) // builder._get_pool_bytes_per_block(runtime, groups)
     assert [plan.num_blocks for plan in plans] == [expected, expected]
     assert plans[0].kv_cache_tensors == plans[1].kv_cache_tensors

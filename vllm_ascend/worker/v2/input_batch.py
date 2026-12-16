@@ -22,15 +22,12 @@ from typing import TypedDict
 
 import numpy as np
 import torch
+from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.35.0"):
-    from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
 
 
 class _MambaPrefillCheckpointFields(TypedDict, total=False):
@@ -40,8 +37,6 @@ class _MambaPrefillCheckpointFields(TypedDict, total=False):
 def mamba_prefill_checkpoint_fields(
     scheduler_output: SchedulerOutput, req_ids: Sequence[str]
 ) -> _MambaPrefillCheckpointFields:
-    if vllm_version_is("0.35.0"):
-        return {}
     checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
     return {"mamba_prefill_checkpoints": checkpoints}
 
@@ -126,7 +121,7 @@ class AscendInputBatch(InputBatch):
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
-            **({} if vllm_version_is("0.35.0") else {"uniform_token_count": uniform_token_count}),
+            uniform_token_count=uniform_token_count,
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding

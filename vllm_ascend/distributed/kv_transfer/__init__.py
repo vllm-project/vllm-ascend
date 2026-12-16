@@ -55,6 +55,28 @@ def _register_with_class_name_alias(name: str, module_path: str, class_name: str
 
 
 def register_connector():
+    # vLLM's plugin contract allows a process to load general plugins more than
+    # once; pop this module's config names up front so a repeated load is a
+    # no-op instead of raising "already registered". The alias helper keeps
+    # its strict duplicate contract for every other caller.
+    for name in (
+        "MultiConnector",
+        "MooncakeConnectorV1",
+        "MooncakeD2RHConnectorV1",
+        "MooncakeConnectorV2",
+        "MooncakePullConnector",
+        "MooncakePushConnector",
+        "LayerwisePoolConnector",
+        "MooncakeHybridConnector",
+        "MooncakeConnectorStoreV1",
+        "AscendStoreConnector",
+        "MooncakeLayerwiseConnector",
+        "UCMConnector",
+        "PreemptOffloadConnector",
+        "SfaRemoteD2HConnector",
+    ):
+        KVConnectorFactory._registry.pop(name, None)
+
     # Override vLLM KV offloading specs with Ascend NPU handlers. The
     # scheduler-side managers stay upstream; only worker-side transfers use
     # torch.npu streams and the Ascend batched memcpy op.

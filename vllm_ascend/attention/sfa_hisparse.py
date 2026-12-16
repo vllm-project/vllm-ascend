@@ -35,7 +35,6 @@ from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
-from vllm_ascend.utils import vllm_version_is
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
@@ -116,7 +115,7 @@ def build_hisparse_prefill_staging_plan(
     staging_block_capacity: int,
     first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    request_offset = {} if vllm_version_is("0.35.0") else {"first_request": first_request}
+    request_offset = {"first_request": first_request}
     plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity, **request_offset)
     return AscendHiSparsePrefillStagingPlan(
         block_table=plan.block_table,
@@ -685,9 +684,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
-        all_context_pages_on_device = (
-            cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
-        )
+        all_context_pages_on_device = cache.all_context_pages_on_device
         if (
             not all_context_pages_on_device
             or cache.dummy_batch
@@ -757,12 +754,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
-            if vllm_version_is("0.35.0"):
-                resolve_residency = cache.swap_in
-                host_block_table = cache.source_block_table
-            else:
-                resolve_residency = cache.resolve_residency
-                host_block_table = cache.host_block_table
+            resolve_residency = cache.resolve_residency
+            host_block_table = cache.host_block_table
             assert host_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse

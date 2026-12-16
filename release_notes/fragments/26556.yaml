@@ -1,0 +1,4 @@
+pr: 26556
+entries:
+  - category: dependency
+    text: Ascend images and the release CI lane now use vLLM v0.36.0rc0.

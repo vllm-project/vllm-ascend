@@ -15,7 +15,6 @@ import torch
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_mod
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu as npu_mod
-from vllm_ascend.utils import vllm_version_is
 
 
 def _spec(replicated, worker_index, engine_id="population-test"):
@@ -263,12 +262,8 @@ def test_scheduler_shares_the_primary_buffer_with_secondary_tiers(monkeypatch):
 
     first_context = secondary_factory.call_args_list[0].args[1]
     assert secondary_factory.call_args_list[1].args[1] is first_context
-    if vllm_version_is("0.35.0"):
-        assert first_context is primary_view
-        assert "lock" not in manager_factory.call_args.kwargs
-    else:
-        assert first_context.kv_view is primary_view
-        assert manager_factory.call_args.kwargs["lock"] is first_context.lock
+    assert first_context.kv_view is primary_view
+    assert manager_factory.call_args.kwargs["lock"] is first_context.lock
 
 
 def test_tiering_still_rejects_store_threshold_before_mapping(monkeypatch):

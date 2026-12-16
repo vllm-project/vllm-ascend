@@ -42,7 +42,6 @@ from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _entropy_verify,
 )
 from vllm_ascend.ops.triton.spec_decode.resample import resample
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -440,13 +439,10 @@ def rejection_sample(
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.35.0"):
-            vocab_size = min(vocab_size, draft_vocab_size)
-        else:
-            assert draft_vocab_size <= vocab_size
+        assert draft_vocab_size <= vocab_size
     # vLLM #61152 adds the draft width to each upstream kernel launch.
-    draft_vocab_args = () if vllm_version_is("0.35.0") else (draft_vocab_size,)
-    draft_temp_kwargs = {} if vllm_version_is("0.35.0") else {"draft_temp_ptr": draft_temperature}
+    draft_vocab_args = (draft_vocab_size,)
+    draft_temp_kwargs = {"draft_temp_ptr": draft_temperature}
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential
