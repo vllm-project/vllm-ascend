@@ -404,7 +404,7 @@ def _cleanup_after_failed_capture(scope: _RecaptureScope) -> None:
     if torch.npu.is_current_stream_capturing():
         return
     for manager in (scope.target_manager, *(plan.manager for plan in scope.active_speculators)):
-        if manager is not None and manager.graphs:
+        if manager is not None:
             manager.release_graphs()
     _collect_released_graphs()
 
@@ -457,8 +457,8 @@ def recapture_runner_aclgraphs(
         include_speculator=include_speculator,
     )
 
-    with set_current_vllm_config(runner.vllm_config), _temporary_workspace_unlock():
-        try:
+    try:
+        with set_current_vllm_config(runner.vllm_config), _temporary_workspace_unlock():
             if include_target and (include_speculator or not spec_has_active):
                 graph_memory_bytes = runner.capture_model()
             elif include_target:
@@ -466,41 +466,41 @@ def recapture_runner_aclgraphs(
             else:
                 graph_memory_bytes = _capture_speculator_only(runner)
             torch.npu.synchronize()
-        except Exception:
-            logger.exception("ACLGraph recapture failed; releasing partially captured graphs.")
-            _cleanup_after_failed_capture(scope)
-            raise
 
-    if scope.target_manager is not None:
-        _verify_recaptured_manager(
-            scope.target_manager,
-            scope.target_descriptors,
-            old_target_refs,
-            label="Main-model ACLGraph",
-        )
-
-    spec_results: dict[str, dict[str, Any]] = {}
-    spec_recaptured_total = 0
-    for plan in scope.active_speculators:
-        assert runner.speculator is not None
-        if (
-            _speculator_expects_capture(runner.speculator, plan.name, plan.manager, runner.vllm_config)
-            or old_spec_refs[plan.name]
-        ):
+        if scope.target_manager is not None:
             _verify_recaptured_manager(
-                plan.manager,
-                plan.descriptors,
-                old_spec_refs[plan.name],
-                label=f"Speculator ACLGraph '{plan.name}'",
+                scope.target_manager,
+                scope.target_descriptors,
+                old_target_refs,
+                label="Main-model ACLGraph",
             )
-        recaptured = len(plan.manager.graphs)
-        spec_recaptured_total += recaptured
-        spec_results[plan.name] = {
-            "cudagraph_mode": str(plan.manager.cudagraph_mode),
-            "released_graphs": release_info["speculator"][plan.name]["released_graphs"],
-            "recaptured_graphs": recaptured,
-            "captured_token_counts": [int(t) for t in plan.manager.captured_token_counts()],
-        }
+
+        spec_results: dict[str, dict[str, Any]] = {}
+        spec_recaptured_total = 0
+        for plan in scope.active_speculators:
+            assert runner.speculator is not None
+            if (
+                _speculator_expects_capture(runner.speculator, plan.name, plan.manager, runner.vllm_config)
+                or old_spec_refs[plan.name]
+            ):
+                _verify_recaptured_manager(
+                    plan.manager,
+                    plan.descriptors,
+                    old_spec_refs[plan.name],
+                    label=f"Speculator ACLGraph '{plan.name}'",
+                )
+            recaptured = len(plan.manager.graphs)
+            spec_recaptured_total += recaptured
+            spec_results[plan.name] = {
+                "cudagraph_mode": str(plan.manager.cudagraph_mode),
+                "released_graphs": release_info["speculator"][plan.name]["released_graphs"],
+                "recaptured_graphs": recaptured,
+                "captured_token_counts": [int(t) for t in plan.manager.captured_token_counts()],
+            }
+    except Exception:
+        logger.exception("ACLGraph recapture failed; releasing partially captured graphs.")
+        _cleanup_after_failed_capture(scope)
+        raise
 
     target_recaptured = len(scope.target_manager.graphs) if scope.target_manager is not None else 0
     target_tokens = (

@@ -689,6 +689,16 @@ def test_partial_recapture_isolates_pools_and_preserves_untouched_side():
     assert spec.prefill_cudagraph_manager.graphs == old_spec_after
     assert h.worker.npugraph_memory_bytes == 999999
 
+    # 3. Target-only recapture with reset_global_pool=False while draft is live must also
+    # preserve combined npugraph_memory_bytes even though pool_isolated is False.
+    with h.patches():
+        res_target_no_reset = h.worker.recapture_acl_graphs(
+            include_target=True, include_speculator=False, reset_global_pool=False
+        )
+
+    assert res_target_no_reset["pool_isolated"] is False
+    assert h.worker.npugraph_memory_bytes == 999999
+
 
 def test_nongraph_speculator_allows_target_recapture_and_rejects_speculator_only():
     h = _build_harness()
@@ -816,6 +826,8 @@ def test_recapture_guards_sleep_state_inflight_capturing_stale_handles_and_failu
 
         # Stale speculator handle detection.
         h.mgr.populate_fresh_graphs()
+        spec.prefill_cudagraph_manager.populate_fresh_graphs()
+        spec.decode_cudagraph_manager.populate_fresh_graphs()
         stale_spec = dict(spec.prefill_cudagraph_manager.graphs)
         h.runner.capture_model = lambda: (
             h.mgr.populate_fresh_graphs(),
@@ -827,11 +839,15 @@ def test_recapture_guards_sleep_state_inflight_capturing_stale_handles_and_failu
         with pytest.raises(RuntimeError, match="stale graph handle"):
             h.worker.recapture_acl_graphs()
 
-        # Missing descriptor detection.
+        # Missing descriptor detection must also reset _graphs_captured via cleanup.
         h.mgr.populate_fresh_graphs()
         h.runner.capture_model = lambda: (h.mgr.graphs.clear(), setattr(h.mgr, "_graphs_captured", True), 0)[-1]
         with pytest.raises(RuntimeError, match="missing descriptors"):
             h.worker.recapture_acl_graphs()
+        assert h.mgr.graphs == {}
+        assert h.mgr._graphs_captured is False
+        assert spec.prefill_cudagraph_manager._graphs_captured is False
+        assert spec.decode_cudagraph_manager._graphs_captured is False
 
         # Mid-capture exception cleans up partial graphs cleanly.
         h.mgr.populate_fresh_graphs()
@@ -848,6 +864,16 @@ def test_recapture_guards_sleep_state_inflight_capturing_stale_handles_and_failu
             h.worker.recapture_acl_graphs()
         assert h.mgr.graphs == {}
         partial_graph.reset.assert_called_once_with()
+
+
+def test_release_graphs_without_intermediate_tensor_rows_v034():
+    """vLLM v0.34.0 does not define intermediate_tensor_rows on CudaGraphManager."""
+    h = _build_harness()
+    delattr(h.mgr, "intermediate_tensor_rows")
+    h.mgr.release_graphs()
+    assert h.mgr.graphs == {}
+    assert h.mgr._graphs_captured is False
+    assert not hasattr(h.mgr, "intermediate_tensor_rows")
 
 
 def test_updatable_graph_reset_clears_metadata_and_calls_base_reset():
