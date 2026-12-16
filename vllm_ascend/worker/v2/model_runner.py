@@ -808,7 +808,13 @@ class NPUModelRunner(GPUModelRunner):
             )
 
     def _collect_host_offload_owners(self) -> list:
-        """Return pending and live model host-offload owners without duplicates."""
+        """Return pending and live model host-offload owners without duplicates.
+
+        A model may implement ``close_host_offload`` as an adapter-level
+        cleanup hook that owns model-specific ordering and collective policy.
+        When present, it is invoked as the single owner for the model instead
+        of walking individual modules.
+        """
         released = getattr(self, "_host_offload_released", ())
         # Include private/shared UVA owners, which have no MemFabric client.
         owners = [
@@ -818,15 +824,20 @@ class NPUModelRunner(GPUModelRunner):
         ]
         seen = {id(owner) for owner in owners}
         model = getattr(self, "model", None)
-        if model is not None:
-            for module in model.modules():
-                if (
-                    id(module) not in seen
-                    and id(module) not in released
-                    and callable(getattr(module, "close_host_offload", None))
-                ):
-                    seen.add(id(module))
-                    owners.append(module)
+        if model is None:
+            return owners
+        if callable(getattr(model, "close_host_offload", None)):
+            if id(model) not in seen and id(model) not in released:
+                owners.append(model)
+            return owners
+        for module in model.modules():
+            if (
+                id(module) not in seen
+                and id(module) not in released
+                and callable(getattr(module, "close_host_offload", None))
+            ):
+                seen.add(id(module))
+                owners.append(module)
         return owners
 
     def release_host_offload(self) -> None:
@@ -850,36 +861,17 @@ class NPUModelRunner(GPUModelRunner):
             return
 
         first_error = None
-        for embedding in owners:
-            if getattr(embedding, "local_vmm", False) is True:
-                continue
+        for owner in owners:
             try:
-                embedding.close_host_offload()
+                owner.close_host_offload()
             except Exception as exc:
                 if first_error is None:
                     first_error = exc
             else:
-                released.add(id(embedding))
+                released.add(id(owner))
+        self._shared_engram_shutdown_pending = [owner for owner in owners if id(owner) not in released]
         if first_error is not None:
-            self._shared_engram_shutdown_pending = [owner for owner in owners if id(owner) not in released]
             raise first_error
-
-        pending = [owner for owner in owners if getattr(owner, "local_vmm", False) is True]
-        self._shared_engram_shutdown_pending = pending
-        if pending:
-            from vllm_ascend.models.deepseek_v41.engram.local_shared_vmm import EngramSharedReleaseError
-
-            errors = []
-            for index in range(len(pending) - 1, -1, -1):
-                try:
-                    pending[index].close_host_offload()
-                except EngramSharedReleaseError as exc:
-                    errors.append(str(exc))
-                else:
-                    released.add(id(pending[index]))
-                    del pending[index]
-            if errors:
-                raise EngramSharedReleaseError("; ".join(errors))
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
