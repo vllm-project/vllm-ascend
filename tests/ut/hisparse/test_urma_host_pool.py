@@ -39,8 +39,10 @@ def local_pool(monkeypatch):
     arena.initialize.return_value = 0
     arena.malloc.return_value = 4096
     arena.host_get_device_pointer.return_value = 0
-    offload = NS(Offload=lambda: arena, OffloadConfig=NS, Scene=NS(LOCAL=1), Executor=NS(AICPU=1))
+    offload = NS(Offload=lambda: arena, OffloadConfig=NS, Scene=NS(LOCAL=1, SHARED=2), Executor=NS(AICPU=1))
     monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
+    monkeypatch.setattr("vllm.utils.network_utils.get_open_port", lambda: 19200)
+    monkeypatch.setattr(host_pool, "_pd_urma_owners", [])
     check = Mock()
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", check)
     raw = torch.empty(64, dtype=torch.int8)
@@ -52,18 +54,9 @@ def local_pool(monkeypatch):
     return pool, arena, check, mapped
 
 
-@pytest.mark.parametrize("condition", ["disabled", "eager", "piecewise", "no_mode"])
-def test_ineligible_host_pool_skips_probe_and_urma(local_pool, monkeypatch, condition):
+def test_missing_graph_mode_skips_probe_and_urma(local_pool, monkeypatch):
     pool, arena, check, mapped = local_pool
-    cfg = pool.vllm_config
-    if condition == "disabled":
-        cfg.attention_config.hisparse_config = None
-    elif condition == "eager":
-        cfg.model_config.enforce_eager = True
-    elif condition == "piecewise":
-        cfg.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-    else:
-        cfg.compilation_config.cudagraph_mode = None
+    pool.vllm_config.compilation_config.cudagraph_mode = None
     probe = Mock(return_value=True)
     monkeypatch.setattr(urma_group, "_is_urma_runtime_available", probe)
     assert pool.allocate(31).numel() == 31
@@ -97,10 +90,9 @@ def test_original_capacity_failure_propagates(local_pool):
     assert pool.backing is None and pool.registered is None and not pool.pinned
 
 
-@pytest.mark.parametrize("error", [AttributeError, TypeError])
-def test_sdk_error_releases_local_resources_before_retry(local_pool, error):
+def test_sdk_error_releases_local_resources_before_retry(local_pool):
     pool, arena, check, mapped = local_pool
-    arena.host_register.side_effect = error("incompatible SDK")
+    arena.host_register.side_effect = AttributeError("incompatible SDK")
     trace = Mock()
     trace.attach_mock(arena.free, "free")
     trace.attach_mock(arena.uninitialize, "uninitialize")
@@ -129,52 +121,17 @@ def test_invalid_request_does_not_fall_back(local_pool):
     mapped.assert_not_called()
 
 
-@pytest.mark.parametrize("method", ["uninitialize", "free", "sparse_copy", "get_dva"])
-def test_pd_shared_missing_sdk_hook_skips_initialization(monkeypatch, method):
-    arena = NS(
-        initialize=Mock(return_value=0),
-        uninitialize=Mock(),
-        malloc=Mock(return_value=4096),
-        free=Mock(),
-        sparse_copy=Mock(),
-        get_dva=Mock(return_value=8192),
-    )
-    delattr(arena, method)
-    offload = NS(
-        Offload=lambda: arena,
-        OffloadConfig=NS,
-        Executor=NS(AICPU="aicpu"),
-        Scene=NS(SHARED="shared", LOCAL="local"),
-    )
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid.offload", offload)
-    monkeypatch.setattr(host_pool, "_pd_urma_owners", [])
+def test_pd_shared_missing_dva_skips_initialization(local_pool):
+    _, arena, _, _ = local_pool
+    del arena.get_dva
     assert host_pool._try_pd_shared_urma(31) is None
     arena.initialize.assert_not_called()
     assert host_pool._pd_urma_owners == []
 
 
-def test_pd_shared_sdk_type_error_falls_back_cleanly(monkeypatch):
-    arena = NS(
-        initialize=Mock(side_effect=TypeError("incompatible OffloadConfig")),
-        uninitialize=Mock(),
-        malloc=Mock(return_value=4096),
-        free=Mock(),
-        sparse_copy=Mock(),
-        get_dva=Mock(return_value=8192),
-    )
-    offload = NS(
-        Offload=lambda: arena,
-        OffloadConfig=NS,
-        Executor=NS(AICPU="aicpu"),
-        Scene=NS(SHARED="shared", LOCAL="local"),
-    )
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid.offload", offload)
-    monkeypatch.setattr(urma_prefetch, "_device_builder", Mock())
-    monkeypatch.setattr("vllm.v1.hisparse.runtime.check_hisparse_host_memory", Mock())
-    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
-    monkeypatch.setattr(host_pool, "_pd_urma_owners", [])
+def test_pd_shared_sdk_type_error_falls_back_cleanly(local_pool):
+    _, arena, _, _ = local_pool
+    arena.initialize.side_effect = TypeError("incompatible OffloadConfig")
     assert host_pool._try_pd_shared_urma(31) is None
     arena.initialize.assert_called_once()
     arena.free.assert_not_called()

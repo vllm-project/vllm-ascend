@@ -147,42 +147,11 @@ class TestUrmaProfile(TestCase):
         leader = _leader()
         self.profile(leader)
         self.assertIsNotNone(leader.runtime.index_group._ascend_urma_bank)
-        self.config.kv_transfer_config = NS(
-            kv_connector="MultiConnector",
-            kv_connector_extra_config={
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_role": "kv_consumer",
-                        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
-                    }
-                ]
-            },
-        )
+        self._pd(enabled=False)
         self.probe.reset_mock()
         self.profile(leader)
         self.probe.assert_not_called()
         self.assertIsNone(urma_prefetch.prepare_prefetch(leader.runtime))
-
-    def test_pd_producer_node_skips_bank_allocation(self):
-        leader = _leader()
-        self.config.kv_transfer_config = NS(
-            kv_connector="MultiConnector",
-            kv_connector_extra_config={
-                "connectors": [
-                    {
-                        "kv_connector": "MooncakeConnectorV2",
-                        "kv_role": "kv_producer",
-                        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
-                    }
-                ]
-            },
-        )
-        with patch.object(urma_prefetch, "allocate_descriptor_bank") as allocate:
-            self.profile(leader)
-            allocate.assert_not_called()
-        self.probe.assert_not_called()
-        self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
 
     def _pd(self, role="kv_consumer", enabled=True):
         child = {
@@ -219,11 +188,14 @@ class TestUrmaProfile(TestCase):
             ("kv_consumer", False, 1, False),
             ("kv_consumer", True, 2, False),
         ]:
+            self.probe.reset_mock()
             self._pd(role, enabled)
             self.config.parallel_config.tensor_parallel_size = tp
             leader = _leader()
             self.profile(leader)
             self.assertEqual(urma_group.can_use_urma_prefetch(self.config), expect)
+            if role == "kv_producer":
+                self.probe.assert_not_called()
             self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expect)
         self._pd()
         self.config.model_config.enforce_eager = True

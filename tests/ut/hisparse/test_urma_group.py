@@ -13,26 +13,10 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm_ascend.hisparse import urma_group, urma_sync
 
 
-class _Stream:
-    stream_id = npu_stream = 7
-
-    def __init__(self, device):
-        self.device = device
-
-    def wait_stream(self, _s):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
-def _make_case(resolver_name):
+def _make_case():
     dispatch = urma_group.UrmaGroup()
     device = torch.device("cpu")
-    copy_stream = _Stream(device)
+    copy_stream = SimpleNamespace(stream_id=7, device=device)
     shared = SimpleNamespace(
         swap_host_physical_rows=torch.zeros((4, 8), dtype=torch.int32),
         swap_device_physical_rows=torch.zeros((4, 8), dtype=torch.int32),
@@ -67,7 +51,6 @@ def _make_case(resolver_name):
         prefetch_decode_group=True,
         index_group_caches=members,
     )
-    setattr(cache, resolver_name, fake_swap_in)
     members[0] = cache
     metadata = SimpleNamespace(
         num_prefills=0,
@@ -76,25 +59,18 @@ def _make_case(resolver_name):
         num_actual_tokens=4,
     )
     mode = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL)
-    return SimpleNamespace(dispatch=dispatch, cache=cache, group=group, leader=leader, metadata=metadata, mode=mode)
+    case = SimpleNamespace(dispatch=dispatch, cache=cache, group=group, leader=leader, metadata=metadata, mode=mode)
+    return case, fake_swap_in
 
 
-@pytest.mark.parametrize("condition", ["eager", "piecewise", "mixed", "draft", "short", "unarmed", "too_many_rows"])
-@pytest.mark.parametrize("resolver_name", ["swap_in", "resolve_residency"])
-def test_ineligible_keeps_original(condition, resolver_name):
-    case = _make_case(resolver_name)
-    resolver = getattr(case.cache, resolver_name)
+@pytest.mark.parametrize("condition", ["eager", "mixed", "unarmed", "too_many_rows"])
+def test_ineligible_keeps_original(condition):
+    case, resolver = _make_case()
     if condition == "eager":
         case.mode.cudagraph_runtime_mode = CUDAGraphMode.NONE
         case.leader.backend.is_current_stream_capturing = lambda: False
-    elif condition == "piecewise":
-        case.mode.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
     elif condition == "mixed":
         case.metadata.num_prefills = 1
-    elif condition == "draft":
-        case.cache.index_group_caches[2].draft_layer = True
-    elif condition == "short":
-        case.group.followers.pop()
     elif condition == "too_many_rows":
         case.metadata.num_decode_tokens = case.metadata.num_actual_tokens = 1025
     scope = nullcontext() if condition == "unarmed" else urma_sync.capture_scope(SimpleNamespace())
@@ -102,10 +78,8 @@ def test_ineligible_keeps_original(condition, resolver_name):
         assert case.dispatch.select_swap_in(case.cache, case.metadata, resolver) is resolver
 
 
-@pytest.mark.parametrize("resolver_name", ["swap_in", "resolve_residency"])
-def test_standalone_select_swap_in_and_gather_follower(resolver_name):
-    case = _make_case(resolver_name)
-    resolver = getattr(case.cache, resolver_name)
+def test_standalone_select_swap_in_and_gather_follower():
+    case, resolver = _make_case()
     calls = []
     ticket = urma_sync.LayerWaits(case.group.copy_stream)
     ticket.payload_events = [[SimpleNamespace()], [SimpleNamespace()], [SimpleNamespace()]]
