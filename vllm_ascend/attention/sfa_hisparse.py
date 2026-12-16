@@ -40,6 +40,7 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 )
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.utils import vllm_version_is
@@ -182,13 +183,18 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
+        # Only the fused decode planner reads the longest decode request; the
+        # default path leaves the field at 0 and skips the read.
+        self._fused_decode_rows = fused_ops_enabled()
 
     def _build(self, common_attn_metadata, draft_index=None):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index))
         metadata.num_reqs = common_attn_metadata.num_reqs
         metadata.c8_overlap = metadata.num_decode_tokens > 0
         # From the scheduler's CPU query boundaries: no device read.
-        metadata.max_decode_query_len = _max_decode_query_len(common_attn_metadata, metadata.num_decodes)
+        metadata.max_decode_query_len = (
+            _max_decode_query_len(common_attn_metadata, metadata.num_decodes) if self._fused_decode_rows else 0
+        )
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
@@ -239,10 +245,15 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                 )
                 valid_lens = valid_lens.clamp_min(0)
             capacity = int(((valid_lens + metadata.block_size - 1) // metadata.block_size).sum())
+            # The remap derives every row's offset from these lengths: one
+            # negative row would shift the offsets of all rows after it, so no
+            # offset would reach the valid requests. It gets the same clamped
+            # lengths the capacity was sized with.
+            staged_lens = metadata.seq_lens[metadata.num_decodes :].clamp_min(0)
             metadata.prefill = AscendHiSparsePrefillMetadata(
                 build_hisparse_prefill_staging_plan(
                     metadata.block_table[metadata.num_decodes :],
-                    metadata.seq_lens[metadata.num_decodes :],
+                    staged_lens,
                     metadata.block_size,
                     capacity,
                     metadata.num_decodes,
