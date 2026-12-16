@@ -1,8 +1,0 @@
-pr: 26253
-entries:
-  - category: bugfix
-    text: >-
-      MoE LoRA with expert parallelism automatically uses AllGather for full
-      graphs to avoid a capture failure while waiting for AlltoAllV split sizes.
-      Eager and piecewise execution keep AlltoAllV. Use DP size 1 for full
-      graphs unless cross-DP adapter coordination is available.
