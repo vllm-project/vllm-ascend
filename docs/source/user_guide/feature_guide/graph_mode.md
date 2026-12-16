@@ -29,6 +29,11 @@ vLLM Ascend provides two graph paths:
 
 ## How Graph Mode Works on Ascend
 
+!!! warning "Model compilation deprecated"
+    The `torch.compile` model compilation path and all compiler fusion passes in vLLM Ascend are deprecated and planned for removal in the next vLLM Ascend release.
+    For supported workloads, set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` to enable Breakable ACLGraph for runtime graph capture and replay without model compilation.
+    Validate your workload with Breakable ACLGraph before upgrading.
+
 The default graph path on Ascend involves two stages: **compile-time optimization** and **runtime capture/replay**. ACLGraph handles the runtime capture/replay. The compile-time stage differs by `cudagraph_mode`:
 
 - **FULL_AND_PIECEWISE**: Default mode, same as the upstream vLLM strategy. The compile-time path follows PIECEWISE compilation, while the runtime may still use full-graph behavior for uniform decode batches.
@@ -219,13 +224,13 @@ VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve /path/to/model \
   --additional-config '{"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":true}}'
 ```
 
-Breakable selects `CompilationMode.NONE` and disables npugraph_ex. For each capture descriptor, the torch_npu helper collects operators during eager warmup, then compiles or reuses cached kernels before graph capture. Graph-enabled target and draft models follow their own capture schedules. Eager-only execution has no separate collection step.
+Breakable selects `CompilationMode.NONE` and disables npugraph_ex. For each capture descriptor, the TorchNPU helper collects operators during eager warmup, then compiles or reuses cached kernels before graph capture. Graph-enabled target and draft models follow their own capture schedules. Eager-only execution has no separate collection step.
 
-This path requires CANN 9.1 or newer and a torch_npu version with isolated static-kernel installation support. Use PP=1 and matching target/draft TP sizes when the draft uses graphs.
+This path requires CANN 9.1 or newer and a TorchNPU version with isolated static-kernel installation support. Use PP=1 and matching target/draft TP sizes when the draft uses graphs.
 
 When using static kernel compilation during graph warmup, keep graph memory profiling disabled. Profiling uses the same warmup path for temporary graphs and can trigger kernel compilation and installation.
 
-Both compilation paths use the torch_npu helper's default `./static_kernel_compile_outputs/` directory, relative to the worker's current working directory. Cache reuse depends on the CANN version, device type, operator descriptions, SuperKernel options, and deterministic mode. After changing torch_npu or custom operator implementations, clear this cache before restarting or rebuild with `VLLM_DISABLE_COMPILE_CACHE=1`.
+Both compilation paths use the TorchNPU helper's default `./static_kernel_compile_outputs/` directory, relative to the worker's current working directory. Cache reuse depends on the CANN version, device type, operator descriptions, Super Kernel options, and deterministic mode. After changing TorchNPU or custom operator implementations, clear this cache before restarting or rebuild with `VLLM_DISABLE_COMPILE_CACHE=1`.
 
 On shutdown, workers release their graphs before the node's installation owner removes the instance's packages. If workers cannot confirm graph release, the packages stay installed. Once all workers in the instance have exited, remove its `static_kernel_install/<timestamp>_<pid>/` directory from the worker's working directory. The build cache remains available for subsequent starts.
 
@@ -237,14 +242,7 @@ After distributed initialization, the global rank 0 worker logs the selected com
 Static kernel compilation is enabled during graph warmup. SuperKernel is enabled.
 ```
 
-The message identifies whether static kernel compilation runs through model compilation, runs during graph warmup, or is disabled. For the graph warmup path, set `VLLM_LOGGING_LEVEL=DEBUG` to see progress by graph manager and capture descriptor:
-
-```text
-Static kernel warmup started: manager=..., descriptor=...
-Static kernel warmup finished: manager=..., descriptor=...
-```
-
-The finish message marks the end of warmup. torch_npu reports compilation, cache, installation, and kernel-selection results.
+TorchNPU reports static kernel compilation, cache, installation, and kernel-selection results.
 
 Use **Ascend Profiling** to confirm which kernels execute:
 
@@ -254,7 +252,7 @@ Use **Ascend Profiling** to confirm which kernels execute:
 
 During the compilation phase, you will see a Python warning (visible by default):
 
-```output
+```text
 Starting static kernel compilation, the build directory is <path>
 ```
 
@@ -270,7 +268,7 @@ In vLLM Ascend, Super Kernel optimization is applied during ACLGraph capture. It
 Super Kernel -> static kernels + ACLGraph capture
 ```
 
-The existing model compilation path compiles static kernels through npugraph_ex. The Breakable path compiles them during GraphManager warmup and applies SuperKernel optimization to each captured graph segment.
+The model compilation backend builds static kernels through npugraph_ex. Model Runner V2 builds them during Breakable graph warmup, then optimizes each recorded segment after capture and before the first replay. Static kernel compilation and ACL graph optimization use CANN's default cache flush policy.
 
 !!! note
 
@@ -314,7 +312,7 @@ vllm serve Qwen/Qwen2-7B-Instruct \
 
 #### Verifying Super Kernel is active
 
-When Super Kernel optimization is applied during ACLGraph capture, vLLM Ascend emits:
+For Breakable graphs, rank 0 shows an `Optimizing SuperKernel graph segments` progress bar. Other ACL graphs log the following message once after optimization:
 
 ```text
 Super kernel optimization is enabled for ACL graph capture.

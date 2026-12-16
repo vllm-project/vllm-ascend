@@ -23,7 +23,7 @@ class Store:
         self.queries = []
         self.missing_info = None
 
-    def batch_alloc(self, keys, sizes, ttl):
+    def batch_alloc(self, keys, sizes, ttl, session_ids=None):
         for key in keys:
             self.data.setdefault(key, len(self.data) + 100)
         return [self.data[key] for key in keys]
@@ -84,6 +84,8 @@ def set_rotating_window(w, spec):
 
 
 def reset(w):
+    w._scheduler_gva_read_lease = None
+    w._uses_scheduler_lease = False
     w._step_load_keys = set()
     w._masked_runs_cache = {}
     w.layer_save_tasks, w.layer_load_tasks = [[], []], [[], []]

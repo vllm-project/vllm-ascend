@@ -470,6 +470,7 @@ def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream():
 
     model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace()
     model.hc_mult = 2
     model.needs_moe_input_ids = False
     model.decoder_replay_layers = None
@@ -496,6 +497,7 @@ def test_v41_target_emits_input_residual_for_selected_aux_layers():
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace()
     model.decoder_replay_layers = None
     model.hc_mult = 2
     model.start_layer = 0
