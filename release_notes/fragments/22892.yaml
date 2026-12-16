@@ -2,7 +2,7 @@ pr: 22892
 entries:
   - category: feature
     text: >-
-      Added Ascend Model Runner V2 support for
+      Added support for
       `speculative_config.prefill_context_kv_only` (disabled by default) on
       DFlash-family speculative decoding in P/D disaggregation. Prefill
       workers configured with `--kv-transfer-config` (`kv_producer` or

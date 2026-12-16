@@ -44,7 +44,9 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
         result.use_sequence_parallel_moe = False
         impl = MagicMock(spec=AscendDSAImpl)
         draft_impls.append(impl)
-        result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
+        cache = torch.nn.Module()
+        cache.impl = impl
+        result.self_attn = SimpleNamespace(kv_norm=torch.nn.Identity(), dsa_attn=SimpleNamespace(dsa_attn=cache))
         return result
 
     monkeypatch.setattr(dspark_module, "DeepseekV4DecoderLayer", layer)
@@ -57,6 +59,12 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
         patch.object(dspark_module, "DSparkConfidenceHead", autospec=True, return_value=torch.nn.Identity()),
     ):
         model = DeepseekV4DSparkModel(vllm_config=vllm_config, prefix="model")
+
+    if context_only:
+        expected = {model.main_proj, model.main_norm, model.context_wkv_proj}
+        for layer in model.layers.values():
+            expected.update((layer.self_attn.kv_norm, layer.self_attn.dsa_attn.dsa_attn))
+        assert set(model.context_kv_modules()) == expected
 
     assert len(draft_impls) == 3
     for impl in draft_impls:

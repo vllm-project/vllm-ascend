@@ -116,6 +116,11 @@ def context_model():
     return SimpleNamespace(layers=layers), context
 
 
+def test_glm5_context_kv_keeps_the_full_draft():
+    draft = Glm5DSparkForCausalLM.__new__(Glm5DSparkForCausalLM)
+    assert draft.context_kv_modules() == [draft]
+
+
 @pytest.mark.parametrize("mapping_type", ["shared", "list", "tuple"])
 def test_context_kv_uses_draft_rope_and_each_mla_projection(mapping_type):
     model, context = context_model()
