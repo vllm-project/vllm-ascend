@@ -240,3 +240,99 @@ def test_pd_functional_phases_restart_both_nodes_and_compare_same_fixture(monkey
     assert functional_calls == [((True, True), None), ((False, False), generated_workload)]
     assert comparisons == [((True, True), (False, False))]
     assert pulls == [("on", "apcon"), ("off", "apcoff")]
+
+
+def test_f3_logprobs_keep_token_ids_and_reject_missing_candidates():
+    session = Mock(spec=requests.Session)
+    client = pd_apc.APCProbeClient(pd_apc.ProxyServer("decode", 8000), "kimi", session)
+    row = {f"token_id:{i}": -float(i) for i in range(6, 0, -1)}
+    choice = {"token_ids": [1], "text": "a", "logprobs": {"top_logprobs": [row]}}
+    session.post.return_value.json.return_value = {
+        "choices": [choice],
+        "usage": {"prompt_tokens_details": {"cached_tokens": 0}},
+    }
+    options = {"logprobs": 5, "return_tokens_as_token_ids": True}
+    result = client.complete([9], "salt", 1, extra_body=options)
+    assert result.top_logprobs == [{f"token_id:{i}": -float(i) for i in range(1, 6)}]
+    choice.pop("logprobs")
+    with pytest.raises(AssertionError, match="Missing per-token"):
+        client.complete([9], "salt", 1, extra_body=options)
+
+
+def test_f3_records_all_first_differences_before_failing(tmp_path):
+    def result(last):
+        ids = [220, 24663, 11063, 341, last, 6, 7, 8]
+        return pd_apc.CompletionResult(0, ids, f"24193.\n{last}", None, [{f"token_id:{i}": -0.1} for i in ids])
+
+    off = {"shared": result(5376), "repeat": result(5376), "proxy-smoke": result(5376)}
+    off["mixed-hot"] = result(2512)
+    on = {**off, "shared-control": result(5376), "repeat-control": result(5376), "mixed-hot-control": result(2512)}
+    pd_apc._compare_f3_outputs(on, off, tmp_path)
+    on["shared"] = result(2512)
+    on["repeat-control"] = result(2512)
+    with pytest.raises(AssertionError, match="4 F3 comparisons"):
+        pd_apc._compare_f3_outputs(on, off, tmp_path)
+    report = json.loads((tmp_path / "apc-f3-comparison.json").read_text())
+    assert report["outputs"]["on"]["proxy-smoke"]["token_ids"] == off["proxy-smoke"].token_ids
+    assert report["outputs"]["off"]["shared"]["text"] == "24193.\n5376"
+    first, hot_cold, cold_off, last = report["differences"]
+    assert first["position_1based"] == 5
+    assert first["on"]["top_logprobs"] == {"token_id:2512": -0.1}
+    assert first["off"]["token_id"] == 5376
+    assert hot_cold["on-cold"]["token_id"] == 5376
+    assert cold_off["scenario"] == last["scenario"] == "repeat"
+    assert cold_off["on-cold"]["token_id"] == 2512
+    assert [row["scenario"] for row in report["route_differences"]] == ["off", "on-cold"]
+
+
+@pytest.mark.parametrize("control_hits", [0, 768])
+def test_f3_control_uses_fresh_salt_and_checks_pd_transfer(monkeypatch, control_hits):
+    config = ExternalDPConfigLoader.from_yaml(str(CONFIG_DIR / CHUNKED_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"])
+    prefill, decode, proxy = [pd_apc.ProxyServer(host, 8000) for host in ("p", "d", "proxy")]
+    clients = {server.url_root: Mock(spec=pd_apc.APCProbeClient) for server in (prefill, decode, proxy)}
+    monkeypatch.setattr(pd_apc, "APCProbeClient", lambda server, *_: clients[server.url_root])
+    monkeypatch.setattr(pd_apc, "cache_geometry", lambda server, _: CacheGeometry(server is prefill, 768, 768))
+    monkeypatch.setattr(pd_apc, "_metrics", lambda *_: {})
+    transfer = {"do_remote_prefill": True, "remote_request_id": "request", "remote_block_ids": [[1]]}
+    p = clients[prefill.url_root]
+    p.complete.side_effect = [pd_apc.CompletionResult(n, [1], "a", transfer) for n in (0, 768, control_hits)]
+    hits = iter([768, 0])
+
+    def metrics(_session, server, _before, predicate):
+        delta = {
+            pd_apc.LOCAL_HITS: next(hits) if server is prefill else 0,
+            pd_apc.EXTERNAL_HITS: 785,
+            pd_apc.EXTERNAL_QUERIES: 786,
+        }
+        assert predicate(delta)
+        return delta
+
+    monkeypatch.setattr(pd_apc, "_satisfy_metrics", metrics)
+    probe = pd_apc.PDProbe("shared", [1] * 786, 768, [1] * 769)
+
+    def exercise():
+        return pd_apc._run_functional_arm(
+            config,
+            prefill,
+            decode,
+            (True, False),
+            chunked=True,
+            prefill_rank=RankResolver(config).resolve()[0],
+            proxy=proxy,
+            workload=([probe], []),
+        )
+
+    if control_hits:
+        with pytest.raises(AssertionError, match="Expected reuse of 0 to 0"):
+            exercise()
+        return
+    _, results, markers = exercise()
+    primer, hot, cold = p.complete.call_args_list
+    assert primer.args[1] == hot.args[1] != cold.args[1]
+    assert hot.args[0] == cold.args[0] == probe.prompt
+    assert set(markers) == {"shared", "shared-control"} and len(set(markers.values())) == 2
+    assert "shared-control" in results
+    for call in clients[decode.url_root].complete.call_args_list:
+        body = call.kwargs["extra_body"]
+        assert body["logprobs"] == 5 and body["return_tokens_as_token_ids"] is True
+        assert body["kv_transfer_params"] == transfer
