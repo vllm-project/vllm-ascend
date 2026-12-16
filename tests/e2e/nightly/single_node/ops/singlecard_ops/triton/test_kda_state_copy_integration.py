@@ -204,7 +204,7 @@ def test_real_prefill_with_native_chunk_matches_existing_path(monkeypatch):
     q = torch.randn((1, 16, 12, 128), dtype=torch.bfloat16, device="npu") * 0.01
     k, v = torch.randn_like(q) * 0.01, torch.randn_like(q) * 0.01
     gate = torch.zeros_like(q)
-    beta = torch.full((1, 16, 12), 0.5, dtype=torch.float32, device="npu")
+    beta = torch.zeros((1, 16, 12), dtype=torch.bfloat16, device="npu")
     indices = torch.tensor([1, 3], dtype=torch.int32, device="npu")
     flags = torch.tensor([True, False], device="npu")
     metadata = SimpleNamespace(

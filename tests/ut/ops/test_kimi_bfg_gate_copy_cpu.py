@@ -111,7 +111,7 @@ def consume_gate(runtime, gate, beta):
 
 @pytest.mark.parametrize("tokens", [1, 4, 128])
 @pytest.mark.parametrize("quant_tuple", [False, True])
-def test_aux_bfg_main_quant_and_gate_packing_after_sigmoid(runtime, tokens, quant_tuple):
+def test_aux_bfg_main_quant_and_gate_packing_keep_raw_beta(runtime, tokens, quant_tuple):
     model = runtime.model
     hidden = torch.randn(tokens, 8, dtype=torch.bfloat16)
     for iteration in range(2):
@@ -142,15 +142,15 @@ def test_aux_bfg_main_quant_and_gate_packing_after_sigmoid(runtime, tokens, quan
         assert gate.is_contiguous()
         torch.testing.assert_close(gate, packed[:, 12:1548].reshape(1, tokens, 12, 128), rtol=0, atol=0)
         torch.testing.assert_close(output_gate, packed[:, 1548:].reshape(tokens, 12, 128), rtol=0, atol=0)
-        torch.testing.assert_close(beta, packed[:, :12].float().sigmoid().unsqueeze(0), rtol=0, atol=0)
+        torch.testing.assert_close(beta, packed[:, :12].unsqueeze(0), rtol=0, atol=0)
         bfg = events.index(("bfg_matmul", "aux"))
         quant = events.index(("quantize", "main"))
         qkv = events.index(("qkv_matmul", "main"))
-        sigmoid = events.index(("sigmoid", "aux"))
+        assert ("sigmoid", "aux") not in events
         copies = [(i, event) for i, event in enumerate(events) if isinstance(event, tuple) and event[0] == "contiguous"]
         assert len(copies) == 1
         copy_index, copy = copies[0]
-        assert bfg < quant < qkv < sigmoid < copy_index
+        assert bfg < quant < qkv < copy_index
         assert copy[1] == "aux" and copy[3] is (tokens == 1)
         assert copy[4] == (1, tokens, 12, 128)
         main_events = [event for event in events if isinstance(event, str) and event.startswith("main:event:")]
@@ -159,14 +159,15 @@ def test_aux_bfg_main_quant_and_gate_packing_after_sigmoid(runtime, tokens, quan
         assert events.index(main_events[0]) < events.index("aux:wait:" + main_events[0]) < bfg
         assert bfg < events.index(aux_events[0]) < quant < events.index(main_events[1])
         assert events.index(main_events[1]) < events.index("main:wait:" + aux_events[0]) < qkv
-        assert qkv < events.index("aux:wait:" + main_events[1]) < sigmoid
+        assert qkv < events.index("aux:wait:" + main_events[1]) < copy_index
         assert copy_index < events.index(aux_events[1]) < events.index("main:wait:" + aux_events[1])
         assert events[-1] == "main:wait:" + aux_events[1]
         assert ("record", hidden.data_ptr(), "aux") in events
         for tensor in (beta, gate, output_gate):
             assert ("record", tensor.data_ptr(), "main") in events
+        recurrent_beta = beta.float().sigmoid()
         before = len(runtime.events)
-        result = consume_gate(runtime, gate, beta)
+        result = consume_gate(runtime, gate, recurrent_beta)
         assert result.data_ptr() == gate.data_ptr()
         assert all(
             event[3] for event in runtime.events[before:] if isinstance(event, tuple) and event[0] == "contiguous"
