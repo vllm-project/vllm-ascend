@@ -22,11 +22,13 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
 from vllm_ascend.quantization.quant_type import QuantType
 
 
-def test_uneven_dp_round_trip(monkeypatch):
+@pytest.mark.parametrize("quant_type", list(QuantType))
+def test_uneven_dp_round_trip(monkeypatch, quant_type):
     monkeypatch.setattr(pf, "get_dynamic_mx_quant_scale_alg", lambda: 0)
-    splits = [1024, 6, 12, 6]
+    # Small, nearly balanced batches must also use variable-size collectives.
+    splits = [7, 6, 7, 7]
     group = MagicMock(rank_in_group=1)
-    config = SimpleNamespace(dp_size=4, ep_size=8, pcp_size=1, dp_group=group, is_sequence_parallel=False)
+    config = SimpleNamespace(dp_size=4, ep_size=4, pcp_size=1, dp_group=group, is_sequence_parallel=False)
     layer = PrepareAndFinalizeWithAllGather(config)
     ctx = SimpleNamespace(
         cudagraph_runtime_mode=pf.CUDAGraphMode.NONE,
@@ -34,14 +36,13 @@ def test_uneven_dp_round_trip(monkeypatch):
         dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor(splits)),
     )
     extra = SimpleNamespace(
-        max_tokens_across_dp=1024,
+        max_tokens_across_dp=7,
         in_profile_run=False,
         capturing=False,
         is_draft_model=False,
         draft_moe_comm_types=None,
     )
     monkeypatch.setattr(pf, "_EXTRA_CTX", extra)
-    monkeypatch.setattr(pf, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(pf, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(pf, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(pf, "get_dp_group", lambda: group)
@@ -63,16 +64,24 @@ def test_uneven_dp_round_trip(monkeypatch):
         raising=False,
     )
     extra.capturing = True
-    assert layer._uneven_dp_splits(QuantType.W4A8) is None
+    assert layer._uneven_dp_splits() is None
     extra.capturing = False
-    assert layer._uneven_dp_splits(QuantType.W8A8) is None
+    config.ep_size = 1
+    assert layer._uneven_dp_splits() is None
+    config.ep_size = 4
+    config.pcp_size = 2
+    assert layer._uneven_dp_splits() is None
+    config.pcp_size = 1
+    ctx.dp_metadata.num_tokens_across_dp_cpu = torch.tensor([7, 6, 0, 7])
+    assert layer._uneven_dp_splits() is None
+    ctx.dp_metadata.num_tokens_across_dp_cpu = torch.tensor(splits)
     x = torch.ones(6, 8, dtype=torch.bfloat16)
     logits = torch.ones(6, 4)
-    prepared = layer.prepare(x, logits, quant_type=QuantType.W4A8)
+    prepared = layer.prepare(x, logits, quant_type=quant_type)
     assert torch.equal(prepared.router_logits.split(splits)[1], logits)
-    group.all_gather.return_value = torch.arange(4096)
+    group.all_gather.return_value = torch.arange(28)
     ids = layer.all_gather_input_ids(torch.arange(6))
-    assert torch.equal(ids, torch.cat([torch.arange(n) + i * 1024 for i, n in enumerate(splits)]))
+    assert torch.equal(ids, torch.cat([torch.arange(n) + i * 7 for i, n in enumerate(splits)]))
     assert torch.equal(layer.finalize(prepared.hidden_states, True), x)
 
     # The same object serves the next batch. Never reuse the previous split sizes.
@@ -80,7 +89,7 @@ def test_uneven_dp_round_trip(monkeypatch):
     extra.max_tokens_across_dp = 6
     group.all_gather.side_effect = lambda t, dim: t.repeat(4, 1)
     group.reduce_scatter.return_value = x
-    prepared = layer.prepare(x, logits, quant_type=QuantType.W4A8)
+    prepared = layer.prepare(x, logits, quant_type=quant_type)
     assert prepared.hidden_states.shape == (24, 8)
     layer.finalize(prepared.hidden_states, True)
     group.reduce_scatter.assert_called_once()

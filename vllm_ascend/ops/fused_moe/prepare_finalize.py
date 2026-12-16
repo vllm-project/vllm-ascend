@@ -447,19 +447,14 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
     flat_ep: bool = False
     _dp_splits: list[int] | None = None
 
-    # Small batches and nearly balanced ranks do not amortize variable-size collectives.
-    _MIN_UNEVEN_DP_TOKENS = 1024
-    _MIN_DP_PADDING_FRACTION = 0.25
-
-    def _uneven_dp_splits(self, quant_type: QuantType) -> list[int] | None:
+    def _uneven_dp_splits(self) -> list[int] | None:
+        # With PCP=1 this path gathers activations before expert quantization.
+        # All layers sharing routing IDs must use the same DP row layout.
         cfg = self.moe_config
         if (
-            quant_type != QuantType.W4A8
-            or cfg.dp_size <= 1
+            cfg.dp_size <= 1
             or cfg.pcp_size != 1
-            or cfg.ep_size != cfg.dp_size * get_tensor_model_parallel_world_size()
-            or not hasattr(torch_npu.distributed, "all_gather_into_tensor_uneven")
-            or not hasattr(torch_npu.distributed, "reduce_scatter_tensor_uneven")
+            or getattr(cfg, "ep_size", 1) <= 1
             or self.lora_context is not None
             or not is_forward_context_available()
             or _EXTRA_CTX.in_profile_run
@@ -476,10 +471,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         if sizes.device.type != "cpu" or sizes.numel() != cfg.dp_size:
             return None
         splits = sizes.tolist()
-        width = max(splits)
-        if width != _EXTRA_CTX.max_tokens_across_dp or width < self._MIN_UNEVEN_DP_TOKENS or min(splits) <= 0:
+        smallest, largest = min(splits), max(splits)
+        if smallest <= 0 or smallest == largest or largest != _EXTRA_CTX.max_tokens_across_dp:
             return None
-        if sum(splits) > (1 - self._MIN_DP_PADDING_FRACTION) * width * cfg.dp_size:
+        backend = getattr(torch_npu, "distributed", None)
+        if not hasattr(backend, "all_gather_into_tensor_uneven") or not hasattr(
+            backend, "reduce_scatter_tensor_uneven"
+        ):
             return None
         return splits
 
@@ -626,7 +624,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # LoRA owns metadata aligned with the hierarchical layout.
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
-        self._dp_splits = self._uneven_dp_splits(quant_type)
+        self._dp_splits = self._uneven_dp_splits()
         if self._dp_splits is not None:
             self.num_tokens = hidden_states.shape[0]
             return MoEPrepareOutput(
