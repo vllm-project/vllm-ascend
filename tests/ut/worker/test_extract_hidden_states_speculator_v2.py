@@ -40,15 +40,16 @@ def test_init_speculator_dispatches_extract_hidden_states(monkeypatch):
     )
     device = torch.device("cpu")
 
-    def fake_speculator(config, target_device):
-        return config, target_device
+    def fake_init(self, config, target_device):
+        self.vllm_config = config
+        self.device = target_device
 
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator",
-        fake_speculator,
-    )
+    monkeypatch.setattr(ExtractHiddenStatesSpeculator, "__init__", fake_init)
 
-    assert init_speculator(vllm_config, device) == (vllm_config, device)
+    speculator = init_speculator(vllm_config, device)
+    assert isinstance(speculator, ExtractHiddenStatesSpeculator)
+    assert speculator.vllm_config is vllm_config
+    assert speculator.device == device
 
 
 class _RecordingModel(torch.nn.Module):

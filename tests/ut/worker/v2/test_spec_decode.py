@@ -61,22 +61,25 @@ def _mock_speculator_module(monkeypatch, module_name, class_name):
 
 
 def test_eager_ngram_forwards_current_request_state(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode.ngram.speculator import NgramGPUSpeculator
+
     config = _make_config("ngram", NgramSpeculatorConfig.speculator_class)
     config.speculative_config.enforce_eager = True
     config.compilation_config = SimpleNamespace(mode=CompilationMode.VLLM_COMPILE)
     device = torch.device("cpu")
     req_states = object()
-    speculator_cls = _mock_speculator_module(
-        monkeypatch,
-        "vllm.v1.worker.gpu.spec_decode.ngram.speculator",
-        "NgramGPUSpeculator",
-    )
+
+    def fake_init(self, vllm_config, device, *, req_states):
+        self.vllm_config = vllm_config
+        self.device = device
+        self.req_states = req_states
+
+    monkeypatch.setattr(NgramGPUSpeculator, "__init__", fake_init)
     result = init_speculator(config, device, req_states)
-    assert result is speculator_cls.return_value
-    speculator_cls.assert_called_once()
-    draft_config, draft_device, draft_states = speculator_cls.call_args.args
-    assert draft_device == device
-    assert draft_states is req_states
+    assert isinstance(result, NgramGPUSpeculator)
+    draft_config = result.vllm_config
+    assert result.device == device
+    assert result.req_states is req_states
     assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
     assert draft_config is not config
     assert draft_config.compilation_config is not config.compilation_config
@@ -86,6 +89,17 @@ def test_eager_ngram_forwards_current_request_state(monkeypatch):
 def test_init_speculator_ngram_requires_request_state():
     with pytest.raises(ValueError, match="requires request states"):
         init_speculator(_make_config("ngram_gpu", NgramSpeculatorConfig.speculator_class), torch.device("cpu"))
+
+
+def test_suffix_forwards_current_request_state(monkeypatch):
+    config = _make_config("suffix", SuffixSpeculatorConfig.speculator_class)
+    constructor = _mock_speculator_module(
+        monkeypatch, "vllm_ascend.worker.v2.spec_decode.suffix.speculator", "AscendSuffixSpeculator"
+    )
+    device = torch.device("cpu")
+    req_states = object()
+    assert init_speculator(config, device, req_states) is constructor.return_value
+    constructor.assert_called_once_with(config, device, req_states)
 
 
 def test_init_speculator_suffix_requires_request_state():
@@ -221,91 +235,61 @@ def test_mtp_routing_uses_actual_native_config(
 
 
 @pytest.mark.parametrize(
-    "method,upstream_class,target_module,target_class,with_req_states",
+    "method,upstream_class,target_module,target_class",
     [
-        (
-            "suffix",
-            SuffixSpeculatorConfig.speculator_class,
-            "vllm_ascend.worker.v2.spec_decode.suffix.speculator",
-            "AscendSuffixSpeculator",
-            True,
-        ),
-        (
-            "ngram_gpu",
-            "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator",
-            "vllm.v1.worker.gpu.spec_decode.ngram.speculator",
-            "NgramGPUSpeculator",
-            True,
-        ),
-        (
-            "extract_hidden_states",
-            "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator",
-            "vllm.v1.worker.gpu.spec_decode.extract_hidden_states",
-            "ExtractHiddenStatesSpeculator",
-            False,
-        ),
         (
             "dspark",
             "vllm.v1.worker.gpu.spec_decode.dspark.speculator.DSparkSpeculator",
             "vllm_ascend.worker.v2.spec_decode.dspark.speculator",
             "AscendDSparkSpeculator",
-            False,
         ),
         (
             "dflash",
             "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator",
             "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator",
             "AscendLiLiCorrSpeculator",
-            False,
         ),
         (
             "dflash",
             "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator",
             "vllm_ascend.worker.v2.spec_decode.dflash2.speculator",
             "AscendDFlash2Speculator",
-            False,
         ),
         (
             "dflash",
             "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator",
             "vllm_ascend.worker.v2.spec_decode.dflash.speculator",
             "AscendDFlashSpeculator",
-            False,
         ),
         (
             "mtp",
             "vllm.v1.worker.gpu.spec_decode.gemma4.speculator.Gemma4Speculator",
             "vllm_ascend.worker.v2.spec_decode.gemma4.speculator",
             "AscendGemma4Speculator",
-            False,
         ),
         (
             "mtp",
             "vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator.MultiModuleMTPSpeculator",
             "vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator",
             "AscendMultiModuleMTPSpeculator",
-            False,
         ),
         (
             "mtp",
             "vllm.v1.worker.gpu.spec_decode.mtp.speculator.MTPSpeculator",
             "vllm_ascend.worker.v2.spec_decode.mtp.speculator",
             "AscendMTPSpeculator",
-            False,
         ),
         (
             "eagle",
             "vllm.v1.worker.gpu.spec_decode.eagle.speculator.EagleSpeculator",
             "vllm_ascend.worker.v2.spec_decode.eagle.speculator",
             "AscendEagleSpeculator",
-            False,
         ),
         (
             "draft_model",
             "vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator.StandaloneARSpeculator",
             "vllm_ascend.worker.v2.spec_decode.standalone_ar.speculator",
             "AscendStandaloneARSpeculator",
-            False,
         ),
     ],
 )
@@ -315,21 +299,13 @@ def test_init_speculator_main_dispatches_via_speculator_class(
     upstream_class,
     target_module,
     target_class,
-    with_req_states,
 ):
-    """Main path selects the Ascend/upstream speculator solely from speculator_class."""
+    """Select the Ascend speculator from the resolved upstream speculator class."""
     config = _make_config(method, upstream_class)
     constructor = _mock_speculator_module(monkeypatch, target_module, target_class)
     device = torch.device("cpu")
-    req_states = object() if with_req_states else None
-
-    result = init_speculator(config, device, req_states)
-
-    assert result is constructor.return_value
-    if with_req_states:
-        constructor.assert_called_once_with(config, device, req_states)
-    else:
-        constructor.assert_called_once_with(config, device)
+    assert init_speculator(config, device) is constructor.return_value
+    constructor.assert_called_once_with(config, device)
 
 
 @pytest.mark.parametrize("method", ["eagle", "eagle3"])
@@ -425,7 +401,7 @@ def custom_speculators(monkeypatch):
             self.args = (vllm_config, device)
 
     class CustomWithReqStates(DummyBaseSpeculator):
-        def __init__(self, vllm_config, device, req_states):
+        def __init__(self, vllm_config, device, *, req_states):
             self.args = (vllm_config, device, req_states)
 
     class InvalidSpeculator:
@@ -460,9 +436,6 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
     inst_with_req = init_speculator(cfg_with_req, device, req_states)
     assert isinstance(inst_with_req, custom_speculators.CustomWithReqStates)
     assert inst_with_req.args == (cfg_with_req, device, req_states)
-
-    with pytest.raises(ValueError, match="requires request states"):
-        init_speculator(cfg_with_req, device, None)
 
     cfg_invalid = _make_config(
         "eagle",

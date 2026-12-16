@@ -14,6 +14,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from copy import copy
+
 import torch
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
@@ -33,7 +35,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
-from vllm_ascend.worker.v2.spec_decode.mtp import get_mtp_draft_parallel_config
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
 )
@@ -92,7 +93,21 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         super().load_model(target_model)
 
     def _create_draft_vllm_config(self) -> VllmConfig:
-        parallel_config = get_mtp_draft_parallel_config(self.vllm_config)
+        target_parallel = self.vllm_config.parallel_config
+        draft_parallel = self.speculative_config.draft_parallel_config
+        assert draft_parallel is not None
+        if target_parallel.enable_expert_parallel and not draft_parallel.enable_expert_parallel:
+            # Preserve the worker topology and use the resolved draft EP decision.
+            parallel_config = replace(
+                target_parallel,
+                pipeline_parallel_size=1,
+                enable_expert_parallel=False,
+                enable_eplb=False,
+                enable_elastic_ep=False,
+                eplb_config=copy(draft_parallel.eplb_config),
+            )
+        else:
+            parallel_config = replace(target_parallel, pipeline_parallel_size=1)
         draft_vllm_config = replace(
             self.vllm_config,
             parallel_config=parallel_config,
