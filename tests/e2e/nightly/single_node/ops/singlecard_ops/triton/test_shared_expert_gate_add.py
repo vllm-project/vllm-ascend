@@ -97,24 +97,13 @@ def test_bf16_rounding_and_changed_inputs_on_graph_replay(rows, width, offset):
     torch.testing.assert_close(actual, torch.sigmoid(gate) * shared + routed[offset or 0 :], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("chunk_rows", [512, None])
 @torch.inference_mode()
-def test_shard_sigmoid_all_finite_bf16_values(chunk_rows):
+def test_sigmoid_all_finite_bf16_values():
     gate = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
     gate = gate[torch.isfinite(gate)].reshape(-1, 1).npu()
     shared = torch.ones_like(gate)
     routed = torch.zeros_like(gate)
-    if chunk_rows is None:
-        actual = shared_expert_gate_add(shared, gate, routed)
-    else:
-        actual = torch.cat(
-            [
-                shared_expert_gate_add(shared_part, gate_part, routed_part)
-                for shared_part, gate_part, routed_part in zip(
-                    shared.split(chunk_rows), gate.split(chunk_rows), routed.split(chunk_rows)
-                )
-            ]
-        )
+    actual = shared_expert_gate_add(shared, gate, routed)
     torch.testing.assert_close(actual, torch.sigmoid(gate), rtol=0, atol=0)
 
 

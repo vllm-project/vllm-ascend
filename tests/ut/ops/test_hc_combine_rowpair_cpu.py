@@ -79,7 +79,6 @@ class CpuTile:
         (5, 769, 3, 19, True),
         (3, 256, 5, 7, False),
         (1, 1, 1, 0, True),
-        (0, 128, 2, 5, True),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -136,7 +135,6 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
         (112, 2560, 4, 0, False, False),
         (3, 769, 5, 17, True, False),
         (5, 127, 3, 7, False, True),
-        (0, 31, 2, 0, True, True),
     ],
 )
 @pytest.mark.parametrize("final_injection", [False, True])

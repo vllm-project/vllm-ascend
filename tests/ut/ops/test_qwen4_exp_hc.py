@@ -219,3 +219,30 @@ def test_segmented_final_norm_passes_wide_offset_flag(monkeypatch):
     hc._hc_combine_final_norm_segmented(residual, block, injection, torch.ones(40), 1e-6, 4)
     assert len(kernel.launches) == 1
     assert kernel.launches[0][2]["WIDE_OFFSETS"] is True
+
+
+def test_empty_final_combine_skips_launch(monkeypatch):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", kernel)
+    residual = torch.empty(0, 32)
+    assert hc._hc_combine_final(residual, torch.empty(0, 8), None, 4).shape == residual.shape
+    assert not kernel.launches
+
+
+@pytest.mark.parametrize("wrapper", [hc._hc_combine_final_norm, hc._hc_combine_final_norm_segmented])
+@pytest.mark.parametrize("rows,block_rows", [(0, 0), (4, 4), (4, 2)])
+def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, rows, block_rows):
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_norm_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_final_norm_segmented_kernel", kernel)
+    residual = torch.empty(rows, 32)
+    block = torch.empty(block_rows, 8)
+    if block_rows < rows:
+        with pytest.raises(ValueError, match="one block-output row per residual row"):
+            wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
+        assert not kernel.launches
+        return
+    combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
+    assert combined.shape == normalized.shape == residual.shape
+    assert len(kernel.launches) == int(rows > 0)

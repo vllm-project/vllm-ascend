@@ -2270,7 +2270,7 @@ def test_shared_expert_parallel_mode_matches_activation_and_weight_layout(
 
 
 @pytest.mark.parametrize("num_tokens", [0, 5])
-def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(num_tokens):
+def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(monkeypatch, num_tokens):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     tp_group = MagicMock(world_size=2, rank_in_group=1)
     shared_experts.moe_config = SimpleNamespace(
@@ -2301,6 +2301,22 @@ def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(num_tokens):
     )
     torch.testing.assert_close(result, hidden_states)
     tp_group.all_gather.assert_called_once_with(local_hidden_states, dim=0)
+
+    if num_tokens == 5:
+        # Rank 1 owns rows 3 and 4 plus one padding row.
+        shared_experts.weights_replicated = True
+        shared_experts.moe_config.is_sequence_parallel = False
+        gate = torch.ones(3, 1)
+        shared_experts.layer = SimpleNamespace(expert_gate=lambda x: (gate, None))
+        combine = MagicMock(return_value=local_hidden_states)
+        monkeypatch.setattr(torch.npu, "current_stream", MagicMock())
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add",
+            SimpleNamespace(shared_expert_gate_add=combine),
+        )
+        shared_experts._apply_output_gate(local_hidden_states, local_hidden_states, (hidden_states, object()))
+        combine.assert_called_once_with(local_hidden_states, gate, hidden_states, 3)
 
 
 @pytest.mark.parametrize("num_tokens", [4, 5])
@@ -3983,15 +3999,6 @@ def test_shared_gate_add_tp_mode_requires_a_single_physical_rank(monkeypatch, tp
     assert runner._shared_gate_add_enabled is expected
 
 
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-@pytest.mark.parametrize("mode", list(shared_experts_module.SharedExpertParallelMode))
-def test_runner_and_shared_execution_use_one_local_gate_contract(tp_size, mode):
-    expected = mode is shared_experts_module.SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
-        mode is shared_experts_module.SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
-    )
-    assert shared_experts_module.shared_expert_gate_add_is_local(mode, tp_size) is expected
-
-
 @pytest.mark.parametrize(
     "device,comm",
     [(AscendDeviceType.A5, comm) for comm in MoECommType]
@@ -4019,11 +4026,33 @@ def test_shared_dp_gate_add_policy_is_static_across_communication_modes(monkeypa
     assert runner._shared_gate_add_enabled is (device is AscendDeviceType.A5)
 
 
-@pytest.mark.parametrize("mode", list(shared_experts_module.SharedExpertParallelMode))
-@pytest.mark.parametrize("reduced", [False, True])
-def test_shared_dp_shard_contract_rejects_partial_and_weight_sharded_values(mode, reduced):
-    expected = reduced and mode is shared_experts_module.SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
-    assert shared_experts_module.shared_expert_gate_add_can_shard(mode, reduced) is expected
+@pytest.mark.parametrize(
+    "replicated,reduced", [(True, False), (False, True)], ids=["unreduced-shared-dp", "tp-sharded-weights"]
+)
+def test_shared_gate_add_forward_rejects_incomplete_outputs(monkeypatch, replicated, reduced):
+    expert = AscendSharedExperts.__new__(AscendSharedExperts)
+    expert.weights_replicated = replicated
+    expert.moe_config = SimpleNamespace(
+        is_sequence_parallel=False, tp_group=SimpleNamespace(world_size=2, rank_in_group=1)
+    )
+    monkeypatch.setattr(torch.npu, "current_stream", MagicMock())
+    hidden = torch.randn(4, 8)
+    local, metadata = expert._prepare_local_dp_input(hidden) if replicated else (hidden, None)
+    submitted = SubmittedSharedExpertGateUp(
+        hidden_states=local,
+        gate_up=local,
+        gate_up_input_scale=None,
+        local_dp_metadata=metadata,
+        path=SharedExpertMLPPath.A8_INT_FUSED,
+    )
+    with pytest.raises(ValueError, match="requires complete token-local shared experts"):
+        expert.forward(
+            PreparedSharedExpertInput(hidden),
+            RoutedMoEMilestones(),
+            submitted_gate_up=submitted,
+            routed_output=torch.randn_like(hidden),
+            routed_output_is_reduced=reduced,
+        )
 
 
 @pytest.mark.parametrize("comm", [MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLTOALL, MoECommType.FUSED_MC2])
