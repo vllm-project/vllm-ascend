@@ -622,10 +622,12 @@ def test_first_host_view_open_is_staggered_and_retried(monkeypatch):
     # memory.
     monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: True)
     cache.runtime.cache_ops.host_mapping = SimpleNamespace(address_of=lambda view: view.data_ptr() + 2)
-    with pytest.raises(RuntimeError, match="host pool address changed"):
+    with pytest.raises(RuntimeError, match="was not opened before graph capture"):
         ops.copy_sfa(plan, cache, query, query_rope, 0.125)
 
-    # An open that keeps failing is an error, never a silent fallback.
+    # An open that keeps failing is an error, never a silent fallback. Back to
+    # eager: a first open under capture must not reach the retry loop at all.
+    monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: False)
     sleeps.clear()
     ops, cache, stub, plan, query, query_rope = _ready_for_copy_sfa(monkeypatch)
     stub.host_view_failures = fused_ops._HOST_VIEW_RETRIES + 1
