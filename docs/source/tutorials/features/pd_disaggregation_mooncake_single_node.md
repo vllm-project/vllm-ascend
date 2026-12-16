@@ -131,26 +131,14 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 ## 5. Deployment Configuration Reference
 
-### 5.1 Timeouts and KV Leases
+This example uses `MooncakeConnectorV2` in its default Pull mode. In
+`--kv-transfer-config`, set `kv_role` to `kv_producer` on P and `kv_consumer`
+on D. Use separate `kv_port` values (30000 and 30100) for KV transfer.
+V2 discovers the peer topology during the handshake.
 
-The `MooncakeConnectorV1` example below uses a 480-second timeout for P to
-release KV blocks if D does not report completion. For longer waits, set
-`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P before starting the service.
-For example, `1800` allows 30 minutes, but also holds memory longer if D fails.
-
-With `MooncakeConnectorV2`, default Pull uses [heartbeat-renewed KV leases](pd_disaggregation_mooncake_multi_node.md#mooncakeconnectorv2-kv-leases).
-Layerwise Push still checks `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P and D.
-
-### 5.2 KV transfer settings
-
-Pass `--kv-transfer-config` to both servers. In this example, both use
-`MooncakeConnectorV1`. Set `kv_role` to `kv_producer` on P and `kv_consumer`
-on D. Use separate `kv_port` values (`30000` and `30100`) on this host.
-The proxy connects to the HTTP ports (`13700` and `13701`).
-
-Both servers describe the same `prefill` and `decode` topology in
-`kv_connector_extra_config`. For V2 and other topologies, see the
-[KV transfer settings](pd_disaggregation_mooncake_multi_node.md#kv-transfer-settings).
+D sends heartbeats to renew the [KV lease](pd_disaggregation_mooncake_multi_node.md#mooncakeconnectorv2-kv-leases)
+on P. If you change `kv_lease_duration` (default 120 seconds), set the same
+value on both sides.
 
 ## 6. Start Prefiller and Decoder
 
@@ -178,20 +166,7 @@ server directly on its assigned NPU. No external DP launcher is needed.
       --trust-remote-code \
       --gpu-memory-utilization 0.9  \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeConnectorV1",
-      "kv_role": "kv_producer",
-      "kv_port": "30000",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 },
-                 "decode": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 }
-          }
-      }'
+      '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": 30000}'
     ```
 
 === "Decoder"
@@ -214,23 +189,10 @@ server directly on its assigned NPU. No external DP launcher is needed.
       --trust-remote-code \
       --gpu-memory-utilization 0.9  \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeConnectorV1",
-      "kv_role": "kv_consumer",
-      "kv_port": "30100",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 },
-                 "decode": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 }
-          }
-      }'
+      '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": 30100}'
     ```
 
-If you want to run "2P1D" (two Prefiller and one Decoder), please set `ASCEND_RT_VISIBLE_DEVICES` and port to different values for each P process.
+For 2P1D, give each P process its own `ASCEND_RT_VISIBLE_DEVICES`, HTTP `--port` and `kv_port` range.
 
 ## 7. Example Proxy for Deployment
 
@@ -283,8 +245,8 @@ curl -i http://192.0.0.1:8080/v1/chat/completions \
 ```
 
 Expect HTTP `200` and a JSON response with a nonempty `choices[0].message.content`.
-For the V1 example, check the D log for `KV cache transfer for request` and
-`remote_session_id` from this request to confirm that D read KV from P.
+On D, look for `KV cache transfer for requests` with the request ID, byte
+count and `remote_session_id` to confirm that D read KV from P.
 
 To test image input as well, replace the example URL below with an image
 that the servers can fetch. Check the returned message against the image.
@@ -306,8 +268,7 @@ curl -i http://192.0.0.1:8080/v1/chat/completions \
     }'
 ```
 
-If you are troubleshooting a V2 deployment, you can also
-[probe D in isolation](#81-decode-health-probes-without-a-prefill-service).
+To check D separately, see [Decode health probes](#81-decode-health-probes-without-a-prefill-service).
 
 ## 9. FAQ
 

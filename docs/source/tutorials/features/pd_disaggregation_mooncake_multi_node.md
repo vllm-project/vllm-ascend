@@ -347,25 +347,15 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 ## 5. Deployment Configuration Reference
 
-Read this section before starting any service. It collects the topology, port, connector and timeout decisions that the launch commands in Section 6 depend on.
+### 5.1 Port Planning
 
-### 5.1 Port Planning and KV Transfer Settings {: #kv-transfer-settings}
+The A3 examples use `MooncakeConnectorV2` on both sides. In `--kv-transfer-config`,
+set `kv_role` to `kv_producer` on P and `kv_consumer` on D. V2 discovers the peer
+topology automatically, so omit the `prefill` and `decode` entries.
 
-Pass `--kv-transfer-config` as a JSON object to each `vllm serve` command.
-
-| Field | How to set it |
-| --- | --- |
-| `kv_connector` | Use the same connector on P and D. The [A3 examples](#a3-transfer-mode) show two alternatives. |
-| `kv_role` | Use `kv_producer` on P and `kv_consumer` on D. |
-| `kv_port` | Base port for connector communication. Reserve the range described below separately from the HTTP and DP RPC ports. |
-| `kv_connector_extra_config` | In the A3 templates, describe both `prefill` and `decode` on each side. Set `dp_size` to the total ranks in that DP group and `tp_size` to the TP width of each rank. |
-
-`MooncakeConnectorV2` discovers the peer layout through the handshake. Omit
-the manual `prefill` and `decode` topology entries for V2. Keep the connector,
-role and port settings. For V2 Push, set `use_layerwise` to `true` in
-`kv_connector_extra_config` on both sides and use the layerwise proxy.
-
-Please note that each P/D node will occupy ports ranging from `kv_port` to `kv_port + num_chips` to initialize socket listeners. To avoid any issues, port conflicts should be prevented.
+Starting at `kv_port`, reserve one port per worker and one control port per
+DP rank. The A3 examples use `36000–36017` for P1, `36100–36117` for P2 and
+`36200–36263` for the D group across both nodes.
 
 #### Choosing kv_port
 
@@ -382,34 +372,19 @@ On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which
 
 ### 5.2 Timeouts and KV Leases
 
-#### 5.2.1 MooncakeConnectorV1 timeout
+#### 5.2.1 Pull (default) {: #mooncakeconnectorv2-kv-leases}
 
-In the non-layerwise A3 example, P waits up to 480 seconds for D to report
-completion before releasing the KV blocks. For long queues, you can increase
-this limit on P before launch. A longer timeout also keeps blocks in HBM
-longer if D fails.
+In Pull mode, `MooncakeConnectorV2` retains producer KV
+blocks with an initial 120-second lease. While a request is waiting on D or its
+KV transfer is in progress, a dedicated connector thread on D
+sends batched heartbeats every 20 seconds. Each
+heartbeat extends the deadline to the later of the existing deadline and
+80 seconds after receipt on P. Heartbeats do not depend on scheduler steps or
+model forward completion. P releases the blocks after aggregated transfer
+completion, or when the lease expires without renewal.
 
-```shell
-export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
-```
-
-#### 5.2.2 MooncakeConnectorV2 KV Leases {: #mooncakeconnectorv2-kv-leases}
-
-**Pull (default).** P initially retains KV blocks for 120 seconds. While a
-request is waiting on D or its KV transfer is in progress, a dedicated connector
-thread on D sends batched heartbeats every 20 seconds. Each heartbeat extends
-the deadline to the later of the existing deadline and 80 seconds after receipt
-on P. Heartbeats run independently of scheduler steps and model execution.
-P releases the blocks after aggregated transfer completion or when the lease
-expires without renewal.
-
-**Layerwise Push (`use_layerwise=true`).** P checks the send timeout and D
-checks for missing completion notifications using
-`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds).
-Changing `kv_lease_duration` does not extend these Push timeouts.
-
-For Pull, heartbeat registration starts when the scheduler calls
-`on_new_request()`, before KV allocation. Once registered, requests keep renewing while waiting for scheduling
+Registration starts when the scheduler calls `on_new_request()`, before KV
+allocation. Once registered, requests keep renewing while waiting for scheduling
 or model execution. Requests still waiting in EngineCore's input queue before
 scheduler admission are not tracked and remain subject to the initial P lease.
 
@@ -445,14 +420,24 @@ to each side's existing `--kv-transfer-config`:
 }
 ```
 
-Pull heartbeats are always enabled. `kv_lease_duration` replaces
-`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` for Pull KV retention.
-There is no fallback to the V1 timeout.
+Pull always uses heartbeats. `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` has no
+effect on Pull leases.
 
 An aborted request with an in-flight read keeps its lease until worker
 completion is reported. If the entire D process stops running or the control
 network is disconnected, heartbeats stop and the lease expires. Heartbeats
 do not replace transport completion or cancellation synchronization.
+
+#### 5.2.2 Layerwise Push
+
+`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds) limits how long
+P waits for sends and D waits for completion notifications. Push does not
+use `kv_lease_duration`.
+
+!!! note "Existing V1 deployments"
+
+    `MooncakeConnectorV1` uses `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P
+    to release KV blocks if D does not report completion.
 
 #### 5.2.3 Mooncake V2 Transfer Configuration
 
@@ -462,7 +447,7 @@ transfer pool; Push uses the prefiller's sending pool.
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
-| `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
+| `transfer_max_workers` | Pull: `32`, Push: `64` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
 | `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
 
 ```json
@@ -478,8 +463,7 @@ can increase READ call overhead; compare both modes under the same workload.
 ### 5.3 QoS Configuration {: #qos-configuration}
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.
-This option is supported by `MooncakeConnectorV1`, `MooncakeConnectorV2`, `MooncakeHybridConnector`,
-and `MooncakeLayerwiseConnector`. Accepted values are integers in **[0, 7]**
+Accepted values are integers in **[0, 7]**
 (booleans are excluded). Values **5-7** emit a warning to verify that the
 transfer backend and switch are configured for that priority.
 
@@ -497,22 +481,16 @@ uses P's QoS. Configuring only the passive endpoint does not override the
 initiator's channel QoS. Both endpoints support the option, but the effective
 value for a connection comes from its initiator.
 
-For example, add `"qos_priority": 1` alongside your existing parallelism settings:
+For example, set QoS on D for the A3 Pull deployment.
 
 ```json
 {
-  "kv_connector": "MooncakeConnectorV1",
+  "kv_connector": "MooncakeConnectorV2",
   "kv_role": "kv_consumer",
-  "kv_connector_extra_config": {
-    "qos_priority": 1,
-    "prefill": {"dp_size": 1, "tp_size": 2},
-    "decode": {"dp_size": 1, "tp_size": 2}
-  }
+  "kv_port": 36200,
+  "kv_connector_extra_config": {"qos_priority": 1}
 }
 ```
-
-Use `kv_producer` for the prefiller and retain the other deployment-specific
-fields in your `--kv-transfer-config`.
 
 No manual QoS environment export is required. Before initializing the transfer
 engine, the connector merges an explicitly configured QoS into the literal top-level JSON key
@@ -534,7 +512,7 @@ With `MultiConnector`, set `qos_priority` in the Mooncake P/D child connector's
 it does not configure or validate pooling backends or modify their `store`
 settings. Restart the serving processes after changing P/D QoS.
 
-### 5.4 Launcher Options {: #54-launcher-options}
+### 5.4 Launcher Options
 
 #### Prepare the A3 external DP launcher
 
@@ -587,23 +565,18 @@ the current directory by default. Use `--template PATH` to select another file.
 
 ## 6. Start Prefiller and Decoder
 
-### 6.1 A3 (2P1D) {: #a3-transfer-mode}
+### 6.1 A3 (2P1D)
 
-Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployment).
+Choose the same mode on all four nodes and use the matching [proxy](#7-example-proxy-for-deployment).
 
-| Mode | When to use it | Request flow |
-| --- | --- | --- |
-| Layerwise (`MooncakeLayerwiseConnector`) | Try this for long prompts when KV transfer adds to first-token latency. P can send each layer's KV while computing later layers. | The proxy contacts D first so D can reserve destination blocks before P sends KV. |
-| Non-layerwise (`MooncakeConnectorV1`) | Start here for a simpler setup or a baseline for measuring the benefit of overlap. | The proxy contacts P first, then forwards the transfer metadata to D. D pulls KV after prefill. |
+- **Non-layerwise (Pull, default)**. Start here for a baseline. D reads KV after P finishes prefill.
+- **Layerwise (Push, experimental)**. For long prompts, P can send each layer's KV while computing later layers.
 
-1. [Prepare the launcher and template](#54-launcher-options) on every node.
-2. For the chosen mode, copy the script from the tab for this node into
-   `run_dp_template.sh`, replacing the sample contents. Update `nic_name`,
-   `local_ip` and the model path. Leave `$1` through `$7` in place for the launcher.
-3. From the directory containing the scripts, run the [launch command](#start-the-service)
-   for this node once. The launcher starts one process per local DP rank.
+#### 6.1.1 Configure each node
 
-#### 6.1.1 Layerwise
+[Prepare the launcher](#54-launcher-options) on each node. Replace the contents
+of `run_dp_template.sh` with the script for that node and update `nic_name`,
+`local_ip` and the model path. The launcher supplies `$1` through `$7`.
 
 === "Prefiller node 1"
 
@@ -617,7 +590,6 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
     export HCCL_BUFFSIZE=256
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
     export ASCEND_RT_VISIBLE_DEVICES=$1
     vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
       --host 0.0.0.0 \
@@ -641,20 +613,7 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
       --additional-config '{"enable_shared_expert_dp": true}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
-      "kv_role": "kv_producer",
-      "kv_port": "36000",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
+      '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": 36000}'
     ```
 
 === "Prefiller node 2"
@@ -669,7 +628,6 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
     export HCCL_BUFFSIZE=256
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
     export ASCEND_RT_VISIBLE_DEVICES=$1
     vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
       --host 0.0.0.0 \
@@ -693,20 +651,7 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
       --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
       --additional-config '{"enable_shared_expert_dp": true}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
-      "kv_role": "kv_producer",
-      "kv_port": "36100",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
+      '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": 36100}'
     ```
 
 === "Decoder node 1"
@@ -721,7 +666,6 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
     export HCCL_BUFFSIZE=600
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
     export ASCEND_RT_VISIBLE_DEVICES=$1
     vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
       --host 0.0.0.0 \
@@ -745,20 +689,7 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
       --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
-      "kv_role": "kv_consumer",
-      "kv_port": "36200",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
+      '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": 36200}'
     ```
 
 === "Decoder node 2"
@@ -773,7 +704,6 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
     export HCCL_BUFFSIZE=600
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
     export ASCEND_RT_VISIBLE_DEVICES=$1
     vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
       --host 0.0.0.0 \
@@ -797,234 +727,27 @@ Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployme
       --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-transfer-config \
-      '{"kv_connector": "MooncakeLayerwiseConnector",
-      "kv_role": "kv_consumer",
-      "kv_port": "36200",
-      "kv_connector_extra_config": {
-
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
+      '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": 36200}'
     ```
 
-#### 6.1.2 Non-layerwise
+#### 6.1.2 Enable Layerwise Push (optional)
 
-=== "Prefiller node 1"
+Set `use_layerwise` to `true` in `kv_connector_extra_config` on **both P and D**.
+Keep each node's role and port. The example below shows `--kv-transfer-config`
+for prefiller node 1.
 
-    ```shell
-    nic_name="eth0"  # network card name
-    local_ip="192.0.0.1"
-    export HCCL_IF_IP=$local_ip
-    export GLOO_SOCKET_IFNAME=$nic_name
-    export TP_SOCKET_IFNAME=$nic_name
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=256
-    export TASK_QUEUE_ENABLE=1
-    export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
-      --host 0.0.0.0 \
-      --port $2 \
-      --data-parallel-size $3 \
-      --data-parallel-rank $4 \
-      --data-parallel-address $5 \
-      --data-parallel-rpc-port $6 \
-      --tensor-parallel-size $7 \
-      --enable-expert-parallel \
-      --seed 1024 \
-      --served-model-name ds_r1 \
-      --max-model-len 40000 \
-      --max-num-batched-tokens 16384 \
-      --max-num-seqs 8 \
-      --enforce-eager \
-      --trust-remote-code \
-      --gpu-memory-utilization 0.9  \
-      --quantization ascend \
-      --no-enable-prefix-caching \
-      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"enable_shared_expert_dp": true}' \
-      --kv-transfer-config \
-      '{"kv_connector": "MooncakeConnectorV1",
-      "kv_role": "kv_producer",
-      "kv_port": "36000",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
-    ```
-
-=== "Prefiller node 2"
-
-    ```shell
-    nic_name="eth0"  # network card name
-    local_ip="192.0.0.2"
-    export HCCL_IF_IP=$local_ip
-    export GLOO_SOCKET_IFNAME=$nic_name
-    export TP_SOCKET_IFNAME=$nic_name
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=256
-    export TASK_QUEUE_ENABLE=1
-    export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
-      --host 0.0.0.0 \
-      --port $2 \
-      --data-parallel-size $3 \
-      --data-parallel-rank $4 \
-      --data-parallel-address $5 \
-      --data-parallel-rpc-port $6 \
-      --tensor-parallel-size $7 \
-      --enable-expert-parallel \
-      --seed 1024 \
-      --served-model-name ds_r1 \
-      --max-model-len 40000 \
-      --max-num-batched-tokens 16384 \
-      --max-num-seqs 8 \
-      --enforce-eager \
-      --trust-remote-code \
-      --gpu-memory-utilization 0.9  \
-      --quantization ascend \
-      --no-enable-prefix-caching \
-      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"enable_shared_expert_dp": true}' \
-      --kv-transfer-config \
-      '{"kv_connector": "MooncakeConnectorV1",
-      "kv_role": "kv_producer",
-      "kv_port": "36100",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
-    ```
-
-=== "Decoder node 1"
-
-    ```shell
-    nic_name="eth0"  # network card name
-    local_ip="192.0.0.3"
-    export HCCL_IF_IP=$local_ip
-    export GLOO_SOCKET_IFNAME=$nic_name
-    export TP_SOCKET_IFNAME=$nic_name
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=600
-    export TASK_QUEUE_ENABLE=1
-    export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
-      --host 0.0.0.0 \
-      --port $2 \
-      --data-parallel-size $3 \
-      --data-parallel-rank $4 \
-      --data-parallel-address $5 \
-      --data-parallel-rpc-port $6 \
-      --tensor-parallel-size $7 \
-      --enable-expert-parallel \
-      --seed 1024 \
-      --served-model-name ds_r1 \
-      --max-model-len 40000 \
-      --max-num-batched-tokens 256 \
-      --max-num-seqs 40 \
-      --trust-remote-code \
-      --gpu-memory-utilization 0.94  \
-      --quantization ascend \
-      --no-enable-prefix-caching \
-      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
-      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --kv-transfer-config \
-      '{"kv_connector": "MooncakeConnectorV1",
-      "kv_role": "kv_consumer",
-      "kv_port": "36200",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
-    ```
-
-=== "Decoder node 2"
-
-    ```shell
-    nic_name="eth0"  # network card name
-    local_ip="192.0.0.4"
-    export HCCL_IF_IP=$local_ip
-    export GLOO_SOCKET_IFNAME=$nic_name
-    export TP_SOCKET_IFNAME=$nic_name
-    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=600
-    export TASK_QUEUE_ENABLE=1
-    export HCCL_OP_EXPANSION_MODE="AIV"
-    export VLLM_USE_V1=1
-    export ASCEND_RT_VISIBLE_DEVICES=$1
-    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
-      --host 0.0.0.0 \
-      --port $2 \
-      --data-parallel-size $3 \
-      --data-parallel-rank $4 \
-      --data-parallel-address $5 \
-      --data-parallel-rpc-port $6 \
-      --tensor-parallel-size $7 \
-      --enable-expert-parallel \
-      --seed 1024 \
-      --served-model-name ds_r1 \
-      --max-model-len 40000 \
-      --max-num-batched-tokens 256 \
-      --max-num-seqs 40 \
-      --trust-remote-code \
-      --gpu-memory-utilization 0.94  \
-      --quantization ascend \
-      --no-enable-prefix-caching \
-      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
-      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
-      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --kv-transfer-config \
-      '{"kv_connector": "MooncakeConnectorV1",
-      "kv_role": "kv_consumer",
-      "kv_port": "36200",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
-      }'
-    ```
+```json
+{
+  "kv_connector": "MooncakeConnectorV2",
+  "kv_role": "kv_producer",
+  "kv_port": 36000,
+  "kv_connector_extra_config": {"use_layerwise": true}
+}
+```
 
 #### 6.1.3 Start the service {: #start-the-service}
+
+Run the command for each node once from the directory containing the two scripts.
 
 ```bash
 # on 192.0.0.1
@@ -1294,9 +1017,10 @@ this example. Keep these unauthenticated example endpoints on a trusted network.
 
 ## 7. Example Proxy for Deployment {: #7-example-proxy-for-deployment}
 
-For `MooncakeConnectorV2` with `use_layerwise=true` on both P and D, use
-`load_balance_proxy_layerwise_server_example.py`. With pull mode, use
-`load_balance_proxy_server_example.py`.
+Run the proxy on the first prefiller node. Match the proxy to the transfer mode.
+
+- **Non-layerwise (Pull)**. [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py) sends the request to P first, then forwards the KV transfer metadata to D.
+- **Layerwise (Push)**. [load_balance_proxy_layerwise_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py) contacts D first so it can reserve blocks before P sends KV.
 
 The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
@@ -1309,14 +1033,6 @@ For example, `--port 1999 --workers 4` requires port `1999` for clients and port
 host, including when P/D services run on the same host. The highest callback port
 must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
 ports are needed. The proxy supplies the callback URL to D automatically.
-
-Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
-
-We provide two different proxy implementations with distinct request routing behaviors:
-
-- **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy is designed for use with the MooncakeLayerwiseConnector. [load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
-
-- **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector. [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 
 !!! warning "Proxy API compatibility"
 
@@ -1332,10 +1048,10 @@ We provide two different proxy implementations with distinct request routing beh
     The `messages` field in a Chat Completions request is distinct from the
     unsupported `/v1/messages` endpoint.
 
-=== "Layerwise"
+=== "Non-layerwise"
 
     ```shell
-    python load_balance_proxy_layerwise_server_example.py \
+    python load_balance_proxy_server_example.py \
       --port 1999 \
       --host 192.0.0.1 \
       --prefiller-hosts \
@@ -1383,10 +1099,10 @@ We provide two different proxy implementations with distinct request routing beh
         7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115
     ```
 
-=== "Non-layerwise"
+=== "Layerwise"
 
     ```shell
-    python load_balance_proxy_server_example.py \
+    python load_balance_proxy_layerwise_server_example.py \
       --port 1999 \
       --host 192.0.0.1 \
       --prefiller-hosts \
@@ -1449,8 +1165,6 @@ Both proxies share the following backend options.
 !!! note
 
     The proxy scripts validate that each host list has the same length as its corresponding port list.
-
-You can get the proxy program in the repository's examples, [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
 ## 8. Performance Testing
 
@@ -1522,12 +1236,8 @@ curl -i http://192.0.0.1:1999/v1/completions \
 ```
 
 Expect HTTP `200` and a JSON response with nonempty `choices[0].text`.
-To verify the KV transfer for the A3 examples, check the logs during this request.
-
-- **Non-layerwise** – On D, look for `KV cache transfer for request` with
-  the elapsed time and `remote_session_id`.
-- **Layerwise** – With `VLLM_LOGGING_LEVEL=DEBUG` set before starting P,
-  look for `KV cache transfer task` with the layer number and remote session ID.
+For A3 Pull, check the D log for `KV cache transfer for requests` with the
+request ID, byte count and `remote_session_id`.
 
 ## 10. FAQ
 
