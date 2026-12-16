@@ -14,9 +14,12 @@ from vllm.utils.torch_utils import get_dtype_size
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
+)
+
+from vllm_ascend.core.kv_cache_compat import (
+    KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -90,7 +93,7 @@ def _alignment(spec):
 
 
 def packed_layout(groups):
-    specs = {name: spec for group in groups for name, spec in group.kv_cache_spec.kv_cache_specs.items()}
+    specs = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     page_alignment = math.lcm(PHYSICAL_STRIDE_ALIGNMENT, *(_alignment(spec) for spec in specs.values()))
     # A block ID belongs to one group at a time. Overlay complete groups
     # with a common stride to avoid fragmentation between small-page bins.

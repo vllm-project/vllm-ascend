@@ -28,6 +28,7 @@ import pytest
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.forward_context import is_forward_context_available, override_forward_context
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.utils import AttentionGroup
@@ -36,10 +37,10 @@ import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
-    draft_metadata_request_count,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
@@ -83,8 +84,21 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
     assert dflash_module.detect_draft_attn_architecture([groups]) == ("MLA", *expected)
 
 
+@pytest.mark.parametrize(
+    "target_model_type,device,fa3_installed,expected_backend",
+    [
+        ("glm_moe_dsa", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
+        ("glm5_next_text", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
+        ("qwen4_exp", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
+        # Exercise FA3 routing by architecture when the text config has no model type.
+        (None, "A3", True, "flash_attention_v3.AscendFlashAttentionBackend"),
+        ("qwen4_exp", "A3", False, "attention_v1.AscendAttentionBackend"),
+    ],
+)
 @pytest.mark.parametrize("causal", [False, True])
-def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, causal):
+def test_v2_loader_selects_flash_attn_and_restores_target_context(
+    monkeypatch, causal, target_model_type, device, fa3_installed, expected_backend
+):
     from vllm.compilation import backends
     from vllm.config import AttentionConfig, CacheConfig, set_current_vllm_config
     from vllm.v1.attention import selector as selector_module
@@ -92,11 +106,18 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
 
     from vllm_ascend import platform
-    from vllm_ascend.device.hardware_profile import AttentionBackendFamily
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
 
-    target_config = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"))
+    target_config = SimpleNamespace(
+        runner_type="generate",
+        dtype=torch.bfloat16,
+        hf_text_config=SimpleNamespace(model_type=target_model_type),
+        hf_config=SimpleNamespace(architectures=["Qwen4ExpForConditionalGeneration"] if device == "A3" else []),
+    )
     draft_config = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
+        dtype=torch.bfloat16,
         hf_config=SimpleNamespace(num_hidden_layers=6, is_causal=causal),
     )
     spec = SimpleNamespace(
@@ -106,6 +127,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
         enforce_eager=True,
         attention_backend=None,
         kv_cache_dtype="auto",
+        apply_draft_eplb_overrides=lambda config: config,
     )
     # Keep the real V2 loader's config cloning, causality and model-tag scopes.
     fields = {
@@ -114,14 +136,14 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
         "attention_config": AttentionConfig(),
         "cache_config": CacheConfig(cache_dtype="fp8"),
         "load_config": object(),
-        "parallel_config": SimpleNamespace(pipeline_parallel_size=1),
+        "parallel_config": SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        "quant_config": None,
     }
     config_cls = make_dataclass("LoaderConfig", [(name, object) for name in fields])
     config = config_cls(**fields)
     draft_model = SimpleNamespace(model=object(), config=draft_config.hf_config)
     target_model = SimpleNamespace(model=object())
     monkeypatch.setattr(loader, "get_draft_load_config", lambda _: config.load_config)
-    # v0.34.0 resolves the PP-safe draft config through get_pp_group().
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
         lambda: SimpleNamespace(world_size=1),
@@ -129,11 +151,9 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
     )
     monkeypatch.setattr(loader, "maybe_share_target_embed", lambda *_: None)
     monkeypatch.setattr(loader, "get_target_lm_head", lambda *_: None)
-    monkeypatch.setattr(
-        platform,
-        "get_current_hardware_profile",
-        lambda: SimpleNamespace(supports=lambda _: True, attention_backend_family=AttentionBackendFamily.STANDARD),
-    )
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None))
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr("vllm.platforms.current_platform", platform.NPUPlatform)
     monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)
@@ -153,7 +173,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
             use_mla=False, use_sparse=False, kv_cache_dtype="auto", use_non_causal=not causal
         )
         with set_current_vllm_config(vllm_config):
-            assert select(None, selector) == "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+            assert select(None, selector) == f"vllm_ascend.attention.{expected_backend}"
         return draft_model
 
     monkeypatch.setattr(loader, "get_model", get_model)
@@ -174,11 +194,68 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
         select.cache_clear()
 
 
+if not vllm_version_is("0.35.0"):
+
+    def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
+        from vllm.config import AttentionConfig
+        from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
+
+        target_config = SimpleNamespace(dtype=torch.float16)
+        draft_config = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(num_hidden_layers=1))
+        spec = SimpleNamespace(
+            draft_model_config=draft_config,
+            attention_backend=None,
+            kv_cache_dtype=None,
+            apply_draft_eplb_overrides=lambda config: config,
+        )
+        fields = dict(
+            model_config=target_config,
+            speculative_config=spec,
+            attention_config=AttentionConfig(),
+            cache_config=None,
+            load_config=None,
+        )
+        config = make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
+        target = torch.nn.Module()
+        target.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.float16)
+        draft = torch.nn.Module()
+        draft.model = torch.nn.Module()
+        draft.config = draft_config.hf_config
+
+        def get_model(*, vllm_config, model_config):
+            assert vllm_config.model_config is not target_config
+            assert vllm_config.model_config.dtype == model_config.dtype == torch.bfloat16
+            return draft
+
+        monkeypatch.setattr(loader, "get_draft_load_config", lambda _: None)
+        monkeypatch.setattr(loader, "get_model", get_model)
+        speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+        speculator.vllm_config = config
+        speculator.model = speculator.load_draft_model(target, set())
+        assert config.model_config is target_config
+        assert target_config.dtype == torch.float16
+        assert draft.lm_head is target.lm_head
+
+        # Only the shared head takes FP16. The selector still consumes BF16 draft states.
+        speculator.num_speculative_steps = speculator.top_k = 1
+        speculator.num_query_per_req = 2
+        speculator.sample_indices = torch.tensor([1])
+        speculator.input_buffers = SimpleNamespace(input_ids=torch.tensor([0, 1]))
+        compute_candidates = MagicMock(return_value=(torch.tensor([[1]]), torch.ones(1, 1)))
+        selector = MagicMock()
+        draft.compute_candidates = compute_candidates
+        draft.model.candidate_selector = selector
+        hidden = torch.tensor([[0.0, 0.0], [1.0, 2.0]], dtype=torch.bfloat16)
+        speculator._prepare_candidates(hidden, num_reqs=1)
+        torch.testing.assert_close(compute_candidates.call_args.args[0], hidden[1:].half())
+        torch.testing.assert_close(selector.call_args.args[2], hidden[1:].view(1, 1, 2))
+
+
 @pytest.mark.parametrize("causal", [False, True])
 def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
     import sys
 
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
     from vllm_ascend.attention.fa_v1 import (
@@ -186,10 +263,12 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
         AscendFlashAttentionImpl,
         AscendFlashAttentionMetadataBuilder,
     )
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
     num_query = 6
     layer_names = ["draft.layers.0", "draft.layers.1"]
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.model_config = SimpleNamespace(runner_type="generate")
     builder.attn_mask_builder = SimpleNamespace(get_splitfuse_attn_mask=lambda: None)
     kv_spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
@@ -230,7 +309,8 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
     impl = AscendFlashAttentionImpl.__new__(AscendFlashAttentionImpl)
     impl.num_heads, impl.num_kv_heads, impl.head_size, impl.sliding_window = 8, 1, 128, None
-    impl.use_bnsd_kv_cache, impl.sinks, impl.scale = True, None, 128**-0.5
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBHNC"))
+    impl.sinks, impl.scale = None, 128**-0.5
     builder.num_heads, builder.num_kv_heads, builder.head_size = 8, 1, 128
     builder.sliding_window, builder.layout_kv = None, "PA_BNBD"
     builder.plan_buffer = None
@@ -259,15 +339,14 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
         with monkeypatch.context() as no_host:
             for operation in ("tolist", "item", "cpu"):
                 no_host.setattr(torch.Tensor, operation, forbid_host_lengths)
-            with dflash_module.build_attn_metadata_wrapper():
-                metadata_by_layer = speculator._build_uniform_attn_metadata(
-                    batch_desc=desc,
-                    num_reqs=num_reqs,
-                    num_query_per_req=num_query,
-                    seq_lens_cpu_upper_bound=upper_bounds,
-                    step=num_query,
-                    causal={0: causal},
-                )
+            metadata_by_layer = speculator._build_uniform_attn_metadata(
+                batch_desc=desc,
+                num_reqs=num_reqs,
+                num_query_per_req=num_query,
+                seq_lens_cpu_upper_bound=upper_bounds,
+                step=num_query,
+                causal={0: causal},
+            )
             metadata = metadata_by_layer[layer_names[0]]
             query = torch.zeros(padded * num_query, 8, 128, dtype=torch.bfloat16)
             output = torch.empty_like(query)
@@ -419,7 +498,7 @@ def test_lilicorr_initializes_shared_runtime_once(monkeypatch):
 @REQUIRES_LILICORR
 def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert issubclass(AscendLiLiCorrSpeculator, AscendDFlash2Speculator)
-    assert AscendLiLiCorrSpeculator.build_draft_attn_metadatas is AscendDFlashSpeculator.build_draft_attn_metadatas
+    assert AscendLiLiCorrSpeculator._build_attn_metadata is AscendDFlashSpeculator._build_attn_metadata
     assert AscendLiLiCorrSpeculator.propose is AscendDFlashSpeculator.propose
     assert "init_cudagraph_manager" in AscendLiLiCorrSpeculator.__dict__
     assert AscendLiLiCorrSpeculator._generate_draft is LiLiCorrSpeculator._generate_draft
@@ -525,9 +604,21 @@ def test_dflash_metadata_spans_padded_queries(monkeypatch, num_reqs_padded):
     }
     build = MagicMock(return_value=metadata)
     monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", build)
-    monkeypatch.setattr(dflash_module, "build_attn_metadata_wrapper", nullcontext)
 
-    assert speculator.build_draft_attn_metadatas(num_reqs_padded, seq_lens) == [metadata]
+    assert (
+        speculator._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL, num_tokens=num_reqs_padded * 3, num_reqs=num_reqs_padded
+            ),
+            num_reqs=2,
+            num_query_per_req=3,
+            seq_lens_cpu_upper_bound=seq_lens,
+            step=3,
+            causal=speculator._group_causal,
+        )
+        is metadata
+    )
+    assert speculator.draft_graph_replay_metadata is metadata
 
     kwargs = build.call_args.kwargs
     assert kwargs["num_reqs"] == 2
@@ -586,8 +677,20 @@ def test_dflash_dummy_metadata_fits_draft_graph(monkeypatch, num_reqs_padded):
     monkeypatch.setattr(upstream_speculator, "build_attn_metadata", build)
     monkeypatch.setattr(dflash_module, "build_attn_metadata_wrapper", nullcontext)
 
-    with draft_metadata_request_count(speculator, 1):
-        assert speculator.build_draft_attn_metadatas(num_reqs_padded, torch.full((8,), 10)) == [metadata]
+    assert (
+        speculator._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL, num_tokens=num_reqs_padded * 8, num_reqs=num_reqs_padded
+            ),
+            num_reqs=1,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=torch.full((8,), 10),
+            step=8,
+            causal=speculator._group_causal,
+        )
+        is metadata
+    )
+    assert speculator.draft_graph_replay_metadata is metadata
 
     kwargs = build.call_args.kwargs
     assert kwargs["query_start_loc_cpu"].tolist() == [0] + [8] * num_reqs_padded
@@ -595,7 +698,6 @@ def test_dflash_dummy_metadata_fits_draft_graph(monkeypatch, num_reqs_padded):
     assert kwargs["num_tokens"] == num_reqs_padded * 8 and kwargs["num_reqs"] == num_reqs_padded
     assert metadata["draft"].actual_seq_lengths_q == list(range(8, num_reqs_padded * 8 + 1, 8))
     assert speculator.input_batch.num_reqs == 8
-    assert speculator._draft_metadata_num_reqs is None
 
 
 @pytest.mark.parametrize("dummy_run,skip_attn", [(False, False), (True, False), (True, True)])
@@ -612,17 +714,17 @@ def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run
     batch = SimpleNamespace(num_reqs=8, idx_mapping=torch.arange(8))
     sync_state = SimpleNamespace(num_reqs=1)
     result = torch.zeros(8, 1, dtype=torch.int64)
+    speculator.draft_graph_replay_metadata = {"previous_batch": object()}
     received = []
 
     def propose(self, *args, **kwargs):
-        assert self.input_batch is batch
-        expected_reqs = 1 if dummy_run and not skip_attn and not pcp_enabled else 8
-        assert self._draft_metadata_num_reqs == expected_reqs
+        assert args[0] is batch
+        assert self.draft_graph_replay_metadata is None
+        assert args[12:14] == (dummy_run, skip_attn)
         received.append(args[11])
         return result
 
     monkeypatch.setattr(DFlashSpeculator, "propose", propose)
-    monkeypatch.setattr(dflash_module, "build_attn_metadata_wrapper", nullcontext)
     # vLLM #60754 renamed `dp_sync` -> `dp_sync_state` on main.
     dp_sync_kwarg = "dp_sync_state"
     assert (
@@ -637,13 +739,13 @@ def test_dflash_profiling_does_not_reuse_target_dp_counts(monkeypatch, dummy_run
         is result
     )
     assert received == [None if pcp_enabled or (dummy_run and skip_attn) else sync_state]
-    assert speculator._draft_metadata_num_reqs is None
     assert batch.num_reqs == 8
 
 
 @pytest.mark.parametrize("active_layers", [None, {"draft.1"}])
 def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, active_layers):
     speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator.context_kv_only = False
     speculator.device = torch.device("cpu")
     speculator.max_num_tokens = 8
     speculator.draft_kv_cache_group_ids = [0, 1]
@@ -657,7 +759,7 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     monkeypatch.setattr(DFlashSpeculator, "set_attn", MagicMock())
     monkeypatch.setattr(dflash_module, "get_layers_from_vllm_config", lambda *args: layers)
 
-    speculator.set_attn(None, cache, None, None, None)
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
 
     assert speculator.attn_backends == {
         name: backend for name, backend in backends.items() if active_layers is None or name in active_layers
@@ -665,3 +767,48 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     assert speculator._context_slot_mappings.shape == (2, 8)
     assert speculator._context_slot_mappings.dtype == torch.int32
     assert torch.count_nonzero(speculator._context_slot_mappings) == 0
+
+
+@pytest.mark.parametrize("windowed", [False, True], ids=["mla", "windowed_flashmla"])
+def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, windowed):
+    layer_name = "draft.0"
+    backend = dflash_module.AscendMLABackend
+    group = AttentionGroup(
+        backend=backend,
+        layer_names=[layer_name],
+        kv_cache_spec=MagicMock(),
+        kv_cache_group_id=0,
+        metadata_builders=[],
+    )
+    speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    speculator.context_kv_only = True
+    speculator.device = torch.device("cpu")
+    speculator.max_num_tokens = 8
+    speculator.draft_kv_cache_group_ids = [0]
+    speculator.draft_attn_layer_names = {layer_name}
+    speculator.attn_groups = [[group]]
+    speculator.vllm_config = SimpleNamespace()
+    speculator.model = SimpleNamespace(
+        get_draft_kv_cache_layer_names=lambda: [layer_name],
+        get_draft_attn_causal=lambda: [True],
+    )
+    impl = MagicMock(
+        spec=dflash_module.AscendMLAImpl,
+        sliding_window=128 if windowed else None,
+        use_flashmla=windowed,
+    )
+    layer = SimpleNamespace(get_attn_backend=lambda: backend, impl=impl)
+    cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[layer_name])])
+    monkeypatch.setattr("vllm_ascend.attention.mla_v1.is_dcp_enabled", lambda: False)
+    monkeypatch.setattr(DFlashSpeculator, "set_attn", MagicMock())
+    monkeypatch.setattr(dflash_module, "get_layers_from_vllm_config", lambda *_args: {layer_name: layer})
+    monkeypatch.setattr(dflash_module, "vllm_version_is", lambda _version: False)
+    monkeypatch.setattr(dflash_module, "install_ascend_dflash_input_preparation", MagicMock())
+
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+
+    assert speculator.attn_backends == {layer_name: backend}
+    assert speculator.attn_architecture == "MLA"
+    assert not speculator.use_flashmla
+    assert not speculator.use_a3_mla_sink
+    assert speculator._windowed_flashmla_builders == ()

@@ -23,10 +23,9 @@ name: CI Gate Comment
 # GITHUB_TOKEN under `pull_request`, so the ci-gate job itself cannot post
 # comments. `workflow_run` always runs in the base repository context with
 # the base workflow file and a writable token, for same-repo and fork PRs
-# alike. This workflow only reads the gate-result artifact produced by the
-# trusted ci-gate job and talks to the GitHub API - it never checks out or
-# executes code from the PR, which keeps the write token out of reach of
-# untrusted input (the safe pull_request_target-style pattern).
+# alike. This workflow never checks out or executes code from the PR.
+# The bot checks the result against the triggering workflow and live PR
+# before posting a comment or reconciling the gate.
 
 on:
   workflow_run:
@@ -37,7 +36,9 @@ on:
       - completed
 
 permissions:
-  actions: read # download the gate-result artifact
+  # actions: download the gate-result artifact, and re-run the ci-gate job to
+  # reconcile a stale nightly-failure verdict (write implies read).
+  actions: write
   issues: write # PR comments are issue comments
   pull-requests: write
 
@@ -50,14 +51,21 @@ concurrency:
   # they pile up in the runner queue) or by pull_requests[0].number (that array
   # is unreliable/empty for workflow_run, which would collapse every PR into
   # one group and cancel unrelated PRs' comments).
-  group: ci-gate-comment-${{ github.event.workflow_run.head_sha }}
+  # Refresh runs share the default branch SHA across unrelated PRs.
+  # Ignored labels must not cancel the comment for a real gate verdict.
+  group: >-
+    ci-gate-comment-${{ (github.event.workflow_run.event == 'workflow_run' ||
+      startsWith(github.event.workflow_run.display_title, 'E2E (ignored label): '))
+      && format('run-{0}', github.event.workflow_run.id) || github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
 jobs:
   comment:
     # Only runs that actually produced a verdict are interesting; cancelled
     # / timed_out / skipped runs have no gate result worth commenting on.
-    if: ${{ contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) }}
+    if: >-
+      ${{ !startsWith(github.event.workflow_run.display_title, 'E2E (ignored label): ') &&
+        contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) }}
     runs-on: linux-amd64-cpu-1-hk
     steps:
       - name: Download gate result artifact
@@ -90,12 +98,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
-          TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
         run: |
           python3 - <<'PY'
           import json
           import os
           import sys
+          import time
+          import urllib.error
           import urllib.request
           from datetime import datetime, timedelta, timezone
 
@@ -115,21 +124,66 @@ jobs:
 
           repo = os.environ["GITHUB_REPOSITORY"]
           token = os.environ["GH_TOKEN"]
-          pr = result["pr"]
-          conclusion = result["conclusion"]
-          head_sha = result.get("head_sha")
-          reason = result.get("reason") or (
-              "ci-gate failed; open the workflow run for the detailed log."
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          trigger = event["workflow_run"]
+          source_repo = (trigger.get("head_repository") or {}).get("id")
+          refresh = (
+              trigger["event"] == "workflow_run"
+              and trigger["path"] == ".github/workflows/bot_ci_gate_refresh.yaml"
+              and source_repo == event["repository"]["id"]
           )
+          if not refresh and (
+              trigger["event"] != "pull_request"
+              or trigger["path"] != ".github/workflows/pr_test.yaml"
+          ):
+              print("unexpected gate result producer; skipping")
+              sys.exit(0)
+
+          pr = result.get("pr")
+          if type(pr) is not int or pr <= 0:
+              print("invalid PR number; skipping")
+              sys.exit(0)
+          conclusion = result.get("conclusion")
+          # Values a legitimate producer can emit: the gate job packages
+          # steps.check.outcome under if: always(), so a timed-out job can
+          # ship cancelled/skipped, and the refresh bot also emits notice
+          # for its expected no-CI-run flow.
+          if conclusion not in ("success", "failure", "notice", "cancelled", "skipped"):
+              print("gate result has an unknown conclusion; skipping")
+              sys.exit(0)
+          head_sha = result.get("head_sha")
+          if not (
+              isinstance(head_sha, str)
+              and len(head_sha) == 40
+              and all(c in "0123456789abcdef" for c in head_sha)
+          ):
+              print("invalid gate result head SHA; skipping")
+              sys.exit(0)
+          reason = result.get("reason")
+          if not isinstance(reason, str):
+              reason = ""
+          # Cap the reason size and fence it below.
+          if len(reason) > 4000:
+              reason = reason[:4000] + "\n... (truncated)"
+          if not reason:
+              reason = "ci-gate failed; open the workflow run for the detailed log."
           run_url = os.environ["RUN_URL"]
           marker = "<!-- vllm-ascend-ci-gate-failure -->"
+          IN_FLIGHT_STATUSES = {"queued", "requested", "waiting", "in_progress", "pending"}
+          # The gate job reads the PR labels live; when that read failed it
+          # failed open (so a GitHub outage cannot block every PR) and recorded
+          # the bypass in the result artifact. Surface that on the PR instead
+          # of leaving it only in the run log. Only a real JSON boolean counts.
+          label_check_failed = result.get("nightly_label_check_failed") is True
           # A failed "CI Gate Refresh" run is not a gate failure - the gate
           # itself is untouched and the review retrigger could not do its
           # job. State that, so the reader does not look for a red ci-gate
           # check that does not exist. A "notice" result is the expected
           # no-CI-run-yet flow (review on a commit pushed without /run);
           # it is guidance, not a malfunction.
-          if os.environ.get("TRIGGER_WORKFLOW") == "CI Gate Refresh":
+          if refresh:
               if conclusion == "notice":
                   title = "The review-triggered ci-gate retrigger has no CI run to re-run yet."
               else:
@@ -148,20 +202,134 @@ jobs:
                       "Content-Type": "application/json",
                   },
               )
-              with urllib.request.urlopen(request) as response:
+              # 30s timeout: a hung connection must not pin the bot until
+              # the job timeout - the try/except guards below catch raised
+              # errors, not hangs.
+              with urllib.request.urlopen(request, timeout=30) as response:
                   data = response.read()
                   return json.loads(data) if data else {}
 
-          # Staleness guard: `workflow_run` fires for runs of ANY commit on
-          # this PR. If newer commits were pushed while this run was in
-          # flight, its verdict is outdated - acting on it could delete a
-          # comment or state a failure that no longer applies to the
-          # current head. Newer runs will handle the current head instead.
-          current_head = api(f"/repos/{repo}/pulls/{pr}")["head"]["sha"]
-          if head_sha and current_head != head_sha:
-              print(f"result is for stale head {head_sha[:7]} "
-                    f"(current: {current_head[:7]}); skipping")
+          def find_gate_job(run_id):
+              # The run may list more than 100 jobs (matrix expansion) and
+              # ci-gate runs last: paginate until found or the pages run out.
+              page = 1
+              while True:
+                  jobs = api(
+                      f"/repos/{repo}/actions/runs/{run_id}/jobs"
+                      f"?per_page=100&page={page}"
+                  )
+                  entries = jobs.get("jobs", [])
+                  gate_job = next(
+                      (job for job in entries if job.get("name") == "ci-gate"),
+                      None,
+                  )
+                  if gate_job or len(entries) < 100:
+                      return gate_job
+                  page += 1
+
+          def rerun_gate_job(gate_job):
+              # A 403 is ambiguous - already re-running, a token without
+              # actions: write, or a rate limit - so confirm it with a job read
+              # before treating it as a concurrent re-run (the nightly-result
+              # bot does the same). Transient 5xx and network errors retry once.
+              for attempt in (1, 2):
+                  try:
+                      api(
+                          f"/repos/{repo}/actions/jobs/{gate_job['id']}/rerun",
+                          method="POST",
+                      )
+                      print("re-ran the ci-gate job so it re-reads the live label")
+                      return
+                  except urllib.error.HTTPError as error:
+                      if error.code == 409:
+                          print("the ci-gate job is already being re-run (HTTP 409); nothing to do")
+                          return
+                      if error.code == 403:
+                          live_job = api(f"/repos/{repo}/actions/jobs/{gate_job['id']}")
+                          if live_job.get("status") in IN_FLIGHT_STATUSES:
+                              print("the ci-gate job is already being re-run (HTTP 403); nothing to do")
+                              return
+                          raise
+                      if 500 <= error.code < 600 and attempt == 1:
+                          time.sleep(2)
+                          continue
+                      raise
+                  except urllib.error.URLError:
+                      if attempt == 1:
+                          time.sleep(2)
+                          continue
+                      raise
+
+          # A refresh runs on the default branch and reports the PR and SHA
+          # it resolved. E2E runs carry the contributor's head, even for
+          # forks where GitHub leaves pull_requests empty.
+          pull = api(f"/repos/{repo}/pulls/{pr}")
+          head = pull["head"]
+          if pull["state"] != "open" or head["sha"] != head_sha:
+              print("closed PR or stale gate result; skipping")
               sys.exit(0)
+          if not refresh:
+              associated = trigger.get("pull_requests") or []
+              if (
+                  trigger["head_sha"] != head_sha
+                  or trigger["head_branch"] != head["ref"]
+                  or source_repo is None
+                  or source_repo != (head.get("repo") or {}).get("id")
+                  or (associated and all(item["number"] != pr for item in associated))
+              ):
+                  print("gate result does not match the triggering pull request; skipping")
+                  sys.exit(0)
+
+          # Reconciliation of the nightly-failure label: the nightly-result
+          # bot re-runs the ci-gate job whenever the label changes, but
+          # GitHub refuses to re-run a job that is still in progress, so a
+          # gate that read the label just before the bot removed it can
+          # finish red with the label now gone. When that block is the only
+          # failure left, re-run just the ci-gate job here: its fresh
+          # completion re-triggers this bot with an up-to-date verdict (no
+          # polling, and it cannot loop - a re-run with the label absent
+          # produces no nightly block to reconcile). When other failures
+          # remain, the gate stays red for real reasons and only the stale
+          # nightly line is dropped from the comment below.
+          NIGHTLY_LINE = "The 'nightly-failure' label is set"
+          if (
+              not refresh
+              and conclusion == "failure"
+              and any(NIGHTLY_LINE in line for line in reason.splitlines())
+          ):
+              # The reconciliation is best-effort and guarded as a whole: the
+              # failure comment below is the gate's user-facing verdict, so a
+              # transient API error in here must not abort the step and
+              # swallow it together with every unrelated reason (the success
+              # branch below guards its mirror-image read the same way). On
+              # error the nightly line is kept in the comment: the label was
+              # set when the gate read it, and only a fresh successful read
+              # may drop it. A later event (new push, nightly bot, review
+              # retrigger) re-runs the gate and re-triggers this bot.
+              try:
+                  live_labels = api(f"/repos/{repo}/issues/{pr}/labels?per_page=100")
+                  if "nightly-failure" not in {label["name"] for label in live_labels}:
+                      lines = [line for line in reason.splitlines() if line.strip()]
+                      if all(NIGHTLY_LINE in line for line in lines):
+                          gate_job = find_gate_job(trigger["id"])
+                          if gate_job and gate_job.get("status") != "completed":
+                              # A re-run is already in flight (the nightly bot or
+                              # a concurrent reconciliation); its completion
+                              # re-triggers this bot with a fresh verdict.
+                              print("the ci-gate job is already being re-run; nothing to do")
+                              sys.exit(0)
+                          if gate_job:
+                              print("the nightly-failure label is gone but its block is the only "
+                                    "failure left; re-running the ci-gate job so it re-reads the live label")
+                              rerun_gate_job(gate_job)
+                              sys.exit(0)
+                      else:
+                          reason = "\n".join(
+                              line for line in reason.splitlines() if NIGHTLY_LINE not in line
+                          )
+              except (urllib.error.HTTPError, urllib.error.URLError, OSError) as error:
+                  print(f"::warning::could not reconcile the nightly-failure block ({error}); "
+                        "posting the failure comment with the nightly line kept")
 
           # Find the previous failure comment (hidden marker). Comments are
           # paginated: a busy PR can push the marker comment past page 1.
@@ -176,7 +344,7 @@ jobs:
                       "Accept": "application/vnd.github+json",
                   },
               )
-              with urllib.request.urlopen(request) as response:
+              with urllib.request.urlopen(request, timeout=30) as response:
                   comments = json.load(response)
                   link = response.headers.get("Link", "")
               for comment in comments:
@@ -192,6 +360,62 @@ jobs:
               url = nxt[len("https://api.github.com"):] if nxt else None
 
           if conclusion == "success":
+              # Mirror of the reconciliation above: the nightly bot cannot
+              # re-run an in-flight ci-gate job, so a label set after the gate
+              # read it leaves the required check green under a blocking
+              # label. Re-read the live label here and re-run the gate when it
+              # is still set; the re-run's completion re-triggers this bot and
+              # the failure branch above then posts the comment. The label read
+              # is guarded: a transient API error must not take down the bot.
+              #
+              # "not label_check_failed" prevents a re-run loop: when the
+              # gate's own label read failed open, re-running it would pass
+              # the same bypass again while this bot's read still sees the
+              # label. The warning comment below is the visible mitigation;
+              # the next clean gate re-run (new push, nightly bot, review
+              # retrigger) enforces the label.
+              if not refresh and not label_check_failed:
+                  try:
+                      live_labels = api(f"/repos/{repo}/issues/{pr}/labels?per_page=100")
+                  except (urllib.error.HTTPError, urllib.error.URLError, OSError) as error:
+                      print(f"::warning::could not re-read PR labels ({error}); "
+                            "cannot confirm the nightly-failure gate is clear")
+                  else:
+                      if "nightly-failure" in {label["name"] for label in live_labels}:
+                          gate_job = find_gate_job(trigger["id"])
+                          if gate_job and gate_job.get("status") == "completed":
+                              print("the ci-gate passed but the nightly-failure label is still "
+                                    "set; re-running the gate so it re-reads the live label")
+                              rerun_gate_job(gate_job)
+                              sys.exit(0)
+                          print("the ci-gate job is not finished or not found; "
+                                "a pending re-run's completion re-triggers this bot")
+              if label_check_failed:
+                  # The gate could not enforce the label in this run; say so
+                  # on the PR instead of only annotating the run log.
+                  warned_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
+                  warning = (
+                      f"{marker}\n"
+                      f"*Last updated: {warned_at} for commit "
+                      f"`{head_sha[:7]}`.*\n\n"
+                      "**Warning: the ci-gate could not read the PR labels.** The "
+                      "`nightly-failure` gate was not enforced by this run, so the "
+                      "check may pass while a nightly run is still failing. See the "
+                      f"[workflow run]({run_url}) for the API error; re-run the gate "
+                      "once the GitHub API recovers."
+                  )
+                  if old_id:
+                      if warning == old_body:
+                          print("gate warning unchanged; existing comment already up to date")
+                      else:
+                          api(f"/repos/{repo}/issues/comments/{old_id}", method="PATCH",
+                              payload={"body": warning})
+                          print("updated the gate warning comment")
+                  else:
+                      api(f"/repos/{repo}/issues/{pr}/comments", method="POST",
+                          payload={"body": warning})
+                      print("posted a gate warning comment")
+                  sys.exit(0)
               if old_id:
                   # Flip the failure comment to a 'passed' state instead of
                   # deleting it: a comment that silently vanishes looks like
@@ -204,9 +428,9 @@ jobs:
                   resolved = (
                       f"{marker}\n"
                       f"*Last updated: {resolved_at} for commit "
-                      f"`{(head_sha or '')[:7]}`.*\n\n"
+                      f"`{head_sha[:7]}`.*\n\n"
                       f"~~ci-gate failed~~ **Resolved: the ci-gate passed** for "
-                      f"commit {(head_sha or '')[:7]}. Keeping this comment so the "
+                      f"commit {head_sha[:7]}. Keeping this comment so the "
                       "history stays visible; it will be updated again if a "
                       "later run on this commit fails."
                   )
@@ -221,9 +445,16 @@ jobs:
               sys.exit(0)
 
           # The gate aggregates every problem before failing, so the reason
-          # is often multi-line; quote each line so markdown renders the
-          # whole list as one blockquote.
-          quoted_reason = "\n".join(f"> {line}" for line in reason.splitlines())
+          # is often multi-line. Render it inside a code fence sized to
+          # outlast any backtick run inside the text, so it renders
+          # literally.
+          longest_backticks = 0
+          run = 0
+          for ch in reason:
+              run = run + 1 if ch == "`" else 0
+              longest_backticks = max(longest_backticks, run)
+          fence = "`" * max(3, longest_backticks + 1)
+          fenced_reason = f"{fence}text\n{reason}\n{fence}"
           # Freshness stamp: the comment is updated in place (edits are
           # silent and sink down the timeline), so the reader needs to see
           # at a glance whether it describes the current head or a stale
@@ -231,25 +462,34 @@ jobs:
           updated_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
           freshness = (
               f"*Last updated: {updated_at} for commit "
-              f"`{(head_sha or '')[:7]}`.*"
+              f"`{head_sha[:7]}`.*"
           )
           body = (
               f"{marker}\n"
               f"{freshness}\n\n"
               f"**{title}** Reason:\n\n"
-              f"{quoted_reason}\n\n"
+              f"{fenced_reason}\n\n"
               f"See the [workflow run]({run_url}) for full logs. This "
               "comment is updated in place on each new failure and "
               "marked as passed once the gate passes (it is kept for "
               "history, not deleted)."
           )
+          if label_check_failed:
+              body += (
+                  "\n\n**Warning:** this run could not read the PR labels, so the "
+                  "`nightly-failure` gate was not enforced; the check may pass "
+                  "while a nightly run is still failing. Re-run it once the "
+                  "GitHub API recovers."
+              )
           # Per-file CODEOWNERS details: files still missing owner
           # approvals (with the exact owners to ask) and files with no
           # owner at all (no approval required for them).
           def read_detail(name):
+              # Paths come from the PR's changed files; a backtick inside a
+              # path would break out of the inline-code spans below.
               try:
                   with open(f"details/{name}") as f:
-                      return [line.strip() for line in f if line.strip()]
+                      return [line.strip().replace("`", "'") for line in f if line.strip()]
               except OSError:
                   return []
 

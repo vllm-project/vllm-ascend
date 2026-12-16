@@ -49,28 +49,8 @@ jobs:
     name: Trigger E2E on the latest commit
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Preflight
-        run: |
-          # curl is mandatory: every step below talks to the GitHub API.
-          command -v curl >/dev/null || { echo "::error::curl is missing from the runner image"; exit 1; }
-
-          # jq is expected to ship with act-environments-ubuntu. When it is gone
-          # the image contract has drifted, and without this check the failure
-          # surfaces as an opaque "jq: command not found" inside a command
-          # substitution, after which no step output is written and the run is
-          # reported as the generic "trigger did not happen" error. Install it
-          # once and keep a visible warning instead of failing the command.
-          if ! command -v jq >/dev/null; then
-            echo "::warning::jq is missing from the runner image; installing it on the fly."
-            if ! sudo apt-get install -y --no-install-recommends jq; then
-              sudo apt-get update -y
-              sudo apt-get install -y --no-install-recommends jq
-            fi
-            command -v jq >/dev/null || { echo "::error::failed to install jq"; exit 1; }
-          fi
-
       - name: Check user authorization
         id: auth
         env:
@@ -202,15 +182,20 @@ jobs:
             fail_lookup "found $TOTAL runs on $PR_SHA, more than one page; refusing to guess which are still active"
           fi
 
+          # Unrelated-label runs never test this commit or produce its gate.
+          RUNS=$(printf '%s' "$RUNS" | jq '.workflow_runs |= map(
+            select(.path != ".github/workflows/pr_test.yaml" or (((.display_title // "") | startswith("E2E (ignored label): ")) | not)))') \
+            || fail_lookup "could not filter ignored label runs for $PR_SHA"
+
           # action_required is counted separately: such a run already exists and is
           # only waiting for a maintainer to approve it, so re-triggering cannot
           # make it start any sooner. Folding it into "busy" would turn /run into a
           # no-op that looks exactly like a stuck queue.
           ACTIVE=$(printf '%s' "$RUNS" | jq '[.workflow_runs[]
-            | select(.name == "E2E" and .status != "completed" and .status != "action_required")] | length') \
+            | select(.path == ".github/workflows/pr_test.yaml" and .status != "completed" and .status != "action_required")] | length') \
             || fail_lookup "could not classify runs for $PR_SHA"
           AWAITING=$(printf '%s' "$RUNS" | jq '[.workflow_runs[]
-            | select(.name == "E2E" and .status == "action_required")] | length') \
+            | select(.path == ".github/workflows/pr_test.yaml" and .status == "action_required")] | length') \
             || fail_lookup "could not classify runs for $PR_SHA"
 
           # What this commit's E2E verdict is depends on the *newest* completed
@@ -219,7 +204,7 @@ jobs:
           # retry), but taking the latest conclusion keeps the answer right even
           # if a finished run is restarted by hand from the Actions page.
           LAST_CONCLUSION=$(printf '%s' "$RUNS" | jq -r '[.workflow_runs[]
-            | select(.name == "E2E" and .status == "completed")]
+            | select(.path == ".github/workflows/pr_test.yaml" and .status == "completed")]
             | sort_by(.updated_at) | last | .conclusion // empty') \
             || fail_lookup "could not classify runs for $PR_SHA"
 

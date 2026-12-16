@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Consumer-specific V4.1 metadata and shared-buffer regressions."""
 
+from dataclasses import fields
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -76,7 +77,6 @@ class TestRoleMetadata:
                     common_v41_metadata=group_caches.setdefault(group, {}),
                     common_v41_batch_metadata=batch_cache,
                     full_graph_mode=batch.graph,
-                    skip_ring_state_update=batch.context.global_batch.is_dummy,
                     rope_views=rope,
                 )
                 for task in owner.take_device_metadata_tasks():
@@ -203,9 +203,9 @@ class TestSharedPCPMetadata:
         common = _batch(2, 0, "prefill").local
         common = SimpleNamespace(
             **{
-                name: value
-                for name, value in vars(common).items()
-                if name not in {"attn_state", "is_prefilling", "causal"}
+                field.name: getattr(common, field.name)
+                for field in fields(common)
+                if field.name not in {"attn_state", "is_prefilling", "causal"}
             }
         )
         metadata = owner._global_builder.build(0, common)
@@ -451,7 +451,7 @@ class TestSharedPCPMetadata:
         if "signature" not in cache:
             raise AssertionError("Batch signature was not recorded")
         try:
-            builder.build(0, batch.local, skip_ring_state_update=True, **kwargs)
+            builder.build(0, batch.local, full_graph_mode=True, **kwargs)
         except ValueError as exc:
             if "matching batch signatures" not in str(exc):
                 raise

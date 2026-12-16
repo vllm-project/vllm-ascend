@@ -26,7 +26,7 @@ transparently replaced at instantiation time when running on Ascend NPU.
 import torch
 import torch.nn.functional as F
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.mamba.linear.minimax_linear_attn import (  # type: ignore[import-not-found]
+from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
     clear_linear_attention_cache_for_new_sequences,
     linear_attention_decode,
     linear_attention_prefill_and_mix,

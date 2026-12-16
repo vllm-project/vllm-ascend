@@ -979,13 +979,6 @@ msgstr "## 故障排查 { #troubleshooting }"
 msgid "## FAQ { #faq }"
 msgstr "## 常见问题 { #faq }"
 
-msgid ""
-"### When does a draft model report `shared_target`? { #when-does-a-draft-"
-"model-report-shared_target }"
-msgstr ""
-"### draft 模型何时报告 `shared_target`？ { #when-does-a-draft-model-report-"
-"shared_target }"
-
 msgid "## Key Concepts"
 msgstr "## 关键概念"
 
@@ -1492,3 +1485,9 @@ msgstr ""
 "- 每次心跳只检查 seed 服务线程是否仍在运行，不会在每个间隔发送带 key 的 HTTP 健康探测。带 key 的 `/health_check_with_key` 请求仅在服务启动期间发送，因此线程仍存活但 HTTP 监听无响应时，心跳仍可能成功。若需要区分这两种情况，请在网络层面监控已发布的 seed 端口。如果线程退出，RFork 会停止发送心跳，并在规划器支持删除时尝试撤销该 seed 广告。单次心跳故障本身不会停止 seed HTTP 服务；该服务由关闭或回退清理流程处理。如果删除不受支持或状态未知，RFork 会保留已发布 seed 的已注册内存和存储所有者，直到之后确认撤销且原生清理成功，或进程退出，同时保持已加载模型可继续推理。\n"
 "- 临时的规划器故障不会停止推理。可重试的初始发布和租约释放会在后台继续。受支持的删除只会在有界重试或后续清理中重试；其他删除失败会保留 HTTP 服务和已注册内存，以便重试。永久性的规划器拒绝则会阻止 seed 晋升。故障日志仅记录首次失败、周期性摘要和恢复事件。\n"
 "- 对于新支持的 NPU 格式，应在目标 NPU 和模型组合上验证传输准确性及逻辑负载契约；CPU 测试无法证明 NPU 存储的正确性。新增格式时必须进行这项验证，但这不表示运行时需要复制张量声明负载之外的分配器或描述符填充。"
+
+msgid ""
+"### When does a draft model report shared_target? { #when-does-a-draft-"
+"model-report-shared_target }"
+msgstr ""
+"### 草稿模型何时报告 shared_target？{ #when-does-a-draft-model-report-shared_target }"

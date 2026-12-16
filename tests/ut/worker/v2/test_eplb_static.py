@@ -95,6 +95,7 @@ def _make_controller(path: str, *, log_balancedness: bool = False) -> AscendEPLB
             log_balancedness=log_balancedness,
             log_balancedness_interval=2,
             step_interval=10,
+            rebalance=True,
             _vllm_ascend_eplb_auto_selected=True,
         ),
     )
@@ -140,9 +141,12 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
     dev_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
     ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=_FakeCpuGroup(0, 2), device_group=dev_group)
     pp_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=_FakeCpuGroup(0, 2))
-    target_cfg = SimpleNamespace(model="t", compile_factors=lambda: ["t"])
-    draft_cfg = SimpleNamespace(model="d", compile_factors=lambda: ["d"])
+    target_cfg = SimpleNamespace(model="t", compile_factors=lambda: {"model": "t"})
+    draft_cfg = SimpleNamespace(model="d", compile_factors=lambda: {"model": "d"}, is_moe=True)
     spec_cfg = SimpleNamespace(draft_model_config=draft_cfg, method="mtp", prefill_context_kv_only=False)
+    from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+    spec_cfg.speculator_config = object.__new__(MTPSpeculatorConfig)
     vllm_cfg = SimpleNamespace(
         load_config=SimpleNamespace(load_format="safetensors"),
         parallel_config=SimpleNamespace(enable_eplb=True),

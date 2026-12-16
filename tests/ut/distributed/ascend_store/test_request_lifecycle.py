@@ -15,27 +15,32 @@ import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
-from vllm.config import KVTransferConfig
+from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    assert_scheduler_empty,
+    create_model_runner_output,
+    create_vllm_config,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
@@ -79,7 +84,7 @@ class MemoryBackend(Backend):
     def check_address(self, addr, size):
         assert any(start <= addr and addr + size <= start + length for start, length in self.regions)
 
-    def put(self, keys, addrs, sizes, *, memory_location=None):
+    def put(self, keys, addrs, sizes, session_ids=None, *, memory_location=None):
         for key, row, lengths in zip(keys, addrs, sizes, strict=True):
             for addr, size in zip(row, lengths, strict=True):
                 self.check_address(addr, size)
@@ -171,25 +176,22 @@ def cache_layout(request, speculative_method):
 
 
 @pytest.fixture
-def devices_and_store(monkeypatch):
+def devices_and_store(monkeypatch, single_rank_pool_worker):
+    # This fixture drives the Ascend scheduler with a fake runner. Host CPU
+    # kernel availability must not decide whether speculative steps can run.
+    monkeypatch.setattr(current_platform, "uses_standalone_cpu_model_runner", lambda: False, raising=False)
     monkeypatch.setattr(MemoryBackend, "payloads", {})
     monkeypatch.setattr(LayerwiseMemoryBackend, "committed", set())
-    for registry in (backend_map, pool_worker.backend_map):
-        monkeypatch.setitem(registry, "cpu-layerwise", {"path": __name__, "name": "LayerwiseMemoryBackend"})
-    monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
     # The mock-dependency bootstrap may reload the registry during collection.
-    monkeypatch.setitem(pool_worker.backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
+    for registry in (backend_map, pool_worker.backend_map):
+        monkeypatch.setitem(registry, "cpu", {"path": __name__, "name": "MemoryBackend"})
+        monkeypatch.setitem(registry, "cpu-layerwise", {"path": __name__, "name": "LayerwiseMemoryBackend"})
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     # Unix-domain socket paths have a short platform-dependent size limit.
     with TemporaryDirectory(dir="/tmp") as rpc_dir:
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
-        yield
+        yield rpc_dir
 
 
 def cache_entries(plan, caches):
@@ -234,7 +236,6 @@ class BytePoolingSession:
                 },
             ),
         )
-        assert config.use_v2_model_runner
         config.scheduler_config.max_model_len = 1024
         config.cache_config.num_gpu_blocks = num_blocks
         block_size, hash_size = resolve_kv_cache_block_sizes(self.plan, config)
@@ -440,9 +441,8 @@ class LayerwiseMemoryBackend(MemoryBackend):
 
 
 @pytest.fixture
-def byte_pooling_session(devices_and_store, request, monkeypatch):
+def byte_pooling_session(devices_and_store, request):
     def create(**kwargs):
-        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
         session = BytePoolingSession(**kwargs)
         request.addfinalizer(session.close)
         return session
@@ -596,60 +596,80 @@ def test_save_completion_protects_bytes_before_physical_block_reuse(byte_pooling
     release_write = threading.Event()
     save_wait_entered = threading.Event()
     producer_finished = threading.Event()
+    consumer_finished = threading.Event()
     failures = []
     real_put = session.backend.put
     real_join = session.pool.kv_send_thread.request_queue.join
+    real_wait_for_previous_save = session.pool.wait_for_previous_save
 
     def delayed_put(*args):
         write_entered.set()
         assert release_write.wait(15), "test did not release the paused store write"
         return real_put(*args)
 
-    def observed_join():
+    def observed_previous_save_wait():
         save_wait_entered.set()
-        return real_join()
+        return real_wait_for_previous_save()
 
     monkeypatch.setattr(session.backend, "put", delayed_put)
-    monkeypatch.setattr(session.pool.kv_send_thread.request_queue, "join", observed_join)
+    monkeypatch.setattr(session.pool, "wait_for_previous_save", observed_previous_save_wait)
     producer = session.new_request("fence-producer", list(range(128)))
     session.scheduler.add_request(producer)
     first_output = session.scheduler.schedule()
     old_block = session.block_ids(producer)[0]
     consumer = session.new_request("reuse-writer", list(range(1000, 1128)))
 
-    def save_producer():
+    def execute_producer():
         try:
             session.execute(first_output, producer)
             producer_finished.set()
         except BaseException as exc:
             failures.append(exc)
 
-    thread = threading.Thread(target=save_producer, daemon=True)
-    thread.start()
+    producer_thread = threading.Thread(target=execute_producer, daemon=True)
+    producer_thread.start()
+    consumer_thread = None
     try:
         assert write_entered.wait(5)
-        # Mainline now drains saves before returning from wait_for_save, rather
-        # than deferring completion until the next request's preemption hook.
-        assert save_wait_entered.wait(5), "save completion did not reach the queue drain"
-        assert not producer_finished.is_set()
-        assert producer.request_id in session.scheduler.requests
-        session.assert_loaded(producer, 128)
+        # Device-only saves return after queueing. The next reuse is fenced by
+        # the previous save batch, so the producer can release its block first.
+        assert producer_finished.wait(5), "device-only save unexpectedly blocked execute()"
+        producer_thread.join(timeout=5)
+        assert not producer_thread.is_alive()
+        assert producer.request_id not in session.scheduler.requests
+
+        # Two blocks include the reserved null block, forcing the consumer to
+        # address the same physical page while its save is still in flight.
+        session.scheduler.add_request(consumer)
+        consumer_output = session.scheduler.schedule()
+        assert session.block_ids(consumer)[0] == old_block
+
+        def execute_consumer():
+            try:
+                session.execute(consumer_output, consumer)
+                consumer_finished.set()
+            except BaseException as exc:
+                failures.append(exc)
+
+        consumer_thread = threading.Thread(target=execute_consumer, daemon=True)
+        consumer_thread.start()
+        assert save_wait_entered.wait(5), "consumer bypassed the previous-save fence"
+        assert not consumer_finished.is_set()
+        assert not session.pool._previous_save_batch.done.is_set()
+        for _, name, plane, tensor in cache_entries(session.plan, session.caches):
+            view = tensor[old_block * session.scale : (old_block + 1) * session.scale]
+            assert torch.equal(view, session.expected_bytes(producer, 0, name, plane, view.shape))
     finally:
         release_write.set()
-        # Drain even on assertion failure so a regressed producer cannot leave
-        # the transfer thread copying bytes after the cache buffers are freed.
         real_join()
-        thread.join(timeout=15)
-    assert not thread.is_alive()
+        producer_thread.join(timeout=15)
+        if consumer_thread is not None:
+            consumer_thread.join(timeout=15)
+    assert not producer_thread.is_alive()
+    assert consumer_thread is not None and not consumer_thread.is_alive()
     assert not failures
     assert producer_finished.is_set()
-    assert producer.request_id not in session.scheduler.requests
-    # Two blocks include the reserved null block, forcing the unrelated
-    # consumer to reuse the single usable page after the save has completed.
-    session.scheduler.add_request(consumer)
-    output = session.scheduler.schedule()
-    assert session.block_ids(consumer)[0] == old_block
-    session.execute(output, consumer)
+    assert consumer_finished.is_set()
     assert consumer.request_id not in session.scheduler.requests
     session.execute(session.scheduler.schedule())
     session.clear_local_cache()
@@ -686,6 +706,97 @@ def test_private_only_layout_rejected(devices_and_store, role, prefix_unit):
     )
     with pytest.raises(AssertionError, match="AscendStore requires at least one prefix-cacheable KV cache group"):
         KVConnectorFactory.create_connector(config, role, plan)
+
+
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, backend):
+    """Replay a one-page prefix, then verify an external load and a boundary fork."""
+    monkeypatch.setitem(backend_map, backend, backend_map["cpu"])
+    config = create_vllm_config(
+        max_num_batched_tokens=256,
+        speculative_method="mtp",
+        num_speculative_tokens=1,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="AscendStoreConnector",
+            kv_role="kv_both",
+            kv_connector_module_path="vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector",
+            kv_connector_extra_config={"backend": backend},
+        ),
+    )
+    config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True, endpoint=f"ipc://{devices_and_store}/kv_events"
+    )
+    block_size = config.cache_config.block_size
+    config.cache_config.num_gpu_blocks = 16
+    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    plan = make_resolved_cache_config(
+        config,
+        KVCacheConfig(
+            num_blocks=config.cache_config.num_gpu_blocks,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroupSpec(["target", "draft"], spec, is_eagle_group=True)],
+        ),
+    )
+    worker = KVConnectorFactory.create_connector(config, KVConnectorRole.WORKER, plan)
+    scheduler = Scheduler(
+        config, plan, StructuredOutputManager(config), block_size=block_size, hash_block_size=plan.hash_block_size
+    )
+    block_hasher = get_request_block_hasher(plan.hash_block_size, sha256, config.num_hash_lookahead_tokens)
+    store = worker.connector_worker
+
+    def run(req_id, token_ids):
+        request = Request(
+            request_id=req_id,
+            prompt_token_ids=token_ids,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=block_hasher,
+        )
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        start = request.num_computed_tokens - output.num_scheduled_tokens[req_id]
+        metadata = output.kv_connector_metadata
+        external = sum(
+            meta.load_spec.kvpool_cached_tokens - meta.load_spec.vllm_cached_tokens
+            for meta in metadata.requests
+            if meta.load_spec is not None and meta.load_spec.can_load
+        )
+        worker.bind_connector_metadata(metadata)
+        worker.start_load_kv(SimpleNamespace())
+        worker.wait_for_save()
+        store.wait_for_previous_save()
+        sending, recving = worker.get_finished(output.finished_req_ids)
+        result = create_model_runner_output([request], sending, recving)
+        result.kv_connector_output.kv_connector_worker_meta = worker.build_connector_worker_meta()
+        scheduler.update_from_output(output, result)
+        worker.clear_connector_metadata()
+        assert req_id not in scheduler.requests
+        return start - external, external
+
+    try:
+        shape = (2, plan.num_blocks, block_size, 1, spec.head_size)
+        caches = {
+            name: tuple(aligned_buffer(2 * int(np.prod(shape))).view(spec.dtype).view(shape))
+            for name in plan.kv_cache_groups[0].layer_names
+        }
+        worker.register_kv_caches(caches)
+        prompt = list(range(block_size + 2))
+        assert run("cold", prompt) == (0, 0)
+        assert run("warm", prompt) == (block_size, 0)
+        events = store.get_kv_events()
+        assert any(event.lookahead_token_ids == [[prompt[block_size]]] for event in events)
+
+        assert scheduler.reset_prefix_cache()
+        before = len(store.m_store.loads)
+        fork = prompt.copy()
+        fork[block_size] += len(prompt)
+        assert run("fork", fork) == (0, 0)
+        assert len(store.m_store.loads) == before
+        assert run("external", prompt) == (0, block_size)
+        assert len(store.m_store.loads) > before
+    finally:
+        scheduler.shutdown()
+        worker.shutdown()
 
 
 @pytest.mark.parametrize("prefix_unit", [None, 32, 128])
@@ -732,7 +843,7 @@ def test_raw_sequence_lifecycle(
     assert isinstance(pool.kv_recv_thread, KVCacheStoreRecvingThread) == load_async
     assert pool.hash_block_size == hash_size == (prefix_unit or 128)
     assert pool.cache_transfer_granularity == 128
-    assert pool.use_eagle == (speculative_method is not None)
+    assert not pool.use_eagle
     scheduler = Scheduler(
         config,
         plan,
@@ -740,10 +851,13 @@ def test_raw_sequence_lifecycle(
         block_size=block_size,
         hash_block_size=hash_size,
     )
-    # #65448 makes core lookahead hashing opt-out. AscendStore's masks still
-    # use the legacy EAGLE drop, so both hashing and local lookup must agree.
-    assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens == 0
-    assert scheduler.use_eagle_block_drop == (speculative_method == "mtp")
+    assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens
+    expected_lookahead = (
+        0 if speculative_method is None else config.speculative_config.speculator_config.num_hash_lookahead_tokens
+    )
+    assert config.num_hash_lookahead_tokens == expected_lookahead
+    if pool.cache_coordinator is not None:
+        assert pool.cache_coordinator.num_hash_lookahead_tokens == expected_lookahead
     producer_tokens = list(range(512))
 
     def run_request(req_id, tokens, expected_hit, expected_local=0):
@@ -752,7 +866,7 @@ def test_raw_sequence_lifecycle(
             prompt_token_ids=tokens,
             sampling_params=SamplingParams(max_tokens=10 if speculative_method else 2),
             pooling_params=None,
-            block_hasher=get_request_block_hasher(hash_size, sha256),
+            block_hasher=get_request_block_hasher(hash_size, sha256, config.num_hash_lookahead_tokens),
         )
         scheduler.add_request(request)
         seen_load = False
@@ -862,7 +976,13 @@ def test_raw_sequence_lifecycle(
         return list(request.all_token_ids)
 
     try:
-        run_request("producer", producer_tokens, 0)
+        produced = run_request("producer", producer_tokens, 0)
+        lookahead = config.num_hash_lookahead_tokens
+        matching_long_prompt = produced[:513] if lookahead else list(range(513))
+        # A hash-dependent page ending at the prompt boundary becomes
+        # available after prefill, when its lookahead token is known.
+        saved_prefix = len(producer_tokens) if save_decode_cache else (len(producer_tokens) - lookahead) // 128 * 128
+        can_reuse_partial_page = not has_private_state and (not speculative_method or speculative_method == "dspark")
         saved = dict(MemoryBackend.payloads)
         assert saved
         # Clear the real local prefix cache; the next request must use the Store.
@@ -889,12 +1009,17 @@ def test_raw_sequence_lifecycle(
             pool.m_store.loads.clear()
             for _, _, _, tensor in cache_entries(plan, caches):
                 tensor.fill_(-3)
-            tokens = list(range(length))
+            tokens = matching_long_prompt.copy() if length == 513 else list(range(length))
             if fork is not None:
                 tokens[fork] += 1000
-            if not has_private_state and not speculative_method and fork is None:
-                # Legacy full hits still reserve only the final token.
+                # A divergence in the hash lookahead also invalidates the
+                # preceding block ending at that token boundary.
+                if hit and lookahead and fork % 128 < lookahead:
+                    hit = max(0, hit - 128)
+            if can_reuse_partial_page and fork is None:
+                # A full stored page can be loaded while reserving the final token.
                 hit = {125: 0, 126: 0, 127: 0, 128: 127, 129: 128, 256: 255, 257: 256, 512: 511, 513: 512}[length]
+            hit = min(hit, saved_prefix)
             generated = run_request(f"consumer-{case}", tokens, hit)
             assert bool(pool.m_store.loads) == bool(hit)
             if speculative_method and length in (125, 126):
@@ -908,15 +1033,12 @@ def test_raw_sequence_lifecycle(
         assert scheduler.reset_prefix_cache()
         MemoryBackend.payloads = dict(saved)
         seed_length = 256 if speculative_method else 128
-        seed_hit = 128 if speculative_method else (0 if has_private_state else 127)
+        seed_hit = seed_length - 1 if can_reuse_partial_page else seed_length - 128
         run_request("local-prefix", producer_tokens[:seed_length], seed_hit)
-        # vLLM main caches speculative blocks in the base Scheduler; only the
-        # pure full-attention dspark layout sees the doubled local prefix hit.
-        only_full_attention = isinstance(plan.kv_cache_groups[0].kv_cache_spec, FullAttentionSpec)
-        mixed_local = 128
-        if speculative_method == "dspark" and only_full_attention:
-            mixed_local = 256
-        run_request("mixed-local-remote", list(range(513)), 512, expected_local=mixed_local)
+        # DSpark does not drop trailing blocks, so all layouts keep both seeded
+        # blocks in HBM.
+        mixed_local = 256 if speculative_method == "dspark" else 128
+        run_request("mixed-local-remote", matching_long_prompt, saved_prefix, expected_local=mixed_local)
         assert scheduler.reset_prefix_cache()
         missing_group = len(plan.kv_cache_groups) - 1
         MemoryBackend.payloads = {key: value for key, value in saved.items() if f"@group:{missing_group}@" not in key}

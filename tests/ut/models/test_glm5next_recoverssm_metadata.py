@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
-from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 
@@ -18,9 +18,13 @@ from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 @pytest.mark.parametrize("use_pcp", [False, True])
 def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatch, graph_mode, use_pcp):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="align"))
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True, mamba_cache_mode="align", use_replayssm=False),
+        num_speculative_tokens=1,
+        num_spec_tokens_for_verification=1,
+    )
     builder.use_full_cuda_graph = graph_mode
-    builder.kv_cache_spec = MambaSpec(
+    builder.kv_cache_spec = LegacyMambaSpec(
         block_size=8,
         shapes=((3, 4), (2, 2)),
         dtypes=(torch.bfloat16, torch.float32),
@@ -118,17 +122,22 @@ def test_context_patch_is_limited_to_enabled_glm(monkeypatch, model_type, enable
 
 def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none"))
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+    )
     builder.use_full_cuda_graph = True
-    starts = torch.tensor([0, 6, 12, 18, 24], dtype=torch.int32)
+    # AV splits the same eight live tokens evenly on the host and 6+2 on device.
+    cpu_starts = torch.tensor([0, 4, 8, 14, 20], dtype=torch.int32)
+    starts = torch.tensor([0, 6, 8, 14, 20], dtype=torch.int32)
     drafts = torch.full((4,), 5, dtype=torch.int32)
-    m = SimpleNamespace(num_reqs=4, num_actual_tokens=24, query_start_loc_cpu=starts, query_start_loc=starts)
+    m = SimpleNamespace(num_reqs=4, num_actual_tokens=20, query_start_loc_cpu=cpu_starts, query_start_loc=starts)
     m.replace = lambda **updates: SimpleNamespace(**(vars(m) | updates))
 
     def parent_build(self, prefix, common, accepted, draft_counts, fast_build):
         assert self.use_full_cuda_graph is False
-        assert common.query_start_loc_cpu.tolist() == common.query_start_loc.tolist() == [0, 6, 12, 12, 12]
-        assert common.num_actual_tokens == 12
+        assert common.query_start_loc_cpu.tolist() == [0, 4, 8, 8, 8]
+        assert common.query_start_loc.tolist() == [0, 6, 8, 8, 8]
+        assert common.num_actual_tokens == 8
         assert draft_counts.tolist() == [5, 5, -1, -1]
         return SimpleNamespace(num_spec_decodes=0, num_prefills=0, num_decodes=0)
 
@@ -136,11 +145,14 @@ def test_graph_padding_is_excluded_from_sampler_commit_rows(monkeypatch):
     builder.build(0, m, num_decode_draft_tokens_cpu=drafts, num_actual_reqs=2)
     assert builder.use_full_cuda_graph is True
     assert drafts.tolist() == [5, 5, 5, 5]
-    assert starts.tolist() == [0, 6, 12, 18, 24]
+    assert cpu_starts.tolist() == [0, 4, 8, 14, 20]
+    assert starts.tolist() == [0, 6, 8, 14, 20]
 
 
-def test_graph_staging_reuses_addresses_and_clears_prior_rows():
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_graph_staging_reuses_addresses_and_clears_prior_rows(adaptive):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
+    builder._adaptive_verification = adaptive
     builder.use_full_cuda_graph = True
     builder.decode_cudagraph_max_bs = 8
     builder.spec_state_indices_tensor = torch.full((4, 1), 99, dtype=torch.int32)
@@ -150,7 +162,7 @@ def test_graph_staging_reuses_addresses_and_clears_prior_rows():
         t.data_ptr()
         for t in (builder.spec_state_indices_tensor, builder.spec_query_start_loc, builder.num_accepted_tokens)
     ]
-    for blocks, lengths in [([3, 1], [6, 2]), ([2], [1])]:
+    for blocks, lengths in [([3, 1], [6, 2]), ([1, 3], [2, 6]), ([2], [1])]:
         starts = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32)
         indices = torch.tensor(blocks, dtype=torch.int32).reshape(-1, 1)
         metadata = SimpleNamespace(
@@ -162,7 +174,12 @@ def test_graph_staging_reuses_addresses_and_clears_prior_rows():
             spec_query_start_loc=starts,
             recoverssm_commit=KDARecoverSSMCommitMetadata(indices, starts, None, None),
         )
-        builder._stage_spec(metadata, 4)
+        builder._build_conv_metadata(SimpleNamespace(num_reqs=4), metadata, None)
+        assert metadata.spec_decode_metadata.use_upstream_conv is adaptive
+        conv = metadata.spec_decode_metadata.spec_causal_conv1d
+        assert conv.query_start_loc is metadata.recoverssm_commit.query_start_loc
+        assert conv.num_accepted_tokens is metadata.num_accepted_tokens
+        assert torch.equal(conv.cache_indices, metadata.recoverssm_commit.state_indices[:, 0])
         assert metadata.spec_state_indices_tensor[:, 0].tolist() == blocks + [0] * (4 - len(blocks))
         assert metadata.spec_query_start_loc.tolist() == starts.tolist() + [starts[-1].item()] * (4 - len(blocks))
         assert metadata.num_accepted_tokens.tolist() == [1] * 4
@@ -185,6 +202,7 @@ def test_graph_staging_reuses_addresses_and_clears_prior_rows():
 )
 def test_eager_fallback_keeps_metadata_when_graph_staging_does_not_fit(batch, count, state_capacity, capture_capacity):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
+    builder._adaptive_verification = False
     builder.use_full_cuda_graph = True
     builder.decode_cudagraph_max_bs = capture_capacity
     builder.spec_state_indices_tensor = torch.full((state_capacity, 1), 99, dtype=torch.int32)
@@ -221,7 +239,9 @@ def test_eager_fallback_keeps_metadata_when_graph_staging_does_not_fit(batch, co
 @pytest.mark.parametrize("actual_reqs", [0, 1, 2, 3])
 def test_padding_offsets_stay_on_device_without_host_copy(monkeypatch, actual_reqs):
     builder = AscendKDARecoverSSMMetadataBuilder.__new__(AscendKDARecoverSSMMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(mamba_cache_mode="none"))
+    builder.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+    )
     builder.use_full_cuda_graph = True
     cpu_starts = torch.tensor([0, 1, 5, 11, 17], dtype=torch.int32)
     device_starts = cpu_starts.clone()

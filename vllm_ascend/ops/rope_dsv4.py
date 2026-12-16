@@ -9,12 +9,21 @@ import torch_npu
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 
+from vllm_ascend.utils import speculator_uses_target_hidden_states
+
+_ROPE_RUNTIME_VIEW_CACHE_SIZE = 32
+
 
 class RopeGlobalState:
     def __init__(self):
         self.full_rope_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.flashmla_rope_cache: dict[str, torch.Tensor] = {}
         self.runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
-        self.spec_runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.spec_runtime_buffer: dict[str, dict[str, tuple[list[torch.Tensor], list[torch.Tensor]]]] = {}
+        self.runtime_views: dict[
+            tuple[str, str, int | None],
+            tuple[torch.Tensor, torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]],
+        ] = {}
         self.layer_info: dict[str, tuple[str, list[str]]] = {}
         self.registry_summary: dict[str, set] = {}
 
@@ -143,17 +152,31 @@ def get_cos_and_sin_dsa(
                 continue
 
             if use_cache:
-                group_buffers = (
-                    _ROPE_STATE.runtime_buffer.get(config_key, {}).get(group_name)
-                    if draft_index is None
-                    else _ROPE_STATE.spec_runtime_buffer.get(config_key, {}).get(group_name)
-                )
-
-                if group_buffers is None:
-                    continue
-
-                buf_cos, buf_sin = group_buffers
+                if draft_index is None:
+                    target_buffers = _ROPE_STATE.runtime_buffer.get(config_key, {}).get(group_name)
+                    if target_buffers is None:
+                        continue
+                    buf_cos, buf_sin = target_buffers
+                else:
+                    spec_buffers = _ROPE_STATE.spec_runtime_buffer.get(config_key, {}).get(group_name)
+                    if spec_buffers is None:
+                        continue
+                    buf_cos = spec_buffers[0][draft_index - 1]
+                    buf_sin = spec_buffers[1][draft_index - 1]
                 num_tokens = pos_tensor.size(0)
+                view_key = (config_key, group_name, draft_index)
+                cached = _ROPE_STATE.runtime_views.get(view_key)
+                if cached is None or cached[0] is not buf_cos or cached[1] is not buf_sin:
+                    cached = (buf_cos, buf_sin, {})
+                    _ROPE_STATE.runtime_views[view_key] = cached
+                views_by_size = cached[2]
+                views = views_by_size.get(num_tokens)
+                if views is None:
+                    # Target, draft, and multiple graph buckets can alternate row counts.
+                    if len(views_by_size) == _ROPE_RUNTIME_VIEW_CACHE_SIZE:
+                        del views_by_size[next(iter(views_by_size))]
+                    views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
+                    views_by_size[num_tokens] = views
 
                 # This is semantically equivalent to the previous
                 # `full_rope_cos[pos_tensor] / full_rope_sin[pos_tensor]`
@@ -169,18 +192,9 @@ def get_cos_and_sin_dsa(
                 gather_idx = (
                     pos_tensor.to(torch.long).reshape(-1, 1, 1, 1).expand(num_tokens, 1, 1, full_rope_cos.size(-1))
                 )
-                if draft_index is None:
-                    torch.gather(full_rope_cos, 0, gather_idx, out=buf_cos[:num_tokens])
-                    torch.gather(full_rope_sin, 0, gather_idx, out=buf_sin[:num_tokens])
-
-                    batch_result[config_key][group_name] = (buf_cos[:num_tokens], buf_sin[:num_tokens])
-                else:
-                    torch.gather(full_rope_cos, 0, gather_idx, out=buf_cos[draft_index - 1][:num_tokens])
-                    torch.gather(full_rope_sin, 0, gather_idx, out=buf_sin[draft_index - 1][:num_tokens])
-                    batch_result[config_key][group_name] = (
-                        buf_cos[draft_index - 1][:num_tokens],
-                        buf_sin[draft_index - 1][:num_tokens],
-                    )
+                torch.gather(full_rope_cos, 0, gather_idx, out=views[0])
+                torch.gather(full_rope_sin, 0, gather_idx, out=views[1])
+                batch_result[config_key][group_name] = views
             else:
                 curr_cos = full_rope_cos[pos_tensor]
                 curr_sin = full_rope_sin[pos_tensor]
@@ -241,6 +255,8 @@ class ComplexExpRotaryEmbedding(nn.Module):
         base: int,
         scaling_factor: float,
         rope_groups: list[str] | None = None,
+        *,
+        use_flashmla: bool = False,
         **extra_kwargs,
     ) -> None:
         super().__init__()
@@ -299,11 +315,18 @@ class ComplexExpRotaryEmbedding(nn.Module):
         full_rope_cos, full_rope_sin = _ROPE_STATE.full_rope_cache[config_key]
         self.register_buffer("full_rope_cos", full_rope_cos, persistent=False)
         self.register_buffer("full_rope_sin", full_rope_sin, persistent=False)
+        if use_flashmla:
+            tables = _ROPE_STATE.flashmla_rope_cache
+            if config_key not in tables:
+                tables[config_key] = torch.cat(
+                    (full_rope_cos[:, 0, 0, ::2], full_rope_sin[:, 0, 0, ::2]), dim=-1
+                ).float()
+            self.register_buffer("flashmla_rope_table", tables[config_key], persistent=False)
 
         use_eagle = (
             vllm_config is not None
             and vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.use_eagle()
+            and speculator_uses_target_hidden_states(vllm_config.speculative_config)
         )
         num_speculative_tokens = vllm_config.speculative_config.num_speculative_tokens if use_eagle else None
 

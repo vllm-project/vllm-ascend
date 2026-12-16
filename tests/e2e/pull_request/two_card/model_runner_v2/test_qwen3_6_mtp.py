@@ -59,7 +59,6 @@ def _run_mtp_case(model_name: str, is_moe: bool, use_replayssm: bool) -> tuple[i
         gpu_memory_utilization=0.9,
         disable_log_stats=False,
         enable_prefix_caching=False,
-        mamba_cache_mode="none",
         mamba_ssm_cache_dtype="float32",
         use_replayssm=use_replayssm,
         async_scheduling=True,

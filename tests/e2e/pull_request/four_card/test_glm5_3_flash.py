@@ -68,6 +68,7 @@ POOL_KV_TRANSFER_CONFIG = {
 
 def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
     return MemcacheKVPoolConfig(
+        standalone_dram_size=f"{TP_SIZE * 10}GB",
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={
@@ -217,7 +218,6 @@ def test_glm53flash_tp4(tmp_path, monkeypatch, enforce_eager, use_replayssm, pre
         block_size=128,
         enable_chunked_prefill=True,
         enable_prefix_caching=prefix_caching,
-        mamba_cache_mode="align" if prefix_caching else "none",
         gpu_memory_utilization=0.8,
         seed=1024,
         enforce_eager=enforce_eager,
@@ -289,7 +289,6 @@ def _pool_leg(use_pool: bool, case_name: str, model):
             enable_chunked_prefill=True,
             # Hybrid keeps the local prefix cache on in both legs (align requires it).
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
             use_replayssm=False,  # RecoverSSM conflicts with align + prefix caching
             disable_log_stats=False,
             gpu_memory_utilization=0.9,
