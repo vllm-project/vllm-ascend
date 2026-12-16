@@ -2,10 +2,14 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """GDN checkpoint export from FP32 chunk-start recurrent states."""
 
+from functools import lru_cache
+
 import torch
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
 from vllm_ascend.utils import get_mamba_cache_mode
 
@@ -71,23 +75,104 @@ def ensure_gdn_checkpoint_workspace(layer, tensor):
         layer._ascend_checkpoint_workspace = tensor.new_empty(shape, dtype=torch.float32)
 
 
+@lru_cache(maxsize=32)
+def _segment_metadata(lengths: tuple[int, ...]):
+    # All GDN layers in a batch share the same host descriptors.
+    from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+
+    starts = torch.tensor((0, *lengths), dtype=torch.int32, device="cpu").cumsum(0, dtype=torch.int32)
+    return _build_non_spec_chunked_prefill_metadata(None, starts, starts.device, build_device_metadata=False)
+
+
+def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dtype, fused_fwd):
+    scale = inputs[1].shape[-1] ** -0.5
+
+    def run(tensors, state, meta):
+        return DeviceOperator.fla_gdn_prefill(*tensors, state, scale, meta, fused_fwd, disable_recompute=True)
+
+    if checkpoint is None or not any(checkpoint.offsets):
+        return run(inputs, initial_state, chunk)
+
+    # Split only rows with a checkpoint. A single request uses tensor views.
+    offsets = checkpoint.offsets
+    starts = chunk.cu_seqlens_host
+    prefixes, suffixes, rows = [], [], []
+    for row, offset in enumerate(offsets):
+        start, end = starts[row], starts[row + 1]
+        prefixes.append((start, start + offset if offset else end))
+        if offset:
+            rows.append(row)
+            suffixes.append((start + offset, end))
+
+    def segments(spans):
+        if len(spans) == 1:
+            start, end = spans[0]
+            return tuple(t[:, start:end] for t in inputs)
+        return tuple(torch.cat([t[:, start:end] for start, end in spans], dim=1) for t in inputs)
+
+    lengths = tuple(end - start for start, end in prefixes)
+    output, final = run(segments(prefixes), initial_state, _segment_metadata(lengths))
+    # Continue from the same rounded state that a prefix-cache hit restores.
+    # The builder masks offsets for rows without a reserved cache page.
+    if final.dtype != cache_dtype:
+        valid = checkpoint.checkpoint_offsets.view(-1, 1, 1, 1) > 0
+        states.copy_(torch.where(valid, final.to(cache_dtype).to(final.dtype), final))
+    else:
+        states.copy_(final)
+    suffix_lengths = tuple(end - start for start, end in suffixes)
+    suffix_state = states if len(rows) == len(offsets) else states[rows]
+    tail, tail_final = run(segments(suffixes), suffix_state.to(initial_state.dtype), _segment_metadata(suffix_lengths))
+    if len(offsets) == 1:
+        return torch.cat((output, tail), dim=1), tail_final
+
+    parts = []
+    tails = iter(tail.split(suffix_lengths, dim=1))
+    for prefix, offset in zip(output.split(lengths, dim=1), offsets):
+        parts.append(prefix)
+        if offset:
+            parts.append(next(tails))
+    for i, row in enumerate(rows):
+        final[row].copy_(tail_final[i])
+    return torch.cat(parts, dim=1), final
+
+
 def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state):
     checkpoint = metadata.checkpoint
     cu_seqlens = metadata.prefill_query_start_loc
     states = None if checkpoint is None else layer._ascend_checkpoint_workspace[: initial_state.shape[0]]
-    output, final_state = chunk_gated_delta_rule_checkpoint(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        initial_state.transpose(-1, -2),
-        cu_seqlens,
-        metadata.non_spec_prefill_metadata.chunk,
-        states,
-        None if checkpoint is None else checkpoint.checkpoint_offsets,
-        checkpoint_state_dtype=layer.kv_cache[1].dtype,
-    )
+    chunk = metadata.non_spec_prefill_metadata.chunk
+    profile = get_current_hardware_profile()
+    fused_fwd = None
+    if (
+        q.device.type == "npu"
+        and q.dtype == torch.bfloat16
+        and profile.device_adaptor_family == DeviceAdaptorFamily.STANDARD
+        and profile.supports(HardwareCapability.FLA_GDN_PREFILL)
+        and (checkpoint is None or getattr(checkpoint, "offsets", None) is not None)
+    ):
+        from vllm_ascend.attention.gdn import _get_fla_gdn_prefill_op
+
+        fused_fwd = _get_fla_gdn_prefill_op()
+
+    if fused_fwd is not None:
+        output, final_state = _run_fla_prefill(
+            (q, k, v, g, beta), initial_state, chunk, checkpoint, states, layer.kv_cache[1].dtype, fused_fwd
+        )
+    else:
+        output, final_state = chunk_gated_delta_rule_checkpoint(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state.transpose(-1, -2),
+            cu_seqlens,
+            chunk,
+            states,
+            None if checkpoint is None else checkpoint.checkpoint_offsets,
+            checkpoint_state_dtype=layer.kv_cache[1].dtype,
+        )
+        final_state = final_state.transpose(-1, -2).contiguous()
     if checkpoint is not None:
         # Ascend's conv state is [page, history, channel]; the shared exporter
         # accepts [page, channel, history]. Preserve its padded page strides.
@@ -99,4 +184,4 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
             recurrent_state=layer.kv_cache[1],
             cu_seqlens=cu_seqlens,
         )
-    return output, final_state.transpose(-1, -2).contiguous()
+    return output, final_state

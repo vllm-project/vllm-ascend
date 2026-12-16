@@ -135,6 +135,36 @@ def test_initialize_gdn_checkpoints(monkeypatch):
     assert layer._checkpoint_exporter.state_len == 3
 
 
+@pytest.mark.parametrize("offsets", [[64], [64, 0, 128]])
+def test_fla_checkpoint_preserves_row_order_and_cached_precision(offsets):
+    lengths = [73, 5, 141][: len(offsets)]
+    chunk = gdn_checkpoint._segment_metadata(tuple(lengths))
+    tokens = torch.arange(sum(lengths)).reshape(1, -1, 1, 1).to(torch.bfloat16)
+    initial = torch.arange(len(lengths)).float().reshape(-1, 1, 1, 1)
+    states = torch.empty_like(initial)
+    checkpoint = SimpleNamespace(offsets=offsets, checkpoint_offsets=torch.tensor(offsets))
+    calls = []
+
+    def forward(q, k, v, g, beta, *, initial_state, cu_seqlens, disable_recompute, **kwargs):
+        assert disable_recompute
+        calls.append((cu_seqlens, initial_state.clone()))
+        return v.reshape(1, -1, 1, 1), initial_state + 0.333
+
+    output, final = gdn_checkpoint._run_fla_prefill(
+        (tokens,) * 5, initial, chunk, checkpoint, states, torch.bfloat16, forward
+    )
+    active = [i for i, offset in enumerate(offsets) if offset]
+    rounded = (initial + 0.333).bfloat16().float()
+    expected = initial + 0.333
+    expected[active] = rounded[active] + 0.333
+    assert len(calls) == 2
+    assert calls[1][0] == ((0, 9) if len(offsets) == 1 else (0, 9, 22))
+    torch.testing.assert_close(calls[1][1], rounded[active], rtol=0, atol=0)
+    torch.testing.assert_close(states[active], rounded[active], rtol=0, atol=0)
+    torch.testing.assert_close(output, tokens)
+    torch.testing.assert_close(final, expected)
+
+
 def test_workspace_sharing_and_fallback():
     context: dict[str, SimpleNamespace] = {}
     config = SimpleNamespace(
