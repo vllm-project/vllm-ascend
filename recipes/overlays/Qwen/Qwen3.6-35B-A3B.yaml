@@ -214,7 +214,6 @@ variants:
     extra_env:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
-      ASCEND_RT_VISIBLE_DEVICES: '0'
       VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_910c:
