@@ -1,0 +1,9 @@
+pr: 26528
+entries:
+  - category: breaking
+    text: >-
+      The P/D, layerwise P/D, and EPD load-balancing proxy examples no longer
+      expose the FastAPI Swagger UI, ReDoc, or OpenAPI endpoints (/docs, /redoc,
+      /openapi.json) by default. If you rely on them for local debugging, remove
+      the docs_url=None, redoc_url=None, and openapi_url=None arguments from the
+      example's FastAPI app.
