@@ -3,9 +3,16 @@
 
 import torch
 
+_STATUS_WORDS = 8  # One 32-byte DMA block per row, before scratch.
+_MAX_COUNT = 31  # The final shortlist slot is reserved for a lower witness.
 
-def moon_or_stock(logits, k, p, stock, *, mask_value=float("-inf"), has_topp_only_rows=True, batch_invariant=False):
-    """Use a full-batch retry on original logits. Only call on an enabled NPU stock route."""
+
+def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=float("-inf"), has_topp_only_rows=True):
+    """Retry the full batch on original logits on the enabled NPU route.
+
+    Pass the registered apply_top_k_top_p as stock. The private NPU helper
+    lacks the mask_value argument required for custom fills.
+    """
 
     def fallback():
         return stock(logits, k, p, mask_value=mask_value, has_topp_only_rows=has_topp_only_rows)
@@ -38,7 +45,7 @@ def moon_or_stock(logits, k, p, stock, *, mask_value=float("-inf"), has_topp_onl
             return fallback()
         output, state = op(logits, k, p)
         # One eager host wait per batch. Do not copy scratch or inspect logits on the host.
-        flags = state[: 8 * logits.shape[0]].view(-1, 8).cpu().tolist()
-        if all(1 <= row[0] <= 31 and row == [row[0]] * 8 for row in flags):
+        flags = state[: _STATUS_WORDS * logits.shape[0]].view(-1, _STATUS_WORDS).cpu().tolist()
+        if all(1 <= row[0] <= _MAX_COUNT and row == [row[0]] * _STATUS_WORDS for row in flags):
             return output
         return fallback()

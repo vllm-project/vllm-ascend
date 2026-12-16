@@ -3,9 +3,9 @@
 
 import pytest
 import torch
-import torch_npu
 
 from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_ascend_device_type
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
 
 
@@ -17,6 +17,10 @@ def moon():
     import vllm_ascend.vllm_ascend_C  # noqa: F401
 
     return torch.ops._C_ascend._try_moon
+
+
+def assert_same_bits(out, ref):
+    assert torch.equal(out.cpu().view(torch.int32), ref.cpu().view(torch.int32))
 
 
 def inputs(rows):
@@ -49,11 +53,11 @@ def test_filter_and_retry(moon, rows, case):
 
     def stock(logits, k, p, **kwargs):
         calls.append(logits.data_ptr())
-        return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
+        return apply_top_k_top_p(logits, k=k, p=p, **kwargs)
 
-    out = moon_or_stock(x, k, p, stock)
-    ref = torch_npu.npu_top_k_top_p(original.clone(), k=k, p=p)
-    assert torch.equal(out.cpu().view(torch.int32), ref.cpu().view(torch.int32))
+    out = moon_or_stock(x, k, p, stock, batch_invariant=False)
+    ref = apply_top_k_top_p(original.clone(), k=k, p=p)
+    assert_same_bits(out, ref)
     assert torch.equal(x.cpu(), original.cpu())
     assert calls == ([] if case in ("combined", "k_only") else [x.data_ptr()])
 
@@ -67,8 +71,8 @@ def test_tied_boundary(moon):
     x[:, 80123] = 0.9
     out, state = moon(x, k, p)
     assert state[:16].cpu().tolist() == [20] * 8 + [19] * 8
-    ref = torch_npu.npu_top_k_top_p(x, k=k, p=p)
-    assert torch.equal(out.cpu().view(torch.int32), ref.cpu().view(torch.int32))
+    ref = apply_top_k_top_p(x, k=k, p=p)
+    assert_same_bits(out, ref)
 
 
 def test_metadata(moon):
@@ -85,18 +89,50 @@ def test_capture_routes_to_stock(moon):
 
     def stock(logits, k, p, **kwargs):
         calls.append(True)
-        return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
+        return apply_top_k_top_p(logits, k=k, p=p, **kwargs)
 
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
     graph = torch.npu.NPUGraph()
     with torch.npu.stream(stream):
-        torch_npu.npu_top_k_top_p(x, k=k, p=p)
+        apply_top_k_top_p(x, k=k, p=p)
         with torch.npu.graph(graph, stream=stream):
-            out = moon_or_stock(x, k, p, stock)
+            out = moon_or_stock(x, k, p, stock, batch_invariant=False)
         assert calls == [True]
         for value in (1, 20):
             k.fill_(value)
             graph.replay()
-            ref = torch_npu.npu_top_k_top_p(x, k=k, p=p)
-            assert torch.equal(out.cpu().view(torch.int32), ref.cpu().view(torch.int32))
+            ref = apply_top_k_top_p(x, k=k, p=p)
+            assert_same_bits(out, ref)
+
+
+def test_per_row_fp32_boundary(moon):
+    # Same rounding-sensitive scores as #25903. Stock on this device decides the exact cutoff.
+    scores = [0.0, -0.9523125290870667, -2.618126630783081, *range(-30, -47, -1)]
+    x = torch.full((4, 248320), -torch.inf, dtype=torch.float32)
+    x[:, :20] = torch.tensor(scores, dtype=torch.float32)
+    x = x.npu()
+    k = torch.tensor([20, 20, 20, 2], dtype=torch.int32, device="npu")
+    p = torch.tensor([0.9499, 0.95, 0.9501, 0.9501], dtype=torch.float32, device="npu")
+    out, state = moon(x, k, p)
+    # A fallback would make the differential comparison vacuous.
+    assert (state[:32].cpu() > 0).all()
+    assert_same_bits(out, apply_top_k_top_p(x, k=k, p=p))
+
+
+def test_custom_fill(moon):
+    x, k, p = inputs(2)
+    result = moon_or_stock(x, k, p, apply_top_k_top_p, batch_invariant=False, mask_value=-123.0)
+    assert_same_bits(result, apply_top_k_top_p(x, k=k, p=p, mask_value=-123.0))
+
+
+def test_queue_releases_outputs(moon):
+    x, k, p = inputs(8)
+    moon(x, k, p)
+    torch.npu.synchronize()
+    baseline = torch.npu.memory_allocated()
+    for _ in range(12):
+        moon(x, k, p)
+        torch.npu.synchronize()
+    # Allow allocator rounding and one outstanding output, but not a batch per call.
+    assert torch.npu.memory_allocated() - baseline < 2 * x.numel() * x.element_size()
