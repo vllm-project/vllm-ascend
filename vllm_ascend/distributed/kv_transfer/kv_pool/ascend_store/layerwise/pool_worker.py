@@ -7,6 +7,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -1210,7 +1211,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         for group, block_size, ids, window in windows:
             self._validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
-            mask = np.zeros(len(ids), dtype=np.bool_)
+            mask: npt.NDArray[np.bool_] = np.zeros(len(ids), dtype=np.bool_)
 
             if include_checkpoint:
                 checkpoint = masks[group]
