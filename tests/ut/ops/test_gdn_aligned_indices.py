@@ -54,7 +54,8 @@ def test_gather_uses_existing_output(monkeypatch, num_reqs, separate_tables):
 
 
 def test_kernel_has_no_pointer_tensors():
-    source = inspect.getsource(aligned_indices._aligned_indices_kernel)
+    kernel = aligned_indices._aligned_indices_kernel
+    source = inspect.getsource(getattr(kernel, "fn", kernel))
     assert "tl.arange" not in source
     assert "tl.splat" not in source
     assert "tl.static_range" in source
