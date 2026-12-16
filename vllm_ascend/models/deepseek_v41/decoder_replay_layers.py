@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
-from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
 if TYPE_CHECKING:
@@ -110,33 +109,6 @@ class AscendDecoderReplayLayers:
                     output = output.chunk(tp.world_size)[tp.rank_in_group]
                 outputs.append(output)
             return tuple(outputs)
-
-
-def dsv41_decoder_replay_forward(
-    hidden_states: torch.Tensor,
-    pre_mix: torch.Tensor,
-    positions: torch.Tensor,
-    input_ids: torch.Tensor | None,
-    num_late_aux: int,
-    layer_name: str,
-    image_token_mask: torch.Tensor | None = None,
-) -> list[torch.Tensor]:
-    """Run the decoder tail using the current forward's replay state.
-
-    During graph capture, tail operators remain in the graph and nested
-    attention operations retain their own capture boundaries.
-    """
-    forward_context = get_forward_context()
-    replay = forward_context.no_compile_layers[layer_name]
-    states = (hidden_states, pre_mix, positions, input_ids)
-    if getattr(replay, "skip_decoder", False):
-        outputs = replay(*states, num_late_aux=num_late_aux)
-    else:
-        # Compact the mask with the same row selection as the routing IDs.
-        outputs = replay(*states) if image_token_mask is None else replay(*states, image_token_mask)
-    if len(outputs) - 2 != num_late_aux:
-        raise RuntimeError(f"Decoder replay returned {len(outputs) - 2} auxiliary outputs, expected {num_late_aux}")
-    return list(outputs)
 
 
 def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> AscendDecoderReplayLayers | None:
