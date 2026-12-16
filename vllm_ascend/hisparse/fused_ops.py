@@ -206,8 +206,10 @@ class AscendHiSparseFusedOps:
         self._block_tables: torch.Tensor | None = None
         self._page_ids: torch.Tensor | None = None
         # cache_slots_pool: one row per state row plus a scratch row for the
-        # requests without residency. Allocated by the first LIM call.
+        # requests without residency. Allocated by reserve_pool (before memory
+        # profiling) or by the first LIM call; bound to its width by LIM.
         self.cache_slots: torch.Tensor | None = None
+        self._pool_bound = False
         self.num_heads: int | None = None
         self.kv_lora_rank: int | None = None
         self.qk_rope_head_dim: int | None = None
@@ -272,14 +274,16 @@ class AscendHiSparseFusedOps:
     ) -> None:
         """Bind the model's payload geometry once, from the attention implementation.
 
-        ``dtype`` (the bound KV dtype) allocates the payload buffers eagerly on the
-        first forward, before profiling and graph capture, instead of on the first
-        Copy-SFA call.
+        ``dtype`` (the bound KV dtype) allocates the payload buffer on the first
+        call, before profiling and graph capture, instead of on the first
+        Copy-SFA call. It is never re-typified here: this runs on every layer's
+        lookup, and a model whose activations differ re-typifies the buffer
+        once, on its first eager Copy-SFA call before graph capture.
         """
         if self.num_heads is not None and self.num_heads != num_heads:
             raise RuntimeError("HiSparse fused ops head count changed after configuration")
         self.num_heads, self.kv_lora_rank, self.qk_rope_head_dim = num_heads, kv_lora_rank, qk_rope_head_dim
-        if dtype is not None:
+        if dtype is not None and self.copy_out is None:
             self._ensure_payload(dtype)
 
     def _ensure_payload(self, dtype: torch.dtype) -> torch.Tensor:
@@ -320,15 +324,34 @@ class AscendHiSparseFusedOps:
         self._page_ids_for(pages)
         self._block_table_buffer(pages, source_pages, hot_pages)
 
+    def reserve_pool(self, index_blocks: int) -> None:
+        """Allocate cache_slots_pool before memory profiling.
+
+        ``index_blocks`` is the index table width the model config implies. The
+        first LIM call may still replace the pool with the width its index
+        table actually has. From then on the width is fixed: a captured graph
+        holds the pool's address.
+        """
+        self._pool(index_blocks)
+        self._pool_bound = False
+
     def _pool(self, index_blocks: int) -> torch.Tensor:
         """The persistent cache_slots_pool: one entry per source token the index table spans."""
         width = index_blocks * LIM_CACHE_BLOCK_SIZE
-        if self.cache_slots is None:
+        if self.cache_slots is None or (self.cache_slots.shape[1] != width and not self._pool_bound):
+            if self.cache_slots is not None:
+                logger.warning_once(
+                    "[hisparse] reserved cache_slots_pool for %d index blocks, got %d; reallocating",
+                    self.cache_slots.shape[1] // LIM_CACHE_BLOCK_SIZE,
+                    index_blocks,
+                    scope="local",
+                )
             self.cache_slots = torch.full(
                 (self.max_num_reqs + 1, width), CACHE_SLOT_NULL, dtype=torch.int32, device=self.device
             )
         elif self.cache_slots.shape[1] != width:
             raise RuntimeError("HiSparse fused ops index block table width changed after the first LIM call")
+        self._pool_bound = True
         return self.cache_slots
 
     def _block_table_buffer(self, pages: int, source_pages: int, hot_pages: int) -> torch.Tensor:
@@ -357,8 +380,8 @@ class AscendHiSparseFusedOps:
         Handles decode-only and mixed decode/prefill batches. LIM/Copy-SFA run
         on the decode prefix; prefill rows keep the ordinary TopK and the
         existing prefill attention path (design doc §4.5). One plan is built
-        per layer forward: the leader layer runs LIM, the skip-topk followers
-        consume its outputs from the same rows.
+        per forward (see plan_for_forward): the leader layer runs LIM, the
+        skip-topk followers consume its outputs from the same rows.
         """
         runtime = leader.runtime
         if attn_metadata is None or cache.dummy_batch:
@@ -375,11 +398,14 @@ class AscendHiSparseFusedOps:
         num_reqs = attn_metadata.num_reqs
         num_decodes = attn_metadata.num_decodes
         num_prefills = attn_metadata.num_prefills
+        # Query rows of the longest decode request. The metadata carries it from
+        # the scheduler's CPU boundaries; without it the average bounds it.
+        longest = getattr(attn_metadata, "max_decode_query_len", 0) or -(-num_decode // max(num_decodes, 1))
         if (
             num_decode <= 0
             or num_prefill < 0
             or num_decode > self.max_rows
-            or num_decode > num_decodes * LIM_MAX_QUERY_ROWS
+            or longest > LIM_MAX_QUERY_ROWS
             or num_reqs != num_decodes + num_prefills
             or attn_metadata.block_size != LIM_CACHE_BLOCK_SIZE
             or attn_metadata.req_id_per_token is None
