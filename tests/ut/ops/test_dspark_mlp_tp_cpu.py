@@ -19,8 +19,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def load_definitions(path, names, scope):
+def load_definitions(path, names, scope, *, class_name=None):
     tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    if class_name is not None:
+        tree = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
     nodes = [
         node
         for node in tree.body
@@ -210,17 +212,52 @@ def test_sync_is_enabled_only_for_the_adapted_draft_architectures(architecture, 
     assert not ns["dspark_mlp_tp_enable"](SimpleNamespace(speculative_config=None))
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_dense_draft_metadata_sync_is_retained_for_mlp(enabled):
-    config = SimpleNamespace()
-    ns = dict(
-        get_ascend_config=lambda: SimpleNamespace(get_mc2_comm_alg=lambda: None),
-        dspark_mlp_tp_enable=lambda _: enabled,
-        is_mega_moe_supported=lambda: False,
-        is_drafter_moe_model=lambda _: False,
+@pytest.mark.parametrize("mlp_size", [8, 1, 16])
+def test_draft_down_proj_adds_static_w8a8_bias_once_per_otp_group(runtime, mlp_size):
+    class RowParallelLinear(SimpleNamespace):
+        pass
+
+    def quant_matmul(x, weight, scale, *, bias, output_dtype):
+        # Zero weights isolate the bias contribution before reduce-scatter.
+        return np.zeros_like(scale) if bias is None else bias * scale
+
+    ns = runtime.scope
+    ns.update(
+        RowParallelLinear=RowParallelLinear,
+        LinearMethodBase=object,
+        get_tensor_model_parallel_rank=lambda: 0,
+        PreparedLinearInput=SimpleNamespace,
+        COMPRESSED_TENSORS_METHOD="compressed-tensors",
+        torch=SimpleNamespace(int8=np.int8),
+        torch_npu=SimpleNamespace(npu_quant_matmul=quant_matmul),
     )
-    load_definitions("vllm_ascend/utils.py", {"should_skip_allreduce_across_dp_group"}, ns)
-    assert ns["should_skip_allreduce_across_dp_group"](config, is_draft_model=True) is not enabled
+    load_definitions("vllm_ascend/quantization/method_adapters.py", {"AscendLinearMethod"}, ns)
+    load_definitions(
+        "vllm_ascend/quantization/methods/w8a8/w8a8_static.py", {"apply"}, ns, class_name="AscendW8A8LinearMethod"
+    )
+
+    class StaticW8A8:
+        quant_method = "modelslim"
+        apply = ns["apply"]
+
+    adapter = ns["AscendLinearMethod"](StaticW8A8())
+    runtime.options.mlp_size = runtime.mlp.world_size = mlp_size
+    layer = RowParallelLinear(
+        prefix="draft.model.layers.93.mlp.down_proj",
+        quant_bias=np.array([64, -32], dtype=np.int32),
+        deq_scale=np.ones(2, dtype=np.float32),
+        weight=np.zeros((1, 2), dtype=np.int8),
+        params_dtype=np.float32,
+    )
+    partials = []
+    for rank in range(runtime.otp.world_size):
+        runtime.otp.rank_in_group = rank
+        runtime.mlp.rank_in_group = rank % mlp_size
+        with ns["dspark_mlp_tp_context"]():
+            _, layer.tp_rank, layer.tp_size = ns["get_parallel_op"](False, layer.prefix, layer, "row")
+        partials.append(adapter.apply(layer, np.zeros((1, 1), dtype=np.int8)))
+    np.testing.assert_array_equal(sum(partials), layer.quant_bias)
+    assert [rank for rank, partial in enumerate(partials) if partial.any()] == [0]
 
 
 def test_model_constructor_scopes_mlp_layout_before_allocating_weights(runtime):
