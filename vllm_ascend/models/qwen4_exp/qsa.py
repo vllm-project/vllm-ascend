@@ -1450,6 +1450,9 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
 
+    # Ascend QSA must rebuild draft plans and compressed lengths before replay.
+    supports_draft_decode_metadata_update = False
+
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
@@ -1471,12 +1474,6 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         if parallel is not None and parallel.decode_context_parallel_size > 1:
             return AttentionCGSupport.NEVER
         return super().get_cudagraph_support(vllm_config, kv_cache_spec)
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        parallel = getattr(vllm_config, "parallel_config", None)
-        if parallel is not None and parallel.decode_context_parallel_size > 1:
-            self.supports_draft_decode_metadata_update = False
 
     def prepare_step_metadata(
         self,

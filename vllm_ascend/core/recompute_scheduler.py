@@ -94,6 +94,14 @@ class RecomputeScheduler(Scheduler):
 
     prefill_capacity_bound: bool
 
+    def _is_pending_decoder_cache_rejection(self, request: Request) -> bool:
+        """Hook for requests awaiting decoder-local cache-rejection output."""
+        return False
+
+    def _can_admit_local_prefix(self, request: Request, local_hits: int) -> bool:
+        """Hook for decoder-local admission before connector lookup/allocation."""
+        return True
+
     def _apply_load_balance_modifications(self) -> None:
         """Hook for DyntraLB to apply cross-rank scheduling decisions."""
 
@@ -589,6 +597,11 @@ class RecomputeScheduler(Scheduler):
                     skip_request(request_queue)
                     continue
 
+                # delta for decoder_append_prefill: skip requests pending cache-miss rejection.
+                if self._is_pending_decoder_cache_rejection(request):
+                    skip_request(request_queue)
+                    continue
+
                 # Check that adding the request still respects the max_loras
                 # constraint.
                 if (
@@ -621,6 +634,11 @@ class RecomputeScheduler(Scheduler):
                         request.shared_prefix_boundary,
                         hit_diverged,
                     ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+
+                    # delta for decoder_append_prefill: check local admission before connector lookup/allocation.
+                    if not self._can_admit_local_prefix(request, num_new_local_computed_tokens):
+                        skip_request(request_queue)
+                        continue
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -1131,6 +1149,11 @@ class RecomputeScheduler(Scheduler):
         if self.connector is not None:
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
+
+        if self.aux_output_connector is not None:
+            scheduler_output.aux_output_connector_metadata = self.aux_output_connector.build_connector_meta(
+                scheduler_output, self.requests
+            )
 
         if self.ec_connector is not None:
             if not vllm_version_is("0.35.0"):
