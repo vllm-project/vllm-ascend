@@ -82,7 +82,9 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime.model_config.hf_config.index_topk = 2048
     runtime.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
     runtime.model_config.max_model_len = 2048
-    runtime.attention_config.hisparse_config = SimpleNamespace(device_buffer_size=None, eager_host_mirror=True)
+    runtime.attention_config.hisparse_config = SimpleNamespace(
+        device_buffer_size=None, eager_host_mirror=True, auto_total_host_mem_gib=None
+    )
     runtime.speculative_config = None
     runtime.kv_transfer_config = None
     runtime.max_in_flight_tokens = 1024
