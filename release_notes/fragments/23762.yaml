@@ -1,0 +1,6 @@
+pr: 23762
+entries:
+  - category: performance
+    text: Reduced Qwen3.8-Next GDN decode convolution overhead on Atlas A3 by accepting strided QKV projection views directly and emitting separate contiguous Q, K, and V outputs without intermediate Slice copies.
+    model: Qwen3.8-Next
+    hardware: [A3]
