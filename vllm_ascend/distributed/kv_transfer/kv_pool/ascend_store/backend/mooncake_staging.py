@@ -121,10 +121,18 @@ class MooncakeHostStaging:
         return results
 
     @staticmethod
-    def get_statuses(codes: list[int], sizes: list[list[int]]) -> list[int]:
-        # Unlike MemCache, Mooncake returns a byte count on GET. A short read
-        # must fail the import; otherwise the coordinator could publish partial KV.
-        return [rc if rc < 0 else (0 if rc == sum(parts) else -1) for rc, parts in zip(codes, sizes, strict=True)]
+    def get_statuses(byte_counts: list[int], sizes: list[list[int]]) -> list[int]:
+        """Preserve SDK errors and accept only complete reads for each KV key."""
+        statuses = []
+        for bytes_read, part_sizes in zip(byte_counts, sizes, strict=True):
+            if bytes_read < 0:
+                statuses.append(bytes_read)
+            elif bytes_read == sum(part_sizes):
+                statuses.append(0)
+            else:
+                # A short read would publish incomplete KV data.
+                statuses.append(-1)
+        return statuses
 
     def _iter_host_staging_batches(
         self, addrs: list[list[int]], sizes: list[list[int]], staging: _HostStaging
@@ -132,14 +140,20 @@ class MooncakeHostStaging:
         """Yield batch slices and their staging addresses."""
         # Validate all pointers before copying. Each key fits into an empty buffer,
         # so crossing the limit always flushes a nonempty batch.
-        totals = [self._validate_host_key(a, s) for a, s in zip(addrs, sizes, strict=True)]
+        key_sizes = [
+            self._validate_host_key(key_addrs, part_sizes)
+            for key_addrs, part_sizes in zip(addrs, sizes, strict=True)
+        ]
         begin = 0
         cursor = staging.base
         staged: list[list[int]] = []
-        for index, (parts, total) in enumerate(zip(sizes, totals, strict=True)):
+        for index, (parts, total) in enumerate(zip(sizes, key_sizes, strict=True)):
             if cursor + total > staging.base + _HOST_STAGING_BYTES:
                 yield slice(begin, index), staged
-                begin, cursor, staged = index, staging.base, []
+                begin = index
+                cursor = staging.base
+                staged = []
+            # The last cumulative address is the start of the next key.
             spans = list(accumulate(parts, initial=cursor))
             cursor = spans.pop()
             staged.append(spans)
@@ -167,7 +181,8 @@ class MooncakeHostStaging:
     @staticmethod
     def _transfer_batch(operation: str, keys: list[str], submit: Callable[..., list[int]], *args: Any) -> list[int]:
         try:
-            codes = require_aligned_batch_results(operation, keys, submit(keys, *args))
+            raw_results = submit(keys, *args)
+            codes = require_aligned_batch_results(operation, keys, raw_results)
             if _UNCONFIRMED_TRANSFER_CODES.intersection(codes):
                 raise RuntimeError(f"{operation} completion unconfirmed")
             return codes
