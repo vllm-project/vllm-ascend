@@ -1,0 +1,8 @@
+pr: 26447
+entries:
+  - category: dependency
+    text: >-
+      TorchNPU moves from 2.13.0.post1 to 2.13.0.post1+dev20261216.
+      For source builds, install `torch-npu==2.13.0.post1+dev20261216`
+      from the Ascend nightly index before rebuilding vLLM Ascend.
+      PyTorch stays at 2.13.0.
