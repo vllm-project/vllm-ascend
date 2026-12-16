@@ -44,11 +44,11 @@ Pipeline (all modes):
   5. Partition  -- select exact runner labels and split groups by estimated time.
   6. Output     -- write test_groups / has_tests / matched_modules.
 
-Routing is driven by ``test_config.yaml`` ``runner_mapping:`` (regex patterns).
+Routing is driven by ``configs/test_config.yaml`` ``runner_mapping:`` (regex patterns).
 Each entry in ``partition:`` selects an exact label from runner_label.json and
 defines the number of load-balanced groups. Per-file estimated times come from
 ``estimated_times.yaml``.
-See ``test_config.yaml`` for details.
+See ``configs/test_config.yaml`` for details.
 """
 
 from __future__ import annotations
@@ -66,8 +66,8 @@ import regex as re
 import yaml
 
 _SCRIPT_DIR = Path(__file__).parent
-_CONFIG_PATH = _SCRIPT_DIR / "test_config.yaml"
-_RUNNER_LABEL_PATH = _SCRIPT_DIR / "runner_label.json"
+_CONFIG_PATH = _SCRIPT_DIR.parent / "configs" / "test_config.yaml"
+_RUNNER_LABEL_PATH = _SCRIPT_DIR.parent / "configs" / "runner_label.json"
 
 
 class NpuType(str, Enum):
