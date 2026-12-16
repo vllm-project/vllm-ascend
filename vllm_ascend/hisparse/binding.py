@@ -160,7 +160,7 @@ def resolve_ascend_hisparse_specs(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
     attn_layers: Mapping[str, Any],
-    configs: dict[str, Any] | None = None,
+    configs: dict[str, Any],
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, resolve_kv_cache_block_sizes
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -19,11 +20,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
 
 @pytest.mark.parametrize(
@@ -97,10 +94,9 @@ def _minimax_groups(config, tp):
     assert specs["main"].block_size == (
         128 * shards if config.scheduler_config.disable_hybrid_kv_cache_manager else 128
     )
-    if not vllm_version_is("0.34.0"):
-        draft = specs["draft"]
-        specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-        specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
+    draft = specs["draft"]
+    specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
     return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
 
 
@@ -161,9 +157,8 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     else:
         assert by_name["draft"] is not by_name["main"]
         assert layouts["main"].block_size == layouts["draft"].block_size == layouts["draft"].sliding_window == 128
-        if not vllm_version_is("0.34.0"):
-            assert issubclass(by_name["main"].manager_cls, FullAttentionManager)
-            assert issubclass(by_name["draft"].manager_cls, SlidingWindowManager)
+        assert issubclass(by_name["main"].manager_cls, FullAttentionManager)
+        assert issubclass(by_name["draft"].manager_cls, SlidingWindowManager)
         if layout == KVCacheLayout.LBNHC:
             assert by_name["main"] is not by_name["main.index_cache"]
             assert layouts["main.index_cache"].block_size == 256 * shards
@@ -210,13 +205,12 @@ def test_minimax_group_admission_prefix_reuse_and_recycling(tp):
     hashes = [n.to_bytes(4, "big") for n in range(block_count)]
     request = SimpleNamespace(request_id="cold", block_hashes=hashes)
     pool.cache_full_blocks(request, blocks, 0, block_count, block_size, 0)
-    coordinator.free("cold" if vllm_version_is("0.34.0") else request)
+    coordinator.free(request)
     hits, length, *_ = coordinator.find_longest_cache_hit(hashes, 512)
     assert length == 512 and hits == (blocks,)
-    kwargs = {} if vllm_version_is("0.34.0") else {"num_tokens_main_model": 512}
-    coordinator.allocate_new_computed_blocks("reuse", hits, 512, 0, **kwargs)
+    coordinator.allocate_new_computed_blocks("reuse", hits, 512, 0, num_tokens_main_model=512)
     assert all(b.ref_cnt == 1 for group in hits for b in group)
     request.request_id = "reuse"
-    coordinator.free("reuse" if vllm_version_is("0.34.0") else request)
+    coordinator.free(request)
     assert pool.get_num_free_blocks() == capacity and coordinator.reset_prefix_cache()
     assert coordinator.find_longest_cache_hit(hashes, 512)[1] == 0
