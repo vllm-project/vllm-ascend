@@ -101,7 +101,6 @@ def dsa_v41_forward(
 @eager_break_during_capture
 def dsa_v41_write_kv(
     hidden_states: torch.Tensor,
-    output: torch.Tensor,
     layer_name: str,
 ) -> None:
     """Write a V4.1 layer's KV caches without running attention or its MLP."""
