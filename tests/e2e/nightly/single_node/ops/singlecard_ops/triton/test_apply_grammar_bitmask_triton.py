@@ -117,3 +117,67 @@ def test_apply_grammar_bitmask_business_shape():
     torch.npu.synchronize()
 
     assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() != AscendDeviceType.A2,
+    reason="Exercises the A2 grouped path",
+)
+def test_apply_grammar_bitmask_grouped_replay():
+    vocab_size = 4 * BLOCK_SIZE + 3
+    num_reqs = 128
+    mask_stride = 4
+    mask_rows = num_reqs * mask_stride
+    req = torch.arange(num_reqs, dtype=torch.int32).repeat_interleave(mask_stride)
+    pos = torch.arange(mask_stride, dtype=torch.int32).repeat(num_reqs)
+    mapping = (req * mask_stride + pos).npu()
+
+    def inputs(reverse: bool):
+        counts = torch.where((torch.arange(num_reqs) % 2 == 0) ^ reverse, 1, 3)
+        cu = torch.cat((counts.new_zeros(1), counts.cumsum(0))).to(torch.int32)
+        active = pos < counts[req]
+        rows = cu[req[active]] + pos[active]
+        masks = torch.full((mask_rows, (vocab_size + 31) // 32 + 1), -1, dtype=torch.int32)
+        word = 255 if reverse else 0
+        masks[:, word] = 0x55555555
+        masks[:, -2] = -1 if reverse else 0
+        return cu, rows, masks, active
+
+    logits_cpu = torch.arange(num_reqs * 2 * (vocab_size + 5), dtype=torch.float32)
+    logits_cpu = (logits_cpu % 17).reshape(-1, vocab_size + 5).to(torch.bfloat16)
+    logits = logits_cpu.npu()
+    cu, rows, masks, active = inputs(False)
+    cu_npu, masks_npu = cu.npu(), masks.npu()
+
+    def apply():
+        apply_grammar_bitmask_npu(
+            logits,
+            logits.stride(0),
+            mapping,
+            cu_npu,
+            masks_npu,
+            masks_npu.stride(0),
+            vocab_size,
+            mask_stride,
+        )
+
+    def assert_result(rows, masks, active):
+        bit_flags = 1 << torch.arange(32, dtype=torch.int32)
+        blocked = ((masks[active, :, None] & bit_flags) == 0).flatten(1)[:, :vocab_size]
+        expected = logits_cpu.clone()
+        expected[rows, :vocab_size] = expected[rows, :vocab_size].masked_fill(blocked, -torch.inf)
+        assert torch.equal(logits.cpu(), expected)
+
+    apply()
+    assert_result(rows, masks, active)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        apply()
+
+    for reverse in (False, True):
+        cu, rows, masks, active = inputs(reverse)
+        logits.copy_(logits_cpu)
+        cu_npu.copy_(cu)
+        masks_npu.copy_(masks)
+        graph.replay()
+        assert_result(rows, masks, active)
