@@ -13,6 +13,7 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 """
 
 import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -20,6 +21,7 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -129,7 +131,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         dummy: bool = False,
         offload_pool: "EngramOffloadPool | None" = None,
         shared_pool_timeout: int | None = None,
+        deep_ep_offload: bool = False,
     ) -> None:
+        if deep_ep_offload and (
+            offload_pool is not None or local_vmm or remote_reader is not None or shared_pool_endpoint
+        ):
+            raise ValueError("DeepEP Engram offload cannot be combined with another host storage backend")
         if offload_pool is not None and (local_vmm or remote_reader is not None or shared_pool_endpoint):
             raise ValueError("MemFabric Engram cannot be combined with another host storage backend")
         if local_vmm and (remote_reader is not None or shared_pool_endpoint):
@@ -164,11 +171,31 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if not all(in_the_same_node_as(get_tp_group().cpu_group)):
             raise ValueError("Ascend Engram requires the TP ranks of one replica to stay on a single node")
         group = get_engram_dp_group()
-        if offload_pool is None and group is not None and not all(in_the_same_node_as(group.cpu_group)):
+        remote_row_fetch = (
+            offload_pool is None
+            and group is not None
+            and not cpu_offload
+            and not dp_shared_memory
+            and len(head_sizes) % (get_tensor_model_parallel_world_size() * group.world_size) != 0
+        )
+        if (
+            offload_pool is None
+            and group is not None
+            and not remote_row_fetch
+            and not all(in_the_same_node_as(group.cpu_group))
+        ):
             raise ValueError(
                 "Ascend Engram requires all DP replicas to share the same node and shared-memory namespace"
             )
-        if offload_pool is not None:
+        if deep_ep_offload:
+            if not (cpu_offload and dp_shared_memory and group is not None and group.world_size > 1):
+                raise ValueError("DeepEP Engram offload needs a node-local CPU sharing group")
+            if storage_dtype != torch.float8_e4m3fn or block_size != 32:
+                raise ValueError("DeepEP Engram offload requires native MXFP8 with group-32 scales")
+            # Each rank loads its own checkpoint rows. DeepEP, not rank zero,
+            # publishes the shared host table after all shards have loaded.
+            self.dp_size = group.world_size
+        elif offload_pool is not None:
             self.dp_size = 1
         elif dp_shared_memory:
             if group is None or group.world_size <= 1:
@@ -181,6 +208,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             self.dp_size = 1
         else:
             self.dp_size = max(get_engram_dp_size(), 1)
+        self._engram_dp_group = group
         self._codes_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmBuffer | None = None
         self._scales_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmScaleView | None = None
         # The upstream constructor queries CUDA properties; keep its parameter
@@ -193,18 +221,40 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self.block_size = block_size
         self.n_hash_cols = len(head_sizes)
         self.tp_size = get_tensor_model_parallel_world_size()
+        self._edp_group = group
+        # A large EP group can outnumber the hash heads.  In that topology
+        # head sharding would leave ranks idle, so the full flattened table is
+        # split by rows and DeepEP supplies remote rows at lookup time.
+        self.edp_row_sharded = deep_ep_offload or (
+            self.dp_size > 1
+            and self._edp_group is not None
+            and not cpu_offload
+            and not dp_shared_memory
+            and self.n_hash_cols % (self.tp_size * self.dp_size) != 0
+        )
+        if self.edp_row_sharded and self._edp_group.world_size != self.dp_size:
+            raise ValueError("EDP row sharding requires the Engram DP group size to match its configured size")
         num_shards, head_rank = self._get_shard_info()
-        if self.n_hash_cols % num_shards:
+        if self.edp_row_sharded:
+            alignment = math.lcm(256, self.dp_size)
+            padded_rows = math.ceil(sum(head_sizes) / alignment) * alignment
+            self.part_n_hash_cols = self.n_hash_cols
+            self.head_start = 0
+            self.vocab_start_idx = self._edp_group.rank_in_group * (padded_rows // self.dp_size)
+            self.vocab_end_idx = self.vocab_start_idx + padded_rows // self.dp_size
+            self.part_num_embeddings = padded_rows // self.dp_size
+        elif self.n_hash_cols % num_shards:
             raise ValueError(
                 f"Engram requires uniform head shards: {self.n_hash_cols} heads "
                 f"cannot be divided over {num_shards} TP x EDP shards. "
                 "Use a divisible topology or enable dp_shared_memory."
             )
-        self.part_n_hash_cols = self.n_hash_cols // num_shards
-        self.head_start = head_rank * self.part_n_hash_cols
-        self.vocab_start_idx = sum(head_sizes[: self.head_start])
-        self.vocab_end_idx = sum(head_sizes[: self.head_start + self.part_n_hash_cols])
-        self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+        else:
+            self.part_n_hash_cols = self.n_hash_cols // num_shards
+            self.head_start = head_rank * self.part_n_hash_cols
+            self.vocab_start_idx = sum(head_sizes[: self.head_start])
+            self.vocab_end_idx = sum(head_sizes[: self.head_start + self.part_n_hash_cols])
+            self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
         self.storage_start_idx, self.storage_end_idx = (
             offload_pool.owner_range(layer_hash_index)
             if offload_pool is not None
@@ -230,7 +280,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             if cpu_offload and remote_reader is None:
                 logger.info(
                     "Engram table offloaded to %s host memory: %d rows x %d, %.2f GiB per rank",
-                    "VMM-mapped" if self.local_vmm else "registered",
+                    "DeepEP staging" if deep_ep_offload else ("VMM-mapped" if self.local_vmm else "registered"),
                     self.part_num_embeddings,
                     self.dim,
                     (
@@ -250,6 +300,20 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
     def process_weights_after_loading(self) -> None:
         """Ascend storage setup is complete at load time and has no GPU peer table to finalize."""
+
+    def _release_edp_source_storage(self) -> None:
+        """Drop the checkpoint staging tensor after DeepEP owns the data."""
+        if not self.edp_row_sharded:
+            raise RuntimeError("only row-sharded Engram tables can release source storage")
+        close = getattr(self, "close_host_offload", None)
+        if close is not None and (self._codes_uva is not None or self._scales_uva is not None):
+            close()
+            return
+        self.weight = nn.Parameter(torch.empty(0, dtype=self.storage_dtype, device="meta"), requires_grad=False)
+        if self.weight_scale_inv is not None:
+            self.weight_scale_inv = nn.Parameter(
+                torch.empty(0, dtype=self.scale_dtype, device="meta"), requires_grad=False
+            )
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:
@@ -311,7 +375,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 raise
         dummy = getattr(self, "_dummy", False)
         scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
-        if not self.cpu_offload:
+        host_shard = self.cpu_offload and getattr(self, "edp_row_sharded", False)
+        if host_shard:
+            # Keep checkpoint shards pageable until EngramBuffer.write owns
+            # their contents. Never materialize a full code shard on the NPU.
+            device = torch.device("cpu")
+        if not self.cpu_offload or host_shard:
             # Use a byte view because NPU zero_ does not support FP8.
             codes_dtype = torch.uint8 if self.storage_dtype == torch.float8_e4m3fn else self.storage_dtype
             codes = torch.zeros(codes_shape, dtype=codes_dtype, device=device).view(self.storage_dtype)
@@ -538,14 +607,16 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         root = Path(model_path)
         scale_key = key.removesuffix(".weight") + ".scale"
         index = self._checkpoint_index(root, key)
-        with safe_open(root / index[key], framework="pt", device="cpu") as file:
+        with torch.device("cpu"), safe_open(root / index[key], framework="pt", device="cpu") as file:
             tensor = file.get_slice(key)
+            source_start = max(start, 0)
+            source_end = min(end, tensor.get_shape()[0])
             source_dtype = tensor.get_dtype()
             if self.weight.dtype == torch.bfloat16:
                 if tensor.get_dtype() != "BF16":
                     raise ValueError(f"{key}: expected BF16 source for BF16 storage")
-                for chunk_start in range(start, end, chunk_rows):
-                    stop = min(chunk_start + chunk_rows, end)
+                for chunk_start in range(source_start, source_end, chunk_rows):
+                    stop = min(chunk_start + chunk_rows, source_end)
                     offset = chunk_start - start
                     self.weight.data[offset : offset + stop - chunk_start].copy_(tensor[chunk_start:stop])
             elif self.weight.dtype == torch.float8_e4m3fn:
@@ -555,8 +626,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                     scale = sf.get_slice(scale_key)
                     if scale.get_dtype() != "F8_E8M0":
                         raise ValueError(f"{scale_key}: MXFP8 requires E8M0 scales")
-                    for chunk_start in range(start, end, chunk_rows):
-                        stop = min(chunk_start + chunk_rows, end)
+                    for chunk_start in range(source_start, source_end, chunk_rows):
+                        stop = min(chunk_start + chunk_rows, source_end)
                         offset = chunk_start - start
                         target_end = offset + stop - chunk_start
                         # Preserve the checkpoint bits; uint8 scales hold the
@@ -568,8 +639,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             elif source_dtype in ("I8", "INT8"):
                 with safe_open(root / index[scale_key], framework="pt", device="cpu") as sf:
                     scale = sf.get_slice(scale_key)
-                    for chunk_start in range(start, end, chunk_rows):
-                        stop = min(chunk_start + chunk_rows, end)
+                    for chunk_start in range(source_start, source_end, chunk_rows):
+                        stop = min(chunk_start + chunk_rows, source_end)
                         offset = chunk_start - start
                         self._store_rows(
                             self.weight, getattr(self, "_codes_uva", None), offset, tensor[chunk_start:stop]
@@ -583,8 +654,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 # bit-preserving load path above.
                 with safe_open(root / index[scale_key], framework="pt", device="cpu") as sf:
                     scale = sf.get_slice(scale_key)
-                    for chunk_start in range(start, end, chunk_rows):
-                        stop = min(chunk_start + chunk_rows, end)
+                    for chunk_start in range(source_start, source_end, chunk_rows):
+                        stop = min(chunk_start + chunk_rows, source_end)
                         offset = chunk_start - start
                         values = tensor[chunk_start:stop].float()
                         group_scales = scale[chunk_start:stop].float()
@@ -593,8 +664,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                         self._store_rows(self.weight, getattr(self, "_codes_uva", None), offset, codes)
                         self._store_rows(self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scales)
             else:
-                for chunk_start in range(start, end, chunk_rows):
-                    stop = min(chunk_start + chunk_rows, end)
+                for chunk_start in range(source_start, source_end, chunk_rows):
+                    stop = min(chunk_start + chunk_rows, source_end)
                     offset = chunk_start - start
                     codes, scales = quantize_engram_rows(tensor[chunk_start:stop].to(torch.float32))
                     self._store_rows(self.weight, getattr(self, "_codes_uva", None), offset, codes)
@@ -632,7 +703,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         return out[:, : self.n_hash_cols]
 
     @staticmethod
-    def wait_lookup(done, external: bool = False) -> None:
+    @eager_break_during_capture
+    def wait_lookup(done: torch.npu.Event, external: bool = False) -> None:
         """Make the current stream wait for an asynchronous table lookup."""
         stream = torch.npu.current_stream()
         if external:

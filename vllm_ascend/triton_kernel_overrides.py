@@ -96,6 +96,11 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _load_effective_token_ascend,
     _update_committed_marker_cache_kernel_ascend,
 )
+from vllm_ascend.ops.triton.spec_decode.suffix_corpus import launch_suffix_ingest
+from vllm_ascend.ops.triton.spec_decode.suffix_finalize import launch_suffix_finalize
+from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_local_scan
+from vllm_ascend.ops.triton.spec_decode.suffix_observe import launch_suffix_observe
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
@@ -114,6 +119,14 @@ from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
 # of vllm.logger.init_logger; configure_ascend_logging() (NPUPlatform
 # startup) attaches the console handler that makes these logs visible.
 logger = init_logger_ascend(__name__)
+
+# vLLM #66792 bypasses the inner Triton kernel on Ascend in verified main.
+# Keep the selected definition in the table inspected by E2E and the dispatcher.
+_TOP_K_TOP_P_TARGET = (
+    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
+    if vllm_version_is("0.35.0")
+    else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
+)
 
 TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # ---- vllm.v1.worker.gpu.sample.* host wrappers ------------------------
@@ -156,6 +169,14 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     "vllm.v1.worker.gpu.sample.thinking_budget._load_effective_token": (  # noqa: E501
         _load_effective_token_ascend
     ),
+    # In the tested Ascend configurations, upstream local_scan and ingest fail to
+    # compile. Upstream finalize fails at runtime with shared-corpus decoding enabled.
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": launch_suffix_local_scan,
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": launch_suffix_finalize,
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": launch_suffix_ingest,
+    # Upstream observe runs correctly on Ascend. In the benchmark, bucket reduction
+    # was faster than upstream atomic adds, including the cost of clearing request markers.
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_observe_kernel": launch_suffix_observe,
     # Class mount. KernelOverride is not a descriptor, so no implicit `cls`
     # is passed at call time; sampling_mask_from_logits_npu therefore keeps
     # a cls-free signature (the retired patch wrapped it in classmethod()).
@@ -184,12 +205,10 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # covers both retired assignments.
     "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": npu_rejection_sample,
     # ---- other upstream modules --------------------------------------------
-    # Defined in topk_topp_triton.py; topk_topp_sampler only from-imports
-    # it. The identity sweep covers every copy site. The impl mirrors
-    # upstream's signature: a non-default ``mask_value`` bypasses the
-    # fused NPU operator (its ABI has no fill value) and runs upstream's
-    # reference implementation with the ``-inf`` sentinel rewritten.
-    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton": apply_top_k_top_p,
+    # The impl accepts the RC kernel's optional fill value. A non-default
+    # fill value uses the reference filter because the fused NPU ABI has no
+    # fill-value argument.
+    _TOP_K_TOP_P_TARGET: apply_top_k_top_p,
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": apply_grammar_bitmask_npu,
     "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel": precopy_mamba_align_fused_kernel,
     # ---- vllm.third_party.flash_linear_attention.* ------------------------

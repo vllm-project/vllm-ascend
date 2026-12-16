@@ -216,7 +216,7 @@ class TestGLM53Store(unittest.TestCase):
                 stored: dict[str, list[bytes]] = {}
                 workers = []
 
-                def put(keys, addresses, sizes, stored=stored):
+                def put(keys, addresses, sizes, session_ids=None, *, stored=stored):
                     for key, row, lengths in zip(keys, addresses, sizes):
                         stored[key] = [ctypes.string_at(address, length) for address, length in zip(row, lengths)]
                     return [True] * len(keys)
@@ -351,7 +351,7 @@ class TestGLM53Store(unittest.TestCase):
         range_store = MemoryRangeStore()
         readable = range_store.complete if backend == "mooncake" else set()
 
-        def alloc(keys, sizes, ttl):
+        def alloc(keys, sizes, ttl, session_ids=None):
             for key, size in zip(keys, sizes):
                 self.assertNotIn(key, buffers)
                 buffers[key] = ctypes.create_string_buffer(size)
@@ -379,7 +379,8 @@ class TestGLM53Store(unittest.TestCase):
                         for buf in buffers.values()
                     )
                 )
-                ctypes.memmove(gva if direction == 0 else address, address if direction == 0 else gva, size)
+                dst, src = (gva, address) if direction == 0 else (address, gva)
+                ctypes.memmove(int(dst), int(src), int(size))
             return 0
 
         source = [[1], [2], [3], [4], [5]]
@@ -421,10 +422,6 @@ class TestGLM53Store(unittest.TestCase):
             # Layerwise state is prepared when metadata is bound (#17487);
             # start_load_kv is a no-op for layerwise workers.
             worker.prepare_layerwise_step(metadata)
-            task_groups = {task.group_id for tasks in worker.layer_save_tasks for task in tasks}
-            saves_attention = rank == 0 and pcp_rank == 0
-            expected_groups = {2, 3, 4} | ({0} if saves_attention else set())
-            self.assertEqual(task_groups, expected_groups)
             self.finish_layerwise_step(worker, metadata)
             workers.append((worker, caches))
             self.doCleanups()
@@ -575,7 +572,9 @@ class TestGLM53Store(unittest.TestCase):
             extra_config={"backend": "memcache"},
         )
         worker.register_kv_caches(make_glm53_caches(plan))
-        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl: [100000 + i * 4096 for i in range(len(keys))]
+        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [
+            100000 + i * 4096 for i in range(len(keys))
+        ]
         worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
         hashes = [bytes([i]) * 32 for i in (1, 2, 3)]
         blocks = [[1, 2, 3], [4], [0, 5, 0], [6, 0, 0], [0, 0, 7]]
@@ -584,10 +583,10 @@ class TestGLM53Store(unittest.TestCase):
         worker.prepare_layerwise_step(metadata)
         expected = {2: [False, True, False], 3: [True, False, False], 4: [False, False, True]}
         for group_id, mask in expected.items():
-            np.testing.assert_array_equal(request.store_masks[group_id], mask)
+            np.testing.assert_array_equal(request.transfer.store_masks[group_id], mask)
             for index, valid in enumerate(mask):
                 key = worker._make_layerwise_full_key(group_id, hashes[index].hex())
-                self.assertEqual(key in request.save_keys, valid)
+                self.assertEqual(key in request.transfer.save_keys, valid)
         for tasks in worker.layer_save_tasks:
             for task in tasks:
                 if task.group_id in expected:

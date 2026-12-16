@@ -23,15 +23,24 @@ def put_worker():
     )
 
 
+def test_offload_skips_groups_without_local_layers():
+    worker = NS(cacheable_group_ids=[0, 1], group_num_layers={0: 2, 1: 0})
+    assert list(block_key_offload._local_cache_groups(worker)) == [0]
+
+    worker.group_num_layers = {0: 2}
+    with pytest.raises(RuntimeError, match="missing group_num_layers"):
+        list(block_key_offload._local_cache_groups(worker))
+
+
 def test_private_put_conflict_leaves_key_unowned(put_worker):
     worker = put_worker
     key = "offload_v1:private"
-    request = NS(save_block_keys=[None])
+    request = NS(transfer=NS(save_block_keys=[None]))
     block_key_offload._open_puts(worker, [(request, key, 0, 128)])
 
     worker.m_store.batch_put_start.assert_called_once_with([key], [128])
     worker._filter_pool_existing_keys.assert_called_once_with([key])
-    assert request.save_block_keys == [None]
+    assert request.transfer.save_block_keys == [None]
     assert not worker._put_started_keys
     worker._queue_layerwise_revoke_keys.assert_not_called()
 
@@ -39,7 +48,9 @@ def test_private_put_conflict_leaves_key_unowned(put_worker):
 def test_put_rejection_revokes_only_owned_sessions(put_worker):
     worker = put_worker
     worker.m_store.batch_put_start.return_value = [0, -705, -1]
-    request = NS(req_id="r", layerwise_request_id="inc", target_token_len=128, save_block_keys=[None, None, None])
+    request = NS(
+        req_id="r", layerwise_request_id="inc", target_token_len=128, transfer=NS(save_block_keys=[None, None, None])
+    )
     with pytest.raises(RuntimeError):
         block_key_offload._open_puts(
             worker, [(request, "owned", 0, 128), (request, "competing", 1, 128), (request, "failed", 2, 128)]
@@ -56,6 +67,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         _block_key_snapshots={},
         _reused_layers_by_group={0: [0]},
         _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
         _make_layerwise_full_key=lambda group, key: key,
         _compute_reachable_load_masks=lambda request, aligned: None,
         _open_layerwise_get_sessions=Mock(),
@@ -66,6 +78,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         hash_block_size=128,
         group_uses_align_state=[False],
         group_block_len=[[128]],
+        group_num_layers={0: 1},
         kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=127))]),
     )
     request = NS(
@@ -79,11 +92,11 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         save_start_token=0,
         block_hashes=[b"a"],
         block_ids_by_group=[[1]],
-        store_masks=None,
+        transfer=NS(store_masks=None),
     )
     groups = block_key_offload.prepare_offload_sessions(worker, [request], "batch")
     worker.m_store.batch_put_start.assert_called_once_with(["61"], [128])
-    assert groups[0][0].save_block_keys == []
+    assert groups[0][0].transfer.save_block_keys == []
     assert worker._block_key_snapshots == {"r": {0: {}}}
 
     request.target_token_len = 256
