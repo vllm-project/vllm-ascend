@@ -1840,7 +1840,8 @@ def test_fused_mixed_layout_and_rebound_states_follow_current_partition():
         )
         for _ in range(2)
     )
-    source.compilation_config.static_forward_context["layer0"] = SimpleNamespace(use_contiguous_conv_indices=True)
+    for builder in (source, target):
+        builder.compilation_config.static_forward_context["layer0"] = SimpleNamespace(use_contiguous_conv_indices=True)
     accepted = torch.ones(4, dtype=torch.int32)
     # Each layout row holds the signed group position and the token offset within that group.
     for drafts, expected_layout, spec_rows, prefill_rows in [
@@ -1861,6 +1862,11 @@ def test_fused_mixed_layout_and_rebound_states_follow_current_partition():
         rebound = target.update_block_table(metadata, other_table, common.slot_mapping)
         torch.testing.assert_close(rebound.spec_state_indices_tensor, other_table[spec_rows])
         torch.testing.assert_close(rebound.prefill_state_indices, other_table[prefill_rows, 0])
+        spec_conv = rebound.spec_decode_metadata.spec_causal_conv1d.cache_indices
+        prefill_conv = rebound.non_spec_prefill_metadata.causal_conv1d.cache_indices
+        assert spec_conv.is_contiguous() and prefill_conv.is_contiguous()
+        torch.testing.assert_close(spec_conv, other_table[spec_rows, 0])
+        torch.testing.assert_close(prefill_conv, other_table[prefill_rows, 0])
 
 
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
