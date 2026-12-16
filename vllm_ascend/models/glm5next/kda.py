@@ -361,6 +361,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     _merged_conv_weight: torch.Tensor | None
     _verify_conv_weight: torch.Tensor | None = None
     _verify_norm_weight: torch.Tensor | None = None
+    _pd_verify_backend: str | None = None
 
     def get_state_dtype(
         self,
@@ -556,16 +557,27 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
         compilation_config = get_current_vllm_config().compilation_config
-        self._use_fla_verify = (
+        verify_backend = get_ascend_config().kda_verify_backend
+        common_pd_verify = (
             self.use_recoverssm
-            and get_ascend_config().kda_verify_backend == "fla"
             and is_950()
-            and self.local_num_heads == 96
+            and self.head_dim == 128
             and self.conv_size == 4
-            and num_spec == 5
             and self.pcp_size == 1
             and vllm_config.lora_config is None
         )
+        if (
+            common_pd_verify
+            and verify_backend == "flashinfer"
+            and self.local_num_heads in (12, 24, 48, 96)
+            and 0 <= num_spec <= 15
+        ):
+            self._pd_verify_backend = "flashinfer"
+        elif common_pd_verify and verify_backend == "fla" and self.local_num_heads == 96 and num_spec == 5:
+            self._pd_verify_backend = "fla"
+        else:
+            self._pd_verify_backend = None
+        self._use_fla_verify = self._pd_verify_backend is not None
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -603,8 +615,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         else:
             self._merged_conv_weight.copy_(merged)
 
-        if getattr(self, "_use_fla_verify", False):
-            from fla_npu.ops.ascendc import npu_glm_kda_pd_verify
+        backend = getattr(self, "_pd_verify_backend", None)
+        if backend is None and getattr(self, "_use_fla_verify", False):
+            backend = "fla"
+        if backend in ("fla", "flashinfer"):
+            if backend == "flashinfer":
+                from flashinfer.glm import glm_kda_pd_verify as verify_op
+            else:
+                from fla_npu.ops.ascendc import npu_glm_kda_pd_verify as verify_op
 
             required = (
                 "qkv",
@@ -625,9 +643,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 "decay_cache",
                 "normalized_key_cache",
             )
-            if tuple(inspect.signature(npu_glm_kda_pd_verify).parameters)[:17] != required:
-                raise RuntimeError("kda_verify_backend='fla' requires the ordinary 17-tensor PD Verify API")
-            self._fla_verify_op = npu_glm_kda_pd_verify
+            if tuple(inspect.signature(verify_op).parameters)[:17] != required:
+                raise RuntimeError(f"kda_verify_backend='{backend}' requires the ordinary 17-tensor PD Verify API")
+            self._fla_verify_op = verify_op
             self._verify_conv_weight = self._merged_conv_weight
             norm = self.o_norm.weight.float().contiguous()
             if self._verify_norm_weight is None:
@@ -650,6 +668,21 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             or records.normalized_key_cache is None
         ):
             return False
+        backend = getattr(self, "_pd_verify_backend", None)
+        if backend is None and getattr(self, "_use_fla_verify", False):
+            backend = "fla"
+        if backend not in ("fla", "flashinfer") or records.correction.ndim != 4:
+            return False
+        heads = self.local_num_heads
+        window = records.correction.shape[2]
+        if backend == "flashinfer":
+            if heads not in (12, 24, 48, 96) or not 1 <= window <= 16:
+                return False
+        elif heads != 96 or window != 6:
+            return False
+        proj_width = heads * 128
+        qkv_width = 3 * proj_width
+        hist_rows = window + 2
         conv, state = self.kv_cache
         if self._conv_state_dim_first:
             conv = conv.transpose(-1, -2)
@@ -666,31 +699,32 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if not 1 <= b <= 16:
             return False
         if (
-            qkv.shape != (c, 36864)
-            or g1.shape != (1, c, 96, 128)
-            or beta.shape != (1, c, 96)
-            or g2.shape != (c, 96, 128)
+            qkv.shape != (c, qkv_width)
+            or g1.shape != (1, c, heads, 128)
+            or beta.shape != (1, c, heads)
+            or g2.shape != (c, heads, 128)
             or metadata.num_actual_tokens > c
             or conv.ndim != 3
             or state.ndim != 4
-            or conv.shape[1:] != (8, 36864)
-            or state.shape[1:] != (96, 128, 128)
+            or conv.shape[1:] != (hist_rows, qkv_width)
+            or state.shape[1:] != (heads, 128, 128)
             or state.shape[0] != conv.shape[0]
             or pages.ndim != 2
             or pages.shape[0] < b
+            or pages.stride(0) < 1
             or accepted.numel() != b
             or records.correction.shape[0] < b
-            or records.correction.shape[1:] != (96, 6, 128)
+            or records.correction.shape[1:] != (heads, window, 128)
         ):
             return False
         rows = records.correction.shape[0]
         views = (
-            (conv, 1, torch.bfloat16, (conv.shape[0], 8, 36864)),
-            (state, 2, state.dtype, (conv.shape[0], 96, 128, 128)),
-            (records.correction, 2, torch.float32, (rows, 96, 6, 128)),
-            (records.key_gate, 2, torch.bfloat16, (rows, 96, 6, 256)),
-            (records.decay_cache, 2, torch.bfloat16, (rows, 96, 6, 128)),
-            (records.normalized_key_cache, 2, torch.bfloat16, (rows, 96, 6, 128)),
+            (conv, 1, torch.bfloat16, (conv.shape[0], hist_rows, qkv_width)),
+            (state, 2, state.dtype, (conv.shape[0], heads, 128, 128)),
+            (records.correction, 2, torch.float32, (rows, heads, window, 128)),
+            (records.key_gate, 2, torch.bfloat16, (rows, heads, window, 256)),
+            (records.decay_cache, 2, torch.bfloat16, (rows, heads, window, 128)),
+            (records.normalized_key_cache, 2, torch.bfloat16, (rows, heads, window, 128)),
         )
         for value, row_axis, dtype, shape in views:
             strides = value.stride()

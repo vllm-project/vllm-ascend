@@ -60,36 +60,40 @@ def pd_operator(
     return g2 + 2
 
 
-def make_layer(capacity=6, dtype=torch.float32, *, batch=2, heads=HEADS):
+def make_layer(capacity=6, dtype=torch.float32, *, batch=2, heads=HEADS, window=WINDOW, backend="fla"):
     channels = heads * DIM
     slots, rows = max(5, batch + 2), max(2, batch)
-    lengths = [1, 5] if batch == 2 else [6] * batch
+    if batch == 2 and window >= 5:
+        lengths = [1, 5]
+    else:
+        lengths = [window] * batch
     starts = [0]
     for length in lengths:
         starts.append(starts[-1] + length)
     pages = [3, 1] if batch == 2 else list(range(1, batch + 1))
-    accepted = [1, 2] if batch == 2 else [1] * batch
+    accepted = [1, min(2, window)] if batch == 2 else [1] * batch
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix, layer.tp_size = "kda", 1
     layer.local_num_heads, layer.head_dim = heads, DIM
     layer.local_projection_size = channels
     layer.is_pcp_decode_sharded = layer._conv_state_dim_first = False
-    layer._use_fla_verify, layer._merged_conv_weight = True, None
+    layer._pd_verify_backend = backend
+    layer._use_fla_verify, layer._merged_conv_weight = backend is not None, None
     layer.kda_lower_bound = -5.0
     layer.A_log, layer.dt_bias = torch.zeros(1, 1, heads, 1), torch.zeros(channels)
     layer.o_norm = Mock(side_effect=lambda core, gate: core)
     layer.o_norm.weight, layer.o_norm.eps = torch.ones(DIM), 1e-6
     layer.conv1d = SimpleNamespace(weight=torch.full((3 * channels, 1, 4), 1.003))
     layer.kv_cache = (
-        torch.empty(slots, WINDOW + 2, 3 * channels, dtype=torch.bfloat16),
+        torch.empty(slots, window + 2, 3 * channels, dtype=torch.bfloat16),
         torch.empty(slots, heads, DIM, DIM, dtype=dtype),
     )
     layer.recoverssm_records = SimpleNamespace(
-        correction=torch.empty(rows, heads, WINDOW, DIM),
-        key_gate=torch.empty(rows, heads, WINDOW, 2 * DIM, dtype=torch.bfloat16),
-        decay_cache=torch.empty(rows, heads, WINDOW, DIM, dtype=torch.bfloat16),
-        normalized_key_cache=torch.empty(rows, heads, WINDOW, DIM, dtype=torch.bfloat16),
+        correction=torch.empty(rows, heads, window, DIM),
+        key_gate=torch.empty(rows, heads, window, 2 * DIM, dtype=torch.bfloat16),
+        decay_cache=torch.empty(rows, heads, window, DIM, dtype=torch.bfloat16),
+        normalized_key_cache=torch.empty(rows, heads, window, DIM, dtype=torch.bfloat16),
     )
     projections = (
         torch.zeros(capacity, 3 * channels, dtype=torch.bfloat16),
@@ -283,16 +287,96 @@ def test_unsupported_view_falls_back(name, layout):
     assert not layer._can_pd_verify(*projections, meta)
 
 
-def install_operator(monkeypatch, function):
-    extension = ModuleType("fla_npu.ops.ascendc")
-    extension.npu_glm_kda_pd_verify = function
-    monkeypatch.setitem(sys.modules, extension.__name__, extension)
+def install_operator(monkeypatch, function, *, backend="fla"):
+    if backend == "flashinfer":
+        pkg = ModuleType("flashinfer")
+        glm_mod = ModuleType("flashinfer.glm")
+        glm_mod.glm_kda_pd_verify = function
+        pkg.glm = glm_mod
+        monkeypatch.setitem(sys.modules, "flashinfer", pkg)
+        monkeypatch.setitem(sys.modules, "flashinfer.glm", glm_mod)
+    else:
+        extension = ModuleType("fla_npu.ops.ascendc")
+        extension.npu_glm_kda_pd_verify = function
+        monkeypatch.setitem(sys.modules, extension.__name__, extension)
 
 
-def test_tap_rounding_and_norm_weight_refit_preserve_addresses(monkeypatch):
-    layer, _, _ = make_layer()
+@pytest.mark.parametrize(
+    "heads,window,batch,eligible",
+    [
+        (96, 6, 1, True),
+        (96, 6, 16, True),
+        (48, 1, 12, True),
+        (24, 8, 4, True),
+        (12, 9, 4, True),
+        (12, 16, 16, True),
+        (96, 16, 12, True),
+        (64, 6, 1, False),
+        (128, 6, 1, False),
+        (96, 17, 1, False),
+        (96, 6, 0, False),
+        (96, 6, 17, False),
+    ],
+)
+def test_flashinfer_tp_mtp_batch_range_matches_operator(heads, window, batch, eligible):
+    layer, meta, projections = make_layer(
+        max(1, batch * window), batch=batch, heads=heads, window=window, backend="flashinfer"
+    )
+    assert layer._can_pd_verify(*projections, meta) is eligible
+
+
+@pytest.mark.parametrize("heads,window", [(48, 1), (24, 8), (12, 16)])
+@pytest.mark.parametrize("layout", ["dense", "padded", "permuted"])
+def test_flashinfer_backend_loads_flashinfer_glm_and_dispatches(monkeypatch, heads, window, layout):
+    capacity = 2 * window
+    layer, meta, projections = make_layer(
+        capacity, dtype=torch.bfloat16, batch=2, heads=heads, window=window, backend="flashinfer"
+    )
+    if layout != "dense":
+        set_layout(layer, layout)
+    called = []
+
+    def verify(
+        qkv,
+        g1,
+        beta,
+        g2,
+        conv_taps,
+        conv_history,
+        a_log,
+        dt_bias,
+        norm_weight,
+        checkpoint,
+        query_start_loc,
+        state_indices,
+        conv_num_accepted,
+        correction,
+        key_gate,
+        decay_cache,
+        normalized_key_cache,
+        *,
+        lower_bound=-5.0,
+        norm_eps=1e-6,
+    ):
+        called.append((qkv.shape, checkpoint.shape, correction.shape, lower_bound, norm_eps))
+        return g2 + 2
+
+    install_operator(monkeypatch, verify, backend="flashinfer")
     layer._verify_norm_weight = None
-    install_operator(monkeypatch, pd_operator)
+    layer.process_weights_after_loading(torch.bfloat16)
+    assert layer._fla_verify_op is verify
+    context(monkeypatch, layer, meta, [])
+    hidden = torch.zeros(capacity, heads * DIM, dtype=torch.bfloat16)
+    result = layer._forward(hidden, None)
+    assert called == [((capacity, 3 * heads * DIM), (5, heads, DIM, DIM), (2, heads, window, DIM), -5.0, 1e-6)]
+    torch.testing.assert_close(result, torch.full_like(hidden, 6))
+
+
+@pytest.mark.parametrize("backend", ["fla", "flashinfer"])
+def test_tap_rounding_and_norm_weight_refit_preserve_addresses(monkeypatch, backend):
+    layer, _, _ = make_layer(backend=backend)
+    layer._verify_norm_weight = None
+    install_operator(monkeypatch, pd_operator, backend=backend)
     layer.process_weights_after_loading(torch.bfloat16)
     taps, norm = layer._verify_conv_weight, layer._verify_norm_weight
     assert taps is layer._merged_conv_weight
@@ -307,16 +391,17 @@ def test_tap_rounding_and_norm_weight_refit_preserve_addresses(monkeypatch):
     torch.testing.assert_close(norm, layer.o_norm.weight)
 
 
-def test_incompatible_operator_signature_is_rejected(monkeypatch):
-    install_operator(monkeypatch, lambda: None)
+@pytest.mark.parametrize("backend", ["fla", "flashinfer"])
+def test_incompatible_operator_signature_is_rejected(monkeypatch, backend):
+    install_operator(monkeypatch, lambda: None, backend=backend)
     with pytest.raises(RuntimeError, match="17-tensor PD Verify API"):
-        make_layer()[0].process_weights_after_loading(torch.bfloat16)
+        make_layer(backend=backend)[0].process_weights_after_loading(torch.bfloat16)
 
 
 def test_default_backend_does_not_import_fla(monkeypatch):
-    layer, _, _ = make_layer()
-    layer._use_fla_verify = False
+    layer, _, _ = make_layer(backend=None)
     layer._verify_conv_weight = layer._verify_norm_weight = None
     monkeypatch.setitem(sys.modules, "fla_npu.ops.ascendc", None)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm", None)
     layer.process_weights_after_loading(torch.bfloat16)
     assert layer._verify_conv_weight is None and layer._verify_norm_weight is None
