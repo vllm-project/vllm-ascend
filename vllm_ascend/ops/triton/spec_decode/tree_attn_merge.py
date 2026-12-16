@@ -38,13 +38,13 @@ def build_tree_attn_mask(
     t_max: int = T_MAX,
 ) -> torch.Tensor:
     """Build ``[T, t_max]`` bool mask where ``mask[bos + i, j]`` is True iff ``j`` is an ancestor of ``i``."""
-    anc, depth = ancestor_table(parent.cpu(), query_start_loc.cpu(), max_depth=D_MAX)
+    ancestors, depth = ancestor_table(parent.cpu(), query_start_loc.cpu(), max_depth=D_MAX)
     total = parent.numel()
     mask = torch.zeros((total, t_max), dtype=torch.bool)
     for t in range(total):
         d = int(depth[t])
         for k in range(d + 1):
-            mask[t, int(anc[t, k])] = True
+            mask[t, int(ancestors[t, k])] = True
     return mask
 
 
