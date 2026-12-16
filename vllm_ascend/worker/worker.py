@@ -1129,6 +1129,15 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+            if get_ascend_config().moe_gmm_finalize_allreduce.enabled:
+                from vllm_ascend.ops.fused_moe.moe_gmm_finalize_allreduce_adapter import (
+                    initialize_gmm_finalize_allreduce,
+                )
+
+                allocated_before = torch.npu.memory_allocated(self.device)
+                initialize_gmm_finalize_allreduce(self.model_runner.get_model())
+                # Reserve persistent plans before sizing the KV cache.
+                self.model_runner.model_memory_usage += torch.npu.memory_allocated(self.device) - allocated_before
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

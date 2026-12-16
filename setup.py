@@ -280,10 +280,14 @@ class cmake_build_ext(build_ext):
             raise RuntimeError(f"CMake configuration failed: {e}")
 
         install_path = os.path.join(ROOT_DIR, self.build_lib)
+        moe_install_path = os.path.join(install_path, "vllm_ascend")
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             install_path = os.path.join(ROOT_DIR, "vllm_ascend")
+            moe_install_path = install_path
         # add CMAKE_INSTALL_PATH
         cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
+        # The fused pair is imported from the package root in both build modes.
+        cmake_args += [f"-DMOE_GMM_FINALIZE_INSTALL_DIR={moe_install_path}"]
 
         cmake_args += [f"-DCMAKE_PREFIX_PATH={pybind11_cmake_path}"]
 
@@ -376,14 +380,39 @@ class cmake_build_ext(build_ext):
         # copy back to build folder for editable build
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             import shutil
+            from sysconfig import get_config_var
 
+            # Use the installed fused pair, with its final $ORIGIN RPATH. A
+            # recursive build-tree scan could otherwise pick a stale kernel.
+            with open(os.path.join(self.build_temp, "CMakeCache.txt"), encoding="utf-8") as cache:
+                fused_enabled = any(
+                    line.startswith("VLLM_ASCEND_BUILD_FUSED_MOE:BOOL=")
+                    and line.split("=", 1)[1].strip().upper() in ("1", "ON", "YES", "TRUE", "Y")
+                    for line in cache
+                )
+            module_name = "moe_gmm_finalize_allreduce_C"
+            kernel_name = "libmoe_gmm_finalize_allreduce_kernel.so"
+            sources = []
+            if fused_enabled:
+                package_dir = os.path.join(ROOT_DIR, "vllm_ascend")
+                binding = os.path.join(package_dir, module_name + (get_config_var("EXT_SUFFIX") or ".so"))
+                if not os.path.isfile(binding):
+                    binding = os.path.join(package_dir, module_name + ".so")
+                sources = [binding, os.path.join(package_dir, kernel_name)]
+                if any(not os.path.isfile(path) for path in sources):
+                    raise FileNotFoundError("The installed fused MoE binding/kernel pair is incomplete")
             for root, _, files in os.walk(self.build_temp):
-                for file in files:
-                    if file.endswith(".so"):
-                        src_path = os.path.join(root, file)
-                        dst_path = os.path.join(self.build_lib, "vllm_ascend", file)
-                        shutil.copy(src_path, dst_path)
-                        print(f"Copy: {src_path} -> {dst_path}")
+                sources.extend(
+                    os.path.join(root, name)
+                    for name in files
+                    if name.endswith(".so") and name != kernel_name and not name.startswith(module_name + ".")
+                )
+            for src_path in sources:
+                dst_path = os.path.join(self.build_lib, "vllm_ascend", os.path.basename(src_path))
+                if os.path.realpath(src_path) == os.path.realpath(dst_path):
+                    continue
+                shutil.copy(src_path, dst_path)
+                print(f"Copy: {src_path} -> {dst_path}")
 
         # copy back _cann_ops_custom directory
         src_cann_ops_custom = os.path.join(ROOT_DIR, "vllm_ascend", "_cann_ops_custom")
