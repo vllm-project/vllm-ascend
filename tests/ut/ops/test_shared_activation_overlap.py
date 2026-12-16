@@ -204,10 +204,11 @@ class TestSharedActivationOverlap(unittest.TestCase):
         quantized = ("shared_quantized", "shared_scale")
         shared_ops = SimpleNamespace(
             dequant_situ_quant=Mock(return_value=quantized),
-            npu_dequant_swiglu_quant=Mock(return_value=quantized),
             npu_swiglu_group_quant=Mock(return_value=(*quantized, None)),
         )
         self.namespace["torch"].ops = SimpleNamespace(_C_ascend=shared_ops)
+        shared_dequant_swiglu_quant = Mock(return_value=quantized)
+        self.namespace["shared_dequant_swiglu_quant"] = shared_dequant_swiglu_quant
         self.cann_situ_mx_quant = Mock(return_value=quantized)
         previous_cann_ops_nn = sys.modules.get("cann_ops_nn")
         sys.modules["cann_ops_nn"] = SimpleNamespace(  # type: ignore[assignment]
@@ -228,9 +229,13 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.namespace["SWIGLU_MX_QUANT_MODE"] = 2
         self.namespace["PreparedLinearInput"] = lambda data, scale, dtype: (data, scale, dtype)
         self.namespace["get_current_hardware_profile"] = lambda: SimpleNamespace(supports=lambda _: False)
-        self.namespace["HardwareCapability"] = SimpleNamespace(FUSED_SWIGLU_TUNING_ARGS=object())
+        self.namespace["HardwareCapability"] = SimpleNamespace(
+            FUSED_SWIGLU_TUNING_ARGS=object(),
+            DEQUANT_SWIGLU_GATE_UP_MODE=object(),
+        )
         for name, operation in vars(shared_ops).items():
             self.order.attach_mock(operation, name)
+        self.order.attach_mock(shared_dequant_swiglu_quant, "shared_dequant_swiglu_quant")
         self.order.attach_mock(self.cann_situ_mx_quant, "situ_mx_quant")
         self.order.attach_mock(self.namespace["torch_npu"].npu_quant_matmul, "quant_down")
         self.order.attach_mock(shared.part2, "down")
@@ -268,7 +273,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
                 with self.subTest(backend=backend, situ=situ):
                     shared.situ_activation = SimpleNamespace(beta=1.0, linear_beta=None) if situ else None
                     routed = self.run_routed(backend, quant_type=self.quant_type.W8A8)
-                    operation = "dequant_situ_quant" if situ else "npu_dequant_swiglu_quant"
+                    operation = "dequant_situ_quant" if situ else "shared_dequant_swiglu_quant"
                     submitted = self.assert_shared_schedule(
                         shared, routed, path, ["wait_event", operation, "wait_event", "quant_down", "output_gate"]
                     )

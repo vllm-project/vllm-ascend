@@ -7,6 +7,8 @@ import torch_npu  # noqa: F401 -- registers torch.npu used by the module under t
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
@@ -137,18 +139,24 @@ class TestW8A8FusedMoEMethod(unittest.TestCase):
             ),
             patch("torch_npu.npu_grouped_matmul", return_value=["int32_out"], create=True) as mock_gmm,
             patch(
-                "torch.ops._C_ascend.npu_dequant_swiglu_quant",
+                "torch_npu.npu_dequant_swiglu_quant",
                 return_value=("out", "scale"),
                 create=True,
             ) as mock_dequant,
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.get_current_hardware_profile",
+                return_value=get_hardware_profile(AscendDeviceType.A3),
+            ),
             patch("torch_npu.npu_dynamic_quant", return_value=("qx", "pscale"), create=True),
         ):
             out, scale = method.apply_gmm1_act_quant(mlp_compute_input)
         self.assertEqual((out, scale), ("out", "scale"))
         mock_gmm.assert_called_once()
         self.assertEqual(mock_gmm.call_args.kwargs["output_dtype"], torch.int32)
-        self.assertEqual(mock_dequant.call_args.kwargs["swiglu_mode"], 1)
+        self.assertEqual(mock_dequant.call_args.kwargs["swiglu_mode"], 2)
         self.assertEqual(mock_dequant.call_args.kwargs["clamp_limit"], 3.0)
+        self.assertEqual(mock_dequant.call_args.kwargs["glu_alpha"], 1.5)
+        self.assertEqual(mock_dequant.call_args.kwargs["glu_bias"], 0.25)
 
     def test_apply_gmm1_act_quant_soft_fallback_path(self):
         method = self._make_method()

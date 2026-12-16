@@ -1731,8 +1731,9 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
     monkeypatch.setattr(
         shared_experts_module.torch.ops,
         "_C_ascend",
-        SimpleNamespace(dequant_situ_quant=activation, npu_dequant_swiglu_quant=activation),
+        SimpleNamespace(dequant_situ_quant=activation),
     )
+    monkeypatch.setattr(shared_experts_module.torch_npu, "npu_dequant_swiglu_quant", activation, raising=False)
     path = shared_experts._select_mlp_path()
     assert path is SharedExpertMLPPath.A8_INT_FUSED
     submitted = SubmittedSharedExpertGateUp(

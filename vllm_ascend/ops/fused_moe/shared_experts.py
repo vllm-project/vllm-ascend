@@ -45,6 +45,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
 )
+from vllm_ascend.ops.fused_moe.dequant_swiglu_quant import shared_dequant_swiglu_quant
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
 from vllm_ascend.ops.triton.pad_rows import pad_rows
@@ -66,11 +67,8 @@ MXFP8_ACTIVATION_GROUP_SIZE = 32
 # SwiGLU halves the input width; MX scales are stored in pairs of groups.
 SWIGLU_MX_INPUT_ALIGNMENT = 4 * MXFP8_ACTIVATION_GROUP_SIZE
 SWIGLU_MX_QUANT_MODE = 2
-# CANN dequant_swiglu_quant DSK tiling (dequant_swiglu_quant_tiling.cpp)
-# requires inDimy % 64 == 0, and DynamicQuant WholeReduceMax
-# (dequant_swiglu_quant.h) reduces a fixed 64 values per row with repeat
-# stride UbFactorDimy / BLOCK_ELEM, so inDimy >= 128 (outDimy >= 64) is
-# required to keep each reduction within a single output row.
+# The fused DSK tiling requires a multiple of 64 and keeps each reduction
+# within one output row when each gate/up half has at least 64 channels.
 DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT = 64
 DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH = 128
 
@@ -1177,23 +1175,16 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
-            quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
-                x=submitted_gate_up.gate_up,
-                weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
-                activation_scale=pertoken_scale,
-                bias=None,
-                quant_scale=None,
-                quant_offset=None,
-                group_index=None,
-                activate_left=True,
-                quant_mode=1,
-                swiglu_mode=1,
-                clamp_limit=self.swiglu_limit,
-                **(
-                    {}
-                    if not get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)
-                    else {"glu_alpha": self.swiglu_alpha, "glu_bias": self.swiglu_beta}
-                ),
+            profile = get_current_hardware_profile()
+            tune_swiglu = profile.supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)
+            quantized_x, swiglu_out_scale = shared_dequant_swiglu_quant(
+                submitted_gate_up.gate_up,
+                self.layer.gate_up_proj.weight_scale_fp32,
+                pertoken_scale,
+                self.swiglu_limit,
+                use_gate_up_mode=profile.supports(HardwareCapability.DEQUANT_SWIGLU_GATE_UP_MODE),
+                glu_alpha=self.swiglu_alpha if tune_swiglu else 1.0,
+                glu_bias=self.swiglu_beta if tune_swiglu else 0.0,
             )
         self._wait_for_routed_stage(
             milestones,

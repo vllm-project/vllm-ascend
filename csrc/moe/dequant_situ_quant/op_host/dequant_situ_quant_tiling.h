@@ -26,8 +26,8 @@
 #include "register/tilingdata_base.h"
 #include "tiling/tiling_api.h"
 #include "../op_graph/dequant_situ_quant_proto.h"
-#include "../../dequant_swiglu_quant/tiling_base/tiling_base.h"
-#include "../../dequant_swiglu_quant/tiling_base/tiling_templates_registry.h"
+#include "../tiling_base/tiling_base.h"
+#include "../tiling_base/tiling_templates_registry.h"
 
 using namespace Ops::NN::Optiling;
 namespace optiling {
