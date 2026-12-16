@@ -2,6 +2,7 @@
 """Request dispatch for Qwen4Exp: Union GBSA prefill and standard GBSA decode."""
 
 from dataclasses import dataclass, replace
+from operator import sub
 
 import torch
 
@@ -142,11 +143,16 @@ def prepare_qsa_union_batches(
             selected = _union_metadata_tensor(request_indices, dtype=torch.int64, device=seq_lens.device)
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
+        num_rows = batch.query_end - batch.query_start
+        q_lengths = None
         host_lengths: list[int] = []
         if prefill_kv_lengths is not None:
-            for request, start, end in zip(request_indices, batch.query_starts, batch.query_starts[1:]):
+            # Derive query widths from the live rows even if host KV lengths later fail validation.
+            starts = batch.query_starts
+            q_lengths = [num_rows] if len(request_indices) == 1 else list(map(sub, starts[1:], starts))
+            for request, q_len in zip(request_indices, q_lengths):
                 entry = prefill_kv_lengths[request] if request < len(prefill_kv_lengths) else None
-                if entry is None or entry[0] != end - start:
+                if entry is None or entry[0] != q_len:
                     break
                 host_lengths.append(entry[1])
         use_host_lengths = len(host_lengths) == len(request_indices)
@@ -156,17 +162,17 @@ def prepare_qsa_union_batches(
             else selected_lengths.to(device="cpu", dtype=torch.int32)
         )
         if len(request_indices) == 1:
-            max_query_length = batch.query_end - batch.query_start
+            max_query_length = num_rows
             fixed_q_length = max_query_length
             fixed_kv_length = host_lengths[0] if use_host_lengths else int(seq_lens_cpu[0])
         else:
-            q_lengths = cu_q_cpu.diff().tolist()
+            if q_lengths is None:
+                q_lengths = cu_q_cpu.diff().tolist()
             kv_lengths = host_lengths if use_host_lengths else seq_lens_cpu.tolist()
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
         # Share the existing boundaries transfer. Keep both NPU views aligned.
-        num_rows = batch.query_end - batch.query_start
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
         staging = torch.empty(count_offset + num_rows, dtype=torch.int32, device="cpu")
