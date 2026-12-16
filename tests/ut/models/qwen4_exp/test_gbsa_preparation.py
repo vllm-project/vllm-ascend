@@ -42,6 +42,9 @@ class _Language:
     row = 0
     extra = SimpleNamespace(cann=SimpleNamespace(extension=SimpleNamespace(sort=_sort)))
 
+    def num_programs(self, axis):
+        return _value(self.grid[axis])
+
     def program_id(self, axis):
         return _value(self.row)
 
@@ -101,6 +104,7 @@ class _Kernel:
                     ).numpy()
                     argument = _Pointer(storage, argument.storage_offset())
                 pointers.append(argument)
+            self.language.grid = grid
             for row in range(grid[0]):
                 self.language.row = row
                 self.function(*pointers, **kwargs)
@@ -166,6 +170,23 @@ def make_inputs(groups, tail, pattern, dtype, rows=7):
         compact[row, groups : groups + tail.numel()] = tail
     table = torch.randint(0, 100, (4, 86), dtype=dtype, generator=generator)[:, ::2]
     return compact, positions, lengths, requests, table
+
+
+def test_changing_query_rows_keeps_scalar_launch_arguments(monkeypatch):
+    prepare = load_cpu_preparation()
+    launches = {}
+
+    def record(grid):
+        def launch(*args, **kwargs):
+            launches[grid] = ([arg for arg in args if not isinstance(arg, torch.Tensor)], kwargs)
+
+        return launch
+
+    grids = {(n,): record((n,)) for n in (1, 7)}
+    monkeypatch.setitem(prepare.__globals__, "_prepare_qsa_gbsa_rows_kernel", grids)
+    for rows in (7, 1):
+        prepare(*make_inputs(32, 2, "full", torch.int32, rows=rows), 2)
+    assert launches[(1,)] == launches[(7,)]
 
 
 # Original suite cross-multiplied groups (6) x tail (4) x pattern (4) x dtype
