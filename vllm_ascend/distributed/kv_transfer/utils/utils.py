@@ -242,7 +242,7 @@ def get_local_remote_block_port_mappings(
                 world_size = d_parallel_info.pcp_size * d_head_group_size * d_parallel_info.dcp_size
                 host = d_hosts[(len(d_hosts) * world_rank) // world_size]
                 port = d_port + world_rank
-                block_idx = (logic_block_idx - (pcp_rank * d_parallel_info.pcp_size + dcp_rank)) // (
+                block_idx = (logic_block_idx - (pcp_rank * d_parallel_info.dcp_size + dcp_rank)) // (
                     d_parallel_info.pcp_size * d_parallel_info.dcp_size
                 )
                 d_block_rank_mapping[logic_block_idx][d_head_group_rank] = {
