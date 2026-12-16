@@ -1056,7 +1056,7 @@ class NPUModelRunner(GPUModelRunner):
                 "Fine-grained projection / MLP TP require every step on a captured graph: this step dispatched "
                 "to eager, which desyncs the cross-DP HCCL collectives (mixed or oversized "
                 "batch, a request-arrival step misclassified as prefill, or a full prefill "
-                "scheduled locally â€” a request sent directly to the decode node)."
+                "scheduled locally — a request sent directly to the decode node)."
             )
 
     def supports_v2_triton_warmup(self) -> bool:
@@ -1386,7 +1386,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def sample(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
-        compute_logits the same row count â€” pad up to ``_lmhead_tp_max_num_logits()``
+        compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
             return super().sample(hidden_states, input_batch, grammar_output)
@@ -1461,7 +1461,7 @@ class NPUModelRunner(GPUModelRunner):
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
-        ``execute_model`` tail â€” joining after ``super()._dummy_run`` deadlocks."""
+        ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
