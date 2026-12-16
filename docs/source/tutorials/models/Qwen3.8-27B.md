@@ -995,5 +995,3 @@ Two constraints follow:
 | 161001 (SoC verification failed / operator package not installed) | Same as 107000 |
 
 **Future resolution**: this is a deployment-only requirement. The flashinfer package team is working on automatic vendor registration at import time, which would remove both environment variables. Once that lands, the INT8 KV cache will work with zero additional configuration — the same as the MXFP8 path on 950 series. Until then, the two variables and the discovery script above are the complete setup procedure.
-
-

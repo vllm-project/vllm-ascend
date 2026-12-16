@@ -607,4 +607,3 @@ guide_sections:
       Select the eight-NPU profile for 950PR (128 GB per NPU). Assign devices
       0 through 3 to four Prefill instances and device 4 to Decode. Use proxy
       port 8090 and the section 4.1 Docker mounts listed in the runbook.
-
