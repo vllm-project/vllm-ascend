@@ -73,6 +73,8 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         spec.supports_decode_metadata_update = False
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
+    else:
+        spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False)
     spec.attn_architecture = architecture
     spec.attn_backends = {"draft.layer": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend}
     if kind in ("dspark", "dflash"):
