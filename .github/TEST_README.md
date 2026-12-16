@@ -58,6 +58,25 @@ Run staging after checkout and use the same `if` condition as the action call.
 For a subdirectory checkout, set staging `working-directory` to that directory
 and pass `.` to the script; adjust the action's `source-root` accordingly.
 
+## Lint Images
+
+Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci`.
+
+- Main/development branches: `lint-main`.
+- Release branches: `lint-releases-v*`, selected from the PR target branch or
+  cache workflow branch.
+
+**Image Build Lint** publishes `lint-main` daily and when build inputs change
+on `main`. Creating a `releases/v*` branch publishes its own AMD64 lint image.
+Wait for the tag to sync to SWR before opening the first PR. To rebuild an
+image, run the workflow manually on the target branch. PRs that change build
+inputs only validate the build.
+
+Both image builders publish to `quay.io/atlas-ci/vllm-ascend-ci` using the
+repository variable `QUAY_ASCEND_CI_USERNAME` and secret `QUAY_ASCEND_CI_PASSWORD`.
+Other CI helper jobs use the [lightweight tools image](../docs/source/developer_guide/contribution/ci.md#lightweight-ci-images).
+
 ## Selective Testing System
 
 When a PR changes source files, the precision-testing pipeline
@@ -92,9 +111,9 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 |------|------|
 | `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
-| `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
-| `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
-| `.github/workflows/scripts/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
+| `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
+| `.github/workflows/configs/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
 `runner_mapping` maps test paths to default logical partitions such as
 `a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
@@ -187,7 +206,7 @@ The directory decides the default runner. The routing metadata needs no other ch
 
 ## Adding a Curated Suite
 
-Add a named list to `curated_tests` in `.github/workflows/scripts/test_config.yaml`:
+Add a named list to `curated_tests` in `.github/workflows/configs/test_config.yaml`:
 
 ```yaml
 curated_tests:

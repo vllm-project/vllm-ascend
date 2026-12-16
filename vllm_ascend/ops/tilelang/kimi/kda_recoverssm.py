@@ -48,7 +48,6 @@ class VerifyLayout:
 class VerifyCompileKey:
     """Only modes and strides that change the generated program belong here."""
 
-    batch: int
     packed: bool
     index_stride: int
     gate_stride: int
@@ -78,7 +77,6 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
         with torch.npu.device(layout.device):
             self._check_device()
             primitive = _make_kda_verify_kernel(
-                batch_size=key.batch,
                 window_size=layout.window,
                 num_heads=layout.heads,
                 state_row_stride=layout.state_row_stride,
@@ -194,11 +192,7 @@ class KDAParallelVerify:
         # Kimi conv1d produces packed QKV; staged state rows have one column.
         # The window-strided view also covers eager/spec metadata variants.
         self.kernel.register_warmup(
-            tuple(
-                VerifyCompileKey(batch, True, stride, self.heads * HEAD_DIM, bounded)
-                for batch in range(1, self.capacity + 1)
-                for stride in (1, self.window)
-            )
+            tuple(VerifyCompileKey(True, stride, self.heads * HEAD_DIM, bounded) for stride in (1, self.window))
         )
 
     def __call__(
@@ -232,7 +226,7 @@ class KDAParallelVerify:
             self.kernel = kernel = VerifyKernel(layout)
         batch, tokens = indices.shape[0], q.shape[1]
         packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
+        key = VerifyCompileKey(packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
         executor = kernel.executor(key)
         if executor is None:
             return None
@@ -750,7 +744,6 @@ def _source_function(name, code, parameters):
 
 
 def _make_kda_verify_kernel(
-    batch_size: int,
     window_size: int,
     num_heads: int,
     state_row_stride: int,
@@ -795,15 +788,19 @@ def _make_kda_verify_kernel(
             for i in T.Parallel(count):
                 dst_flat[i] = 1 / (1 + T.exp(-src_flat[i]))
 
-    # Compile-time pair ranges make the Cube and both AIV credit counts agree.
-    assert window_size in (4, 8) and (batch_size > 0) and (num_heads > 0) and (state_row_stride >= num_heads * HEAD_DIM)
+    assert window_size in (4, 8) and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
     state_total_rows = T.dynamic("state_total_rows")
+    batch_size = T.dynamic("batch_size")
     total_tasks = batch_size * num_heads
     pairs_total = (total_tasks + 1) // 2
-    actual_aic = min(num_cube_cores, pairs_total)
-    base_pairs = pairs_total // actual_aic
-    rem_pairs = pairs_total % actual_aic
-    even_tasks = total_tasks % 2 == 0
+    # Launch only nonempty cores because each core prefetches its first pair.
+    # With fewer pairs than cores the quotient is zero and each active core
+    # gets one remainder pair. Keep both divisions by the static core count.
+    actual_aic = num_cube_cores if num_heads >= 2 * num_cube_cores else T.min(num_cube_cores, pairs_total)
+    base_pairs = pairs_total // num_cube_cores
+    rem_pairs = pairs_total % num_cube_cores
+    # Odd head counts require a runtime tail guard for odd batches.
+    even_tasks = num_heads % 2 == 0
     scalar_pitch = (num_heads + BETA_ALIGNMENT - 1) // BETA_ALIGNMENT * BETA_ALIGNMENT
     qkv_heads = 3 * num_heads if packed_qkv else num_heads
     k_head_off = num_heads if packed_qkv else 0
@@ -940,12 +937,8 @@ def _make_kda_verify_kernel(
             key_bf = T.alloc_shared((window_size, HEAD_DIM), "bfloat16")
             s_args = T.alloc_shared((16,), "float32")
             s_meta = T.alloc_shared((16,), "int32")
-            my_pairs = base_pairs if rem_pairs == 0 else base_pairs + T.if_then_else(cube_id < rem_pairs, 1, 0)
-            pair_start = (
-                cube_id * base_pairs
-                if rem_pairs == 0
-                else cube_id * base_pairs + T.if_then_else(cube_id < rem_pairs, cube_id, rem_pairs)
-            )
+            my_pairs = base_pairs + T.if_then_else(cube_id < rem_pairs, 1, 0)
+            pair_start = cube_id * base_pairs + T.min(cube_id, rem_pairs)
             with T.Cube():
                 # FIX completion releases each accumulator before the next GEMM.
                 T.ascend_set_flag("FIX_M", 0)

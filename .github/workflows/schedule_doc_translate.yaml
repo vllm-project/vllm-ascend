@@ -42,6 +42,9 @@ concurrency:
   group: translation-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   translate:
     runs-on: linux-amd64-cpu-4-hk
