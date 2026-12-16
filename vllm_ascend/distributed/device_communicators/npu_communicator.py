@@ -174,7 +174,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm = None
         # Only the EP group's instance is ever looked up (via the upstream
         # get_ep_all2all_manager()); the rest stay dormant.
-        self.all2all_manager = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
+        self.all2all_manager: _NpuAll2AllManager | None = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
         # Select the configured backend; defaults are MXFP8 on A5, INT8 on A2.
         # Both wrappers use payload/shape gates and the existing process group.
         quantized_cfg = get_ascend_config().quantized_all_reduce_config
