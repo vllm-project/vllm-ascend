@@ -51,7 +51,7 @@ ARG RUN_MYPY=false
 RUN if [ "$RUN_MYPY" = "true" ]; then \
         cd /vllm-workspace/vllm-ascend && \
         python3 -m pip install --no-deps 'msgspec==0.22.0' && \
-        PYTHONPATH=/vllm-workspace/vllm \
+        PYTHONPATH="$(pwd):/vllm-workspace/vllm" \
         python3 .github/workflows/scripts/run_mypy_parallel.py; \
     fi
 
