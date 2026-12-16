@@ -146,17 +146,22 @@ def prepare_qsa_union_batches(
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
         seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
-        widths = cu_q_cpu.diff()
         if len(request_indices) == 1:
             max_query_length = batch.query_end - batch.query_start
             fixed_q_length = max_query_length
             fixed_kv_length = int(seq_lens_cpu[0])
+            if geometry is not None:
+                groups = (max_query_length + 7) // 8
+                max_kv_length = fixed_kv_length
         else:
-            q_lengths = widths.tolist()
+            q_lengths = cu_q_cpu.diff().tolist()
             kv_lengths = seq_lens_cpu.tolist()
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
+            if geometry is not None:
+                groups = sum((width + 7) // 8 for width in q_lengths)
+                max_kv_length = max(kv_lengths)
         # Share the existing boundaries transfer. Keep both NPU views aligned.
         num_rows = batch.query_end - batch.query_start
         boundary_words = cu_q_cpu.numel() * 2
@@ -165,14 +170,13 @@ def prepare_qsa_union_batches(
         words = cap_start
         if geometry is not None:
             qh, kh, dim, layout = geometry
-            groups = sum((width + 7) // 8 for width in widths.tolist())
-            capacity = min(8 * (candidate_slots + 1), max(1, (max(seq_lens_cpu.tolist()) + 3) // 4))
+            capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
             cap_start = ((words + 127) // 128) * 128
             words = cap_start + groups * kh
         staging = torch.empty(words, dtype=torch.int32, device="cpu")
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
-        staging[count_offset:].fill_(candidate_slots)
+        staging[count_offset:cap_start].fill_(candidate_slots)
         if geometry is not None:
             staging[cap_start:].fill_(capacity)
         packed = staging.to(device=seq_lens.device)
