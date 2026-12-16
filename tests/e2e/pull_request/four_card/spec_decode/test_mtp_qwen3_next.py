@@ -60,7 +60,6 @@ def _run_mtp_case(model_name, use_replayssm, example_prompts, max_tokens):
         distributed_executor_backend="mp",
         disable_log_stats=False,
         enable_prefix_caching=False,
-        mamba_cache_mode="none",
         mamba_ssm_cache_dtype="float32",
         use_replayssm=use_replayssm,
         speculative_config={

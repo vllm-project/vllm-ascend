@@ -34,9 +34,11 @@ name: Refresh CI Gate
 # workflows, by contrast, always execute in the base repository context
 # with a writable token. This job therefore ships the review payload as an
 # artifact and bot_ci_gate_refresh.yaml (workflow_run, trusted base
-# context) performs the actual re-run. The payload is data only: it is
-# re-validated by refresh_ci_gate.py against live API state at execution
-# time, so a stale or forged review cannot change the verdict.
+# context) performs the actual re-run. The payload is data only: the
+# consumer validates it as a file (schema checks, cross-checked against
+# the workflow_run event context) and never exports it into the
+# environment; the verdict is always re-derived from live API state, so a
+# stale review cannot change it.
 #
 # Why a separate workflow at all instead of a pull_request_review trigger
 # on pr_test.yaml: a review-triggered E2E run would skip every job whose
@@ -70,6 +72,9 @@ concurrency:
   # never cancels the pull_request CI run being judged.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   refresh-ci-gate:

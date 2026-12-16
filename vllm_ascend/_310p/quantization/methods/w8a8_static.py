@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 import torch_npu
+from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from vllm_ascend.utils import maybe_trans_nz
 
@@ -77,18 +78,13 @@ class AscendW8A8LinearMethod310(AscendW8A8Linear310pScheme):
         expanding_factor = layer.weight.data.shape[1]
 
         # ---- quant stage tensors ----
-        layer.aclnn_input_scale = torch.nn.Parameter(
-            layer.input_scale.data.repeat(expanding_factor),
-            requires_grad=False,
+        replace_parameter(layer, "aclnn_input_scale", layer.input_scale.data.repeat(expanding_factor))
+        replace_parameter(layer, "aclnn_input_scale_reciprocal", 1.0 / layer.aclnn_input_scale.data)
+        refill_derived(
+            layer,
+            "aclnn_input_offset",
+            layer.input_offset.data.repeat(expanding_factor).to(layer.aclnn_input_scale.dtype),
         )
-        layer.aclnn_input_scale_reciprocal = torch.nn.Parameter(
-            1.0 / layer.aclnn_input_scale.data,
-            requires_grad=False,
-        )
-        layer.aclnn_input_offset = torch.nn.Parameter(
-            layer.input_offset.data.repeat(expanding_factor),
-            requires_grad=False,
-        ).to(layer.aclnn_input_scale.dtype)
 
         # ---- matmul stage tensor ----
         layer.weight.data = maybe_trans_nz(layer.weight.data).transpose(0, 1)
