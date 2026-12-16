@@ -162,6 +162,63 @@ def test_float32_input_keeps_stock_pipeline():
     torch.testing.assert_close(out["pixel_values"], torch.full((16, PATCH_DIM), 128.4))
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_encoder_only_images_skip_dummy_tokenization(monkeypatch, count):
+    images = [_pil_image(56, 84, seed=i) for i in range(count)]
+    image_processor = _make_image_processor()
+    expected = image_processor(images=images, return_tensors="pt", **RAW_KWARGS)
+    proc = object.__new__(AscendQwen3_5VLProcessor)
+    # Calling the combined processor would fail: only its image component is needed.
+    proc.info = SimpleNamespace(
+        ctx=SimpleNamespace(
+            get_mm_config=lambda: SimpleNamespace(mm_encoder_only=True),
+            _postprocess_output=lambda data: data,
+        ),
+        get_hf_processor=lambda **kwargs: SimpleNamespace(image_processor=image_processor),
+        _merge_and_resolve_mm_processor_kwargs=lambda kwargs: {
+            "images_kwargs": RAW_KWARGS,
+            "text_kwargs": {"truncation": False},
+        },
+    )
+    data = {"images": images, "text": "<|image_pad|>" * count}
+    monkeypatch.setattr(proc, "_get_hf_mm_inputs", lambda items, kwargs: (data, kwargs, {}))
+    result = proc._apply_hf_processor_main({"image": images}, {})
+    assert set(result) == set(expected)
+    for key in ("pixel_values", "image_grid_thw", "image_hw"):
+        torch.testing.assert_close(result[key], expected[key], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "encoder_only,items,data,options",
+    [
+        (False, {"image": [1]}, {}, RAW_KWARGS),
+        (True, {}, {}, RAW_KWARGS),
+        (True, {"image": [1], "video": [2]}, {}, RAW_KWARGS),
+        (True, {"image": [1]}, {}, RAW_KWARGS),
+        (True, {"image": [1]}, {"images": [1]}, {}),
+        (True, {"image": [1]}, {"images": [1]}, {**RAW_KWARGS, "min_pixels": 3136}),
+    ],
+)
+def test_encoder_image_fast_path_fallback(monkeypatch, encoder_only, items, data, options):
+    proc = object.__new__(AscendQwen3_5VLProcessor)
+    proc.info = SimpleNamespace(
+        ctx=SimpleNamespace(get_mm_config=lambda: SimpleNamespace(mm_encoder_only=encoder_only)),
+        _merge_and_resolve_mm_processor_kwargs=lambda kwargs: {
+            "images_kwargs": options,
+            "text_kwargs": {"truncation": False},
+        },
+    )
+    monkeypatch.setattr(proc, "_get_hf_mm_inputs", lambda items, kwargs: (data, kwargs, {}))
+    sentinel = object()
+
+    def original(self, mm_items, hf_kwargs):
+        assert mm_items is items and hf_kwargs == {}
+        return sentinel
+
+    monkeypatch.setattr(Qwen3VLMultiModalProcessor, "_apply_hf_processor_main", original)
+    assert proc._apply_hf_processor_main(items, {}) is sentinel
+
+
 # ---------------------------------------------------------------------------
 # Field config gating
 # ---------------------------------------------------------------------------

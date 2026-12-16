@@ -208,6 +208,34 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        # The renderer already tokenized the prompt. For image-only EPD,
+        # vLLM builds the placeholders from image_grid_thw, so tokenizing
+        # the HF dummy prompt would produce unused input_ids.
+        ctx = self.info.ctx
+        if not ctx.get_mm_config().mm_encoder_only or mm_items.keys() != {"image"}:
+            return super()._apply_hf_processor_main(mm_items, hf_kwargs)
+
+        data, kwargs, passthrough = self._get_hf_mm_inputs(mm_items, hf_kwargs)
+        merged = self.info._merge_and_resolve_mm_processor_kwargs(kwargs)
+        image_kwargs = merged.get("images_kwargs", {})
+        # Keep the parent processor's size resolution, custom options and
+        # embedding handling outside the default raw-pixel path.
+        if (
+            "images" not in data
+            or data.keys() - {"images", "text"}
+            or passthrough
+            or merged.keys() - {"images_kwargs", "text_kwargs", "videos_kwargs"}
+            or merged.get("text_kwargs", {}) != {"truncation": False}
+            or image_kwargs != {"do_normalize": False, "do_rescale": False}
+        ):
+            return super()._apply_hf_processor_main(mm_items, hf_kwargs)
+
+        processor = self.info.get_hf_processor(**merged)
+        output = processor.image_processor(images=data["images"], return_tensors="pt", **image_kwargs)
+        processed = BatchFeature(ctx._postprocess_output(output.data))
+        return self._finalize_hf_mm_data(data, kwargs, passthrough, processed)
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
         if "image_hw" not in hf_inputs:
