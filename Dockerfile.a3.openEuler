@@ -58,7 +58,7 @@ ARG VLLM_TAG=v0.23.0
 ARG VLLM_COMMIT=""
 ARG PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cpu/
 # 与上游 main 对齐：Ascend 源同时使用 pypi 与 nightly 两个索引
-ARG ASCEND_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/nightly"
+ARG ASCEND_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
 ARG SOC_VERSION=ascend910_9382
 ARG FLA_VERSION="26.11.0.dev20261210"
 ARG FLASHINFER_ASCEND_VERSION="0.1.0.dev0"
