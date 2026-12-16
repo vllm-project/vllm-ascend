@@ -191,7 +191,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.supports_draft_decode_metadata_update = vllm_config.parallel_config.decode_context_parallel_size == 1
+        self.supports_draft_decode_metadata_update = True
         if is_pcp_enabled(vllm_config):
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
