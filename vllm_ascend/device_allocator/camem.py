@@ -153,7 +153,8 @@ class CaMemAllocator(CuMemAllocator):
         super().__init__()
         self.current_tag: str = CaMemAllocator.default_tag
         self._pool_base_tag: str = self.current_tag
-        self._active_pool_contexts: list[tuple[object, str]] = []
+        self._active_pool_contexts: list[tuple[object, str, int]] = []
+        self._active_pools: set[int] = set()
         self._empty_cache_originals: dict[tuple[int, str], tuple[object, str, object]] = {}
 
     @staticmethod
@@ -318,58 +319,81 @@ class CaMemAllocator(CuMemAllocator):
         old_tag, token = self._enter_pool_context(tag)
         try:
             if tag != old_tag:
-                # Older pools of this tag are never reused, so trim them.
+                # Older pools of this tag are never reused, but a pool that is
+                # still open by an outer context must not be trimmed.
+                with _POOL_CONTEXT_LOCK:
+                    active_pools = set(self._active_pools)
                 for pool, _ in self.allocator_and_pools.get(tag, []):
-                    self._trim(pool)
+                    if id(pool) not in active_pools:
+                        self._trim(pool)
             with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
-                # Keep the pool alive for tensors whose lifetimes outlast this
-                # context; see https://github.com/pytorch/pytorch/issues/146431 .
-                self.allocator_and_pools.setdefault(tag, []).append(data)
-                yield
-                # Pluggable allocators do not release free blocks on
-                # empty_cache(); trim the pool explicitly.
-                self._trim(data[0])
+                with _POOL_CONTEXT_LOCK:
+                    self._active_pools.add(id(data[0]))
+                try:
+                    # Keep the pool alive for tensors whose lifetimes outlast this
+                    # context; see https://github.com/pytorch/pytorch/issues/146431 .
+                    self.allocator_and_pools.setdefault(tag, []).append(data)
+                    yield
+                    # Pluggable allocators do not release free blocks on
+                    # empty_cache(); trim the pool explicitly.
+                    self._trim(data[0])
+                finally:
+                    with _POOL_CONTEXT_LOCK:
+                        self._active_pools.discard(id(data[0]))
         finally:
             self._exit_pool_context(token)
 
     def _enter_pool_context(self, tag: str) -> tuple[str, object]:
-        """Open a pool context and return (previous tag, token).
+        """Enter a pool context and return (previous tag, token).
 
-        Pool contexts must not overlap. There is one ``current_tag`` and one set
-        of empty_cache hooks for the whole process, and the allocation callback
-        reads the shared tag, so a second concurrent pool would label another
-        context's allocations incorrectly. Serial load -> sleep -> wake is the
-        supported pattern.
+        Pool contexts may nest on the same thread (vLLM enters ``runtime`` and
+        then ``kv_cache`` during KV-cache init) and must exit in reverse order.
+        Cross-thread overlap is rejected: the allocation callback reads one
+        process-wide ``current_tag``, so a second thread entering a pool would
+        relabel the first thread's allocations.
         """
+        thread_id = threading.get_ident()
         with _POOL_CONTEXT_LOCK:
-            if self._active_pool_contexts:
-                open_tag = self._active_pool_contexts[-1][1]
+            active = self._active_pool_contexts
+            if active and active[0][2] != thread_id:
                 raise RuntimeError(
-                    "CaMemAllocator.use_memory_pool() cannot overlap another pool context "
-                    f"(open tag: {open_tag!r}, requested tag: {tag!r})."
+                    "CaMemAllocator.use_memory_pool() cannot be entered from another thread while a "
+                    f"pool context is active (owner thread: {active[0][2]}, current thread: {thread_id})."
                 )
             previous_tag = self.current_tag
-            self._pool_base_tag = previous_tag
-            self._empty_cache_originals = {
-                (id(module), name): (module, name, getattr(module, name))
-                for module, name in self._empty_cache_targets()
-            }
-            for module, name in self._empty_cache_targets():
-                setattr(module, name, _noop_empty_cache)
+            if not active:
+                self._pool_base_tag = previous_tag
+                self._empty_cache_originals = {
+                    (id(module), name): (module, name, getattr(module, name))
+                    for module, name in self._empty_cache_targets()
+                }
+                for module, name in self._empty_cache_targets():
+                    setattr(module, name, _noop_empty_cache)
             token = object()
-            self._active_pool_contexts.append((token, tag))
+            active.append((token, tag, thread_id))
             self.current_tag = tag
             return previous_tag, token
 
     def _exit_pool_context(self, token: object) -> None:
         with _POOL_CONTEXT_LOCK:
-            if not self._active_pool_contexts or self._active_pool_contexts[-1][0] is not token:
+            active = self._active_pool_contexts
+            for index, (entry_token, _tag, _thread) in enumerate(active):
+                if entry_token is token:
+                    active.pop(index)
+                    break
+            else:
                 return
-            self._active_pool_contexts.pop()
-            self.current_tag = self._pool_base_tag
-            for module, name, original in self._empty_cache_originals.values():
-                setattr(module, name, original)
-            self._empty_cache_originals = {}
+            if active:
+                self.current_tag = active[-1][1]
+            else:
+                self.current_tag = self._pool_base_tag
+                for module, name, original in self._empty_cache_originals.values():
+                    setattr(module, name, original)
+                self._empty_cache_originals = {}
+            if index != len(active):
+                raise RuntimeError(
+                    "CaMemAllocator.use_memory_pool() contexts must exit in reverse order of entry."
+                )
 
     @staticmethod
     def _empty_cache_targets():
