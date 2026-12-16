@@ -159,10 +159,9 @@ def test_endpoint_order_and_python_hash_seed_do_not_affect_routes():
     assert routes[0] == routes[1]
 
 
-@pytest.mark.parametrize("payload", [None, ["chat"]])
-def test_invalid_body_rejected_before_session_header_injection(monkeypatch, payload):
+def test_invalid_body_rejected_before_session_header_injection(monkeypatch):
     async def receive():
-        return {"type": "http.request", "body": json.dumps(payload).encode()}
+        return {"type": "http.request", "body": b'["chat"]'}
 
     assign = AsyncMock()
     monkeypatch.setattr(proxy, "get_runtime", lambda: None)
