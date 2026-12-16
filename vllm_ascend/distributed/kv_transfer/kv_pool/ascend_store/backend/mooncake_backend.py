@@ -451,8 +451,12 @@ class MooncakeBackend(Backend):
         if staging is None:
             self._close_store()
             return
-        staging.shutdown()
-        self._host_staging = None
+        try:
+            staging.shutdown()
+        finally:
+            # If Store close failed, retain the mappings for a retry.
+            if self.store is None:
+                self._host_staging = None
 
     def _close_store(self) -> None:
         """Release the store's engine reference after its transfer threads exit."""
@@ -666,7 +670,6 @@ class MooncakeBackend(Backend):
             raise ValueError("Mooncake Host staging requires a DDR Store without SSD offload or prefetch")
         if self._host_staging is not None:
             raise RuntimeError("Mooncake mixed bulk buffers are already registered")
-        self.ensure_initialized()
         assert self.store is not None
         staging = MooncakeHostStaging(self.store, self._close_store)
         self._host_staging = staging
@@ -674,12 +677,9 @@ class MooncakeBackend(Backend):
             staging.register(buffers)
         except Exception:
             try:
-                staging.shutdown()
+                self.close()
             except Exception:
                 logger.exception("Mooncake mixed bulk registration rollback raised")
-            finally:
-                if self.store is None:
-                    self._host_staging = None
             raise
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
@@ -860,8 +860,6 @@ class MooncakeBackend(Backend):
         if staging is not None:
             if not staging.ready:
                 return False
-            if memory_location is None:
-                raise ValueError("Mooncake mixed bulk PUT requires an explicit memory location")
             return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
         if memory_location is MemoryLocation.HOST:
             raise RuntimeError("Mooncake Host buffers have not been registered")
@@ -910,8 +908,6 @@ class MooncakeBackend(Backend):
         if staging is not None:
             if not staging.ready:
                 return None
-            if memory_location is None:
-                raise ValueError("Mooncake mixed bulk GET requires an explicit memory location")
             return staging.get(keys, addrs, sizes, memory_location=memory_location)
         if memory_location is MemoryLocation.HOST:
             raise RuntimeError("Mooncake Host buffers have not been registered")

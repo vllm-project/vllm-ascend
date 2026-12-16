@@ -48,6 +48,8 @@ def test_backend_recovery_releases_non_staged_store():
 def test_backend_releases_staging_once(method):
     staging = Mock()
     backend = make_backend(Mock(), staging)
+    backend.store.close.return_value = 0
+    staging.shutdown.side_effect = backend._close_store
     getattr(backend, method)()
     staging.shutdown.assert_called_once_with()
     assert backend._host_staging is None
@@ -317,7 +319,13 @@ def test_backend_routes_buffers(routing_backend, memory_location):
 @pytest.mark.parametrize(
     ("routing_backend", "memory_location", "error", "message"),
     [
-        pytest.param(True, None, ValueError, "requires an explicit memory location", id="mixed-unspecified"),
+        pytest.param(
+            True,
+            None,
+            ValueError,
+            r"Unsupported Mooncake (PUT|GET) memory location: None",
+            id="mixed-unspecified",
+        ),
         pytest.param(False, MemoryLocation.HOST, RuntimeError, "Host buffers have not been registered", id="no-host"),
     ],
     indirect=["routing_backend"],
@@ -329,6 +337,24 @@ def test_backend_rejects_inconsistent_memory_location(routing_backend, memory_lo
             operation(["key"], [[ctypes.addressof(device)]], [[8]], memory_location=memory_location)
     backend.store.batch_put_from_multi_buffers.assert_not_called()
     backend.store.batch_get_into_multi_buffers.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["close", "release_for_recovery"])
+@pytest.mark.parametrize("close_status", [0, -1])
+def test_shutdown_error_keeps_staging_only_if_store_is_live(method, close_status):
+    sdk, staging = Mock(), Mock()
+    backend = make_backend(sdk, staging)
+    sdk.close.return_value = close_status
+
+    def shutdown():
+        backend._close_store()
+        raise RuntimeError("unregister failed")
+
+    staging.shutdown.side_effect = shutdown
+    with pytest.raises(RuntimeError, match="close failed" if close_status else "unregister failed"):
+        getattr(backend, method)()
+    assert backend._host_staging is (staging if close_status else None)
+    assert backend.store is (sdk if close_status else None)
 
 
 def test_host_get_completes_while_host_put_waits_in_sdk(registered):

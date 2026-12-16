@@ -774,11 +774,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 raise ValueError("Boundary state has no transferable buffers")
             boundary_values[key] = (group, addrs, sizes)
         keys = list(boundary_values)
-        missing_indices = self._get_missing_indices(keys)
-        if not missing_indices:
-            return True
         batches: dict[MemoryLocation | None, list[str]] = {}
-        for index in missing_indices:
+        for index in self._get_missing_indices(keys):
             key = keys[index]
             group = boundary_values[key][0]
             location = None

@@ -84,7 +84,7 @@ class MooncakeHostStaging:
         sizes: list[list[int]],
         config: Any,
         *,
-        memory_location: MemoryLocation,
+        memory_location: MemoryLocation | None,
     ) -> list[bool]:
         if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("Mooncake bulk PUT requires one buffer list per key")
@@ -110,7 +110,12 @@ class MooncakeHostStaging:
         return [rc == 0 for rc in codes]
 
     def get(
-        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], *, memory_location: MemoryLocation
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None,
     ) -> list[int]:
         if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("Mooncake bulk GET requires one buffer list per key")
