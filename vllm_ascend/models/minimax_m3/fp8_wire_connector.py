@@ -29,6 +29,11 @@ class MooncakeConnectorV2(MooncakePullConnector):
             self.cache = create_cache(self.connector_scheduler)
         self.writer = None
 
+    def reset_cache(self) -> bool:
+        if self.connector_scheduler is not None:
+            self.cache.reset()
+        return True
+
     def register_kv_caches(self, kv_caches):
         # Keep device code out of the scheduler process. MultiConnector passes
         # the same dictionary to every child, including the native FP8 store.

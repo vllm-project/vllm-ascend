@@ -188,6 +188,7 @@ class _WirePage:
 @dataclass
 class _RequestLease:
     request: "Request"
+    generation: int
     blocks: list[int] = field(default_factory=list)
     pages: list[_WirePage] = field(default_factory=list)
     staged_tokens: int = 0
@@ -208,6 +209,15 @@ class WireCache:
         self.entries: dict[tuple, _WirePage] = {}
         self.live: dict[str, _RequestLease] = {}
         self.completed = 0
+        self.generation = 0
+
+    def reset(self) -> None:
+        # Block IDs and hashes can repeat after a weight update. Old leases
+        # keep their slots until ACK, including pages shared by several pulls.
+        self.generation += 1
+        for key in self.evictable:
+            self.free.append(self.entries.pop(key).slot)
+        self.evictable.clear()
 
     def can_admit(self, tokens: int, request_id: str | None = None) -> bool:
         if request_id in self.live:
@@ -223,7 +233,7 @@ class WireCache:
         if num_external_tokens:
             raise ValueError("MiniMax FP8 wire cannot load a remote prefix through Mooncake V2")
         self.release(request.request_id)
-        self.live[request.request_id] = _RequestLease(request)
+        self.live[request.request_id] = _RequestLease(request, self.generation)
 
     def release(self, request_id: str) -> None:
         lease = self.live.pop(request_id, None)
@@ -233,7 +243,7 @@ class WireCache:
             page.users -= 1
             if page.users:
                 continue
-            if page.valid_tokens == PAGE_SIZE and page.key[0] == "full":
+            if lease.generation == self.generation and page.valid_tokens == PAGE_SIZE and page.key[0] == "full":
                 self.evictable[page.key] = None
             else:
                 self.free.append(self.entries.pop(page.key).slot)
@@ -266,7 +276,10 @@ class WireCache:
             valid = min(PAGE_SIZE, end - index * PAGE_SIZE)
             if index == len(lease.pages):
                 # Both the content hash and the physical block must match after pool restores.
-                key = ("full", source, hashes[index]) if index < len(hashes) else ("private", request_id, index, source)
+                if index < len(hashes):
+                    key = ("full", lease.generation, source, hashes[index])
+                else:
+                    key = ("private", request_id, index, source)
                 lease.pages.append(self._acquire(key))
             page = lease.pages[index]
             if valid > page.valid_tokens:

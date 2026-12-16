@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import weakref
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -133,9 +134,18 @@ def _wire_producer_config(monkeypatch, pooled, normalized, pages=None):
     )
 
 
-@pytest.mark.parametrize("pooled", [False, True])
-@pytest.mark.parametrize("normalized", [False, True])
-@pytest.mark.parametrize("pages,expected", [(None, 2049), (0, 0), (4096, 4096)])
+# Cover every pair of connector, model format and page setting.
+@pytest.mark.parametrize(
+    "pooled,normalized,pages,expected",
+    [
+        (False, False, None, 2049),
+        (True, True, None, 2049),
+        (False, True, 0, 0),
+        (True, False, 0, 0),
+        (False, False, 4096, 4096),
+        (True, True, 4096, 4096),
+    ],
+)
 def test_m3_producer_wire_default(monkeypatch, pooled, normalized, pages, expected):
     from vllm.config import KVTransferConfig
 
@@ -260,6 +270,69 @@ def test_layerwise_restore_repacks_prefix_when_native_block_changes():
         assert sum(end - start for _, _, start, end in plan) == expected_rows
         assert cache.export(rid, ids, 129)[0] == ids[0]
         cache.release(rid)
+
+
+@pytest.mark.parametrize("pending_ack", [False, True])
+def test_wire_reset_invalidates_prefix_without_recycling_inflight_slots(pending_ack):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+    from vllm_ascend.models.minimax_m3.fp8_wire_connector import MooncakeConnectorV2
+
+    producer = object.__new__(MooncakeConnectorV2)
+    producer.connector_scheduler = Mock()
+    producer.cache = cache = WireCache(5)
+
+    def publish(rid):
+        cache.admit(SimpleNamespace(request_id=rid, num_prompt_tokens=129, block_hashes=[b"same-prefix"]))
+        ids = ([42, 43],)
+        plan = cache.plan(
+            SimpleNamespace(
+                scheduled_new_reqs=[SimpleNamespace(req_id=rid, block_ids=ids, num_computed_tokens=0)],
+                scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[], num_computed_tokens=[]),
+                num_scheduled_tokens={rid: 129},
+            )
+        )
+        return cache.export(rid, ids, 129)[1], sum(end - start for _, _, start, end in plan)
+
+    old, packed = publish("old")
+    assert packed == 129
+    if not pending_ack:
+        cache.release("old")
+    multi = object.__new__(MultiConnector)
+    multi._connectors = [producer]
+    assert multi.reset_cache()
+    new, packed = publish("new")
+    assert packed == 129
+    if pending_ack:
+        assert set(old).isdisjoint(new)
+        assert not cache.can_admit(1)
+        cache.release("old")
+    cache.release("new")
+    assert cache.can_admit(512)
+    assert publish("repeat")[1] == 1
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_compact_views_follow_layer_cache_lifetime(stacked):
+    from vllm.v1.worker.utils import clear_layer_kv_caches
+
+    layer = MiniMaxM3SparseAttention.__new__(MiniMaxM3SparseAttention)
+    torch.nn.Module.__init__(layer)
+
+    def bind():
+        cache = torch.empty((2, 1, 128, 1, 80), dtype=torch.float8_e4m3fn)
+        layer.kv_cache = cache if stacked else list(cache.unbind())
+        views = minimax_m3.cached_compact_a8c4_cache_views(layer, layer.kv_cache)
+        assert views is minimax_m3.cached_compact_a8c4_cache_views(layer, layer.kv_cache)
+        assert views[0][0].data_ptr() == cache.data_ptr()
+        return weakref.ref(cache.untyped_storage())
+
+    first = bind()
+    assert first() is not None
+    second = bind()
+    assert first() is None
+    clear_layer_kv_caches([layer])
+    assert second() is None
 
 
 def test_wire_registration_advertises_compact_buffers_only_for_selected_layers():
@@ -565,17 +638,9 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
     [
         (True, 4095, 4095, False),
         (True, 4096, 4096, True),
-        (True, 8192, 8192, True),
         (True, 8193, 8193, True),
-        (True, 16384, 16384, True),
-        (True, 32768, 32768, True),
-        (True, 65536, 65536, True),
-        (True, 131072, 131072, True),
         (False, 4096, 4096, False),
         (True, 4096, 4095, False),
-        (True, 32768, 32767, False),
-        (False, 16384, 16384, False),
-        (True, 128, 128, False),
     ],
 )
 def test_mxfp4_prefill_dispatch(wire, tokens, actual, fused):

@@ -819,6 +819,37 @@ def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbs
     assert native.call_count == 5 and run.call_count == 3
 
 
+@pytest.mark.parametrize(
+    "cache_format,drafts,extra,decode",
+    [("a8c4", 15, 0, True), ("a8c4", 16, 0, False), ("a8c4", 15, 1, False), ("native", 16, 0, True)],
+)
+def test_speculative_gbsa_query_limit(monkeypatch, mock_union_ops, mock_gbsa_ops, cache_format, drafts, extra, decode):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    device = torch.device("cpu")
+    config = _make_vllm_config()
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=drafts, max_num_new_slots_for_drafting=extra)
+    layer = config.compilation_config.static_forward_context["layer0.attn"]
+    layer.num_heads, layer.num_kv_heads, layer.main_kv_cache_format = 16, 1, cache_format
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, head_size_v=128, dtype=torch.float8_e4m3fn)
+    main = AscendMiniMaxM3SparseMetadataBuilder(spec, ["layer0.attn"], config, device)
+    indexer = AscendMiniMaxM3IndexerMetadataBuilder(spec, ["layer0.attn.index_cache"], config, device)
+    query = 1 + drafts + extra
+    common = _create_common_attn_metadata(BatchSpec([257], [query]), 128, device)
+    md = main.build(0, common)
+    idx = indexer.build(0, common)
+    assert md.num_decode_tokens == idx.num_decode_tokens == (query if decode else 0)
+    assert md.num_prefill_tokens == idx.num_prefill_tokens == (0 if decode else query)
+    mode8 = [c.kwargs["max_seqlen_q"] for c in mock_gbsa_ops[0].call_args_list if c.kwargs["quant_mode"] == 8]
+    assert mode8 == ([16] if cache_format == "a8c4" and decode else [])
+    support = msa_m3_module.AttentionCGSupport
+    expected = support.UNIFORM_BATCH if decode else support.UNIFORM_SINGLE_TOKEN_DECODE
+    assert main.get_cudagraph_support(config, spec) == expected
+    if not decode:
+        assert md.prefill.compact_block_table is not None
+
+
 @pytest.mark.parametrize("query", [50, 2048])
 def test_compact_union_shares_only_full_physical_pages(monkeypatch, mock_union_ops, query):
     monkeypatch.setattr(
@@ -870,9 +901,10 @@ def test_compact_union_prefill_workspace_boundary(monkeypatch, mock_union_ops, p
     cache = torch.empty(2, 6, 128, 1, 80, dtype=torch.float8_e4m3fn)
     indices = torch.zeros(1, 26, 16, dtype=torch.int32)
     counts = torch.ones(1, 26, dtype=torch.int32)
-    impl.forward(
-        SimpleNamespace(layer_name="attn"), query, cache, (None, (indices, counts), None), torch.empty_like(query)
-    )
+    layer = SimpleNamespace(layer_name="attn")
+    impl.forward(layer, query, cache, (None, (indices, counts), None), torch.empty_like(query))
+    assert layer._compact_a8c4_planes is cache
+    assert not hasattr(impl, "_compact_a8c4_views")
     if page_limit < 3:
         unpack.assert_not_called()
         union.assert_not_called()

@@ -481,6 +481,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.int8_v_scale.weight_loader = self._load_int8_v_scale
             self.register_buffer("int8_p_scale", torch.full((1,), 127.0, dtype=torch.float32), persistent=False)
 
+    @property
+    def kv_cache(self):
+        return self._kv_cache
+
+    @kv_cache.setter
+    def kv_cache(self, cache):
+        # vLLM detaches caches by assigning an empty tensor or list. Drop
+        # every view here even if the layer never runs another forward.
+        self._compact_a8c4_planes = None
+        self._compact_a8c4_views = None
+        self._kv_cache = cache
+
     def _load_int8_v_scale(self, param: nn.Parameter, weight: torch.Tensor) -> None:
         # Match the V projection's replicated or sharded KV-head assignment.
         start = get_tensor_model_parallel_rank() // self.qkv_proj.num_kv_head_replicas * self.num_kv_heads

@@ -35,6 +35,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -83,6 +84,17 @@ from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
 
 MainKVCacheFormat = typing.Literal["native", "fp8_fallback", "a8c4"]
+_A8C4_MAX_DECODE_QUERY_LEN = 16
+
+
+def _needs_compact_prefill_for_spec_decode(config: VllmConfig) -> bool:
+    # Query length includes the verification token and any extra drafting slots.
+    # Check the whole stage so the indexer and all KV groups split at the same
+    # row, even when only the decode node enables speculative decoding.
+    return max_decode_query_len(config) > _A8C4_MAX_DECODE_QUERY_LEN and any(
+        getattr(layer, "main_kv_cache_format", None) == "a8c4"
+        for layer in config.compilation_config.static_forward_context.values()
+    )
 
 
 def get_indexer_cp_size(vllm_config: VllmConfig) -> int:
@@ -463,6 +475,8 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         self._init_reorder_batch_threshold(
             1, supports_spec_as_decode=True, supports_dcp_with_varlen=self.index_page_shards > 1
         )
+        if _needs_compact_prefill_for_spec_decode(vllm_config):
+            self.reorder_batch_threshold = min(self.reorder_batch_threshold, _A8C4_MAX_DECODE_QUERY_LEN)
         if self.index_page_shards > 1:
             self.block_table_is_kernel_granular = True
             self.index_page_rank = get_tensor_model_parallel_rank()
@@ -1087,6 +1101,13 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     reorder_batch_threshold: int = 1
 
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec) -> AttentionCGSupport:
+        # The compact prefill workspace depends on the live KV lengths.
+        if _needs_compact_prefill_for_spec_decode(vllm_config):
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return cls._cudagraph_support
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -1097,6 +1118,10 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.block_size = kv_cache_spec.block_size
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        if _needs_compact_prefill_for_spec_decode(vllm_config):
+            # GBSA mode 8 rejects longer queries. Route them through compact
+            # prefill without changing the KV layout advertised to the peer.
+            self.reorder_batch_threshold = min(self.reorder_batch_threshold, _A8C4_MAX_DECODE_QUERY_LEN)
         self.context_len_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -1525,7 +1550,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         if self.main_kv_cache_format == "a8c4":
             from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import cached_compact_a8c4_cache_views
 
-            (k4, ks), (v4, vs) = cached_compact_a8c4_cache_views(self, kv_cache)
+            (k4, ks), (v4, vs) = cached_compact_a8c4_cache_views(layer, kv_cache)
             # Compact pages have no FP8 mirror. Both phases must
             # consume the same packed cache; fallback layers keep native FP8.
             prefill_cache = decode_cache = (k4, v4)
