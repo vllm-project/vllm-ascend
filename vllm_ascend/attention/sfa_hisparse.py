@@ -34,6 +34,7 @@ from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
+from vllm_ascend.ops.attention_sink import apply_attention_sink
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.utils import vllm_version_is
 
@@ -575,9 +576,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=64,
-            return_softmax_lse=False,
+            return_softmax_lse=self.learnable_sink_param is not None,
         )
-        if isinstance(result, tuple):
+        if self.learnable_sink_param is not None:
+            if not isinstance(result, tuple) or len(result) != 3:
+                raise RuntimeError("HiSparse learned sinks require SFA max/sum statistics")
+            attention, maximum, total = result
+            result = apply_attention_sink(attention, maximum, total, self.learnable_sink_param)
+        elif isinstance(result, tuple):
             result = result[0]
         # Native C8 clears empty query/head ranges, including graph padding.
         # Avoid rescanning indices and allocating a second masked output.
@@ -639,8 +645,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 layout_kv="PA_BSND",
                 sparse_mode=3,
                 attention_mode=2,
+                return_softmax_lse=self.learnable_sink_param is not None,
             )
-            if isinstance(result, tuple):
+            if self.learnable_sink_param is not None:
+                if not isinstance(result, tuple) or len(result) != 3:
+                    raise RuntimeError("HiSparse learned sinks require SFA max/sum statistics")
+                attention, maximum, total = result
+                result = apply_attention_sink(attention, maximum, total, self.learnable_sink_param)
+            elif isinstance(result, tuple):
                 result = result[0]
             result = result.masked_fill((valid_lengths == 0)[:, None, None], 0)
             outputs.append(result)

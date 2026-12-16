@@ -92,6 +92,10 @@ def _normalize_legacy_qwen3_dspark_config(
         return _orig_hf_config_override(  # type: ignore[call-arg]
             hf_config, transformers_mtp_overrides
         )
+    if hf_config.model_type == "hy_v4_vl" and getattr(hf_config, "dfly_num_hidden_layers", 0) > 0:
+        from vllm_ascend.models.hy_v4.dfly_config import derive_dfly_config
+
+        return derive_dfly_config(hf_config, target_config=hf_config)
     # #63205 renames this legacy architecture before returning to our hook.
     legacy_qwen3_dspark = hf_config.model_type == "qwen3" and "DSparkDraftModel" in (hf_config.architectures or ())
     hf_config = _orig_hf_config_override(hf_config)
@@ -189,6 +193,29 @@ def _normalize_deepseek_dspark_draft(draft_model_config) -> None:
 
 
 def _dspark_post_init(self):
+    target = getattr(self, "target_model_config", None)
+    hf = getattr(target, "hf_config", None)
+    use_dfly = (
+        self.method in ("mtp", "dflash")
+        and getattr(hf, "model_type", None) == "hy_v4_vl"
+        and getattr(hf, "dfly_num_hidden_layers", 0) > 0
+    )
+    if use_dfly:
+        assert target is not None and hf is not None
+        from vllm_ascend.models.hy_v4.dfly_config import _validate_block_fp8_config
+
+        _validate_block_fp8_config(hf.quantization_config)
+        if self.model not in (None, target.model):
+            raise ValueError("HY4 DFly must use the target checkpoint")
+        if self.enable_adaptive_verification or self.rejection_sample_method != "standard":
+            raise ValueError("HY4 DFly requires standard non-adaptive verification")
+        self.method = "hy4_dfly"
+        self.model = target.model
+        self.quantization = target.quantization
+        if self.num_speculative_tokens is None:
+            self.num_speculative_tokens = hf.dfly_block_size - 1
+        if not 1 <= self.num_speculative_tokens <= 16:
+            raise ValueError("HY4 DFly requires 1..16 speculative tokens")
     _orig_post_init(self)
     if self.use_dspark():
         draft_model_config = getattr(self, "draft_model_config", None)

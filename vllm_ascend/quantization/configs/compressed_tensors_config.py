@@ -188,6 +188,9 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         if weight_quant is None:
             return None
 
+        scheme = self._block_fp8_scheme(weight_quant, input_quant, format, "linear", layer)
+        if scheme is not None:
+            return scheme
         scheme = self._create_scheme_for_layer_type(
             weight_quant=weight_quant,
             input_quant=input_quant,
@@ -210,6 +213,9 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         if weight_quant is None:
             return None
 
+        scheme = self._block_fp8_scheme(weight_quant, input_quant, format, "moe", layer)
+        if scheme is not None:
+            return scheme
         scheme = self._create_scheme_for_layer_type(
             weight_quant=weight_quant,
             input_quant=input_quant,
@@ -321,6 +327,52 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             )
 
         return scheme_cls()
+
+    def _block_fp8_scheme(self, weights, activations, format, layer_type, layer):
+        """Reuse A5 FP8 kernels for the published compressed-tensors recipe."""
+        if not (
+            (format or self.quant_format) == "float-quantized"
+            and weights.type == QuantizationType.FLOAT
+            and weights.num_bits == 8
+            and weights.strategy == QuantizationStrategy.BLOCK
+        ):
+            return None
+        block_size = tuple(weights.block_structure or ())
+        if not (
+            block_size == (128, 128)
+            and not weights.dynamic
+            and weights.symmetric
+            and activations is not None
+            and activations.type == QuantizationType.FLOAT
+            and activations.num_bits == 8
+            and activations.strategy == QuantizationStrategy.GROUP
+            and activations.group_size == 128
+            and activations.dynamic
+            and activations.symmetric
+        ):
+            raise NotImplementedError(
+                "Ascend block FP8 requires static symmetric 128x128 weights and dynamic FP8 group-128 activations"
+            )
+        # Lazy imports avoid the config/scheme package cycle and retain the
+        # existing fp8_mode, hardware, EPLB and fused-MC2 checks.
+        from vllm_ascend.quantization.configs.fp8_config import _require_fp8_weight_matmul, _use_native_fp8
+        from vllm_ascend.quantization.methods.w8a8.compressed_fp8_block import (
+            CompressedNativeFp8BlockLinear,
+            CompressedNativeFp8BlockMoE,
+        )
+
+        _require_fp8_weight_matmul()
+        is_moe = layer_type == "moe"
+        native = _use_native_fp8(block_size, is_moe=is_moe)
+        if not native:
+            raise NotImplementedError(
+                'Compressed-tensors block FP8 currently requires additional_config.fp8_mode="native"'
+            )
+        if is_moe:
+            if layer is None:
+                raise ValueError("Block FP8 experts require their owning MoE configuration")
+            return CompressedNativeFp8BlockMoE(block_size, layer.moe_config)
+        return CompressedNativeFp8BlockLinear(block_size)
 
     def _detect_quant_type(
         self,
