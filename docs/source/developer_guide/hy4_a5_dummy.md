@@ -1,6 +1,6 @@
-# Hy4 FP8 A5 dummy 适配草稿
+# Hy4 FP8 A5 纯文本适配草稿
 
-本适配面向正式 `tencent/Hy4-FP8` 的纯文本 dummy bring-up。
+本适配面向正式 `tencent/Hy4-FP8`，支持从 safetensors 加载纯文本模型。
 DFly + HiSparse 组合已通过 CPU 回归，仍需在 A5 验证启动、请求和显存峰值。
 `--load-format dummy` 生成随机参数，不能用于验证回答质量或真实权重映射。
 
@@ -29,7 +29,7 @@ compressed-tensors 的 `weight_scale` 名称接入主线 native block FP8 路径
 | --- | --- |
 | 正式架构与嵌套配置注册 | CPU 检查通过 |
 | MRV2 纯文本 M-RoPE 接口 | CPU 检查通过；三轴位置相同，delta 为 0 |
-| FP8 配方选择、scale 名称及布局 | CPU 检查通过；真实加载未验证 |
+| FP8 配方选择、scale 名称及布局 | 已检查真实分片头和 CPU 加载样例，整模上卡待验证 |
 | sink 数学语义与分组布局 | CPU 检查通过 |
 | 纯文本 dummy、eager、BF16/FP16 KV | 组合验证使用 BF16 KV |
 | TP8×DP1+EP8 | 组合验证目标，显存及通信仍待实测 |
@@ -40,7 +40,7 @@ compressed-tensors 的 `weight_scale` 名称接入主线 native block FP8 路径
 | flashcomm1 | 首轮关闭；未验证 |
 | HiSparse | 已接入物理 decode 与 paged prefill 的 learned sink；组合 DFly 的 KV sharing，上卡待验证 |
 | 视觉模块 | 本适配不构造，用户无需此功能 |
-| 真实权重、精度、性能 | 未验证；当前入口拒绝真实加载 |
+| 真实权重、精度、性能 | 已接入 safetensors，整模加载、精度和性能待上卡验证 |
 
 DP 会复制非专家参数，dummy 仍会分配模型和运行时内存。
 以当前 FP8 配方、不卸载权重、EP8 估算每卡部分权重：
@@ -71,16 +71,26 @@ TP4×DP2 约 96.63 GiB、TP8×DP1 约 92.80 GiB。
 ## 组合验证命令
 
 请在独立的 A5 测试环境使用本分支和上述 vLLM 版本，检查 CANN、TorchNPU 和自定义算子版本。
-以下示例使用本地模型目录，保留配置、分词器等非权重文件即可。请按实际路径修改。
+以下示例使用本地模型目录，请按实际路径修改。该版本完整仓库包含 245 个权重分片，
+需要保留 `model.safetensors.index.json`、分片、配置和分词器。
+`--safetensors-load-strategy lazy` 使用内存映射，避免启动时主动预读整个共享目录中的权重。
+该选项与运行时的专家层预取相互独立。
+若只验证随机参数流程，可将加载参数换为 `--load-format dummy` 并省略分片。
+
+主模型过滤 `vit.*` 和 `model.dfly_layers.*`。DFly 仅加载内嵌的五层草稿、
+末层归一化、融合层和隐藏状态校正层。固定步长推测不使用 confidence head。
+草稿的词嵌入和输出头复用主模型。加载器按 rank 检查每个参数，包含合并投影的
+两部分、每个本地专家的投影与 FP8 缩放值。缺失部分会中止加载。
+
 使用相同参数做两次独立启动。先去掉 `--speculative-config` 一行验证 HiSparse 基线，
 再加回这一行验证 DFly。运行前按下文核对主机内存和设备容量。
 
 ```bash
 vllm serve /models/Hy4-FP8 \
   --host 127.0.0.1 \
-  --served-model-name hy4-dummy \
+  --served-model-name hy4-fp8 \
   --quantization compressed-tensors \
-  --load-format dummy \
+  --load-format safetensors --safetensors-load-strategy lazy \
   --dtype bfloat16 \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}' \
   --tensor-parallel-size 8 \
@@ -97,7 +107,7 @@ vllm serve /models/Hy4-FP8 \
   --no-enable-prefix-caching \
   --seed 1024 \
   --offload-backend prefetch \
-  --offload-group-size 4 --offload-num-in-group 1 --offload-prefetch-step 1 \
+  --offload-group-size 5 --offload-num-in-group 1 --offload-prefetch-step 1 \
   --offload-params mlp.experts \
   --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true,"device_buffer_size":16384}}' \
   --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":1,"transfer_backend":"native"}}' \
@@ -113,7 +123,7 @@ vllm serve /models/Hy4-FP8 \
 curl --fail http://127.0.0.1:8000/v1/models
 curl --fail http://127.0.0.1:8000/v1/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"hy4-dummy","prompt":"你好","max_tokens":8,"temperature":0,"ignore_eos":true}'
+  -d '{"model":"hy4-fp8","prompt":"你好","max_tokens":8,"temperature":0,"ignore_eos":true}'
 ```
 
 确认组合启动时日志显示 `hy4_dfly`，请求完成且生成 8 个 token。
@@ -150,8 +160,8 @@ HiSparse 回归覆盖分块 sink、空行清零和已有混合 prefill/decode �
 
 ## 专家权重预取
 
-示例中的 `--offload-group-size 4` 每组卸载一层 `mlp.experts`。按 78 层计算，
-19 层原始 FP8 专家权重约占全机 171 GiB 主机内存。还需预留 scale、锁页、初始化峰值、
+示例中的 `--offload-group-size 5` 每组卸载一层 `mlp.experts`。按 78 层计算，
+15 层原始 FP8 专家权重约占全机 135 GiB 主机内存。还需预留 scale、锁页、初始化峰值、
 HiSparse host pool 和各 worker 开销。每个 rank 的单层预取缓冲约为 1.125 GiB。
 预取会在每次前向时搬运专家权重，须与 HiSparse 的历史 KV 调入分开测量。
 

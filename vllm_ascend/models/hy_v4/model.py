@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Formal HY4 text dummy adapter, reusing the upstream decoder/iHC/MoE.
+"""Formal HY4 text adapter, reusing the upstream decoder/iHC/MoE.
 
 Constructor wiring follows the hy4-1120-a5-openeuler image's unified MLA
 adapter. Decoder execution and expert metadata stay owned by vLLM 0.35.0.
@@ -35,6 +35,7 @@ from vllm.platforms import current_platform
 
 from .attention import HYV4MLAAttention, sparse_layer_ids
 from .config import get_hy4_text_config, validate_bringup_config
+from .weights import load_hy4_weights, skip_target_weight
 
 
 class HYV4DecoderLayer(UpstreamDecoderLayer):
@@ -257,11 +258,12 @@ class AscendHYV4VLForConditionalGeneration(UpstreamForCausalLM, SupportsMRoPE):
         matching the reference image's empty-multimodal-input path.
         """
         if mm_features:
-            raise ValueError("The formal HY4 A5 dummy adapter is text-only")
+            raise ValueError("The formal HY4 A5 adapter is text-only")
         return torch.arange(len(input_tokens), dtype=torch.long).repeat(3, 1), 0
 
-    def load_weights(self, weights):
-        raise NotImplementedError(
-            "Formal HY4 A5 bring-up currently requires --load-format dummy; "
-            "real checkpoint loading has not been qualified."
-        )
+    fall_back_to_pt_during_load = False
+    allow_patterns_overrides = ["*.safetensors"]
+    is_unused_checkpoint_weight = staticmethod(skip_target_weight)
+
+    def load_weights(self, weights) -> set[str]:
+        return load_hy4_weights(self, weights, expert_mapping=self.get_expert_mapping())

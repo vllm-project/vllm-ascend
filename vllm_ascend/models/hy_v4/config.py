@@ -73,14 +73,14 @@ def get_hy4_text_config(model_config: ModelConfig) -> PreTrainedConfig:
 
 
 def validate_bringup_config(config: VllmConfig) -> None:
-    """Keep the first A5 dummy port's unsupported combinations explicit."""
+    """Keep the first A5 port's unsupported combinations explicit."""
     parallel = config.parallel_config
     if parallel.pipeline_parallel_size != 1:
-        raise ValueError("Formal HY4 A5 dummy bring-up currently requires PP1")
+        raise ValueError("Formal HY4 A5 bring-up currently requires PP1")
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("HY4 attention sinks currently require PCP1 and DCP1")
-    if config.load_config.load_format != "dummy":
-        raise ValueError("Formal HY4 A5 bring-up currently requires --load-format dummy")
+    if config.load_config.load_format not in ("dummy", "safetensors", "auto"):
+        raise ValueError("Formal HY4 A5 supports --load-format safetensors, auto or dummy")
     if config.speculative_config is not None:
         spec = config.speculative_config
         draft = getattr(getattr(spec, "draft_model_config", None), "hf_config", None)
@@ -90,7 +90,7 @@ def validate_bringup_config(config: VllmConfig) -> None:
         if not spec.enforce_eager:
             raise ValueError("HY4 DFly currently requires speculative enforce_eager=true")
         if config.lora_config is not None:
-            raise ValueError("HY4 DFly does not support LoRA in this dummy port")
+            raise ValueError("HY4 DFly does not support LoRA in this port")
         if spec.kv_cache_dtype not in (None, "auto", "bfloat16") or config.cache_config.cache_dtype not in (
             "auto",
             "bfloat16",
@@ -110,7 +110,7 @@ def validate_bringup_config(config: VllmConfig) -> None:
                 )
     if config.speculative_config is not None or config.attention_config.hisparse_config is not None:
         if parallel.tensor_parallel_size != 8 or parallel.data_parallel_size != 1:
-            raise ValueError("HY4 HiSparse/DFly dummy bring-up currently requires TP8 and DP1")
+            raise ValueError("HY4 HiSparse/DFly bring-up currently requires TP8 and DP1")
     if not config.model_config.enforce_eager:
         # Capture only uniform target decode. The existing MRV2 DFlash
         # manager uses spec.enforce_eager to keep DFly outside this graph.
@@ -124,6 +124,6 @@ def validate_bringup_config(config: VllmConfig) -> None:
     if config.model_config.quantization != "compressed-tensors":
         raise ValueError("Preserve the official HY4-FP8 compressed-tensors recipe")
     if config.cache_config.cache_dtype not in ("auto", "bfloat16", "float16"):
-        raise ValueError("Formal HY4 dummy bring-up currently requires BF16/FP16 KV cache")
+        raise ValueError("Formal HY4 bring-up currently requires BF16/FP16 KV cache")
     if parallel.enable_eplb:
-        raise ValueError("Dynamic EPLB is not qualified for formal HY4 A5 dummy bring-up")
+        raise ValueError("Dynamic EPLB is not qualified for formal HY4 A5 bring-up")

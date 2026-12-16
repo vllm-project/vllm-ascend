@@ -208,10 +208,12 @@ class TestFormalHy4Config(TestCase):
         config.parallel_config.tensor_parallel_size = 8
         config.parallel_config.data_parallel_size = 1
         config.attention_config.hisparse_config = object()
-        validate_bringup_config(config)
+        for fmt in ("dummy", "safetensors", "auto"):
+            config.load_config.load_format = fmt
+            validate_bringup_config(config)
         config.attention_config.hisparse_config = None
         for owner, name, value in (
-            (config.load_config, "load_format", "auto"),
+            (config.load_config, "load_format", "pt"),
             (config.parallel_config, "prefill_context_parallel_size", 2),
             (config.model_config, "enforce_eager", False),
             (config, "speculative_config", object()),
@@ -252,3 +254,94 @@ class TestHy4AttentionSink(TestCase):
             output * torch.nan, torch.full((1, 1, 1), torch.nan), torch.zeros(1, 1, 1), torch.tensor([-torch.inf])
         )
         self.assertTrue(torch.equal(result, torch.zeros_like(result)))
+
+
+class TestHy4Checkpoint(TestCase):
+    @staticmethod
+    def _module(params):
+        return SimpleNamespace(named_parameters=lambda: params.items())
+
+    @staticmethod
+    def _packed(param, tensor, part):
+        param.data[part].copy_(tensor)
+
+    def test_target_mixed_shard_and_ihc(self):
+        from vllm_ascend.models.hy_v4.weights import load_hy4_weights
+
+        prefix = "model.layers.1."
+        params = {
+            prefix + "hc_attn_layer.hc_pre.hc_fn.weight": torch.nn.Parameter(torch.zeros(1)),
+            prefix + "mlp.expert_bias": torch.nn.Parameter(torch.zeros(1)),
+            prefix + "self_attn.fused_qkv_a_proj.weight": torch.nn.Parameter(torch.zeros(2, 1)),
+        }
+        qkv = params[prefix + "self_attn.fused_qkv_a_proj.weight"]
+        qkv.weight_loader = self._packed
+        weights = [
+            ("vit.unused", torch.ones(1)),
+            ("model.dfly_layers.final_norm.weight", torch.ones(1)),
+            (prefix + "hc_attn_layer.hc_pre.hc_fn", torch.tensor([1.0])),
+            (prefix + "mlp.gate.e_score_correction_bias", torch.tensor([2.0])),
+            (prefix + "self_attn.kv_a_proj_with_mqa.weight", torch.tensor([3.0])),
+            (prefix + "self_attn.q_a_proj.weight", torch.tensor([4.0])),
+        ]
+        self.assertEqual(load_hy4_weights(self._module(params), iter(weights)), set(params))
+        torch.testing.assert_close(qkv, torch.tensor([[4.0], [3.0]]))
+        with self.assertRaisesRegex(ValueError, "fused_qkv_a_proj"):
+            load_hy4_weights(self._module(params), weights[:-1] + [weights[-2]])
+
+    def test_dfly_owns_only_its_dense_layers_and_correction(self):
+        from vllm_ascend.models.hy_v4.weights import load_hy4_weights
+
+        scale = torch.nn.Parameter(torch.zeros(2, 1))
+        scale.weight_loader = self._packed
+        params = {
+            "model.hidden_correction.gate_up_proj.weight_scale": scale,
+            "model.mtp_fusion.gate": torch.nn.Parameter(torch.zeros(1)),
+            "model.layers.0.input_layernorm.weight": torch.nn.Parameter(torch.zeros(1)),
+            "model.norm.weight": torch.nn.Parameter(torch.zeros(1)),
+            "model.embed_tokens.weight": torch.nn.Parameter(torch.zeros(1)),
+        }
+        names = [
+            "0.input_layernorm.weight",
+            "final_norm.weight",
+            "confidence_head.proj.weight",
+            "mtp_fusion.gate",
+            "hidden_correction.up_proj.weight_scale",
+            "hidden_correction.gate_proj.weight_scale",
+        ]
+        weights = [("model.dfly_layers." + name, torch.tensor([float(i)])) for i, name in enumerate(names)]
+        weights.append(("model.embed_tokens.weight", torch.ones(1)))
+        loaded = load_hy4_weights(self._module(params), weights, draft=True)
+        self.assertEqual(loaded, set(params) - {"model.embed_tokens.weight"})
+        torch.testing.assert_close(scale, torch.tensor([[5.0], [4.0]]))
+        self.assertEqual(params["model.embed_tokens.weight"].item(), 0)
+        with self.assertRaisesRegex(ValueError, "gate_up_proj.weight_scale"):
+            load_hy4_weights(self._module(params), weights[:-2], draft=True)
+
+    def test_expert_scale_coverage_is_local_to_ep_rank(self):
+        from vllm_ascend.models.hy_v4.weights import load_hy4_weights
+
+        def load(param, tensor, dest, *, shard_id, expert_id, return_success):
+            self.assertTrue(return_success)
+            if expert_id != 1:
+                return False
+            param.data[0, int(shard_id == "w3")].copy_(tensor)
+            return True
+
+        prefix = "model.layers.1.mlp."
+        dest = prefix + "experts.routed_experts.w13_weight_scale"
+        param = torch.nn.Parameter(torch.zeros(1, 2, 1))
+        param.weight_loader = load
+        module = self._module({dest: param})
+        mapping = [
+            ("experts.routed_experts.w13_", f"experts.{idx}.{proj}_proj.", idx, shard)
+            for idx in range(2)
+            for proj, shard in (("gate", "w1"), ("up", "w3"))
+        ]
+        weights = [
+            (prefix + name + "weight_scale", torch.tensor([float(i)])) for i, (_, name, _, _) in enumerate(mapping)
+        ]
+        self.assertEqual(load_hy4_weights(module, weights, expert_mapping=mapping), {dest})
+        torch.testing.assert_close(param, torch.tensor([[[2.0], [3.0]]]))
+        with self.assertRaisesRegex(ValueError, "w13_weight_scale"):
+            load_hy4_weights(module, weights[:-1], expert_mapping=mapping)

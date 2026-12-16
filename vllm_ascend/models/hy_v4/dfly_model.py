@@ -28,6 +28,7 @@ from vllm_ascend.quantization.configs.compressed_tensors_config import (
 
 from .dfly_config import HYV4DFlySpeculatorConfig, _validate_block_fp8_config
 from .model import HYV4DecoderLayer
+from .weights import load_hy4_weights, skip_draft_weight
 
 
 class HYV4DFlyQuantizationConfig(CompressedTensorsConfig):
@@ -48,7 +49,7 @@ class HYV4DFlyQuantizationConfig(CompressedTensorsConfig):
         # KV-A tail of the fused Q-A/KV-A projection needs the allowance.
         config.weight_block_size = block_shape
         config.model_prefix = f"{model_prefix}."
-        config.packed_modules_mapping = source.packed_modules_mapping.copy()
+        config.packed_modules_mapping = HYV4DFlyForCausalLM.packed_modules_mapping.copy()
         return config
 
     def get_scheme_dict(self, layer: nn.Module, layer_name: str | None = None):
@@ -244,5 +245,9 @@ class HYV4DFlyForCausalLM(nn.Module):
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.mla_attn.mla_attn.layer_name for layer in self.model.layers]
 
-    def load_weights(self, weights):
-        raise NotImplementedError("Formal HY4 DFly currently requires --load-format dummy")
+    fall_back_to_pt_during_load = False
+    allow_patterns_overrides = ["*.safetensors"]
+    is_unused_checkpoint_weight = staticmethod(skip_draft_weight)
+
+    def load_weights(self, weights) -> set[str]:
+        return load_hy4_weights(self, weights, draft=True)
