@@ -365,15 +365,27 @@ def test_local_dp_batch_requires_replay_without_collective_lookup(monkeypatch):
     wrapper.language_model = language_model
     state = make_state(wrapper, monkeypatch)
     state.vllm_config.engram_config = SimpleNamespace(embedding_across_dp=False)
-    assert not state.supports_local_dp_batch
+    state.vllm_config.parallel_config = SimpleNamespace(data_parallel_size=2)
+    monkeypatch.setattr(state_mod, "can_use_local_dp_batch", lambda _: True)
+    monkeypatch.setattr(state_mod, "get_dp_group", lambda: SimpleNamespace(cpu_group=None))
+    reduce = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    language_model.moe_layers = [SimpleNamespace(moe_config=SimpleNamespace(deepgemm_mega_moe=True))]
+    assert not state._check_local_dp_batch()
     state.decoder_replay_state = object()
-    assert state.supports_local_dp_batch  # Shared host table.
+    assert state._check_local_dp_batch()  # Shared host table.
     model.engram_dp_shared_memory = False
-    assert not state.supports_local_dp_batch  # Collective lookup.
+    assert not state._check_local_dp_batch()  # Collective lookup.
     model._engram_edp_buffer = object()
-    assert state.supports_local_dp_batch  # One-sided fetch.
+    assert state._check_local_dp_batch()  # One-sided fetch.
+    language_model.moe_layers.append(SimpleNamespace(moe_config=SimpleNamespace(deepgemm_mega_moe=False)))
+    assert not state._check_local_dp_batch()
+    language_model.moe_layers.pop()
     state.vllm_config.engram_config.embedding_across_dp = True
-    assert not state.supports_local_dp_batch
+    assert not state._check_local_dp_batch()
+    state.vllm_config.engram_config.embedding_across_dp = False
+    reduce.side_effect = lambda ready, **_: ready.zero_()  # A peer fell back.
+    assert not state._check_local_dp_batch()
 
 
 def test_state_gathers_lookback_and_overlaps_engram(runtime, monkeypatch):

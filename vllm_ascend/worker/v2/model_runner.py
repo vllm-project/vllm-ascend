@@ -123,7 +123,6 @@ from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
-    can_use_local_dp_batch,
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
@@ -179,7 +178,6 @@ def _dp_coordination_context(runner: "NPUModelRunner", scheduler_output: Schedul
         not is_profile
         and getattr(runner.model_state, "supports_local_dp_batch", False)
         and not get_mrv2_in_profile_run()
-        and can_use_local_dp_batch(config)
     )
     # Reduced LMHead padding needs synchronized token buckets even with MC2.
     if not should_skip_allreduce_across_dp_group(
@@ -192,7 +190,10 @@ def _dp_coordination_context(runner: "NPUModelRunner", scheduler_output: Schedul
             yield
         return
 
-    skip_drafts = scheduler_output.skip_drafts if config.speculative_config is not None else None
+    # Use the configured draft width because per-step scheduling can differ across ranks.
+    spec = config.speculative_config
+    needs_vote = spec is not None and spec.speculator_config.num_scheduled_spec_tokens > 0
+    skip_drafts = scheduler_output.skip_drafts if needs_vote else None
     with skip_dp_batch_metadata(skip_drafts) as vote:
         yield
 

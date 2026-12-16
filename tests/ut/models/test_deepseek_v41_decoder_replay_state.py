@@ -27,6 +27,7 @@ def state(monkeypatch):
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
         cache_config=SimpleNamespace(block_size=2),
         parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=1),
+        speculative_config=None,
     )
     layers = AscendDecoderReplayLayers(2, lambda *states: states, [])
     state = replay_mod.DecoderReplayState(config, layers, torch.device("cpu"))
@@ -487,6 +488,21 @@ def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, 
     state.prepare(inputs(), CUDAGraphMode.NONE, for_capture=capture)
     assert state.layers.rows is None
     state._gather.assert_not_called()
+
+
+@pytest.mark.parametrize("dummy", [False, True])
+def test_local_replay_for_context_kv_only(synchronized_dp, monkeypatch, dummy):
+    state = synchronized_dp
+    state.config.speculative_config = SimpleNamespace(prefill_context_kv_only=True)
+    reduce = Mock()
+    monkeypatch.setattr(replay_mod.dist, "all_reduce", reduce)
+    with skip_dp_batch_metadata():
+        state.prepare(inputs(dummy=dummy), CUDAGraphMode.NONE)
+    reduce.assert_not_called()
+    assert state.dp_tokens is None
+    assert state.layers.context_factory is not None
+    assert state.num_actual_tokens == (0 if dummy else 5)
+    assert (state.layers.rows is None) == dummy
 
 
 @pytest.mark.parametrize("local_batch", [False, True])

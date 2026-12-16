@@ -1654,7 +1654,7 @@ def should_skip_allreduce_across_dp_group(
     KV producers with eager parallel drafting can carry this vote in the replay reduction.
 
     MRv2 sets ``local_batch`` only after checking ``can_use_local_dp_batch``.
-    Replay lengths and MC2 capacity retain the KV consumer requirement.
+    Replay coordinates lengths separately unless the producer only stores draft context KV.
     We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
     - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.

@@ -48,7 +48,9 @@ def state(monkeypatch, request):
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {})
     monkeypatch.setattr(DefaultModelState, "prepare_dummy_inputs", lambda *args: {})
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=getattr(request, "param", 1))
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, prefill_context_parallel_size=getattr(request, "param", 1)
+        )
     )
     return deepseek_v41.EngramModelState(config, EngramModel(), None, torch.device("cpu"))
 

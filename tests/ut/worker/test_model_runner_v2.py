@@ -25,6 +25,7 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType, get_dp_draft_vote, should_skip_dp_execution_sync
@@ -532,19 +533,24 @@ def test_pd_recompute_preserves_decode_graph_eligible_prefill(prefill_runs_as_de
     assert uniform == expected_uniform
 
 
-def test_replay_vote_restores_scheduled_drafts(monkeypatch):
+@pytest.mark.parametrize("context_kv_only", [False, True])
+def test_replay_draft_vote(monkeypatch, context_kv_only):
     runner = _make_runner()
     runner.model_state.supports_local_dp_batch = True
-    runner.vllm_config.speculative_config = SimpleNamespace()
+    spec = SimpleNamespace(prefill_context_kv_only=context_kv_only, num_speculative_tokens=5)
+    spec.speculator_config = SpeculatorConfig(spec)
+    runner.vllm_config.speculative_config = spec
     module = "vllm_ascend.worker.v2.model_runner."
-    monkeypatch.setattr(module + "can_use_local_dp_batch", lambda _: True)
     monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _, **kw: kw["local_batch"])
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _: False)
-    output = SimpleNamespace(skip_drafts=True, num_spec_tokens_to_schedule=5)
+    output = SimpleNamespace(skip_drafts=not context_kv_only, num_spec_tokens_to_schedule=0 if context_kv_only else 5)
     with _dp_coordination_context(runner, output, is_profile=False):
         assert should_skip_dp_coordination() and not should_skip_dp_execution_sync()
         vote = get_dp_draft_vote()
-        assert vote.skip_drafts
+        if context_kv_only:
+            assert vote is None
+            return
+        assert vote is not None and vote.skip_drafts
         vote.skip_drafts, vote.num_reqs = False, 3  # A peer needs drafts.
         sync = DPSyncState(torch.tensor([1]), None, None, eager=True, num_reqs=1, skip_drafts=True)
         fields = dict.fromkeys(ExecuteModelState._fields)

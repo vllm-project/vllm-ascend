@@ -23,6 +23,7 @@ from vllm_ascend.ascend_forward_context import (
     get_mc2_mask,
     get_mrv2_in_profile_run,
     should_skip_dp_execution_sync,
+    should_skip_dp_replay_sync,
 )
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -264,7 +265,7 @@ class DecoderReplayState:
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
             return
 
-        # Compaction requires coordinated execution lengths across DP replicas.
+        # A global coordination bypass does not opt into rank-local replay.
         parallel = self.config.parallel_config
         if parallel.data_parallel_size > 1 and (
             should_skip_allreduce_across_dp_group(self.config) or should_skip_dp_execution_sync()
@@ -279,12 +280,10 @@ class DecoderReplayState:
         if inputs.batch.is_dummy:
             self.num_actual_tokens = 0
 
-        # No replica needs compaction; keep the original execution context.
-        any_replica_compacts = self._coordinate_replay_across_dp(plan)
-        if not any_replica_compacts:
+        if not self._coordinate_replay_across_dp(plan):
             return
 
-        # A peer compacted its batch; only update the cross-DP token counts locally.
+        # Untrimmed peers and idle ranks only need the replay context.
         # Keep rows unset to reuse attention metadata, including dummy PCP contexts
         # that need not provide token ownership indices.
         if not plan.requires_compaction:
@@ -339,6 +338,9 @@ class DecoderReplayState:
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size == 1:
             return plan.requires_compaction
+        if should_skip_dp_replay_sync(self.config):
+            # Idle ranks still need the replay context to mask their dummy rows.
+            return plan.requires_compaction or plan.replay_inputs.batch.is_dummy
 
         dp_group = get_dp_group()
         # Each rank writes its own column; reduction shares all replicas' values.
@@ -346,6 +348,7 @@ class DecoderReplayState:
         values = [plan.requires_compaction, plan.num_tokens]
         metadata = get_dp_draft_vote()
         if metadata is not None:
+            assert metadata.skip_drafts is not None
             values.extend((metadata.skip_drafts, plan.replay_inputs.batch.num_reqs))
         replica_info = torch.zeros((len(values), dp_size), dtype=torch.int32)
         replica_info[:, dp_group.rank_in_group] = torch.tensor(values, dtype=torch.int32)

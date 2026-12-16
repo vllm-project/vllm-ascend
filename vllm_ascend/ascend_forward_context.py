@@ -96,6 +96,13 @@ def skip_dp_batch_metadata(skip_drafts: bool | None = None):
         _DP_BATCH_ONLY.reset(token)
 
 
+def should_skip_dp_replay_sync(vllm_config: VllmConfig) -> bool:
+    # Only the producer's context-only draft path has no cross-rank query batch.
+    batch = _DP_BATCH_ONLY.get()
+    spec = vllm_config.speculative_config
+    return batch is not None and batch.skip_drafts is None and spec is not None and spec.prefill_context_kv_only
+
+
 def should_skip_dp_execution_sync() -> bool:
     return should_skip_dp_coordination() and _DP_BATCH_ONLY.get() is None
 
