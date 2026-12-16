@@ -296,10 +296,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
         # Fused LIM + Copy-SFA. The Ascend backend attaches the group-level state
         # to cache_ops.fused while binding the KV caches; it is resolved lazily on
-        # the first forward. ``_fused_plan`` lives for one layer forward only.
+        # the first forward. The resolved state and ``_fused_plan`` live for one
+        # layer forward only.
         self._fused_checked = False
         self._fused_enabled = False
         self._fused_plan: Any | None = None
+        self._fused_ops_current: Any | None = None
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -364,21 +366,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # speculator's forwards. A selector bound by one layer must never leak
         # into a later forward: by then that layer's _fused_plan is already
         # cleared (forward()'s finally), and the stale closure would assert.
-        # Clear unconditionally first, then re-arm only when this layer's plan
-        # and the fused ops both resolve. Unbound caches (speculator warm-up,
-        # profiling dummy runs) and unavailable plans fall back to the ordinary
-        # TopK path.
+        # Clear unconditionally first, then re-arm only for the leader layer of
+        # a fused forward. Unbound caches (speculator warm-up, profiling dummy
+        # runs) and unavailable plans fall back to the ordinary TopK path.
         indexer_metadata.topk_selector = None
-        if (
-            self._fused_plan is not None
-            and not self.skip_topk
-            and self.hisparse_cache.runtime.is_group_leader
-            and self._fused_ops() is not None
-        ):
+        if self._fused_plan is not None and not self.skip_topk and self.hisparse_cache.runtime.is_group_leader:
             indexer_metadata.topk_selector = self._lim_select
 
     def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
-        fused, plan = self._fused_ops(), self._fused_plan
+        fused, plan = self._fused_ops_current, self._fused_plan
         assert fused is not None and plan is not None, (
             f"stale LIM selector on layer {getattr(self, 'layer_name', '?')}: "
             f"fused={'bound' if fused is not None else 'None'} "
@@ -574,12 +570,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
             if self.ascend_hisparse_cache_handle is not None:
                 self.ascend_hisparse_cache_handle.refresh_c8_overlap(attn_metadata)
-        # Fused LIM + Copy-SFA plan for this layer forward (None = swap_in path).
+        # Fused LIM + Copy-SFA plan for this forward (None = swap_in path).
         # Built after prepare_for_batch/PCP so the decode prefix and request
-        # rows are final; it is consumed by _lim_select and the copy_sfa branch.
+        # rows are final: the group leader builds it once, the followers reuse
+        # it, and _lim_select / the copy_sfa branch consume it. Both references
+        # end with this layer's forward; the next one resolves the cache ops
+        # again and so picks up a rebind.
         fused = self._fused_ops()
+        self._fused_ops_current = fused
         self._fused_plan = (
-            fused.plan_for_batch(self.hisparse_cache, self._fused_leader(), attn_metadata)
+            fused.plan_for_forward(self.hisparse_cache, self._fused_leader(), attn_metadata)
             if fused is not None
             else None
         )
@@ -587,6 +587,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
         finally:
             self._fused_plan = None
+            self._fused_ops_current = None
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
         if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
@@ -916,14 +917,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # scalar. Keep that validation at the producer of physical indices.
         num_decode = metadata.num_decode_tokens
         fused_plan = self._fused_plan
-        if fused_plan is not None:
-            self.index_group.set_logical_topk_ready(self.index_group_index)
-            # LIM already replaced the decode rows' TopK in _lim_select; this
-            # branch only runs Copy-SFA on the decode prefix. Prefill rows of a
-            # mixed batch keep the ordinary staged/resident prefill attention.
-            return self._execute_fused(
-                fused_plan, ql_nope, q_pe, logical, metadata, actual_seq_lengths_query, actual_seq_lengths_key
-            )
         cache = self.hisparse_cache
         overlap = self.ascend_hisparse_cache_handle
         if overlap is not None and not overlap.is_active:
@@ -932,51 +925,58 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.index_group.set_logical_topk_ready(self.index_group_index)
         outputs = []
         if num_decode:
-            request_ids = metadata.req_id_per_token[:num_decode]
-            valid_rows = metadata.query_start_loc[-1:]
-            decode_query = ql_nope[:num_decode]
-            decode_rope = q_pe[:num_decode] if q_pe is not None else None
-            physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
-            lengths = None
-            if self.enable_sparse_sfa_c8:
-                query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
-                lengths = query_lengths[num_decode : num_decode + 1], key_length
-            overlap_inputs = None
-            if overlap is not None and cache.runtime.is_group_leader:
-                if metadata.num_prefills:
-                    valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
-                physical, plan, host = overlap.resolve_residency(
-                    request_ids,
-                    logical[:num_decode],
-                    metadata.block_size,
-                    valid_rows,
-                    prefetch_followers=bool(cache.runtime.index_group.followers),
-                )
-                overlap_inputs = plan, host
+            if fused_plan is not None:
+                # LIM already replaced the decode rows' TopK in _lim_select;
+                # Copy-SFA only computes these rows of the fused forward.
+                outputs.append(self._execute_fused(fused_plan, ql_nope, q_pe))
             else:
-                if overlap is not None and not cache.runtime._swap_staged:
-                    raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
-                host_block_table = get_host_block_table(cache)
-                assert host_block_table is not None
-                physical = get_residency_resolver(cache)(
-                    request_ids,
-                    block_table=host_block_table,
-                    logical_topk_indices=logical[:num_decode],
-                    block_size=metadata.block_size,
-                    num_valid_rows=valid_rows,
+                request_ids = metadata.req_id_per_token[:num_decode]
+                valid_rows = metadata.query_start_loc[-1:]
+                decode_query = ql_nope[:num_decode]
+                decode_rope = q_pe[:num_decode] if q_pe is not None else None
+                physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
+                lengths = None
+                if self.enable_sparse_sfa_c8:
+                    query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
+                    lengths = query_lengths[num_decode : num_decode + 1], key_length
+                overlap_inputs = None
+                if overlap is not None and cache.runtime.is_group_leader:
+                    if metadata.num_prefills:
+                        valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
+                    physical, plan, host = overlap.resolve_residency(
+                        request_ids,
+                        logical[:num_decode],
+                        metadata.block_size,
+                        valid_rows,
+                        prefetch_followers=bool(cache.runtime.index_group.followers),
+                    )
+                    overlap_inputs = plan, host
+                else:
+                    if overlap is not None and not cache.runtime._swap_staged:
+                        raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
+                    host_block_table = get_host_block_table(cache)
+                    assert host_block_table is not None
+                    physical = get_residency_resolver(cache)(
+                        request_ids,
+                        block_table=host_block_table,
+                        logical_topk_indices=logical[:num_decode],
+                        block_size=metadata.block_size,
+                        num_valid_rows=valid_rows,
+                    )
+                    if overlap is not None:
+                        overlap_inputs = overlap.all_hit_inputs(num_decode)
+                output = self._attention_physical(
+                    decode_query,
+                    decode_rope,
+                    physical_cache,
+                    physical,
+                    indices_are_mapped=overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0,
+                    lengths=lengths,
+                    overlap_inputs=overlap_inputs,
                 )
-                if overlap is not None:
-                    overlap_inputs = overlap.all_hit_inputs(num_decode)
-            output = self._attention_physical(
-                decode_query,
-                decode_rope,
-                physical_cache,
-                physical,
-                indices_are_mapped=overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0,
-                lengths=lengths,
-                overlap_inputs=overlap_inputs,
-            )
-            outputs.append(output)
+                outputs.append(output)
+        # Prefill rows of a mixed batch take the same path with and without the
+        # fused decode; so do the concatenation and the padding below.
         if metadata.num_prefills:
             outputs.append(
                 self._execute_prefill(
@@ -990,39 +990,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
             result = torch.cat((result, torch.zeros_like(ql_nope[result.shape[0] :])), dim=0)
         return result
 
-    def _execute_fused(
-        self,
-        fused_plan,
-        ql_nope,
-        q_pe,
-        logical,
-        metadata,
-        actual_seq_lengths_query,
-        actual_seq_lengths_key,
-    ):
-        """Copy-SFA on the decode prefix; prefill rows use the ordinary path."""
-        fused = self._fused_ops()
+    def _execute_fused(self, fused_plan, ql_nope, q_pe):
+        """Copy-SFA on the decode rows of a fused forward; ``[T,N,512]``."""
+        fused = self._fused_ops_current
         assert fused is not None
         num_decode = fused_plan.num_decode_tokens
-        outputs = [
-            fused.copy_sfa(
-                fused_plan,
-                self.hisparse_cache,
-                ql_nope[:num_decode],
-                q_pe[:num_decode] if q_pe is not None else None,
-                self.scale,
-            )
-        ]
-        if metadata.num_prefills:
-            outputs.append(
-                self._execute_prefill(
-                    ql_nope, q_pe, logical, metadata, actual_seq_lengths_query, actual_seq_lengths_key, num_decode
-                )
-            )
-        result = torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
-        if result.shape[0] < ql_nope.shape[0]:
-            result = torch.cat((result, torch.zeros_like(ql_nope[result.shape[0] :])), dim=0)
-        return result
+        return fused.copy_sfa(
+            fused_plan,
+            self.hisparse_cache,
+            ql_nope[:num_decode],
+            q_pe[:num_decode] if q_pe is not None else None,
+            self.scale,
+        )
 
     def _execute_prefill(
         self,

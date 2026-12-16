@@ -59,6 +59,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
@@ -256,6 +257,10 @@ class AscendHiSparseFusedOps:
         self.no_copy = torch.full((reqs, 1, LIM_UNION_ROWS), -1, dtype=torch.int32, device=device)
         self.no_copy_counts = torch.zeros(reqs, dtype=torch.int32, device=device)
         self.dram_stub = torch.zeros((1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES), dtype=torch.int8, device=device)
+        # The plan of the forward in progress: built by the group leader,
+        # reused by its followers (see plan_for_forward).
+        self._plan_context: Any = None
+        self._group_plan: FusedPlan | None = None
 
     # --------------------------------------------------------------- tables
     def configure_payload(
@@ -497,6 +502,34 @@ class AscendHiSparseFusedOps:
             resident_table=resident,
             hot_table=hot,
         )
+
+    def plan_for_forward(
+        self,
+        cache: HiSparseCacheHandle,
+        leader: HiSparseCacheHandle,
+        attn_metadata: AscendSFAMetadata | None,
+    ) -> FusedPlan | None:
+        """The index group's plan for this forward, or ``None`` for the swap_in path.
+
+        The leader layer builds it once per forward and the followers reuse it:
+        every layer of a group shares the tables, the first-fill flags and the
+        swap rows. Built per layer, the plan published the kernel history in
+        the first layer, so each follower saw ``is_first_fill=0`` for requests
+        the leader had just filled from scratch, and repeated the table copies
+        and reductions for every layer. The forward context identifies the
+        run: layers of one forward share it and each run gets a new one. A
+        forward without its leader therefore finds no plan and falls back
+        instead of reusing the previous forward's.
+        """
+        if attn_metadata is None or cache.dummy_batch or cache.draft_layer or leader.draft_layer:
+            return None
+        context = get_forward_context()
+        if context is not self._plan_context:
+            self._plan_context = context
+            self._group_plan = None
+        if cache.runtime.is_group_leader:
+            self._group_plan = self.plan_for_batch(cache, leader, attn_metadata)
+        return self._group_plan
 
     # ------------------------------------------------------------------- LIM
     def lim_select(
