@@ -17,6 +17,8 @@ Use equal padded lengths on both ranks, 1 to 4096 local rows and no replicated t
 Q stays local as INT8 with FP32 descales [16,n]. Gather the byte packet along
 dimension 0. Each rank contributes three consecutive sections of 256n K bytes,
 256n V bytes and 4n FP32 K descale bytes. See validate.py for unpacking and a
-comparison against gathering BF16 first. The caller owns slot mapping, cache
-writes and removal of padding. This standalone build does not enable PCP in
-the INT8 backend or change the default wheel.
+comparison against gathering BF16 first. The QFA backend loads the library from this build directory on each worker
+in a source checkout. It writes the expanded rank-major slots, trims Q padding
+and uses the BF16 gather fallback for larger or replicated batches. This
+requires the Qwen3.5 recurrent PCP model changes for full model execution.
+The library is not packaged automatically in the wheel.
