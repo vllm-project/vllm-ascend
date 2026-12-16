@@ -940,9 +940,10 @@ class NPUPlatform(Platform):
         # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        # 9.Validate parallel layouts after resolving the graph mode.
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
+        _validate_full_graph_ep_lora(vllm_config, ascend_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -2157,17 +2158,25 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
             raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
 
 
-def validate_full_graph_ep_lora(vllm_config: VllmConfig) -> None:
-    """Check the AllGather layout once when a MoE graph manager has FULL candidates."""
-    # Defer the distributed import until the worker has initialized its EP group.
-    from vllm.distributed import get_ep_group
-
+def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Check the AllGather layout required by full-graph EP LoRA."""
     parallel = vllm_config.parallel_config
-    if vllm_config.lora_config is None or not parallel.enable_expert_parallel or get_ep_group().world_size == 1:
+    if (
+        vllm_config.lora_config is None
+        or not parallel.enable_expert_parallel
+        or not vllm_config.model_config.is_moe
+        or vllm_config.model_config.enforce_eager
+        or not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        return
+
+    # The EP group spans TP, DP and PCP and is created later by the worker.
+    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size * parallel.prefill_context_parallel_size
+    if ep_size == 1:
         return
     if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
         raise ValueError("Full-graph EP LoRA requires MoE sequence parallelism off and PCP size 1.")
-    if parallel.expert_placement_strategy != "linear" or get_ascend_config().mix_placement:
+    if parallel.expert_placement_strategy != "linear" or ascend_config.mix_placement:
         raise ValueError("Full-graph EP LoRA requires linear expert placement.")
 
 

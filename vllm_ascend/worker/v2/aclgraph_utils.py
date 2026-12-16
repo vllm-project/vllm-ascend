@@ -47,8 +47,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.platform import validate_full_graph_ep_lora
-from vllm_ascend.utils import is_moe_model, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -114,8 +113,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
-        if self._capture_descs.get(CUDAGraphMode.FULL) and is_moe_model(vllm_config):
-            validate_full_graph_ep_lora(vllm_config)
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream

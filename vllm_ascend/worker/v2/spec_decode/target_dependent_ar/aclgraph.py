@@ -25,7 +25,6 @@ from vllm_ascend.ascend_forward_context import (
     select_draft_moe_comm_routes,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.platform import validate_full_graph_ep_lora
 from vllm_ascend.utils import is_drafter_moe_model
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
@@ -92,7 +91,6 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         if not full_descs or not is_drafter_moe_model(vllm_config):
             return
         draft_config = get_mrv2_draft_routing_config() or vllm_config
-        validate_full_graph_ep_lora(draft_config)
         # Prefill descriptors can contain several tokens per request.
         # AllToAll synchronizes on the host and cannot run in FULL graphs.
         rejected = set()
