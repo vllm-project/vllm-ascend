@@ -1,0 +1,9 @@
+pr: 26535
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MXFP8 and MXFP4 scale weight loading for quantized linear layers,
+      C8 MXFP KV-cache scales, weight-switching layers, and MiniMax M3 models
+      where checkpoints with `float8_e8m0fnu` or `float4_e2m1fn_x2` scales could
+      silently corrupt scale values on host-to-NPU loading or fail with an NPU
+      copy error during device-to-device weight updates.
