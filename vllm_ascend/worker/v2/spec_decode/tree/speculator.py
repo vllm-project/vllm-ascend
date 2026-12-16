@@ -20,7 +20,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
-from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
 if TYPE_CHECKING:
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
@@ -425,3 +425,40 @@ class TreeGraphStats:
                 "workspace_bytes": sum(stats.workspaces.values()),
             }
         return result
+
+
+# ---- merged from gdn_ssm_speculator.py ----
+
+
+class AscendGdnSsmTreeSpeculator(AscendDFlash2TreeSpeculator):
+    """Explicit GDN/SSM tree interface backed by the existing tree host.
+
+    Enabling ``use_replayssm`` with ``tree_spec_config`` selects this class,
+    whose verification step composes GDN states from per-node replay records
+    instead of materializing per-node state pages.  The target-side GDN
+    metadata and Triton recurrent operator are owned by the Mamba hybrid
+    model state and are not duplicated here.
+    """
+
+    _speculator_name = "DFlashGdnSsmTree"
+    gdn_ssm_tree_enabled = True
+
+    def __init__(self, vllm_config: VllmConfig, device):
+        super().__init__(vllm_config, device)
+        self.gdn_ssm_tree_interface = "gdn_ssm_tree_v1"
+
+    def get_gdn_ssm_tree_interface(self) -> str:
+        """Return the stable interface name for diagnostics and profiling."""
+        return self.gdn_ssm_tree_interface
+
+    def get_gdn_ssm_tree_capabilities(self) -> dict[str, Any]:
+        """Describe the target-side path without changing the base tree API."""
+        return {
+            "interface": self.gdn_ssm_tree_interface,
+            "tree_host": type(self).__mro__[1].__name__,
+            "gdn_metadata": "SharedGDNTreeMetadata",
+            "state_rollback": "tree_verify_plan",
+            "recurrent_kernel": "gdn_tree_op_or_triton_fallback",
+            "budget": int(getattr(self, "budget", 0)),
+            "topk": int(getattr(self, "topk", 0)),
+        }

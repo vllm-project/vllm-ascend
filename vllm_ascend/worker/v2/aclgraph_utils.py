@@ -18,7 +18,6 @@
 #
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -131,38 +130,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def _init_candidates(self) -> None:
         super()._init_candidates()
-        from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+        # Tree capture remapping lives with the tree spec manager.
+        from vllm_ascend.worker.v2.tree_spec_manager import remap_graph_capture_candidates
 
-        tree_shape = TreeShape.from_config(self.vllm_config)
-        if tree_shape is None:
-            return
-
-        # Pure FULL graphs are keyed by tokens. Capture each eligible gear
-        # with the uniform target topology so the correct Tree mask is fixed
-        # in the graph. Separate decode routines are already request-shaped.
-        query_len = tree_shape.target_verification_width
-        remap = {}
-        for desc in self._capture_descs.get(CUDAGraphMode.FULL, ()):
-            if desc.uniform_token_count == query_len:
-                remap[desc] = desc
-            elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
-                num_reqs = desc.num_tokens // query_len
-                if 0 < num_reqs <= self.max_num_reqs:
-                    remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
-        self._capture_descs.pop(CUDAGraphMode.PIECEWISE, None)
-        if CUDAGraphMode.FULL in self._capture_descs:
-            self._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
-        for key, candidates in self._candidates.items():
-            self._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
-        # Newer vLLM also dispatches uniform decode through a request-indexed
-        # table. Keep entire tables so request indices retain their meaning.
-        decode_descs = getattr(self, "_decode_descs", None)
-        if decode_descs is not None:
-            for key, candidates in tuple(decode_descs.items()):
-                if all(desc in remap for desc in candidates):
-                    decode_descs[key] = [remap[desc] for desc in candidates]
-                else:
-                    del decode_descs[key]
+        remap_graph_capture_candidates(self)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""

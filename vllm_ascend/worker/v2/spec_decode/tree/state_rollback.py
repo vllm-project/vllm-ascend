@@ -71,7 +71,7 @@ def tree_state_slot_count(vllm_config) -> int | None:
     linear-chain layout. Tree verification stores one recurrent snapshot per
     node, so its page table has one root slot plus the non-root node budget.
     """
-    from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
     shape = TreeShape.from_config(vllm_config)
     if shape is None:
@@ -758,3 +758,35 @@ class SharedGDNTreeMetadata:
             out_indices=token_indices,
             actual_seq_lengths=actual_seq_lengths,
         )
+
+
+def maybe_widen_mamba_spec(spec, configs, layer_name, vllm_config):
+    from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
+
+    tree_slots = tree_state_slot_count(vllm_config)
+    if tree_slots is None:
+        return spec
+    # The root uses the running-state page. Reserve the remaining
+    # pages for the RecoverSSM ring or for all non-root nodes.
+    tree_blocks = (
+        RECOVERSSM_STATE_RING_BLOCKS if gdn_tree_recoverssm_enabled(vllm_config) else tree_slots
+    ) - 1
+    if vllm_version_is("0.34.0"):
+        from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+
+        assert isinstance(spec, LegacyMambaSpec)
+        if spec.num_speculative_blocks != tree_blocks:
+            spec = replace(spec, num_speculative_blocks=tree_blocks)
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+        layer_config = configs[layer_name]
+        manager = layer_config.manager_config
+        params = manager.params
+        assert isinstance(params, MambaManager.Params)
+        if params.num_speculative_blocks != tree_blocks:
+            configs[layer_name] = replace(
+                layer_config,
+                manager_config=manager.replace_params(num_speculative_blocks=tree_blocks),
+            )
+    return widen_mamba_spec_for_tree(spec, vllm_config, tree_slots)

@@ -84,7 +84,7 @@ def fusion_pass_compile(
 
 
 def _compute_decode_cudagraph_batch_sizes(vllm_config: VllmConfig) -> list[int]:
-    from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
     speculative_config = vllm_config.speculative_config
     tree_shape = TreeShape.from_config(vllm_config)

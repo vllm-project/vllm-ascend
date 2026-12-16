@@ -370,7 +370,7 @@ class AscendGdnTreeAttention(AscendGatedDeltaNetAttention):
         return AscendGatedDeltaNetAttention.get_state_shape(self)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        from vllm_ascend.ascend_config import get_tree_spec_config
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
         if get_tree_spec_config(self.vllm_config) is None:
             # Tree off: stock dispatch (chain RecoverSSM / PCP / fused).
@@ -1289,7 +1289,7 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._spec_verify_plan_views: TreeVerifyPlan | None = None
         # Opt-in tree RecoverSSM record-based verification path; the baseline
         # MegaTree verify path is untouched when the flag is off.
-        from vllm_ascend.ascend_config import gdn_tree_recoverssm_enabled
+        from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
 
         self.tree_recover_buffers: TreeRecoverBuffers | None = None
         self.tree_recoverssm = gdn_tree_recoverssm_enabled(vllm_config)
