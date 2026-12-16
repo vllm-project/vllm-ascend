@@ -31,7 +31,18 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
     hcclRedOpTypeEnum,
     hcclUniqueId,
 )
-from vllm_ascend.utils import current_stream
+from vllm_ascend.utils import current_stream, vllm_version_is
+
+
+def _stream_handle(stream) -> int:
+    if not vllm_version_is("0.35.0"):
+        # vLLM main passes torch.accelerator streams, which are generic
+        # torch.Stream instances exposing native_handle rather than npu_stream.
+        handle = getattr(stream, "npu_stream", None)
+        if handle is not None:
+            return handle
+        return stream.native_handle
+    return stream.npu_stream
 
 
 class PyHcclCommunicator:
@@ -160,7 +171,7 @@ class PyHcclCommunicator:
             hcclDataTypeEnum.from_torch(in_tensor.dtype),
             hcclRedOpTypeEnum.from_torch(op),
             self.comm,
-            aclrtStream_t(stream.npu_stream),
+            aclrtStream_t(_stream_handle(stream)),
         )
         return out_tensor
 
@@ -181,5 +192,5 @@ class PyHcclCommunicator:
             hcclDataTypeEnum.from_torch(tensor.dtype),
             src,
             self.comm,
-            aclrtStream_t(stream.npu_stream),
+            aclrtStream_t(_stream_handle(stream)),
         )
