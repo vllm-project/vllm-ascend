@@ -413,24 +413,6 @@
 #       Remove this guard once upstream permits backend-registered DFlash2
 #       drafts for Qwen4Exp.
 #
-# ** 19. File: platform/patch_structured_output.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `xgrammar.GrammarCompiler.compile_json_schema`
-#    Why:
-#       vLLM #58067 passes `separators=(",", ":")` when `disable_any_whitespace`
-#       is set. The xgrammar releases shipped with Ascend (0.2.7/0.2.8)
-#       mishandle it: the stricter grammar makes small models loop on `","`
-#       until `max_tokens` and emit truncated, invalid JSON (e.g. the xgrammar
-#       guided-decoding e2e test).
-#    How:
-#       Wrap `GrammarCompiler.compile_json_schema` to force `separators=None`,
-#       restoring the legacy grammar.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/58067
-#    Future Plan:
-#       Remove once xgrammar >= 0.2.9 (which fixes separators handling) is
-#       pinned.
-#
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.utils.torch_utils.get_accelerator_view_from_cpu_tensor`

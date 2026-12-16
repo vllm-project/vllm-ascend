@@ -683,9 +683,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote = np.asarray(remote_blocks[first:last], dtype=np.uint64)
             local_inner = remote_inner = 0
         else:
-            index = np.arange(first, last, dtype=np.int64)
+            index: npt.NDArray[np.int64] = np.arange(first, last, dtype=np.int64)
             indices = []
-            owned = np.ones(index.size, dtype=bool)
+            owned: npt.NDArray[np.bool_] = np.ones(index.size, dtype=bool)
             for size, rank, interleave in (local_dcp, remote_dcp):
                 if size == 1:
                     indices.append(index)
@@ -770,7 +770,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_scale = pp.block_size_scales[remote_index][0]
             if local_scale != remote_scale:
                 raise ValueError("Circular Push requires equal P/D physical block counts")
-            offsets = np.arange(local_scale, dtype=np.uint64)
+            offsets: npt.NDArray[np.uint64] = np.arange(local_scale, dtype=np.uint64)
             local_ids = np.uint64(local_blocks[0] * local_scale) + offsets
             remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
         elif isinstance(spec, SlidingWindowSpec):
@@ -914,6 +914,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return local_offsets + src_base, remote_offsets + dst_base, lengths
         # Write into the final batch arrays instead of allocating per-request
         # addresses and then copying them again during concatenation.
+        src: npt.NDArray[np.uint64]
+        dst: npt.NDArray[np.uint64]
         src, dst, lengths = (np.empty(num_ranges, dtype=np.uint64) for _ in range(3))
         start = 0
         for src_base, dst_base, local_offsets, remote_offsets, sizes in ranges:
