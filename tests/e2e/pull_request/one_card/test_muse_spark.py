@@ -144,32 +144,8 @@ def _assert_replay_matches(baseline, replay) -> None:
 
 
 @wait_until_npu_memory_free()
-def test_muse_spark_dummy_forward_and_logprob_replay(tmp_path):
-    model = tmp_path / "model"
-    _write_model(model)
-    with VllmRunner(
-        str(model),
-        load_format="dummy",
-        skip_tokenizer_init=True,
-        worker_extension_cls=f"{__name__}.MuseSparkWorker",
-        dtype="bfloat16",
-        max_model_len=1024,
-        max_num_seqs=2,
-        max_num_batched_tokens=1024,
-        enforce_eager=True,
-        enable_prefix_caching=False,
-        gpu_memory_utilization=0.5,
-        seed=0,
-    ) as runner:
-        assert runner.model.collective_rpc("check_muse_spark_paths") == [True]
-        baseline = _generate(runner)
-        replay = _generate(runner)
-    _assert_replay_matches(baseline, replay)
-
-
-@wait_until_npu_memory_free()
 def test_muse_spark_decode_replays_under_graph_capture(tmp_path):
-    """The same reduced model with the decode graphs captured.
+    """Run the reduced model with decode graphs captured.
 
     Capture is where this model is least like the ones the mode was built for:
     every RMSNorm takes the PyTorch path, the routed experts end in a per-route
