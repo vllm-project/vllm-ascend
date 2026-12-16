@@ -65,6 +65,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
@@ -125,6 +126,17 @@ def _copysfa_v2_requested() -> bool:
     except Exception:
         pass
     return os.environ.get("VLLM_ASCEND_HISPARSE_COPYSFA_V2", "").lower() in ("1", "true")
+
+
+def host_block_table(cache: HiSparseCacheHandle) -> torch.Tensor | None:
+    """The request-to-Host page table under either Core name.
+
+    vLLM 0.35.0 calls it ``source_block_table``. vLLM main renamed it to
+    ``host_block_table`` when ``swap_in`` became ``resolve_residency``.
+    """
+    if vllm_version_is("0.35.0"):
+        return cache.source_block_table
+    return cache.host_block_table
 
 
 def _missing_native_ops(namespace: Any, *, v2: bool = False) -> list[str]:
@@ -392,6 +404,7 @@ class AscendHiSparseFusedOps:
             # (request_state=-3), so draft forwards keep the swap_in path until
             # the draft contract is settled.
             return None
+        host_table = host_block_table(cache)
         tokens = int(attn_metadata.num_actual_tokens)
         num_decode = int(attn_metadata.num_decode_tokens)
         num_prefill = tokens - num_decode
@@ -411,7 +424,7 @@ class AscendHiSparseFusedOps:
             or attn_metadata.req_id_per_token is None
             or attn_metadata.query_start_loc is None
             or cache.block_table is None
-            or cache.source_block_table is None
+            or host_table is None
             or runtime.hot_block_table is None
             or runtime.request_state_indices is None
             # PCP shards the prefill query rows across ranks; the ordinary
@@ -463,7 +476,7 @@ class AscendHiSparseFusedOps:
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
         tables = self._block_table_buffer(
-            cache.block_table.shape[1], cache.source_block_table.shape[1], runtime.hot_block_table.shape[1]
+            cache.block_table.shape[1], host_table.shape[1], runtime.hot_block_table.shape[1]
         )
         source = tables[_SOURCE_TABLE, :num_decodes]
         resident = tables[_RESIDENT_TABLE, :num_decodes]
@@ -474,10 +487,10 @@ class AscendHiSparseFusedOps:
         source.fill_(self.resident_null_block)
         resident.fill_(self.resident_null_block)
         hot.fill_(self.resident_null_block)
-        source_pages = cache.source_block_table.shape[1]
+        source_pages = host_table.shape[1]
         resident_pages = cache.block_table.shape[1]
         hot_pages = runtime.hot_block_table.shape[1]
-        source[:, :source_pages].copy_(cache.source_block_table[:num_decodes])
+        source[:, :source_pages].copy_(host_table[:num_decodes])
         resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
         hot[:, :hot_pages].copy_(runtime.hot_block_table[:num_decodes])
         if page_stride > 1:
