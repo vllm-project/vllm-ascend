@@ -529,6 +529,50 @@ class _SparsePrefillAttention:
         return selected, context
 
 
+# Amortize per-chunk dispatch when a whole dense slice does not fit.
+_DENSE_PREFILL_QUERY_CHUNK = 64
+# Keep 16-query gathers for wider histories to limit temporary KV storage.
+_DENSE_PREFILL_MAX_CHUNK_KEYS = 2048
+# Bound one FP32 score tensor to 64 MiB. Logits and softmax need additional storage.
+_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 16 * 1024 * 1024
+
+
+def _use_dense_prefill_gemm(layer, query, kv):
+    return (
+        query.device.type == "npu"
+        and query.dtype == torch.bfloat16
+        and kv.ndim == 2
+        and kv.dtype in (torch.bfloat16, torch.float32)
+        and kv.shape[-1] >= layer.kv_width
+        and query.shape[0] * query.shape[1] * kv.shape[0] <= _DENSE_PREFILL_MAX_SCORE_ELEMENTS
+        # Sliding-window snapshots store a shifted window per row.
+        and (layer.topk_snapshot is None or layer.indexer is not None)
+    )
+
+
+def _dense_prefill_context(layer, query, kv, positions, start):
+    """Attend to the gathered history. The final rows correspond to this query slice."""
+    query_positions = positions[-query.shape[0] :, None]
+    visible = positions[None, :] <= query_positions
+    if layer.indexer is None:
+        visible &= positions[None, :] >= query_positions - layer.window + 1
+
+    keys = kv[:, : layer.kv_width].float()
+    scores = torch.matmul(query.float().transpose(0, 1).contiguous(), keys.T)
+    scores.mul_(layer.scale).masked_fill_(~visible.unsqueeze(0), -torch.inf)
+    sink = layer.learnable_sink_param.view(-1, 1, 1).expand(-1, query.shape[0], -1)
+    probs = torch.cat((scores, sink), dim=-1).softmax(dim=-1)[..., :-1]
+    context = torch.matmul(probs, kv[:, : layer.latent_dim].float())
+
+    snapshot = layer.topk_snapshot
+    if snapshot is not None:
+        width = min(positions.numel(), snapshot.shape[1])
+        target = snapshot[start : start + query.shape[0], :width]
+        target.copy_(positions[:width].expand_as(target))
+        target.masked_fill_(~visible[:, :width], -1)
+    return context.to(query.dtype).transpose(0, 1).contiguous()
+
+
 def _attend_eager(
     layer,
     meta,
@@ -637,9 +681,20 @@ def _attend_eager(
         use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
         use_c8_indexer = all_prefill and layer.use_c8_prefill_li and is_prefill and may_score_groups
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
+        # Keep fused windows and sparse selection on their existing schedule.
+        # With full recall all chunks read overlapping rows from the same history.
+        dense_prefill = (
+            is_prefill
+            and not may_score_groups
+            and num_queries > QUERY_CHUNK
+            and layer.use_fp8_cache
+            and loop_stop == stop
+            and not batch_early_window
+        )
         shared_kv = None
         if (
             reuse_window
+            or dense_prefill
             or verify
             and (not may_score_groups or seq_len <= (stop - start) * layer.indexer.ratio * (layer.indexer.budget + 1))
         ):
@@ -673,6 +728,10 @@ def _attend_eager(
                 shared_kv = triton_ops.gather_c8_rows(cache, block_table, block_size, shared_positions)
             else:
                 shared_kv = layer._gather_attention_rows(cache, block_table, block_size, shared_positions)
+            if dense_prefill and _use_dense_prefill_gemm(layer, query[start:stop], shared_kv):
+                context = _dense_prefill_context(layer, query[start:stop], shared_kv, shared_positions, start)
+                write_output(start, stop, _head_bmm(context, wv))
+                continue
         prefill_query = query[start:loop_stop].float() if reuse_window else None
         first_position = seq_len - num_queries
         end_position = seq_len - (stop - loop_stop)
@@ -729,6 +788,10 @@ def _attend_eager(
             )
             processed_until = loop_stop
         chunk = 1 if verify else QUERY_CHUNK
+        if dense_prefill:
+            max_keys = seq_len if layer.indexer is not None else min(seq_len, layer.window)
+            if max_keys <= _DENSE_PREFILL_MAX_CHUNK_KEYS:
+                chunk = _DENSE_PREFILL_QUERY_CHUNK
         early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
         sparse_prefill = None
         if use_cann_sparse:
@@ -747,7 +810,8 @@ def _attend_eager(
             history_len = visible_len if verify else seq_len
             score_groups = may_score_groups and (history_len - 1) // layer.indexer.ratio > layer.indexer.budget
             scores = None
-            if shared_kv is not None and not score_groups and not reuse_window:
+            # Only a single verification query can take this unmasked prefix slice.
+            if verify and shared_kv is not None and not score_groups:
                 first = max(0, visible_len - layer.window) if layer.indexer is None else 0
                 selected_slice = slice(first - history_start, visible_len - history_start)
                 selected = shared_positions[selected_slice].unsqueeze(0)
