@@ -104,14 +104,6 @@ def test_unused_entropy_skips_allocations(monkeypatch, inputs, launches, enabled
     assert kwargs["POSTERIOR_ALPHA"] == 0.0
 
 
-def test_entropy_rejects_upstream_block(monkeypatch, inputs, launches):
-    set_config(monkeypatch, enable_entropy_verify=True)
-    with pytest.raises(ValueError, match="cannot be combined"):
-        utils.rejection_sample(**inputs, use_block_verification=True)
-    for mock in launches.values():
-        mock.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "threshold,alpha", [(0, 0.4), (1.01, 0.4), (0.95, -0.1), (float("nan"), 0.4), (0.95, float("nan"))]
 )
@@ -135,10 +127,13 @@ def test_masked_vocab_hint_preserves_npu_resample(monkeypatch, inputs, launches,
     assert args[2] is inputs["target_logits"]
 
 
-def test_disabled_entropy_preserves_upstream_block(monkeypatch, inputs, launches):
-    set_config(monkeypatch)
+@pytest.mark.parametrize("enabled,alpha", [(False, 0.4), (True, 0.0), (True, 0.4)])
+def test_block_verification_with_optional_entropy(monkeypatch, inputs, launches, enabled, alpha):
+    set_config(monkeypatch, enable_entropy_verify=enabled, posterior_alpha=alpha)
     utils.rejection_sample(**inputs, use_block_verification=True)
     launches["_compute_cumulative_log_p_kernel"].assert_called_once()
-    launches["_entropy_partials_kernel"].assert_not_called()
-    assert launches["_probabilistic_rejection_kernel"].call_args.kwargs["USE_BLOCK_VERIFICATION"] is True
+    assert launches["_entropy_partials_kernel"].called is (enabled and alpha > 0)
+    kwargs = launches["_probabilistic_rejection_kernel"].call_args.kwargs
+    assert kwargs["USE_BLOCK_VERIFICATION"] is True
+    assert kwargs["USE_ENTROPY_VERIFY"] is enabled
     assert launches["resample"].call_args.kwargs["use_block_verification"] is True
