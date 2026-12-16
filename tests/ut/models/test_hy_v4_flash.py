@@ -509,7 +509,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     request_tiles = []
     update_tiles = []
     updated_requests: list[int] = []
-    single_requests = []
+    single_requests: list[int] = []
     page_scales = object() if quantized else None
     paged_state = object()
 
