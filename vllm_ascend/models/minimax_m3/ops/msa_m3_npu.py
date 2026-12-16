@@ -44,6 +44,8 @@ elif get_current_hardware_profile().supports(HardwareCapability.RUNTIME_CUSTOM_O
     from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
         minimax_m3_index_topk as _minimax_m3_index_prefill_topk,
     )
+else:
+    _minimax_m3_index_prefill_topk = None
 
 
 def _as_ascendc_index_kv_cache(
@@ -681,6 +683,11 @@ def minimax_m3_index_prefill(
         * _MSA_SCORE_BLOCK_ALIGNMENT
     )
     score = score[..., :logical_score_width]
+    if _minimax_m3_index_prefill_topk is None:
+        raise RuntimeError(
+            "MiniMax-M3 prefill index TopK requires a hardware profile with "
+            "FP8 attention or runtime custom ops support"
+        )
     return _minimax_m3_index_prefill_topk(
         score,
         cu_seqlens_q,
