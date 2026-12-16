@@ -21,13 +21,26 @@ _HIDDEN_SIZE = 4096
 _LOCAL_QKVZ_SIZE = 2560
 
 
+def supports_qwen_sp_fusion(config) -> bool:
+    """Both Qwen3.5 projections were validated only for eager TP8 with CCU."""
+    return (
+        config.parallel_config.tensor_parallel_size == QWEN_SP_TP_SIZE
+        and config.model_config.enforce_eager
+        and os.getenv("HCCL_OP_EXPANSION_MODE") == "CCU_SCHED"
+    )
+
+
+def supports_mc2_collectives() -> bool:
+    # Standalone HCCL accepts sole{...}, but MC2 rejects this syntax.
+    # Check at dispatch because launchers can clear it after initialization.
+    return "sole{" not in os.getenv("HCCL_ALGO", "")
+
+
 def supports_gdn_agmm(layer, config) -> bool:
     """Check immutable configuration once, before the first forward."""
     parallel = config.parallel_config
     return (
-        parallel.tensor_parallel_size == QWEN_SP_TP_SIZE
-        and config.model_config.enforce_eager
-        and os.getenv("HCCL_OP_EXPANSION_MODE") == "CCU_SCHED"
+        supports_qwen_sp_fusion(config)
         and config.lora_config is None
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
@@ -85,9 +98,7 @@ def try_gdn_agmm(layer, shard: torch.Tensor, num_tokens: int) -> tuple[torch.Ten
     ):
         return None
 
-    # HCCL accepts sole{...} for standalone collectives, but MC2 rejects
-    # this syntax. The launcher may clear the override after initialization.
-    if "sole{" in os.getenv("HCCL_ALGO", ""):
+    if not supports_mc2_collectives():
         return None
 
     weight = _qkvz_weight(layer.in_proj_qkvz)
