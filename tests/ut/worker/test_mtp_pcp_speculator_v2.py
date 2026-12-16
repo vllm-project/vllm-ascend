@@ -47,7 +47,6 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import (
 
 @pytest.fixture(autouse=True)
 def _stub_pp_group(monkeypatch):
-    # v0.34.0's draft loader resolves the PP-safe load config via get_pp_group().
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
         lambda: SimpleNamespace(world_size=1),
@@ -563,6 +562,7 @@ def test_capture_follows_upstream_contract(speculator_cls) -> None:
     speculator = object.__new__(speculator_cls)
     events: list[tuple[str, object]] = []
     speculator.num_speculative_steps = 3
+    speculator.supports_decode_metadata_update = False
     speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=3)
     speculator.max_num_reqs = 4
     speculator.last_token_indices = torch.full((4,), 7)

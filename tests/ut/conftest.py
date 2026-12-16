@@ -19,7 +19,7 @@
 
 NPU vs CPU routing is determined by directory convention, not decorators.
 See ``.github/workflows/scripts/select_tests.py`` and
-``.github/workflows/scripts/test_config.yaml`` for the routing rules.
+``.github/workflows/configs/test_config.yaml`` for the routing rules.
 
 All UTs run on CPU: mock ``torch_npu``/``torch.npu`` are installed when no
 NPU is available. 310P-specific tests live in ``tests/ut/_310p/`` but also

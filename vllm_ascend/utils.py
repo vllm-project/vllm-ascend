@@ -946,22 +946,12 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
-def scheduler_collects_stats(scheduler: object) -> bool:
-    """Read the stats flag shared by the scheduler and its KV cache manager."""
-    name = "log_stats" if vllm_version_is("0.34.0") else "collect_stats"
-    return bool(getattr(scheduler, name))
-
-
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
-    if vllm_version_is("0.34.0"):
-        return config.use_eagle()
     return config.uses_target_hidden_states
 
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
-    if vllm_version_is("0.34.0"):
-        return cache_config.mamba_cache_mode
     return "align" if cache_config.enable_prefix_caching else "none"
 
 
@@ -1552,7 +1542,7 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """Maximal decode token count, pure arithmetic over config.
 
     The formula lives in exactly one place; it is evaluated once via
-    set_potential_max_tokens (model runner __init__) and then reused everywhere
+    set_potential_max_tokens (worker initialization) and then reused everywhere
     via get_potential_max_tokens. Cheap (no select_moe_comm_method).
     """
     compilation_config = vllm_config.compilation_config
@@ -1585,14 +1575,14 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     return potential_max_tokens
 
 
-# potential_max_tokens is computed once in the model runner __init__ and reused by
+# potential_max_tokens is computed once during worker initialization and reused by
 # both the skip-allreduce decision and the o_proj static-exchange buffer sizing, so
 # neither path recomputes it.
 _potential_max_tokens: int | None = None
 
 
 def set_potential_max_tokens(vllm_config) -> None:
-    """Compute and cache potential_max_tokens once (called from model runner __init__)."""
+    """Compute and cache potential_max_tokens once during worker initialization."""
     global _potential_max_tokens
     if _potential_max_tokens is not None:
         return
@@ -1600,9 +1590,20 @@ def set_potential_max_tokens(vllm_config) -> None:
 
 
 def get_potential_max_tokens() -> int:
-    # Set once in NPUModelRunner.__init__ before any caller reads it.
+    # Set in NPUWorker.__init__ before the model runner is constructed.
     assert _potential_max_tokens is not None
     return _potential_max_tokens
+
+
+def is_decoder_append_prefill_scheduler(scheduler_cls: str | type | None) -> bool:
+    if isinstance(scheduler_cls, type):
+        scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__name__}"
+    return scheduler_cls in {
+        "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillScheduler",
+        "vllm_ascend.core.decoder_append_prefill_scheduler.AsyncDecoderAppendPrefillScheduler",
+        "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillRecomputeScheduler",
+        "vllm_ascend.core.decoder_append_prefill_scheduler.AsyncDecoderAppendPrefillRecomputeScheduler",
+    }
 
 
 def should_skip_allreduce_across_dp_group(
@@ -1620,8 +1621,8 @@ def should_skip_allreduce_across_dp_group(
 
     Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
     that act as KV consumers. We skip the DP all-reduce when either:
-    - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
-    - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
+    - Prefill and decode both use MC2 (or FUSED_MC2) with a shared graph mode, or
+    - Decode uses MC2 (or FUSED_MC2) and Recompute runs without decoder append-prefill.
 
     Skipping means each rank may have a different number of tokens, so MC2 needs
     a non-zero global_bs and must NOT receive mc2_mask.
@@ -1641,10 +1642,12 @@ def should_skip_allreduce_across_dp_group(
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.draft_model_config is not None
         and vllm_config.parallel_config.data_parallel_size > 1
-        and vllm_config.parallel_config.enable_expert_parallel
-        and is_drafter_moe_model(vllm_config)
     ):
-        return False
+        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
+            return False
+        # DFly also needs the group vote when only the embedding is sharded.
+        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
+            return False
 
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
@@ -1695,7 +1698,14 @@ def should_skip_allreduce_across_dp_group(
     prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens)
     uniform_cudagraph_mode = not vllm_config.compilation_config.cudagraph_mode.separate_routine()
     chunked_prefill_can_skip = prefill_must_use_mc2 and uniform_cudagraph_mode
-    return decode_can_skip and (chunked_prefill_can_skip or ascend_config.scheduler_config.recompute_scheduler_enable)
+    # Append-prefill can put a long local prefill on one EP rank while a peer
+    # runs a dummy decode. Recompute alone cannot guarantee matching collectives.
+    recompute_decode_only = (
+        ascend_config.scheduler_config.recompute_scheduler_enable
+        and not getattr(ascend_config.scheduler_config, "decoder_append_prefill_enable", False)
+        and not is_decoder_append_prefill_scheduler(getattr(scheduler_config, "scheduler_cls", None))
+    )
+    return decode_can_skip and (chunked_prefill_can_skip or recompute_decode_only)
 
 
 def has_layer_idx(model_instance: torch.nn.Module) -> bool:
@@ -2124,7 +2134,7 @@ def get_compressed_pos_and_indices(
 
         # Note(qcs): some models use compress_ratio=0 as non-compression tag.
         if compress_ratio > 1:
-            compressed_historical_len = num_computed_tokens // compress_ratio
+            compressed_historical_len: np.ndarray = num_computed_tokens // compress_ratio
             compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
         else:
             compressed_historical_len = num_computed_tokens
@@ -2140,7 +2150,7 @@ def get_compressed_pos_and_indices(
             pos_starts - prefix_offsets, num_new_compressed_pos
         )
 
-        req_indices_compressed = np.repeat(arrange_np, num_new_compressed_pos)
+        req_indices_compressed: np.ndarray = np.repeat(arrange_np, num_new_compressed_pos)
         req_indices_compressed_list.append(req_indices_compressed)
         positions_compressed_list.append(compressed_pos_ids)
         num_scheduled_tokens_compressed_list.append(num_new_compressed_pos)

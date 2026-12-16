@@ -432,7 +432,7 @@ that includes that change to get the optimization with the same serving flags.
     `combine_quant_mode: 4` and the recompute scheduler. The examples use the
     950DT defaults for CPU binding, DSA overlap, and Decode Engram overlap.
 
-    Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.5`.
+    Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.6`.
     `--renderer-num-workers 4` starts four input-rendering workers per API
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
@@ -1354,7 +1354,7 @@ that includes that change to get the optimization with the same serving flags.
       default is 30 minutes.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
-      containers must include `fastokens>=0.3.5`.
+      containers must include `fastokens>=0.3.6`.
     - `--enable-eplb` enables expert parallel load balancing on Prefill.
       `--eplb-config` configures the following parameters:
 
@@ -1707,17 +1707,21 @@ that includes that change to get the optimization with the same serving flags.
     [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
     Configure the proxy with Prefill endpoints `<PREFILL_NODE_IP>:7100` and
     `<PREFILL_NODE_IP>:7101`, and Decode endpoints `<DECODE_NODE_IP>:7100`
-    through `<DECODE_NODE_IP>:7107`. For example, run the load-balancing
-    proxy on the Prefill node:
+    through `<DECODE_NODE_IP>:7107`. Set `PREFILL_NODE_IP` and
+    `DECODE_NODE_IP` to the actual node IP addresses. For example, run the
+    load-balancing proxy on the Prefill node:
 
     ```shell
-    cd <vllm_ascend_repo>/examples/disaggregated_prefill_v1
+    PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+    DECODE_NODE_IP="<DECODE_NODE_IP>"
+
+    cd "<vllm_ascend_repo>/examples/disaggregated_prefill_v1"
 
     python3 load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 2999 \
-        --prefiller-hosts <PREFILL_NODE_IP> <PREFILL_NODE_IP> \
+        --prefiller-hosts "$PREFILL_NODE_IP" "$PREFILL_NODE_IP" \
         --prefiller-ports 7100 7101 \
-        --decoder-hosts <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> \
+        --decoder-hosts "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
@@ -2209,7 +2213,7 @@ Select the tab for the target hardware.
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
     Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
-    include `fastokens>=0.3.5`.
+    include `fastokens>=0.3.6`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 
@@ -3436,13 +3440,17 @@ and endpoints.
 --prefiller-ports {7100..7115} \
 ```
 
-### 9.3 DeepSelect for C1/C2 decode indexing
+### 9.3 DeepSelect for C1/C2 indexing
 
 On Ascend 950, use `--sparse-indexer-topk-backend deep_select`
 to select the optional C1/C2 MQA path. Install the `deep-select-ascend` wheel
 from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. The
 MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
 With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
+
+For disaggregated serving, set this option on the Prefill worker to enable
+MQA and DeepSelect for eager, causal Prefill-only batches. C2 can use
+non-paged MQA for long batches. Mixed Prefill/Decode batches use QLI/QSLI.
 
 vLLM Ascend includes the C1 candidate-block kernels from
 [DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).

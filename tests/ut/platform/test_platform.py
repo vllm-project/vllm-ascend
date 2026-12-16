@@ -3,12 +3,13 @@ import importlib
 import logging
 import os
 from copy import deepcopy
-from functools import partial
+from functools import cache, partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
@@ -19,6 +20,7 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
+from vllm_ascend import platform
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -27,6 +29,7 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
     _fix_upstream_eplb_config,
+    _force_fx_aot_cache,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
@@ -116,7 +119,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
         SimpleNamespace(block_size=768, prefix_cacheable=True),
         SimpleNamespace(block_size=384, prefix_cacheable=True),
     ]
-    groups = [SimpleNamespace(kv_cache_spec=layout) for layout in layouts] if vllm_version_is("0.34.0") else layouts
+    groups = layouts
     local_groups = [groups[1]]
     with (
         patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
@@ -268,12 +271,8 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     )
     assert config.cache_config.block_size == 64
     layout = SimpleNamespace(block_size=768, prefix_cacheable=True)
-    if vllm_version_is("0.34.0"):
-        groups = [SimpleNamespace(kv_cache_spec=layout)]
-        grouping_method = "paired_sfa_cache_groups"
-    else:
-        groups = [layout]
-        grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
+    groups = [layout]
+    grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
         patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),
@@ -582,7 +581,7 @@ def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interl
         return
     _validate_initial_dcp_kv_interleave(config)
     layout = SimpleNamespace(block_size=128, prefix_cacheable=True)
-    groups = [SimpleNamespace(kv_cache_spec=layout)] if vllm_version_is("0.34.0") else [layout]
+    groups = [layout]
     adjust_dcp_kv_cache_interleave_size(config, groups)
     assert config.parallel_config.cp_kv_cache_interleave_size == 128
     _validate_initial_dcp_kv_interleave(config)
@@ -702,11 +701,10 @@ def test_qsa_validates_auto_interleave_after_kv_grouping():
     _validate_target_dcp_config(config)
     _validate_initial_dcp_kv_interleave(config)
     assert parallel.cp_kv_cache_interleave_size == 1
-    spec = SimpleNamespace(block_size=126, prefix_cacheable=True)
-    group = SimpleNamespace(kv_cache_spec=spec) if vllm_version_is("0.34.0") else spec
+    group = SimpleNamespace(block_size=126, prefix_cacheable=True)
     with pytest.raises(ValueError, match="divisible by compression ratio"):
         adjust_dcp_kv_cache_interleave_size(config, [group])
-    spec.block_size = 128
+    group.block_size = 128
     adjust_dcp_kv_cache_interleave_size(config, [group])
     assert parallel.cp_kv_cache_interleave_size == 128
 
@@ -1035,6 +1033,7 @@ class TestNPUPlatform(TestBase):
         mock_ascend_config.enable_shared_expert_dp = False
         mock_ascend_config.scheduler_config.short_request_first_config.enabled = False
         mock_ascend_config.scheduler_config.dyntra_lb_config.enabled = False
+        mock_ascend_config.scheduler_config.decoder_append_prefill_enable = False
         mock_ascend_config.update_compile_ranges_split_points = MagicMock()
         return mock_ascend_config
 
@@ -1175,7 +1174,7 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
         dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             _fix_upstream_eplb_config(vllm_config, dynamic_config)
         else:
             with self.assertRaisesRegex(ValueError, "rebalance=True"):
@@ -3261,3 +3260,44 @@ def test_mxfp_block_size(backends, size, expected):
 def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
     with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
         _resolve_mxfp_size(backends, size, hybrid=True)
+
+
+MEGA_AOT_ENV = "VLLM_USE_MEGA_AOT_ARTIFACT"
+
+
+@pytest.fixture
+def _mega_aot_env(monkeypatch):
+    monkeypatch.setenv(MEGA_AOT_ENV, "1")
+    envs_vllm.disable_envs_cache()
+    yield
+
+
+def test_explicit_enable_is_overridden(_mega_aot_env):
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is True
+    _force_fx_aot_cache()
+    assert os.environ[MEGA_AOT_ENV] == "0"
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is False
+
+
+def test_cached_getter_is_invalidated(_mega_aot_env, monkeypatch):
+    cached = cache(envs_vllm.__getattr__)
+    monkeypatch.setattr(envs_vllm, "__getattr__", cached, raising=False)
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is True
+    _force_fx_aot_cache()
+    assert envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT is False
+
+
+def test_other_compilation_controls_are_untouched(_mega_aot_env, monkeypatch):
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    _force_fx_aot_cache()
+    assert envs_vllm.VLLM_USE_AOT_COMPILE is True
+
+
+def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
+    monkeypatch.setitem(vars(envs_vllm), MEGA_AOT_ENV, True)
+    warned: list[str] = []
+    monkeypatch.setattr(platform.logger, "warning_once", warned.append)
+
+    _force_fx_aot_cache()
+
+    assert warned and MEGA_AOT_ENV in warned[0]

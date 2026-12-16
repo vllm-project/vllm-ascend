@@ -27,7 +27,6 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
@@ -46,13 +45,12 @@ def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
             head_parallel=True,
         )
     assert tuple(linear.weight.shape) == (10, 6)
-    if not vllm_version_is("0.34.0"):
-        # The head-parallel path bypasses the merged-layer constructor.
-        assert linear._checkpoint_output_sizes == [4, 8, 8]
-        assert not getattr(linear.weight, "fill_on_reload", False)
-        linear.weight.data.fill_(3)
-        linear._zero_output_padding(linear.weight)
-        torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
+    # The head-parallel path bypasses the merged-layer constructor.
+    assert linear._checkpoint_output_sizes == [4, 8, 8]
+    assert not getattr(linear.weight, "fill_on_reload", False)
+    linear.weight.data.fill_(3)
+    linear._zero_output_padding(linear.weight)
+    torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
 
 
 class _RecordingLinear(nn.Module):
@@ -62,6 +60,21 @@ class _RecordingLinear(nn.Module):
 
     def forward(self, _input: torch.Tensor):
         return self.output, None
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashkda", "flashinfer"])
+def test_ascend_kda_does_not_advertise_internal_prefill_checkpoints(backend):
+    from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
+
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.kda_prefill_backend = backend
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        compilation_config=SimpleNamespace(static_forward_context={"kda": attention}),
+    )
+    assert attention.get_cache_checkpoint_alignment() is None
+    assert get_kv_cache_checkpoint_alignment(config) is None
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -901,23 +914,37 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
 
     main.wait_stream.side_effect = lambda stream: mark("join")
     aux.wait_stream.side_effect = lambda stream: mark("fork")
-    pack_ready = object()
+    gathered_ready, beta_ready, pack_ready = object(), object(), object()
+    main_events = iter((("gathered_ready", gathered_ready), ("pack_ready", pack_ready)))
 
     def record_event():
-        mark("pack_ready")
-        return pack_ready
+        name, event = next(main_events)
+        mark(name)
+        return event
 
     def wait_event(event):
-        assert event is pack_ready
-        mark("wait_pack")
+        mark({gathered_ready: "wait_gathered", pack_ready: "wait_pack"}[event])
+
+    def record_beta():
+        mark("beta_ready")
+        return beta_ready
+
+    def wait_beta(event):
+        assert event is beta_ready
+        mark("wait_beta")
 
     main.record_event.side_effect = record_event
     aux.wait_event.side_effect = wait_event
+    aux.record_event.side_effect = record_beta
+    main.wait_event.side_effect = wait_beta
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", comm_mode)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: active)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     monkeypatch.setattr(projection_module, "_kda_bfg_stream", lambda: aux)
     monkeypatch.setattr(projection_module, "npu_stream_switch", switch)
+    monkeypatch.setattr(
+        projection_module, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False)
+    )
     monkeypatch.setattr(common_projection, "_EXTRA_CTX", SimpleNamespace(max_tokens_across_dp=2))
 
     def gather(hidden, dim):
@@ -930,16 +957,10 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
 
     def exchange(out, src, group, async_op=False):
         is_qkv = src.shape[-1] == 3 * q_layout.width + q_layout.heads
+        assert not async_op
         mark("QKV_A2A" if is_qkv else "G_A2A")
-        if async_op:
-            assert is_qkv and q_group is not None and group is q_group.device_group
-            out.fill_(float("nan"))
-
-            def wait():
-                mark("QKV_wait")
-                out.copy_(src)
-
-            return SimpleNamespace(wait=wait)
+        if is_qkv:
+            assert q_group is not None and group is q_group.device_group
         out.copy_(src)
 
     monkeypatch.setattr(projection_module, "all_gather_async", gather_async)
@@ -955,7 +976,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     restore_qkv_beta = q_layout.restore_qkv_beta
 
     def restore_inputs(received, capacity):
-        # The async mock only populates the receive buffer on wait().
         torch.testing.assert_close(received, torch.ones_like(received))
         return restore_qkv_beta(received, capacity)
 
@@ -1071,18 +1091,22 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     assert trace.count(("QKV_A2A", qkv_exchange_stream)) == int(q_group is not None)
     assert trace.count(("G_A2A", "aux")) == int(g_group is not None)
     quant_index = trace.index(("quant", "main"))
-    assert trace[quant_index : quant_index + 3] == [("quant", "main"), ("QKV", "main"), ("beta", "main")]
+    assert trace[quant_index - 4 : quant_index + 3] == [
+        ("gathered_ready", "main"),
+        ("wait_gathered", "aux"),
+        ("beta", "aux"),
+        ("beta_ready", "aux"),
+        ("quant", "main"),
+        ("wait_beta", "main"),
+        ("QKV", "main"),
+    ]
     gate_index = trace.index(("G", "main"))
     assert trace.index(("F_a", "main")) < trace.index(("F_b", "main")) < quant_index < gate_index
-    async_qkv = q_group is not None and packed_eligible and comm_mode in ("AIV", "AIV_ONLY") and not in_profile_run
-    assert trace.count(("QKV_wait", "main")) == int(async_qkv)
     if q_group is not None:
         qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
-        if async_qkv:
-            wait_index = trace.index(("QKV_wait", "main"))
-            assert quant_index + 2 < qkv_exchange_index < gate_index < wait_index
-            if mode not in ("idle", "no_metadata"):
-                assert wait_index < trace.index(("conv", "main"))
+        if comm_mode == "CCU_SCHED":
+            assert trace.index(("pack_ready", "main")) < trace.index(("wait_pack", "aux")) < qkv_exchange_index
+            assert qkv_exchange_index < gate_index < trace.index(("join", "main"))
         else:
             assert gate_index < qkv_exchange_index
         if in_profile_run:
@@ -1093,11 +1117,8 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
                 < trace.index(("F_a", "main"))
                 < trace.index(("F_b", "main"))
                 < trace.index(("AG_wait", "main"))
-                < quant_index
+                < trace.index(("gathered_ready", "main"))
             )
-        if comm_mode == "CCU_SCHED":
-            assert trace.index(("pack_ready", "main")) < gate_index < trace.index(("wait_pack", "aux"))
-            assert trace[qkv_exchange_index + 1] == ("join", "main")
     if g_group is not None:
         gate_exchange_index = trace.index(("G_A2A", "aux"))
         assert gate_index < gate_exchange_index
@@ -1110,6 +1131,11 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     else:
         first_kernel = "verify" if speculative else "recurrent"
         assert gate_index < trace.index(("conv", "main")) < trace.index((first_kernel, "main"))
+        assert ("conv", "aux") not in trace
+        if q_group is not None:
+            assert qkv_exchange_index < trace.index(("conv", "main"))
+            if comm_mode == "CCU_SCHED":
+                assert trace.index(("join", "main")) < trace.index(("conv", "main"))
         if g_group is not None:
             assert trace.index(("conv", "main")) < gate_exchange_index < trace.index((first_kernel, "main"))
             assert trace[-3] == ("join", "main")
