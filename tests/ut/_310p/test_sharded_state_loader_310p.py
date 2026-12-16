@@ -16,7 +16,7 @@
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -58,57 +58,42 @@ class TestShardedStateLoader310(TestBase):
         """Test save_model with ND format tensors (no conversion needed)."""
         mock_get_rank.return_value = 0
         mock_filter.side_effect = lambda x: x
-        mock_tensor = MagicMock(spec=torch.Tensor)
+        weight = torch.arange(4, dtype=torch.float32).reshape(2, 2)
 
         model = MockModel()
         with (
-            patch.object(model, "state_dict", return_value={"linear.weight": mock_tensor}),
+            patch.object(model, "state_dict", return_value={"linear.weight": weight}),
             tempfile.TemporaryDirectory() as tmpdir,
         ):
             ShardedStateLoader310.save_model(model, tmpdir)
 
-            mock_save_file.assert_called_once()
+            saved_dict, saved_path = mock_save_file.call_args.args
+            self.assertIs(saved_dict["linear.weight"], weight)
+            self.assertTrue(str(saved_path).endswith("model-rank-0-part-0.safetensors"))
 
     @patch("vllm.model_executor.model_loader.ShardedStateLoader._filter_subtensors")
     def test_generate_quant_description_float_model_310(self, mock_filter):
-        """Test generate_quant_description for float model."""
+        """Float models (explicit FLOAT type or no quant config) map to FLOAT."""
         mock_filter.side_effect = lambda x: x
-        quant_config = MockQuantConfig(quant_type="FLOAT")
-        model = MockModel(quant_config=quant_config, with_int_weights=False)
+        for quant_config in (MockQuantConfig("FLOAT"), None):
+            with self.subTest(quant_config=quant_config):
+                model = MockModel(quant_config=quant_config, with_int_weights=False)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ShardedStateLoader310.generate_quant_description(model, tmpdir, quant_config)
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    ShardedStateLoader310.generate_quant_description(model, tmpdir, quant_config)
 
-            json_path = Path(tmpdir) / "parameters_type_map.json"
-            self.assertTrue(json_path.exists())
+                    json_path = Path(tmpdir) / "parameters_type_map.json"
+                    self.assertTrue(json_path.exists())
 
-            with open(json_path, encoding="utf-8") as f:
-                quant_description = json.load(f)
+                    with open(json_path, encoding="utf-8") as f:
+                        quant_description = json.load(f)
 
-            self.assertEqual(quant_description["model_quant_type"], "FLOAT")
-            self.assertEqual(quant_description["version"], "1.0.0")
-            self.assertIn("linear.weight", quant_description)
-            self.assertEqual(quant_description["linear.weight"], "FLOAT")
-            self.assertIn("linear.bias", quant_description)
-            self.assertEqual(quant_description["linear.bias"], "FLOAT")
-
-    @patch("vllm.model_executor.model_loader.ShardedStateLoader._filter_subtensors")
-    def test_generate_quant_description_no_quant_config_310(self, mock_filter):
-        """When quant_config is None, treat model as FLOAT."""
-        mock_filter.side_effect = lambda x: x
-        model = MockModel(quant_config=None, with_int_weights=False)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ShardedStateLoader310.generate_quant_description(model, tmpdir, None)
-
-            json_path = Path(tmpdir) / "parameters_type_map.json"
-            self.assertTrue(json_path.exists())
-
-            with open(json_path, encoding="utf-8") as f:
-                quant_description = json.load(f)
-
-            self.assertEqual(quant_description["model_quant_type"], "FLOAT")
-            self.assertEqual(quant_description["linear.weight"], "FLOAT")
+                self.assertEqual(quant_description["model_quant_type"], "FLOAT")
+                self.assertEqual(quant_description["version"], "1.0.0")
+                self.assertIn("linear.weight", quant_description)
+                self.assertEqual(quant_description["linear.weight"], "FLOAT")
+                self.assertIn("linear.bias", quant_description)
+                self.assertEqual(quant_description["linear.bias"], "FLOAT")
 
     @patch("vllm.model_executor.model_loader.ShardedStateLoader._filter_subtensors")
     def test_generate_quant_description_int_model_310(self, mock_filter):

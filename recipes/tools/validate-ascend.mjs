@@ -42,6 +42,25 @@ function indexedYaml(dir) {
   return files;
 }
 function workersFor(result) {
+  // Pool role argv launches a shell or supervisor on the selected host.
+  // The renderer publishes the real server argv for every process on each host.
+  if (result.deploy_type === "pd_cluster" && result.pd_launch) {
+    return ["prefill", "decode"].flatMap((pdRole) => {
+      const { nodes, node_commands: commands } = result[pdRole];
+      if (!Array.isArray(commands) || !commands.length || commands.length !== nodes) {
+        throw new Error(`Incomplete pool node commands for ${pdRole}`);
+      }
+      return commands.flatMap(({ processes }) => {
+        if (!Array.isArray(processes) || !processes.length) throw new Error(`No pool processes for ${pdRole}`);
+        return processes.map(({ id, serve_argv: argv, env }) => {
+          if (!id || !env || typeof env !== "object" || Array.isArray(env)) {
+            throw new Error(`Missing pool process ID or environment for ${pdRole}`);
+          }
+          return { role: `${pdRole}/${id}`, pdRole, argv, env };
+        });
+      });
+    });
+  }
   if (result.deploy_type === "pd_cluster") return ["prefill", "decode"].map((role) => ({ role, ...result[role] }));
   if (result.deploy_type === "multi_node") return [{ role: "head", argv: result.head_argv, env: result.env },
     ...(result.worker_argvs || []).map((argv, i) => ({ role: `worker-${i + 1}`, argv, env: result.env }))];

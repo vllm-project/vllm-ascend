@@ -25,13 +25,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         refresh_all_lora_classes()
         self._max_num_batched_tokens = max_num_batched_tokens
         self._lora_shrink_buffers: dict[tuple[int, int], torch.Tensor] = {}
+        self._lora_delta_buffers: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
         self._lora_triton_workspaces: dict[int, torch.Tensor] = {}
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
-        self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
+        self._use_torch_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        )
+        if self._use_torch_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -78,21 +79,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 device=device,
             )
 
-    def _update_base_metadata(
-        self,
-        mapping,
-        lora_index_to_id: list[int | None],
-        max_loras: int,
-        vocab_size: int,
-    ) -> None:
-        super()._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
-        if self._single_lora_mask is None:
-            return
-
-        token_count = self.indices_len[0]
-        assert token_count is not None
-        self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
-
     def update_metadata(
         self,
         mapping,
@@ -108,6 +94,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
+        if self._single_lora_mask is not None:
+            token_count = self.indices_len[0]
+            assert token_count is not None
+            self._single_lora_mask[:token_count].copy_(self._token_lora_indices[:token_count].eq(0).unsqueeze(1))
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
@@ -219,7 +209,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     def _use_sgmv(self) -> bool:
         if not self.is_prefill:
             return False
-        return not (self.ascend_device_type == AscendDeviceType._310P and self._in_graph_mode())
+        # Torch SGMV uses repeat_interleave without output_size, which needs
+        # synchronization to determine the output shape. During capture, use
+        # Torch BGMV with the existing per-token indices. Eager still uses SGMV.
+        return not (self._use_torch_ops and self._in_graph_mode())
 
     def _apply_expand(
         self,
@@ -424,6 +417,31 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.add_shrink(buffer, x, lora_a, scale)
         self.add_expand(y, buffer, lora_b, slices, add_inputs=True)
 
+    def get_lora_delta_buffer(
+        self,
+        num_tokens: int,
+        output_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return zeroed scratch for serial projection calls on this wrapper.
+
+        The caller must consume the delta before the next request on the same
+        stream. DSA disables compressor stream overlap for LoRA. Sharing by
+        output width avoids retaining a full token buffer for every layer;
+        reserving the token capacity keeps storage stable across graph sizes.
+        """
+        key = (output_size, dtype, device)
+        buffer = self._lora_delta_buffers.get(key)
+        if buffer is None or buffer.shape[0] < num_tokens:
+            buffer = torch.empty(
+                (max(num_tokens, self._max_num_batched_tokens), output_size),
+                dtype=dtype,
+                device=device,
+            )
+            self._lora_delta_buffers[key] = buffer
+        return buffer[:num_tokens].zero_()
+
     def _get_shrink_buffer(
         self,
         n_slices: int,
@@ -613,6 +631,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             buffer (Optional[torch.Tensor]):Default to None.
         """
+        if self.no_lora:
+            return
         y_org = y
         y = y.view(-1, y.shape[-1])
         x = x.view(-1, x.shape[-1])

@@ -44,8 +44,9 @@ name: Main2Main PR Maintenance
 #     /main2main --resolve-review [F001 ...]  address AI review findings / human threads
 #
 #     The command only acts on the PR it is commented on, refuses personal
-#     main2main PRs authored by anyone else, and only the PR author or a
-#     triage+ member may run it.  All commands execute through the shared
+#     main2main PRs authored by anyone else, and only the PR author, a user
+#     listed in the MAIN2MAIN_OPERATORS repository variable, or a triage+
+#     member may run it.  All commands execute through the shared
 #     _main2main_pr_job.yaml reusable workflow; --fix additionally passes its
 #     round and source-run-id through on the retry path below.
 #
@@ -139,6 +140,12 @@ jobs:
       PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
       ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
       ARGS: ${{ github.event.client_payload.slash_command.args.all }}
+      # Comma/space/newline separated GitHub logins allowed to run
+      # /main2main regardless of their repository role, so outside
+      # collaborators do not need triage. Repository variable
+      # MAIN2MAIN_OPERATORS (Settings -> Secrets and variables -> Actions ->
+      # Variables); unset means the list authorizes nobody.
+      MAIN2MAIN_OPERATORS: ${{ vars.MAIN2MAIN_OPERATORS }}
     steps:
       - name: Checkout the install script
         uses: actions/checkout@v7
@@ -179,15 +186,33 @@ jobs:
           if [ "$ACTOR" != "$PR_AUTHOR" ]; then
             ROLE=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq '.role_name // empty' || true)
           fi
+
+          # Operator allowlist. Logins are case-insensitive, like GitHub
+          # logins; a comma in the variable is just another separator, and an
+          # empty or unset list matches nobody.
+          IS_OPERATOR=false
+          ACTOR_LC=$(printf '%s' "$ACTOR" | tr '[:upper:]' '[:lower:]')
+          for LOGIN in $(printf '%s' "${MAIN2MAIN_OPERATORS:-}" | tr ',' ' '); do
+            if [ "$(printf '%s' "$LOGIN" | tr '[:upper:]' '[:lower:]')" = "$ACTOR_LC" ]; then
+              IS_OPERATOR=true
+              break
+            fi
+          done
+
+          ALLOWED=false
           case "$ACTOR:$ROLE" in
-            "$PR_AUTHOR":*) ;;
-            *:triage|*:write|*:maintain|*:admin) ;;
-            *)
-              echo "authorized=false" >> "$GITHUB_OUTPUT"
-              echo "reason=Only the PR author or users with triage+ permission can run /main2main." >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
+            "$PR_AUTHOR":*) ALLOWED=true ;;
+            *:triage|*:write|*:maintain|*:admin) ALLOWED=true ;;
           esac
+          if [ "$IS_OPERATOR" = true ]; then
+            ALLOWED=true
+            echo "authorized via MAIN2MAIN_OPERATORS"
+          fi
+          if [ "$ALLOWED" != true ]; then
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+            echo "reason=Only the PR author, a listed MAIN2MAIN_OPERATORS member, or users with triage+ permission can run /main2main." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           GUARD=$(python3 -m main2main_flow.pr_maintenance guard --pr "$PR")
           if [ "$(printf '%s' "$GUARD" | jq -r '.ok')" != "true" ]; then

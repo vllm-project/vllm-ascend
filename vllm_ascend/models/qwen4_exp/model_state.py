@@ -43,12 +43,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     preparation from :class:`Qwen4ExpModelState`, while ``prepare_attn``
     resolves to :class:`AscendMambaHybridModelState`, which builds Ascend
     attention metadata and stores it on the state for FULL aclgraph replay
-    (``update_full_graph_params`` reads ``model_state.attn_metadata``).
+    (UpdatableGraph task resolution reads model_state.attn_metadata).
     """
 
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
+    recoverssm: Any
 
     def __init__(
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
@@ -124,6 +125,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.recoverssm is not None:
+            from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
+
+            # The V2 runner keeps the registry active across the entire upstream
+            # initialization. Mamba cache views now have their final strides.
+            prepare_gdn_recoverssm(self.vllm_config, kv_cache_config)
 
     def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope
@@ -131,7 +138,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         cudagraph_mode = kwargs.get("cudagraph_mode")
         if cudagraph_mode is None and len(args) > 1:
             cudagraph_mode = args[1]
-        full_graph = cudagraph_mode == CUDAGraphMode.FULL
+        for_capture = kwargs.get("for_capture")
+        if for_capture is None and len(args) > 6:
+            for_capture = args[6]
+        full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
         with qsa_metadata_build_scope(full_graph=full_graph):
             metadata = super().prepare_attn(*args, **kwargs)
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
@@ -172,6 +182,13 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         """Bind length consumers once, after target and draft KV initialization."""
         from vllm_ascend.models.qwen4_exp.cpu_length_sync import can_skip_qwen_cpu_length_sync
 
+        drafter = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
+        draft_model = getattr(drafter, "model", None)
+        if isinstance(draft_model, nn.Module):
+            from .qsa import AscendQwen4ExpQSAAttention
+
+            layers = (layer for layer in draft_model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention))
+            self.qsa_prepared_input_adapter.register_layers(layers, is_draft=True)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return

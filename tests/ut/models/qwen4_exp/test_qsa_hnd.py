@@ -151,13 +151,13 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
 
     assert launched["grid"] == (3,)
     args = launched["args"]
-    # args: cache, slots, rows, stride_block, stride_head, stride_token, stride_dim, ...
+    # args: cache, slots, rows, source_row_map, stride_block, stride_head, stride_token, stride_dim, ...
     if is_hnd:
-        assert args[4] == cache.stride(1)
-        assert args[5] == cache.stride(2)
-    else:
-        assert args[4] == cache.stride(2)
         assert args[5] == cache.stride(1)
+        assert args[6] == cache.stride(2)
+    else:
+        assert args[5] == cache.stride(2)
+        assert args[6] == cache.stride(1)
     assert launched["kwargs"]["PAGE_SIZE"] == 128
     assert launched["kwargs"]["NUM_HEADS"] == 2
     assert launched["kwargs"]["WIDTH"] == 64
