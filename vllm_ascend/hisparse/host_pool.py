@@ -286,7 +286,9 @@ def allocate_urma_host(size: int, *, shared_singleton: bool = False) -> MappedHo
     except (ImportError, AttributeError) as exc:
         raise RuntimeError("HiSparse URMA prefetch requires a compatible MemFabric AICPU executor") from exc
     # Check cleanup hooks before acquiring resources, and copy/DVA hooks before publishing or capture.
-    required_methods = ("uninitialize", "free", "sparse_copy", "get_dva") if shared_singleton else ("uninitialize", "free", "sparse_copy")
+    required_methods = ("uninitialize", "free", "sparse_copy")
+    if shared_singleton:
+        required_methods += ("get_dva",)
     for method in required_methods:
         if not callable(getattr(arena, method, None)):
             raise AttributeError(f"MemFabric Offload requires a callable {method}")

@@ -202,6 +202,15 @@ class TestUrmaProfile(TestCase):
             data_parallel_rank=6,
         )
 
+    def test_dp_shared_bank_skips_missing_sdk(self):
+        self._pd()
+        leader = _leader()
+        with patch.dict(sys.modules, {"memfabric_hybrid": None}):
+            self.profile(leader)
+        self.probe.assert_not_called()
+        self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
+
+    @patch.dict(sys.modules, memfabric_hybrid=NS(offload=NS(Scene=NS(SHARED=1), Offload=NS(get_dva=Mock()))))
     def test_dp_shared_bank_is_opt_in_and_singleton_only(self):
         for role, enabled, tp, expect in [
             ("kv_consumer", True, 1, True),

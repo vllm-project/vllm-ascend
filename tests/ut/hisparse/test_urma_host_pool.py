@@ -131,11 +131,7 @@ def test_invalid_request_does_not_fall_back(local_pool):
 
 @pytest.mark.parametrize("method", ["uninitialize", "free", "sparse_copy", "get_dva"])
 def test_pd_shared_missing_sdk_hook_skips_initialization(monkeypatch, method):
-    import sys
-    from types import SimpleNamespace
-    from vllm_ascend.hisparse import host_pool
-
-    arena = SimpleNamespace(
+    arena = NS(
         initialize=Mock(return_value=0),
         uninitialize=Mock(),
         malloc=Mock(return_value=4096),
@@ -144,13 +140,13 @@ def test_pd_shared_missing_sdk_hook_skips_initialization(monkeypatch, method):
         get_dva=Mock(return_value=8192),
     )
     delattr(arena, method)
-    offload = SimpleNamespace(
+    offload = NS(
         Offload=lambda: arena,
-        OffloadConfig=lambda: SimpleNamespace(),
-        Executor=SimpleNamespace(AICPU="aicpu"),
-        Scene=SimpleNamespace(SHARED="shared", LOCAL="local"),
+        OffloadConfig=NS,
+        Executor=NS(AICPU="aicpu"),
+        Scene=NS(SHARED="shared", LOCAL="local"),
     )
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid", SimpleNamespace(offload=offload))
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
     monkeypatch.setitem(sys.modules, "memfabric_hybrid.offload", offload)
     monkeypatch.setattr(host_pool, "_pd_urma_owners", [])
     assert host_pool._try_pd_shared_urma(31) is None
@@ -159,11 +155,7 @@ def test_pd_shared_missing_sdk_hook_skips_initialization(monkeypatch, method):
 
 
 def test_pd_shared_sdk_type_error_falls_back_cleanly(monkeypatch):
-    import sys
-    from types import SimpleNamespace
-    from vllm_ascend.hisparse import host_pool, urma_prefetch
-
-    arena = SimpleNamespace(
+    arena = NS(
         initialize=Mock(side_effect=TypeError("incompatible OffloadConfig")),
         uninitialize=Mock(),
         malloc=Mock(return_value=4096),
@@ -171,13 +163,13 @@ def test_pd_shared_sdk_type_error_falls_back_cleanly(monkeypatch):
         sparse_copy=Mock(),
         get_dva=Mock(return_value=8192),
     )
-    offload = SimpleNamespace(
+    offload = NS(
         Offload=lambda: arena,
-        OffloadConfig=lambda: SimpleNamespace(),
-        Executor=SimpleNamespace(AICPU="aicpu"),
-        Scene=SimpleNamespace(SHARED="shared", LOCAL="local"),
+        OffloadConfig=NS,
+        Executor=NS(AICPU="aicpu"),
+        Scene=NS(SHARED="shared", LOCAL="local"),
     )
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid", SimpleNamespace(offload=offload))
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
     monkeypatch.setitem(sys.modules, "memfabric_hybrid.offload", offload)
     monkeypatch.setattr(urma_prefetch, "_device_builder", Mock())
     monkeypatch.setattr("vllm.v1.hisparse.runtime.check_hisparse_host_memory", Mock())
@@ -190,8 +182,6 @@ def test_pd_shared_sdk_type_error_falls_back_cleanly(monkeypatch):
 
 
 def test_pd_shared_urma_rejects_replacing_registered_owner(monkeypatch):
-    from vllm_ascend.hisparse import host_pool
-
     monkeypatch.setattr(host_pool, "_pd_urma_owners", [(object(), object())])
     with pytest.raises(RuntimeError, match="Restart the D worker"):
         host_pool._try_pd_shared_urma(31)

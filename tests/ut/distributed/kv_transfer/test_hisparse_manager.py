@@ -138,10 +138,12 @@ def test_core_pool_plan_selects_memfabric_allocator(
 ):
     import vllm.config as core_config
     import vllm.distributed as distributed
+    from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.hisparse import layout, runtime
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+    from vllm_ascend.hisparse import urma_group
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
@@ -164,8 +166,11 @@ def test_core_pool_plan_selects_memfabric_allocator(
             "kv_connector_extra_config": {"backend": "memcache", "load_async": True},
         }
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
+    config.model_config = NS(max_model_len=128, enforce_eager=False)
     config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
-    config.model_config = NS(max_model_len=128)
+    config.compilation_config = NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    # Keep private allocator cases independent of the host's optional URMA SDK.
+    monkeypatch.setattr(urma_group, "_is_urma_runtime_available", lambda: False)
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()
@@ -201,8 +206,6 @@ def test_core_pool_plan_selects_memfabric_allocator(
         return backing
 
     if connector in ("pd_shared_urma", "pd_shared_fallback"):
-        from vllm_ascend.hisparse import urma_group
-
         owners = []
         monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
         monkeypatch.setattr(urma_group, "can_use_urma_prefetch", lambda cfg: True)
