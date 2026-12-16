@@ -4,6 +4,10 @@
 #include <cstdint>
 
 namespace vllm_ascend::hisparse {
+// Each partition has 16 metadata words. Five are already used for counts and status.
+inline constexpr int32_t kMaxBoundaryAge = 16 - 5;
+inline constexpr int32_t kBoundaryStride = 16;  // int16 suffix lengths in one DMA block
+
 // A per-request int32 pending counter occupies one DMA block.
 inline constexpr int32_t kPendingAgeStride = 8;
 inline constexpr int32_t kAgeAlignment = 16;  // int16 slots per 32-byte block
@@ -72,10 +76,8 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_perm_words(uint64_t hot) {
 }
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_words(uint64_t hot, bool with_age = false) {
-    const uint64_t words = resolver_arch22_perm_words(hot) + kResolverArch22OrderScratchWords;
-    // RPLRU stores two int16 slot lists and an int32 tag row. The tag row
-    // becomes the int16 ages and output queue after the refill pass.
-    return with_age && 2 * hot > words ? 2 * hot : words;
+    if (with_age) return hot > 9216 ? hot : 9216;
+    return resolver_arch22_perm_words(hot) + kResolverArch22OrderScratchWords;
 }
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_bytes(uint64_t hot, bool with_age = false) {
@@ -113,6 +115,20 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint
     while (upper < kMaxAutoPow2Hash &&
            resolver_arch22_scratch_bytes(hot, upper << 1, with_age) + kPreferredExtraBytes <= ub_budget) {
         upper <<= 1;
+    }
+    // A small union can stop at 8192 even when a non-power-of-two
+    // capacity covering the full Hot row and 36 KiB of vector scratch fits.
+    if (with_age && upper < hot && hot <= kMaxAutoPow2Hash &&
+        resolver_arch22_scratch_bytes(hot, hot, true) + kPreferredExtraBytes <= ub_budget) {
+        upper = kMaxAutoPow2Hash;
+    }
+    // Preserve vector scratch when the union and the age worker's full slot
+    // partition both fit. Otherwise retain the ordinary single-group capacity.
+    if (with_age && upper >= hot && upper >= 8192) {
+        const uint64_t minimum = lower > hot ? lower : hot;
+        if (resolver_arch22_scratch_bytes(hot, minimum, true) + kPreferredExtraBytes <= ub_budget) {
+            ub_budget -= kPreferredExtraBytes;
+        }
     }
     // The caller already validated that lower fits; keep the largest usable hash.
     while (lower < upper) {

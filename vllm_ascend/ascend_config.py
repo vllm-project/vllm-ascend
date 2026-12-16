@@ -666,7 +666,7 @@ class ExpertOffloadConfig:
 @config
 class HiSparseEvictionConfig:
     policy: Literal["lru", "reuse_prioritized_lru"] = "lru"
-    probation_age: int = Field(default=4, ge=0, le=32767, strict=True)
+    probation_age: int = Field(default=4, ge=0, le=11, strict=True)
 
 
 @config

@@ -45,6 +45,7 @@ def _load_resolver():
 # Per-request pending counters and age rows must start on a 32-byte DMA block.
 _PENDING_AGE_STRIDE = 8
 _AGE_ALIGNMENT = 16
+_BOUNDARY_STRIDE = 16
 
 
 class ResolverWorkspace:
@@ -77,9 +78,8 @@ class ResolverWorkspace:
             if is_950() or hot_size % _AGE_ALIGNMENT:
                 raise ValueError("HiSparse RPLRU requires A2/A3 and Hot capacity divisible by 16")
             self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows, True)
-            # Slots with invalid tags never consume stale ages. Refills always
-            # replace the age, including after a recycled state row or reset.
-            self.ages = torch.zeros((age_state_rows, hot_size), dtype=torch.int16, device=device)
+            # Each threshold below probation_age stores a suffix length in queue order.
+            self.ages = torch.zeros((age_state_rows, _BOUNDARY_STRIDE), dtype=torch.int16, device=device)
             # A recycled row with no live tags can retain a pending count:
             # its first refill overwrites all new ages and consumes the count.
             self.pending_age = torch.zeros((age_state_rows, _PENDING_AGE_STRIDE), dtype=torch.int32, device=device)

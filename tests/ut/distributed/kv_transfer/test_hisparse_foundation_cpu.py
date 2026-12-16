@@ -613,7 +613,7 @@ def test_rplru_workspace_allocates_only_for_aligned_age_rows(monkeypatch):
         hisparse_ops.ResolverWorkspace(2, 129, 64, device, age_state_rows=2)
     workspace = hisparse_ops.ResolverWorkspace(2, 128, 64, device, age_state_rows=2)
     assert validated == [(129, 64), (128, 64, True)]
-    torch.testing.assert_close(workspace.ages, torch.zeros((2, 128), dtype=torch.int16))
+    torch.testing.assert_close(workspace.ages, torch.zeros((2, 16), dtype=torch.int16))
     torch.testing.assert_close(workspace.pending_age, torch.zeros((2, 8), dtype=torch.int32))
 
 

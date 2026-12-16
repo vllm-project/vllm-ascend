@@ -165,6 +165,7 @@ def run_resolver(
     attention_block_stride=0,
     attention_output=False,
     resident_null_block=0,
+    policy_args=(),
 ):
     device = torch.device("npu", torch.npu.current_device())
     tensors = [t.npu() for t in (logical_cpu, hot_table_cpu, requests_cpu, states_cpu, source_cpu, resident_cpu)]
@@ -215,6 +216,7 @@ def run_resolver(
         attention_block_stride,
         union_rows,
         attention_capacity,
+        *policy_args,
     )
     torch.npu.synchronize()
     return (output, counts, sh, sd, sc, dgi, lru, stats), attention
@@ -547,19 +549,22 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
 @requires_npu_graph
 @_arch22_only
 @pytest.mark.parametrize(
-    "query_rows,hot_size,cross_stream,compact",
+    "query_rows,hot_size,cross_stream,compact,with_age",
     [
-        (4, 8192, False, True),
-        (4, 16384, True, True),
-        (4, 10240, False, False),
-        (6, 12288, False, False),
-        (8, 16384, False, False),
-        (8, 20480, False, True),
-        (3, 4096, True, False),
-        (2, 4096, False, True),
+        (4, 8192, False, True, False),
+        (4, 16384, True, True, False),
+        (4, 10240, False, False, False),
+        (6, 12288, False, False, False),
+        (8, 16384, False, False, False),
+        (8, 20480, False, True, False),
+        (3, 4096, True, False, False),
+        (2, 4096, False, True, False),
+        (4, 10240, True, True, True),
     ],
 )
-def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows, hot_size, cross_stream, compact):
+def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(
+    query_rows, hot_size, cross_stream, compact, with_age
+):
     """Top-k 2048: eager, cross-stream and graph replay, with optional compact output."""
     topk, block = 2048, 128
     positions = query_rows * topk
@@ -583,6 +588,12 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     stats.zero_()
     stream = torch.Stream(device="npu") if cross_stream else None
     ready = torch.Event() if cross_stream else None
+
+    age_args = ()
+    if with_age:
+        ages = torch.zeros((1, 16), dtype=torch.int16, device="npu")
+        pending = torch.zeros((1, 8), dtype=torch.int32, device="npu")
+        age_args = (ages, 4, pending)
 
     def resolve_once():
         _resolve_op()(
@@ -613,6 +624,7 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
             block,
             union,
             blocks * block if compact else 0,
+            *age_args,
         )
 
     def forward():
@@ -659,6 +671,8 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
         dgi.fill_(-1)
         lru.copy_(torch.arange(hot_size, dtype=torch.int16)[None, :])
         stats.zero_()
+        if with_age:
+            ages.zero_()
         graph.replay()
         torch.npu.synchronize()
         torch.testing.assert_close(out.cpu(), expected)
@@ -672,6 +686,9 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
         torch.testing.assert_close(sc.cpu(), torch.zeros(query_rows, dtype=torch.int32))
         torch.testing.assert_close(stats.cpu(), torch.tensor([cold_hits + 10 * positions, union], dtype=torch.int64))
         torch.testing.assert_close(lru.cpu(), expected_lru)
+        if with_age:
+            expected_ages = torch.tensor([[union] * 4 + [0] * 12], dtype=torch.int16)
+            torch.testing.assert_close(ages.cpu(), expected_ages)
         assert stats_backing[0].item() == -73
         assert torch.all(stats_backing[3:].cpu() == -73)
     finally:
@@ -779,23 +796,28 @@ def test_hisparse_resolve_residency_int64_stats_carry(capture, request_count, in
 
 @_arch22_only
 def test_rplru_grouped_refill_and_deferred_age():
-    hot = 16
+    hot, block, topk, rows = 10240, 128, 2048, 4
 
     def tensor(data, dtype=torch.int32):
         return torch.tensor(data, dtype=dtype, device="npu")
 
-    requests = tensor([0, 0])
-    hot_table, source, resident = tensor([[10]]), tensor([[1, 2, 3]]), tensor([[2, 0, 0]])
-    tags = tensor([list(range(32, 47)) + [-1]])
+    requests = tensor([0] * rows)
+    hot_table = tensor([list(range(10, 10 + hot // block))])
+    source, resident = tensor([[1, 2, 3]]), tensor([[2, 0, 0]])
+    initial_tags = [2 * block, *range(4 * block + 1, 4 * block + hot - 1), -1]
+    tags = tensor([initial_tags])
     order = tensor([list(range(hot))], torch.int16)
-    ages = tensor([[32767, 32766, 32766, 2] + [0] * 12], torch.int16)
+    ages = tensor([[hot - 4, hot - 4, hot - 3, hot - 3] + [0] * 12], torch.int16)
     pending = torch.zeros((1, 8), dtype=torch.int32, device="npu")
-    errors = torch.empty((2, 8), dtype=torch.int32, device="npu")
+    errors = torch.empty((rows, 8), dtype=torch.int32, device="npu")
+    hot_base = 10 * block
 
     def resolve(tokens):
-        logical = tensor(tokens)
-        out = torch.empty_like(logical)
-        torch.ops._C_ascend.hisparse_resolve_residency(
+        logical = torch.full((rows, topk), -1, dtype=torch.int32, device="npu")
+        logical[:2, :2] = tensor(tokens)
+        out, resolved, attention, sh, sd = (torch.empty_like(logical) for _ in range(5))
+        sc = torch.empty_like(requests)
+        _resolve_op()(
             logical,
             hot_table,
             requests,
@@ -806,39 +828,133 @@ def test_rplru_grouped_refill_and_deferred_age():
             tags,
             order,
             out,
-            torch.empty_like(logical),
+            resolved,
             errors,
+            attention,
+            torch.empty_like(sc),
+            sh,
+            sd,
+            sc,
             None,
             None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            64,
-            hot,
-            hot,
-            hot,
+            hot + 4 * block,
+            block,
+            block,
+            block,
             0,
-            hot,
-            hot,
-            0,
+            block,
+            min(hot, rows * topk),
+            hot_base + hot,
             ages,
             4,
             pending,
         )
-        return out.cpu().tolist()
+        torch.testing.assert_close(out, attention)
+        return out[:2, :2].cpu().tolist(), sd[0, :2].cpu().tolist(), sc.cpu().tolist()
 
-    # Two Resident-only queries advance a shared request by one step.
-    assert resolve([[0, 1], [1, 0]]) == [[32, 33], [33, 32]]
+    resident_output, _, counts = resolve([[0, 1], [1, 0]])
+    assert resident_output == [[2 * block, 2 * block + 1], [2 * block + 1, 2 * block]]
+    assert counts == [0] * rows
     assert pending[0, 0].item() == 1
-    # Fill the empty slot before evicting slot 1. Keep the equal-age
-    # survivor (slot 3) ahead of both refills and move the hit to the tail.
-    assert resolve([[16, 32], [33, 32]]) == [[160, 175], [161, 175]]
-    assert errors[:, :3].cpu().tolist() == [[0, 2, 2], [0, 0, 0]]
-    assert order[0].cpu().tolist() == [2, 3, 15, 1, *range(4, 15), 0]
-    assert ages[0].cpu().tolist() == [0, 4, 32767, 4, *([2] * 11), 4]
-    assert tags[0].cpu().tolist() == [32, 49, *range(34, 47), 48]
+    # Refill the trailing hole before slot 1. Slot 3 ties the probation age.
+    output, victims, counts = resolve([[block, 2 * block], [2 * block + 1, 2 * block]])
+    assert victims == [hot_base + hot - 1, hot_base + 1]
+    assert output == [[hot_base, victims[0]], [victims[1], victims[0]]]
+    assert counts == [2] + [0] * (rows - 1)
+    assert errors[:, :3].cpu().tolist() == [[0, 2, 2]] + [[0, 0, 0]] * (rows - 1)
+    assert order[0].cpu().tolist() == [2, 3, hot - 1, 1, *range(4, hot - 1), 0]
+    assert ages[0].cpu().tolist() == [1, 1, hot - 4, hot - 4] + [0] * 12
+    initial_tags[1], initial_tags[-1] = 3 * block + 1, 3 * block
+    assert tags[0].cpu().tolist() == initial_tags
+    assert pending[0, 0].item() == 0
+
+
+@_arch22_only
+@pytest.mark.parametrize(
+    "layout", ["prefix", "mixed-prefix", "scattered", "last-hole", "full", "coincident", "dense-refill"]
+)
+def test_rplru_cooperative_scattered_holes_and_hits(layout):
+    hot, block, topk, rows = 10240, 128, 2048, 4
+    queue = torch.randperm(hot, generator=torch.Generator().manual_seed(SEED))
+    slots = torch.arange(hot, dtype=torch.int32)
+    tags = slots + block
+    if layout == "scattered":
+        tags[::13] = -1
+    elif layout == "prefix":
+        # The last hole is partway through a word on a permuted physical row.
+        tags[queue[:1795]] = -1
+    elif layout == "mixed-prefix":
+        # Include a contiguous prefix and invalidations in the young suffix.
+        tags[queue[:817]] = -1
+        tags[queue[-193::7]] = -1
+    elif layout == "last-hole":
+        # The only hole is reported by the last tag worker. Its slot may
+        # belong to a different worker after permutation.
+        tags[-1] = -1
+    hit = (tags >= 0) & (slots % 11 == 0)
+    hit_slots = queue[hit[queue]]
+    empty = queue[tags[queue] < 0]
+    occupied = queue[(tags[queue] >= 0) & ~hit[queue]]
+    # Cross every shard's holes and evict some occupied slots as well.
+    refill = 1600 if layout == "dense-refill" else 101
+    # Leave a nonempty prefix after a partial refill.
+    partial = layout == "prefix"
+    victims = empty[:513] if partial else torch.cat((empty, occupied[:refill]))
+    new_tokens = hot + torch.arange(len(victims), dtype=torch.int32)
+    selected = torch.cat((new_tokens, hit_slots.int()))
+    indices = torch.arange(rows * topk) % len(selected)
+    logical = selected[indices].view(rows, topk)
+    ages = torch.empty(hot, dtype=torch.int16)
+    ages[queue] = (5 * (hot - slots) // hot).short()
+    if layout == "coincident":
+        # Both surviving thresholds cross the same mixed tile at offset 511.
+        ages[queue[: hot // 2 - 1]] = 4
+        ages[queue[hot // 2 - 1 :]] = 0
+
+    def suffix_lengths(per_slot):
+        # Include stale slots here. Invalidation clears the tag without changing the old cuts.
+        lengths = torch.zeros(16, dtype=torch.int16)
+        for age in range(4):
+            lengths[age] = (per_slot <= age).sum()
+        return lengths
+
+    device_ages = suffix_lengths(ages)[None, :].npu()
+    deferred = 1
+    pending = torch.full((1, 8), deferred, dtype=torch.int32, device="npu")
+    source = torch.arange(1, 2 * hot // block + 1, dtype=torch.int32)[None, :]
+    actual, attention = run_resolver(
+        logical,
+        source[:, : hot // block],
+        torch.zeros(rows, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        source,
+        torch.zeros_like(source),
+        tags[None, :],
+        queue.short()[None, :],
+        block=block,
+        union_rows=rows * topk,
+        host_rows=2 * hot + block,
+        attention_capacity=2 * hot + block,
+        policy_args=(device_ages, 4, pending),
+    )
+    out, _, sh, sd, sc, final_tags, final_queue, stats = actual
+    expected_out = (torch.cat((victims, hit_slots))[indices] + block).view(rows, topk).int()
+    torch.testing.assert_close(out.cpu(), expected_out)
+    torch.testing.assert_close(attention.cpu(), expected_out)
+    torch.testing.assert_close(sc.cpu(), torch.tensor([len(victims), 0, 0, 0], dtype=torch.int32))
+    torch.testing.assert_close(sh.cpu()[0, : len(victims)], new_tokens + block)
+    torch.testing.assert_close(sd.cpu()[0, : len(victims)], victims.int() + block)
+    torch.testing.assert_close(stats.cpu(), torch.tensor([rows * topk - len(victims), len(victims)]))
+    tags[victims] = new_tokens + block
+    torch.testing.assert_close(final_tags.cpu()[0], tags)
+    ages += deferred + 1
+    ages[victims], ages[hit_slots] = 4, 0
+    survivors = occupied if partial else occupied[refill:]
+    expected_queue = torch.cat(
+        (empty[len(victims) :], survivors[ages[survivors] >= 4], victims, survivors[ages[survivors] < 4], hit_slots)
+    )
+    torch.testing.assert_close(final_queue.cpu()[0], expected_queue.short())
+    torch.testing.assert_close(device_ages.cpu()[0], suffix_lengths(ages))
     assert pending[0, 0].item() == 0
 
 

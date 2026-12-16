@@ -74,9 +74,11 @@ inline void resolve_residency(
     TORCH_CHECK(probation_age >= 0 && probation_age <= INT16_MAX, "invalid HiSparse probation age");
     TORCH_CHECK(ages.has_value() == pending_age.has_value(), "HiSparse RPLRU needs ages and pending counters");
     if (ages.has_value()) {
+        TORCH_CHECK(probation_age <= kMaxBoundaryAge, "Compact boundaries require probation_age <= 11");
         TORCH_CHECK(is_arch22_soc() && ages->device() == dgi.device() && ages->scalar_type() == at::kShort &&
-                    ages->is_contiguous() && ages->sizes() == dgi.sizes() && dgi.size(1) % kAgeAlignment == 0,
-                    "HiSparse ages require A2/A3 and an int16 tensor matching hot tags and Hot capacity divisible by 16");
+                    ages->is_contiguous() && ages->dim() == 2 && dgi.dim() == 2 && ages->size(0) == dgi.size(0) &&
+                    ages->size(1) == kBoundaryStride && dgi.size(1) % kAgeAlignment == 0,
+                    "HiSparse ages require A2/A3 and int16 [states, 16] for compact boundaries");
     }
     if (pending_age.has_value()) {
         TORCH_CHECK(ages.has_value() && pending_age->device() == dgi.device() &&
@@ -108,7 +110,7 @@ inline void resolve_residency(
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
     const bool arch22 = is_arch22_soc();
-    const bool may_alloc_coop_workspace = !ages.has_value() &&
+    const bool may_alloc_coop_workspace =
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
         topk >= 512 && (topk % 512 == 0) &&
         dgi.size(1) >= 512 && (dgi.size(1) % 512 == 0) &&

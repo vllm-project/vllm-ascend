@@ -200,15 +200,16 @@ eviction in addition to the usual INT8 HiSparse options:
 
 Hot hits reset their age to zero. Each valid Decode resolver step increments
 the age of untouched Hot rows. A refill starts at `probation_age` (an integer
-from 0 to 32767, default 4). The policy fills empty slots first, then evicts the
+from 0 to 11, default 4). The policy fills empty slots first, then evicts the
 oldest unselected Hot rows by age. This can retain frequently selected rows
 while a request scans other parts of its context.
 
-The Hot capacity must be a multiple of 16 slots. Each request state uses
-two extra bytes per Hot slot and a 32-byte pending counter row per index
-group. This policy uses one core per request group and needs more on-core
-memory than standard LRU for large Hot caches. If the workspace check fails,
-reduce the Hot capacity or the number of speculative tokens.
+Each request state per index group uses 32 bytes for age boundaries and
+32 bytes for a pending counter, independent of Hot capacity. This policy
+requires cooperative tiling on A2/A3, including 128-token blocks, a top-k
+and Hot capacity divisible by 512, and a hash table covering the Hot row.
+The resolver can use multiple cores per group or one core per group at
+high concurrency. Unsupported shapes fail validation.
 
 ### Combining HiSparse with AscendStore
 

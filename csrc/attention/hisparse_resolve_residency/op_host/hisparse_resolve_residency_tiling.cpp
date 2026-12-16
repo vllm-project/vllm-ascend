@@ -120,10 +120,13 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     OP_CHECK_IF(probationAge == nullptr || *probationAge < 0 || *probationAge > INT16_MAX,
                 OP_LOGE(context->GetNodeName(), "invalid HiSparse probation age."),
                 return ge::GRAPH_FAILED);
+    OP_CHECK_IF(withAge && *probationAge > kMaxBoundaryAge,
+                OP_LOGE(context->GetNodeName(), "Compact boundaries require probation age <= 11."),
+                return ge::GRAPH_FAILED);
     OP_CHECK_IF(withAge && (!arch22 || age->GetOriginShape().GetDimNum() != 2 ||
                           age->GetOriginShape().GetDim(0) != tagShape.GetDim(0) ||
-                          age->GetOriginShape().GetDim(1) != hot),
-                OP_LOGE(context->GetNodeName(), "HiSparse ages require arch22 and must match hot tags."),
+                          age->GetOriginShape().GetDim(1) != kBoundaryStride),
+                OP_LOGE(context->GetNodeName(), "Invalid arch22 age or boundary state shape."),
                 return ge::GRAPH_FAILED);
     const auto* pending = context->GetOutputShape(kPendingAgeOutput);
     const bool withPending = pending != nullptr && pending->GetOriginShape().GetDimNum() != 0;
@@ -274,7 +277,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const int64_t p1ColsAligned = (srcCols + 7) & ~7LL;
     const int64_t resNullBlk = *attrs->GetInt(kResidentNullBlockAttr);
     const uint64_t valsBytes = resolver_arch22_values_bytes(static_cast<uint64_t>(hot), hashSize);
-    const uint64_t legacyOrdW = resolver_arch22_order_words(static_cast<uint64_t>(hot));
+    const uint64_t legacyOrdW = resolver_arch22_order_words(static_cast<uint64_t>(hot), withAge);
     constexpr uint64_t kCoopMinOrderWords = 9ULL * 1024ULL;  // 9216 int32s: covers Step 1A/1B/2/3/4
     const uint64_t coopOrdW = std::max<uint64_t>(legacyOrdW, kCoopMinOrderWords);
     const uint64_t coopUsedB = resolver_arch22_align(hashSize * sizeof(int32_t)) + valsBytes +
@@ -285,7 +288,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const uint64_t minCoopExW = std::max<uint64_t>(
         4224ULL, std::min<uint64_t>(static_cast<uint64_t>(hot), hashSize) / 2ULL);
     const bool compactMode = (*attentionCapacity != 0);
-    const bool coopEligible = arch22 && !withAge && aivNum >= 2 &&
+    const bool coopEligible = arch22 && (!withAge || static_cast<uint64_t>(hot) <= hashSize) && aivNum >= 2 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
                               topk >= 512 && (topk % 512 == 0) &&
                               hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
@@ -303,6 +306,10 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                               *attentionBlockStride >= 128 && *attentionBlockStride <= (1LL << 24) &&
                               (!compactMode || (*attentionCapacity > 0 && *attentionCapacity <= (1LL << 30))) &&
                               coopExW >= minCoopExW;
+    // The legacy kernel does not maintain age boundaries.
+    OP_CHECK_IF(withAge && !coopEligible,
+                OP_LOGE(context->GetNodeName(), "HiSparse RPLRU requires cooperative tiling."),
+                return ge::GRAPH_FAILED);
     uint32_t coopEnabled = 0;
     uint64_t coopGroupStrideBytes = 0;
     if (coopEligible) {
