@@ -65,14 +65,13 @@ def _make_ops():
     ops.miss_src = torch.zeros(2, 1, 8, dtype=torch.int32)
     ops.miss_dst = torch.zeros(2, 1, 8, dtype=torch.int32)
     ops.miss_counts = torch.zeros(2, dtype=torch.int32)
-    ops._host_view_key = None
+    ops._host_views = {}
     ops._host_view_opened = False
-    ops._host_view_tensor = None
     ops.device = torch.device("cpu")
     return ops, copy_sfa, host_views
 
 
-def _make_inputs():
+def _make_inputs(address: int = 0):
     plan = FusedPlan(
         num_decode_tokens=2,
         num_prefill_tokens=0,
@@ -92,7 +91,7 @@ def _make_inputs():
     runtime = SimpleNamespace(
         hot=hot,
         host_cache=torch.zeros(LIM_CACHE_BLOCK_SIZE, C8_ROW_BYTES, dtype=torch.int8),
-        cache_ops=SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda dram: 0)),
+        cache_ops=SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda dram: address)),
     )
     cache = SimpleNamespace(runtime=runtime)
     return plan, cache, torch.zeros(2, 1, 256), torch.zeros(2, 1, 256)
@@ -101,6 +100,7 @@ def _make_inputs():
 def test_copy_sfa_keyword_contract(monkeypatch):
     """The compiled operator receives exactly the documented keyword set."""
     monkeypatch.setattr(fused_ops, "_stagger_step", lambda: 0)
+    monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: False)
     ops, recorder, host_views = _make_ops()
     plan, cache, query, query_rope = _make_inputs()
 
@@ -120,6 +120,39 @@ def test_copy_sfa_keyword_contract(monkeypatch):
     assert torch.equal(call["hot_block_table"], plan.hot_table)
     assert torch.equal(call["copy_src_ids"], ops.miss_src[: plan.num_decodes])
     assert torch.equal(call["copy_counts"], ops.miss_counts[: plan.num_decodes])
+
+
+def test_host_view_serves_each_layer_address(monkeypatch):
+    """Layers reach the pool through distinct registrations: every address is
+    opened once by its layer's eager forward and then served, including to
+    the captured graph (a single-slot cache thrashed across layers and made
+    capture fail on the first layer)."""
+    monkeypatch.setattr(fused_ops, "_stagger_step", lambda: 0)
+    monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: False)
+    ops, _, host_views = _make_ops()
+    plan_a, cache_a, query, query_rope = _make_inputs(address=0x1000)
+    plan_b, cache_b, _, _ = _make_inputs(address=0x2000)
+
+    ops.prepare_host_view(cache_a)
+    ops.prepare_host_view(cache_b)
+    ops.copy_sfa(plan_a, cache_a, query, query_rope, 0.125)
+    ops.copy_sfa(plan_b, cache_b, query, query_rope, 0.125)
+    monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: True)
+    ops.copy_sfa(plan_a, cache_a, query, query_rope, 0.125)
+
+    assert host_views == [0x1000, 0x2000]
+
+
+def test_host_view_unwarmed_address_raises_under_capture(monkeypatch):
+    """A device address first seen under capture raises instead of opening:
+    the graph would otherwise bake an address no eager forward validated."""
+    monkeypatch.setattr(fused_ops, "_stagger_step", lambda: 0)
+    monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: True)
+    ops, _, _ = _make_ops()
+    _, cache, _, _ = _make_inputs(address=0x1000)
+
+    with pytest.raises(RuntimeError, match="graph capture"):
+        ops.prepare_host_view(cache)
 
 
 def test_load_native_names_the_missing_operator(monkeypatch):
