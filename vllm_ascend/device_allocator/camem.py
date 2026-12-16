@@ -148,13 +148,8 @@ class CaMemAllocator(CuMemAllocator):
         unmap_and_release(allocation_handle)
 
     def _copy(self, src_ptr: int, dst_ptr: int, nbytes: int) -> None:
-        """Copy between device and host using the CANN memcpy binding."""
-        if src_ptr in self.pointer_to_data:
-            kind = 2  # ACL_MEMCPY_DEVICE_TO_HOST
-        elif dst_ptr in self.pointer_to_data:
-            kind = 1  # ACL_MEMCPY_HOST_TO_DEVICE
-        else:
-            raise RuntimeError(f"Neither copy endpoint is a CaMem allocation: {src_ptr:#x} -> {dst_ptr:#x}")
+        """Copy `nbytes` bytes from `src_ptr` to `dst_ptr`."""
+        kind = 2 if src_ptr in self.pointer_to_data else 1
         dest_max = dst_ptr + nbytes * 2
         memcpy(dst_ptr, dest_max, src_ptr, nbytes, kind)
 
