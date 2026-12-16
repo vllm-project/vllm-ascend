@@ -53,6 +53,8 @@ class MooncakePushMetadataThread(MooncakeMetadataThread):
 class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Publish D allocations through the layerwise proxy; track P sends."""
 
+    delay_free = True
+
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._metadata_thread: MooncakePushMetadataThread | None = None
@@ -105,16 +107,18 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 return
             # The proxy matches external IDs; workers retain the full D ID.
             external_request_id = request.request_id[:-9]
+            # D may replay the last prompt token. Align the published table's
+            # endpoint with the KV range requested from P, excluding that token.
+            remote_blocks = self._get_transfer_block_ids(
+                blocks.get_block_ids(), params["num_computed_tokens"] + num_external_tokens
+            )
             message = dict(
                 request_id=external_request_id,
                 remote_request_id=request.request_id,
                 token_ids=[],
                 do_remote_prefill=False,
                 do_remote_decode=True,
-                remote_block_ids=tuple(
-                    tuple(group)
-                    for group in self._get_transfer_block_ids(blocks.get_block_ids(), request.num_prompt_tokens)
-                ),
+                remote_block_ids=tuple(tuple(group) for group in remote_blocks),
                 remote_block_size=self.group_block_size,
                 remote_engine_id=self.engine_id,
                 remote_host=self.side_channel_host,
@@ -218,18 +222,18 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             )
         if req_id not in self._reqs_need_send_layerwise:
             return False, None
-        # Normal prefill output is returned only after the worker's send barrier.
-        # Transfer failures are reported to D through the worker's DONE status.
-        if normal_finish or req_id not in self._reqs_sent_to_worker:
-            if normal_finish and req_id in self._reqs_sent_to_worker:
-                # Retire worker bookkeeping on the next step; KV is already safe to free.
-                self._reqs_pending_send[req_id] = time.monotonic()
-            self._reqs_sent_to_worker.discard(req_id)
+        if req_id not in self._reqs_sent_to_worker:
             self._reqs_need_send_layerwise.pop(req_id)
             return False, None
-        # Includes cancellation: submitted WRITEs may still read P blocks.
-        self._reqs_need_send[req_id] = time.monotonic()
-        self._reqs_pending_send[req_id] = self._reqs_need_send[req_id]
+        self._reqs_pending_send[req_id] = time.monotonic()
+        if normal_finish and not self.delay_free:
+            # The worker drained WRITEs before returning this output. Notify it
+            # to retire the send state without requesting another free.
+            self._reqs_sent_to_worker.remove(req_id)
+            self._reqs_need_send_layerwise.pop(req_id)
+            return False, None
+        # Cancellation can precede the worker's step barrier.
+        self._reqs_need_send[req_id] = self._reqs_pending_send[req_id]
         return True, None
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
@@ -244,9 +248,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 self._reqs_need_send_layerwise.pop(req_id)
                 self._reqs_pending_send.pop(req_id, None)
                 self._reqs_aborted.pop(req_id, None)
-        # Normal requests were already freed; only delayed cancellations need
-        # finished_sending forwarded to core.
-        connector_output.finished_sending = finished_sending or None
+        if self.delay_free:
+            connector_output.finished_sending = finished_sending or None
 
     def set_xfer_handshake_metadata_from_workers(
         self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]

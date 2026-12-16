@@ -14,8 +14,9 @@ jobs:
     steps:
       - name: Check user authorization
         id: auth
+        env:
+          ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
         run: |
-          ACTOR='${{ github.event.client_payload.github.payload.comment.user.login }}'
           ALLOWED_USERS="bowgneo lilinsiman SOMEONEUNSEEN ZT-AIA Dawn952 earthmanylf LoganJane Tflowers-0129 evakang777 wangzhishenghw"
 
           if echo "$ALLOWED_USERS" | grep -qw "$ACTOR"; then

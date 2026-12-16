@@ -1,5 +1,7 @@
 # Persistent Incremental Csrc Build Cache
 
+This document describes the persistent incremental csrc build cache for vLLM Ascend, which adds a second-level cache that reuses individual compiler actions across CI jobs, workspaces, and repeated local source builds while the source build remains authoritative. It is intended for users who need faster csrc builds without changing build correctness.
+
 ## Overview
 
 vLLM Ascend builds native third-party libraries and many AscendC custom

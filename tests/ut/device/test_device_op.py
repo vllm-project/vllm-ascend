@@ -4,11 +4,13 @@ from unittest import mock
 
 import pytest
 import torch
+import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -57,6 +59,63 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
     else:
         assert result is None
         op.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("dtype_kind", "policy", "expected_scale_alg"),
+    [
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("torch_fp4", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.FP4_CEIL)),
+        ("fp8", DynamicMXQuantScaleAlg.CEIL, int(DynamicMXQuantScaleAlg.CEIL)),
+        ("torch_npu_fp4", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
+        ("fp8", DynamicMXQuantScaleAlg.MAX_EXPONENT, int(DynamicMXQuantScaleAlg.MAX_EXPONENT)),
+    ],
+)
+def test_a5_mx_input_quantization_selects_scale_algorithm(dtype_kind, policy, expected_scale_alg):
+    dtype = {
+        "torch_npu_fp4": torch_npu.float4_e2m1fn_x2,
+        "torch_fp4": torch.float4_e2m1fn_x2,
+        "fp8": torch.float8_e4m3fn,
+    }[dtype_kind]
+    x = torch.ones(4, 128, dtype=torch.bfloat16)
+    quantized = torch.empty(4, 128 if dtype_kind == "fp8" else 64, dtype=torch.uint8)
+    raw_scale = torch.empty(4, 4, dtype=torch.uint8)
+    with (
+        mock.patch(
+            "vllm_ascend.quantization.utils.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        mock.patch("vllm.forward_context.is_forward_context_available", return_value=True),
+        mock.patch(
+            "vllm.forward_context.get_forward_context",
+            return_value=SimpleNamespace(additional_kwargs={"dynamic_mx_quant_scale_alg": policy}),
+        ),
+        mock.patch(
+            "vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant", return_value=(quantized, raw_scale)
+        ) as quant,
+    ):
+        actual, actual_scale = A5DeviceAdaptor.npu_dynamic_quant(x, act_quant_type=dtype, use_mxfp_quant=True)
+    quant.assert_called_once_with(x, dst_type=dtype, scale_alg=expected_scale_alg)
+    assert actual is quantized
+    assert actual_scale.shape == (4, 2, 2)
+
+
+def test_a5_mx_input_quantization_reuses_existing_scale():
+    x = torch.empty(4, 64, dtype=torch.uint8)
+    scale_2d = torch.empty(4, 4, dtype=torch.uint8)
+    scale_3d = torch.empty(4, 2, 2, dtype=torch.uint8)
+    with mock.patch("vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant") as quant:
+        out_x_2d, out_scale_2d = A5DeviceAdaptor.npu_dynamic_quant(
+            x, scale_2d, act_quant_type=torch_npu.float4_e2m1fn_x2, use_mxfp_quant=True
+        )
+        out_x_3d, out_scale_3d = A5DeviceAdaptor.npu_dynamic_quant(
+            x, scale_3d, act_quant_type=torch_npu.float4_e2m1fn_x2, use_mxfp_quant=True
+        )
+    quant.assert_not_called()
+    assert out_x_2d is x
+    assert out_scale_2d.shape == (4, 2, 2)
+    assert out_x_3d is x
+    assert out_scale_3d is scale_3d
 
 
 def test_deepseek_v41_backend_is_device_routed():
@@ -309,9 +368,9 @@ def test_a5_forward_unpacks_cache_without_indexer(compress_ratio):
     compressed, swa, state = (torch.empty(0) for _ in range(3))
     layer = SimpleNamespace(
         compress_ratio=compress_ratio,
-        swa_cache_layer=SimpleNamespace(kv_cache=[swa]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-        dsa_attn=SimpleNamespace(kv_cache=[compressed]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(swa,)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+        dsa_attn=SimpleNamespace(kv_cache=(compressed,)),
     )
     with mock.patch(
         "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE",
@@ -338,12 +397,12 @@ def test_a5_indexer_reconstructs_combined_cache_from_shared_components():
     state = torch.empty(0)
     layer = SimpleNamespace(
         compress_ratio=4,
-        swa_cache_layer=SimpleNamespace(kv_cache=[torch.empty(0)]),
-        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[torch.empty(0)])),
-        dsa_attn=SimpleNamespace(kv_cache=[torch.empty(0)]),
+        swa_cache_layer=SimpleNamespace(kv_cache=(torch.empty(0),)),
+        compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(torch.empty(0),))),
+        dsa_attn=SimpleNamespace(kv_cache=(torch.empty(0),)),
         indexer=SimpleNamespace(
-            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=[state])),
-            k_cache=SimpleNamespace(kv_cache=[data, scales]),
+            compressor=SimpleNamespace(state_cache=SimpleNamespace(kv_cache=(state,))),
+            k_cache=SimpleNamespace(kv_cache=(data, scales)),
         ),
     )
     with mock.patch(
