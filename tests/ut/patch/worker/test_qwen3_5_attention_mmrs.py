@@ -33,6 +33,7 @@ def case(monkeypatch):
     monkeypatch.setattr(mmrs, "is_forward_context_available", lambda: True)
     context = SimpleNamespace(attn_metadata={})
     monkeypatch.setattr(mmrs, "get_forward_context", lambda: context)
+    monkeypatch.setattr(qwen, "get_forward_context", lambda: context)
     monkeypatch.setattr(mmrs.torch_npu, "npu_mm_reduce_scatter_base", Mock(), raising=False)
     monkeypatch.setattr(mmrs.torch_npu, "get_npu_format", lambda _: mmrs.ACL_FORMAT_FRACTAL_ND, raising=False)
     proj = Mock(spec=qwen.AscendRowParallelLinear)

@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.attention import gdn
 from vllm_ascend.ops import gdn_agmm
 from vllm_ascend.patch.worker import patch_qwen3_5
 
@@ -32,9 +33,12 @@ def case(monkeypatch):
     proj = torch.nn.Linear(4096, 2560, bias=False, device="meta", dtype=torch.bfloat16)
     proj.quant_method = UnquantizedLinearMethod()
     proj.gather_output = False
-    layer = SimpleNamespace(
-        vllm_config=config, prefix="gdn", gqa_interleaved_layout=False, in_proj_qkvz=proj, out_proj=None
-    )
+    layer = torch.nn.Module()
+    layer.vllm_config = config
+    layer.prefix = "gdn"
+    layer.gqa_interleaved_layout = False
+    layer.in_proj_qkvz = proj
+    layer.out_proj = None
     shard = torch.empty(2048, 4096, device="meta", dtype=torch.bfloat16)
     op = Mock(return_value=(object(), object()))
     monkeypatch.setattr(gdn_agmm.torch_npu, "npu_all_gather_base_mm", op, raising=False)
@@ -73,7 +77,26 @@ def test_unvalidated_or_padded_rows(case, tokens):
     case.op.assert_not_called()
 
 
-@pytest.mark.parametrize("reason", ["profile", "mixed", "spec", "pcp", "quant", "layout", "hardware", "mode", "graph"])
+@pytest.mark.parametrize("reason", ["pcp", "hardware", "mode", "graph", "lora", "tp"])
+def test_static_eligibility(case, reason, monkeypatch):
+    config = case.layer.vllm_config
+    assert gdn_agmm.supports_gdn_agmm(case.layer, config)
+    if reason == "pcp":
+        config.parallel_config.prefill_context_parallel_size = 2
+    elif reason == "hardware":
+        case.profile.supports.return_value = False
+    elif reason == "mode":
+        monkeypatch.delenv("HCCL_OP_EXPANSION_MODE")
+    elif reason == "graph":
+        config.model_config.enforce_eager = False
+    elif reason == "lora":
+        config.lora_config = object()
+    elif reason == "tp":
+        config.parallel_config.tensor_parallel_size = 4
+    assert not gdn_agmm.supports_gdn_agmm(case.layer, config)
+
+
+@pytest.mark.parametrize("reason", ["profile", "mixed", "spec", "quant", "layout", "hook", "override"])
 def test_fallback_precedes_collective(case, reason, monkeypatch):
     if reason == "profile":
         case.context.attn_metadata = None
@@ -81,29 +104,30 @@ def test_fallback_precedes_collective(case, reason, monkeypatch):
         case.meta.num_decodes = 1
     elif reason == "spec":
         case.meta.num_spec_decodes = 1
-    elif reason == "pcp":
-        case.layer.vllm_config.parallel_config.prefill_context_parallel_size = 2
     elif reason == "quant":
         case.layer.in_proj_qkvz.quant_method = object()
     elif reason == "layout":
         monkeypatch.setattr(gdn_agmm, "is_internal_npu_format", lambda _: True)
-    elif reason == "hardware":
-        case.profile.supports.return_value = False
-    elif reason == "mode":
-        monkeypatch.delenv("HCCL_OP_EXPANSION_MODE")
-    elif reason == "graph":
-        case.layer.vllm_config.model_config.enforce_eager = False
+    elif reason == "hook":
+        case.layer.register_forward_pre_hook(Mock())
+    elif reason == "override":
+        case.layer.forward = Mock()
     assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384) is None
     case.op.assert_not_called()
 
 
-def test_decoder_reuses_gathered_input(monkeypatch):
-    gathered, projected = object(), object()
-    monkeypatch.setattr(patch_qwen3_5, "try_gdn_agmm", lambda *_: (gathered, projected))
-    gather = Mock()
-    monkeypatch.setattr(patch_qwen3_5, "sp_all_gather", gather)
-    monkeypatch.setattr(patch_qwen3_5, "sp_reduce_scatter", lambda x: x)
-    monkeypatch.setattr(patch_qwen3_5, "_sequence_parallel_dense_mlp_forward", lambda _, x: x)
+def test_decoder_reuses_gathered_input(case, monkeypatch):
+    class Attention(torch.nn.Module):
+        forward = gdn.AscendGatedDeltaNetAttention.forward
+
+    attn = Attention()
+    attn.prefix = "gdn"
+    attn.gqa_interleaved_layout = False
+    attn.use_packed_gdn = True
+    attn.tp_size, attn.num_v_heads, attn.head_v_dim = 8, 8, 2
+    attn.in_proj_qkvz = case.layer.in_proj_qkvz
+    attn.in_proj_ba = Mock(return_value=(object(), None))
+    attn.out_proj = lambda x: (x, None)
     layer = Mock(
         spec=patch_qwen3_5.AscendQwen3_5DecoderLayer,
         use_attn_reduce_scatter_for_moe=True,
@@ -111,9 +135,22 @@ def test_decoder_reuses_gathered_input(monkeypatch):
         layer_scale=False,
         input_layernorm=lambda x: x,
         post_attention_layernorm=lambda x, r: (x, r),
-        linear_attn=Mock(),
+        linear_attn=attn,
         mlp=None,
     )
-    patch_qwen3_5.AscendQwen3_5DecoderLayer.forward(layer, torch.zeros(2, 2), None, torch.arange(4))
+    gather, core = Mock(), Mock()
+    monkeypatch.setattr(patch_qwen3_5, "_QWEN3_5_LAYER_ORIGINAL_INIT", lambda *args, **kwargs: None)
+    monkeypatch.setattr(patch_qwen3_5, "enable_dense_sp", lambda _: False)
+    monkeypatch.setattr(patch_qwen3_5, "sp_all_gather", gather)
+    monkeypatch.setattr(patch_qwen3_5, "sp_reduce_scatter", lambda x: x)
+    monkeypatch.setattr(patch_qwen3_5, "_sequence_parallel_dense_mlp_forward", lambda _, x: x)
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: case.context)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", core, raising=False)
+    projected = torch.empty(16384, 2560, device="meta", dtype=torch.bfloat16)
+    gathered = torch.empty(16384, 4096, device="meta", dtype=torch.bfloat16)
+    case.op.return_value = projected, gathered
+    patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp(layer, case.layer.vllm_config, "linear_attention")
+    patch_qwen3_5.AscendQwen3_5DecoderLayer.forward(layer, case.shard, None, torch.arange(16384))
     gather.assert_not_called()
-    layer.linear_attn.assert_called_once_with(hidden_states=gathered, projected_qkvz=projected)
+    attn.in_proj_ba.assert_called_once_with(gathered)
+    assert core.call_args.args[0] is projected

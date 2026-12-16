@@ -576,6 +576,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
+    ):
+        return AscendGatedDeltaNetAttention._forward_impl(self, hidden_states, output)
+
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor = None,
         *,
         projected_qkvz: torch.Tensor | None = None,
     ):

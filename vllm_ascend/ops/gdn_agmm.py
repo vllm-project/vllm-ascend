@@ -15,21 +15,31 @@ from vllm_ascend.utils import is_internal_npu_format
 
 # Limit dispatch to the measured BF16 prefill tile. In particular the
 # gathered rows must not include SP padding or the BA projection sees it.
-_TP_SIZE = 8
-_PREFILL_TOKENS = 16384
+QWEN_SP_TP_SIZE = 8
+QWEN_SP_PREFILL_TOKENS = 16384
 _HIDDEN_SIZE = 4096
 _LOCAL_QKVZ_SIZE = 2560
 
 
-def _supports_gdn_agmm(layer) -> bool:
-    config = layer.vllm_config
+def supports_qwen_sp_fusion(config) -> bool:
+    """Both Qwen3.5 projections were validated only for eager TP8 with CCU."""
+    return (
+        config.parallel_config.tensor_parallel_size == QWEN_SP_TP_SIZE
+        and config.model_config.enforce_eager
+        and os.getenv("HCCL_OP_EXPANSION_MODE") == "CCU_SCHED"
+    )
+
+
+def supports_gdn_agmm(layer, config) -> bool:
+    """Check immutable configuration once, before the first forward."""
     parallel = config.parallel_config
     return (
-        config.model_config.enforce_eager
+        supports_qwen_sp_fusion(config)
         and config.lora_config is None
-        and parallel.tensor_parallel_size == _TP_SIZE
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
+        and get_current_hardware_profile().supports(HardwareCapability.ALL_GATHER_MATMUL_CCU)
+        and callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
         and not layer.gqa_interleaved_layout
         and not hasattr(layer, "in_proj_qkv")
         and getattr(layer.out_proj, "pcp_group", None) is None
@@ -61,20 +71,25 @@ def _qkvz_weight(proj) -> torch.Tensor | None:
 def try_gdn_agmm(layer, shard: torch.Tensor, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return the gathered input and local QKVZ, or leave both operations to the caller."""
     if (
-        num_tokens != _PREFILL_TOKENS
-        or shard.shape != (_PREFILL_TOKENS // _TP_SIZE, _HIDDEN_SIZE)
+        num_tokens != QWEN_SP_PREFILL_TOKENS
+        or shard.shape != (QWEN_SP_PREFILL_TOKENS // QWEN_SP_TP_SIZE, _HIDDEN_SIZE)
         or shard.dtype != torch.bfloat16
-        or not get_current_hardware_profile().supports(HardwareCapability.ALL_GATHER_MATMUL_CCU)
-        or os.getenv("HCCL_OP_EXPANSION_MODE") != "CCU_SCHED"
-        or not callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
-        or not _supports_gdn_agmm(layer)
+        # The preprojected path calls the GDN implementation directly.
+        or "forward" in vars(layer)
+        or layer._forward_hooks
+        or layer._forward_pre_hooks
         or not is_forward_context_available()
     ):
         return None
 
     metadata = get_forward_context().attn_metadata
     meta = metadata.get(layer.prefix) if isinstance(metadata, dict) else None
-    if meta is None or meta.num_prefills <= 0 or meta.num_decodes or meta.num_spec_decodes:
+    if (
+        meta is None
+        or getattr(meta, "num_prefills", 0) <= 0
+        or getattr(meta, "num_decodes", None) != 0
+        or getattr(meta, "num_spec_decodes", 0)
+    ):
         return None
 
     weight = _qkvz_weight(layer.in_proj_qkvz)
@@ -82,7 +97,7 @@ def try_gdn_agmm(layer, shard: torch.Tensor, num_tokens: int) -> tuple[torch.Ten
         return None
 
     group = get_tp_group()
-    if group.world_size != _TP_SIZE:
+    if group.world_size != QWEN_SP_TP_SIZE:
         return None
     if not hasattr(layer, "_agmm_hcom"):
         backend = group.device_group._get_backend(torch.device("npu"))

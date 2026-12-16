@@ -24,6 +24,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
@@ -46,7 +47,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
-from vllm_ascend.ops.gdn_agmm import try_gdn_agmm
+from vllm_ascend.ops.gdn_agmm import QWEN_SP_PREFILL_TOKENS, supports_gdn_agmm, supports_qwen_sp_fusion, try_gdn_agmm
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
@@ -244,13 +245,17 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 hidden_states, residual, self.input_layernorm, self.self_attn.qkv_proj
             )
 
-        fused_input = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens) if use_sp and is_gdn else None
+        fused_input = None
+        if use_sp and is_gdn and getattr(self, "_use_gdn_agmm", False):
+            fused_input = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens)
         if use_sp and fused_input is None:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if fused_input is not None:
             # BA consumes the gathered input. Release both buffers before the MLP.
-            hidden_states = self.linear_attn(hidden_states=fused_input[0], projected_qkvz=fused_input[1])
+            hidden_states = AscendGatedDeltaNetAttention._forward_impl(
+                self.linear_attn, fused_input[0], projected_qkvz=fused_input[1]
+            )
             del fused_input
         elif is_gdn:
             hidden_states = self.linear_attn(hidden_states=hidden_states)
@@ -306,19 +311,26 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 
 
 # Limit the eager CCU path to the measured Qwen3.5 output projection tile.
-_MMRS_TP_SIZE = 8
 _MMRS_WEIGHT_SHAPE = (4096, 1024)
-_MMRS_PREFILL_TOKENS = 16384
+
+
+class _QwenAttentionMMRS(SequenceParallelMMReduceScatterOp):
+    def _can_fuse(self, x: torch.Tensor) -> bool:
+        if not super()._can_fuse(x):
+            return False
+        # GDN counts speculative rows separately from ordinary decode rows.
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, dict):
+            metadata = metadata.get(self.attention_layer_name)
+        return not getattr(metadata, "num_spec_decodes", 0)
 
 
 def _install_attention_mmrs(layer, config: VllmConfig) -> bool:
     """Move the SP reduction into a compatible attention output projection."""
     if (
         not layer.use_attn_reduce_scatter_for_moe
-        or config.parallel_config.tensor_parallel_size != _MMRS_TP_SIZE
-        or not config.model_config.enforce_eager
+        or not supports_qwen_sp_fusion(config)
         or layer.layer_scale
-        or os.getenv("HCCL_OP_EXPANSION_MODE") != "CCU_SCHED"
         or not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE)
     ):
         return False
@@ -342,10 +354,10 @@ def _install_attention_mmrs(layer, config: VllmConfig) -> bool:
     ):
         return False
 
-    op = SequenceParallelMMReduceScatterOp(
-        proj, attention_layer_name=name, min_tokens=_MMRS_PREFILL_TOKENS, max_tokens=_MMRS_PREFILL_TOKENS + 1
+    op = _QwenAttentionMMRS(
+        proj, attention_layer_name=name, min_tokens=QWEN_SP_PREFILL_TOKENS, max_tokens=QWEN_SP_PREFILL_TOKENS + 1
     )
-    if not op.is_supported:
+    if not op.enabled:
         return False
     # Both the fused and ordinary MMRS paths now return a token shard.
     proj.custom_op = op
@@ -363,7 +375,14 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
     self._attention_owns_reduce_scatter = _install_attention_mmrs(self, vllm_config)
-    if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
+    dense_sp = enable_dense_sp(vllm_config)
+    self._use_gdn_agmm = (
+        layer_type == "linear_attention"
+        and (self.use_attn_reduce_scatter_for_moe or dense_sp)
+        and getattr(type(self.linear_attn), "forward", None) is AscendGatedDeltaNetAttention.forward
+        and supports_gdn_agmm(self.linear_attn, vllm_config)
+    )
+    if not dense_sp or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag
     # drives Qwen3NextModel's entry chunk / exit all-gather, the MTP head's
