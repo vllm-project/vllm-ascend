@@ -222,7 +222,7 @@ def _active_prefill_num_reqs(
     """Return real prefill requests, ignoring FIA/SP tail padding segments."""
     if num_prefills <= 0 or num_prefill_tokens <= 0:
         return 0
-    qsl_cpu = query_start_loc_cpu.detach().cpu()
+    qsl_cpu = query_start_loc_cpu
     num_reqs_fia = int(qsl_cpu.shape[0] - 1)
     active = 0
     tokens_accounted = 0
@@ -549,7 +549,13 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             prefill_end = num_decodes + active_prefills
             prefill_query_lens_cpu = qsl_cpu[num_decodes + 1 : prefill_end + 1] - qsl_cpu[num_decodes:prefill_end]
             prefill_context_lens = self.context_len_buffer[num_decodes:prefill_end]
-            prefill_seq_lens_cpu = seq_lens[num_decodes:prefill_end].detach().cpu()
+            # Prefer the runner-maintained CPU copy over a blocking D2H sync
+            # (same pattern as dsa_v1); seq_lens itself stays the fallback.
+            seq_lens_cpu = getattr(common_attn_metadata, "seq_lens_cpu", None)
+            if seq_lens_cpu is not None:
+                prefill_seq_lens_cpu = seq_lens_cpu[num_decodes:prefill_end]
+            else:
+                prefill_seq_lens_cpu = seq_lens[num_decodes:prefill_end].detach().cpu()
             prefill_context_lens.copy_(
                 (prefill_seq_lens_cpu - prefill_query_lens_cpu).to(
                     device=self.context_len_buffer.device,
@@ -1245,7 +1251,13 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             active_prefills = _active_prefill_num_reqs(num_prefills, num_prefill_tokens, qsl_cpu, num_decodes)
             prefill_end = num_decodes + active_prefills
             prefill_kv_lens = seq_lens[num_decodes:prefill_end]
-            prefill_kv_lens_cpu = prefill_kv_lens.detach().cpu()
+            # Prefer the runner-maintained CPU copy over a blocking D2H sync
+            # (same pattern as dsa_v1); the device slice stays live below.
+            seq_lens_cpu = getattr(common_attn_metadata, "seq_lens_cpu", None)
+            if seq_lens_cpu is not None:
+                prefill_kv_lens_cpu = seq_lens_cpu[num_decodes:prefill_end]
+            else:
+                prefill_kv_lens_cpu = prefill_kv_lens.detach().cpu()
             prefill_block_lens_cpu = torch.div(
                 prefill_kv_lens_cpu + self.block_size - 1,
                 self.block_size,
