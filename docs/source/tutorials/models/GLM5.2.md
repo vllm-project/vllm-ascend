@@ -13,6 +13,8 @@
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, PP2 Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
 GLM-5.3 is officially supported in vLLM Ascend v0.34.0.
+The [v0.30.0 release](../../user_guide/release_notes.md#v0300-20261029) also supports GLM-5.2 and GLM-5.3.
+
 The GLM-5.3 PD examples for 950DT and the A3 PD examples in Section 5.1
 target v0.34.0 and main. Other examples follow the `releases/v0.30.0`
 deployment configurations.
@@ -3177,7 +3179,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               --reasoning-parser glm47 \
               --async-scheduling \
               --enable-prefix-caching \
-              --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+              --compilation-config '{"cudagraph_mode": "PIECEWISE"}' \
               --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp", "enforce_eager":true}' \
                 --kv-transfer-config '{
                   "kv_connector": "MultiConnector",
@@ -3317,7 +3319,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               --reasoning-parser glm47 \
               --async-scheduling \
               --enable-prefix-caching \
-              --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+              --compilation-config '{"cudagraph_mode": "PIECEWISE"}' \
               --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp", "enforce_eager":true}' \
                 --kv-transfer-config '{
                   "kv_connector": "MultiConnector",
@@ -3443,9 +3445,11 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     - Both roles use `--max-model-len 135000`. Prefill sets 500 sequences
       and 16384 batched tokens; Decode sets 60 and 360 per engine.
       MTP uses one speculative token on Prefill and five on Decode.
-    - `MultiConnector` combines layerwise `MooncakeConnectorV2` transfer
-      with layerwise `AscendStoreConnector` pooling on both roles.
-      Mooncake uses base port `29100` on Prefill and `29200` on Decode.
+    - `MooncakeConnectorV2` transfers KV cache layer by layer from Prefill
+      (base port `29100`) to Decode (base port `29200`).
+    - Both roles set `use_layerwise=true` for `AscendStoreConnector`, which
+      requires `PIECEWISE` graph mode on Decode. Only Prefill reads from and
+      writes to the pool. Decode receives KV cache through Mooncake.
     - Both Prefill nodes enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup)
       and prefetch four layers. Both roles set `lookup_rpc_port` to `520`.
     - Both roles enable prefix caching and FP8 attention and indexer KV caches
@@ -6164,7 +6168,6 @@ Select the tab that matches your deployment hardware.
       are configured on both roles.
     - Prefill uses TP16 with expert parallelism, FlashComm1, shared-expert DP,
       chunked prefill, prefix caching, async scheduling and fused MC2 mode 2.
-      Decode enables prefix
       Decode uses prefix caching, recomputation scheduling, fused MC2 mode 2
       and shared-expert DP.
     - MTP uses an eager draft with one speculative token on Prefill and five
