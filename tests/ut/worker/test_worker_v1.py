@@ -28,6 +28,7 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.pp_transport import HcclTransport
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker import worker as worker_module
 
@@ -39,7 +40,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
     @patch("vllm.config.get_current_vllm_config", side_effect=AssertionError("No current config"))
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
+    @patch("vllm_ascend.distributed.pp_transport.get_tp_group")
     def test_transport_without_current_config(self, tp_group, pp_group, ascend_config, _current_config):
         from vllm_ascend.worker.worker import NPUWorker
 
@@ -59,7 +60,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                         )
                     )
                     worker.log_memory_stats = MagicMock()
-                    worker._pp_send_work = []
+                    worker._pp_transport = HcclTransport(worker.vllm_config)
                     worker.profiler = None
                     output = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
                     output.kv_connector_output = None
@@ -1146,7 +1147,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = None
 
             # Set as first rank
             mock_pp_group = MagicMock()
@@ -1192,7 +1193,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = MagicMock()
             worker.profiler.step.side_effect = lambda: call_order.append("step")
-            worker._pp_send_work = []
+            worker._pp_transport = None
 
             mock_pp_group = MagicMock()
             mock_pp_group.is_first_rank = True
@@ -1217,9 +1218,9 @@ class TestNPUWorker(TestBase):
             self.assertEqual(result, mock_model_output)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
+    @patch("vllm_ascend.distributed.pp_transport.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
+    @patch("vllm_ascend.distributed.pp_transport.get_tp_group")
     def test_execute_model_middle_rank(
         self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
     ):
@@ -1240,7 +1241,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = HcclTransport(worker.vllm_config)
 
             # Set as middle rank (not first, not last)
             mock_pp_group = MagicMock()
@@ -1301,7 +1302,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = HcclTransport(worker.vllm_config)
 
             # Set as non-last rank
             mock_pp_group = MagicMock()
@@ -1607,11 +1608,10 @@ class TestNPUWorker(TestBase):
     def test_hccl_sleep_wakeup_manager_sleep_waits_and_destroys(self):
         from vllm_ascend.device_allocator.sleep_mem_optimized import HcclSleepWakeupManager
 
-        worker = MagicMock()
-        handle = MagicMock()
-        worker._pp_send_work = [handle]
-        saver = HcclSleepWakeupManager(MagicMock(), worker)
-        saver._destroyed = False
+        transport = HcclTransport(MagicMock())
+        events = MagicMock()
+        events.destroy.return_value = 2
+        transport.send_work = [events.handle]
 
         with (
             patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.distributed.is_available", return_value=True),
@@ -1619,18 +1619,22 @@ class TestNPUWorker(TestBase):
                 "vllm_ascend.device_allocator.sleep_mem_optimized.torch.distributed.is_initialized",
                 return_value=True,
             ),
-            patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.synchronize") as mock_synchronize,
+            patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.synchronize", events.sync),
             patch(
                 "vllm_ascend.device_allocator.sleep_mem_optimized.HcclSleepWakeupManager.destroy_hccl",
-                return_value=2,
-            ) as mock_destroy,
+                events.destroy,
+            ),
         ):
-            saver.sleep()
-
-        handle.wait.assert_called_once()
-        self.assertEqual(worker._pp_send_work, [])
-        mock_synchronize.assert_called_once()
-        mock_destroy.assert_called_once()
+            for worker, expected in (
+                (SimpleNamespace(_pp_transport=transport), [call.handle.wait(), call.sync(), call.destroy()]),
+                (SimpleNamespace(_pp_transport=None), [call.sync(), call.destroy()]),
+                (SimpleNamespace(), [call.sync(), call.destroy()]),
+            ):
+                with self.subTest(worker=worker):
+                    events.reset_mock()
+                    HcclSleepWakeupManager(MagicMock(), worker).sleep()
+                    self.assertEqual(events.mock_calls, expected)
+        self.assertEqual(transport.send_work, [])
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
     def test_initialize_from_config_without_sleep_mode(self, mock_ensure_kv_transfer):

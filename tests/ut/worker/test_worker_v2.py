@@ -15,6 +15,7 @@ from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.distributed.pp_transport import HcclTransport
 from vllm_ascend.utils import vllm_version_is
 
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -206,6 +207,19 @@ class TestNPUWorkerV2(TestBase):
         self.assertIs(worker.model_runner, runner)
         report_usage_stats.assert_not_called()
 
+    @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
+    @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    def test_load_model_reuses_pp_transport(self, _mock_shared_tp, _mock_has_ec_transfer):
+        worker = self._make_worker_for_lifecycle_test()
+        worker._pp_transport = None
+        worker.vllm_config.parallel_config.pipeline_parallel_size = 2
+        worker.load_model()
+        transport = worker._pp_transport
+        self.assertIsInstance(transport, HcclTransport)
+
+        worker.load_model()
+        self.assertIs(worker._pp_transport, transport)
+
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
@@ -261,9 +275,9 @@ class TestNPUWorkerV2(TestBase):
         mock_ec_shutdown.assert_called_once_with()
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
+    @patch("vllm_ascend.distributed.pp_transport.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
+    @patch("vllm_ascend.distributed.pp_transport.get_tp_group")
     def test_execute_model_middle_rank_pp(
         self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
     ):
@@ -281,7 +295,7 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = HcclTransport(worker.vllm_config)
 
             mock_pp_group = MagicMock()
             mock_pp_group.is_first_rank = False
@@ -325,7 +339,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.is_pooling_model = True
             worker.vllm_config = MagicMock()
             worker.profiler = None
-            worker._pp_send_work = []
+            worker._pp_transport = None
 
             pooling_output = ModelRunnerOutput(req_ids=[])
             worker.model_runner.execute_model.return_value = None

@@ -44,13 +44,13 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from vllm_ascend.attention.context_parallel.common_cp import use_dcp_q_replicate
-from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
-from vllm_ascend.utils import is_mtp_layer, should_reuse_topk, vllm_version_is
-from vllm_ascend.worker.v2 import pp_transport
-from vllm_ascend.worker.v2.pp_transport import (
+from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
+from vllm_ascend.distributed.pp_transport.pp_util import (
     PPTransportDataType,
     configure_pp_topk_transport,
 )
+from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
+from vllm_ascend.utils import is_mtp_layer, should_reuse_topk, vllm_version_is
 
 
 def _should_skip_indexer_init(

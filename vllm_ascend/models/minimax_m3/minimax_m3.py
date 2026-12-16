@@ -115,6 +115,9 @@ from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardwa
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
+from vllm_ascend.distributed.pp_transport.pp_util import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
+)
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -146,9 +149,6 @@ from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layou
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, is_rl_weight_update_enabled
-from vllm_ascend.worker.v2.pp_transport import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
-)
 
 _FP8_E4M3_MAX = 448.0
 _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144

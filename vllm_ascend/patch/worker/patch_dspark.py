@@ -53,7 +53,7 @@ from vllm.config import ParallelConfig, SpeculativeConfig, VllmConfig, replace
 from vllm.distributed.parallel_state import get_pp_group
 
 from vllm_ascend.ascend_config import draft_config_context
-from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 
 _original_dspark_init = speculator_module.DSparkSpeculator.__init__
 _original_get_draft_quant_config = model_utils.get_draft_quant_config
