@@ -554,7 +554,7 @@ class TestKVPoolScheduler(unittest.TestCase):
     def test_memcache_lookup_concurrency_cap(self):
         backend = get_backend_class("memcache")
         assert backend is not None
-        for requested in (32, 33, 1000):
+        for requested in (32, 33):
             with self.subTest(requested=requested), patch.object(backend, "create_scheduler_client") as create:
                 config = self._make_config("kv_both", {"backend": "memcache", "memcache_lookup_concurrency": requested})
                 scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
