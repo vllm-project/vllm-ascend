@@ -832,7 +832,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -905,7 +904,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
@@ -1780,7 +1778,6 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -1855,7 +1852,6 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
     export VLLM_RPC_TIMEOUT=3600000
     export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
