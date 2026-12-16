@@ -1,0 +1,7 @@
+pr: 26507
+entries:
+  - category: feature
+    text: >-
+      The non-layerwise P/D proxy example can now authenticate clients on
+      `/v1/` routes. Set `OPENAI_API_KEY` and start the proxy with
+      `--require-api-key` to require a matching bearer token.
