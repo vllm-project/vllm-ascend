@@ -16,10 +16,12 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import psutil
 import pytest
+from fastapi.testclient import TestClient
 
 # --------------------------------------------------------------------------- #
 # Paths and constants
@@ -48,6 +50,59 @@ MOCK_PREFILL_PORT = _worker_port(19001)
 MOCK_DECODE_PORT = _worker_port(19002)
 PROXY_PORT = _worker_port(19080)
 MODEL = "test-model"
+
+
+@pytest.mark.parametrize("key", [None, "", "   "])
+def test_require_api_key_rejects_missing_configuration(monkeypatch, key):
+    from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+
+    monkeypatch.setattr(sys, "argv", [str(PROXY_SCRIPT), "--require-api-key"])
+    if key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", key)
+    with pytest.raises(SystemExit) as exc:
+        proxy.parse_args()
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("require_key", [False, True])
+def test_proxy_client_authentication(monkeypatch, require_key):
+    from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
+
+    key = "test-proxy-key"
+    monkeypatch.setenv("OPENAI_API_KEY", key)
+    monkeypatch.setattr(sys, "argv", [str(PROXY_SCRIPT)] + (["--require-api-key"] if require_key else []))
+    monkeypatch.setattr(proxy, "global_args", proxy.parse_args())
+    models = AsyncMock(return_value={"data": []})
+    completions = AsyncMock(return_value={"choices": []})
+    monkeypatch.setattr(proxy, "handle_models_impl", models)
+    monkeypatch.setattr(proxy, "handle_completions_impl", completions)
+    runtime = Mock()
+    runtime.scheduler.healthcheck.return_value = {"status": "ok"}
+    monkeypatch.setattr(proxy, "runtime", runtime)
+
+    # Exercise routing without starting the scheduler or backend clients.
+    client = TestClient(proxy.app)
+    assert client.get("/healthcheck").status_code == 200
+    if require_key:
+        for value in ("", "Bearer wrong", "Basic " + key, "Bearer "):
+            headers = {"Authorization": value} if value else {}
+            response = client.get("/v1/models", headers=headers)
+            assert response.status_code == 401
+            assert response.headers["www-authenticate"] == "Bearer"
+        duplicate = [("Authorization", f"Bearer {key}"), ("Authorization", "Bearer wrong")]
+        assert client.get("/v1/models", headers=duplicate).status_code == 401
+        for path in ("/v1/completions", "/v1/chat/completions"):
+            assert client.post(path, json={}).status_code == 401
+        models.assert_not_awaited()
+        completions.assert_not_awaited()
+
+    headers = {"Authorization": f"Bearer {key}"} if require_key else {}
+    assert client.get("/v1/models", headers=headers).json() == {"data": []}
+    assert client.post("/v1/chat/completions", headers=headers, json={}).json() == {"choices": []}
+    models.assert_awaited_once()
+    completions.assert_awaited_once()
 
 
 # --------------------------------------------------------------------------- #
