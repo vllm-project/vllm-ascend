@@ -183,11 +183,13 @@ def test_hot_region_reallocation_fills_again():
     ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
     # Core hands the request a different hot region (or frees and re-admits
-    # it): the kernel's page set is stale.
-    cache.runtime.hot_block_table[0, 0] += 50
+    # it): the kernel's page set is stale. The first two pages keep their sum
+    # (100 + 101 == 106 + 95), so only a column-by-column comparison sees the
+    # new region.
+    cache.runtime.hot_block_table[0, :2] = torch.tensor([106, 95], dtype=torch.int32)
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [258]))
     assert plan.is_first_fill[0] == 1
-    assert int(plan.hot_table[0, 0]) == 150
+    assert plan.hot_table[0, :2].tolist() == [106, 95]
 
 
 def test_fully_resident_request_publishes_without_budget():

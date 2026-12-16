@@ -230,13 +230,14 @@ class AscendHiSparseFusedOps:
         # fills from scratch. The extra scratch slot absorbs the rows that do not
         # publish (padding, unbound) so the scatter stays unique.
         self._seen_state = torch.full((reqs + 1,), -1, dtype=torch.int32, device=device)
-        # The hot region fingerprint of the last LIM call per state row: the
-        # sum of the request's hot page ids. Core changes those ids only when it
-        # allocates or frees the region, so the kernel's own bookkeeping (pool
-        # writes, misses, evictions) never trips it. A row is incremental
-        # (is_first_fill=0) only if its region is unchanged and its sequence did
-        # not rewind. All three carry the same extra scratch slot as _seen_state.
-        self._last_hot_fp = torch.zeros(reqs + 1, dtype=torch.int64, device=device)
+        # The hot pages of the last LIM call per state row. Core changes those
+        # ids only when it allocates or frees the region, so the kernel's own
+        # bookkeeping (pool writes, misses, evictions) never trips it. A row is
+        # incremental (is_first_fill=0) only if its region is unchanged column
+        # by column and its sequence did not rewind. Both carry the same extra
+        # scratch slot as _seen_state; the pages are allocated at the first
+        # plan, once the hot table width is known.
+        self._last_hot_pages: torch.Tensor | None = None
         self._last_seq = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
@@ -296,6 +297,16 @@ class AscendHiSparseFusedOps:
         if self._page_ids is None:
             self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
         return self._page_ids
+
+    def _last_hot_pages_for(self, hot_pages: int) -> torch.Tensor:
+        """The hot pages each state row showed at its last LIM call."""
+        if self._last_hot_pages is None:
+            self._last_hot_pages = torch.full(
+                (self.max_num_reqs + 1, hot_pages), self.resident_null_block, dtype=torch.int32, device=self.device
+            )
+        elif self._last_hot_pages.shape[1] != hot_pages:
+            raise RuntimeError("HiSparse fused ops hot table width changed after the first plan")
+        return self._last_hot_pages
 
     def bind_block_tables(self, pages: int, source_pages: int, hot_pages: int) -> None:
         """Fix the table geometry before graph capture.
@@ -466,26 +477,27 @@ class AscendHiSparseFusedOps:
         self.seq_lens[:num_decodes].copy_(seq_lens)
         self.query_ends[:num_decodes].copy_(attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32))
         # is_first_fill: the readiness protocol over the hot region's page set
-        # (see _last_hot_fp). Content checks make recycled state rows, a region
-        # allocated or freed and preempted requests fill from scratch (1)
-        # without any extra hooks. The fingerprint is the sum of the hot page
-        # ids, so a region freed and immediately re-allocated the *same* page set
-        # would not trip it; Core never hands back a page it just freed within a
-        # step, so this holds today. A Core hot-region generation counter would
-        # make it airtight if that ever changes.
-        hot_fp = (hot[:, :hot_pages].sum(dim=1, dtype=torch.int64) + 1) * has_hot
+        # (see _last_hot_pages). Content checks make recycled state rows, a
+        # region allocated, re-allocated or freed and preempted requests fill
+        # from scratch (1) without any extra hooks. The pages are compared
+        # column by column, so two different regions never look alike, which a
+        # sum of the page ids cannot guarantee. A region freed and re-allocated
+        # to another request as the same ordered page set, with a sequence that
+        # did not rewind, is the one change the tables do not show; a Core
+        # hot-region generation counter would close it.
+        last_pages = self._last_hot_pages_for(hot_pages).index_select(0, state_rows_i64)
+        region_kept = (last_pages == hot[:, :hot_pages]).all(dim=1)
         seen = self._seen_state.index_select(0, state_rows_i64)
-        last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
         last_seq = self._last_seq.index_select(0, state_rows_i64)
-        ready = active_valid & (seen >= 0) & (last_hot_fp == hot_fp) & (last_seq <= seq_lens)
+        ready = active_valid & (seen >= 0) & region_kept & (last_seq <= seq_lens)
         self.is_first_fill[:num_decodes].copy_((active_valid & ~ready).to(torch.int32))
         # Publish the rows whose LIM call advances the kernel's history: mark
-        # them seen and refresh their fingerprints. The other rows go to the
-        # scratch slot so state rows are written exactly once.
+        # them seen and keep their pages. The other rows go to the scratch slot
+        # so state rows are written exactly once.
         scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
         index = torch.where(active_valid, state_rows_i64, scratch)
         self._seen_state.scatter_(0, index, torch.where(active_valid, state_rows.to(torch.int32), seen))
-        self._last_hot_fp.scatter_(0, index, torch.where(active_valid, hot_fp, last_hot_fp))
+        self._last_hot_pages_for(hot_pages).scatter_(0, index[:, None].expand(-1, hot_pages), hot[:, :hot_pages])
         self._last_seq.scatter_(0, index, torch.where(active_valid, seq_lens, last_seq))
         return FusedPlan(
             num_decode_tokens=num_decode,
