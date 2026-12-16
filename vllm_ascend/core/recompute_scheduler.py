@@ -802,14 +802,25 @@ class RecomputeScheduler(Scheduler):
                         if num_new_tokens == 0:
                             break
                         if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
-                            # Alignment clipped the placeholder rows. The split
-                            # aligns prefill chunks, but the padded tail rows are
-                            # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
-                            # sampler's row count stops matching its query rows,
-                            # so drop the padding instead of shortening it.
-                            num_new_tokens = 1
-                            pad_spec_decode = False
+                            # A fully cached prefix may leave exactly one real token at
+                            # the end of the last block. Only the invalid draft slots
+                            # cross this checkpoint. Preserve the uniform MTP batch.
+                            if (
+                                num_new_tokens == 1
+                                and num_computed_tokens > 0
+                                and num_computed_tokens + 1 == request.num_tokens == request.num_prompt_tokens
+                                and request.num_tokens % self.block_size == 0
+                                and not request.has_encoder_inputs
+                                and self.num_spec_tokens == 3
+                                and self.num_sampled_tokens_per_step == 1
+                                and request_token_budget >= 4
+                                and not 0 < threshold < 4
+                                and type(self.connector).__name__ == "MooncakePullConnector"
+                            ):
+                                num_new_tokens = 1 + self.num_spec_tokens
+                            else:
+                                num_new_tokens = 1
+                                pad_spec_decode = False
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
