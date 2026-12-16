@@ -87,9 +87,7 @@ DOMAIN_ROUTES: dict[str, dict[str, RouteSpec]] = {
         "weekly": RouteSpec("ci", "weekly", "weekly-command", "pull-request"),
         "presmoke": RouteSpec("ci", "presmoke", "presmoke-command", "pull-request"),
         "download": RouteSpec("ci", "download", "download-command", "pull-request"),
-        "ignore-owner": RouteSpec(
-            "ci", "ignore-owner", "ignore-owner-command", "pull-request"
-        ),
+        "ignore-owner": RouteSpec("ci", "ignore-owner", "ignore-owner-command", "pull-request"),
     },
     "image": {
         "build": RouteSpec(
@@ -108,22 +106,16 @@ DOMAIN_ROUTES: dict[str, dict[str, RouteSpec]] = {
         ),
     },
     "pr": {
-        "cherry-pick": RouteSpec(
-            "pr", "cherry-pick", "cherry-pick-command", "pull-request"
-        ),
+        "cherry-pick": RouteSpec("pr", "cherry-pick", "cherry-pick-command", "pull-request"),
         "revert": RouteSpec("pr", "revert", "revert-command", "pull-request"),
         "main2main": RouteSpec("pr", "main2main", "main2main-command", "pull-request"),
     },
     "issue": {
-        "wait-feedback": RouteSpec(
-            "issue", "wait-feedback", "wait-feedback-command", "issue"
-        ),
+        "wait-feedback": RouteSpec("issue", "wait-feedback", "wait-feedback-command", "issue"),
     },
 }
 
-IGNORE_OWNER_CLEAR_SPEC = RouteSpec(
-    "ci", "ignore-owner clear", "ignore-owner-clear-command", "pull-request"
-)
+IGNORE_OWNER_CLEAR_SPEC = RouteSpec("ci", "ignore-owner clear", "ignore-owner-clear-command", "pull-request")
 
 # Temporary compatibility aliases for flat commands while contributors migrate.
 LEGACY_ALIASES: dict[str, RouteSpec] = {
@@ -167,16 +159,12 @@ def parse_command(body: str) -> RouteMatch | RouteError | None:
         domain_map = DOMAIN_ROUTES[head]
         valid = ", ".join(f"`/{head} {k}`" for k in domain_map)
         if not tail:
-            return RouteError(
-                f"Missing subcommand for `/{head}`. Supported commands: {valid}."
-            )
+            return RouteError(f"Missing subcommand for `/{head}`. Supported commands: {valid}.")
         sub_parts = tail.split(maxsplit=1)
         action = sub_parts[0].lower()
         args = sub_parts[1].strip() if len(sub_parts) > 1 else ""
         if action not in domain_map:
-            return RouteError(
-                f"Unknown subcommand `/{head} {action}`. Supported commands: {valid}."
-            )
+            return RouteError(f"Unknown subcommand `/{head} {action}`. Supported commands: {valid}.")
         spec = domain_map[action]
         if head == "ci" and action == "ignore-owner" and args.lower() == "clear":
             return RouteMatch(
@@ -274,9 +262,7 @@ def build_client_payload(
                 "ref": pr_data.get("base", {}).get("ref", ""),
                 "sha": pr_data.get("base", {}).get("sha", ""),
             },
-            "labels": [
-                {"name": lbl.get("name", "")} for lbl in pr_data.get("labels", [])
-            ],
+            "labels": [{"name": lbl.get("name", "")} for lbl in pr_data.get("labels", [])],
         }
 
     return payload
@@ -397,10 +383,7 @@ def handle_event(
         {"event_type": parsed.spec.event_type, "client_payload": client_payload},
     )
     add_reaction(repo, comment_id, "+1", reaction_token)
-    print(
-        f"Dispatched '{parsed.spec.event_type}' for {parsed.spec.canonical} "
-        f"(legacy_alias={parsed.legacy_alias})."
-    )
+    print(f"Dispatched '{parsed.spec.event_type}' for {parsed.spec.canonical} (legacy_alias={parsed.legacy_alias}).")
     return 0
 
 

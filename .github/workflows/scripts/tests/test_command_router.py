@@ -33,9 +33,7 @@ def _make_event(
 ) -> dict[str, Any]:
     issue: dict[str, Any] = {"number": issue_number}
     if is_pr:
-        issue["pull_request"] = {
-            "url": f"https://api.github.com/repos/vllm-project/vllm-ascend/pulls/{issue_number}"
-        }
+        issue["pull_request"] = {"url": f"https://api.github.com/repos/vllm-project/vllm-ascend/pulls/{issue_number}"}
     return {
         "comment": {
             "id": comment_id,
@@ -218,9 +216,7 @@ def test_handle_event_rejects_wrong_issue_type() -> None:
 
 def test_handle_event_ignores_bot_comments() -> None:
     with mock.patch.object(cr, "github_request") as mock_req:
-        rc = cr.handle_event(
-            _make_event("/ci run", user_type="Bot"), "o/r", "t", "rt"
-        )
+        rc = cr.handle_event(_make_event("/ci run", user_type="Bot"), "o/r", "t", "rt")
     assert rc == 0
     mock_req.assert_not_called()
 
