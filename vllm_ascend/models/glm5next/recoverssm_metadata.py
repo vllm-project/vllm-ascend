@@ -21,6 +21,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
 )
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 from vllm_ascend.utils import get_mamba_cache_mode
 
 
@@ -41,6 +42,20 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
     """Add Ascend descriptors to the upstream KDA RecoverSSM lifecycle."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    recoverssm_context: KDARecoverSSMCommitContext | None
+
+    def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [forward_context[name] for name in self.layer_names]
+        context = self.recoverssm_context
+        if context is None or not context.is_bound_to(layers):
+            context = KDARecoverSSMCommitContext.create(
+                layers,
+                spec_query_len=1 + self.vllm_config.num_speculative_tokens,
+                max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+            )
+            self.recoverssm_context = context
+        return context
 
     def build(
         self,

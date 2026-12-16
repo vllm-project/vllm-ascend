@@ -265,10 +265,6 @@ class NPUWorker(GPUWorker):
 
         adapt_patch()
 
-        from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
-
-        patch_kda_recoverssm(vllm_config)
-
         # Register ops when worker init.
         from vllm_ascend import ops
 
