@@ -926,6 +926,18 @@ def _attend_eager(
     return out
 
 
+def _can_use_single_query_compact_c8(layer, query):
+    return (
+        layer.use_pd_decode
+        and layer.native_decode_attention
+        and layer.use_fp8_cache
+        and layer.indexer is not None
+        and layer.learnable_sink_param is not None
+        and query.dtype == torch.bfloat16
+        and query.shape[-2:] == (32, 576)
+    )
+
+
 def _compact_c8_context(layer, query, cache, table, block_size, selected, prepared_metadata=None, seq_lens=None):
     from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
@@ -1013,6 +1025,12 @@ def _attend_decode_request(
         selected = _dense_decode_candidates(visible, width)
     if layer.topk_snapshot is not None:
         layer.topk_snapshot[start:stop, : selected.shape[-1]].copy_(selected)
+    if count == 1 and selected.shape[-1] == 2048 and _can_use_single_query_compact_c8(layer, query):
+        context = _compact_c8_context(
+            layer, query[start:stop], cache, table.unsqueeze(0), block_size, selected.unsqueeze(0)
+        )
+        out[start:stop].copy_(_head_bmm(context, wv).reshape_as(out[start:stop]))
+        return
     if _can_gather_decode_rows(layer, cache, query.dtype):
         rows = gather_compact_c8_packed_rows(cache, table, block_size, selected)
     else:
@@ -1181,6 +1199,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and index_query.is_contiguous()
             and index_weight.is_contiguous()
         )
+    single_query_compact = num_queries == 1 and _can_use_single_query_compact_c8(layer, query)
     batch_sparse = (
         use_paged_pool
         and layer.use_pd_decode
@@ -1188,7 +1207,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.ops is triton_ops
         and cache.shape[-1] % torch.int32.itemsize == 0
         and layer.local_heads == 32
-        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
         and query.shape[-1] == 576
         and (layer.indexer.budget + 1) * layer.indexer.ratio == 2048
     )
@@ -1328,7 +1347,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         )
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
-        logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode verification.")
+        logger.info_once("HYV4 Flash uses batched compact CANN C8 attention for sparse Decode.")
         return
     for request in range(seq_lens.shape[0]):
         start = request * num_queries
@@ -1391,7 +1410,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and layer.indexer is not None
             and query.dtype == torch.bfloat16
             and layer.local_heads == 32
-            and num_queries == BATCH_VERIFY_MAX_QUERIES
+            and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
             and selected.shape[-1] == 2048
         ):
             from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
@@ -1412,7 +1431,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             )
             value = _head_bmm(context, wv)
             out[start:stop].copy_(value.reshape_as(out[start:stop]))
-            logger.info_once("HYV4 Flash uses compact CANN C8 attention for sparse Decode verification.")
+            logger.info_once("HYV4 Flash uses compact CANN C8 attention for sparse Decode.")
             continue
         q = query[start:stop]
         if _can_gather_decode_rows(layer, cache, q.dtype):

@@ -40,6 +40,7 @@ def _prepare_c8_candidates(
     WINDOW: tl.constexpr,
     COMPACT: tl.constexpr,
     BLOCK: tl.constexpr,
+    PRESERVE_GAPS: tl.constexpr = False,
 ):
     """Share visibility, stable packing and CANN lengths without extra launches.
 
@@ -81,8 +82,15 @@ def _prepare_c8_candidates(
         tl.store(mask + row * WIDTH + lane, lane >= length, lane < WIDTH)
     if lengths is not None:
         tl.store(lengths + row, length)
-        tl.store(used_lengths + row, tl.maximum(length, 1))
-        tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
+        if PRESERVE_GAPS:
+            tl.static_assert(not WINDOW and BLOCK <= 2048)
+            # A sparse history list may contain holes before its current-group tail.
+            # Indices address physical rows in the staging tensor.
+            tl.store(used_lengths + row, tl.where(length > 0, WIDTH, 1))
+            tl.store(indices + row * WIDTH + lane, tl.where(value >= 0, lane, -1), lane < WIDTH)
+        else:
+            tl.store(used_lengths + row, tl.maximum(length, 1))
+            tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
 
 
 def _empty_c8_metadata(rows, width, device):
@@ -90,8 +98,8 @@ def _empty_c8_metadata(rows, width, device):
     return lengths, torch.empty_like(lengths), torch.empty((rows, 1, 1, width), dtype=torch.int32, device=device)
 
 
-def compact_c8_metadata(selected):
-    """Prepare CANN lengths/indices; valid candidates must precede padding."""
+def compact_c8_metadata(selected, *, preserve_gaps=False):
+    """Prepare CANN lengths and indices for packed candidates."""
     rows, width = selected.shape
     metadata = _empty_c8_metadata(rows, width, selected.device)
     _prepare_c8_candidates[(rows,)](
@@ -105,6 +113,7 @@ def compact_c8_metadata(selected):
         False,
         False,
         triton.next_power_of_2(width),
+        PRESERVE_GAPS=preserve_gaps,
         num_warps=4,
     )
     return metadata
@@ -504,17 +513,21 @@ def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=Fal
     """Treat each verification slot as one independent sparse-attention batch."""
     queries, heads, _ = query.shape
     width = selected.shape[-1]
+    preserve_gaps = heads == 32 and width == 2048
     if prepared_metadata is not None:
         lengths, used_lengths, indices = prepared_metadata
     elif fuse_metadata:
-        lengths, used_lengths, indices = compact_c8_metadata(selected)
+        lengths, used_lengths, indices = compact_c8_metadata(selected, preserve_gaps=preserve_gaps)
     else:
         lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
         used_lengths = lengths.clamp_min(1)
         indices = torch.arange(width, device=query.device, dtype=torch.int32)
         indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
-    # Valid candidates precede padding in both the sorted sparse history and
-    # current partial group. Explicit lengths exclude padded tail positions.
+        if preserve_gaps:
+            used_lengths = torch.where(lengths > 0, width, 1)
+            indices = indices.masked_fill(selected[:, None, None] < 0, -1)
+    # The sparse Decode route retains physical slot indices across holes. For
+    # sliding windows the valid candidates are contiguous and lengths trim the tail.
     kv = packed.view(queries, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
     context = c8_sparse_attention(
         query.view(queries, 1, heads, 576),
