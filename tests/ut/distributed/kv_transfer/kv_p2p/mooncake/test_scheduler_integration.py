@@ -146,7 +146,19 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
                 output = scheduler.schedule()
                 result = create_model_runner_output([])
                 result.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
-                scheduler.update_from_output(output, result)
+                try:
+                    scheduler.update_from_output(output, result)
+                except AssertionError:
+                    # TEMP-DIAG: dump scheduler state at the rc0 assert site.
+                    print(
+                        f"[DIAG-test] req={req_id} status={request.status} "
+                        f"prompt={request.num_prompt_tokens} computed={request.num_computed_tokens} "
+                        f"max_tokens={request.max_tokens} in_requests={req_id in scheduler.requests} "
+                        f"kv_transfer_req_ids={sorted(scheduler._kv_transfer_req_ids)} "
+                        f"finished_req_ids={sorted(scheduler.finished_req_ids)}",
+                        flush=True,
+                    )
+                    raise
                 scheduler.schedule()
                 break
         assert request.is_finished()
