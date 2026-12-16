@@ -61,7 +61,12 @@ class TestInkling2(unittest.TestCase):
         conv = torch.tensor([99, -1, 6, 0, 99])
         empty = torch.full_like(kv, -1)
         indices = sconv.request_write_indices([kv, conv, kv, empty], 1, 4)
-        self.assertEqual(len(indices), 3)
+        self.assertIs(indices(kv, 2), indices(kv, 2))
         for mapping, rows, slots in ((kv, [0, 2], [2, 5]), (conv, [1, 2], [6, 0]), (empty, [], [])):
-            self.assertEqual(indices[mapping][0].tolist(), rows)
-            self.assertEqual(indices[mapping][1].tolist(), slots)
+            for size in (2, 4):
+                active, blocks, offsets = indices(mapping, size)
+                self.assertEqual(active.tolist(), rows)
+                self.assertEqual(blocks.tolist(), [slot // size for slot in slots])
+                self.assertEqual(offsets.tolist(), [slot % size for slot in slots])
+        other = sconv.request_write_indices([kv], 0, 1)
+        self.assertEqual(other(kv, 2)[1].tolist(), [49])
