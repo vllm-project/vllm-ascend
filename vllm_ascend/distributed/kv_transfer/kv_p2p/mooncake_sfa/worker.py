@@ -88,9 +88,6 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
             layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
             for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
                 pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
-                layer_selection_phases = self._get_pp_selection_phases(
-                    remote_engine_id, remote_metadata, remote_pp_rank, layer_pairs
-                )
                 transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
                     pp_metadata,
                     layer_pairs,
@@ -100,7 +97,6 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                     requests,
                     transfer_block_ids_by_spec,
                     selection_index_offset=selection_index_offset,
-                    layer_selection_phases=layer_selection_phases,
                 )
                 for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
                     request_ids = request_ids_by_remote_rank[(remote_pcp_rank, remote_tp_rank)]

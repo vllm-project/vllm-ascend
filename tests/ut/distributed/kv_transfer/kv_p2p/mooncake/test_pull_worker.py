@@ -81,9 +81,7 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.dcp_rank = 0
     thread.dcp_size = 1
     thread._dp_index = 0
-    thread._deployment_id = ""
     thread._replica_selection_counters = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
-    thread._remote_selection_phases = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     thread.num_key_value_heads = 0
     thread.num_speculative_tokens = 0
     thread.layer_names = ["model.layers.0.self_attn"]
@@ -3541,6 +3539,7 @@ def _make_remote(
     tp_size: int = 1,
     pcp_size: int = 1,
     dcp_size: int = 1,
+    interleave: int = 16,
     **pp_kwargs: Any,
 ) -> MooncakeTransferMetadataGroups:
     if pcp_size > 1:
@@ -3549,17 +3548,17 @@ def _make_remote(
         pp_kwargs.setdefault("tp_base_addrs", {tp: [[5000]] for tp in range(tp_size)})
     if dcp_size > 1:
         pp_kwargs.setdefault("layer_dcp_sizes", [dcp_size])
-    remote = make_metadata_groups(
-        engine_id=engine_id,
-        tp_size=tp_size,
-        pcp_size=pcp_size,
-        pp_metadata=make_pp_metadata(**pp_kwargs),
-    )
+    if interleave != 16:
+        pp_kwargs.setdefault("layer_block_sizes", [interleave])
+        pp_kwargs.setdefault("block_size_scales", [[interleave // 16]])
+    pp_meta = make_pp_metadata(**pp_kwargs)
+    if interleave != 16:
+        pp_meta = replace(pp_meta, cp_kv_cache_interleave_size=interleave)
+    remote = make_metadata_groups(engine_id=engine_id, tp_size=tp_size, pcp_size=pcp_size, pp_metadata=pp_meta)
     return replace(remote, dcp_size=dcp_size) if dcp_size > 1 else remote
 
 
 def _worker_grid(
-    deployment_id: str,
     *,
     dp_size: int = 1,
     tp_size: int = 1,
@@ -3570,7 +3569,7 @@ def _worker_grid(
     mla: bool = False,
     **shared: object,
 ) -> list[dict[str, object]]:
-    base: dict[str, object] = {"_deployment_id": deployment_id, **shared}
+    base: dict[str, object] = dict(shared)
     if mla:
         base["kv_cache_specs"] = [MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)]
     if interleave != 16:
@@ -3634,7 +3633,7 @@ def test_persistent_replica_rr_rotates_dcp_replica_groups(mode: str) -> None:
         pytest.param(
             "engine-mla",
             {"tp_size": 4},
-            {"deployment_id": "deploy-mla", "dp_size": 2, "tp_size": 2, "mla": True},
+            {"dp_size": 2, "tp_size": 2, "mla": True},
             None,
             2,
             {f"10.0.0.{tp + 1}:{9000 + tp}" for tp in range(4)},
@@ -3645,13 +3644,7 @@ def test_persistent_replica_rr_rotates_dcp_replica_groups(mode: str) -> None:
         pytest.param(
             "engine-asym",
             {"pcp_size": 2, "block_shapes": [[(2, 16, 4)]], "block_strides": [[256]], "block_lens": [[256]]},
-            {
-                "deployment_id": "deploy-asym",
-                "tp_size": 2,
-                "block_shapes": [[(1, 16, 4)]],
-                "block_strides": [[128]],
-                "block_lens": [[128]],
-            },
+            {"tp_size": 2, "block_shapes": [[(1, 16, 4)]], "block_strides": [[128]], "block_lens": [[128]]},
             None,
             1,
             {"10.0.0.1:9000", "10.1.0.1:9100"},
@@ -3662,7 +3655,7 @@ def test_persistent_replica_rr_rotates_dcp_replica_groups(mode: str) -> None:
         pytest.param(
             "engine-mdcp",
             {"tp_size": 4, "dcp_size": 2},
-            {"deployment_id": "deploy-mdcp", "dp_size": 2, "tp_size": 2, "dcp_size": 2, "mla": True},
+            {"dp_size": 2, "tp_size": 2, "dcp_size": 2, "mla": True},
             None,
             2,
             {f"10.0.0.{tp + 1}:{9000 + tp}" for tp in range(4)},
@@ -3673,7 +3666,7 @@ def test_persistent_replica_rr_rotates_dcp_replica_groups(mode: str) -> None:
         pytest.param(
             "engine-mdcp",
             {"tp_size": 4, "dcp_size": 2},
-            {"deployment_id": "deploy-udcp", "tp_size": 4, "dcp_size": 4, "mla": True},
+            {"tp_size": 4, "dcp_size": 4, "mla": True},
             64,
             2,
             {f"10.0.0.{tp + 1}:{9000 + tp}" for tp in range(4)},
@@ -3684,35 +3677,68 @@ def test_persistent_replica_rr_rotates_dcp_replica_groups(mode: str) -> None:
         pytest.param(
             "engine-mdcp",
             {"tp_size": 4, "dcp_size": 2},
-            {"deployment_id": "deploy-uil", "tp_size": 2, "dcp_size": 2, "interleave": 32, "mla": True},
+            {"tp_size": 2, "dcp_size": 2, "interleave": 32, "mla": True},
             64,
             1,
             {f"10.0.0.{tp + 1}:{9000 + tp}" for tp in range(4)},
             2,
             True,
-            id="unequal_interleave_tp2_dcp2",
+            id="unequal_interleave_d_gt_p_tp2_dcp2",
         ),
         pytest.param(
             "engine-dcp8",
             {"tp_size": 8, "dcp_size": 4},
-            {"deployment_id": "deploy-uil8", "tp_size": 4, "dcp_size": 4, "interleave": 32, "mla": True},
+            {"tp_size": 4, "dcp_size": 4, "interleave": 32, "mla": True},
             128,
             2,
             {f"10.0.0.{tp + 1}:{9000 + tp}" for tp in range(8)},
             2,
             False,
-            id="unequal_interleave_tp4_dcp4_wide",
+            id="unequal_interleave_d_gt_p_tp4_dcp4_wide",
+        ),
+        pytest.param(
+            "engine-dcp4-il32",
+            {"tp_size": 4, "dcp_size": 2, "interleave": 32},
+            {"tp_size": 4, "dcp_size": 4, "mla": True},
+            128,
+            2,
+            {f"10.0.0.{tp + 1}:{9000 + tp}" for tp in range(4)},
+            1,
+            True,
+            id="unequal_interleave_d_lt_p_tp4_dcp4",
+        ),
+        pytest.param(
+            "engine-dcp8-il32",
+            {"tp_size": 8, "dcp_size": 2, "interleave": 32},
+            {"tp_size": 8, "dcp_size": 8, "mla": True},
+            256,
+            2,
+            {f"10.0.0.{tp + 1}:{9000 + tp}" for tp in range(8)},
+            1,
+            True,
+            id="unequal_interleave_d_lt_p_tp8_dcp8",
         ),
         pytest.param(
             "engine-pcp4",
             {"pcp_size": 4},
-            {"deployment_id": "deploy-pp", "dp_size": 2, "pp_size": 2},
+            {"dp_size": 2, "pp_size": 2},
             None,
             1,
             {f"10.{pcp}.0.1:{9000 + pcp * 100}" for pcp in range(4)},
             1,
             True,
             id="dp2_pp2_from_pcp4",
+        ),
+        pytest.param(
+            "engine-pcp4",
+            {"pcp_size": 4},
+            {"dp_size": 4},
+            None,
+            1,
+            {f"10.{pcp}.0.1:{9000 + pcp * 100}" for pcp in range(4)},
+            1,
+            True,
+            id="post_reset_dense_dp4_from_pcp4",
         ),
     ],
 )
@@ -3751,9 +3777,7 @@ def test_persistent_replica_rr_staggers_topology_sessions(
 def test_persistent_replica_rr_staggers_gqa_by_tp_group(outer_dim: str) -> None:
     """DP2xTP2 and PCP2xTP2 with 2 distinct GQA KV heads cover both replicas per head."""
     remote = _make_remote("engine-gqa", tp_size=4, block_shapes=[[(1, 16, 4)]])
-    workers = _worker_grid(
-        f"deploy-{outer_dim}-gqa", tp_size=2, block_shapes=[[(1, 16, 4)]], **{f"{outer_dim}_size": 2}
-    )
+    workers = _worker_grid(tp_size=2, block_shapes=[[(1, 16, 4)]], **{f"{outer_dim}_size": 2})
     by_tp: dict[int, set[str]] = {0: set(), 1: set()}
     for overrides in workers:
         thread = _make_wired_thread(remote, "engine-gqa", **overrides)
@@ -3779,7 +3803,6 @@ def test_persistent_replica_rr_staggers_hybrid_layers_independent_of_order(gqa_f
     )
     gqa_idx, mamba_idx = (0, 1) if gqa_first else (1, 0)
     workers = _worker_grid(
-        "deploy-hybrid",
         dp_size=2,
         tp_size=2,
         layer_names=layer_names,
@@ -3800,80 +3823,60 @@ def test_persistent_replica_rr_staggers_hybrid_layers_independent_of_order(gqa_f
     mamba_picks: set[int] = set()
     for overrides in workers:
         thread = make_thread(pull_transfer_mode="request", **overrides)
-        groups, pairs = _wire_remote(thread, remote, "engine-hybrid")
-        phases = thread._get_pp_selection_phases("engine-hybrid", remote, 0, pairs[0])
+        groups, _ = _wire_remote(thread, remote, "engine-hybrid")
         base = thread._allocate_selection_index_offset("engine-hybrid", 1)
-        gqa_picks[thread.tp_rank].add(
-            thread._select_remote_tp_rank(groups[0][(gqa_idx, gqa_idx)][0], base + phases[(gqa_idx, gqa_idx)])
-        )
-        mamba_picks.add(
-            thread._select_remote_tp_rank(groups[0][(mamba_idx, mamba_idx)][0], base + phases[(mamba_idx, mamba_idx)])
-        )
+        gqa_picks[thread.tp_rank].add(thread._select_remote_tp_rank(groups[0][(gqa_idx, gqa_idx)][0], base))
+        mamba_picks.add(thread._select_remote_tp_rank(groups[0][(mamba_idx, mamba_idx)][0], base))
     assert gqa_picks[0] == {0, 1} and gqa_picks[1] == {2, 3}
     assert mamba_picks == {0, 1, 2, 3}
 
 
+@pytest.mark.parametrize(("local_interleave", "remote_interleave"), [(128, 384), (384, 128)])
+def test_persistent_replica_rr_balances_three_to_one_interleave_ratios(
+    local_interleave: int,
+    remote_interleave: int,
+) -> None:
+    """Non-power-of-two 3:1 interleave ratios balance every remote DCP shard 3/3 across replicas."""
+    remote = _make_remote(
+        "engine-3to1",
+        tp_size=2,
+        pcp_size=4,
+        dcp_size=4,
+        interleave=remote_interleave,
+        layer_block_sizes=[768],
+        block_size_scales=[[6]],
+        pcp_tp_base_addrs={pcp: {tp: [[5000]] for tp in range(2)} for pcp in range(4)},
+    )
+    req = replace(
+        make_req_meta(engine_id="engine-3to1", local=([10, 11],), remote=([20, 21],)),
+        local_num_prompt_tokens=3073,
+        remote_num_prompt_tokens=3072,
+    )
+    loads: dict[str, int] = {}
+    for overrides in _worker_grid(tp_size=8, dcp_size=8, interleave=local_interleave, mla=True):
+        overrides.update(layer_block_sizes=[768], block_size_scales=[[6]])
+        thread = _make_wired_thread(remote, "engine-3to1", **overrides)
+        for session in _run_one_step_sessions(thread, "engine-3to1", "r0", req):
+            loads[session] = loads.get(session, 0) + 1
+    per_shard_replica = [
+        [loads.get(f"10.{pcp}.0.{tp + 1}:{9000 + pcp * 100 + tp}", 0) for tp in range(2)] for pcp in range(4)
+    ]
+    assert per_shard_replica == [[3, 3], [3, 3], [3, 3], [3, 3]]
+
+
 @pytest.mark.parametrize("bad_interleave", [0, -1])
 def test_persistent_replica_rr_guards_non_positive_remote_interleave(bad_interleave: int) -> None:
-    """Non-positive remote interleave size safely falls back without ZeroDivisionError."""
+    """Non-positive remote interleave safely falls back to flat rotation without ZeroDivisionError."""
     remote = _make_remote("engine-dcp8", tp_size=8, dcp_size=4)
+    bad_remote = replace(
+        remote,
+        metadata_by_pp_rank={0: replace(remote.metadata_by_pp_rank[0], cp_kv_cache_interleave_size=bad_interleave)},
+    )
     thread = make_thread(
-        pull_transfer_mode="request",
-        **_worker_grid("deploy-uil8", tp_size=4, dcp_size=4, interleave=32, mla=True)[2],
+        pull_transfer_mode="request", **_worker_grid(tp_size=4, dcp_size=4, interleave=32, mla=True)[1]
     )
-    bad_pp_metadata = replace(remote.metadata_by_pp_rank[0], cp_kv_cache_interleave_size=bad_interleave)
-    assert (
-        thread._compute_layer_selection_phase(
-            0, 0, bad_pp_metadata, remote_pp_size=1, remote_pcp_size=1, remote_tp_size=8
-        )
-        == 2
-    )
-
-
-@pytest.mark.parametrize(
-    ("is_multinode", "master_ip", "expected_dep_id"),
-    [(False, "127.0.0.1", "uuid-shared"), (True, "10.0.0.1", "dp:10.0.0.1:29550")],
-)
-def test_persistent_replica_rr_staggers_post_reset_dense_dp_deployments(
-    is_multinode: bool,
-    master_ip: str,
-    expected_dep_id: str,
-) -> None:
-    """Post-reset dense DP=4 covers all 4 replicas in both single-node and multi-node deployments."""
-    remote = _make_remote("engine-pcp4", pcp_size=4)
-    dp_sessions: set[str] = set()
-    for dp_idx, host_ip in ((0, "10.0.0.1"), (1, "10.0.0.1"), (2, "10.0.0.2"), (3, "10.0.0.2")):
-        local_eid = f"node-{host_ip}_dp{dp_idx}" if is_multinode else f"uuid-shared_dp{dp_idx}"
-        dep_id = MooncakePullRecvingThread._resolve_deployment_id(
-            parallel_config=SimpleNamespace(
-                data_parallel_size=1,
-                data_parallel_size_local=1,
-                data_parallel_master_ip=master_ip,
-                data_parallel_rpc_port=29550,
-            ),
-            dp_size_local=1,
-            dp_index=dp_idx,
-            local_engine_id=local_eid,
-        )
-        assert dep_id == expected_dep_id
-        thread = _make_wired_thread(remote, "engine-pcp4", _dp_index=dp_idx, _deployment_id=dep_id)
-        dp_sessions.update(_run_one_step_sessions(thread, "engine-pcp4", "r0", make_req_meta(engine_id="engine-pcp4")))
-    assert dp_sessions == {"10.0.0.1:9000", "10.1.0.1:9100", "10.2.0.1:9200", "10.3.0.1:9300"}
-
-
-def test_persistent_replica_rr_keeps_independent_dp1_instances_distinct() -> None:
-    """Independent DP=1 instances keep distinct engine IDs and phases even on the same host."""
-    cfg = SimpleNamespace(data_parallel_size=1, data_parallel_master_ip="127.0.0.1")
-    dep_a = MooncakePullRecvingThread._resolve_deployment_id(
-        parallel_config=cfg, dp_size_local=1, dp_index=0, local_engine_id="uuid-a"
-    )
-    dep_b = MooncakePullRecvingThread._resolve_deployment_id(
-        parallel_config=cfg, dp_size_local=1, dp_index=0, local_engine_id="uuid-b"
-    )
-    assert dep_a == "uuid-a" and dep_b == "uuid-b"
-    assert make_thread(_deployment_id=dep_a)._get_deployment_phase("engine-p") != make_thread(
-        _deployment_id=dep_b
-    )._get_deployment_phase("engine-p")
+    groups, _ = thread._build_remote_transfer_layout(bad_remote)
+    assert groups[0][(0, 0)] == [[4, 5, 6, 7, 0, 1, 2, 3]]
 
 
 @pytest.mark.parametrize("mode", ["request", "batch"])
@@ -3988,11 +3991,8 @@ def test_recving_thread_init_preserves_dense_dp_index_and_handles_missing_parall
     )
     try:
         assert thread._dp_index == 3
-        assert thread._deployment_id == "engine-d"
         assert isinstance(thread._replica_selection_counters, LRUCache)
         assert thread._replica_selection_counters.maxsize == REMOTE_ENGINE_CACHE_MAX_SIZE
-        assert isinstance(thread._remote_selection_phases, LRUCache)
-        assert thread._remote_selection_phases.maxsize == REMOTE_ENGINE_CACHE_MAX_SIZE
     finally:
         thread.executor.shutdown(wait=True)
 
@@ -4025,6 +4025,5 @@ def test_recving_thread_init_preserves_dense_dp_index_and_handles_missing_parall
     )
     try:
         assert minimal_thread._dp_index == 0
-        assert minimal_thread._deployment_id == "engine-sfa"
     finally:
         minimal_thread.executor.shutdown(wait=True)
