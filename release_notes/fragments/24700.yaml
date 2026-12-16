@@ -1,0 +1,4 @@
+pr: 24700
+entries:
+  - category: bugfix
+    text: AllGather MoE routing now uses the current layer's expert assignments when communication objects are shared by layers with different top-k values.
