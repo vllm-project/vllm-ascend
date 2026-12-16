@@ -87,6 +87,13 @@ def test_generic_transfer_logs_are_preserved() -> None:
         assert marker in connector, marker
 
 
+def test_shared_layout_contract_has_no_model_specific_inference() -> None:
+    layout = (PD_HETEROGENEOUS / "mooncake_layout.py").read_text(encoding="utf-8")
+    for marker in ("deepseek", "glm5_next", "n_routed_experts", "compress_ratios"):
+        assert marker not in layout, marker
+    assert "class CacheLayoutRegistry" in layout
+
+
 def test_hybrid_connector_contains_no_pd_heterogeneous_logic() -> None:
     source = HYBRID_CONNECTOR.read_text(encoding="utf-8")
     for marker in (

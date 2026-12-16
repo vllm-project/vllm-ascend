@@ -20,7 +20,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, Protocol
 from unittest.mock import MagicMock, patch
 
@@ -46,6 +46,7 @@ def load_transfer_definitions():
     namespace = {
         "__name__": __name__,
         "dataclass": dataclass,
+        "MappingProxyType": MappingProxyType,
         "Any": Any,
         "math": math,
         "queue": queue,
@@ -79,6 +80,24 @@ def load_transfer_definitions():
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.Assign, ast.AnnAssign))
     ]
     exec(compile(layout_tree, str(layout_path), "exec"), namespace)
+    namespace.update(
+        DEEPSEEK_V4_FLASH_INT8_BF16="deepseek_v4_flash.dsa.int8_bf16.v1",
+        DEEPSEEK_V4_FLASH_FP8_PACKED="deepseek_v4_flash.dsa.fp8_packed.v1",
+        DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8="deepseek_v4_flash.dsa.int8_bf16-to-fp8_packed.v1",
+        LEGACY_DSA_INT8_BF16="DSA_INT8_BF16",
+    )
+    registry = namespace["CacheLayoutRegistry"]()
+    registry.register_converter_route(
+        namespace["DEEPSEEK_V4_FLASH_INT8_BF16"],
+        namespace["DEEPSEEK_V4_FLASH_FP8_PACKED"],
+        namespace["DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8"],
+    )
+    registry.register_legacy_layout_alias(
+        namespace["LEGACY_DSA_INT8_BF16"],
+        target_prefix="deepseek_v4_flash.dsa",
+        physical_encoding="int8_bf16",
+    )
+    namespace["BUILTIN_CACHE_LAYOUT_REGISTRY"] = registry.freeze()
     tree = ast.parse(CONVERTER.read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.Assign))]
     exec(compile(tree, str(CONVERTER), "exec"), namespace)
@@ -494,6 +513,7 @@ class TestHybridTransferIsolation(unittest.TestCase):
             target_heterogeneous_enabled=consumer_manifest["heterogeneous_enabled"],
             source_metadata_version=sender.metadata.metadata_version,
             target_metadata_version=consumer_manifest["metadata_version"],
+            registry=self.ns["BUILTIN_CACHE_LAYOUT_REGISTRY"],
         )
         self.assertEqual(
             (reply[2], reply[3], reply[4]), (consumer_route.mode, consumer_route.converter_key, consumer_route.reason)
