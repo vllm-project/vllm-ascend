@@ -222,9 +222,12 @@ class AscendHiSparseBackend(HiSparseBackend):
             # followers share the leader's buffers (same ownership as the
             # resolver workspace). prepare_hisparse_workspaces allocates it
             # before memory profiling when it ran; every binding reuses that one.
-            ops.fused = getattr(group, "_ascend_profiled_fused", None) or create_fused_ops(
-                runtime=runtime, leader_ops=leader_ops
-            )
+            prepared_fused = getattr(group, "_ascend_profiled_fused", None)
+            if prepared_fused is not None and runtime is group.leader:
+                # The preallocated state outlives a cache rebind, but the new
+                # HBM allocation starts empty: its kernel history starts over.
+                prepared_fused.on_rebind()
+            ops.fused = prepared_fused or create_fused_ops(runtime=runtime, leader_ops=leader_ops)
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
