@@ -340,17 +340,23 @@ def test_native_decode_skips_warmup_and_capture_forwards(monkeypatch):
     assert ops.plan_for_forward(cache, leader, _make_metadata([1], [259])).is_first_fill.tolist() == [1]
 
 
-def test_capture_forwards_never_build_a_plan(monkeypatch):
+def test_capture_forwards_record_a_side_effect_free_plan(monkeypatch):
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
-    context = object()
-    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
+    contexts = iter((object(), object(), object()))
+    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: next(contexts))
     metadata = _make_metadata([1], [256])
     metadata.hisparse_for_capture = True
-    # Warmup/graph-capture forwards must fall back: a plan built from their
-    # dummy rows would freeze host-computed state into the captured graph.
-    assert ops.plan_for_forward(cache, leader, metadata) is None
+    plan = ops.plan_for_forward(cache, leader, metadata)
+    # A capture forward records the kernel bindings without doing any work or
+    # touching LIM's history: every row takes the unbound path, so the
+    # recorded kernels see zero valid rows and each replay re-derives the
+    # real rows from the live input buffers.
+    assert plan is not None
+    assert plan.num_valid_rows.tolist() == [0]
+    assert ops.pool_entries[:1].tolist() == [ops.max_num_reqs]
+    assert ops._seen_state.tolist() == [-1] * ops._seen_state.numel()
     metadata.hisparse_for_capture = False
     assert ops.plan_for_forward(cache, leader, metadata).is_first_fill.tolist() == [1]
 
@@ -579,9 +585,29 @@ def test_first_host_view_open_is_staggered_and_retried(monkeypatch):
     assert sleeps == pytest.approx([0.15, 1.0, 1.0])
     assert len(stub.host_views) == 3
     ops.copy_sfa(plan, cache, query, query_rope, 0.125)
-    # The mapping is open: later calls neither stagger nor retry.
+    # The mapping is open: later calls serve the cached tensor and neither
+    # stagger nor re-open, so the kernels always bind the same view.
+    assert len(stub.host_views) == 3
+    assert sleeps == pytest.approx([0.15, 1.0, 1.0])
+    # prepare_host_view is the pre-capture open: idempotent once the view
+    # exists, so the cache-binding path can call it on every bind.
+    ops.prepare_host_view(cache)
+    assert len(stub.host_views) == 3
+
+    # An eager forward whose mapping address moved re-opens the view: the
+    # kernels must never read through a stale device address.
+    cache.runtime.cache_ops.host_mapping = SimpleNamespace(address_of=lambda view: view.data_ptr() + 1)
+    ops.copy_sfa(plan, cache, query, query_rope, 0.125)
     assert len(stub.host_views) == 4
     assert sleeps == pytest.approx([0.15, 1.0, 1.0])
+
+    # A captured forward raises instead: the graph already holds the previous
+    # address, and replaying it against a moved mapping would read freed
+    # memory.
+    monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: True)
+    cache.runtime.cache_ops.host_mapping = SimpleNamespace(address_of=lambda view: view.data_ptr() + 2)
+    with pytest.raises(RuntimeError, match="host pool address changed"):
+        ops.copy_sfa(plan, cache, query, query_rope, 0.125)
 
     # An open that keeps failing is an error, never a silent fallback.
     sleeps.clear()

@@ -368,6 +368,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 host_table.shape[1],
                 cache.runtime.hot_block_table.shape[1],
             )
+            # The Copy-SFA kernel argument must be an already-opened, stable
+            # tensor by capture time: the IPC open races across ranks and its
+            # retry backoff cannot run inside a capture.
+            ops.prepare_host_view(cache)
         return ops
 
     def _fused_leader(self):

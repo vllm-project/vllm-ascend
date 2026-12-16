@@ -67,6 +67,8 @@ def _make_ops():
     ops.miss_counts = torch.zeros(2, dtype=torch.int32)
     ops._host_view_key = None
     ops._host_view_opened = False
+    ops._host_view_tensor = None
+    ops.device = torch.device("cpu")
     return ops, copy_sfa, host_views
 
 
