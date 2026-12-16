@@ -295,6 +295,7 @@ def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
 
     from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
     from vllm_ascend.hisparse.connector import CoreHiSparseConnector, HiSparseConnector
+    from vllm_ascend.utils import vllm_version_is
 
     class PendingTransfers(dict):
         def values(self):
@@ -302,17 +303,17 @@ def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
 
     connector = HiSparseConnector.__new__(HiSparseConnector)
     states = {key: _HiSparseRequestState() for key in ("a", "b", "spill", "empty")}
-    legacy = hasattr(states["a"], "pending_pages")
-    pages = {k: v.pending_pages if legacy else v.in_flight_transfers for k, v in states.items()}
+    is_v035 = vllm_version_is("0.35.0")
+    pages = {k: v.pending_pages if is_v035 else v.in_flight_transfers for k, v in states.items()}
     pending = PendingTransfers()
     coordinator = NS(request_states=states)
-    if legacy:
+    if is_v035:
         coordinator.pending_spills = pending
     else:
         coordinator.pending_transfers = pending
     for i, (key, page) in enumerate((("a", 0), ("a", 1), ("b", 0), ("spill", 0)), 1):
         pages[key][page] = i
-        pending[i] = NS(restore=key != "spill") if legacy else NS(is_restore=key != "spill")
+        pending[i] = NS(restore=key != "spill") if is_v035 else NS(is_restore=key != "spill")
     connector.connector_scheduler = NS(coordinator=coordinator)
     connector._restoring = set()
     multi = AscendMultiConnector.__new__(AscendMultiConnector)

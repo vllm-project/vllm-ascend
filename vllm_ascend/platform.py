@@ -49,6 +49,7 @@ from vllm_ascend.device.hardware_profile import (
 
 # isort: off
 from vllm_ascend.utils import (
+    vllm_version_is,
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
@@ -68,7 +69,6 @@ from vllm_ascend.utils import (
     update_cudagraph_capture_sizes,
     enable_sp,
     uses_ascend_store_memcache,
-    vllm_version_is,
 )
 
 if TYPE_CHECKING:
@@ -805,25 +805,6 @@ class NPUPlatform(Platform):
 
         super().update_block_size_for_backend(vllm_config)
 
-        # TODO: NPU still sets block_size in check_and_update_config.
-        # Move that logic here so block_size is chosen by the backend.
-        using_kv_transfer_with_hybrid = (
-            not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and vllm_config.kv_transfer_config
-        )
-        if (
-            vllm_version_is("0.34.0")
-            and not cache_config.enable_prefix_caching
-            and using_kv_transfer_with_hybrid
-            and cache_config.mamba_cache_mode == "align"
-        ):
-            if cache_config.mamba_block_size is None or cache_config.mamba_block_size == model_config.max_model_len:
-                cache_config.mamba_block_size = cache_config.block_size
-            else:
-                # mamba_block_size must be a multiple of block_size, so that it can hand the block hash
-                assert cache_config.mamba_block_size % cache_config.block_size == 0, (
-                    f"mamba_block_size must be a multiple of block_size: {cache_config.block_size}"
-                )
-
     @classmethod
     def _validate_indexer_pp_config(cls, vllm_config: VllmConfig) -> None:
         pp_size = vllm_config.parallel_config.pipeline_parallel_size
@@ -917,7 +898,7 @@ class NPUPlatform(Platform):
         cls._validate_indexer_pp_config(vllm_config)
 
         _validate_target_dcp_config(vllm_config)
-        _validate_deepseek_v41_adaptive_config(vllm_config)
+        _validate_adaptive_verification_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
@@ -1435,7 +1416,7 @@ def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConf
         if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
             raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
         return
-    if not vllm_version_is("0.34.0") and not upstream_eplb_config.rebalance:
+    if not vllm_version_is("0.35.0") and not upstream_eplb_config.rebalance:
         raise ValueError(
             "Dynamic EPLB on Ascend requires eplb_config.rebalance=True. "
             "For fixed placement, set additional_config.eplb_config.mode='static' "
@@ -2095,19 +2076,9 @@ def adjust_dcp_kv_cache_interleave_size(
     ):
         return
 
-    # Prefer groups that participate in prefix caching. Main stores the
-    # block size and the prefix-cache policy directly on the group.
-    if vllm_version_is("0.34.0"):
-        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
-        from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-        specs = [group.kv_cache_spec for group in kv_cache_groups]
-        specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
-        block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
-        block_size = min(block_sizes or [spec.block_size for spec in specs])
-    else:
-        block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
-        block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    # Prefer groups that participate in prefix caching.
+    block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
+    block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
     validator = get_producer_dcp_validator(vllm_config.model_config)
     if validator is not None:
         validator.validate_kv_interleave(vllm_config.model_config, block_size)
@@ -2671,20 +2642,19 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     return None
 
 
-def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:
+def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is None or not spec.enable_adaptive_verification:
         return
-    if _get_deepseek_v4_variant(vllm_config.model_config) != "V4.1":
-        return
+
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
     dcp_size = parallel.decode_context_parallel_size
-    # CP partitions from host boundaries, which do not describe the per-request
-    # draft budgets allocated on device by adaptive verification.
+    # Adaptive verification can change query boundaries on device after
+    # the host has computed the lengths used for context parallelism.
     if pcp_size > 1 or dcp_size > 1:
         raise ValueError(
-            "DeepSeek V4.1 adaptive verification on Ascend does not support "
+            "Adaptive verification on Ascend does not support "
             f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
             "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
             "or set enable_adaptive_verification=false in --speculative-config."

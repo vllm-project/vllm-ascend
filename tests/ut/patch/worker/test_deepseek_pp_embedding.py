@@ -25,8 +25,8 @@ from vllm_ascend.utils import vllm_version_is
 def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant_config=None):
     group = SimpleNamespace(world_size=pp_size, is_first_rank=pp_rank == 0, is_last_rank=pp_rank == pp_size - 1)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: group)
+    if vllm_version_is("0.35.0"):
+        monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: group.world_size > 1)
     else:
         monkeypatch.setattr(model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=False))
     hf_config = SimpleNamespace(
