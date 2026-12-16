@@ -20,13 +20,18 @@ import unittest
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 # isort: off
 from zmq.error import ZMQError
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
 from vllm.distributed.kv_events import BlockStored
+from tests.ut.distributed.ascend_store import test_request_lifecycle as lifecycle
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
@@ -38,9 +43,17 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     SHUTDOWN_JOIN_TIMEOUT_S,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
+    StoreLookupResult,
+)
 
 # isort: on
+
+
+# Reuse the byte-copy lifecycle fixtures for connector-level integration.
+byte_pooling_session = lifecycle.byte_pooling_session
+devices_and_store = lifecycle.devices_and_store
 
 
 class TestKVPoolWorkerConstruction(unittest.TestCase):
@@ -143,19 +156,129 @@ class TestAscendStoreKVEvents(unittest.TestCase):
             sharded_mamba_group_ids={2},
             group_uses_align_state=[False, True],
             put_step=2,
+            tp_rank=0,
+            tp_size=2,
+            pcp_rank=0,
             pcp_size=2,
             num_kv_cache_groups=3,
         )
         factor = BaseKVPoolWorker._group_tp_replication_factor
         self.assertEqual(tuple(factor(worker, group_id) for group_id in range(3)), (4, 2, 1))
 
+        # DCP with replicated KV (put_step == tp_size, MLA): ownership rotates
+        # across the tp*pcp/dcp replica groups, so the factor is the group
+        # count and the quorum closes when the duty group has reported.
         worker.dcp_size = 2
         worker.sharded_mamba_group_ids = set()
         worker.group_uses_align_state = [False]
         self.assertEqual(factor(worker, 0), 2)
 
-        worker.use_kvpp = True
+        # dcp == pcp * tp: a single group covering all ranks, no replicas.
+        worker.dcp_size = 4
         self.assertEqual(factor(worker, 0), 1)
+
+        # Multi-head KV (put_step < tp_size): per-rank-unique keys, full
+        # write, factor 1.
+        worker.dcp_size = 2
+        worker.put_step = 1
+        self.assertEqual(factor(worker, 0), 1)
+
+        # Align-state under DCP stays full-write (factor 1) until the model
+        # owner confirms rotation semantics.
+        worker.put_step = 2
+        worker.group_uses_align_state = [True]
+        self.assertEqual(factor(worker, 0), 1)
+
+        worker.use_kvpp = True
+        worker.group_uses_align_state = [False]
+        self.assertEqual(factor(worker, 0), 1)
+
+    def test_dcp_block_stored_publishes_once_after_all_shards(self):
+        # TP2/PCP4/DCP4 with MLA replicas: G = 2 replica groups, so the block
+        # completes exactly when the duty group's dcp_size = 4 members have
+        # each reported once (count * factor >= num_workers, 4*2 >= 8).
+        event = _cpu_event(b"block", group_idx=0)
+        combined = AscendStoreKVEvents(num_workers=8, group_tp_replication_factors=(2,))
+        # Three of the four duty-group shards reported: not ready yet.
+        combined.add_events([event, event, event])
+        self.assertEqual(combined.pop_common_events(), [])
+        # The fourth shard lands: ready, and published exactly once.
+        combined.add_events([event])
+        self.assertEqual(combined.pop_common_events(), [event])
+        self.assertEqual(combined.pop_common_events(), [])
+
+
+# Exercise actual IPC, message codecs, the server thread, and resource cleanup.
+@pytest.mark.parametrize("scenario", ["lookup", "empty-hashes", "reset", "reset-error", "unknown", "malformed"])
+def test_lookup_server_protocol_results_and_cleanup(scenario, monkeypatch):
+    queries, resets = [], []
+
+    def lookup(token_len, hashes, groups, *, use_layerwise, hbm_hit_tokens):
+        queries.append((token_len, hashes, groups, use_layerwise, hbm_hit_tokens))
+        return StoreLookupResult(32)
+
+    def reset():
+        resets.append(True)
+        if scenario == "reset-error":
+            raise RuntimeError("reset failed")
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+        kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
+    )
+    # Keep IPC paths short; pytest's tmp_path can exceed the Unix path limit.
+    with TemporaryDirectory(dir="/tmp") as rpc_dir:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        server = LookupKeyServer(SimpleNamespace(lookup_scheduler=lookup, reset_store=reset), config)
+        client = LookupKeyClient(config)
+        try:
+            if scenario in ("lookup", "empty-hashes"):
+                hashes = [] if scenario == "empty-hashes" else [bytes.fromhex("00ff")]
+                assert client.lookup(64, hashes, [0, 2], hbm_hit_tokens=16) == StoreLookupResult(32)
+                assert queries == [(64, [h.hex() for h in hashes], [0, 2], False, 16)]
+                assert resets == []
+            elif scenario.startswith("reset"):
+                assert client.reset() is (scenario == "reset")
+                assert resets == [True]
+                assert queries == []
+            else:
+                from vllm.v1.serial_utils import MsgpackDecoder
+
+                client.socket.send_multipart([b"lookup"] if scenario == "malformed" else [b"unknown"])
+                reply = MsgpackDecoder().decode([client.socket.recv()])
+                assert reply["version"] == 1
+                assert reply["status"] == "error"
+                assert reply["code"] == ("frame_count" if scenario == "malformed" else "field_invalid")
+                assert queries == [] and resets == []
+        finally:
+            client.close()
+            server.close()
+        assert not server.thread.is_alive()
+        assert server.socket.closed and server.ctx.closed
+        assert client.socket.closed and client.ctx.closed
+
+
+@pytest.mark.parametrize("layout,prefix_blocks", [("contiguous", 1), ("strided", 2), ("segmented", 1), ("strided", 1)])
+def test_layerwise_kv_both_roundtrip_preserves_bytes(byte_pooling_session, layout, prefix_blocks):
+    session = byte_pooling_session(layout=layout, use_layerwise=True)
+    prefix_tokens = prefix_blocks * 128
+    producer = session.new_request("layer-producer", list(range(prefix_tokens)))
+    session.run(producer)
+    assert session.backend.payloads
+    session.clear_local_cache()
+    consumer = session.new_request("layer-consumer", list(range(prefix_tokens + 1)))
+    restored_chunks: set[int] = set()
+
+    def verify_loaded(output):
+        for meta in output.kv_connector_metadata.requests:
+            if meta.load_spec is not None and meta.load_spec.can_load:
+                session.assert_loaded(consumer, prefix_tokens)
+                restored_chunks.update(range(meta.load_spec.kvpool_cached_tokens // 128))
+
+    session.run(consumer, verify_loaded)
+    assert restored_chunks == set(range(prefix_blocks))
+    assert session.backend.loads
+    assert [start for req_id, start, _ in session.computed if req_id == consumer.request_id] == [prefix_tokens]
 
 
 class TestLookupKeyServer(unittest.TestCase):
@@ -266,10 +389,7 @@ class TestLookupKeyServer(unittest.TestCase):
 
         target()
 
-        # Exactly one reply for the failed handler, and it is the envelope.
         mock_socket.send_multipart.assert_called_once_with([b"error-envelope"], copy=False)
-        # The receive fault arrived while running was already cleared, so no
-        # reply and no handle churn; loop exit releases the REP once.
         self.assertEqual(mock_make_socket.call_count, 1)
         self.assertEqual(mock_socket.send_multipart.call_count, 1)
         mock_socket.close.assert_called_once_with(linger=0)
@@ -292,8 +412,6 @@ class TestLookupKeyServer(unittest.TestCase):
         server.close()
 
         self.assertFalse(server.running)
-        # One join, and it carries a timeout: an in-flight backend call may keep
-        # the daemon thread alive, but close() itself must return.
         thread.join.assert_called_once_with(SHUTDOWN_JOIN_TIMEOUT_S)
 
 
@@ -458,9 +576,6 @@ class TestAscendStoreConnector(unittest.TestCase):
             kv_cache_config=MagicMock(),
         )
         mock_scheduler_cls.assert_called_once()
-        # The scheduler-side client owns the lookup-RPC counters, so the scheduler
-        # object has to report them: vLLM calls this method on the SCHEDULER connector
-        # as well and aggregates the result into the worker stats.
         stats = mock_scheduler_cls.return_value.get_stats.return_value
         self.assertIs(connector.get_kv_connector_stats(), stats)
         mock_scheduler_cls.return_value.get_stats.assert_called_once()

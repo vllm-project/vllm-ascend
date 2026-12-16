@@ -48,7 +48,9 @@ def test_correct_optimistic_seq_lens_cpu_matches_gpu_seq_lens():
     # prev_positions: -1 for new requests, otherwise gather index
     prev_positions = np.array([0, 1, 2, -1, 4], dtype=np.int32)
 
-    optimistic = _build_optimistic_seq_lens(prev_step_computed, prev_drafts, num_scheduled_step_n).astype(np.int32)
+    optimistic: np.ndarray = _build_optimistic_seq_lens(prev_step_computed, prev_drafts, num_scheduled_step_n).astype(
+        np.int32
+    )
 
     correct_optimistic_seq_lens_cpu(
         optimistic,

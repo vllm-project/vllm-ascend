@@ -193,7 +193,9 @@ def test_further_trimmed_query_regenerates_prepared_schedule(selector):
     inputs = _inputs()
     inputs["attn_metadata"].qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
     inputs["query"] = inputs["query"][:4]
-    module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    inputs["out"] = None
+    allocated = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+    assert allocated.shape == (4, 515) and torch.all(allocated == 7)
     bindings.lightning_indexer_v2_metadata.assert_called_once()
     assert (
         bindings.lightning_indexer_v2.call_args.kwargs["metadata"]

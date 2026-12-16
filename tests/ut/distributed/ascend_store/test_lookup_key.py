@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Bounded-deadline, versioned-protocol and recovery tests for the lookup RPC.
-
-Each failure case asserts three things together -- the value the scheduler sees,
-that the client survived, and that a fresh REQ was opened -- because a fail-open
-that silently retires the socket is indistinguishable at the scheduler from
-"the pool has nothing" -- the failure mode the deadline exists to prevent.
-"""
+"""Tests for the lookup RPC deadline, versioned protocol and recovery."""
 
 import errno
 import json
@@ -47,12 +41,7 @@ HASH_HEX = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
 
 @pytest.fixture
 def sockets(monkeypatch):
-    """Every REQ/REP handle this test opens, for as long as the test runs.
-
-    The patch has to outlive construction: recovery happens inside a later call,
-    so a context manager around the constructor alone would let the rebuilt
-    socket escape the recording.
-    """
+    """Record every socket created during the test, including rebuilds."""
     created: list = []
 
     def _make(ctx, path, sock_type, bind=False):
@@ -93,7 +82,7 @@ def make_scheduler_cache_config(config):
 
 
 class FakeClock:
-    """Monotonic source a case can advance, so budget arithmetic is observable."""
+    """Advanceable monotonic clock for budget tests."""
 
     def __init__(self, start=1000.0):
         self.now = start
@@ -106,7 +95,7 @@ class FakeClock:
 
 
 class FakeDecoder:
-    """Stands in for MsgpackDecoder so a case controls the decoded shape."""
+    """Decoder stub returning a fixed payload or raising a fixed error."""
 
     def __init__(self, payload=None, raises=None):
         self.payload = payload
@@ -125,7 +114,7 @@ def build_client(sockets, clock=None, **extra):
 
 
 def build_server(sockets):
-    """A server whose thread never starts and whose envelopes are recorded."""
+    """Server with a recording encoder and no serving thread."""
     envelopes = []
     encoder = MagicMock()
 
@@ -163,18 +152,12 @@ def err_payload(code):
     return {"version": 1, "status": "error", "code": code, "message": "boom"}
 
 
-# --------------------------------------------------------------------------------------
-# Clause 1: lookup_rpc_timeout_ms is a positive int of milliseconds, rejected at init.
-# --------------------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "value",
     [0, True, "5000", 2**31],
     ids=["zero", "bool", "str", "over-option-cap"],
 )
 def test_timeout_rejects_every_unusable_shape(value):
-    """Both families: not a positive int, and an int too large to be a real deadline."""
     with pytest.raises(ValueError) as excinfo:
         validate_timeout_ms(value)
     assert "lookup_rpc_timeout_ms" in str(excinfo.value)
@@ -188,7 +171,7 @@ def test_timeout_accepts_positive_ints():
 
 @pytest.mark.parametrize("value", [0], ids=["zero"])
 def test_scheduler_construction_rejects_a_bad_timeout(value):
-    """Rejection belongs at engine startup, not on the first lazy client build."""
+    """The timeout is validated when the scheduler is constructed."""
     from tests.ut.distributed.ascend_store.test_pool_scheduler import make_config as scheduler_config
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 
@@ -220,7 +203,6 @@ def test_client_defaults_to_five_seconds_on_both_legs(sockets):
 
 
 def test_timeout_above_the_option_capacity_is_rejected_at_construction(sockets):
-    """Clamping the option while the Python-side budget stayed huge was an unbounded wait in disguise."""
     with pytest.raises(ValueError) as excinfo:
         build_client(sockets, lookup_rpc_timeout_ms=2**62)
     assert "2147483647" in str(excinfo.value)
@@ -233,12 +215,7 @@ def test_the_honoured_budget_never_exceeds_the_socket_option_capacity(sockets):
     assert values and max(values) == 2**31 - 1
 
 
-# --------------------------------------------------------------------------------------
-# Clauses 2 and 3: one wall-clock budget; every fault fails open to 0 and rebuilds.
-# --------------------------------------------------------------------------------------
-
-# Connection-level errnos zmq can raise from send/recv. Named here so the disconnect
-# leg of the task guide has a test of its own instead of riding the catch-all branch.
+# Connection-level errnos zmq can raise from send/recv.
 DISCONNECT_ERRNOS = ["ENOTCONN", "ETERM", "EHOSTUNREACH", "ENETDOWN"]
 
 RESPONSE_SHAPES = [
@@ -272,7 +249,7 @@ RESPONSE_SHAPES = [
 def test_every_bad_response_shape_fails_open_and_rebuilds(sockets, name, shape, expected_code):
     client = build_client(sockets)
     if shape == "legacy":
-        # A pre-upgrade reply: one frame holding a bare 4-byte big-endian int.
+        # Legacy reply: a bare 4-byte big-endian int in one frame.
         client.decoder = FakeDecoder(payload=int.from_bytes(b"\x00\x00\x00\x10", "big"))
         client.socket.recv_multipart.return_value = [b"\x00\x00\x00\x10"]
     elif isinstance(shape, list) and name in ("empty-response", "two-frames", "zero-length-frame"):
@@ -304,8 +281,7 @@ def test_next_lookup_after_a_fault_succeeds(sockets):
 
 
 def test_send_wait_and_validation_share_one_budget_not_one_each(sockets):
-    """An implementation giving each leg a fresh budget would still pass three
-    timeout legs; only the shared-arithmetic case below catches that."""
+    """Send, recv and validation all consume the same per-call budget."""
     clock = FakeClock()
     client = build_client(sockets, clock=clock, lookup_rpc_timeout_ms=100)
     client.socket.send_multipart.side_effect = lambda *a, **k: clock.advance_ms(60)
@@ -380,10 +356,6 @@ def test_client_close_is_idempotent(sockets):
     sockets[0].close.assert_called_once_with(linger=0)
 
 
-# --------------------------------------------------------------------------------------
-# The server refuses malformed requests, with one versioned error each.
-# --------------------------------------------------------------------------------------
-
 REQUEST_CASES = [
     ("too-few-frames", lambda: lookup_frames()[: EXPECTED_LOOKUP_FRAMES - 1], [0], [HASH_HEX], "frame_count"),
     ("too-many-frames", lambda: lookup_frames() + [b"extra"], [0], [HASH_HEX], "frame_count"),
@@ -421,6 +393,17 @@ def test_valid_request_replies_ok_with_the_backend_count(sockets):
     server._handle_lookup(lookup_frames(groups=b"g"))
 
     assert server.envelopes[-1] == {"version": 1, "status": "ok", "hit_tokens": 30, "tail_key_boundaries": ()}
+
+
+def test_empty_hash_list_is_a_valid_lookup(sockets):
+    server = build_server(sockets)
+    use_decodes(server, [0], [])
+    server.pool_worker.lookup_scheduler.return_value = StoreLookupResult(0)
+
+    server._handle_lookup(lookup_frames(groups=b"g"))
+
+    assert server.envelopes[-1] == {"version": 1, "status": "ok", "hit_tokens": 0, "tail_key_boundaries": ()}
+    assert server.pool_worker.lookup_scheduler.call_args.args[1] == []
 
 
 def test_real_miss_is_ok_zero_while_backend_failure_is_an_error(sockets):
@@ -501,11 +484,6 @@ def test_multi_group_request_reaches_the_backend_unchanged(sockets):
     assert server.envelopes[-1]["hit_tokens"] == 12
 
 
-# --------------------------------------------------------------------------------------
-# Clauses 4 and 5: one reply per request, the loop survives, the REP is rebuilt.
-# --------------------------------------------------------------------------------------
-
-
 def poller_for(*batches):
     poller = MagicMock()
     poller.poll.side_effect = list(batches)
@@ -544,7 +522,6 @@ def test_spurious_poll_timeout_does_not_rebuild_the_handle(sockets):
 
 
 def test_poll_fault_on_a_dead_handle_rebuilds_the_rep(sockets):
-    """Contract 5's unrecoverable-REP case: a poll fault must rebuild, not spin on a dead handle."""
     server = build_server(sockets)
     poller = MagicMock()
     poller.poll.side_effect = ZMQError(errno.ENOTSOCK)
@@ -579,13 +556,7 @@ def test_malformed_request_is_answered_once_and_the_loop_survives(sockets):
 
 @contextmanager
 def capture_lookup_logs(level):
-    """Collect what lookup_key actually logs, with no dependence on log propagation.
-
-    vLLM's own dictConfig sets the "vllm" logger to ``propagate: False`` and gives it a
-    stream handler, so a root-level catcher (pytest's ``caplog``) sees zero records in a
-    real-vLLM run while seeing everything under a stdlib-logger shim. Attaching to the
-    logger the module holds is the same assertion in both environments.
-    """
+    """Attach a handler to lookup_key.logger (vLLM sets propagate=False on "vllm")."""
 
     class _Collector(logging.Handler):
         def emit(self, record):
@@ -670,11 +641,6 @@ def test_server_close_joins_once_with_a_bound(sockets):
     server.thread.join.assert_called_once_with(SHUTDOWN_JOIN_TIMEOUT_S)
 
 
-# --------------------------------------------------------------------------------------
-# Client reset shares the bounded budget.
-# --------------------------------------------------------------------------------------
-
-
 def test_client_reset_timeout_returns_false_and_rebuilds(sockets):
     client = build_client(sockets, lookup_rpc_timeout_ms=500)
     client.socket.recv.side_effect = Again()
@@ -709,11 +675,6 @@ def test_reset_on_a_closed_client_is_false_without_touching_the_socket(sockets):
     client.close()
     assert client.reset() is False
     assert len(sockets) == 1
-
-
-# --------------------------------------------------------------------------------------
-# Counters per category, throttled warnings, no key material in logs.
-# --------------------------------------------------------------------------------------
 
 
 def test_warning_is_throttled_per_category_with_the_first_one_reported(sockets):
@@ -804,11 +765,6 @@ def test_server_error_message_carries_no_exception_payload(sockets):
     assert secret not in "\n".join(logging.Formatter().format(record) for record in records)
 
 
-# --------------------------------------------------------------------------------------
-# Envelope validation is one function, tested standalone.
-# --------------------------------------------------------------------------------------
-
-
 def test_valid_ok_envelopes_pass():
     assert decode_lookup_result(ok_payload(64), 64) == StoreLookupResult(64)
 
@@ -873,20 +829,8 @@ def test_unknown_server_code_never_reaches_logs_or_counters(sockets):
     assert HASH_HEX not in "\n".join(record.getMessage() for record in records)
 
 
-# --------------------------------------------------------------------------------------
-# Scheduler-level: a failed RPC must look like "no external hit", nothing else.
-# --------------------------------------------------------------------------------------
-
-
 def test_rpc_failure_returns_zero_and_leaves_the_local_path_unloaded(sockets):
-    """Scheduler-level view of a failed RPC: (0, False), no load spec, local compute.
-
-    The zero comes from a real client whose recv raises, not from a stubbed
-    lookup, so this case also proves recovery ran before the scheduler saw the
-    value. The last two lines are the sensitivity control: a scheduler that
-    cannot build a load spec at all would pass the "no load spec" assertions
-    vacuously.
-    """
+    """A failed lookup leaves the request on the local compute path."""
     from tests.ut.distributed.ascend_store.test_pool_scheduler import make_config as scheduler_config
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 
@@ -923,8 +867,6 @@ def test_rpc_failure_returns_zero_and_leaves_the_local_path_unloaded(sockets):
 
 
 def test_real_codec_request_is_five_frames_and_decodes(sockets):
-    """The frame-count premise is invisible to every mocked case above: only the
-    real encoder shows that a list payload occupies exactly one frame."""
     if "serial_utils" not in getattr(lookup_key.MsgpackEncoder, "__module__", ""):
         pytest.skip("the encoder here is the import shim's MagicMock, not vLLM's")
     encoder = lookup_key.MsgpackEncoder()
@@ -943,24 +885,14 @@ def test_real_codec_request_is_five_frames_and_decodes(sockets):
     assert server.envelopes[-1] == {"version": 1, "status": "ok", "hit_tokens": 24, "tail_key_boundaries": ()}
 
 
-# --------------------------------------------------------------------------------------
-# Live transport legs. "No reply ever arrived" and "the serving thread exited" are
-# properties of a real socket and a real thread, so a mocked handle cannot show them.
-# The codec is a stdlib JSON stand-in for vLLM's msgpack one so these legs run wherever
-# pyzmq is installed; the wire shape that needs the real codec is a separate case which
-# skips when the import shim replaced it.
-# --------------------------------------------------------------------------------------
-
-
+# Real-socket tests over tcp loopback.
 LIVE_TIMEOUT_MS = 250
-# The deadline is a wall-clock bound, so the tolerance absorbs scheduler noise on a
-# loaded runner. It stays far below the smallest wait a broken build could block for,
-# so an unbounded lookup still goes red rather than passing while hanging.
+# Allowance for scheduler noise on a loaded runner; still far below an unbounded wait.
 LIVE_TOLERANCE_MS = 1000
 
 
 class JsonCodec:
-    """Encodes each payload as exactly one frame, like vLLM's msgpack codec."""
+    """One JSON-encoded frame per payload."""
 
     def encode(self, obj):
         return [json.dumps(obj).encode()]
@@ -970,7 +902,7 @@ class JsonCodec:
 
 
 class BrokenCodec(JsonCodec):
-    """Produces frames no decoder can read, standing in for a corrupt request."""
+    """Encoder that emits undecodable frames."""
 
     def encode(self, obj):
         return [b"\xc1\x00\x00"]
@@ -986,15 +918,10 @@ def free_port():
 
 @pytest.fixture
 def live_rpc(monkeypatch):
-    """A free tcp loopback endpoint, real zmq handles, and guaranteed teardown.
+    """tcp loopback endpoint with tracked real sockets and contexts.
 
-    Windows libzmq has no ipc://, so the shipped path is replaced rather than
-    reproduced; nothing under test depends on the transport scheme. Contexts are
-    owned here because zmq_ctx_term blocks while a socket is still open and pyzmq
-    calls it from Context.__del__ -- a leg that leaked a handle on a failing
-    assertion would hang the run instead of going red. destroy(linger=0) closes
-    the children first, so it cannot block -- which is exactly why the handle count
-    is read BEFORE that call: destroy would mask a handle the code abandoned.
+    Contexts are destroyed with linger=0 at teardown; leaked handles are counted
+    before destroy, which would otherwise close them.
     """
     url = f"tcp://localhost:{free_port()}"
     contexts = []
@@ -1019,8 +946,7 @@ def live_rpc(monkeypatch):
     monkeypatch.setattr(lookup_key, "get_zmq_rpc_path_lookup", lambda cfg: url)
     monkeypatch.setattr(lookup_key.zmq, "Context", _tracked_context)
     yield url
-    # Count the leak BEFORE tearing anything down: destroy(linger=0) closes the
-    # children, so an abandoned handle would be invisible if counted afterwards.
+    # Count open handles before destroy(linger=0) closes them.
     leaked = [h for h in handles if not h.closed]
     for ctx in contexts:
         if not ctx.closed:
@@ -1030,8 +956,6 @@ def live_rpc(monkeypatch):
 
 def live_client(timeout_ms):
     client = LookupKeyClient(make_config(lookup_rpc_timeout_ms=timeout_ms))
-    # Read the bound back off a real handle: a build that stopped setting RCVTIMEO
-    # would otherwise block these legs forever instead of going red.
     assert client.socket.getsockopt(RCVTIMEO) == timeout_ms
     assert client.socket.getsockopt(SNDTIMEO) == timeout_ms
     client.encoder = client.decoder = JsonCodec()
@@ -1039,11 +963,9 @@ def live_client(timeout_ms):
 
 
 def silent_peer(url, reply_after_s=None):
-    """A bound REP that receives and then stays quiet, or answers too late.
+    """Bound REP peer that receives a request, then stays silent or replies after a delay.
 
-    Returns (arrived, sent, thread): the two events let the caller prove its own
-    premise -- that the request really reached the peer, and for the late case that
-    a reply was really produced after the deadline instead of never attempted.
+    Returns (arrived, sent, thread).
     """
     ctx = Context()
     peer = ctx.socket(REP)
@@ -1070,7 +992,7 @@ def silent_peer(url, reply_after_s=None):
 
 
 def join_peer(arrived, sent, thread):
-    """Let the stub finish before teardown, so no exception is raised under a dead ctx."""
+    """Wait for the stub peer before the context is destroyed."""
     assert arrived.wait(5.0), "the request has to reach the peer, or nothing was measured"
     thread.join(5.0)
     assert not thread.is_alive(), "the stub peer must finish before the context is destroyed"
@@ -1101,7 +1023,7 @@ def test_silent_server_returns_zero_within_the_deadline(live_rpc):
         hit, elapsed_ms = measure_ms(lambda: client.lookup(64, [bytes.fromhex(HASH_HEX)], hbm_hit_tokens=8))
     finally:
         close_within(client)
-    assert not join_peer(arrived, sent, thread).is_set(), "the premise is a peer that never replies"
+    assert not join_peer(arrived, sent, thread).is_set(), "the peer must never reply"
     assert hit == StoreLookupResult(0)
     assert elapsed_ms <= LIVE_TIMEOUT_MS + LIVE_TOLERANCE_MS
     assert client.snapshot() == {"recv:timeout": 1}
@@ -1114,20 +1036,14 @@ def test_late_server_reply_is_not_adopted_within_the_deadline(live_rpc):
         hit, elapsed_ms = measure_ms(lambda: client.lookup(64, [bytes.fromhex(HASH_HEX)], hbm_hit_tokens=8))
     finally:
         close_within(client)
-    assert join_peer(arrived, sent, thread).is_set(), "a late reply has to exist, or the leg only measured a silent one"
+    assert join_peer(arrived, sent, thread).is_set(), "the late reply must have been sent"
     assert hit == StoreLookupResult(0), "a reply that lands after the deadline must not be used"
     assert elapsed_ms <= LIVE_TIMEOUT_MS + LIVE_TOLERANCE_MS
     assert client.snapshot() == {"recv:timeout": 1}
 
 
 def test_the_same_client_returns_a_fresh_value_after_a_late_reply(live_rpc):
-    """契约里的后半句在真句柄上量：一次"迟到但确实发出去了"的回复之后，同一个 client
-    的下一次 lookup 必须拿到**新**值。既不能是 0（那等于恢复没发生），也不能是迟到的那个
-    （那等于旧会话的回复被错认）。
-
-    桩的前提自己也被钉住：后端只第一次超预算，之后立即返回，且每次答案不同。少了这两条，
-    这条腿测的就会是"后端一直慢"，那时候返回 0 反而是正确行为。
-    """
+    """After a late reply, the same client's next lookup returns a fresh value, not 0 or the stale one."""
 
     class LateOnceWorker:
         def __init__(self):
@@ -1146,13 +1062,13 @@ def test_the_same_client_returns_a_fresh_value_after_a_late_reply(live_rpc):
     server = LookupKeyServer(worker, make_config())  # type: ignore[arg-type]
     server.decoder = server.encoder = JsonCodec()
     client = live_client(LIVE_TIMEOUT_MS)
-    stale = 17  # hbm 8 + 8 + 第 1 次调用
+    stale = 17  # 8 (hbm) + 8 + 1
     try:
         late, late_ms = measure_ms(lambda: client.lookup(64, [bytes.fromhex(HASH_HEX)], hbm_hit_tokens=8))
-        assert late == StoreLookupResult(0), "the first reply is the late one, so this leg must fail open"
+        assert late == StoreLookupResult(0), "the first lookup must time out"
         assert late_ms <= LIVE_TIMEOUT_MS + LIVE_TOLERANCE_MS
         assert client.snapshot() == {"recv:timeout": 1}
-        assert worker.calls == 1, "the premise is one slow backend call, not a slow server"
+        assert worker.calls == 1, "only the first backend call is slow"
 
         time.sleep(2 * LIVE_TIMEOUT_MS / 1000)  # let the late reply actually be produced
         assert server.running and server.thread.is_alive(), "the late reply must not end the loop"
@@ -1204,14 +1120,8 @@ def test_live_server_answers_a_corrupt_request_then_keeps_serving(live_rpc):
     assert server.socket.closed
 
 
-# --------------------------------------------------------------------------------------
-# Task guide item 2's "disconnect", and item 3's "no resource leak": both measured on
-# real handles, because the mocked legs cannot see a superseded socket being abandoned.
-# --------------------------------------------------------------------------------------
-
-
 class SimpleWorker:
-    """The smallest backend that answers, so a live server can be started and withdrawn."""
+    """Minimal worker backend for live server tests."""
 
     def __init__(self):
         self.calls = 0
@@ -1225,13 +1135,7 @@ class SimpleWorker:
 
 
 def close_within(client, seconds=5.0):
-    """Run `close()` where a hang cannot take the test session down with it.
-
-    `LookupKeyClient.close` ends in `ctx.term()`, and zmq's term blocks while the
-    context still holds an open socket. That makes an abandoned handle a hang rather
-    than a leaked fd, so the leak has to be judged by close *returning* in bounded
-    time -- a plain assertion on `.closed` would leave CI spinning instead of red.
-    """
+    """Fail if ``client.close()`` does not return within ``seconds`` (zmq term blocks on an open socket)."""
     thread = threading.Thread(target=client.close, daemon=True)
     thread.start()
     thread.join(seconds)
@@ -1240,9 +1144,6 @@ def close_within(client, seconds=5.0):
 
 
 def test_repeated_timeouts_close_every_superseded_real_handle(live_rpc):
-    """Three timeouts are three rebuilds: each retired REQ must be closed by `_recover`
-    itself. Checked two ways -- the handle is already closed, and close() still returns,
-    which is the shape a leak takes on a real context."""
     client = live_client(LIVE_TIMEOUT_MS)
     seen = [client.socket]
     for _ in range(3):
@@ -1256,11 +1157,7 @@ def test_repeated_timeouts_close_every_superseded_real_handle(live_rpc):
 
 
 def test_a_vanished_server_fails_open_on_every_later_attempt(live_rpc):
-    """The measured shape, not an assumed one (see `disconnect_probe`): once the peer is
-    gone the first lookup stops at `recv` (timeout), and a socket that is NOT rebuilt
-    then throws EFSM from `send` within 0.1 ms. Because this client rebuilds every time,
-    every attempt is recorded as `recv:timeout` and returns 0 -- that pairing is the
-    point of the leg: EFSM here would mean recovery stopped happening."""
+    """Once the peer is gone, every lookup records recv:timeout and returns 0; EFSM would mean no rebuild happened."""
     server = LookupKeyServer(SimpleWorker(), make_config())  # type: ignore[arg-type]
     server.decoder = server.encoder = JsonCodec()
     client = live_client(LIVE_TIMEOUT_MS)
@@ -1279,10 +1176,7 @@ def test_a_vanished_server_fails_open_on_every_later_attempt(live_rpc):
 
 @pytest.mark.parametrize("errno_name", DISCONNECT_ERRNOS, ids=DISCONNECT_ERRNOS)
 def test_a_disconnect_shaped_errno_is_named_as_transport_not_timeout(sockets, errno_name):
-    """The task guide lists 断连 beside timeout / EFSM / malformed / legacy / backend error.
-    Those five have their own codes; a connection-level errno must land in
-    `<stage>:transport` rather than be disguised as a budget overrun, and it must take the
-    same fail-open + linger=0 rebuild as everything else."""
+    """Connection-level errnos are recorded as send:transport with the same fail-open rebuild."""
     client = build_client(sockets)
     err = ZMQError(int(getattr(zmq.constants, errno_name)), errno_name)
     client.socket.send_multipart.side_effect = err
@@ -1294,11 +1188,7 @@ def test_a_disconnect_shaped_errno_is_named_as_transport_not_timeout(sockets, er
 
 
 def test_a_failed_rebuild_returns_zero_instead_of_reaching_the_scheduler(sockets, monkeypatch):
-    """`_recover` sits inside the fail-open path, so opening the replacement handle can
-    itself fail -- EMFILE on a process with no free descriptors is the realistic one.
-    That must not turn a bounded lookup into an exception inside the scheduler: the
-    contract is that `lookup()` always returns a number, so a client that cannot reopen
-    has to keep returning 0 and say which stage broke."""
+    """A failed reopen is counted under recover:* and lookup() still returns 0."""
     client = build_client(sockets)
 
     def refuse(ctx, path, sock_type, bind=False):
@@ -1313,14 +1203,11 @@ def test_a_failed_rebuild_returns_zero_instead_of_reaching_the_scheduler(sockets
     assert counts["recv:timeout"] == 1, counts
     assert any(code.startswith("recover:") for code in counts), counts
     assert client.lookup(64, [bytes.fromhex(HASH_HEX)], hbm_hit_tokens=8) == StoreLookupResult(0)
-    assert client.socket is None, "no handle was invented out of a failed reopen"
+    assert client.socket is None, "no socket was opened on a failed reopen"
 
 
 def test_the_serving_loop_reopens_after_a_failed_rebuild(sockets, monkeypatch):
-    """A poll fault rebuilds the REP. If that rebuild cannot open a handle, the loop must
-    not settle into polling an empty poller -- the thread would stay alive while the
-    server went permanently deaf -- the failure mode the deadline exists to prevent.
-    So the next iteration retries the open, and serves again once it succeeds."""
+    """After a failed rebuild, the next iteration retries the open and serves again."""
     server = build_server(sockets)
 
     def open_or_refuse(ctx, path, sock_type, bind=False):
@@ -1347,21 +1234,8 @@ def test_the_serving_loop_reopens_after_a_failed_rebuild(sockets, monkeypatch):
     poller.register.assert_called_with(sockets[-1], POLLIN)
 
 
-# --------------------------------------------------------------------------------------
-# Review round 2 (zhenwenqi2024): the send leg must spend only the budget the encode
-# left behind, and a persistently failing reopen must not spin the serving loop.
-# --------------------------------------------------------------------------------------
-
-
 def test_a_slow_encode_leaves_the_send_only_the_budget_left(live_rpc, monkeypatch):
-    """Read SNDTIMEO off the real handle at the instant of sending.
-
-    The option used to be armed once, at socket creation, with the whole configured
-    timeout. A slow encode therefore did not shrink it, and "encode then blocked
-    send" could wait encode + timeout -- past the bound this parameter exists to
-    hold. A mocked setsockopt would only prove the stub recorded a call, so the
-    value is read back from the live socket libzmq will actually honour.
-    """
+    """SNDTIMEO on the real socket fits the budget left after encoding."""
     budget_ms = 600
     encode_ms = 200
 
@@ -1377,7 +1251,7 @@ def test_a_slow_encode_leaves_the_send_only_the_budget_left(live_rpc, monkeypatc
 
         def send_multipart(self, frames, copy=True):
             self.sndtimeo_at_send = int(self.inner.getsockopt(SNDTIMEO))
-            raise Again("simulated: the peer never read and the send timed out")
+            raise Again("send timed out")
 
         def __getattr__(self, name):
             return getattr(self.inner, name)
@@ -1412,12 +1286,9 @@ def test_a_slow_encode_leaves_the_send_only_the_budget_left(live_rpc, monkeypatc
 
 
 def test_a_spent_budget_fails_open_before_the_frame_reaches_the_wire(sockets):
-    """Nothing is worth sending once the deadline is gone, and sending it would wait again."""
     clock = FakeClock()
     client = build_client(sockets, clock=clock, lookup_rpc_timeout_ms=100)
     real_encode = client.encoder.encode
-    # The budget restarts per call, so it has to be spent inside one: the encode is
-    # the work that sits between the deadline and the send.
     client.encoder.encode = lambda obj: (clock.advance_ms(100), real_encode(obj))[1]
 
     assert client.lookup(64, [bytes.fromhex(HASH_HEX)], [0], 8) == StoreLookupResult(0)
@@ -1427,7 +1298,6 @@ def test_a_spent_budget_fails_open_before_the_frame_reaches_the_wire(sockets):
 
 
 def test_repeated_reopen_failures_log_on_the_throttle_not_once_per_attempt(sockets):
-    """The counter is throttled; a second unthrottled warning beside it defeats it."""
     server = build_server(sockets)
     server._open_socket = MagicMock(side_effect=ZMQError(errno.EMFILE, "too many open files"))
     server.socket = None
@@ -1439,17 +1309,11 @@ def test_repeated_reopen_failures_log_on_the_throttle_not_once_per_attempt(socke
 
     assert server.failure_counts.get("server:open_error") == WARN_EVERY_N * 3
     logged = [r.getMessage() for r in records if r.levelno >= logging.WARNING]
-    # An upper bound would pass on an empty capture -- which is exactly how a broken
-    # collector hides. `_note_failure` logs on the first occurrence and then every
-    # WARN_EVERY_N, so 3*WARN_EVERY_N failures must produce precisely 4 lines.
-    assert len(logged) == 4, (
-        f"{len(logged)} warnings for {WARN_EVERY_N * 3} failures"
-        " -- expected the first plus every 100th, so the throttle is either off or double-firing"
-    )
+    # First failure plus every WARN_EVERY_N-th: 3 * WARN_EVERY_N failures log 4 lines.
+    assert len(logged) == 4, f"{len(logged)} warnings for {WARN_EVERY_N * 3} failures"
 
 
 def test_the_retry_wait_exists_and_close_wakes_it(sockets):
-    """The delay has to be there, and it has to be event-driven rather than a sleep."""
     server = build_server(sockets)
     server._open_socket = MagicMock(side_effect=ZMQError(errno.EMFILE, "too many open files"))
     server.socket = None
@@ -1458,7 +1322,7 @@ def test_the_retry_wait_exists_and_close_wakes_it(sockets):
     started = time.monotonic()
     server._serve_iteration(poller)
     armed_ms = (time.monotonic() - started) * 1000
-    assert armed_ms >= 20, f"no retry wait at all ({armed_ms:.0f} ms) -- the loop would spin"
+    assert armed_ms >= 20, f"retry wait too short: {armed_ms:.0f} ms"
 
     server.close()
     server.running = True
@@ -1466,11 +1330,6 @@ def test_the_retry_wait_exists_and_close_wakes_it(sockets):
     server._serve_iteration(poller)
     woke_ms = (time.monotonic() - started) * 1000
     assert woke_ms < 20, f"close did not wake the retry wait ({woke_ms:.0f} ms)"
-
-
-# --------------------------------------------------------------------------------------
-# Clause 8: the shared-MTP path main added must live inside our frame contract.
-# --------------------------------------------------------------------------------------
 
 
 def _shared_mtp_frames(hashes, suffixes, token_len=64, groups=(0, 1), hbm=8):
@@ -1488,12 +1347,8 @@ def _shared_mtp_frames(hashes, suffixes, token_len=64, groups=(0, 1), hbm=8):
 
 @pytest.mark.parametrize("suffixes", [[17], [], ["ab12", 3]], ids=["int", "empty", "mixed"])
 def test_shared_mtp_request_stays_five_frames_and_reaches_the_worker(suffixes):
-    """`draft_key_suffixes` legitimately returns no suffixes for a short prompt,
-    and msgpack turns the packed tuple back into a list. Both must still satisfy
-    the five-frame contract and hand the worker exactly what the client sent."""
     from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
-    # One suffix per full hash block, so the hash list is never shorter.
     hashes = [HASH_HEX] * max(1, len(suffixes))
     frames = _shared_mtp_frames(hashes, suffixes)
     assert len(frames) == EXPECTED_LOOKUP_FRAMES, "packing suffixes must not add a frame"
@@ -1538,7 +1393,6 @@ def test_malformed_shared_mtp_payload_is_refused_without_leaking_keys(payload):
 
 
 def test_plain_lookup_still_omits_draft_suffixes(sockets):
-    """An ordinary lookup must not start passing a kwarg the worker may not take."""
     server = build_server(sockets)
     use_decodes(server, [0], [HASH_HEX])
     server.pool_worker.lookup_scheduler.return_value = StoreLookupResult(12)
@@ -1570,8 +1424,6 @@ def test_describe_without_shared_pool_is_counted_as_an_error(sockets):
 
 
 def test_describe_reports_the_server_error_readably(sockets):
-    """A failed ownership RPC must surface as a message an operator can read, not as
-    a decode error -- while still raising rather than degrading to a cache miss."""
     client = build_client(sockets)
     client.socket.recv.return_value = json.dumps({"version": 1, "error": "shared pool is not enabled"}).encode()
 
@@ -1582,7 +1434,6 @@ def test_describe_reports_the_server_error_readably(sockets):
 
 
 def test_describe_timeout_raises_instead_of_degrading_to_a_miss(sockets):
-    """Our bounded socket must not turn an ownership lookup into a cache miss."""
     client = build_client(sockets)
     client.socket.recv.side_effect = Again()
 

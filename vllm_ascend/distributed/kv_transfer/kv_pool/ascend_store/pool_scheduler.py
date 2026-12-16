@@ -12,6 +12,7 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
+    get_reusable_prefix_length,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -49,16 +50,15 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     StoreLookupResult,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import (
-    RequestTracker,
-    normalize_block_ids_by_group,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     LOOKUP_RPC_FAILURES_KEY,
     AscendStoreKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import (
+    RequestTracker,
+    normalize_block_ids_by_group,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes, transfers_mtp_cache
-from vllm_ascend.utils import vllm_version_is
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -67,12 +67,6 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
         return request.prefill_token_ids
     assert request.prompt_token_ids is not None
     return request.prompt_token_ids
-
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
-else:
-    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
 
 class BaseKVPoolScheduler(ABC):
@@ -130,17 +124,9 @@ class BaseKVPoolScheduler(ABC):
         self.pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
-        speculative_config = getattr(vllm_config, "speculative_config", None)
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.use_eagle = False
         self.use_eagle_block_drop = False
-        if vllm_version_is("0.34.0"):
-            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
-            use_eagle_block_drop_fn = getattr(speculative_config, "use_eagle_block_drop", None)
-            self.use_eagle_block_drop = (
-                use_eagle_block_drop_fn() is True if callable(use_eagle_block_drop_fn) else False
-            )
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         if self.shared_groups is not None:
@@ -232,9 +218,7 @@ class BaseKVPoolScheduler(ABC):
         self.num_layers = vllm_config.model_config.get_num_layers(vllm_config.parallel_config)
         self.model_name = model_config.model.split("/")[-1]
 
-        # Reject a bad lookup_rpc_timeout_ms while the engine is still starting:
-        # the client itself is built lazily on the first request, so validating only
-        # there would turn a typo into a crash inside scheduling.
+        # Validate at construction: the client is built lazily on the first request.
         self.lookup_timeout_ms = validate_timeout_ms(
             (vllm_config.kv_transfer_config.kv_connector_extra_config or {}).get(
                 "lookup_rpc_timeout_ms", DEFAULT_TIMEOUT_MS
@@ -246,13 +230,14 @@ class BaseKVPoolScheduler(ABC):
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
 
-    def _get_or_create_request_tracker(self, req_id: str) -> RequestTracker:
+    def _get_or_create_request_tracker(self, req_id: str, session_id: str | None = None) -> RequestTracker:
         tracker = self._request_trackers.get(req_id)
         if tracker is None:
             tracker = RequestTracker(
                 req_id=req_id,
                 token_len=0,
                 allocated_block_ids=[],
+                session_id=session_id,
             )
             self._request_trackers[req_id] = tracker
         return tracker
@@ -289,12 +274,8 @@ class BaseKVPoolScheduler(ABC):
             if not isinstance(kv_cache_spec, MambaSpec):
                 continue
             if getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
-                if not vllm_version_is("0.34.0"):
-                    raise NotImplementedError(
-                        "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
-                    )
                 raise NotImplementedError(
-                    "AscendStore hybrid linear-attention support currently requires mamba_cache_mode='align'."
+                    "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
                 )
             if self.use_hybrid:
                 num_mamba_speculative_blocks_by_group[group_id] = kv_cache_spec.num_speculative_blocks
@@ -552,6 +533,9 @@ class BaseKVPoolScheduler(ABC):
         prefill_tokens = _new_req_prefill_tokens(request)
         request_tracker = RequestTracker(
             req_id=request.req_id,
+            # `scheduled_new_reqs` carries NewRequestData, not the original
+            # vLLM Request. Use the retained request, which owns session_id.
+            session_id=getattr(request_real, "session_id", None),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids_by_group,
             num_saved_tokens=self._floor_to_cache_transfer_granularity(writeback_start),
@@ -594,6 +578,7 @@ class BaseKVPoolScheduler(ABC):
         previous_tracker = self._request_trackers.get(req_id)
         request_tracker = RequestTracker(
             req_id=req_id,
+            session_id=getattr(request_real, "session_id", None),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=new_block_ids_by_group,
             num_saved_tokens=0,
@@ -691,6 +676,7 @@ class BaseKVPoolScheduler(ABC):
         previous_tracker = self._request_trackers.get(request_id)
         request_tracker = RequestTracker(
             req_id=request_id,
+            session_id=getattr(request, "session_id", None),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids,
             num_saved_tokens=0,
@@ -706,7 +692,9 @@ class BaseKVPoolScheduler(ABC):
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
-            skip_save=None,
+            # This path only dispatches an in-flight load; the request is not
+            # scheduled, so Core cannot expose a block table for a save job.
+            skip_save=True,
             block_hashes=request.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
@@ -862,6 +850,9 @@ class BaseKVPoolScheduler(ABC):
             if req_meta is None:
                 req_meta = ReqMeta(
                     req_id=req_id,
+                    # Boundary-only jobs still belong to one conversation, so
+                    # keep the original request's session for placement.
+                    session_id=getattr(request[0], "session_id", None),
                     token_len_chunk=0,
                     can_save=True,
                     block_hashes=list(request[0].block_hashes),
@@ -953,10 +944,8 @@ class BaseKVPoolScheduler(ABC):
         if self.client is None:
             return None
         counts = self.client.snapshot()
-        # Empty stays None: the scheduler loop drops stats whose is_empty() is true,
-        # so a healthy engine starts no payload. snapshot() rather than
-        # failure_counts because this object can outlive the call (queued for the
-        # next flush) and must not alias the client's live map.
+        # Empty returns None (the scheduler loop skips is_empty() stats); snapshot()
+        # returns a copy because the stats object can outlive this call.
         if not counts:
             return None
         return AscendStoreKVConnectorStats(data={LOOKUP_RPC_FAILURES_KEY: counts})
@@ -1054,12 +1043,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         hash_block_size = coord.hash_block_size
         # Core drops the Mamba checkpoint whenever EAGLE block drop is on,
         # whichever groups carry the eagle flag.
-        if vllm_version_is("0.34.0"):
-            boundary = get_mamba_prefill_checkpoint_position(
-                prompt_tokens, hash_block_size, coord.use_eagle, coord.num_hash_lookahead_tokens
-            )
-        else:
-            boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)
+        boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)
         # Any other sub-block Mamba hand-off is a shared-prefix junction. Its
         # attention KV, EAGLE proof included, ends on an attention block end no
         # later than this checkpoint's proof, so normal and prompt-tail saves
@@ -1123,6 +1107,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             mamba_puts.append(BoundaryPut(group_id, block_id, boundary))
         req_meta = ReqMeta(
             req_id=request.request_id,
+            session_id=getattr(request, "session_id", None),
             token_len_chunk=0,
             can_save=True,
             block_ids_by_group=[list(group) for group in block_ids],

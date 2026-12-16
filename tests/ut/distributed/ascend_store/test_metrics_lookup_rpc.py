@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""The lookup RPC failure counts as an exported metric.
-
-These drive real ``prometheus_client`` objects against an isolated registry, so
-each assertion is what a scrape would actually see -- metric name, the ``failure``
-label, the value -- rather than only that a fake recorded a call.
-"""
+"""Lookup RPC failure counts exported as Prometheus metrics."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,12 +19,7 @@ _COUNTS = {"recv:timeout": 3, "server:backend_error": 1}
 
 
 def _types_for(registry):
-    """Bind all three metric classes to one registry.
-
-    Leaving Counter/Histogram on the default registry would make the second test in
-    this file raise DuplicateTimeseries -- the constructor is reached for every
-    AscendStorePromMetrics built, not only for the gauge under test.
-    """
+    """Bind Gauge/Counter/Histogram to one registry to avoid duplicate default-registry metrics."""
 
     def _bind(cls):
         def _factory(*args, **kwargs):
@@ -99,9 +89,7 @@ def test_get_stats_and_empty_payload_publish_only_real_counts():
 
 
 def test_published_stats_cannot_be_rewritten_by_later_failures():
-    # A stats object can outlive the call that made it (queued for the next metrics
-    # flush), so it must not alias the client's live map. Handing out copies is the
-    # contract of snapshot(); this pins that get_stats() actually goes through it.
+    # get_stats() must copy via snapshot(); the stats object can outlive the call.
     live = dict(_COUNTS)
     client = SimpleNamespace(snapshot=lambda: dict(live), failure_counts=live)
     stats = KVPoolScheduler.get_stats(SimpleNamespace(client=client))  # type: ignore[arg-type]

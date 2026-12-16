@@ -46,11 +46,8 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
         return not self.data
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
-        # Scheduler-side counts arrive as `other`; the worker never writes this key,
-        # so anything not carried here is dropped on the floor.
+        # The scheduler publishes cumulative counts; keep the newest snapshot.
         if lookup := other.data.get(LOOKUP_RPC_FAILURES_KEY):
-            # The scheduler publishes a cumulative snapshot; the worker never
-            # writes this key, so the newest snapshot replaces the previous one.
             self.data[LOOKUP_RPC_FAILURES_KEY] = dict(lookup)
         if durations := other.data.get("load_get_duration_seconds"):
             self.data.setdefault("load_get_duration_seconds", []).extend(durations)
@@ -131,12 +128,8 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
             ),
             per_engine_labelvalues,
         )
-        # A Gauge set to the client's running total, like the delayed-release pair:
-        # the source is monotonic, so a Counter would need deltas and would
-        # double-count on every scrape. Not built with create_metric_per_engine()
-        # either -- that helper binds the engine labels once and returns those
-        # children, and this metric carries an extra dimension, so both label sets
-        # are bound at observe time instead.
+        # Gauge of the client's cumulative total; it carries an extra "failure" label,
+        # so labels are bound at observe time instead of via create_metric_per_engine().
         self._lookup_rpc_failures = self._gauge_cls(
             name="vllm:ascend_store_lookup_rpc_failures",
             documentation="Cumulative AscendStore lookup RPC failures by stage and error code.",

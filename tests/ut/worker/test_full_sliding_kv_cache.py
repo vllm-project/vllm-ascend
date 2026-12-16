@@ -148,7 +148,7 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     monkeypatch.setattr(worker_module, "maybe_apply_startup_plan", apply_startup_plan)
     monkeypatch.setattr(worker_module, "memory_profiling", memory_profiling)
     monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda _: nullcontext())
-    monkeypatch.setattr(worker_module.envs, "VLLM_RANDOMIZE_DP_DUMMY_INPUTS", False)
+    monkeypatch.setattr("vllm.envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS", False)
     monkeypatch.setattr(worker_module.torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 1})
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
 

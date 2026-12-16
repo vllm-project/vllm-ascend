@@ -216,7 +216,7 @@ def test_constructed_merged_projection_fallback_matches_separate_weights(monkeyp
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
         lora_config=None,
     )
     layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix="model.layers.0.self_attn")

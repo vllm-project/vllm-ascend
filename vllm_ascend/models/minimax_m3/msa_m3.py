@@ -36,6 +36,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
@@ -75,10 +76,6 @@ from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
 from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
@@ -367,11 +364,9 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            spec = self.get_kv_cache_spec(vllm_config)
-            return FullAttentionManager.layer_config(spec)
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         shards = get_indexer_cp_size(vllm_config)
@@ -887,24 +882,6 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                     self.local_blocks,
                 )
         return decode_topk, prefill_topk, decode_select_num_idx
-
-    @staticmethod
-    def update_graph_params(
-        update_stream,
-        forward_context,
-        num_tokens,
-        vllm_config,
-        speculative_config=None,
-        draft_attn_metadatas=None,
-    ):
-        """No-op: indexer replay parameters are owned by its metadata builder,
-        not by the full-graph parameter-update channel.
-
-        Selection note: _get_graph_update_backend picks the first executable
-        backend, so correct updates for mixed-attention models rely on the
-        full-attention (GQA) group being scanned first — M3's full-attention
-        layers are the first layers registered, which holds today.
-        """
 
 
 class AscendMiniMaxM3Indexer(nn.Module):
@@ -1517,24 +1494,6 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     **int8_scales,
                 )
         return output
-
-    @staticmethod
-    def update_graph_params(
-        update_stream,
-        forward_context,
-        num_tokens,
-        vllm_config,
-        speculative_config=None,
-        draft_attn_metadatas=None,
-    ):
-        """No-op: sparse-attention replay parameters are owned by its metadata
-        builder, not by the full-graph parameter-update channel.
-
-        Selection note: _get_graph_update_backend picks the first executable
-        backend, so correct updates for mixed-attention models rely on the
-        full-attention (GQA) group being scanned first — M3's full-attention
-        layers are the first layers registered, which holds today.
-        """
 
 
 class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):

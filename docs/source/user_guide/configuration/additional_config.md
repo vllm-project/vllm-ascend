@@ -167,8 +167,11 @@ No separate owner process is required. The hardware selects A2 AI CPU RDMA,
 A5 AI CPU URMA, or A3 mapped lookup with fused dequantization. The existing
 [independent-owner configuration](../feature_guide/shared_engram.md) remains
 available through `standalone_pool`; do not mix standalone-pool fields with
-worker-pool fields. With neither pool selected, CPU offload continues to use
-HostRegister UVA.
+worker-pool fields. With neither pool selected, DeepSeek V4.1 native MXFP8
+tables on A5 (TP=1, PCP=1, DP>1 without sleep mode) automatically use DeepEP
+shared host storage with NPU-sharded scales when the installed `deep_ep` wheel
+implements `EngramBuffer(use_cpu_rdma_storage=True)`; all other local
+CPU-offload configurations continue to use HostRegister UVA.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
@@ -356,11 +359,11 @@ For deployment requirements, tuning, and diagnostics, see the
 
 **rejection_sampler_config**
 
-Enable Entropy Verify with `enable_entropy_verify=true` and `speculative_config.rejection_sample_method="standard"`. Entropy Verify and upstream `"block"` verification are mutually exclusive. See [Block Verify and Entropy Verify](../feature_guide/speculative_decoding.md#entropy-verify) for usage and sampling semantics.
+Set `enable_entropy_verify=true` with `speculative_config.rejection_sample_method="standard"` (the default) or `"block"`. In block mode, [Entropy Verify](../feature_guide/speculative_decoding.md#entropy-verify) relaxes the acceptance threshold for each draft prefix.
 
 > **Note**: Entropy verify improves speculative decoding performance (higher acceptance rate, lower latency) at the cost of reduced sampling precision. A larger `posterior_alpha` makes the adjustment more aggressive — it further lowers the acceptance threshold for high-entropy tokens, improving throughput but degrading output quality. Users should tune these parameters based on their specific model weights and application scenario to find the right trade-off between performance and precision.
 
-Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use block verification, set `speculative_config.rejection_sample_method="block"` and leave entropy verification disabled.
+Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use block verification, set `speculative_config.rejection_sample_method="block"`.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

@@ -9,35 +9,23 @@ import regex as re
 import vllm.envs as envs
 import zmq
 from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
+    LOOKUP_MSG,
+    RESET_MSG,
+    RESP_ERR,
+    RESP_OK,
+)
 from vllm.logger import logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.34.0"):
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.protocol import (  # type: ignore[import-not-found]
-        LOOKUP_MSG,
-        RESET_MSG,
-        RESP_ERR,
-        RESP_OK,
-    )
-else:
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (
-        LOOKUP_MSG,
-        RESET_MSG,
-        RESP_ERR,
-        RESP_OK,
-    )
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
 
-# One wall-clock budget per lookup() call, covering send, reply wait and reply
-# validation. 0 or negative never means "wait forever": it is rejected at
-# construction so a typo cannot silently disable the bound.
+# Default per-call deadline in milliseconds for send, reply wait and reply validation.
 DEFAULT_TIMEOUT_MS = 5000
 WARN_EVERY_N = 100
 SHUTDOWN_JOIN_TIMEOUT_S = 2.0
@@ -52,8 +40,7 @@ MAX_GROUPS = 4096
 LOOKUP_STATUS_OK = "ok"
 LOOKUP_STATUS_ERROR = "error"
 
-# Poll granularity, kept well below the shortest supported budget so a close()
-# is noticed promptly without spinning.
+# Server poll interval in milliseconds; also the reopen retry interval.
 SERVER_POLL_INTERVAL_MS = 100
 
 _OK_FIELDS = frozenset({"version", "status", "hit_tokens", "tail_key_boundaries"})
@@ -62,7 +49,7 @@ _SERVER_ERROR_CODES = frozenset({"frame_count", "field_invalid", "decode_error",
 
 
 class ProtocolViolation(ValueError):
-    """A frame or envelope that must never be read as a hit count."""
+    """Malformed lookup RPC frame or envelope."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -81,9 +68,7 @@ def validate_timeout_ms(value: Any) -> int:
             "0 and negative values are not treated as an unbounded wait"
         )
     if value > _MAX_SOCKOPT_MS:
-        # Python ints are unbounded, but a deadline this large cannot be carried
-        # by the socket option and would turn the bound back into an unbounded
-        # wait.
+        # ZMQ socket timeout options take a 32-bit int.
         raise ValueError(
             f"lookup_rpc_timeout_ms must not exceed {_MAX_SOCKOPT_MS} ms, got {value}; "
             "a value that cannot be honoured as a deadline is not accepted"
@@ -92,13 +77,9 @@ def validate_timeout_ms(value: Any) -> int:
 
 
 def classify_zmq_error(exc: zmq.ZMQError, stage: str) -> str:  # type: ignore
-    """Map a socket error onto one closed-set code, keyed by root cause.
+    """Map a socket error to a ``<stage>:<cause>`` failure code.
 
-    EFSM means the REQ/REP state machine was violated no matter which call site
-    surfaced it, and EAGAIN from send means the budget was already spent. Both
-    would be invisible if they landed in the generic transport bucket. The errno
-    is read from ``zmq.constants`` because ZMQ keeps its own error range
-    (156384714+) that does not line up with the OS ``errno`` module.
+    ZMQ error numbers come from ``zmq.constants``, not the OS ``errno`` module.
     """
     if isinstance(exc, zmq.Again):  # type: ignore[attr-defined]
         return f"{stage}:timeout"
@@ -107,9 +88,7 @@ def classify_zmq_error(exc: zmq.ZMQError, stage: str) -> str:  # type: ignore
     return f"{stage}:transport"
 
 
-# ZMQ takes the socket-option value as a 32-bit int; validate_timeout_ms already
-# caps the configured value, so the only remaining job here is to keep a
-# sub-millisecond remainder from becoming a zero-timeout option.
+# Keep a sub-millisecond remainder from becoming a zero timeout.
 def _sockopt_ms(value: int) -> int:
     return max(1, value)
 
@@ -136,14 +115,7 @@ _HEX_RUN = re.compile(r"[0-9a-fA-F]{16,}")
 
 
 def _sanitize(message: object) -> str:
-    """Keep replies and logs free of key material.
-
-    A backend exception may embed the very key it failed on, so runs that look
-    like block hashes are redacted before the message leaves the process. Binary
-    payloads are never echoed at all: ``str(b"...")`` yields the *escaped* repr,
-    which still carries every key byte, so the hex-run rule alone would leak a
-    hash that arrives as bytes (a wire frame, not a log message).
-    """
+    """Redact block-hash-like hex runs and replace binary payloads in messages."""
     if isinstance(message, (bytes, bytearray, memoryview)):
         return f"<{len(bytes(message))}-byte binary frame>"
     collapsed = " ".join(str(message).split())
@@ -238,12 +210,12 @@ def validate_shared_groups(description, group_count):
     return description
 
 
-def get_shared_groups(vllm_config, cache_config):
+def get_shared_groups(vllm_config, cache_config, *, store_tp: int | None = None):
     # Worker registration precedes scheduler construction. Use its full owner
     # metadata: scheduler configs may retain only one representative per group.
     client = LookupKeyClient(vllm_config)
     try:
-        return client.describe_shared_groups(len(cache_config.kv_cache_groups))
+        return client.describe_shared_groups(len(cache_config.kv_cache_groups), store_tp=store_tp)
     finally:
         client.close()
 
@@ -272,16 +244,15 @@ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
 class LookupKeyClient:
     """Scheduler-side REQ client that fails open to "no external hit tokens".
 
-    A transport fault must degrade to a recomputed prefix -- never to a crash and
-    never to a permanently dead socket. The old behaviour closed the client on
-    the first timeout, so every later lookup answered 0 without saying so;
-    recovery therefore happens inside the failing call.
+    A failed lookup returns 0 external hit tokens and rebuilds the socket in the
+    same call, so later lookups can succeed.
     """
 
     def __init__(self, vllm_config: VllmConfig, clock: Any = time.monotonic):
         self.encoder = MsgpackEncoder()
         self.decoder = MsgpackDecoder()
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
         self.timeout_ms = validate_timeout_ms(extra_config.get("lookup_rpc_timeout_ms", DEFAULT_TIMEOUT_MS))
         self._clock = clock
         self._budget_start = clock()
@@ -316,8 +287,6 @@ class LookupKeyClient:
         return max(0, int((self._clock() - self._budget_start) * 1_000_000))
 
     def _remaining_ms(self) -> int:
-        # Whole-microsecond arithmetic: flooring a float millisecond difference
-        # can hand back one millisecond more than the caller ever budgeted for.
         return (self.timeout_ms * 1000 - self._elapsed_us()) // 1000
 
     def _elapsed_ms(self) -> int:
@@ -341,14 +310,12 @@ class LookupKeyClient:
         self.socket = None  # type: ignore[assignment]
         try:
             retiring.close(linger=0)
-        except Exception as exc:  # pragma: no cover - retirement must not mask the fail-open
+        except Exception as exc:  # pragma: no cover
             logger.debug("KV pool lookup REQ retirement raised: %s", type(exc).__name__)
         try:
             self.socket = self._open_socket()
         except Exception as exc:
-            # Recovery sits inside the fail-open path, so a failed reopen (EMFILE on a
-            # process out of descriptors) must not become an exception in the scheduler.
-            # The handle stays absent and the next call retries, counted either way.
+            # Leave self.socket as None; the next call retries the open.
             self._note_failure("recover:open_error", f"op=recover {type(exc).__name__}")
             logger.warning("KV pool lookup REQ reopen failed; lookups stay fail-open until it succeeds")
 
@@ -374,7 +341,7 @@ class LookupKeyClient:
         groups = kv_cache_group_ids or [0]
         detail = _request_counts(token_len, block_hashes, groups)
         if self.socket is None:
-            # Only reachable when a previous reopen failed; `_fail` retries the open here.
+            # A previous reopen failed; _fail retries the open.
             return self._fail("send:socket_unavailable", detail)
         hash_strs = [h.hex() for h in block_hashes]
         hash_frames = self.encoder.encode(hash_strs if draft_suffixes is None else (hash_strs, draft_suffixes))
@@ -389,12 +356,9 @@ class LookupKeyClient:
 
         send_budget_ms = self._remaining_ms()
         if send_budget_ms <= 0:
-            # The hash conversion and encoding alone spent the budget. Sending now would
-            # arm a second full wait behind work that already blew the deadline, so the
-            # bound is held by not sending at all.
+            # Encoding already spent the budget; do not send.
             return self._fail("send:timeout", detail)
-        # Re-armed per call: SNDTIMEO set once at socket creation would let a blocked
-        # send wait the full timeout *after* the encode already spent part of it.
+        # Re-arm SNDTIMEO with the remaining budget instead of the full timeout.
         self.socket.setsockopt(zmq.SNDTIMEO, _sockopt_ms(send_budget_ms))  # type: ignore[attr-defined]
 
         try:
@@ -416,12 +380,11 @@ class LookupKeyClient:
             result = decode_lookup_result(payload, token_len, groups)
         except ProtocolViolation as viol:
             return self._fail(viol.code, detail)
-        except Exception as exc:  # decoder faults stay fail-open (M34 guards the redaction)
+        except Exception as exc:  # keep decoder errors fail-open
             logger.debug("KV pool lookup response decode raised: %s", type(exc).__name__)
             return self._fail("decode:decode_error", detail)
 
-        # Validation is inside the same budget; a reply that only becomes usable
-        # after the deadline still counts as a timeout.
+        # Validation counts against the same budget.
         if self._remaining_ms() <= 0:
             return self._fail("recv:timeout", detail)
         return result
@@ -437,8 +400,7 @@ class LookupKeyClient:
     def reset(self) -> bool:
         """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``.
 
-        Shares the lookup budget and the recovery rule; the reply keeps the bare
-        RESP_OK/RESP_ERR wire format so no other caller has to change.
+        Uses the lookup budget and recovery rule; the reply stays RESP_OK/RESP_ERR.
         """
         if self._closed:
             return False
@@ -474,22 +436,24 @@ class LookupKeyClient:
             return False
         return bytes(resp) == RESP_OK
 
-    def describe_shared_groups(self, group_count):
+    def describe_shared_groups(self, group_count, *, store_tp: int | None = None):
         if self._closed:
             raise RuntimeError("Shared pool lookup client is closed")
         if self.socket is None:
             self.close()
             raise RuntimeError("Shared pool lookup socket is unavailable")
         try:
-            self.socket.send(DESCRIBE_SHARED_GROUPS_MSG)
+            frames = [DESCRIBE_SHARED_GROUPS_MSG]
+            if store_tp is not None:
+                frames.append(str(store_tp).encode())
+            self.socket.send_multipart(frames)
             response = self.socket.recv()
             description = json.loads(response)
             if isinstance(description, dict) and description.get("error"):
                 raise RuntimeError(f"Shared pool lookup failed: {description['error']}")
             return validate_shared_groups(description, group_count)
         except zmq.Again as exc:  # type: ignore[attr-defined]
-            # Our bounded socket turns main's unbounded construction-time wait
-            # into a timeout; it still raises rather than degrading to a miss.
+            # A timeout raises instead of degrading to a cache miss.
             self.close()
             raise RuntimeError(
                 f"Shared pool lookup timed out after {self.timeout_ms} ms; the worker may not be serving yet"
@@ -507,17 +471,15 @@ class LookupKeyClient:
             if self.socket is not None:
                 self.socket.close(linger=0)
         finally:
-            # Each client owns a private context. Close it too so repeated
-            # lookup failures do not leak ZeroMQ IO threads.
+            # Close the private context too so repeated failures do not leak ZMQ IO threads.
             self.ctx.term()
 
 
 class LookupKeyServer:
-    """Worker-side REP server: one reply per received request.
+    """Worker-side REP server: one reply per request.
 
-    A malformed request is answered with a versioned error envelope and the loop
-    keeps serving. Only an unrecoverable REP socket forces a rebuild, and that
-    rebuild happens inside the loop instead of ending the thread.
+    Malformed requests get an error envelope and the loop keeps serving; a broken
+    REP socket is rebuilt inside the loop.
     """
 
     def __init__(
@@ -535,8 +497,7 @@ class LookupKeyServer:
         self.running = True
         self._closed = False
         self.failure_counts: dict[str, int] = {}
-        # Woken by close() so a pass sitting in the reopen backoff returns at once
-        # instead of paying the interval once more on the way out.
+        # Set by close() so the reopen backoff wait returns immediately.
         self._reopen_backoff = threading.Event()
 
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -568,27 +529,20 @@ class LookupKeyServer:
     def _rebuild_socket(self, poller: zmq.Poller) -> None:  # type: ignore
         retiring = self.socket
         self.socket = None  # type: ignore[assignment]
-        # Unregister before closing: a handle that is already gone makes
-        # unregister raise ENOTSOCK, and letting that escape would leave the
-        # loop polling a dead endpoint forever.
+        # Unregister before closing; a stale handle raises ENOTSOCK.
         try:
             poller.unregister(retiring)
-        except Exception as exc:  # pragma: no cover - best effort on a broken handle
+        except Exception as exc:  # pragma: no cover
             logger.debug("KV pool lookup REP unregister raised: %s", type(exc).__name__)
         try:
             retiring.close(linger=0)
-        except Exception as exc:  # pragma: no cover - rebuild stays bounded
+        except Exception as exc:  # pragma: no cover
             logger.debug("KV pool lookup REP retirement raised: %s", type(exc).__name__)
         try:
             self.socket = self._open_socket()
         except Exception as exc:
-            # Nothing can be polled without a handle, and swallowing this quietly would
-            # leave the loop polling an empty set -- thread alive, server deaf. Count it
-            # and let the next pass retry the open.
+            # Leave self.socket as None; the next pass retries the open.
             self.socket = None  # type: ignore[assignment]
-            # `_note_failure` already reports the first occurrence and every
-            # WARN_EVERY_N after it; a second unthrottled line beside it turns a
-            # persistent reopen failure into one log line per pass.
             self._note_failure("server:open_error", f"op=rebuild {type(exc).__name__}")
             return
         poller.register(self.socket, zmq.POLLIN)  # type: ignore[attr-defined]
@@ -623,15 +577,12 @@ class LookupKeyServer:
         payload = self._decode_list(all_frames[4])
 
         if shared_mtp:
-            # The shared-MTP client packs (hashes, draft suffixes) into the one
-            # trailing frame; msgpack restores a tuple as a list, so the shape
-            # check is on the decoded value rather than the msg_type alone.
+            # The trailing frame holds (hashes, draft_suffixes); msgpack decodes the
+            # tuple as a list.
             if not isinstance(payload, list) or len(payload) != 2:
                 raise ProtocolViolation("decode:field_invalid")
             hashes_str, draft_suffixes = payload
-            # An empty suffix list is legal (`draft_key_suffixes` returns one per
-            # full hash block, so a short prompt yields none), and the worker
-            # indexes it against the hash list, so that is the real bound.
+            # An empty suffix list is valid; the worker indexes it against the hash list.
             if not isinstance(draft_suffixes, list):
                 raise ProtocolViolation("decode:field_invalid")
             if any(type(s) is not int and not isinstance(s, str) for s in draft_suffixes):
@@ -646,13 +597,11 @@ class LookupKeyServer:
             raise ProtocolViolation("decode:field_invalid")
         if len(set(kv_group_ids)) != len(kv_group_ids):
             raise ProtocolViolation("decode:field_invalid")
-        if not isinstance(hashes_str, list) or not 1 <= len(hashes_str) <= MAX_HASHES:
+        if not isinstance(hashes_str, list) or len(hashes_str) > MAX_HASHES:
             raise ProtocolViolation("decode:field_invalid")
         if any(not isinstance(h, str) or not h or len(h) > MAX_HASH_CHARS for h in hashes_str):
             raise ProtocolViolation("decode:field_invalid")
         if shared_mtp and len(draft_suffixes) > len(hashes_str):
-            # The worker indexes suffixes against the hash list, so extra entries
-            # are unusable and would otherwise be an unbounded request.
             raise ProtocolViolation("decode:field_invalid")
         if hbm_hit_tokens > token_len:
             raise ProtocolViolation("decode:field_invalid")
@@ -695,20 +644,25 @@ class LookupKeyServer:
         return self._encode(_ok_envelope(checked.hit_length, checked.tail_key_boundaries))
 
     def _handle_describe_shared_groups(self, all_frames: list[Any]) -> list[bytes]:
-        # Ownership metadata cannot degrade to a cache miss: the client re-raises. One
-        # wire format (JSON) is kept for both outcomes so the client never has to infer
-        # a failure from a decode error.
-        if len(all_frames) != 1:
+        # Both success and error replies are JSON objects.
+        if len(all_frames) not in (1, 2):
             self._note_failure("decode:frame_count", f"frames={len(all_frames)}")
             return [json.dumps({"version": 1, "error": "shared group description frame count"}).encode()]
         detail = f"frames={len(all_frames)}"
+        store_tp = None
+        if len(all_frames) == 2:
+            try:
+                store_tp = int(bytes(all_frames[1]))
+            except (TypeError, ValueError):
+                self._note_failure("decode:field_invalid", detail)
+                return [json.dumps({"version": 1, "error": "shared group description store_tp"}).encode()]
         shared = getattr(self.pool_worker, "shared_pool", None)
         if shared is None:
             self._note_failure("server:backend_error", detail)
             logger.error("KV pool shared pool is not enabled")
             return [json.dumps({"version": 1, "error": "shared pool is not enabled"}).encode()]
         try:
-            description = shared.describe_groups()
+            description = shared.describe_groups() if store_tp is None else shared.describe_groups(store_tp)
         except Exception as exc:
             self._note_failure("server:backend_error", detail)
             logger.error("KV pool shared group description failed: %s", type(exc).__name__)
@@ -729,11 +683,7 @@ class LookupKeyServer:
 
     def _serve_iteration(self, poller: zmq.Poller) -> None:  # type: ignore
         if self.socket is None:
-            # Set only by a rebuild whose open failed; polling now would block on an
-            # empty registration set, so this pass spends itself retrying the open.
-            # Returning straight away made the loop re-enter at full speed while the
-            # open kept failing (descriptor exhaustion, the endpoint still bound by a
-            # dying worker), burning a core and one log line per pass.
+            # The previous rebuild failed to open a socket; retry with a backoff wait.
             self._rebuild_socket(poller)
             if self.socket is None:
                 self._reopen_backoff.wait(SERVER_POLL_INTERVAL_MS / 1000)
@@ -743,10 +693,7 @@ class LookupKeyServer:
         except zmq.ZMQError as exc:  # type: ignore[attr-defined]
             if not self.running:
                 return
-            # A poll fault means the registered handle is gone (e.g. the REP was
-            # closed underneath the loop). Without a rebuild here the loop keeps
-            # polling a dead endpoint and the server goes permanently deaf while
-            # its thread stays alive -- the contract's "unrecoverable REP" case.
+            # Poll error: the REP handle is unusable, rebuild it.
             self._note_failure(classify_zmq_error(exc, "server"), "op=poll")
             logger.debug("KV pool lookup poll failed; rebuilding REP handle: %s", type(exc).__name__)
             self._rebuild_socket(poller)
@@ -760,8 +707,6 @@ class LookupKeyServer:
             if not self.running:
                 return
             if isinstance(exc, zmq.Again):  # type: ignore[attr-defined]
-                # A poll/spurious timeout is not a protocol-state break: keep the
-                # same REP handle.
                 return
             self._note_failure("server:transport", "op=recv")
             logger.debug("Failed to receive KV pool lookup request: %s", type(exc).__name__)
@@ -794,7 +739,7 @@ class LookupKeyServer:
                 response = self._encode(
                     _error_envelope(viol.code.split(":", 1)[1], "request rejected by protocol validation")
                 )
-            except Exception as exc:  # pragma: no cover - loop must survive the unexpected
+            except Exception as exc:  # pragma: no cover
                 self._note_failure("unexpected:internal_error", detail)
                 logger.error("Error handling lookup request: %s", type(exc).__name__)
                 response = self._encode(_error_envelope("internal_error", "internal lookup failure"))
@@ -814,14 +759,14 @@ class LookupKeyServer:
             while self.running:
                 try:
                     self._serve_iteration(poller)
-                except Exception as exc:  # pragma: no cover - one bad request must not end the loop
+                except Exception as exc:  # pragma: no cover
                     self._note_failure("unexpected:internal_error", "stage=loop")
                     logger.error("KV pool lookup server iteration raised: %s", type(exc).__name__)
         finally:
             if self.socket is not None:
                 try:
                     poller.unregister(self.socket)
-                except Exception as exc:  # pragma: no cover - shutdown is best effort
+                except Exception as exc:  # pragma: no cover
                     logger.debug("KV pool lookup server unregister raised: %s", type(exc).__name__)
                 self.socket.close(linger=0)
             self.ctx.term()
