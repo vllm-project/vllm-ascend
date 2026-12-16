@@ -144,7 +144,7 @@ class C8KVBlockZeroer:
         if warmup is not None:
             warmup(num_kv_blocks)
 
-    def zero_block_ids(self, block_ids: list[int]) -> None:
+    def zero_block_ids(self, block_ids: list[int], *, use_cpu_snapshot: bool = False) -> None:
         if not block_ids:
             return
         # Validate the whole batch before any device write: one range check replaces the
@@ -174,8 +174,8 @@ class C8KVBlockZeroer:
                 page_indices = (
                     (ids * ratio).unsqueeze(1) + torch.arange(ratio, device=ids.device).view(1, -1)
                 ).flatten()
-            value_scale = entry.value_scale
             value_scale_cache = entry.value_scale_cache
+            value_scale = entry.value_scale_cpu.to(value_scale_cache.device) if use_cpu_snapshot else entry.value_scale
             source = value_scale.view(
                 1, value_scale_cache.shape[1], value_scale_cache.shape[2], 1, value_scale_cache.shape[4], 1
             )

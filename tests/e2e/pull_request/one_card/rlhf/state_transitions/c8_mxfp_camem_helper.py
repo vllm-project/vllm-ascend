@@ -86,7 +86,12 @@ def _make_c8_state_in_camem():
 
 def run_partial_kv_wake_while_weights_unmapped() -> None:
     """Unmap both pools, wake only kv_cache while weights stay unmapped, and verify restoration."""
+    from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
+    from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
+
     _device, allocator, _raw, layer, runner = _make_c8_state_in_camem()
+    runner.model_config = SimpleNamespace(enable_sleep_mode=True)
+    runner.kv_block_zeroer = C8KVBlockZeroer(None, runner._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache)
     v_scale_cache = layer.kv_cache[3]
     initial_v_scale_cpu = v_scale_cache.detach().cpu().clone()
     assert int(torch.count_nonzero(initial_v_scale_cpu)) == initial_v_scale_cpu.numel()
@@ -97,6 +102,13 @@ def run_partial_kv_wake_while_weights_unmapped() -> None:
     torch.npu.synchronize()
 
     runner.restore_c8_mxfp_v_scale_caches()
+    torch.npu.synchronize()
+    assert torch.equal(v_scale_cache.detach().cpu(), initial_v_scale_cpu)
+
+    # Simulate a shared null page clobbered after the initial full-cache refill.
+    assert not allocator.is_tag_resident("weights")
+    v_scale_cache[0].zero_()
+    runner._zero_null_block()
     torch.npu.synchronize()
     assert torch.equal(v_scale_cache.detach().cpu(), initial_v_scale_cpu)
 

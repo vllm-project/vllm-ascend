@@ -526,8 +526,15 @@ class NPUModelRunner(GPUModelRunner):
 
     def _zero_null_block(self) -> None:
         # Dummy GDN state writes can alias the reserved attention block.
-        if self.kv_block_zeroer is not None:
-            self.kv_block_zeroer.zero_block_ids([0])
+        zeroer = self.kv_block_zeroer
+        if isinstance(zeroer, C8KVBlockZeroer) and self.model_config.enable_sleep_mode:
+            from vllm_ascend.device_allocator.camem import CaMemAllocator
+
+            # A KV-only wake can happen before or after the weights are mapped.
+            weights_resident = CaMemAllocator.get_instance().is_tag_resident("weights")
+            zeroer.zero_block_ids([0], use_cpu_snapshot=not weights_resident)
+        elif zeroer is not None:
+            zeroer.zero_block_ids([0])
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""

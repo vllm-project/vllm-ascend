@@ -27,6 +27,7 @@ from vllm.v1.worker import gpu_worker
 
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
+    fill_mxfp_v_scale_cache,
     mxfp_paged_cache_views,
 )
 from vllm_ascend.device_allocator.camem import CaMemAllocator
@@ -34,6 +35,7 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import G
 from vllm_ascend.quantization.methods.kv_cache import mxfp_c8
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -317,6 +319,7 @@ def _make_c8_mxfp_runner():
     layer.kv_cache = views
     runner = object.__new__(NPUModelRunner)
     runner.vllm_config = config
+    runner.model_config = config.model_config
     runner.model = layer
     runner.kv_block_zeroer = None
     runner.get_draft_model = lambda: None
@@ -468,23 +471,37 @@ def test_direct_reload_preserves_upstream_required_parameters(c8_sleep_worker, m
         worker.reload_weights(weights_iterator=checkpoint.items())
 
 
-def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(worker, calls):
+@pytest.mark.parametrize("level", [1, 2])
+def test_partial_kv_wake_while_weights_asleep_restores_c8_mxfp_v_scale_bytes(monkeypatch, worker, calls, level):
     raw, layer, runner = _make_c8_mxfp_runner()
     initial = raw.clone()
+    worker.model_config = runner.model_config
+    worker.model_runner = runner
+    calls.allocator.is_tag_resident.return_value = False
+    monkeypatch.setattr(CaMemAllocator, "get_instance", lambda: calls.allocator)
 
     def suspend(_discardable):
-        # Weights stay unmapped during a subsequent KV-only wake-up.
-        layer.v_cache_scale.data.untyped_storage().resize_(0)
-        layer._v_cache_scale.untyped_storage().resize_(0)
+        # Empty tensors fail on a scale read without dereferencing freed storage.
+        layer.v_cache_scale.set_(torch.empty(0, dtype=torch.uint8))
+        layer._v_cache_scale.set_(torch.empty(0, dtype=torch.uint8))
         raw.zero_()
 
-    calls.backend.suspend.side_effect = suspend
-    worker.model_runner = runner
+    def clear_null_block(block_ids):
+        # Shared page zeroing can overwrite the scales restored before registration.
+        assert block_ids == [0]
+        assert torch.equal(raw, initial)
+        layer.kv_cache[3][0].zero_()
 
-    worker.sleep(level=1)
+    delegate = Mock()
+    delegate.zero_block_ids.side_effect = clear_null_block
+    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache)
+    calls.backend.suspend.side_effect = suspend
+    worker.sleep(level=level)
     assert not torch.equal(raw, initial)
 
     worker.wake_up(["kv_cache"])
+    calls.allocator.is_tag_resident.assert_called_once_with("weights")
+    delegate.zero_block_ids.assert_called_once_with([0])
     assert torch.equal(raw, initial)
 
 
