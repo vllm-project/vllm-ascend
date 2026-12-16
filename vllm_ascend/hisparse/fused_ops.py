@@ -58,7 +58,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.distributed import get_tp_group
+from vllm.distributed import get_dp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
@@ -147,8 +147,15 @@ def host_block_table(cache: HiSparseCacheHandle) -> torch.Tensor | None:
     return cache.host_block_table
 
 
-def _rank_in_group() -> int:
-    return get_tp_group().rank_in_group
+def _stagger_step() -> int:
+    """This process's position among the ranks that open the host mapping together.
+
+    A decode instance runs DP16 x TP1: the tensor-parallel rank is 0 on every
+    process and would stagger nobody. The ranks of one step are the
+    data-parallel replicas, each followed by its tensor-parallel peers.
+    """
+    tp = get_tp_group()
+    return get_dp_group().rank_in_group * tp.world_size + tp.rank_in_group
 
 
 def _missing_native_ops(namespace: Any, *, v2: bool = False) -> list[str]:
@@ -773,7 +780,7 @@ class AscendHiSparseFusedOps:
             self._host_view_key = (mapping, address)
             if not self._host_view_opened:
                 self._host_view_opened = True
-                time.sleep(_HOST_VIEW_STAGGER_SECONDS * _rank_in_group())
+                time.sleep(_HOST_VIEW_STAGGER_SECONDS * _stagger_step())
             for attempt in range(_HOST_VIEW_RETRIES + 1):
                 try:
                     return native.hisparse_c8_host_view(dram, address, device)

@@ -86,7 +86,7 @@ def test_v2_keyword_contract_matches_v1(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, _COPYSFA_V2_PACKAGE, module)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(vendor))
 
-    monkeypatch.setattr(fused_ops, "_rank_in_group", lambda: 0)
+    monkeypatch.setattr(fused_ops, "_stagger_step", lambda: 0)
     ops_v1, v1_recorder = _make_ops(v2=False)
     ops_v2, _ = _make_ops(v2=True)
     plan, cache, query, query_rope = _make_inputs()
