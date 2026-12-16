@@ -305,6 +305,14 @@ class A3MLAAdapter:
             # The provider's empty/all-masked rows may carry +inf LSE.
             # Ordinary MLA needs normalized rows before V-up. DCP defers this
             # to its existing pack/combine kernels using the same output mask.
+            if lse is None and cfg.sliding_window is not None:
+                from vllm_ascend.ops.triton.a3_mla_mask_transpose import try_mask_transpose
+
+                # V-up consumes head-major rows. Mask while packing them so
+                # the projection does not have to copy a strided transpose.
+                packed = try_mask_transpose(output, output_mask)
+                if packed is not None:
+                    return packed, None
             output.masked_fill_(output_mask[:, None, None], 0)
             if lse is not None:
                 lse.masked_fill_(output_mask[None, :], -torch.inf)

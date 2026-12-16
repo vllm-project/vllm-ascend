@@ -138,10 +138,11 @@ def test_kda_output_norm_uses_checkpoint_epsilon():
 
     config = SimpleNamespace(rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
+        speculative_config=None,
         model_config=SimpleNamespace(
             multimodal_config=None,
             enable_prompt_embeds=False,
-        )
+        ),
     )
     with patch(
         "vllm_ascend.ops.kimi_kda.KimiK3DeltaAttention.__init__",
@@ -509,6 +510,7 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
 def test_recurrent_preserves_preprocessed_beta_and_mtp_state(lower_bound, qkv_padding):
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
+    attention._adaptive_verification = False
     attention.gate_lower_bound = lower_bound
     attention.A_log, attention.dt_bias = torch.zeros(1), torch.zeros(128)
     q, k, v = (torch.ones(1, 4, 1, 128 + qkv_padding * i, dtype=torch.bfloat16)[..., :128] for i in (1, 2, 3))
@@ -1177,6 +1179,7 @@ def test_kimi_projection_checks_its_own_head_contract(qkv_size, gate_size, heads
 
     config = SimpleNamespace(linear_attn_config={"use_full_rank_gate": full_rank})
     vc = SimpleNamespace(
+        speculative_config=None,
         quant_config=SimpleNamespace(uses_kimi_k3_mixed_kda_projection=lambda prefix: True),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         additional_config={

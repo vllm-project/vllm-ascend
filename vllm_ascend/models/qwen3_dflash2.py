@@ -4,27 +4,19 @@ from typing import Any
 import torch
 from torch import nn
 from vllm.compilation.backends import set_model_tag
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
+from vllm.model_executor.models import qwen3_dflash2 as upstream_dflash2
 from vllm.model_executor.models.qwen3 import Qwen3MLP
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3DecoderLayer,
-    DFlashQwen3ForCausalLM,
     DFlashQwen3Model,
     _resolve_layer_attention,
-)
-from vllm.model_executor.models.qwen3_dflash2 import (
-    DFlashGroupedConv as UpstreamDFlashGroupedConv,
-)
-from vllm.model_executor.models.qwen3_dflash2 import (
-    dflash2_grouped_conv,
 )
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
@@ -45,9 +37,11 @@ from vllm_ascend.utils import get_rotation_path
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
-class DFlashGroupedConv(UpstreamDFlashGroupedConv):
+class DFlashGroupedConv(upstream_dflash2.DFlashGroupedConv):
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        return upstream_dflash2.dflash2_grouped_conv(
+            hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size
+        )
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -152,7 +146,13 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
-    successors = successor_table[candidate_ids]
+    # Candidate IDs are global vocabulary IDs from topk. Use a row gather
+    # instead of general advanced indexing on both codebooks.
+    successors = torch.index_select(successor_table, 0, candidate_ids.reshape(-1)).view(
+        *candidate_ids.shape, successor_table.shape[-1]
+    )
+    # A chunked-prefill anchor can be a placeholder outside the draft vocabulary.
+    anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -160,37 +160,15 @@ def _score_edges(
         ),
         dim=1,
     )
-    predecessors = predecessor_table[predecessor_ids]
-    return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], successors)
+    predecessors = torch.index_select(predecessor_table, 0, predecessor_ids.reshape(-1)).view(
+        *predecessor_ids.shape, predecessor_table.shape[-1]
+    )
+    return unary_logits.float()[:, :, None] + torch.einsum(
+        "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
+    )
 
 
-# Context-free calls bypass any internal ACLGraphWrapper's capture/replay.
-# Compiled device operations still participate in an active outer draft capture.
-@support_torch_compile
-class CandidateSelector(nn.Module):
-    def __init__(
-        self,
-        hidden_size: int,
-        vocab_size: int,
-        rank: int,
-        top_k: int,
-        params_dtype: torch.dtype,
-        prefix: str,
-    ) -> None:
-        super().__init__()
-        self.top_k = top_k
-        self.predecessor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False)
-        self.successor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False)
-        self.hidden_projection = ReplicatedLinear(
-            hidden_size,
-            rank,
-            bias=False,
-            params_dtype=params_dtype,
-            quant_config=None,
-            prefix=maybe_prefix(prefix, "hidden_projection"),
-            return_bias=False,
-        )
-
+class CandidateSelector(upstream_dflash2.CandidateSelector):
     def forward(
         self,
         candidate_ids: torch.Tensor,
@@ -409,13 +387,13 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
         store_mla_draft_context_kv(self.layers, self.hidden_norm(context_states), cos, sin, context_slot_mapping)
 
 
-class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+class DFlash2Qwen3ForCausalLM(upstream_dflash2.DFlash2Qwen3ForCausalLM):
     # vLLM #52816 likewise routes the draft model through this class factory.
     model_cls = DFlash2Qwen3Model
 
     speculator_config_class = DFlash2SpeculatorConfig
 
-    # Share the target LM head so compute_candidates can top-k the full vocab.
+    # The shared target head can be larger than the draft codebooks.
     has_own_lm_head = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -427,10 +405,6 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             self.model_cls = DFlash2Qwen3MLAModel
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-        draft_config = self.config.dflash_config
-        self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
-        softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
-        self.final_logit_softcapping = softcap if softcap > 0 else None
         self.lmhead_tp_candidate_capacity = (
             vllm_config.scheduler_config.max_num_seqs * vllm_config.speculative_config.num_speculative_tokens
         )
@@ -460,16 +434,16 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity
         )
         logits = self.lm_head.quant_method.apply(self.lm_head, hidden_states, bias=None)
-        num_pad = self.lm_head.shard_indices.num_org_vocab_padding
-        if num_pad > 0:
-            logits[..., -num_pad:] = -float("inf")
+        # Keep a fixed exchange width even on shards wholly outside the draft vocabulary.
+        processor = self.candidate_logits_processor
+        processor._mask_outside_vocab(logits, self.lm_head)
         values, ids = torch.topk(logits, selector.top_k, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 
         values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)
 
-        values = values.float() * self.output_multiplier
-        if self.final_logit_softcapping is not None:
-            cap = self.final_logit_softcapping
+        values = values.float() * processor.scale
+        if processor.soft_cap is not None:
+            cap = processor.soft_cap
             values = torch.tanh(values / cap) * cap
         return ids, values
