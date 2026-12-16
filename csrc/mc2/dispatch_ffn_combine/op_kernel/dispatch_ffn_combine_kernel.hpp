@@ -984,15 +984,29 @@ private:
         uint32_t n2 = params.problemShape.k();
         int32_t prevGroupSum2 = 0;
 
+        // With EP8, one AIV per peer leaves 40 of the 48 AIVs idle.
+        // Keep the original peer loop for other launch configurations.
+        constexpr uint32_t epSize = 8;
+        constexpr uint32_t aivsPerPeer = 6;
+        const bool splitRows = params.EP == epSize && coreNum == epSize * aivsPerPeer;
+        const uint32_t firstPeer = splitRows ? coreIdx % epSize : coreIdx;
+        const uint32_t worker = coreIdx / epSize;
+        // Batch up to three experts to reduce barriers while overlapping combine with GMM2.
+        const uint32_t expertsPerSync = splitRows ? 3 : 1;
+
         icache_preload(8);
         for (uint32_t t_groupIdx = 0; t_groupIdx < params.expertPerRank; ++t_groupIdx) {
-            int32_t flagId = t_groupIdx / CROSS_CORE_FLAG_MAX_SET_COUNT;
-            AscendC::CrossCoreWaitFlag<0x2>(flagId);
-            AscendC::SyncAll<true>();
+            // Consume one flag per expert, including a partial final group.
+            if (t_groupIdx % expertsPerSync == 0) {
+                for (uint32_t i = 0; i < expertsPerSync && t_groupIdx + i < params.expertPerRank; ++i) {
+                    AscendC::CrossCoreWaitFlag<0x2>((t_groupIdx + i) / CROSS_CORE_FLAG_MAX_SET_COUNT);
+                }
+                AscendC::SyncAll<true>();
+            }
 
             uint32_t groupIdx = t_groupIdx;
 
-            for(int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
+            for (int32_t dstEpIdx = firstPeer; dstEpIdx < params.EP; dstEpIdx += coreNum) {
                 __gm__ void* dstPeermemPtr = shmem(peermemInfo.offsetD, dstEpIdx);
                 AscendC::GlobalTensor<ElementD2> gmRemotePeer;
                 gmRemotePeer.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD2*>(dstPeermemPtr));
@@ -1002,10 +1016,18 @@ private:
                     if (srcRowOffset + dataRows > params.maxOutputSize) {
                         dataRows = params.maxOutputSize - srcRowOffset;
                     }
-                    //uint32_t dstRowOffset = preSumBeforeRank(2 * dstEpIdx * FLAGSTRIDE + groupIdx);
-                    int32_t tmpBlock = AlignUp(params.expertPerRank, FLAGSTRIDE);
-                    //uint32_t dstRowOffset = preSumBeforeRank(dstEpIdx * tmpBlock + groupIdx);
-                    uint32_t dstRowOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx);
+                    // Split after clipping. Empty slices skip the copy, never the expert barrier.
+                    uint32_t rowOffset = 0;
+                    if (splitRows) {
+                        rowOffset = dataRows * worker / aivsPerPeer;
+                        const uint32_t end = dataRows * (worker + 1) / aivsPerPeer;
+                        if (rowOffset == end) {
+                            continue;
+                        }
+                        dataRows = end - rowOffset;
+                        srcRowOffset += rowOffset;
+                    }
+                    uint32_t dstRowOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx) + rowOffset;
                     MatrixCoord offsetC{srcRowOffset, 0};
                     MatrixCoord offsetPeer{dstRowOffset, 0};
                     MatrixCoord shapeC{dataRows, n2};
