@@ -1256,6 +1256,8 @@ class FlashModelState(AscendModelState):
             if layer is not None and hasattr(layer, "decode_index_pages"):
                 layer.decode_index_pages = None
                 layer.decode_index_scales = None
+        self._pool_refresh = None
+        self._pool_requests = set()
         shared: dict[tuple, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for layer in group_layers:
             geometry_fn = getattr(layer, "decode_index_cache_geometry", None)
@@ -1276,6 +1278,11 @@ class FlashModelState(AscendModelState):
                     torch.ones(shape, dtype=scales_dtype, device=cache.device) if scales_dtype is not None else None,
                 )
             layer.decode_index_pages, layer.decode_index_scales = shared[key]
+            if scales_dtype is None:
+                if self._pool_refresh is None:
+                    capacity = self.vllm_config.scheduler_config.max_num_seqs
+                    self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
+                layer.pool_refresh = self._pool_refresh
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Use the common runner's global device-length policy for DFly."""
@@ -1283,6 +1290,20 @@ class FlashModelState(AscendModelState):
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
+        # A PD consumer can enter graph replay without an eager page refresh.
+        # Track request identity across slot reordering, and reseed after a gap.
+        refresh = getattr(self, "_pool_refresh", None)
+        if refresh is not None:
+            if not self._graph_decode or input_batch.is_dummy:
+                self._pool_requests.clear()
+                refresh.zero_()
+            else:
+                ids = input_batch.req_ids[: input_batch.num_reqs]
+                flags = [int(req not in self._pool_requests) for req in ids]
+                self._pool_requests = set(ids)
+                refresh.zero_()
+                if any(flags):
+                    refresh[: len(flags)].copy_(torch.tensor(flags, dtype=torch.int32, device="cpu"))
         if (
             self._decode_optimizations
             and self._graph_decode

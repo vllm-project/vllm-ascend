@@ -490,9 +490,14 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     assert max(observed) <= 8
 
 
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 128])
-@pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
-def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 16, 128])
+@pytest.mark.parametrize(
+    "quantized,ratio,budget,paged_bf16",
+    [(False, 4, 511, False), (True, 4, 511, False), (True, 8, 255, False), (False, 4, 511, True)],
+)
+def test_sparse_verification_preserves_indexpool_accuracy_boundary(
+    monkeypatch, batch, quantized, ratio, budget, paged_bf16
+):
     """Keep batched selection at validated sizes and preserve every request's output order."""
     from vllm_ascend.ops.triton.hy_v4_flash import select_indexpool as select_indexpool_ops
 
@@ -535,10 +540,16 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         assert visible.shape == (size, queries)
         return q.view(size, queries, 1)
 
-    def select_one(q, weights, pool, visible, state, *, fuse_postprocess):
-        single_requests.append(pool.item())
+    def select_one(q, weights, pool, visible, state, *, fuse_postprocess, block_table=None, max_groups=None):
+        if block_table is not None:
+            assert paged_bf16 and pool is layer.decode_index_pages
+            assert max_groups == layer.max_model_len // ratio
+            request = block_table.item()
+        else:
+            request = pool.item()
+        single_requests.append(request)
         assert q.shape == (queries, 1)
-        assert q[0, 0] == pool[0] * queries
+        assert q[0, 0] == request * queries
         assert visible.shape == (queries,)
         return q
 
@@ -569,7 +580,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         fuse_indexpool_select=True,
         decode_data_fusions=True,
         incremental_index_pool=True,
-        decode_index_pages=object(),
+        decode_index_pages=torch.zeros(2, 16, 1, 128, dtype=torch.bfloat16) if paged_bf16 else object(),
         decode_index_scales=page_scales,
         ops=attention_backend.triton_ops,
     )
@@ -593,8 +604,13 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
     monkeypatch.setattr(select_indexpool_ops, "select_pages", select)
     monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
     monkeypatch.setattr(select_indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
-    monkeypatch.setattr(attention_backend, "_read_decode_pool", lambda layer, cache, table, *args: table)
-    monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args: None)
+
+    def read_pool(layer, cache, table, *args):
+        assert not paged_bf16, "B1 paged scoring must not materialize the full history"
+        return table
+
+    monkeypatch.setattr(attention_backend, "_read_decode_pool", read_pool)
+    monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args, **kwargs: None)
     monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
