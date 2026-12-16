@@ -25,13 +25,14 @@ shared by Qwen2.5-VL and Qwen3-VL) to:
    so vLLM's AutoWeightsLoader picks them up from the C8 checkpoint.
 3. After weight loading, call enable_int8_qfa() to arm the QFA path.
 
-The patch is activated only when the checkpoint contains fa_v.scale weights
-for the visual encoder (i.e. msmodelslim W8A8C8 quantization with fa3_quant
-applied to ViT attention). If no fa_v weights are present, the original
-MMEncoderAttention path is used unchanged.
+The patch is inert unless the VLLM_ASCEND_VIT_INT8_QFA environment variable is set
+to "1" (or "true"): __init__ then returns right after the upstream construction, so
+the parameter set and the behaviour are exactly upstream's.
 
-Activation is controlled by the VLLM_ASCEND_VIT_INT8_QFA environment variable
-(set to "1" to enable). This avoids interfering with non-quantized ViT models.
+Enabling it requires a msmodelslim W8A8C8 checkpoint whose visual encoder carries
+fa_v.scale / fa_v.offset (fa3_quant applied to ViT attention). The scales are registered
+as parameters, so a checkpoint without them fails the loader's "every parameter was
+loaded" check instead of silently falling back to BF16.
 """
 
 import os
@@ -100,44 +101,51 @@ def _fa_v_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor, *args,
 def _patched_vision_attention_init(self, *args, **kwargs):
     """Patched __init__ for Qwen2_5_VisionAttention.
 
-    Replaces self.attn with MMEncoderAttentionInt8QFA and registers
-    fa_v submodule for loading fa_v.scale / fa_v.offset from checkpoint.
+    When VLLM_ASCEND_VIT_INT8_QFA is set, replaces self.attn with
+    MMEncoderAttentionInt8QFA and registers the fa_v submodule that carries
+    fa_v.scale / fa_v.offset from the checkpoint. When it is unset the upstream
+    instance is left untouched and no parameter is added.
     """
     # Call the original __init__ — this creates self.attn as MMEncoderAttention
     assert _original_vision_attention_init is not None, "apply_patch() has not run"
     _original_vision_attention_init(self, *args, **kwargs)
 
-    # fa_v submodule is always registered to accept checkpoint weights.
-    # QFA path (attention replacement + enable) only when enabled.
-    if _VIT_INT8_QFA_ENABLED:
-        from vllm_ascend.attention.attention_vit_int8_qfa import (
-            MMEncoderAttentionInt8QFA,
-        )
-        old_attn = self.attn
-        new_attn = MMEncoderAttentionInt8QFA(
-            num_heads=old_attn.num_heads,
-            head_size=old_attn.head_size,
-            scale=old_attn.scale,
-            num_kv_heads=old_attn.num_kv_heads,
-            prefix=old_attn.layer_name,
-        )
-        new_attn.dtype = old_attn.dtype
-        new_attn.attn_backend = old_attn.attn_backend
-        new_attn.is_flash_attn_backend = old_attn.is_flash_attn_backend
-        new_attn._fa_version = old_attn._fa_version
-        self.attn = new_attn
-        logger.debug(
-            "ViT INT8 QFA: patched Qwen2_5_VisionAttention "
-            "(num_heads=%d, head_size=%d, prefix=%s)",
-            old_attn.num_heads,
-            old_attn.head_size,
-            old_attn.layer_name,
-        )
+    # Everything below only exists when the INT8 path is requested. Registering
+    # fa_v unconditionally adds two parameters to every BF16 VL model, and
+    # DefaultModelLoader's strict tracking rejects never-loaded parameters
+    # before process_weights_after_loading can run, so an unquantized model
+    # would fail at startup with the feature off.
+    if not _VIT_INT8_QFA_ENABLED:
+        return
 
-    # Always register fa_v submodule so checkpoint weights load cleanly.
-    # Initialise with zeros, never `torch.empty`: a checkpoint without fa_v
-    # weights must not be armed with uninitialised scales. `_loaded` records
-    # which of the two weights actually reached the module.
+    from vllm_ascend.attention.attention_vit_int8_qfa import (
+        MMEncoderAttentionInt8QFA,
+    )
+
+    old_attn = self.attn
+    new_attn = MMEncoderAttentionInt8QFA(
+        num_heads=old_attn.num_heads,
+        head_size=old_attn.head_size,
+        scale=old_attn.scale,
+        num_kv_heads=old_attn.num_kv_heads,
+        prefix=old_attn.layer_name,
+    )
+    new_attn.dtype = old_attn.dtype
+    new_attn.attn_backend = old_attn.attn_backend
+    new_attn.is_flash_attn_backend = old_attn.is_flash_attn_backend
+    new_attn._fa_version = old_attn._fa_version
+    self.attn = new_attn
+    logger.debug(
+        "ViT INT8 QFA: patched Qwen2_5_VisionAttention "
+        "(num_heads=%d, head_size=%d, prefix=%s)",
+        old_attn.num_heads,
+        old_attn.head_size,
+        old_attn.layer_name,
+    )
+
+    # fa_v.scale / fa_v.offset come from the C8 checkpoint. Initialise with
+    # zeros, never `torch.empty`; the `_loaded` record lets the arming gate
+    # tell a loaded scale from the placeholder.
     num_kv_heads = self.attn.num_kv_heads
     fa_v = torch.nn.Module()
     fa_v_scale = torch.zeros(num_kv_heads, 1, dtype=torch.float32)

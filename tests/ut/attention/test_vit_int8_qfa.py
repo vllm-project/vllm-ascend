@@ -129,6 +129,32 @@ class TestArmingGate(TestCase):
         self.assertEqual(p_scale, 127.0)
 
 
+class TestDisabledIsInert(TestCase):
+    """With the flag off the patch must leave the upstream module alone."""
+
+    def test_init_adds_no_parameter_when_disabled(self):
+        """Regression: no fa_v parameter may appear while the feature is off.
+
+        DefaultModelLoader's strict tracking runs before
+        process_weights_after_loading, so a stray fa_v parameter would make an
+        ordinary BF16 Qwen2.5-VL / Qwen3-VL fail at startup with the feature
+        disabled.
+        """
+        module = _FakeVisionAttention(loaded={"scale": False, "offset": False})
+        upstream_attn = module.attn
+
+        with (
+            mock.patch.object(
+                patch_module, "_original_vision_attention_init", lambda self, *a, **k: None
+            ),
+            mock.patch.object(patch_module, "_VIT_INT8_QFA_ENABLED", False),
+        ):
+            patch_module._patched_vision_attention_init(module)
+
+        self.assertIs(module.attn, upstream_attn)
+        self.assertFalse(hasattr(module, "fa_v"))
+
+
 class TestApplyPatch(TestCase):
     def test_apply_patch_is_idempotent(self):
         """A second import must not wrap __init__ again (that would recurse)."""
