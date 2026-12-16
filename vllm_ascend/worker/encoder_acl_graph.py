@@ -34,7 +34,6 @@ from vllm_ascend.utils import weak_ref_tensors
 _ENCODER_SUPPORTS_CAPTURE_AXES = (
     "axis_keys" in inspect.signature(EncoderCudaGraphManager._capture_budget_graph).parameters
 )
-# The verified vLLM commit and v0.34.0 predate cumulative-buffer padding.
 _ENCODER_SUPPORTS_PADDING_LOGIC = hasattr(EncoderCudaGraphManager, "_get_padding_logic")
 
 CaptureAxisKeys = tuple[Hashable, ...]

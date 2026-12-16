@@ -80,22 +80,20 @@ def test_cache_spec_pow2_geometry_passes():
     assert spec.state_content_bytes > 0
 
 
-def test_cache_spec_rejects_non_pow2_heads_at_planning():
-    with pytest.raises(ValueError, match="power-of-two"):
-        qfa_int8_cache_spec(_Spec(num_kv_heads=6, block_size=128, head_size=256))
-
-
-def test_cache_spec_rejects_non_pow2_head_size_at_planning():
-    # D192 is six 32-byte fragments: the packet planner used to accept it and
-    # the scatter wrappers rejected it only at the first cache write (review
-    # finding); planning now fails fast.
-    with pytest.raises(ValueError, match="power-of-two"):
-        qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=192))
-
-
-def test_cache_spec_rejects_head_size_not_a_multiple_of_32():
-    with pytest.raises(ValueError, match="multiple-of-32"):
-        qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=130))
+@pytest.mark.parametrize(
+    ("num_kv_heads", "head_size", "match"),
+    [
+        (6, 256, "power-of-two"),
+        # D192 is six 32-byte fragments: the packet planner used to accept it
+        # and the scatter wrappers rejected it only at the first cache write
+        # (review finding); planning now fails fast.
+        (4, 192, "power-of-two"),
+        (4, 130, "multiple-of-32"),
+    ],
+)
+def test_cache_spec_rejects_invalid_geometry_at_planning(num_kv_heads, head_size, match):
+    with pytest.raises(ValueError, match=match):
+        qfa_int8_cache_spec(_Spec(num_kv_heads=num_kv_heads, block_size=128, head_size=head_size))
 
 
 class _Layer(torch.nn.Module):

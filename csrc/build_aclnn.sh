@@ -85,6 +85,7 @@ if [[ "$SOC_VERSION" =~ ^ascend310 ]]; then
         "causal_conv1d_v310"
         "recurrent_gated_delta_rule_v310"
         "chunk_fwd_o_vllm"
+        "chunk_gated_delta_rule_compute_wy"
         "chunk_gated_delta_rule_fwd_h_vllm"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
@@ -140,6 +141,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "fused_transpose_gated_rmsnorm"
+        "fast_concat_qkv_beta"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
@@ -150,6 +153,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "dispatch_ffn_combine_bf16"
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
+        "mega_post_sfa_gate"
         "rms_norm_cast"
         "transpose_kv_cache_by_block"
         "compressor"
@@ -191,9 +195,12 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS_ARRAY=(
         "sparse_flash_attention_vllm"
+        "fast_concat_qkv_beta"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
+        "fused_transpose_gated_rmsnorm"
         "add_rms_norm_bias"
+        "mega_post_sfa_gate"
         "moe_gating_top_k_hash"
         "inplace_partial_rotary_mul"
         "indexer_region_score"

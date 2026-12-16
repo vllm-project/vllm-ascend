@@ -14,7 +14,14 @@ backup_requested_directory() {
         echo "Requested path already archived on $node"
         return 0
     fi
-    if ! requested=$(python3 /root/.cache/tests/collect_download.py "${DOWNLOAD_SPEC:-}" \
+    local script_dir collector
+    script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    collector="$script_dir/collect_download.py"
+    if [ ! -f "$collector" ]; then
+        # run.sh can also be invoked directly from a source checkout.
+        collector="$script_dir/../../../../.github/workflows/scripts/collect_download.py"
+    fi
+    if ! requested=$(python3 "$collector" "${DOWNLOAD_SPEC:-}" \
         --defaults-json "${DEFAULT_DOWNLOAD_PATHS:-[]}" --path-for-node --node "$node"); then
         echo "WARNING: Invalid download request for $node" >&2
         return 1
@@ -32,7 +39,7 @@ backup_requested_directory() {
         echo "WARNING: Could not create temporary archive on $node" >&2
         return 1
     fi
-    if ! python3 /root/.cache/tests/collect_download.py "${DOWNLOAD_SPEC:-}" \
+    if ! python3 "$collector" "${DOWNLOAD_SPEC:-}" \
         "$temporary_archive" --defaults-json "${DEFAULT_DOWNLOAD_PATHS:-[]}" --node "$node"; then
         rm -f "$temporary_archive"
         echo "WARNING: Could not archive requested path on $node" >&2
