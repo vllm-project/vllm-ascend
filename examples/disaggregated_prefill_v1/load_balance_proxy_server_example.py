@@ -800,7 +800,7 @@ def cleanup_manager_config(proxy_port: int) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
@@ -827,7 +827,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         type=int,
-        default=1,
+        default=4,
         help="Number of uvicorn worker processes. Scheduling state is shared across workers.",
     )
     parser.add_argument(

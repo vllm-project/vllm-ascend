@@ -152,6 +152,28 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     return _cos_mla[:num_tokens, ...], _sin_mla[:num_tokens, ...]
 
 
+def try_gather_mla_rope_into(positions: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> bool:
+    """Gather nonnegative draft positions directly into matching graph buffers."""
+    # Index the contiguous base for interleaved caches. Gathering from a
+    # strided half can materialize the entire context table on the NPU.
+    flat = _cos_sin_flat
+    cos_table, sin_table = (_cos_cache, _sin_cache) if flat is None else (flat, flat)
+    if (
+        (_cos_mla is not None and _cos_mla.shape[-1] == 0)
+        or cos_table is None
+        or sin_table is None
+        or cos_table.dtype != cos.dtype
+        or cos_table.device != cos.device
+        or cos_table.shape[1:] != (cos.shape[-1],)
+    ):
+        return False
+    cos_rows = positions if flat is None else positions * 2
+    sin_rows = positions if flat is None else cos_rows + 1
+    torch.index_select(cos_table, 0, cos_rows, out=cos.flatten(1))
+    torch.index_select(sin_table, 0, sin_rows, out=sin.flatten(1))
+    return True
+
+
 def _record_cos_sin_cache(cos_sin_cache):
     global _cos_sin_cache
     if _cos_sin_cache is not None:
@@ -271,6 +293,11 @@ def rope_forward_oot(
                         f"Cannot infer the FP8 RoPE head size from query_width={query_width}, key_width={key_width}"
                     )
             rotary_dim = min(rotary_dim, head_size)
+        if out_dtype is None:
+            # Ordinary Triton RoPE rotates its buffers in place. Copy them before calling
+            # the kernel to preserve inputs and honor the custom op's out-of-place schema.
+            query = query.clone(memory_format=torch.contiguous_format)
+            key = key.clone(memory_format=torch.contiguous_format)
         query, key = rope_forward_triton(
             query.view(num_tokens, -1, head_size),
             key.view(num_tokens, -1, head_size),

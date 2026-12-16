@@ -1,5 +1,7 @@
 # HiSparse on Ascend
 
+This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse MLA KV rows and refills only the missing rows selected by attention to reduce the NPU cache capacity needed for long contexts, and describes how to configure, verify, and tune it for sparse RoPE MLA/SFA models served by Model Runner V2 on A2/A3 and 950PR&950DT Products.
+
 ## Feature Introduction
 
 HiSparse keeps a Host mirror of sparse MLA KV rows and refills only the missing
@@ -27,7 +29,7 @@ and native C8 (E4M3FN values with FP32 scales), with independent Main and
 Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
 serving path or change the existing non-HiSparse BF16 path.
 
-On a single A3 or Ascend 950 node with colocated Prefill and Decode, you can
+On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
 to offload historical KV to local DDR and reuse full KV blocks from MemCache
 across requests.
@@ -40,8 +42,11 @@ across requests.
 | Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
+| Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
+
+If HiSparse Host pool initialization fails, check the MemFabric logs for `Try HalMemCreate failed ret:6`. See [FAQ 26](../../faqs.md#faq-host-pinned-memory-207001) for checks and recovery commands, including how to check the number of free 2 MB blocks and when to drop caches or compact memory.
 
 ## Feature Usage
 
@@ -167,7 +172,7 @@ A request served from the local prefix cache may leave both counters unchanged.
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
-| `kv_cache_dtype` / `indexer_kv_dtype` | Select main and Indexer KV formats independently from model-weight quantization. |
+| `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
 
 ### AscendStore settings

@@ -6,7 +6,7 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 MiniMax-M3.1-Flash is a multimodal Mixture-of-Experts model with approximately 428 billion total parameters and 23 billion activated parameters per token. It uses sparse attention throughout the model.
 
@@ -29,7 +29,7 @@ The official release of MiniMax-M3.1-Flash is available on [Hugging Face](https:
 | Weight Version | Deployment | Model Path |
 | --- | --- | --- |
 | MiniMax-M3.1-Flash-W8A8 | Atlas 800I A2, two-node PD colocation <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8) |
-| MiniMax-M3.1-Flash-MXFP8 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) |
+| MiniMax-M3.1-Flash-W8A8-MXFP8 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) |
 
 Download the weight variant used by the serving commands to the same model directory on all participating nodes. It is recommended to place the model weight in a shared cache directory.
 
@@ -50,9 +50,11 @@ On each host, use `ip addr` or `ifconfig` to identify the host communication IP 
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Choose the tab for your hardware and run the commands on each participating host.
 
-The image tags below are fixed to the release that matches this guide. If your vLLM-Ascend version differs, replace the tag with the one for your release; see [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
+The image tags below are fixed to the release that matches this guide. If your vLLM Ascend version differs, replace the tag with the one for your release; see [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "A2 series (W8A8)"
 
@@ -109,6 +111,7 @@ The image tags below are fixed to the release that matches this guide. If your v
     export CONTAINER_NAME=minimax_m31_flash
     export MODEL_DIR="<MINIMAX_M31_FLASH_W8A8_MXFP8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
+    mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
@@ -118,7 +121,6 @@ The image tags below are fixed to the release that matches this guide. If your v
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
         -v /etc/hixlep:/etc/hixlep:ro \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
         -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W8A8-MXFP8:ro \
         -v "$WORK_DIR":/workspace \
         -w /workspace "$IMAGE" bash
@@ -188,7 +190,7 @@ For text-only deployment, `--limit-mm-per-prompt` can be omitted. For multimodal
 
 ### 5.1 Single-Node Online Deployment
 
-Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W8A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#speculating-using-dspark), which generates draft tokens and verifies them with the target model.
+Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W8A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#dspark), which generates draft tokens and verifies them with the target model.
 
 The examples enable graph execution for the target model on both platforms. A3 also enables DSpark draft graphs; 950DT products keep the draft eager. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration) for the platform-specific settings.
 
@@ -534,7 +536,7 @@ The following values match the configurations in the Prefill and Decode scripts 
 | DP × TP × PP | 1 × 4 × 4 | 8 × 4 × 1 across two nodes |
 | Global DP ranks | 0 | D1: 0–3; D2: 4–7 |
 | API port | 19100 | D1: 19200–19203; D2: 19300–19303 |
-| DP RPC port | 16920 | 16920, D1 is the DP master |
+| DP RPC port | Not set (DP size 1) | 16920, D1 is the DP master |
 | KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
 | PP layer partition | 15,15,15,15 | — |
 | max-num-seqs | 16 | 128 per replica |
@@ -3236,7 +3238,7 @@ curl http://{ip}:{port}/v1/chat/completions \
   "messages": [
     {
       "role": "user",
-      "content": "Answer the following multiple choice question. The last line of your response should be of the following format: 'Answer: LETTER' (without quotes) where LETTER is one of ABCD. Think step by step before answering.\n\nA student regrets that he fell asleep during a lecture in electrochemistry, facing the following incomplete statement in a test:\nThermodynamically, oxygen is a …oxidant in basic solutions. Kinetically, oxygen reacts …in acidic solutions.\nWhich combination of weaker/stronger and faster/slower is correct?\n\nA) weaker —faster\nB) stronger —faster\nC) weaker - slower\nD) stronger —slower"
+      "content": "Answer the following multiple choice question. The last line of your response should be of the following format: 'Answer: LETTER' (without quotes) where LETTER is one of ABCD. Think step by step before answering.\n\nA student regrets that he fell asleep during a lecture in electrochemistry, facing the following incomplete statement in a test:\nThermodynamically, oxygen is a …oxidant in basic solutions. Kinetically, oxygen reacts …in acidic solutions.\nWhich combination of weaker/stronger and faster/slower is correct?\n\nA) weaker - faster\nB) stronger - faster\nC) weaker - slower\nD) stronger - slower"
     }
   ],
   "max_tokens": 8000,
@@ -3332,13 +3334,15 @@ curl http://{ip}:{port}/v1/chat/completions \
       ]
     }
   ],
-  "max_tokens": 512,
+  "max_tokens": 2048,
   "temperature": 0
 }
 EOF
 ```
 
 Expected result: HTTP 200 response with a JSON body containing non-empty `choices` and generated text that describes the image and video separately and explains whether they are related.
+
+Reasoning tokens count toward `max_tokens`. If `choices[0].finish_reason` is `"length"` and `choices[0].message.content` is empty or `null`, increase `max_tokens` within the model's context limit and retry.
 
 ## 7 Accuracy Evaluation
 
@@ -3435,11 +3439,11 @@ The examples explicitly enable FlashComm1 and seven-token DSpark. On 950DT produ
 
 #### 9.2.2 Workload-Specific Tuning
 
-Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#speculating-using-dspark).
+Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#dspark).
 
-#### 9.2.3 Tool-Assisted Tuning with msmodeling
+#### 9.2.3 Tool-Assisted Tuning with msModeling
 
-The msmodeling tool (MindStudio-Modeling) optimizes serving and benchmark parameters together, combining measured results with knowledge-base experience to determine a better parameter set in one run and push performance toward the hardware limit.
+The msModeling tool (MindStudio-Modeling) optimizes serving and benchmark parameters together, combining measured results with knowledge-base experience to determine a better parameter set in one run and push performance toward the hardware limit.
 
 For the complete, step-by-step usage guide please refer to **[Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md)**.
 
@@ -3474,3 +3478,7 @@ The scripts in Section 5.3 already include this setting. It changes only the dra
 **Resolution:** Follow the foreground logs for single-node deployment. For PD deployment, use `tail -f prefill.log` on Prefill; use `tail -f decode-0.log decode-1.log decode-2.log decode-3.log` on A3 D1 and `tail -f decode-4.log decode-5.log decode-6.log decode-7.log` on A3 D2; use `tail -f decode.log` on each 950DT products Decode node. Allow initialization to continue while logs show progress. Send requests or start the PD proxy after every required service prints `Application startup complete`; the single-node health check must return `200`.
 
 If logs stop progressing or the process exits, inspect the first error in every affected role log. Check that `MODEL_PATH` points to the matching weight variant mounted in Section 4, confirm the expected devices are visible with `npu-smi info`, and compare the actual startup command with the corresponding platform example. For PD communication failures, also recheck `LOCAL_IP`, `NIC_NAME`, and [inter-node connectivity](#32-verify-multi-node-communication). For memory errors, review the context budget and concurrency described in [Section 5](#5-online-service-deployment) and the [out-of-memory FAQ](../../faqs.md#12-how-to-handle-the-out-of-memory-issue).
+
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

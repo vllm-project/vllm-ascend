@@ -23,6 +23,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 import torch.distributed as dist
 from vllm.config.compilation import CUDAGraphMode
@@ -227,7 +228,7 @@ class AscendModelState(DefaultModelState):
         common_by_group = self._decoder_replay_common_metadata
         real_batch = input_batch.num_reqs > 0 and bool(common_by_group)
         trims = False
-        kept_lens = np.empty(0, dtype=np.int32)
+        kept_lens: npt.NDArray[np.int32] = np.empty(0, dtype=np.int32)
         self._decoder_replay_num_actual_tokens = input_batch.num_tokens
         if real_batch:
             num_reqs = input_batch.num_reqs

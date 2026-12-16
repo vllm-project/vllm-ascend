@@ -34,6 +34,8 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -145,9 +147,10 @@ class TestAscendSFADeviceOperator(TestBase):
             actual_seq_lengths_query,
             actual_seq_lengths_key,
         ) = self._make_common_inputs()
+        impl.use_glm_int8_qsfa = True
         kv_cache = (
-            torch.randn(4, 1, 1, 8),
-            torch.randn(4, 1, 1, 2),
+            torch.randn(4, 1, 1, 8, dtype=torch.bfloat16),
+            torch.randn(4, 1, 1, 2, dtype=torch.bfloat16),
         )
         attn_output = torch.randn(3, 4, 8)
         softmax_max = torch.zeros(1, 3, 4)
@@ -1135,7 +1138,7 @@ class TestAscendSFAImpl(TestBase):
             "layer_name": "model.layers.0",
         }
 
-        self.impl = AscendSFAImpl(
+        self.impl_kwargs = dict(
             num_heads=num_heads,
             head_size=head_size,
             scale=0.1,
@@ -1148,6 +1151,63 @@ class TestAscendSFAImpl(TestBase):
             kv_sharing_target_layer_name=None,
             **kwargs,
         )
+
+        self.impl = AscendSFAImpl(**self.impl_kwargs)
+
+    def test_custom_qsfa_dispatch_for_a3_glm_int8(self):
+        config = self.impl.vllm_config
+        impl_kwargs = dict(self.impl_kwargs, kv_lora_rank=512, qk_rope_head_dim=64, qk_head_dim=128)
+        q_nope = torch.zeros(3, 4, 512, dtype=torch.bfloat16)
+        q_rope = torch.zeros(3, 4, 64, dtype=torch.bfloat16)
+        indices = torch.zeros(3, 1, 1, dtype=torch.int32)
+        lengths = torch.tensor([3], dtype=torch.int32)
+        metadata = SimpleNamespace(block_table=torch.zeros(1, 1, dtype=torch.int32))
+        output = torch.zeros_like(q_nope)
+        cases = (
+            (AscendDeviceType.A3, "glm_moe_dsa", "int8", True, True),
+            (AscendDeviceType.A3, "glm_moe_dsa", "int8", False, False),
+            (AscendDeviceType.A2, "glm_moe_dsa", "int8", True, False),
+            (AscendDeviceType.A5, "glm_moe_dsa", "int8", True, False),
+            (AscendDeviceType.A5, "glm_moe_dsa", "fp8", True, False),
+            (AscendDeviceType.A3, "deepseek_v32", "int8", True, False),
+        )
+        with patch.multiple(
+            "vllm_ascend.attention.sfa_v1",
+            get_current_vllm_config=MagicMock(return_value=config),
+            get_ascend_config=MagicMock(return_value=self.mock_ascend_config),
+            get_tensor_model_parallel_world_size=MagicMock(return_value=1),
+            enable_sp=MagicMock(return_value=False),
+        ):
+            for device, model, dtype, enabled, use_custom in cases:
+                config.model_config.hf_text_config = SimpleNamespace(model_type=model)
+                config.cache_config.cache_dtype = dtype
+                custom = MagicMock(return_value=(output, None, None))
+                ops = SimpleNamespace(npu_kv_quant_sparse_flash_attention_vllm=custom)
+                with (
+                    self.subTest(device=device, model=model, dtype=dtype, enabled=enabled),
+                    patch(
+                        "vllm_ascend.attention.sfa_v1.get_current_hardware_profile",
+                        return_value=get_hardware_profile(device),
+                    ),
+                    patch("vllm_ascend.attention.sfa_v1.enable_custom_op", return_value=enabled),
+                    patch.object(torch.ops, "_C_ascend", ops),
+                    patch(
+                        "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
+                        create=True,
+                        return_value=output,
+                    ) as builtin,
+                ):
+                    impl = AscendSFAImpl(**dict(impl_kwargs, kv_cache_dtype=dtype))
+                    kv_dtype = torch.int8 if dtype == "int8" else torch.float8_e4m3fn
+                    kv = torch.empty(4, 128, 1, impl.sfa_qsfa_packed_kv_head_dim, dtype=kv_dtype)
+                    result = DeviceOperator.execute_sparse_flash_attention_process(
+                        impl, q_nope, q_rope, (kv,), indices, metadata, lengths, lengths
+                    )
+                    self.assertIs(result, output)
+                    self.assertEqual(custom.call_count, int(use_custom))
+                    self.assertEqual(builtin.call_count, int(not use_custom))
+                    if use_custom:
+                        self.assertFalse(custom.call_args.kwargs["return_softmax_lse"])
 
     def test_kvpp_waits_before_native_and_fused_cache_access(self):
         from vllm_ascend.attention import sfa_v1

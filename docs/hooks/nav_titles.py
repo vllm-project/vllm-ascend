@@ -50,6 +50,10 @@ TITLES = {
     "developer_guide/Design_Documents/npugraph_ex.md": {"en": "NPUGraph Ex", "zh": "NPUGraph 扩展"},
     "developer_guide/Design_Documents/patch.md": {"en": "Patch", "zh": "补丁"},
     "developer_guide/Design_Documents/quantization.md": {"en": "Quantization", "zh": "量化"},
+    "developer_guide/Design_Documents/tilelang_jit_warmup.md": {
+        "en": "TileLang JIT warmup on Ascend",
+        "zh": "昇腾 TileLang JIT 预热",
+    },
     "developer_guide/contribution/doc_writing.md": {"en": "Doc Writing", "zh": "文档编写"},
     "developer_guide/contribution/e2e_ci_test.md": {"en": "E2E CI Test", "zh": "端到端 CI 测试"},
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
@@ -262,6 +266,10 @@ TITLES = {
     "user_guide/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
     "user_guide/release_notes.md": {"en": "Release Notes", "zh": "发布说明"},
     "user_guide/support_matrix/feature_matrix.md": {"en": "Feature Matrix", "zh": "特性矩阵"},
+    "user_guide/support_matrix/structured_decisions_models.md": {
+        "en": "Structured Decisions Models",
+        "zh": "结构化决策模型",
+    },
     "user_guide/support_matrix/supported_features.md": {"en": "Supported Features", "zh": "支持的特性"},
     "user_guide/support_matrix/supported_models.md": {"en": "Supported Models", "zh": "支持的模型"},
 }

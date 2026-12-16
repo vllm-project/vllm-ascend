@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -492,6 +493,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         contribute_memory: bool = True,
     ) -> MooncakeBackend:
         backend = MooncakeBackend.__new__(MooncakeBackend)
+        backend._store_init_lock = threading.Lock()
         backend.device_id = 0
         backend.parallel_config = MagicMock()
         backend.config = config
@@ -1678,47 +1680,41 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             backend._checked_buffer_sizes = {}
             return backend
 
-    def test_ssd_load_rewarms_via_registered_full_sized_npu_read(self):
-        b = self._make_backend()
-        ssd = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
-        resident = SimpleNamespace(size=lambda: 64, type_list=lambda: [2, 1], gva_list=lambda: [0, 4096])
-        b.store.batch_get_key_info.side_effect = [[ssd], [resident]]
-        b.store.batch_get_into.return_value = [0]
-        b.store.register_buffer.return_value = 0
-        scratch = SimpleNamespace(data_ptr=lambda: 8192)
-        with patch.object(memcache_module.torch, "empty", return_value=scratch):
-            self.assertEqual(b.batch_get_key_info(["ssd-key"], for_load=True), [resident])
-        keys, addresses, sizes, direction = b.store.batch_get_into.call_args.args
-        self.assertEqual(keys, ["ssd-key"])
-        self.assertEqual(sizes, [64])
-        self.assertGreater(addresses[0], 0)
-        self.assertEqual(direction, memcache_module.MmcDirect.COPY_G2L.value)
-        b.store.register_buffer.assert_called_once_with(8192, 64)
-        b.store.unregister_buffer.assert_called_once_with(8192, 64)
+    def test_memcache_splits_expanded_queries_and_rejects_short_batches(self):
+        backend = self._make_backend()
+        keys = [str(i) for i in range(1025)]
+        expected = [i % 3 == 0 for i in range(len(keys))]
+        backend.store.batch_is_exist.side_effect = lambda batch: [expected[int(k)] for k in batch]
+        self.assertEqual(backend.exists(keys), expected)
+        self.assertEqual([len(c.args[0]) for c in backend.store.batch_is_exist.call_args_list], [512, 512, 1])
+        backend.store.batch_is_exist.side_effect = [[1] * 512, [1] * 511]
+        with self.assertRaisesRegex(backend_base.BatchResultShapeError, "511 results for 512 keys"):
+            backend.exists(keys)
 
-    def test_scheduler_query_does_not_rewarm_ssd(self):
-        b = self._make_backend()
-        ssd = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
-        b.store.batch_get_key_info.return_value = [ssd]
-        self.assertEqual(b.batch_get_key_info(["ssd-key"]), [ssd])
-        b.store.batch_get_into.assert_not_called()
+    def test_scheduler_treats_short_memcache_replies_as_misses(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
+            LayerwiseKVPoolScheduler,
+        )
 
-    def test_ssd_with_resident_replica_does_not_copy_to_host(self):
-        b = self._make_backend()
-        info = SimpleNamespace(size=lambda: 64, type_list=lambda: [2, 1], gva_list=lambda: [0, 4096])
-        b.store.batch_get_key_info.return_value = [info]
-        self.assertEqual(b.batch_get_key_info(["resident-key"], for_load=True), [info])
-        b.store.batch_get_into.assert_not_called()
+        backend = self._make_backend()
+        scheduler = object.__new__(LayerwiseKVPoolScheduler)
+        scheduler.use_scheduler_lookup = True
+        scheduler.store_scheduler = backend
+        for blocks, replies in [(8, [[1] * 511]), (9, [[1] * 512, [1] * 63])]:
+            keys = [[str(i * 64 + j) for j in range(64)] for i in range(blocks)]
+            backend.store.batch_is_exist.side_effect = replies
+            self.assertEqual(scheduler._query_layerwise_block_hits(keys), [False] * blocks)
 
-    def test_ssd_rewarm_failure_is_not_a_successful_load(self):
-        b = self._make_backend()
-        ssd = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
-        b.store.batch_get_key_info.return_value = [ssd]
-        b.store.batch_get_into.return_value = [-1]
-        b.store.register_buffer.return_value = 0
-        with patch.object(memcache_module.torch, "empty", return_value=SimpleNamespace(data_ptr=lambda: 8192)):
-            self.assertEqual(b.batch_get_key_info(["ssd-key"], for_load=True), [None])
-        b.store.unregister_buffer.assert_called_once_with(8192, 64)
+    def test_key_info_delegates_ssd_rewarm_to_sdk(self):
+        resident = SimpleNamespace(size=lambda: 64, gva_list=lambda: [4096])
+        for result in ([resident], [None], None):
+            with self.subTest(result=result):
+                backend = self._make_backend()
+                backend.store.batch_get_key_info.return_value = result
+                self.assertIs(backend.batch_get_key_info(["ssd-key"]), result)
+                backend.store.batch_get_key_info.assert_called_once_with(["ssd-key"])
+                backend.store.batch_get_into.assert_not_called()
+                backend.store.register_buffer.assert_not_called()
 
     def test_exists(self):
         b = self._make_backend()

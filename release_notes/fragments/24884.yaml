@@ -1,0 +1,4 @@
+pr: 24884
+entries:
+  - category: documentation
+    text: Added a Qwen3.6-35B-A3B W8A8 deployment guide for single-host Prefill-Decode disaggregation on four A3 NPUs, including Mooncake KV transfer, a Pull proxy, and verification commands.

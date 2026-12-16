@@ -129,7 +129,7 @@ class MemoryStore:
 def aligned_tensor(shape):
     alignment = 2 * 1024 * 1024
     size = int(np.prod(shape)) * 4
-    backing = np.zeros(size + alignment, dtype=np.uint8)
+    backing: np.ndarray = np.zeros(size + alignment, dtype=np.uint8)
     offset = -backing.ctypes.data % alignment
     return torch.from_numpy(backing[offset : offset + size]).view(torch.float32).view(shape)
 
@@ -334,6 +334,8 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                         with attention_transfer_window():
                             assert layer in pool._attention_saved_layers
                     worker.save_kv_layer(name, caches[name], None)
+                    assert layer in pool._attention_saved_layers
+                pool.wait_for_previous_save()
                 assert pool.kv_send_thread.request_queue.unfinished_tasks == 0
             sending, recving = worker.get_finished(output.finished_req_ids)
             result = create_model_runner_output([request] if scheduled else [])

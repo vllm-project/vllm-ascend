@@ -37,6 +37,7 @@ class AttentionLoadGate:
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._event: torch.npu.Event | None = None
+        self.on_attention_enter: Callable[[], None] | None = None
 
     def record(
         self,
@@ -51,6 +52,7 @@ class AttentionLoadGate:
 
     def cancel(self) -> None:
         """Release gated tasks after their caller has set its transfer abort flag."""
+        self.on_attention_enter = None
         self.record()
 
     def wait(self, timeout: float = 10.0) -> bool:
@@ -142,6 +144,10 @@ def attention_transfer_window():
         return
     try:
         load_gate.record()
+        on_attention_enter = load_gate.on_attention_enter
+        if on_attention_enter is not None:
+            load_gate.on_attention_enter = None
+            on_attention_enter()
         save_gate.record()
         yield
     finally:

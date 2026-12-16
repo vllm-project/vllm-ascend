@@ -27,10 +27,8 @@ The patch ``0001-fix-mtp-prefix-cache-hit-hybrid-pd`` makes three changes to
    unchanged. The scheduler-side behavior itself is exercised in
    ``test_patch_mamba_block_aligned_split``.
 
-These exercises run CPU-only: the heavy ``__init__`` is exercised with a
-lightweight BlockPool/manager factory, lookup tests build the coordinator
-with ``__new__`` and drive it through recording fake managers, and the
-scheduler wrapper is exercised against one-off scheduler double classes.
+The lookahead regression exercises the real block pool and cache managers on
+CPU. The role-specific tests use lightweight doubles to record drop decisions.
 """
 
 from dataclasses import replace
@@ -38,13 +36,18 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm import SamplingParams
+from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import SpecGroup
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
 )
+from vllm.v1.request import Request
 
 from vllm_ascend.patch.platform import patch_kv_cache_coordinator as mod
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -187,6 +190,96 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
         is_kv_producer=is_kv_producer,
         is_kv_consumer=is_kv_consumer,
     )
+
+
+@pytest.mark.parametrize(
+    ("role", "expected_blocks"),
+    [("kv_producer", 2), ("kv_consumer", 1), ("kv_both", 1), (None, 1)],
+)
+def test_single_group_mtp_prefix_hit(role, expected_blocks):
+    register_all_kvcache_specs(None)
+    init_none_hash(sha256)
+    config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["target", "draft"], FA_SPEC, is_eagle_group=True)],
+    )
+    if role is not None:
+        config.kv_transfer_config = _kv_transfer_config(
+            is_kv_producer=role != "kv_consumer", is_kv_consumer=role != "kv_producer"
+        )
+    # DCP shards one logical cache block across ranks.
+    block_size = HASH_BLOCK_SIZE * 16
+    coordinator = mod.get_kv_cache_coordinator(
+        config,
+        max_model_len=4 * block_size,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+        dcp_world_size=16,
+        use_eagle=True,
+        num_prefill_lookahead=1,
+    )
+    request = Request(
+        request_id="warm",
+        prompt_token_ids=list(range(2 * block_size + 1)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    length = request.num_prompt_tokens
+    coordinator.allocate_new_blocks(request.request_id, length, length)
+    coordinator.cache_blocks(request, length)
+    coordinator.free(request.request_id)
+
+    blocks, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, length - 1)
+    assert hit == expected_blocks * block_size
+    assert len(blocks[0]) == expected_blocks
+    # A fully cached aligned prompt must still leave its last token for logits.
+    _, aligned_hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, 2 * block_size - 1)
+    assert aligned_hit == (expected_blocks - 1) * block_size
+
+
+@pytest.mark.parametrize("num_pages", [1, 5])
+def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
+    register_all_kvcache_specs(None)
+    init_none_hash(sha256)
+    config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["target", "draft"], FA_SPEC, is_eagle_group=True),
+            KVCacheGroupSpec(["state"], replace(MAMBA_SPEC, block_size=HASH_BLOCK_SIZE)),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
+    coordinator = mod.get_kv_cache_coordinator(
+        config,
+        max_model_len=1024,
+        max_in_flight_tokens=1024,
+        scheduler_block_size=HASH_BLOCK_SIZE,
+        hash_block_size=HASH_BLOCK_SIZE,
+        use_eagle=False,
+        num_hash_lookahead_tokens=1,
+    )
+    assert isinstance(coordinator, AscendHybridKVCacheCoordinator)
+    prefix_len = num_pages * HASH_BLOCK_SIZE
+    request = Request(
+        request_id="warm",
+        prompt_token_ids=list(range(prefix_len + 2)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, 1),
+    )
+    coordinator.allocate_new_blocks(request.request_id, prefix_len, prefix_len)
+    coordinator.cache_blocks(request, prefix_len)
+    coordinator.free(request.request_id)
+
+    # Sparse Mamba retention leaves the replay checkpoint at the last full page.
+    max_hit = request.num_prompt_tokens - 1
+    assert coordinator.find_longest_cache_hit(request.block_hashes, max_hit)[1] == prefix_len
+    _, group_hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, max_hit)
+    assert group_hits == (prefix_len, prefix_len)
 
 
 def test_coordinator_reads_producer_tag(monkeypatch):

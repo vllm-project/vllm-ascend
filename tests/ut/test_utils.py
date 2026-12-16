@@ -977,8 +977,17 @@ def test_finegrained_tp_enable_requires_weight_sharding(knob, enable_fn, size, e
 
 @pytest.mark.parametrize("qkv_size,shared_size", [(1, 1), (2, 1), (4, 1), (1, 8)])
 @pytest.mark.parametrize("is_draft", [False, True])
-def test_projection_tp_dp_coordination_for_moe_target_and_draft(monkeypatch, qkv_size, shared_size, is_draft):
+@pytest.mark.parametrize("ft_enabled", [False, True])
+@pytest.mark.parametrize("failure_policy", ["abort", "recompute"])
+@pytest.mark.parametrize("is_moe", [False, True])
+def test_projection_tp_dp_coordination_for_moe_target_and_draft(
+    monkeypatch, qkv_size, shared_size, is_draft, ft_enabled, failure_policy, is_moe
+):
     config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_fault_tolerance=ft_enabled,
+            fault_tolerance_config=SimpleNamespace(request_failure_policy=failure_policy),
+        ),
         kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: False)),
@@ -992,12 +1001,12 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(monkeypatch, qkv
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
-    monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "is_moe_model", lambda _: is_moe)
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: is_moe)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(ascend_forward_context, "use_cann_megamoe", lambda _: False)
     monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.MC2)
-    expect_skip = qkv_size == 1 and (is_draft or shared_size == 1)
+    expect_skip = not is_moe or (not ft_enabled and qkv_size == 1 and (is_draft or shared_size == 1))
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
 
 

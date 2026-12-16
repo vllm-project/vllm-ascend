@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
@@ -18,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+from vllm_ascend.utils import vllm_version_is
 
 try:
     importlib.import_module("vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator")
@@ -78,6 +80,25 @@ def test_partial_full_hit_falls_back_to_recoverable_hbm_boundary():
     assert coord.find_partial_hit_tokens(hashes, 28, pool, hbm_hit_tokens=16) == 16
 
 
+def test_partial_lookup_reserves_all_mtp_lookahead_tokens():
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=2,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(7)]
+    pool = coordinator.ExternalCachedBlockPool(4, {(g, bytes(hashes[-1])) for g in range(2)})
+
+    # The checkpoint at 28 can be reused once the prompt has both proof tokens.
+    assert coord.find_partial_hit_tokens(hashes, 30, pool, hbm_hit_tokens=16) == 28
+    assert coord.find_partial_hit_tokens(hashes, 29, pool, hbm_hit_tokens=16) == 16
+
+
 class ByteStore:
     requires_exists_before_put = True
 
@@ -93,12 +114,85 @@ class ByteStore:
         return [True] * len(keys)
 
 
-def bare_worker(coord, db, store):
+def bare_worker(coord, db, store, kv_role="kv_both"):
     worker = object.__new__(KVPoolWorker)
     worker.cache_coordinator, worker.token_database, worker.m_store = coord, db, store
     worker.num_kv_cache_groups, worker.hash_block_size = 2, 4
+    worker.kv_role = kv_role
+    worker.max_model_len = 64
     worker._expand_lookup_key_variants = lambda key, group, all_ranks: [key]
     return worker
+
+
+@pytest.fixture
+def legacy_mtp_prefix_in_pool():
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=0,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(5)]
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    store = ByteStore()
+    # Attention has a full page at 16 and a tail at 20. The recurrent
+    # checkpoint exists only at 20 and cannot restore the state at 16.
+    for group, hash_index in ((0, 3), (0, 4), (1, 4)):
+        key = db._get_key_prefix(group) + metadata.block_hash_to_str(hashes[hash_index])
+        store.values[key] = b"cached"
+    return coord, hashes, db, store
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy EAGLE drop is specific to vLLM 0.34.0")
+@pytest.mark.parametrize(
+    "kv_role, prompt_length, expected_hit",
+    [
+        pytest.param("kv_producer", 21, 20, id="prefill-reuses-checkpoint"),
+        pytest.param("kv_producer", 20, 0, id="prefill-reserves-last-token"),
+        pytest.param("kv_consumer", 21, 0, id="consumer-keeps-eagle-drop"),
+        pytest.param("kv_both", 21, 0, id="mixed-role-keeps-eagle-drop"),
+    ],
+)
+def test_legacy_mtp_external_lookup_uses_prefill_checkpoint(
+    kv_role, prompt_length, expected_hit, legacy_mtp_prefix_in_pool
+):
+    coord, hashes, db, store = legacy_mtp_prefix_in_pool
+    worker = bare_worker(coord, db, store, kv_role)
+    result = worker.lookup_scheduler(prompt_length, hashes, [0, 1], hbm_hit_tokens=0)
+
+    assert result.hit_length == expected_hit
+    assert result.tail_key_boundaries == (((0, 20), (1, 20)) if expected_hit else ())
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="legacy EAGLE drop is specific to vLLM 0.34.0")
+def test_legacy_mtp_multi_connector_uses_child_role_for_external_lookup(legacy_mtp_prefix_in_pool):
+    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _skips_eagle_block_drop
+
+    pool_config = KVTransferConfig(kv_connector="AscendStoreConnector", kv_role="kv_producer")
+    connector = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": pool_config.kv_connector, "kv_role": pool_config.kv_role},
+                {"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_consumer"},
+            ]
+        },
+    )
+    assert connector.is_kv_producer and connector.is_kv_consumer
+    assert not _skips_eagle_block_drop(connector)
+
+    coord, hashes, db, store = legacy_mtp_prefix_in_pool
+    worker = bare_worker(coord, db, store, pool_config.kv_role)
+    result = worker.lookup_scheduler(21, hashes, [0, 1], hbm_hit_tokens=0)
+    assert result.hit_length == 20
+    assert result.tail_key_boundaries == ((0, 20), (1, 20))
 
 
 @pytest.mark.parametrize("store_job_id", [None, 99])
@@ -198,6 +292,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(completed
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=True,
+        num_hash_lookahead_tokens=0,
         eagle_proof_margin_by_group={0: 4},
     )
     scheduler.grouped_block_size = [4, 16]
@@ -225,6 +320,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=True,
+        num_hash_lookahead_tokens=0,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -251,6 +347,7 @@ def finishing_tail():
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=True,
+        num_hash_lookahead_tokens=0,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -444,7 +541,11 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
 )
 def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
     send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.token_database = SimpleNamespace(
+        hash_block_size=4,
+        _get_key_prefix=lambda group: f"g{group}-",
+        project_group_ids=lambda ids: [i for i in ids if i != 2],
+    )
     send.m_store = SimpleNamespace(
         requires_exists_before_put=requires_exists,
         exists=Mock(return_value=exists),
@@ -455,7 +556,12 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
     req = metadata.ReqMeta(
         "boundary",
         block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
-        boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8), metadata.BoundaryPut(0, 1, 4)],
+        boundary_puts=[
+            metadata.BoundaryPut(0, 1, 4),
+            metadata.BoundaryPut(1, 2, 8),
+            metadata.BoundaryPut(0, 1, 4),
+            metadata.BoundaryPut(2, 3, 4),
+        ],
     )
     assert send._store_boundary_puts(req) is True
     if expected_keys:
@@ -467,3 +573,128 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
         send.m_store.put.assert_not_called()
     if not requires_exists:
         send.m_store.exists.assert_not_called()
+
+
+def _paired_layout(pp_size=4, cp_size=16):
+    worker = object.__new__(KVPoolWorker)
+    worker.backend_name = "memcache"
+    worker.kv_role = "kv_producer"
+    worker.use_layerwise = worker.use_kvpp = False
+    worker.tp_size, worker.pp_size = 1, pp_size
+    worker.pcp_size = worker.dcp_size = cp_size
+    worker.pcp_rank = worker.dcp_rank = 0
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["attn"]), SimpleNamespace(layer_names=[])]
+    )
+    worker.sharded_mamba_group_ids = set()
+    worker.kv_cache_group_families = ["default", "default"]
+    return worker
+
+
+def _paired_worker(pp_size=4, cp_size=16):
+    worker = _paired_layout(pp_size, cp_size)
+    worker._paired_cp = worker._uses_paired_cp()
+    worker.token_database = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+
+    def gather(rows, local, *, group):
+        assert local == ((False, "default"), None)
+        rows[:] = [local if pp % 2 == 0 else (local[0], (True, "mamba")) for pp in range(pp_size)]
+
+    with (
+        patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_pp_group"),
+        patch.object(torch.distributed, "all_gather_object", side_effect=gather),
+    ):
+        worker._group_pp_ranks = worker._collect_group_pp_ranks()
+    return worker
+
+
+@pytest.mark.parametrize("pp_size,cp_size", [(4, 16), (4, 8), (2, 2), (3, 4)])
+def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size):
+    worker = _paired_worker(pp_size, cp_size)
+    assert worker._paired_cp
+    assert worker._group_tp_replication_factor(0) == 1
+    assert worker.group_required_reports == (pp_size * cp_size, (pp_size // 2) * cp_size)
+    for group, stages, family in [(0, range(pp_size), "default"), (1, range(1, pp_size, 2), "mamba")]:
+        key = worker.token_database._get_key_prefix(group) + "abc"
+        keys = worker._expand_lookup_keys_by_rank([key], group)
+        assert keys == [
+            f"model@dcp:{rank}@head_or_tp_rank:{rank if group else 0}@pp_rank:{pp}"
+            f"@group:{group}@cache_role:kv@cache_family:{family}@abc"
+            for pp in stages
+            for rank in range(cp_size)
+        ]
+
+
+def test_paired_bulk_keys_isolate_resolved_partition_and_cp_layout(monkeypatch):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(get_total_num_hidden_layers=lambda: 16),
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16),
+    )
+
+    def keys(partition, cp=16):
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+        worker = _paired_worker(4, cp)
+        name = "model" + worker._paired_cp_namespace(config)
+        worker.token_database = metadata.ChunkedTokenDatabase(
+            [metadata.KeyMetadata(name, 0, 0, 0, 0)], [16], None, hash_block_size=4
+        )
+        return {prefix + "abc" for prefix in worker._paired_prefixes(0)}
+
+    stored = keys("4,4,4,4")
+    assert len(stored) == 64
+    assert stored == keys("4,4,4,4")
+    assert stored.isdisjoint(keys("3,4,5,4"))
+    assert stored.isdisjoint(keys("4,4,4,4", cp=8))
+    config.parallel_config.cp_kv_cache_interleave_size = 8
+    assert stored.isdisjoint(keys("4,4,4,4"))
+
+
+def test_paired_cp_requires_matching_ranks_and_excludes_layerwise():
+    worker = _paired_layout()
+    worker.pcp_rank = 1
+    with pytest.raises(ValueError, match="rank order"):
+        worker._uses_paired_cp()
+    worker.use_layerwise = True
+    assert not worker._uses_paired_cp()
+
+
+@pytest.mark.parametrize("tp,pp,pcp,dcp", [(2, 4, 8, 8), (1, 1, 8, 8), (1, 4, 1, 1), (1, 4, 8, 4)])
+def test_bulk_paired_cp_excludes_other_layouts(tp, pp, pcp, dcp):
+    worker = _paired_layout()
+    worker.tp_size, worker.pp_size, worker.pcp_size, worker.dcp_size = tp, pp, pcp, dcp
+    assert not worker._uses_paired_cp()
+
+
+@pytest.mark.parametrize("missing", [None, 0, 31])
+def test_paired_cp_probe_rechecks_all_shards(missing):
+    worker = _paired_worker()
+    worker.num_kv_cache_groups = 2
+    worker.hash_block_size = 4
+    worker.cache_coordinator = SimpleNamespace(
+        cacheable_group_ids=[1],
+        enable_partial_hash_hits=True,
+        group_effective_block_sizes=[16, 16],
+        find_partial_hit_tokens=lambda hashes, n, pool, **kw: n if pool.contains(1, hashes[0]) else 0,
+    )
+    status = [1] * 32
+    if missing is not None:
+        status[missing] = 0
+    worker.m_store = SimpleNamespace(exists=Mock(side_effect=[[1], status]))
+    hit = worker._lookup_with_coordinator(4, [BlockHash(b"abcdefgh")], [0, 1], True)
+    assert hit.hit_length == (4 if missing is None else 0)
+    probe, full = worker.m_store.exists.call_args_list
+    assert probe.args[0] == full.args[0][:1]
+    assert len(full.args[0]) == 32
+
+
+def test_paired_cp_batches_and_rejects_short_mmc_replies():
+    worker = _paired_worker()
+    keys = [str(i) for i in range(1025)]
+    worker.m_store = SimpleNamespace(exists=Mock(side_effect=lambda batch: [int(key == "512") for key in batch]))
+    assert worker._lookup_exists(keys) == [0] * 512 + [1] + [0] * 512
+    assert [len(c.args[0]) for c in worker.m_store.exists.call_args_list] == [512, 512, 1]
+    worker.m_store.exists.side_effect = [[1] * 512, []]
+    with pytest.raises(ValueError, match="Incomplete"):
+        worker._lookup_exists(keys)

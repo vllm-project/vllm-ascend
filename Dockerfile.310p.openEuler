@@ -15,12 +15,12 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-310p-openeuler24.03-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261214181000-310p-openeuler24.03-py3.12
 
 WORKDIR /workspace
 
 RUN yum update -y && \
-    yum install -y python3-pip git vim wget protobuf protobuf-devel protobuf-compiler curl net-tools gcc gcc-c++ make cmake numactl numactl-devel patch && \
+    yum install -y python3-pip git vim wget protobuf protobuf-devel protobuf-compiler curl net-tools gcc gcc-c++ make cmake numactl numactl-devel patch pciutils && \
     rm -rf /var/cache/yum
 
 # Install modelscope (for fast download) and ray (for multinode)

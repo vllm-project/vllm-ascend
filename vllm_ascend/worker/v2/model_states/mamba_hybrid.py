@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
@@ -510,7 +511,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 input_batch.idx_mapping[: input_batch.num_reqs]
             ]
 
-            num_decode_draft_tokens_np = np.full(num_reqs, -1, dtype=np.int32)
+            num_decode_draft_tokens_np: npt.NDArray[np.int32] = np.full(num_reqs, -1, dtype=np.int32)
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
             if num_draft_tokens_per_req is None:
                 num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)
@@ -559,10 +560,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_groups, followers = attn_groups, []
-        if pcp_context is None and len(attn_groups) > 1:
+        checkpoints = getattr(input_batch, "mamba_prefill_checkpoints", None)
+        if checkpoints:
+            if for_capture or pcp_context is not None or cudagraph_mode == CUDAGraphMode.FULL:
+                raise RuntimeError("Mamba prefill checkpoint expects uncaptured standalone prefill")
+        elif pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
         metadata = build_attn_metadata(
             attn_groups=build_groups,
+            mamba_prefill_checkpoints=checkpoints,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,

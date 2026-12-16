@@ -32,8 +32,12 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
+    validate_standalone_memcache_worker_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
@@ -91,13 +95,14 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
     workers that own other blocks of that group. A block is ready when
     ``count * factor >= num_workers``. The required count is the number of
     ranks that write its keys. Reports that arrive on later steps stay in
-    the counter.
+    the counter. Paired CP uses the exact per-group writer count instead.
     """
 
     def __init__(
         self,
         num_workers: int,
         group_tp_replication_factors: Sequence[int] = (1,),
+        group_required_reports: tuple[int, ...] | None = None,
     ) -> None:
         if num_workers <= 0:
             raise ValueError("num_workers must be greater than zero.")
@@ -106,6 +111,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
         self._event_counter: Counter[KVCacheEvent] = Counter()
         self._num_workers = num_workers
         self._group_tp_replication_factors = tuple(group_tp_replication_factors)
+        self._group_required_reports = group_required_reports
 
     def add_events(self, events: list[KVCacheEvent]) -> None:
         if not isinstance(events, list):
@@ -120,6 +126,10 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
         return self._group_tp_replication_factors[event.group_idx]
 
     def _is_ready(self, event: KVCacheEvent, count: int) -> bool:
+        required = self._group_required_reports
+        if required is not None and isinstance(event, BlockStored) and event.group_idx is not None:
+            if 0 <= event.group_idx < len(required):
+                return count >= required[event.group_idx]
         return count * self._replication_factor(event) >= self._num_workers
 
     def aggregate(self) -> "AscendStoreKVEvents":
@@ -158,10 +168,11 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        # AscendStore's external coordinator retains the trailing EAGLE-block
-        # drop and prompt-token replay boundaries. It does not propagate the
-        # core lookahead length through its store/lookup masks.
-        return False
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        return extra_config.get("backend", "mooncake").lower() in {
+            "memcache",
+            "mooncake",
+        } and not extra_config.get("use_layerwise", False)
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
@@ -240,6 +251,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert kv_cache_config is not None
             self.connector_scheduler = create_kv_pool_scheduler(vllm_config, self.use_layerwise, kv_cache_config)
         else:
+            if self.backend_name.strip() == "memcache" and get_current_hardware_profile().memcache_requires_standalone:
+                validate_standalone_memcache_worker_config()
             self.connector_worker = create_kv_pool_worker(
                 vllm_config,
                 self.use_layerwise,
@@ -579,7 +592,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         factors = getattr(worker, "group_tp_replication_factors", (1,))
         if not isinstance(factors, tuple) or not factors:
             factors = (1,)
-        events = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=factors)
+        required = getattr(worker, "group_required_reports", None)
+        events = AscendStoreKVEvents(
+            num_workers=1,
+            group_tp_replication_factors=factors,
+            group_required_reports=required if isinstance(required, tuple) else None,
+        )
         events.add_events(list(worker.get_kv_events()))
         return events
 

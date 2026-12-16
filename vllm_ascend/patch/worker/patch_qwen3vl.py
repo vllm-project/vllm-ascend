@@ -8,6 +8,7 @@ from vllm.model_executor.models.qwen3_vl import (
     pos_embed_interpolate_native,
 )
 
+from vllm_ascend.models.common.ops.fused_qknorm_rope import maybe_fused_qknorm_rope, prepare_qknorm_rope_fusion
 from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
 from vllm_ascend.utils import enable_sp
 
@@ -29,7 +30,8 @@ def tensor_parallel_wrap(func):
 
 def forward_with_split_qkv_rmsnorm_mrope(self, positions: torch.Tensor, hidden_states: torch.Tensor):
     qkv, _ = self.qkv_proj(hidden_states)
-    if isinstance(self.rotary_emb, AscendMRotaryEmbedding):
+    use_qk_norm = getattr(self, "qk_norm", True)
+    if use_qk_norm and isinstance(self.rotary_emb, AscendMRotaryEmbedding):
         cos_sin = self.rotary_emb.cos_sin_cache[positions]
         if cos_sin.device != qkv.device:
             cos_sin = cos_sin.to(qkv.device)
@@ -49,19 +51,41 @@ def forward_with_split_qkv_rmsnorm_mrope(self, positions: torch.Tensor, hidden_s
             rope_dim=self.rotary_emb.rotary_dim,
         )
     else:
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
-        q_by_head = self.q_norm(q_by_head)
-        q = q_by_head.view(q.shape)
-        k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
-        k_by_head = self.k_norm(k_by_head)
-        k = k_by_head.view(k.shape)
-        q, k = self.rotary_emb(positions, q, k)
+        fused = None
+        fusion_state = getattr(self, "_qknorm_rope_fusion_state", None)
+        if use_qk_norm and fusion_state is not None:
+            fused = maybe_fused_qknorm_rope(
+                qkv,
+                positions,
+                self.q_norm,
+                self.k_norm,
+                self.rotary_emb,
+                self.q_size,
+                self.kv_size,
+                self.head_dim,
+                fusion_state,
+            )
+        if fused is not None:
+            q, k, v = fused
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            if use_qk_norm:
+                q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
+                q = self.q_norm(q_by_head).view(q.shape)
+                k_by_head = k.view(*k.shape[:-1], k.shape[-1] // self.head_dim, self.head_dim)
+                k = self.k_norm(k_by_head).view(k.shape)
+            q, k = self.rotary_emb(positions, q, k)
     attn_output = self.attn(q, k, v)
     output, _ = self.o_proj(attn_output)
     return output
 
 
+def _prepare_qknorm_rope_after_loading(self) -> None:
+    self._qknorm_rope_fusion_state = prepare_qknorm_rope_fusion(self)
+
+
+Qwen3Attention.process_weights_after_loading = _prepare_qknorm_rope_after_loading
+Qwen3MoeAttention.process_weights_after_loading = _prepare_qknorm_rope_after_loading
 Qwen3Attention.forward = forward_with_split_qkv_rmsnorm_mrope
 Qwen3MoeAttention.forward = forward_with_split_qkv_rmsnorm_mrope
 Qwen3VLForConditionalGeneration._get_deepstack_input_embeds = tensor_parallel_wrap(

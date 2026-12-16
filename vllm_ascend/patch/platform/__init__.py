@@ -17,6 +17,7 @@
 
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
+import vllm_ascend.patch.platform.patch_mega_aot  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
@@ -48,6 +49,9 @@ import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
+
+# See the Responses min_tokens entry in vllm_ascend/patch/__init__.py for the PD handoff details.
+import vllm_ascend.patch.platform.patch_responses_min_tokens  # noqa
 
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

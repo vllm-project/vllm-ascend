@@ -97,6 +97,10 @@ class Backend(ABC):
         """Release backend resources after all store operations have stopped."""
         return None
 
+    def release_for_recovery(self) -> None:
+        """Release backend resources before an in-place worker recovery."""
+        self.close()
+
     def ensure_initialized(self) -> None:
         """Initialize the store if this backend supports lazy initialization."""
         return None
@@ -146,7 +150,7 @@ class Backend(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not support batch_is_readable")
 
-    def batch_get_key_info(self, keys: list[str], *, for_load: bool = False):
+    def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
     def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:

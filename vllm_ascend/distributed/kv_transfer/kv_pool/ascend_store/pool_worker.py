@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import math
 import threading
@@ -9,6 +10,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
 import vllm.envs as envs
+from packaging.version import InvalidVersion, Version
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pcp_group,
@@ -31,6 +33,7 @@ from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
@@ -92,8 +95,24 @@ DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
 
+def _get_hdk_version() -> Version | None:
+    # The torch_npu DRIVER query can return an empty string on older drivers.
+    try:
+        with open("/usr/local/Ascend/driver/version.info", encoding="utf-8", errors="replace") as driver:
+            for line in driver:
+                key, _, value = line.partition("=")
+                if key.strip() == "Version":
+                    return Version(value.strip())
+    except (OSError, InvalidVersion):
+        pass
+    logger.warning("Cannot determine HDK version from driver/version.info. Keeping existing KV pool behavior.")
+    return None
+
+
 class BaseKVPoolWorker(ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
+
+    _paired_cp = False
 
     def __init__(
         self,
@@ -120,6 +139,7 @@ class BaseKVPoolWorker(ABC):
 
         self._init_parallelism_info(model_config, parallel_config)
         self._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
+        self._paired_cp = self._uses_paired_cp()
         self._group_pp_ranks = self._collect_group_pp_ranks()
         self._init_key_head_config(model_config)
         self._init_metadata(model_config, vllm_config, extra_config)
@@ -229,6 +249,7 @@ class BaseKVPoolWorker(ABC):
         speculative_config = getattr(vllm_config, "speculative_config", None)
         use_eagle_fn = getattr(speculative_config, "use_eagle", None)
         self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         self.grouped_block_size = infer_group_block_sizes(
@@ -253,7 +274,6 @@ class BaseKVPoolWorker(ABC):
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
-        self.h2d_stagger_us = int(extra_config.get("h2d_stagger_us", 0))
 
         logger.info(
             "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
@@ -264,10 +284,43 @@ class BaseKVPoolWorker(ABC):
             self.lcm_block_size,
         )
 
+    def _uses_paired_cp(self) -> bool:
+        # In TP1 with PCP=DCP the same workers form BOTH process groups.
+        # No change for layerwise, standalone PCP, Decode or other layouts.
+        enabled = (
+            self.kv_cache_config is not None
+            and self.backend_name == "memcache"
+            and self.kv_role == "kv_producer"
+            and not self.use_layerwise
+            and not self.use_kvpp
+            and self.tp_size == 1
+            and self.pp_size > 1
+            and self.pcp_size == self.dcp_size > 1
+        )
+        if enabled and self.pcp_rank != self.dcp_rank:
+            raise ValueError("Bulk paired CP requires matching PCP/DCP rank order")
+        return enabled
+
     def _collect_group_pp_ranks(self) -> tuple[tuple[int, ...], ...] | None:
         """Collect the PP ranks that own each projected global cache group."""
         if self.kv_cache_config is None or self.pp_size <= 1 or self.use_layerwise:
             return None
+        if self._paired_cp:
+            # A projected group may have no layers on PP0. Use the actual
+            # owner's family and state layout, not PP0's local inference.
+            local = tuple(
+                (i in self.sharded_mamba_group_ids, get_group_cache_family(self.kv_cache_group_families, i))
+                if group.layer_names
+                else None
+                for i, group in enumerate(self.kv_cache_config.kv_cache_groups)
+            )
+            layouts: list[tuple[tuple[bool, str] | None, ...]] = [()] * self.pp_size
+            torch.distributed.all_gather_object(layouts, local, group=get_pp_group().cpu_group)
+            self._paired_layouts = tuple(layouts)
+            ranks = tuple(tuple(pp for pp, row in enumerate(layouts) if row[i] is not None) for i in range(len(local)))
+            if not all(ranks):
+                raise ValueError("Bulk paired CP group without a PP owner")
+            return ranks
         local_groups = tuple(bool(group.layer_names) for group in self.kv_cache_config.kv_cache_groups)
         gathered: list[tuple[bool, ...]] = [()] * self.pp_size
         torch.distributed.all_gather_object(gathered, local_groups, group=get_pp_group().cpu_group)
@@ -360,6 +413,14 @@ class BaseKVPoolWorker(ABC):
             groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
 
+    def _paired_cp_namespace(self, config: VllmConfig) -> str:
+        # All ranks must fingerprint the same global partition, including
+        # stages whose local layer bounds did not change.
+        layers = config.model_config.get_total_num_hidden_layers()
+        partitions = tuple(get_pp_indices(layers, pp, self.pp_size) for pp in range(self.pp_size))
+        layout = (partitions, self.pcp_size, self.dcp_size, config.parallel_config.cp_kv_cache_interleave_size)
+        return "-paired-cp-v2-" + hashlib.sha256(repr(layout).encode()).hexdigest()[:24]
+
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
         if self.kv_role == "kv_consumer" and self.can_put:
@@ -391,6 +452,9 @@ class BaseKVPoolWorker(ABC):
             self.cache_transfer_granularity,
             group_sharding=self._hisparse_pcp_group_sharding(),
         )
+        if self._paired_cp:
+            # Never accept a partial object published by the old replica writer.
+            pool_key_namespace += self._paired_cp_namespace(vllm_config)
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
             # the mamba kv_heads is not same with the full attention, can't share the cache data
@@ -424,22 +488,23 @@ class BaseKVPoolWorker(ABC):
         real_backend = getattr(backend_module, backend_name)
 
         backend_kwargs = {}
-        # lazy_init is requested for compressed models and for sparse-indexer
-        # models that run the packed C8 cache path. The v0.26 trigger was
-        # fabric memory with c8_enable_reshape_optim; on main the packed path
-        # is the dtype-derived native default (sparse + fp8/int8), so the gate
-        # tracks that condition instead of the removed knob. Each backend owns
-        # the hardware/protocol checks that decide whether it can honor the
-        # request (Mooncake honors it under fabric memory, Memcache under
-        # device_sdma).
-        cache_dtype = self.vllm_config.cache_config.cache_dtype
-        packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
-        # Qwen3.8-Flash-Next also needs deferred setup without compress_ratios,
-        # including cache dtypes outside the packed C8 path.
-        architectures = getattr(self.hf_config, "architectures", None) or []
-        backend_kwargs["lazy_init"] = (
-            self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
-        )
+        # Backends still decide whether their transport supports lazy initialization.
+        is_a5 = is_950()
+        hdk_version = None if is_a5 else _get_hdk_version()
+        if is_a5 or (hdk_version is not None and hdk_version >= Version("26.1.0")):
+            backend_kwargs["lazy_init"] = False
+        else:
+            if hdk_version is not None:
+                assert self.kv_role != "kv_consumer", (
+                    "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
+                    "Remove AscendStoreConnector from the decode node or upgrade HDK."
+                )
+            cache_dtype = self.vllm_config.cache_config.cache_dtype
+            packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
+            architectures = getattr(self.hf_config, "architectures", None) or []
+            backend_kwargs["lazy_init"] = (
+                self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
+            )
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
         backend_kwargs["extra_config"] = extra_config
@@ -482,6 +547,7 @@ class BaseKVPoolWorker(ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
@@ -905,6 +971,7 @@ class BaseKVPoolWorker(ABC):
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
         self.m_store.register_buffer(buffers)
+        self._registered_buffers = buffers
         self._start_kv_transfer_threads()
 
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
@@ -1131,6 +1198,14 @@ class BaseKVPoolWorker(ABC):
         return min(self.tp_size, self._get_group_num_kv_heads(kv_cache_group_id))
 
     @property
+    def group_required_reports(self) -> tuple[int, ...] | None:
+        # Partial PP ownership need not divide the total number of stages.
+        if not self._paired_cp:
+            return None
+        assert self._group_pp_ranks is not None
+        return tuple(len(stages) * self.dcp_size for stages in self._group_pp_ranks)
+
+    @property
     def group_tp_replication_factors(self) -> tuple[int, ...]:
         """Per-group count of aggregated workers that do not report one block.
 
@@ -1146,7 +1221,7 @@ class BaseKVPoolWorker(ABC):
 
     def _group_tp_replication_factor(self, group_id: int) -> int:
         pcp_size = max(1, self.pcp_size)
-        if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+        if self._paired_cp or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return 1
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
         if self.dcp_size > 1 or align_state:
@@ -1165,7 +1240,30 @@ class BaseKVPoolWorker(ABC):
             value_end = len(key)
         return f"{key[:value_start]}{value}{key[value_end:]}"
 
+    def _paired_prefixes(self, group_id: int) -> list[str]:
+        """One key per physical PP/DCP owner, retaining every KDA head shard."""
+        prefixes = []
+        assert self._group_pp_ranks is not None
+        for pp in self._group_pp_ranks[group_id]:
+            layout = self._paired_layouts[pp][group_id]
+            if layout is None:
+                raise ValueError("Missing physical PP owner")
+            sharded, family = layout
+            prefix = self.token_database._get_key_prefix(group_id, cache_family=family)
+            prefix = self._replace_key_field(prefix, "pp_rank", pp)
+            for rank in range(self.dcp_size):
+                key = self._replace_key_field(prefix, "dcp", rank)
+                prefixes.append(self._replace_key_field(key, "head_or_tp_rank", rank if sharded else 0))
+        if not prefixes or len(set(prefixes)) != len(prefixes):
+            raise ValueError("Incomplete or duplicate paired CP rank mapping")
+        return prefixes
+
     def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
+        if self._paired_cp:
+            base = self.token_database._get_key_prefix(group_id)
+            if any(not key.startswith(base) for key in keys):
+                raise ValueError("Unexpected bulk key prefix")
+            return [prefix + key[len(base) :] for prefix in self._paired_prefixes(group_id) for key in keys]
         # PCP replicas share keys; expand only the physical KV partitions.
         expanded: list[str] = []
         num_head_or_tp_ranks = self.get_group_tp_size(group_id)
@@ -1186,11 +1284,25 @@ class BaseKVPoolWorker(ABC):
             return [key]
         return self._expand_lookup_keys_by_rank([key], group_id)
 
+    def _lookup_exists(self, keys: list[str]) -> list[int]:
+        # Bound each MMC RPC after PP/DCP expansion. Preserve candidate order.
+        batch_size = 512
+        if not self._paired_cp or len(keys) <= batch_size:
+            return self.m_store.exists(keys)
+        values = []
+        for start in range(0, len(keys), batch_size):
+            batch = keys[start : start + batch_size]
+            result = self.m_store.exists(batch)
+            if result is None or len(result) != len(batch):
+                raise ValueError("Incomplete MMC existence response")
+            values.extend(result)
+        return values
+
     def _iter_present_lookup_candidates(self, keys: list[str], variant_counts: list[int]) -> Iterator[int]:
         """Yield a candidate's index when all of its rank keys exist."""
         if not keys:
             return
-        values = self.m_store.exists(keys)
+        values = self._lookup_exists(keys)
         if values is None or len(values) != len(keys):
             raise ValueError("Incomplete Store existence response")
         offset = 0
@@ -1239,9 +1351,28 @@ class BaseKVPoolWorker(ABC):
         if coordinator.enable_partial_hash_hits:
             # Query hash keys, then let Core's cache managers arbitrate a joint
             # recoverable boundary. IO later restores the containing pages.
-            keys, candidates, variant_counts = [], [], []
+            keys: list[str] = []
+            candidates, variant_counts = [], []
             hashes = block_hashes[: token_len // self.hash_block_size]
             for group in coordinator.cacheable_group_ids:
+                if include_all_ranks and self._paired_cp:
+                    # A negative on one mandatory shard rules out this candidate.
+                    # A positive never suffices: recheck ALL owners including
+                    # the probe rank, then let the unchanged coordinator decide.
+                    prefixes = self._paired_prefixes(group)
+                    probes = [prefixes[0] + block_hash_to_str(value) for value in hashes]
+                    if not probes:
+                        continue
+                    found = self._lookup_exists(probes)
+                    if found is None or len(found) != len(probes):
+                        raise ValueError("Incomplete paired CP probe result")
+                    for value, exists in zip(hashes, found):
+                        if exists == 1:
+                            suffix = block_hash_to_str(value)
+                            keys.extend(prefix + suffix for prefix in prefixes)
+                            candidates.append((group, block_hash_to_bytes(value)))
+                            variant_counts.append(len(prefixes))
+                    continue
                 prefix = self.token_database._get_key_prefix(group)
                 for value in hashes:
                     variants = self._expand_lookup_key_variants(
@@ -1256,7 +1387,16 @@ class BaseKVPoolWorker(ABC):
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
             pool = ExternalCachedBlockPool(self.hash_block_size, present)
-            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
+            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
+            # the process-wide roles and this worker sees the AscendStore child role.
+            hit = coordinator.find_partial_hit_tokens(
+                hashes,
+                token_len,
+                pool,
+                hbm_hit_tokens=hbm_hit_tokens,
+                apply_eagle=self.kv_role != "kv_producer",
+            )
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
@@ -1343,7 +1483,7 @@ class BaseKVPoolWorker(ABC):
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
                 num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
+                res = self._lookup_exists(multi_tp_keys)  # type: ignore[assignment]
                 num_block = len(keys)
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -1525,15 +1665,16 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.tp_rank,
-                self.tp_size,
-                # KVPP owners hold different layers, not PCP replicas.
-                0 if self.use_kvpp else self.pcp_rank,
-                1 if self.use_kvpp else self.pcp_size,
+                # The sender uses these two arguments only for distributing
+                # writes across replicas. Paired DCP workers own distinct bytes.
+                0 if self.use_kvpp or self._paired_cp else self.pcp_rank,
+                1 if self.use_kvpp or self._paired_cp else self.pcp_size,
                 self.dcp_size,
                 self.put_step,
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
@@ -1544,7 +1685,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
-                self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,

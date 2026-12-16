@@ -106,7 +106,7 @@ separate from benchmark summary JSON.
 
 When a PR run is detected (`is_pr_test: true`), the workflow additionally:
 
-1. Uninstalls any existing vllm packages in the container.
+1. Uninstalls any existing vLLM packages in the container.
 2. Checks out the specific vllm version and your PR's vllm-ascend commit from source.
 3. Installs all dependencies from source.
 4. Installs the `aisbench` benchmark suite.
@@ -633,7 +633,7 @@ The workflow will:
 - Check the `parse-trigger` job output in GitHub Actions for the resolved
   `filter` value.
 
-**The workflow ran with the scheduled image, not my PR code.**
+**The workflow ran with the pre-built nightly image, not my PR code.**
 
 - Confirm the run was dispatched by `pr_nightly_command.yml` and that
   `vllm_ascend_ref` points to your PR SHA. The command handler receives

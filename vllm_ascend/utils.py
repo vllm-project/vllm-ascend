@@ -24,6 +24,7 @@ import json
 import math
 import os
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -464,6 +465,11 @@ def is_internal_npu_format(tensor: torch.Tensor) -> bool:
     if tensor.device.type != "npu":
         return False
     return int(torch_npu.get_npu_format(tensor)) not in (0, ACL_FORMAT_FRACTAL_ND)
+
+
+def transpose_expert_weight_last_two_dims(weight: torch.Tensor) -> torch.Tensor:
+    """Swap the last two dims into the NPU runtime layout."""
+    return weight.transpose(-2, -1).contiguous()
 
 
 # NZ conversion policy:
@@ -1252,16 +1258,22 @@ def has_rope(vllm_config: VllmConfig):
     return _HAS_ROPE
 
 
+_SUPER_KERNEL_SCOPE_ACTIVE: ContextVar[bool] = ContextVar("super_kernel_scope_active", default=False)
+
+
 @contextmanager
-def super_kernel_scope(scope: str, enabled: bool):
-    if not enabled:
+def super_kernel_scope(scope: str | None, enabled: bool):
+    # Only emit exclusions inside a named SuperKernel capture scope.
+    if not enabled or (scope is None and not _SUPER_KERNEL_SCOPE_ACTIVE.get()):
         yield
         return
 
     torch.npu.super_kernel_scope_begin(scope)
+    token = _SUPER_KERNEL_SCOPE_ACTIVE.set(scope is not None)
     try:
         yield
     finally:
+        _SUPER_KERNEL_SCOPE_ACTIVE.reset(token)
         torch.npu.super_kernel_scope_end(scope)
 
 
@@ -1463,6 +1475,7 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
     computed once in init, and select_moe_comm_method is just config lookups, so
@@ -1493,6 +1506,11 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     # Only applicable to MoE models on KV consumer ranks.
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
     if not is_kv_consumer:
+        return False
+
+    # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
+    # Keep their graph and communication choices coordinated for every FT policy.
+    if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         return False
 
     from vllm_ascend.ascend_forward_context import select_moe_comm_method, use_cann_megamoe
@@ -1538,6 +1556,22 @@ def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     # a missing cache_config means the mxfp8 KV cache dtype is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+
+def is_qfa_int8_kv_quant(vllm_config: VllmConfig | None) -> bool:
+    """Weight-driven: the ModelSlim config detects QK_INT8_DYNAMIC_V_INT8.
+
+    Combines the ``--kv-cache-dtype int8`` switch (checked from the
+    parameter, not the global config context) with the checkpoint's
+    per-layer quant_type declaration.
+    """
+    if vllm_config is None:
+        return False
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if cache_config is None or cache_config.cache_dtype != "int8":
+        return False
+    quant_config = getattr(vllm_config, "quant_config", None)
+    return bool(getattr(quant_config, "enable_qfa_int8_quant", False))
 
 
 # HIF8 C8 for sparse-attention MLA models (e.g. GLM-5.3-Flash): both the latent
@@ -1931,7 +1965,7 @@ def get_compressed_pos_and_indices(
 
         # Note(qcs): some models use compress_ratio=0 as non-compression tag.
         if compress_ratio > 1:
-            compressed_historical_len = num_computed_tokens // compress_ratio
+            compressed_historical_len: np.ndarray = num_computed_tokens // compress_ratio
             compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
         else:
             compressed_historical_len = num_computed_tokens
@@ -1947,7 +1981,7 @@ def get_compressed_pos_and_indices(
             pos_starts - prefix_offsets, num_new_compressed_pos
         )
 
-        req_indices_compressed = np.repeat(arrange_np, num_new_compressed_pos)
+        req_indices_compressed: np.ndarray = np.repeat(arrange_np, num_new_compressed_pos)
         req_indices_compressed_list.append(req_indices_compressed)
         positions_compressed_list.append(compressed_pos_ids)
         num_scheduled_tokens_compressed_list.append(num_new_compressed_pos)

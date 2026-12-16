@@ -181,6 +181,51 @@ def test_row_shard_rebases_a_request_cut_midway():
     assert torch.equal(tail.pool_tail, torch.tensor([total_len % POOL_SIZE], dtype=torch.int64))
 
 
+def test_row_shard_uploads_npu_metadata_in_one_non_blocking_copy():
+    common = _common_metadata([5000, 1, 6000, 13000], [5000, 4097, 41000, 13002])
+    builder = _builder()
+    fake_npu = SimpleNamespace(type="npu")
+    transfers: list[tuple[str, object]] = []
+    real_to = torch.Tensor.to
+
+    class NpuBlockTable:
+        device = fake_npu
+
+        def __init__(self, tensor):
+            self.tensor = tensor
+
+        def __getitem__(self, index):
+            return NpuBlockTable(self.tensor[index])
+
+        def index_select(self, dim, indices):
+            return self.tensor.index_select(dim, indices)
+
+    def pin_metadata(tensor):
+        transfers.append(("pin", tuple(tensor.shape)))
+        return tensor
+
+    def transfer_metadata(tensor, *args, **kwargs):
+        if args and args[0] is fake_npu:
+            transfers.append(("upload", kwargs))
+            return tensor.clone()
+        return real_to(tensor, *args, **kwargs)
+
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=1):
+        expected = builder._build_indexer_row_shard(common, graph_capture=False)
+        builder.device = fake_npu
+        common.block_table_tensor = NpuBlockTable(common.block_table_tensor)
+        with (
+            patch.object(torch.Tensor, "pin_memory", pin_metadata),
+            patch.object(torch.Tensor, "to", transfer_metadata),
+        ):
+            actual = builder._build_indexer_row_shard(common, graph_capture=False)
+
+    assert expected is not None and actual is not None
+    assert transfers == [("pin", (4, expected.cum_query_lens.numel())), ("upload", {"non_blocking": True})]
+    for field in ("cum_query_lens", "seq_lens", "pool_tail", "block_table"):
+        torch.testing.assert_close(getattr(actual, field), getattr(expected, field))
+
+
 def test_exchange_pads_slices_and_restores_global_row_order():
     """The padded all-gather reassembles per-rank slices in place; trailing
     padding rows of the output buffer are never touched."""

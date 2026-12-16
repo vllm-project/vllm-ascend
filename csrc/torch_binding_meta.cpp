@@ -6,7 +6,12 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
+#include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
+#include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -48,19 +53,19 @@ c10::SymInt ceil_div(const c10::SymInt& value, int64_t divisor)
 }
 
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
-at::Tensor bgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
-                        int64_t slice_offset, int64_t slice_size) {
-    at::Tensor y_out = at::empty_like(y);
-    return y_out;
-}
+// LoRA kernels update the values in the output buffer without changing its
+// metadata. Meta kernels must repeat the exact PrivateUse1 kernel signatures:
+// the dispatcher rejects mismatched C++ signatures across dispatch keys.
+void bgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, double) {}
 
-at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
-                        at::Tensor &y, int64_t slice_offset, int64_t slice_size) {
-    at::Tensor y_out = at::empty_like(y);
-    return y_out;
-}
+void bgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t) {}
 
-std::tuple<at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &> mla_preprocess(
+void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, double) {}
+
+void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
+                      int64_t) {}
+
+void mla_preprocess(
     const at::Tensor &hiddenState,
     const at::Tensor &wdqkv,
     const c10::optional<at::Tensor> &descale0,
@@ -86,17 +91,16 @@ std::tuple<at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &>
     c10::optional<c10::string_view> cache_mode,
     c10::optional<c10::string_view> quant_mode,
     c10::optional<bool> enable_inner_out,
-    at::Tensor &q_out0,
-    at::Tensor &kv_cache_out0,
-    at::Tensor &q_out1,
-    at::Tensor &kv_cache_out1,
-    at::Tensor &inner_out
+    at::Tensor &,
+    at::Tensor &,
+    at::Tensor &,
+    at::Tensor &,
+    at::Tensor &
     )
 {
     TORCH_CHECK(
         cos.has_value() == sin.has_value(),
         "mla_preprocess requires cos and sin to both be tensors or both be None.");
-    return {q_out0, kv_cache_out0, q_out1, kv_cache_out1, inner_out};
 }
 
 #endif
@@ -215,7 +219,7 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
 
     return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
 }
-std::tuple<at::Tensor&, at::Tensor&> dispatch_ffn_combine_meta(
+void dispatch_ffn_combine_meta(
     const at::Tensor& x,
     const at::TensorList& weight1,
     const at::TensorList& weight2,
@@ -227,14 +231,12 @@ std::tuple<at::Tensor&, at::Tensor&> dispatch_ffn_combine_meta(
     const at::Tensor& probs,
     c10::string_view group,
     int64_t max_output_size,
-    at::Tensor& out,
-    at::Tensor& expert_token_nums,
+    at::Tensor&,
+    at::Tensor&,
     const c10::optional<at::Tensor> &x_active_mask,
     double swiglu_limit,
     int64_t world_size
-) {
-    return {out, expert_token_nums};
-}
+) {}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention_meta(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
@@ -1811,9 +1813,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("device_print_tensor", &vllm_ascend::meta::device_print_tensor_meta);
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel meta implementations
-    // Bgmv expand
+    ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
-    // Sgmv expand
+    ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
     // MLA preprocess
     ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
@@ -1828,6 +1830,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
+    ops.impl("causal_conv1d_update_packed_qkv_beta",
+             &vllm_ascend::meta::causal_conv1d_update_packed_qkv_beta_meta);
+    ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",
@@ -1853,6 +1858,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
     ops.impl("qsa_union_inputs", &vllm_ascend::meta::qsa_union_inputs_meta);
+    ops.impl("fast_concat_qkv_beta", &vllm_ascend::fastConcatQkvBetaMeta);
+    ops.impl("fused_transpose_gated_rmsnorm", &vllm_ascend::fusedTransposeGatedRmsnormMeta);
+    ops.impl("fused_transpose_gated_rmsnorm.out", &vllm_ascend::fusedTransposeGatedRmsnormOutMeta);
+    ops.impl("mega_post_sfa_gate", &vllm_ascend::megaPostSfaGateMeta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);

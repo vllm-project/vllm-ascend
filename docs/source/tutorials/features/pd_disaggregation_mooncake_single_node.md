@@ -63,7 +63,7 @@ Execute the following commands in sequence. The results must all be `success` an
 
 Start a Docker container. The command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`.
 
-```bash
+```shell
 # Update the vllm-ascend image
 export IMAGE=m.daocloud.io/quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 export NAME=vllm-ascend
@@ -225,11 +225,25 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
       }'
     ```
 
-If you want to run "2P1D" (two Prefiller and one Decoder), please set ASCEND_RT_VISIBLE_DEVICES and port to different values for each P process.
+If you want to run "2P1D" (two Prefiller and one Decoder), please set `ASCEND_RT_VISIBLE_DEVICES` and port to different values for each P process.
 
 ## 7. Example Proxy for Deployment
 
 Run a proxy server on the same node with the prefiller service instance. You can get the proxy program in the repository's examples: [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+
+!!! warning "Proxy API compatibility"
+
+    The example proxy exposes generation routes for `POST /v1/completions` and
+    `POST /v1/chat/completions` only. It does **not** support the OpenAI Responses
+    API (`POST /v1/responses`) or the Anthropic Messages API (`POST /v1/messages`).
+    These unsupported routes return HTTP 404; the proxy does not forward them
+    to the backend or translate their request and response formats.
+
+    Backend vLLM support for these APIs does not make them available through the
+    proxy. Configure clients to use Completions or Chat Completions; changing
+    only the base URL of a Responses or Messages client is insufficient.
+    The `messages` field in a Chat Completions request is distinct from the
+    unsupported `/v1/messages` endpoint.
 
 ```shell
 python load_balance_proxy_server_example.py \

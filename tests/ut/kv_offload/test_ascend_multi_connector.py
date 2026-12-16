@@ -16,6 +16,37 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa
     AscendMultiConnector,
     MultiConnector,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
+    MooncakePushConnectorScheduler,  # noqa: E402
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("role", "enable_lookup", "with_mooncake", "expected"),
+    [
+        ("kv_consumer", False, True, True),
+        ("kv_consumer", True, True, False),
+        ("kv_consumer", False, False, False),
+        ("kv_producer", False, True, False),
+    ],
+)
+def test_divergent_local_hits_require_a_capable_lookup_provider(role, enable_lookup, with_mooncake, expected):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+
+    store = AscendStoreConnector.__new__(AscendStoreConnector)
+    store.kv_role = role
+    store.connector_scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    store.connector_scheduler.enable_lookup = enable_lookup
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._kv_transfer_config = KVTransferConfig(kv_connector="MultiConnector", kv_role=role)
+    multi._connectors = [store]
+    if with_mooncake:
+        multi._connectors.append(MooncakePushConnector.__new__(MooncakePushConnector))
+
+    assert multi.supports_divergent_local_hybrid_hits is expected
 
 
 def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
@@ -34,6 +65,31 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
         speculative_config=None,
     )
+
+
+@pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_memfabric_hisparse_pd_async_restore(layerwise, role):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config = _hisparse_store_multi_config()
+    child = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": layerwise},
+    }
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][1] = child
+    cls = MooncakeConnectorV2._get_connector_cls(KVTransferConfig(**child), use_hisparse=True)
+    source = HiSparseConnector.__new__(HiSparseConnector)
+    source.connector_worker = SimpleNamespace(async_restore=False) if role == KVConnectorRole.WORKER else None
+    children = [source, cls.__new__(cls)]
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        AscendMultiConnector(config, role, None)
+    if role == KVConnectorRole.WORKER:
+        assert source.connector_worker is not None and source.connector_worker.async_restore
+    else:
+        assert source._restoring == set()
 
 
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
@@ -476,6 +532,20 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
         blocks,
         0,
     )
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_multi_connector_disables_push_delay_free(role):
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.kv_transfer_config.kv_connector_extra_config["connectors"].append({"kv_connector": "MooncakePushConnector"})
+    scheduler = MooncakePushConnectorScheduler.__new__(MooncakePushConnectorScheduler)
+    worker = MooncakePushConnectorWorker.__new__(MooncakePushConnectorWorker)
+    push = SimpleNamespace(connector_scheduler=scheduler, connector_worker=worker)
+    children = [SimpleNamespace(), push]
+    assert scheduler.delay_free and worker.delay_free
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        AscendMultiConnector(config, role, None)
+    assert not (scheduler if role == KVConnectorRole.SCHEDULER else worker).delay_free
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])

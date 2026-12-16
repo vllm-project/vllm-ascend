@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -45,6 +45,8 @@ from vllm_ascend.xlite.utils import (
     WeightGetterConfig,
     XModel,
     XModelConfig,
+    _TensorRepr,
+    as_cache_tuple,
     get_dotted_attr,
     get_layer_weights,
     is_dummy_tensor,
@@ -58,6 +60,11 @@ if TYPE_CHECKING:
     XliteModelRunner: TypeAlias = XliteModelRunnerV2
 
 XliteForwardResult: TypeAlias = torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
+XliteLayerCaches: TypeAlias = Mapping[int, Mapping[str, Any]]
+"""Per-layer runner cache views, keyed by layer index then cache name (see
+:meth:`XliteModelRunnerV2._xlite_kv_caches` for how the runner builds it)."""
+_INDEXER_CACHE_TAG = ".indexer."
+"""Family tag of DSA indexer cache names; the model registers them as ``self_attn.indexer.k_cache``."""
 
 _architecture_strategy_map: dict[str, type[XliteModelBase]] = {}
 """Mapping from model architecture names in `config.json` to their corresponding xlite adapter classes."""
@@ -146,11 +153,15 @@ class XliteModelBase(ABC):
         self.npu_runnable = None  # type: ignore[assignment]
 
     @abstractmethod
-    def extract_kv_cache(self, kv_caches: list[torch.Tensor], /) -> list[tuple[torch.Tensor, ...]]:
-        """Extract xlite-compatible KV cache from the vLLM-ascend KV cache.
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
+        """Extract xlite-compatible KV cache from the runner's per-layer cache groups.
+
+        The runner hands every adapter the same ``layer -> name -> view`` groups with draft,
+        hidden-state, and shared-alias entries already dropped, so each layer binds exactly its
+        own views - never by list position.
 
         Args:
-            kv_caches (list[torch.Tensor]): The KV cache from the upstream vLLM/vLLM-ascend.
+            kv_caches: Per-layer cache views keyed by layer index, then cache name.
 
         Returns:
             list[tuple[torch.Tensor, ...]]: The KV cache in the format expected by xlite model implementations.
@@ -507,11 +518,17 @@ class StandardXliteModel(XliteModelBase):
         # TODO: remove the type conversion once `xlite` accepts and defaults the cache in FP32 format
         return super()._precompute_rope_cache().to(dtype=self.dtype, device=self.device)
 
-    def extract_kv_cache(self, kv_caches: list[torch.Tensor], /) -> list[tuple[torch.Tensor, ...]]:
-        kv_caches = kv_caches[: 2 * self.xlite_config.n_layers]
-        if wrong_dims := set(cache.shape[-1] for cache in kv_caches) - set([self.xlite_config.head_dim]):
-            raise ValueError(f"xlite: kv_cache dimension mismatch (wrong dims: {', '.join(map(str, wrong_dims))})")
-        return [(k_cache, v_cache) for k_cache, v_cache in zip(kv_caches[0::2], kv_caches[1::2])]
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
+        result: list[tuple[torch.Tensor, ...]] = []
+        for layer in range(self.xlite_config.n_layers):
+            entries = kv_caches.get(layer, {})
+            if len(entries) != 1:
+                raise ValueError(
+                    f"xlite: layer {layer} has {len(entries)} cache entries ({', '.join(entries)}), "
+                    "expected one attention entry"
+                )
+            result.append(as_cache_tuple(next(iter(entries.values()))))
+        return result
 
     def _resolve_aux_layer_ids(self) -> list[int]:
         """EAGLE3 aux capture layers from the spec config (or the loaded model's default)."""
@@ -636,17 +653,10 @@ class DeepseekV3XliteModel(Glm4MoeXliteModel):
         sep = cossin_cache.shape[-1] // 2
         return torch.complex(cossin_cache[:, :sep], cossin_cache[:, sep:]).to(dtype=torch.complex64, device=self.device)
 
-    def extract_kv_cache(self, kv_caches: list[torch.Tensor], /) -> list[tuple[torch.Tensor, ...]]:
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
         if self.xlite_config.kv_lora_rank == self.xlite_config.rope_head_dim:
             raise RuntimeError("xlite does not support `kv_lora_rank == rope_head_dim` for MLA attention.")
-        n_layers = self.xlite_config.n_layers
-        kv_nope_caches = list(filter(lambda x: x.shape[-1] == self.xlite_config.kv_lora_rank, kv_caches))[:n_layers]
-        k_rope_caches = list(filter(lambda x: x.shape[-1] == self.xlite_config.rope_head_dim, kv_caches))[:n_layers]
-        if (n_nope := len(kv_nope_caches)) != n_layers:
-            raise ValueError(f"xlite: failed to extract MLA KV nope caches ({n_nope} vs. {n_layers})")
-        if (n_rope := len(k_rope_caches)) != n_layers:
-            raise ValueError(f"xlite: failed to extract MLA K rope caches ({n_rope} vs. {n_layers})")
-        return [(k_nope, k_rope) for k_nope, k_rope in zip(kv_nope_caches, k_rope_caches)]
+        return super().extract_kv_cache(kv_caches)
 
 
 class DeepseekV32XliteModel(DeepseekV3XliteModel):
@@ -678,27 +688,28 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_model.index_k_norm = get_layer_weights(layers, f"{prefix}.k_norm.weight", mask=mask)
         xlite_model.index_k_norm_bias = get_layer_weights(layers, f"{prefix}.k_norm.bias", mask=mask)
 
-    def extract_kv_cache(self, kv_caches: list[torch.Tensor], /) -> list[tuple[torch.Tensor, ...]]:
-        # For DSA, `kv_caches` is passed as [<index_k_cache (optional)>, kv_nope_cache, k_pe_cache, ..., <mtp_layer>].
-        # Under MRV2, all `index_k_cache` are passed first; under V1, they are interleaved with the kv caches.
-        # For xlite, the `kv_caches` is expected as [(kv_nope_cache, k_pe_cache, index_k_cache), ...] for each layer.
+    def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
+        # Full-indexer layers own an attention entry plus their indexer entry; the runner drops
+        # the shared-indexer aliases, so masked layers carry no indexer entry at all.
         # TODO: consider the compatibility with `enable_sparse_sfa_c8` and `enable_sparse_li_c8`
         xcfg = self.xlite_config
-        if xcfg.index_head_dim == xcfg.kv_lora_rank or xcfg.index_head_dim == xcfg.rope_head_dim:
+        if xcfg.index_head_dim in (xcfg.kv_lora_rank, xcfg.rope_head_dim):
             raise RuntimeError("xlite does not support `index_head_dim == kv_lora_rank or rope_head_dim` for DSA.")
         index_mask: list[bool] = (getattr(xcfg, "index_full_mask", None) or [True] * xcfg.n_layers)[: xcfg.n_layers]
-
-        mla_kv_caches: list[torch.Tensor] = list(filter(lambda x: x.shape[-1] != xcfg.index_head_dim, kv_caches))
-        mla_caches: list[tuple[torch.Tensor, ...]] = super().extract_kv_cache(mla_kv_caches)
-        index_caches: list[torch.Tensor] = list(filter(lambda x: x.shape[-1] == xcfg.index_head_dim, kv_caches))
-        if (n_index_layers := sum(index_mask)) != len(index_caches := index_caches[:n_index_layers]):
-            raise ValueError(f"xlite: index_k_cache count mismatch ({len(index_caches)} vs. {n_index_layers})")
-        if wrong_dims := set(cache.shape[-1] for cache in index_caches) - set([xcfg.index_head_dim]):
-            raise ValueError(f"xlite: index_k_cache dimension mismatch (wrong dims: {', '.join(map(str, wrong_dims))})")
-        for i, mask in enumerate(index_mask):
-            if not mask:
-                index_caches.insert(i, _DUMMY_TENSOR)
-        return [(mla_cache[0], mla_cache[1], i_cache) for mla_cache, i_cache in zip(mla_caches, index_caches)]
+        result: list[tuple[torch.Tensor, ...]] = []
+        for layer in range(xcfg.n_layers):
+            entries = kv_caches.get(layer, {})
+            attn = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG not in name), None)
+            if attn is None:
+                raise ValueError(f"xlite: no attention cache registered for layer {layer}")
+            index = _DUMMY_TENSOR
+            if index_mask[layer]:
+                indexer = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG in name), None)
+                if indexer is None:
+                    raise ValueError(f"xlite: no index_k_cache registered for full-indexer layer {layer}")
+                index = as_cache_tuple(indexer)[0]
+            result.append((*as_cache_tuple(attn), index))
+        return result
 
 
 class MiniMaxM2XliteModel(StandardXliteModel):
@@ -835,13 +846,16 @@ class XliteWrapper:
         except Exception as e:  # runnable may raise various exceptions
             raise AttributeError(f"{self.__class__.__name__} object has no attribute {key}") from e
 
-    def register_kv_caches(self, kv_caches: list[torch.Tensor]) -> None:
+    def register_kv_caches(self, kv_caches: XliteLayerCaches) -> None:
         """Register KV cache references used by xlite runtime.
 
         Args:
-            kv_caches (list[torch.Tensor]): Runtime KV cache handles or tensors.
+            kv_caches: Per-layer cache views keyed by layer index, then cache name.
         """
+        if not isinstance(kv_caches, Mapping):
+            raise TypeError("xlite: adapters register caches from the runner's per-layer name-keyed views")
         self.kv_caches = self.adapter_xlite_model.extract_kv_cache(kv_caches)
+        logger.info_once("xlite: registered kv caches: %s", _TensorRepr(self.kv_caches, max_it=None))
 
     @contextmanager
     def dummy_batch(self) -> Generator[None, None, None]:

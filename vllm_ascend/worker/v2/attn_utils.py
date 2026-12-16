@@ -67,10 +67,15 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
+from vllm_ascend.attention.attention_int8_gqa import (
+    qfa_int8_cache_spec,
+    qfa_int8_paged_cache_views,
+)
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -114,6 +119,7 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
+    is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
 )
 from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
@@ -234,6 +240,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
         if type(spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
             spec = mxfp_cache_spec(spec)
+        elif type(spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+            spec = qfa_int8_cache_spec(spec)
         kv_cache_spec[layer_name] = spec
         if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
             attention_layer_names.append(layer_name)
@@ -377,6 +385,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -471,6 +480,12 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    if mamba_prefill_checkpoints:
+        for group_id in mamba_prefill_checkpoints:
+            if not 0 <= group_id < len(kv_cache_groups) or not attn_groups[group_id]:
+                raise RuntimeError(f"Mamba checkpoint group {group_id} has no attention metadata consumer")
+        if for_cudagraph_capture:
+            raise RuntimeError("Mamba checkpoint targets require an execution batch")
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -486,6 +501,7 @@ def build_attn_metadata(
             if model_specific_attn_metadata is not None
             else {}
         )
+        group_checkpoints = mamba_prefill_checkpoints.get(i) if mamba_prefill_checkpoints is not None else None
         v41_prefill_override = "is_prefilling" in common_attn_metadata_extra_kwargs
         common_is_prefilling = common_attn_metadata_extra_kwargs.pop(
             "is_prefilling",
@@ -498,6 +514,7 @@ def build_attn_metadata(
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=seq_lens[:num_reqs],
             num_reqs=num_reqs,
+            num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
             block_table_tensor=block_table,
@@ -507,6 +524,7 @@ def build_attn_metadata(
             graph_pad_size=graph_pad_size,
             num_input_tokens=num_input_tokens,
             is_prefilling=common_is_prefilling,
+            mamba_prefill_checkpoints=group_checkpoints,
             max_seq_len=max_seq_len,
             causal=group_causal,
             req_ids_tensor=req_ids_tensor,
@@ -616,6 +634,10 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                    if group_checkpoints is not None and not isinstance(
+                        attn_metadata_builder, AscendGDNAttentionMetadataBuilder
+                    ):
+                        raise RuntimeError(f"Metadata builder cannot consume Mamba checkpoint targets for group {i}")
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,
@@ -1293,6 +1315,10 @@ def _allocate_kv_cache(
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
+                if is_qfa_int8_kv_quant(vllm_config):
+                    # One packet allocation: K + FP32 K_descale + V.
+                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    continue
                 if attn_layers is None:
                     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
                 layer = attn_layers.get(layer_name)
@@ -1648,6 +1674,22 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
+                continue
+
+            if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+                raw_cache = kv_cache_raw_tensors[layer_name]
+                if not isinstance(raw_cache, torch.Tensor):
+                    raise ValueError("QFA INT8 requires one combined raw allocation per layer.")
+                ratio = kv_cache_spec.block_size // kernel_block_size
+                page_pitch = raw_cache.numel() // (kv_cache_config.num_blocks * ratio)
+                kv_caches[layer_name] = qfa_int8_paged_cache_views(
+                    raw_cache,
+                    kv_cache_config.num_blocks * ratio,
+                    kv_cache_spec.num_kv_heads,
+                    kv_cache_spec.head_size,
+                    kernel_block_size,
+                    page_stride_bytes=page_pitch,
+                )
                 continue
 
             if qwen4_cache_layout is not None:

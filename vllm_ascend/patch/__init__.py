@@ -106,6 +106,13 @@
 #    Future Plan:
 #       Remove this patch when vLLM merge the PR.
 #
+#   Scheduler._get_local_prefix_cache_hit checks exact token hits across
+#   independent full-attention groups before a hybrid connector lookup.
+#   A partial tail and a complete block may occupy the same number of pages.
+#   Related upstream discussion: https://github.com/vllm-project/vllm/pull/69349
+#   Remove this override once all supported connector lookups validate
+#   coverage across full-attention groups before reporting a local prefix.
+#
 # ** 2. File: platform/patch_distributed.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `torch.distributed.all_reduce`, `torch.distributed.broadcast`
@@ -297,7 +304,7 @@
 #       together with entry 2 once upstream exposes the PD role.
 #   2. `get_kv_cache_config_from_groups` (in `vllm.v1.core.kv_cache_planning`
 #      on both supported versions, vLLM #61183),
-#      `HybridKVCacheCoordinator.find_longest_cache_hit` and
+#      `get_kv_cache_coordinator`, `HybridKVCacheCoordinator.find_longest_cache_hit` and
 #      `...find_longest_cache_hit_per_group`
 #    Why:
 #       On a pure PD prefill producer (`kv_transfer_config.is_kv_producer`
@@ -312,11 +319,14 @@
 #       attribute survives the scheduler-side deepcopy and is dropped by
 #       worker pickle IPC), read the PD role back in the coordinator, and
 #       skip the EAGLE drop in both lookup entry points on a pure producer.
+#       For a single full-attention group, the factory passes the producer
+#       exemption to Core's unitary coordinator via the use_eagle argument.
+#       Standalone unitary engines keep Core's draft replay policy.
 #       The EAGLE-group fallback marks FullAttention groups only.
 #       Checkpoint writes apply the role-gated drop to all Mamba managers,
 #       including unmarked target groups, matching the scheduler boundary.
 #    Related PR (if no, explain why):
-#       No upstream PR; producer-side drop exemption for hybrid PD.
+#       No upstream PR for the Ascend producer-side drop exemption.
 #    Future Plan:
 #       Remove once upstream exposes the PD role to the coordinator or
 #       removes the EAGLE last-block drop for verified prompt blocks.
@@ -408,6 +418,26 @@
 #          hybrid prefix cache lookup for DCP.
 #       2. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
+# ** File: platform/patch_mega_aot.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.envs.environment_variables["VLLM_USE_MEGA_AOT_ARTIFACT"]`
+#    Why:
+#       vLLM enables Mega AOT artifacts by default on newer PyTorch releases,
+#       but AscendCompiler does not return serializable Inductor artifacts.
+#       Cached models can therefore reload with missing subgraph callables.
+#    How:
+#       Disable the existing Mega AOT getter for the lifetime of each Ascend
+#       process, before cache hashing and compilation. Keep ordinary FX-based
+#       AOT caching and graph execution enabled. This is a startup-only,
+#       idempotent registry override, with no per-request state or toggling.
+#    Related PR (if no, explain why):
+#       No upstream fix is linked; this provides the Ascend compatibility guard
+#       while compiler-aware fallback needs an upstream design.
+#    Future Plan:
+#       Add compiler capability checks and complete-artifact validation to
+#       upstream vLLM, then remove this override once supported versions use
+#       the FX-based fallback for compilers without Mega AOT serialization.
+#
 # ** 17. File: platform/patch_pp_mtp.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.model.ModelConfig.verify_with_parallel_config`
@@ -428,6 +458,25 @@
 #       Remove this patch once upstream vLLM's `ModelConfig.verify_with_parallel_config`
 #       supports local drafter models with PP > 1, or moves the PP validation to a
 #       separate hook that can be overridden per-model-type.
+#
+# ** 17a. File: platform/patch_responses_min_tokens.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.entrypoints.openai.responses.protocol.ResponsesRequest.to_sampling_params`
+#    Why:
+#       Motor marks the prefill request with kv_transfer_params so that the
+#       prefill node can provide its KV cache to the decode node. It requests
+#       one non-EOS token by setting min_tokens=1 and max_output_tokens=1.
+#       vLLM 0.34 forwards the KV parameters but drops min_tokens. If the first
+#       token is EOS, the Mooncake pull connector returns no KV handoff metadata
+#       because it requires the prefill request to finish at the length limit.
+#    How:
+#       If ResponsesRequest lacks min_tokens, register it as an integer with
+#       default 0. Forward a nonzero value to SamplingParams and run vLLM's
+#       bounds checks against the effective output budget.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/71191
+#    Future Plan:
+#       Remove when all vLLM versions supported by this branch include #71191.
 #
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -941,12 +990,14 @@
 #   3. `vllm.model_executor.models.qwen3.Qwen3Attention.forward` and
 #      `vllm.model_executor.models.qwen3_moe.Qwen3MoeAttention.forward`
 #    Why:
-#       support triton_split_qkv_rmsnorm_mrope fused kernel for Qwen3Attention and Qwen3MoeAttention.
+#       Select fused Q/K normalization and RoPE without model-level compilation,
+#       while retaining the existing MRoPE fused kernel.
 #    How：
-#       override forward method with the triton_split_qkv_rmsnorm_mrope fused kernel,
-#       when using mrope.
+#       Override forward to use the MRoPE kernel when applicable and call the
+#       shared Q/K Norm + RoPE helper for standard rotary embedding.
 #    Future Plan:
-#       Remove this patch when vllm-ascend supports pattern matching for this fused kernel.
+#       Remove this patch when upstream vLLM provides a model-level fusion hook
+#       usable by Ascend for both MRoPE and standard RoPE.
 #
 # ** 19. File: worker/patch_routed_experts_capture.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1532,3 +1583,16 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+
+# platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
+# implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
+# prefix cache before the distributed recovery vote, releasing cancelled-step
+# deferred KV blocks after worker recovery and before prefix reset. It also
+# re-publishes connector handshake metadata after retry so peers can
+# discover rebuilt transport endpoints. The planned PTA recovery support should
+# preserve connector usability across device recovery, removing the need for
+# endpoint refresh and interrupted-transfer cleanup here. This is not available
+# yet. The remaining generic recovery-result/prefix-reset flow can then be
+# upstreamed to vLLM and this patch removed.
+# Worker retry returns a structured result, consumed before the completion vote.
+# Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323

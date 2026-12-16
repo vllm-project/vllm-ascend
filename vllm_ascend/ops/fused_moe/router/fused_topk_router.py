@@ -225,6 +225,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         indices_type: torch.dtype | None,
         *,
         input_ids: torch.Tensor | None = None,
+        input_ids_are_local: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         fused_supported = self.is_fused_supported(hidden_states)
         # TODO: Revisit this one-time cache if hidden_states.shape[-1] changes
@@ -247,7 +248,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if self.tid2eid is not None or self.bias_vl is not None:
                 if input_ids is None:
                     raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
-                input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
+                if not input_ids_are_local:
+                    input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
             else:
                 input_ids = None

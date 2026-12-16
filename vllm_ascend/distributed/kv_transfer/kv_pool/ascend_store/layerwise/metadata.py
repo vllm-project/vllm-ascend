@@ -12,6 +12,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
 )
 
+# Read lease TTL (ms) for the layerwise load path. batch_add_lease acquires a
+# read lease before batch_copy(G2L); the lease must cover the asynchronous
+# multi-layer load time.
+LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
+MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
+
 
 @dataclass(order=True)
 class LayerPoolKey(PoolKey):
@@ -175,3 +181,4 @@ class LayerLoadTask:
     layer_id: int
     load_gate: AttentionLoadGate | None = None
     compute_boundary: torch.npu.Event | None = None
+    uses_scheduler_lease: bool = False

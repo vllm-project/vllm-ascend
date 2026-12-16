@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
+import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
@@ -53,6 +54,7 @@ from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_worl
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -71,6 +73,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 from vllm.v1.worker.startup_plan import (
@@ -113,18 +116,21 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import g
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.platform import allows_dcp_kv_interleave_auto_resolution
+from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
+from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    is_950,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
 )
+from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -183,6 +189,40 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             gpu_worker.HAS_TRITON = has_triton
 
 
+def _min_free_bytes_across_ranks(free_bytes: int) -> int:
+    """Return the smallest warmup memory budget among the ranks running the batch.
+
+    The V2 warmup builds synthetic batches and runs them through the model on every
+    rank. Shapes must match across TP/PP/DP ranks because the forwards contain
+    collectives, so the batch may only be scaled by a budget that all ranks agree
+    on. A rank-local reading makes ``max_num_tokens`` rank-dependent (observed on
+    A2: 147 vs 151 tokens -> 29 vs 30 warmup requests), which deadlocks the
+    collectives inside the warmup and leaves the device idle until the sync
+    watchdog fires (507034).
+
+    The reduction must stay on the existing gloo CPU group: issuing the first
+    collective on the default/NPU HCCL group at this point lazily allocates a
+    multi-GiB HCCL buffer while the device is already nearly full, which OOMs
+    engine startup.
+    """
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return free_bytes
+    world = get_world_group()
+    if world.world_size <= 1:
+        return free_bytes
+    budget = torch.tensor([free_bytes], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group)
+    return int(budget.item())
+
+
+def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) -> int:
+    """Scale the warmup token budget down when free memory is below ``headroom``."""
+    if free_bytes >= headroom:
+        return max_num_tokens
+    scale = max(free_bytes, 0) / float(headroom)
+    return max(1, int(max_num_tokens * scale))
+
+
 class NPUWorker(GPUWorker):
     def __init__(
         self,
@@ -223,8 +263,10 @@ class NPUWorker(GPUWorker):
         configure_ascend_file_logging(ascend_config.ascend_log_path)
         check_ascend_device_type()
 
-        if getattr(vllm_config.parallel_config, "enable_fault_tolerance", False):
-            raise NotImplementedError("Ascend does not support the GPU fault-tolerance sentinel.")
+        # Keep FT off around super(): GPUWorker builds a GPU sentinel that rejects
+        # Ascend.
+        ft_enabled = vllm_config.parallel_config.enable_fault_tolerance
+        vllm_config.parallel_config.enable_fault_tolerance = False
 
         # 310P runs Model Runner V2 without Triton. Replace this context manager
         # with a _validate_triton() override once all supported vLLM versions
@@ -238,6 +280,7 @@ class NPUWorker(GPUWorker):
                 distributed_init_method=distributed_init_method,
                 is_driver_worker=is_driver_worker,
             )
+        vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -255,6 +298,8 @@ class NPUWorker(GPUWorker):
 
         if "UnquantizedLinearMethod" in WEIGHT_LOADER_V2_SUPPORTED:
             WEIGHT_LOADER_V2_SUPPORTED.remove("UnquantizedLinearMethod")
+
+        self.worker_sentinel: WorkerSentinel | None = None
 
         self._static_kernel_runtime_initialized = False
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
@@ -285,9 +330,6 @@ class NPUWorker(GPUWorker):
 
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
         raise NotImplementedError("GPUWorker._scoped_allocator_max_split is not validated on Ascend.")
-
-    def handle_ft_command(self, ft_request):
-        raise NotImplementedError("GPUWorker.handle_ft_command is not validated on Ascend.")
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         raise NotImplementedError("GPUWorker._compile_or_warm_up_model is not validated on Ascend.")
@@ -543,6 +585,8 @@ class NPUWorker(GPUWorker):
         # shift self.local_rank by dp_local_rank * tp_pp_world_size so
         # that each DP group binds to a distinct set of NPUs.
         parallel_config = self.parallel_config
+        if self.parallel_config.enable_fault_tolerance:
+            NPUPlatform.apply_fault_tolerance_comm_settings(parallel_config)
         if (
             parallel_config.distributed_executor_backend not in ("ray", "external_launcher")
             and parallel_config.data_parallel_backend != "ray"
@@ -587,6 +631,23 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+
+        # TODO: remove once the Step-3.7-Flash performance regression caused by
+        # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
+        # A5 (12% on 950PR, 20% on 950DT) because that recipe keeps the
+        # non-expert linears in fp32; A2/A3 keep their default dispatch.
+        # Never override an explicit user configuration: apply only when
+        # neither cube_math_type nor allow_hf32 has been set.
+        if is_950() and torch.npu.matmul.cube_math_type is None and not torch.npu.matmul.allow_hf32:
+            # KEEP_DTYPE selects the cube implementation for fp32/ND matmul
+            # while keeping fp32 inputs (no hf32 downcast).
+            torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
+            logger.info_once("A5: forcing fp32/ND matmul to the cube path (KEEP_DTYPE).")
+
+        if self.parallel_config.enable_fault_tolerance:
+            npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
+            torch.npu.current_stream()
+            torch.npu.set_op_timeout_ms(npu_op_timeout_seconds * 1000)
 
         if enable_custom_op():
             register_device_print()
@@ -637,6 +698,8 @@ class NPUWorker(GPUWorker):
 
         # Initialize the distributed environment.
         self._init_worker_distributed_environment()
+        if self.parallel_config.enable_fault_tolerance:
+            self.worker_sentinel = WorkerSentinel(worker=self, device=device)
         # Set random seed.
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
@@ -959,6 +1022,7 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
+    @fault_barrier_wrapper
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -1016,8 +1080,13 @@ class NPUWorker(GPUWorker):
         return None
 
     @torch.inference_mode()
+    @fault_barrier_wrapper
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
         output = self.model_runner.sample_tokens(grammar_output)
+        # Only the async (MRV2) path returns an AsyncOutput; re-class it so
+        # get_output is guarded by the fault barrier.
+        if self.parallel_config.enable_fault_tolerance and isinstance(output, AsyncOutput):
+            output.__class__ = AscendAsyncOutput
         return output
 
     def load_model(self) -> None:
@@ -1055,6 +1124,9 @@ class NPUWorker(GPUWorker):
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
+
+        if self.worker_sentinel is not None:
+            self.worker_sentinel.init_num_local_experts()
 
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (
@@ -1095,6 +1167,111 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
         kernel_warmup(self)
+
+        # MRv2 sampling/spec-decode Triton kernels (e.g. _categorical_sample_kernel)
+        # are not AscendTritonJitKernel instances, so kernel_warmup prunes them and
+        # they compile lazily on the first real request (measured: startup 0 ->
+        # +8 compiles after one request). On 128K that pushes TTFT from 8.4s to
+        # 17.9s and drops throughput from ~99 to ~86 tokens/s.
+        # Reuse upstream dummy prefill/decode to trigger those compiles at startup.
+        # Must run before capture_model(): warmup can grow the workspace.
+        kernel_config = getattr(self.vllm_config, "kernel_config", None)
+        if getattr(kernel_config, "enable_jit_warmup", True):
+            from vllm.triton_utils import HAS_TRITON
+
+            # Guard with HAS_TRITON: on platforms without Triton (such as
+            # Ascend 310P) importing or running warmup_kernels crashes at
+            # runtime, so the warmup must stay behind the capability gate.
+            # An encoder-only worker builds the upstream MMEncoderModelRunner,
+            # which has no supports_v2_triton_warmup(); default to not warming.
+            supports_v2_triton_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
+            if HAS_TRITON and supports_v2_triton_warmup is not None and supports_v2_triton_warmup():
+                from contextlib import nullcontext
+
+                from vllm.v1.worker.gpu.warmup import warmup_kernels
+
+                logger.info("Warming up V2 prefill/decode Triton kernels.")
+                # The dummy forwards below allocate real activation buffers, so
+                # they transiently raise the memory watermark. The activation
+                # peak used for the --kv-cache-memory suggestion is unaffected:
+                # it was frozen during memory profiling (see
+                # _determine_available_memory, which snapshots torch_peak_increase
+                # before this method runs). A tight budget can nevertheless be
+                # pushed over the edge by these buffers, which is another reason
+                # to keep the warmup behind enable_jit_warmup.
+                # Mirror upstream: hold the EPLB record gate closed around the
+                # dummy forward. Guarded because a runner that never initialises
+                # eplb (or a non-NPUModelRunner mock) must not raise
+                # AttributeError here, before the warmup itself even starts.
+                eplb = getattr(self.model_runner, "eplb", None)
+                # The dummy forwards allocate real activation buffers on top of
+                # the already profiled weights and KV cache. On a tight device
+                # (measured: A2 single card running MTP spec decode, 57.8 of
+                # 61.0 GiB already allocated, a 5.98 GiB transient) that pushes
+                # the allocator over the edge and the engine fails to start.
+                # Scale the warmup batch to the memory actually free rather than
+                # skipping it: every kernel still compiles, so the warmup keeps
+                # covering the decode/spec-decode paths; only the largest batch
+                # shape is not exercised under pressure.
+                # The dummy forwards need their own transient on top of whatever is
+                # still free, so the headroom must exceed that transient rather than
+                # equal it: a free-memory reading just below the requirement has to
+                # scale the batch down too.
+                warmup_headroom = 16 << 30  # bytes; transient plus a margin
+                # Use one budget for all ranks: the synthetic forwards below run
+                # collectives, so a rank that scales differently would hang them.
+                free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
+                original_max_num_tokens = self.model_runner.max_num_tokens
+                scaled_max_num_tokens = _warmup_token_budget(free_bytes, warmup_headroom, original_max_num_tokens)
+                if scaled_max_num_tokens != original_max_num_tokens:
+                    self.model_runner.max_num_tokens = scaled_max_num_tokens
+                    logger.info(
+                        "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
+                        free_bytes / (1 << 30),
+                        self.model_runner.max_num_tokens,
+                        original_max_num_tokens,
+                    )
+                try:
+                    torch.npu.empty_cache()
+                    with eplb.suppress() if eplb is not None else nullcontext():
+                        warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+                except torch.OutOfMemoryError:
+                    # A warmup is an optimization, never a reason to fail engine
+                    # startup: fall back to compiling those kernels on first use.
+                    logger.warning(
+                        "V2 warmup ran out of NPU memory; skipped it. The kernels will compile on first use."
+                    )
+                finally:
+                    self.model_runner.max_num_tokens = original_max_num_tokens
+                    torch.npu.empty_cache()
+                    # The synthetic warmup requests share the runner's request-state
+                    # pool with real ones. Their release goes through the upstream
+                    # scheduler path and can leave slots behind (observed on a2
+                    # dflash: the first real step asserted "No free indices").
+                    # Dropping whatever is still registered keeps the pool usable;
+                    # remove_request is a no-op for ids that are already gone.
+                    req_states = getattr(self.model_runner, "req_states", None)
+                    # Covers _warmup*, _context_warmup* and _v2_mixed_warmup*,
+                    # the prefixes the upstream warmup helpers build.
+                    warmup_req_id_prefixes = (
+                        "_warmup",
+                        "_context_warmup",
+                        "_v2_mixed_warmup",
+                    )
+                    if req_states is not None:
+                        registered = getattr(req_states, "req_id_to_index", None)
+                        if isinstance(registered, dict):
+                            for req_id in [
+                                req_id for req_id in registered if req_id.startswith(warmup_req_id_prefixes)
+                            ]:
+                                try:
+                                    req_states.remove_request(req_id)
+                                except Exception:
+                                    logger.warning(
+                                        "Failed to release V2 warmup request slot %s.",
+                                        req_id,
+                                        exc_info=True,
+                                    )
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1167,6 +1344,8 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
+        # Skip startup objects in cyclic collections during inference, as GPUWorker does.
+        freeze_gc_heap()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
@@ -1395,12 +1574,19 @@ class NPUWorker(GPUWorker):
     # Lockstep wave sync for idle DP ranks (never burns manual_dump);
     # lives in the runtime_guard hook, see runtime_guard_idle_step.
     @runtime_guard_idle_step
+    @fault_barrier_wrapper
     def execute_dummy_batch(self) -> None:
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
         with set_current_vllm_config(self.vllm_config):
-            self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
+            # The dummy forward still dispatches the tokens the busy ranks
+            # sent; its experts execute them and the operator counts them.
+            # Keeping the record gate alive feeds that load to the
+            # rearrangement instead of treating the idle replicas as empty.
+            self.model_runner._dummy_run(
+                num_tokens, uniform_decode=True, skip_gdn_state_update=True, keep_eplb_recording=True
+            )
 
     def _init_worker_distributed_environment(self) -> None:
         """Initialize the distributed environment."""

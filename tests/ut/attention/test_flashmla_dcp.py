@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -177,7 +177,7 @@ def runtime(monkeypatch):
         values = positions[:, None, None, None].expand(-1, 1, 1, 64).to(torch.bfloat16)
         return values, -values
 
-    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope)
+    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope, try_gather_mla_rope_into=lambda *_: False)
     load("vllm_ascend.attention.a3_mla_sink", "vllm_ascend/attention/a3_mla_sink.py")
     api = load("vllm_ascend.attention.flashmla", "vllm_ascend/attention/flashmla.py")
 
@@ -323,18 +323,22 @@ def dspark_metadata_class(parent):
     cls.body = [
         n
         for n in cls.body
-        if isinstance(n, ast.FunctionDef)
-        and n.name
-        in {
-            "_build_uniform_attn_metadata",
-            "_build_attn_metadata",
-            "build_draft_attn_metadatas",
-            "_update_draft_attn_metadata",
-        }
+        if (
+            isinstance(n, ast.Assign)
+            and any(getattr(t, "id", None) == "_update_draft_attn_metadata" for t in n.targets)
+        )
+        or (
+            isinstance(n, ast.FunctionDef)
+            and n.name in {"_build_uniform_attn_metadata", "_build_attn_metadata", "build_draft_attn_metadatas"}
+        )
     ]
+    with patch.dict(sys.modules, {"vllm_ascend.attention.attention_v1": Mock()}):
+        draft_metadata = runpy.run_path(str(ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"))
     scope = dict(
         Parent=parent,
-        AscendAttentionBackend=type("AscendAttentionBackend", (), {}),
+        active_draft_request_count=draft_metadata["active_draft_request_count"],
+        draft_metadata_request_count=draft_metadata["draft_metadata_request_count"],
+        update_draft_attn_metadata=draft_metadata["update_draft_attn_metadata"],
         torch=torch,
         np=np,
         Any=Any,
@@ -915,7 +919,7 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
 
     def provider(q, *args, **kwargs):
         tokens, heads = q.shape[:2]
-        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens), None, None
+        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens)
 
     adapter = a3.A3MLAAdapter(
         a3.A3MLAConfig(8, 0.125, dtype=torch.bfloat16),

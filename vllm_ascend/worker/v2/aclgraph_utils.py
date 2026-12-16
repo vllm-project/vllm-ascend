@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
@@ -120,8 +121,18 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
+        self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
+
+    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
+        try:
+            return super().run_pw_graph(model, model_inputs)
+        finally:
+            if self.use_breakable_cg:
+                metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+                if metadata is not None:
+                    metadata.finish()
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -150,10 +161,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 ):
                     prepare_engram()
             if use_updatable_graph(attn_backend):
-                return self._updatable_graph_replay(desc, attn_metadata)
+                result = self._updatable_graph_replay(desc, attn_metadata)
             else:
                 # This will be removed once the refactoring is fully complete.
-                return self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
+                result = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
+            if self.recovery_replayed_graphs is not None:
+                self.recovery_replayed_graphs.add(desc)
+            return result
         finally:
             if metadata is not None:
                 metadata.finish_replay()
@@ -272,10 +286,12 @@ class ModelWithContext(nn.Module):
                 self.device_metadata.begin_forward()
             return self.original_model(*args, **kwargs)
         finally:
-            # Warmup and actual capture receive separate prepare_attn calls.
-            # Retire each submission, including unused producers, after its
-            # consumers; do not wait for metadata at graph entry.
-            if self.device_metadata is not None:
+            # Breakable PIECEWISE records metadata events before capture.
+            # run_pw_graph retires unused producers after the last segment closes.
+            if self.device_metadata is not None and (
+                forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+                or not BreakableCUDAGraphCapture.is_active()
+            ):
                 self.device_metadata.finish()
 
     def get_original_model(self):

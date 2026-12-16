@@ -15,6 +15,21 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
 )
 
+from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import discard_checkpoint
+
+_original_pop_blocks_for_free = MambaManager.pop_blocks_for_free
+
+
+def _pop_blocks_for_free(self, request_id):
+    pending = getattr(self, "_pending_prefill_checkpoints", None)
+    if pending and (checkpoint := pending.pop(request_id, None)) is not None:
+        discard_checkpoint(self, checkpoint[1])
+    return _original_pop_blocks_for_free(self, request_id)
+
+
+# Release may have registered the base class before installing the Ascend subclass.
+MambaManager.pop_blocks_for_free = _pop_blocks_for_free
+
 
 class AscendMambaManager(MambaManager):
     @classmethod

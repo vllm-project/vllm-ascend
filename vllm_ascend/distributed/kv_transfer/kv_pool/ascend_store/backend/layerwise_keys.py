@@ -1,10 +1,67 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Bound wire-key construction shared by writers and scheduler lookups."""
+"""Layout identity and wire keys shared by layerwise writers and lookups."""
 
+import hashlib
+import json
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field
+from typing import Any
+
+from vllm.config.utils import hash_config
+from vllm.distributed.utils import get_pp_indices
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
+
+
+def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    """Fingerprint the layout shared by the scheduler and every projected PP stage."""
+    parallel = vllm_config.parallel_config
+    model = vllm_config.model_config
+    cache = copy(vllm_config.cache_config)
+    # Core can rewrite CacheConfig.block_size after workers are spawned.
+    # Use the resolved group specs, never worker-local layer membership.
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    partitions = [
+        get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
+        for stage in range(parallel.pipeline_parallel_size)
+    ]
+    speculative = vllm_config.speculative_config
+    load_config = getattr(vllm_config, "load_config", None)
+    revision = getattr(model, "revision", None)
+    identity = (
+        str(model.model),
+        str(getattr(revision, "resolved", revision)),
+        str(getattr(model, "code_revision", None)),
+        hash_config(model),
+        hash_config(cache),
+        hash_config(speculative) if speculative is not None else None,
+        hash_config(load_config) if load_config is not None else None,
+        parallel.tensor_parallel_size,
+        parallel.prefill_context_parallel_size,
+        parallel.decode_context_parallel_size,
+        parallel.cp_kv_cache_interleave_size,
+        partitions,
+        block_sizes,
+    )
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def projected_pp_owners(
+    presence: tuple[tuple[bool, ...], ...], pp_size: int, cp_size: int, num_groups: int
+) -> tuple[tuple[int, ...], ...]:
+    """TP1 paired CP has one contiguous set of CP peers per pipeline stage."""
+    if len(presence) != pp_size * cp_size or any(len(row) != num_groups for row in presence):
+        raise ValueError("Unexpected layerwise worker projection dimensions")
+    stages = presence[::cp_size]
+    if any(row != stages[i // cp_size] for i, row in enumerate(presence)):
+        raise ValueError("Inconsistent layerwise group membership across CP peers")
+    owners = tuple(tuple(pp for pp, row in enumerate(stages) if row[g]) for g in range(num_groups))
+    if not all(owners):
+        raise ValueError("Layerwise cache group has no PP owner")
+    return owners
 
 
 @dataclass(frozen=True)
@@ -17,6 +74,7 @@ class LayerwiseKeyBuilder:
     dcp_size: int = 1
     dcp_sharded_group_ids: set[int] | None = None
     namespace: str = ""
+    group_pp_ranks: tuple[tuple[int, ...], ...] | None = None
 
     def make_full_key(
         self,
@@ -46,12 +104,13 @@ class LayerwiseKeyBuilder:
         return key
 
     def make_hit_check_keys(self, group_id: int, block_hash: str, num_ranks: int) -> list[str]:
-        """Require every distinct shard on every PP stage."""
+        """Require every distinct shard on every owning PP stage."""
+        stages = range(self.pp_size) if self.group_pp_ranks is None else self.group_pp_ranks[group_id]
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
         dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
         return [
             self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
-            for stage in range(self.pp_size)
+            for stage in stages
             for pcp_rank in range(pcp_size)
             for dcp_rank in range(dcp_size)
             for rank in range(num_ranks)

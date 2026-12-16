@@ -33,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.attention.mamba_checkpoint import build_mamba_prefill_checkpoints
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -185,6 +186,8 @@ class GDNSpecDecodeMetadata:
     use_upstream_recurrent: bool = False
     # Adaptive FULL graphs retain padded token tensors as query lengths vary.
     use_upstream_conv: bool = False
+    # V2 keeps the same full-table layout during capture and short-query replay.
+    use_native_2d_state_indices: bool = False
 
 
 def _build_actual_seq_lengths(
@@ -273,7 +276,7 @@ def _compact_empty_segments(cu_seqlens_host, initial_state, device=None):
     initial state).
 
     When *device* is given, ``keep_meta`` is moved to that device so that
-    callers can index NPU tensors without an extra host→device sync.
+    callers can index NPU tensors without an extra host-to-device sync.
     """
     if cu_seqlens_host is None:
         return None, initial_state, None
@@ -493,6 +496,48 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 (sequence_index_capacity + 1,), dtype=torch.int32, device=device
             )
 
+        if context and get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+            # Model loading (including PCP head sharding) has finished before
+            # the runner constructs builders in its active KV-cache registry
+            # window. Register only this attention group's final layer layouts.
+            from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+
+            from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
+                GdnPrepareWarmupDescriptor,
+                register_gdn_prepare_warmup,
+            )
+
+            for name in layer_names:
+                layer = context.get(name)
+                if not isinstance(layer, QwenGatedDeltaNetAttention):
+                    continue
+                # Match the packed, TP-local projection path selected at runtime.
+                if (
+                    hasattr(layer, "in_proj_qkv")
+                    or layer.gqa_interleaved_layout
+                    or (getattr(layer, "disable_tp_for_ba_proj", False) and layer.tp_size > 1)
+                ):
+                    continue
+
+                config = layer.vllm_config
+                pcp = getattr(layer.out_proj, "pcp_group", None)
+                maximum = max(
+                    config.scheduler_config.max_num_batched_tokens,
+                    max(getattr(config.compilation_config, "cudagraph_capture_sizes", None) or [], default=0),
+                )
+                if pcp is not None:
+                    maximum *= pcp.world_size
+                dtype = config.model_config.dtype
+                descriptor = GdnPrepareWarmupDescriptor(
+                    width=(2 * layer.key_dim + layer.value_dim) // layer.tp_size,
+                    heads=layer.num_v_heads // layer.tp_size,
+                    dim=layer.head_v_dim,
+                    dtype=dtype,
+                    ba_dtype=getattr(layer.in_proj_ba, "params_dtype", dtype),
+                    max_tokens=maximum,
+                )
+                register_gdn_prepare_warmup(descriptor)
+
     def _init_reorder_batch_threshold(
         self,
         reorder_batch_threshold: int | None = 1,
@@ -611,14 +656,20 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # state offset on every supported adaptive backend.
                 use_upstream_recurrent = True
             else:
-                # Fixed-length verification only opts into the workaround
-                # on profiles with an observed native numerical failure.
+                # Retain the existing hardware-specific numerical workaround.
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
                 )
+        # Select the index layout only after the existing recurrent route is
+        # decided. Current FLA supports full 2-D checkpoint rows; use the same
+        # layout for uniform graph capture and short-query replay.
+        use_native_2d_state_indices = bool(
+            self._USE_COMMON_KERNEL_METADATA and self.speculative_config and not use_upstream_recurrent
+        )
         attn_metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
             use_upstream_recurrent=use_upstream_recurrent,
+            use_native_2d_state_indices=use_native_2d_state_indices,
             use_upstream_conv=bool(
                 self._USE_COMMON_KERNEL_METADATA
                 and self.speculative_config
@@ -992,9 +1043,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             adaptive = bool(
                 self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
             )
-            if not adaptive and not runtime_batch and not torch.any(num_decode_draft_tokens_cpu > 0).item():
-                # Static graph capture uses one-token dummy rows without
-                # runtime request metadata; retain its native decode route.
+            if (
+                not self._USE_COMMON_KERNEL_METADATA
+                and not adaptive
+                and not runtime_batch
+                and not torch.any(num_decode_draft_tokens_cpu > 0).item()
+            ):
+                # Preserve the legacy 310P capture route. Common-kernel
+                # backends must retain the speculative route even at length 1.
                 spec_sequence_masks_cpu.zero_()
             num_spec_decodes = int(spec_sequence_masks_cpu.sum())
             if num_spec_decodes == 0:
@@ -1172,6 +1228,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         checkpoint = None
         active_prefill_rows = None
         non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
+        mamba_prefill_checkpoints = getattr(m, "mamba_prefill_checkpoints", None)
+        if mamba_prefill_checkpoints and (not num_prefills or not self._ascend_gdn_checkpoints):
+            raise RuntimeError("GDN prefill checkpoint has no eligible prefill rows")
         if num_prefills > 0:
             if spec_sequence_masks is None and num_decodes > 0:
                 assert non_spec_query_start_loc is not None
@@ -1205,10 +1264,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                checkpoint = self.checkpoint_builder.build(m, prefill_rows)
-                if checkpoint is not None:
-                    # Do not round at a boundary without a reserved cache page.
-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                checkpoint = build_mamba_prefill_checkpoints(
+                    self.checkpoint_builder, m, prefill_rows, mamba_prefill_checkpoints
+                )
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,

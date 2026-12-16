@@ -20,7 +20,13 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    MoECommType,
+    get_mrv2_draft_routing_config,
+    mrv2_draft_routing_context,
+    select_draft_moe_comm_routes,
+)
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
     set_draft_graph_prefill_params,
@@ -70,22 +76,6 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # length and 1 for draft decode.
         # vLLM #63406 keys uniform decode graphs by request count.
         decode_query_len = max(decode_query_lens)
-        if (
-            decode_query_len == 1
-            and decode_request_sizes is not None
-            and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            and is_drafter_moe_model(vllm_config)
-        ):
-            # Upstream expands this independent draft grid beyond the target
-            # capture bound (#63406). ALLTOALL preprocess synchronizes
-            # dynamic token counts on the host and cannot run in FULL.
-            # Native dispatch keeps larger batches eager, with all their
-            # requests/tokens, when they have no compatible capture size.
-            decode_request_sizes = [
-                size
-                for size in decode_request_sizes
-                if select_moe_comm_method(size, vllm_config) != MoECommType.ALLTOALL
-            ]
         if decode_query_len > 1:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
         super().__init__(
@@ -97,6 +87,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             varlen_decode=varlen_decode,
             decode_request_sizes=decode_request_sizes,
         )
+
+        self._exclude_alltoall_full_graphs(vllm_config)
 
         # Upstream constructs graph managers without a speculator reference.
         # AscendTargetDependentARSpeculator attaches it after construction so replay
@@ -115,6 +107,41 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 set_draft_graph_prefill_params(self.capture_sizes)
             else:
                 set_draft_graph_params(self.capture_sizes)
+
+    def _exclude_alltoall_full_graphs(self, vllm_config: VllmConfig) -> None:
+        full_mode = CUDAGraphMode.FULL
+        full_descs = self._capture_descs.get(full_mode, [])
+        if not full_descs or not is_drafter_moe_model(vllm_config):
+            return
+        draft_config = get_mrv2_draft_routing_config() or vllm_config
+        # Prefill descriptors can contain several tokens per request.
+        # AllToAll synchronizes on the host and cannot run in FULL graphs.
+        rejected = set()
+        for num_tokens in {desc.num_tokens for desc in full_descs}:
+            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config)
+            routes = layer_routes.values() if layer_routes else (default_route,)
+            if MoECommType.ALLTOALL in routes:
+                rejected.add(num_tokens)
+        if not rejected:
+            return
+        eligible = [desc for desc in full_descs if desc.num_tokens not in rejected]
+        if eligible:
+            self._capture_descs[full_mode] = eligible
+        else:
+            del self._capture_descs[full_mode]
+
+        # The uniform tables are indexed by request count. Truncate at the
+        # first AllToAll descriptor so lookup indices stay valid.
+        for table in self._decode_descs.values():
+            for index, desc in enumerate(table):
+                if desc.cg_mode == full_mode and desc.num_tokens in rejected:
+                    del table[index:]
+                    break
+
+        for candidates in self._candidates.values():
+            candidates[:] = [
+                desc for desc in candidates if desc.cg_mode != full_mode or desc.num_tokens not in rejected
+            ]
 
     def capture(
         self,
@@ -211,6 +238,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # passes VllmConfig directly through the graph-update interfaces.
         with (
             set_current_vllm_config(draft_vllm_config),
+            mrv2_draft_routing_context(draft_vllm_config),
             set_forward_context(
                 attn_metadata,
                 draft_vllm_config,

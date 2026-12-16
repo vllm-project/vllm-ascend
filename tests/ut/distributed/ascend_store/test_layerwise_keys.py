@@ -13,9 +13,11 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
 
+from vllm_ascend.core.kv_cache_config_builder import _attach_transfer_and_speculation_metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import projected_pp_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
@@ -122,11 +124,11 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                                 sets.append(set(keys))
                             self.assertFalse(sets[0] & sets[1] or sets[0] & sets[2] or sets[1] & sets[2])
 
-    def test_pcp_and_dcp_cannot_be_combined(self):
+    def test_stacked_dcp_rejects_invalid_group_size(self):
         config = self.make_config()
         config.parallel_config.prefill_context_parallel_size = 4
         config.parallel_config.decode_context_parallel_size = 2
-        with self.assertRaisesRegex(ValueError, "supports PCP or DCP, not both"):
+        with self.assertRaisesRegex(ValueError, "DCP must span"):
             MooncakeBackend.bind_layerwise_keys(
                 vllm_config=config,
                 kv_cache_config=self.make_cache_config(1),
@@ -134,6 +136,82 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                 use_hybrid=False,
                 grouped_block_size=[16],
             )
+
+    def test_stacked_dcp_keys_isolate_topology_and_interleave(self):
+        config = self.make_config()
+        config.model_config.use_mla = True
+        cache = self.make_cache_config(1)
+        key_sets: list[set[str]] = []
+        # TP2/PCP4 and TP4/PCP4 isolate TP with DCP and interleave fixed.
+        for tp, pcp, interleave in ((4, 1, 16), (2, 2, 16), (2, 4, 16), (4, 4, 16), (2, 4, 8)):
+            parallel = config.parallel_config
+            parallel.tensor_parallel_size = tp
+            parallel.prefill_context_parallel_size = pcp
+            parallel.decode_context_parallel_size = 4
+            parallel.cp_kv_cache_interleave_size = interleave
+            builder = MooncakeBackend.bind_layerwise_keys(
+                vllm_config=config,
+                kv_cache_config=cache,
+                model_name="model",
+                use_hybrid=False,
+                grouped_block_size=[64],
+            )
+            keys = set(builder.make_hit_check_keys(0, "hash", 1))
+            self.assertEqual(len(keys), 4)
+            if pcp > 1:
+                self.assertTrue(all(key.startswith("model@mooncake-cp-v1:") for key in keys))
+            self.assertTrue(all(keys.isdisjoint(other) for other in key_sets))
+            key_sets.append(keys)
+
+    def test_stacked_dcp_pp_writers_share_scheduler_namespace(self):
+        config = self.make_config(pp_size=2)
+        config.model_config.use_mla = True
+        parallel = config.parallel_config
+        parallel.prefill_context_parallel_size = 2
+        parallel.decode_context_parallel_size = 4
+        parallel.cp_kv_cache_interleave_size = 16
+        tp_size = parallel.tensor_parallel_size
+        dcp_size = parallel.decode_context_parallel_size
+
+        num_layers = config.model_config.get_total_num_hidden_layers()
+        layer_names = [f"model.layers.{layer}.kv" for layer in range(num_layers)]
+        global_cache = self.make_cache_config(1)
+        global_group = global_cache.kv_cache_groups[0]
+        global_group.layer_names = layer_names
+        block_sizes = [global_group.kv_cache_spec.block_size * dcp_size]
+
+        def bind(vllm_config, kv_cache_config):
+            return MooncakeBackend.bind_layerwise_keys(
+                vllm_config=vllm_config,
+                kv_cache_config=kv_cache_config,
+                model_name="model",
+                use_hybrid=False,
+                grouped_block_size=block_sizes,
+            )
+
+        namespaces = []
+        for split in (3, 4):
+            partition = f"{split},{num_layers - split}"
+            with patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": partition}):
+                scheduler_keys = bind(config, global_cache).make_hit_check_keys(0, "hash", 1)
+                writer_keys: list[str] = []
+                for stage, (start, stop) in enumerate(((0, split), (split, num_layers))):
+                    worker_config = deepcopy(config)
+                    worker_config.parallel_config.rank = stage * tp_size * parallel.prefill_context_parallel_size
+                    worker_cache = deepcopy(global_cache)
+                    worker_cache.kv_cache_groups[0].layer_names = layer_names[start:stop]
+                    worker = bind(worker_config, worker_cache)
+                    writer_keys.extend(
+                        worker.make_full_key(0, "hash", 0, stage, pcp_rank=dcp_rank // tp_size, dcp_rank=dcp_rank)
+                        for dcp_rank in range(dcp_size)
+                    )
+
+                self.assertCountEqual(writer_keys, scheduler_keys, msg=f"PP partition {partition}")
+                namespace = scheduler_keys[0].split("@", 2)[1]
+                self.assertTrue(namespace.startswith("mooncake-cp-v1:"))
+                namespaces.append(namespace)
+
+        self.assertNotEqual(namespaces[0], namespaces[1])
 
     def test_dcp_rejects_layer_sharded_kvpp(self):
         config = self.make_config()
@@ -345,6 +423,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                 rank=0,
             ),
             model_config=SimpleNamespace(
+                model="org/model",
                 get_layers_start_end_indices=lambda p: ((0, 3), (3, 7))[
                     p.rank // (p.tensor_parallel_size * p.prefill_context_parallel_size)
                 ],
@@ -392,6 +471,87 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                     config.parallel_config.prefill_context_parallel_size = pcp_size
                     config.model_config.get_layers_start_end_indices = formula
                     self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config), reference)
+
+    def test_paired_pp_keys_follow_worker_projections_and_use_the_planned_identity(self):
+        self._check_paired_pp_keys(sharded_mamba=False)
+
+    def test_paired_pp_sharded_mamba_only_on_last_stage(self):
+        self._check_paired_pp_keys(sharded_mamba=True)
+
+    def test_paired_pp_keys_use_multiconnector_store_child_role(self):
+        self._check_paired_pp_keys(sharded_mamba=True, multi=True)
+
+    def _check_paired_pp_keys(self, sharded_mamba, multi=False):
+        from vllm_ascend.patch.platform import patch_engine_core
+
+        config = self.make_config(pp_size=4)
+        parallel = config.parallel_config
+        parallel.tensor_parallel_size = 1
+        parallel.prefill_context_parallel_size = parallel.decode_context_parallel_size = 16
+        parallel.cp_kv_cache_interleave_size = 16
+        config.kv_transfer_config = SimpleNamespace(
+            kv_role="kv_producer",
+            kv_connector="AscendStoreConnector",
+            kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
+        )
+        if multi:
+            config.kv_transfer_config = SimpleNamespace(
+                kv_role="kv_both",
+                kv_connector="MultiConnector",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "OtherConnector", "kv_role": "kv_consumer"},
+                        vars(config.kv_transfer_config),
+                    ]
+                },
+            )
+        workers = []
+        for pp in range(4):
+            groups = self.make_cache_config(2).kv_cache_groups
+            if sharded_mamba:
+                groups[1].kv_cache_spec = MambaSpec(
+                    block_size=512, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="align"
+                )
+            if pp != 3:
+                groups[1].layer_names.clear()
+            cache = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups)
+            _attach_transfer_and_speculation_metadata(config, cache)
+            workers.extend([cache] * 16)
+
+        scheduler = patch_engine_core._engine_core_mod.generate_scheduler_kv_cache_config(workers)
+
+        def bind(cache):
+            return MemcacheBackend.bind_layerwise_keys(
+                vllm_config=config,
+                kv_cache_config=cache,
+                model_name="model",
+                use_hybrid=True,
+                grouped_block_size=[256, 512],
+            )
+
+        reader = bind(scheduler)
+        config.cache_config.compile_factors = lambda: {"identity": "worker-runtime"}
+        for group, count in enumerate((64, 16)):
+            expected = reader.make_hit_check_keys(group, "hash", 1)
+            writers = {
+                bind(cache).make_full_key(group, "hash", 0, rank // 16, rank % 16, rank % 16)
+                for rank, cache in enumerate(workers)
+                if cache.kv_cache_groups[group].layer_names
+            }
+            self.assertEqual(len(expected), count)
+            self.assertEqual(set(expected), writers)
+            if sharded_mamba and group == 1:
+                self.assertEqual(reader.group_pp_ranks[group], (3,))
+                self.assertTrue(all("@pcp_size:16@" in key and "@dcp_size:" not in key for key in expected))
+        workers[-1] = deepcopy(workers[-1])
+        workers[-1].layerwise_cp_identity = ((256, 512), "other")
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            patch_engine_core._engine_core_mod.generate_scheduler_kv_cache_config(workers)
+
+    def test_paired_pp_invalid_ownership_fails_closed(self):
+        for rows in (((True,),), ((True,), (False,)), ((False,), (False,))):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                projected_pp_owners(rows, 1, 2, 1)
 
     def test_wire_compatibility_and_all_stage_writer_keys(self):
         for backend_class in (MooncakeBackend, MemcacheBackend):

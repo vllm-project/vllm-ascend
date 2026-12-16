@@ -49,8 +49,8 @@ class _ByteBackend:
     def batch_is_readable(self, keys):
         return [key in self.readable for key in keys]
 
-    def batch_get_key_info(self, keys, for_load=False):
-        self.calls.append(("info", tuple(keys), for_load))
+    def batch_get_key_info(self, keys):
+        self.calls.append(("info", tuple(keys)))
         return [_KeyInfo(self.buffers[key], key in self.readable) if key in self.buffers else None for key in keys]
 
     def batch_alloc(self, keys, sizes, ttl):
@@ -339,7 +339,8 @@ def test_writing_prefix_object_is_copied_from_allocation_address_before_becoming
     torch.testing.assert_close(tensors["draft.a"][0][0], expected_k)
 
 
-def test_prefix_restore_refreshes_addresses_under_lease_before_copy():
+@pytest.mark.parametrize("ssd_only", [False, True])
+def test_prefix_restore_refreshes_addresses_under_lease_before_copy(ssd_only):
     cache, backend, tensors, request = _cache_case()
     cache.save(request, 4, {0: (2,), 1: (3,)})
     expected_k = tensors["draft.a"][0][2].clone()
@@ -352,6 +353,16 @@ def test_prefix_restore_refreshes_addresses_under_lease_before_copy():
             assert backend.buffers[key].ctypes.data != previous_addresses[key]
         for buffer in previous_buffers:
             buffer.fill(0)
+
+    if ssd_only:
+        backend.readable.clear()
+        query = backend.batch_get_key_info
+
+        def query_with_sdk_rewarm(keys):
+            backend.readable.update(keys)
+            return query(keys)
+
+        backend.batch_get_key_info = query_with_sdk_rewarm
 
     backend.on_lease = relocate
     tensors["draft.a"][0].zero_()

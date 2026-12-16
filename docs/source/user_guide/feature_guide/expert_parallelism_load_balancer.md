@@ -204,6 +204,9 @@ computation for non-matching batches.
 Additional rules:
 
 - A value other than `all` requires `--enable-eplb`.
+- Phase-filtered collection is not supported with data parallelism
+  (`data_parallel_size > 1`) yet. Such deployments force the value back to
+  `all` with a startup warning.
 - Classification is performed once per batch. A batch containing any prefill
   request is classified entirely as prefill; otherwise it is decode. On
   disaggregated decode nodes, requests that recompute a prompt tail segment
@@ -234,7 +237,7 @@ observed per-step peak-to-mean rank-load ratio without writing to disk; before
 each subsequent rearrangement, global rank 0 updates the file only when the
 active committed placement achieves a strictly lower observed peak-to-mean
 ratio (requiring at least two rearrangement intervals in calibration runs).
-Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported.
+Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported; the constraints in the section below still apply.
 
 #### MRv2 Constraints
 

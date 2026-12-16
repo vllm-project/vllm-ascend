@@ -17,7 +17,7 @@ Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically 
 # Run multiple tests across different runners
 /e2e tests/e2e/pull_request/one_card/test_attention.py tests/e2e/pull_request/two_card/test_parallel.py
 
-# Run tests on 310P
+# Run tests on Atlas 300I Duo
 /e2e tests/e2e/pull_request/one_card/_310p/test_310p_ops.py
 ```
 
@@ -25,9 +25,9 @@ Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically 
 
 | Test path contains | Runner |
 |---|---|
-| `four_card/_310p` | 310P 4-card |
-| `two_card/_310p` | 310P 2-card |
-| `one_card/_310p` | 310P single card |
+| `four_card/_310p` | Atlas 300I Duo 4-card |
+| `two_card/_310p` | Atlas 300I Duo 2-card |
+| `one_card/_310p` | Atlas 300I Duo single card |
 | `four_card` | A3 4-card |
 | `two_card` | A3 2-card |
 | Others (e.g. `one_card`) | A2 single card |
@@ -51,15 +51,15 @@ Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Tes
 | `/nightly <test_cases> --aop_enabled` | Enable AOP hooks (bisect / classify) on failure |
 | `/nightly <test_cases> --log-path <path>` | Upload a test file or directory as a downloadable artifact |
 | `/nightly <test_cases> --profile` | Capture profiling traces during selected YAML-driven AISBench performance benchmarks |
-| `/nightly <test_cases> --vllm-ref <ref>` | Install the given vllm commit / tag / branch instead of the image-baked vllm |
+| `/nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vllm |
 
 Use `--branch <name>` to specify a target branch. Without `--branch`, all arguments are treated as test cases (separated by commas or spaces) and the branch defaults to `main`.
 
-Use `--vllm-ref <ref>` to override the upstream vllm version. `<ref>` is a vllm commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/weekly` as well. Not specifying `--vllm-ref` keeps the vllm version baked into the nightly image, exactly as before.
+Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vllm commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/weekly` as well. Not specifying `--vllm-ref` keeps the vllm version baked into the nightly image, exactly as before.
 
-> **Note**: vllm derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
+> **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
 >
-> **Note**: vllm-ascend only tracks a specific vllm version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
+> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
 
 Use `--aop_enabled` to enable the AOP (Aspect-Oriented Programming) pipeline, which
 automatically captures test results, classifies failures (env vs. code), and triggers
@@ -174,7 +174,7 @@ This triggers `workflow_dispatch` on both `schedule_nightly_test_a2.yaml` and `s
 
 > **Note**: These `schedule_*` workflows do not declare a GitHub Actions `schedule:` (cron) trigger; they are dispatched externally via `workflow_dispatch`. See [CI workflow triggers and the schedule_ prefix](../developer_guide/contribution/testing.md#ci-workflow-triggers-and-the-schedule_-prefix).
 
-### `/download`
+### /download
 
 Download the models and datasets added by a PR to the CI model caches. Use it for PRs that change `.github/workflows/misc/model_dataset_list.json`: an NPU test cannot run a model that is not on the cluster disk yet, and the download itself is network bound, so it is delegated to the dedicated model-library pipeline instead of an NPU runner.
 
@@ -186,7 +186,7 @@ Download the models and datasets added by a PR to the CI model caches. Use it fo
 
 The command takes no arguments. It compares `.github/workflows/misc/model_dataset_list.json` at the PR head with `main`, flattens the `models` groups, and requests only the entries that `main` does not list yet. Requests are sent per cluster and only for clusters that receive something, so a PR adding a model to `models.a2` produces a single request and does not touch `a3` or `a5`. Datasets are not per cluster, so a new dataset is requested for every cluster. The pipeline is idempotent, so running the command again is cheap.
 
-The clusters and the `model_dataset_list.json` groups they carry are `a2` → `models.a2`; `a3` (800T disk) → `models.a3` + `models.310p`; `a3-560t` (560T disk used by the accuracy E2E tests) → `models.a3` + `models.310p`; `a5` → `models.a5`. The 310p tests mount the a3 volume, which is why `models.310p` travels with both a3 disks.
+The clusters and the `model_dataset_list.json` groups they carry are `a2` → `models.a2`; `a3` (800TB disk) → `models.a3` + `models.310p`; `a3-560t` (560TB disk used by the accuracy E2E tests) → `models.a3` + `models.310p`; `a5` → `models.a5`. The Atlas 300I Duo tests mount the a3 volume, which is why `models.310p` travels with both a3 disks.
 
 The requests are dispatched to `ascend-gha-runners/sync-tools`, which routes each one to the right cluster disks. The workflow itself runs on a CPU runner, so no Ascend runner is occupied, and no repository secret is needed on the PR branch — the command also works for PRs from forks. The run waits up to 3 hours for the dispatched downloads, then comments the per-cluster result with a link to the workflow run.
 
@@ -240,7 +240,7 @@ A new PR will be created with the title format `[Revert] Revert "original_title"
 
 Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. because the base branch has diverged significantly), the command will report the failure and the revert must be done manually.
 
-### `/run`
+### /run
 
 Run the full PR gate (`pr_test.yaml`) on the **latest** commit of this PR. Pushing
 new commits does not start CI on its own, so use `/run` when the PR is ready for a
@@ -309,7 +309,7 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 > Note: This uses the `force-cancel` API endpoint, which can cancel runs even when they are in a pending or queued state waiting for runners.
 
-### `/ai-review` family
+### /ai-review family
 
 Trigger and manage the AI review agent on a pull request. An allowlisted
 maintainer starts review by applying `ai-review`; the PR author does not

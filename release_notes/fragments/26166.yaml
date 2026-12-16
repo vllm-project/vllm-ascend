@@ -1,0 +1,11 @@
+pr: 26166
+entries:
+  - category: bugfix
+    text: >-
+      Improved accuracy for tensor-sharded W4A8 MoE with expert parallelism disabled
+      by sharing INT8 activation scales across expert shards. In a GPQA Diamond benchmark
+      of the optimized shared-scale path on Ascend A3 with Qwen3.6-35B W4A8, TP1/DP2/PCP1
+      decode, and concurrency 100, accuracy rose from 80.64% to 81.82% while end-to-end
+      throughput fell by 2.39%, from 1,602.35 to 1,564.02 output tokens/s.
+      In a separate single-layer benchmark at 3,200 routed rows, MoE compute latency rose
+      by 16.48%, from 346.86 to 404.02 microseconds.

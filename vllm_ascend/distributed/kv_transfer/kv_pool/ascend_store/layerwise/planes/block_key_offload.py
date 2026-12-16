@@ -126,7 +126,12 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
         entries.append((snapshot.key, None))
-    return entries if worker._is_layerwise_save_owner(group) else []
+    if not worker._is_layerwise_save_owner(group):
+        return []
+    save_mask = worker._layerwise_save_mask((key for key, _ in entries), group)
+    if save_mask is not None:
+        return [entry for entry, owned in zip(entries, save_mask, strict=True) if owned]
+    return entries
 
 
 def _open_puts(worker, slots):
@@ -138,21 +143,21 @@ def _open_puts(worker, slots):
             raise ValueError("Mooncake offload key has inconsistent object sizes")
         sizes[key] = size
     missing = worker._filter_pool_existing_keys(list(sizes))
+    if not missing:
+        return
     started = set()
     try:
-        for batch in worker._layerwise_key_batches(missing):
-            codes = require_aligned_batch_results(
-                "batch_put_start", batch, worker.m_store.batch_put_start(batch, [sizes[key] for key in batch])
-            )
-            opened = {key for key, code in zip(batch, codes, strict=True) if code == 0}
-            started.update(opened)
-            with worker._put_started_keys_lock:
-                worker._put_started_keys.update(opened)
-            rejected = [key for key, code in zip(batch, codes, strict=True) if code != 0]
-            # A competing writer may have committed since the existence probe.
-            # An unfinished competing PUT is not a safe offload destination.
-            if rejected and worker._filter_pool_existing_keys(rejected):
-                raise RuntimeError("Mooncake offload could not open a required PUT session")
+        codes = require_aligned_batch_results(
+            "batch_put_start", missing, worker.m_store.batch_put_start(missing, [sizes[key] for key in missing])
+        )
+        started = {key for key, code in zip(missing, codes, strict=True) if code == 0}
+        with worker._put_started_keys_lock:
+            worker._put_started_keys.update(started)
+        rejected = [key for key, code in zip(missing, codes, strict=True) if code != 0]
+        # A competing writer may have committed since the existence probe.
+        # An unfinished competing PUT is not a safe offload destination.
+        if rejected and worker._filter_pool_existing_keys(rejected):
+            raise RuntimeError("Mooncake offload could not open a required PUT session")
     except Exception:
         worker._queue_layerwise_revoke_keys(list(started))
         raise
