@@ -27,8 +27,8 @@ Two solver arms, selected once at startup (``lplb_route_solver``):
 - ``"lp"``: the LP interior-point route kernel over the dup=2 edge view.
   Requires the layer's placement to admit the kernel topology (EP size
   in {8, 16}, orientable edge graph); the plan is built from the
-  virtual-topology views of ``npu_solve.py`` plus the LP coefficient
-  plan of ``matrix_plan.py``.
+  virtual-topology views and the LP coefficient plan of
+  ``npu_solve.py``.
 - ``"relief"``: the multi-replica integer move-half kernel over
   arbitrary K in [1, ``lplb_max_dup``] placements; the plan is built
   straight from the placement CSR (``relief.build_relief_plan_multi``),
@@ -56,16 +56,16 @@ import torch.distributed as dist
 from vllm.logger import logger
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-from vllm_ascend.distributed.eplb.lplb.matrix_plan import build_matrix_plan
 from vllm_ascend.distributed.eplb.lplb.npu_solve import (
     _KERNEL_GEOMETRY,
     NpuMapView,
     NpuSolveView,
     build_map_view,
+    build_matrix_plan,
     build_npu_view,
+    build_relief_plan_multi,
     kernel_available,
 )
-from vllm_ascend.distributed.eplb.lplb.relief import build_relief_plan_multi
 from vllm_ascend.distributed.eplb.lplb.tables import (
     FALLBACK_RATIO,
     LayerTables,

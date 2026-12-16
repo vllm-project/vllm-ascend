@@ -43,7 +43,7 @@ from unittest import mock
 
 import torch
 
-from vllm_ascend.distributed.eplb.lplb.relief import build_relief_plan_multi
+from vllm_ascend.distributed.eplb.lplb.npu_solve import build_relief_plan_multi
 from vllm_ascend.distributed.eplb.lplb.tables import build_layer_tables
 
 G, N, SLOTS = 8, 128, 18  # production geometry: 8 ranks x 18 slots (16 redundant)

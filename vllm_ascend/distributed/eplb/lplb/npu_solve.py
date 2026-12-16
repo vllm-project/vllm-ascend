@@ -14,10 +14,13 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""Virtual-topology adapter for the LPLB NPU kernels.
+"""Virtual-topology adapter and plan builders for the LPLB NPU kernels.
 
 Translates the per-layer edge tables (``tables.py``) into the virtual
-topology the ``torch.ops._C_ascend.lplb_*`` kernels expect; after the
+topology the ``torch.ops._C_ascend.lplb_*`` kernels expect, and builds
+the two kernel plan flavors: the LP coefficient plan of the lp arm
+(``build_matrix_plan``) and the multi-replica relief plan
+(``build_relief_plan_multi``).  After the
 solve the per-edge origin ratios are read back out of the kernel output
 probs.  The virtual view only feeds the kernels -- the numerical contract
 is enforced at build time by the assertions in ``build_npu_view`` /
@@ -343,6 +346,105 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
         ow_idx=ow_idx,
         out_translate=out_translate,
     )
+
+
+# Layer-invariant LP coefficient plan for the lp route kernel: the plan path
+# evaluates the split-weight LP directly on device from a flat int32 plan --
+# the per-edge copy-column permutation (``copy_edges``, ordered as the
+# original scalar row-sum walked them) followed by the constraint matrix
+# template (rank balance rows, edge sum-to-one rows, Big-M column), each
+# padded to 8-column alignment.  Built once per placement change from the
+# solve view's ``r2o``.
+def build_matrix_plan(replica_to_origin: torch.Tensor) -> torch.Tensor:
+    """Build the flat int32 plan of the route kernel from ``r2o`` [G, D]."""
+    group, duplicates = replica_to_origin.shape
+    edges = group * duplicates
+    columns = 2 * edges + group + 2
+    stride = ((columns + 7) // 8) * 8
+    template = torch.zeros((group + edges, stride), dtype=torch.float32)
+    for rank in range(group):
+        template[rank, 2 * edges + rank] = 1
+        template[rank, 2 * edges + group] = -1
+    for edge in range(edges):
+        template[group + edge, edge] = 1
+        template[group + edge, edges + edge] = 1
+        template[group + edge, columns - 1] = -1
+
+    # Order variable columns as in the original scalar row sum.
+    lanes = torch.arange(duplicates, dtype=torch.int32)
+    copy_edges = (replica_to_origin.cpu().int() * duplicates + lanes).sort(dim=1).values
+    offset = ((edges + 7) // 8) * 8
+    plan = torch.zeros(offset + template.numel(), dtype=torch.int32)
+    plan[:edges].copy_(copy_edges.flatten())
+    plan[offset:].copy_(template.flatten().view(torch.int32))
+    return plan
+
+
+# Placement-time plan construction for the NPU multi-replica Relief solver
+# (arXiv 2611.11402): pure integer move-half steps replace the LP
+# interior-point formulation -- for a sender/receiver replica pair,
+# ``amount = min(|L[a] - L[b]| >> 1, mass[sender])`` is moved only when
+# > 1, keeping ``sum(mass) == tok`` by construction.  ``moves`` is the fixed
+# pairwise list the kernel iterates serially (expert order); the arithmetic
+# itself lives in ``csrc/kernels/lplb_relief_kernel.cpp``.
+def build_relief_plan_multi(
+    rank_lists, phy_lists, ep_size: int, max_dup: int = 4
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Build the multi-replica Relief plan straight from a placement.
+
+    Args:
+        rank_lists / phy_lists: per logical expert, the ranks and physical
+            expert ids hosting its replicas (at least one entry each).
+        ep_size: EP world size (rank bounds check).
+        max_dup: instance cap, at most 4 (the kernel's hard limit; the
+            planner degrades larger groups to static binding before calling
+            this, so a group larger than max_dup raises).
+
+    Returns:
+        (plan, table, n_weights) where
+          plan  int32 flat = replica_start[E+1] | replica_rank[T]
+                           | replica_slot[T] | move_a[M] | move_b[M]
+                           (T = entries; K=1 entries carry slot = -1)
+          table int32 [8, E] = rows phy_0..phy_3 | wslot_0..wslot_2 | K
+                               (-1 padding)
+          n_weights = number of allocated weight slots
+                      (== sum of K over the K >= 2 groups)
+    """
+    experts = len(rank_lists)
+    if len(phy_lists) != experts or experts == 0 or ep_size <= 0 or not 1 <= max_dup <= 4:
+        raise ValueError("expected matching rank/phy lists over a non-empty EP group")
+    start = [0]
+    ranks = []
+    slots = []
+    pairs = []
+    table = [[-1] * experts for _ in range(8)]
+    n_weights = 0
+    for e in range(experts):
+        group = sorted(zip((int(v) for v in phy_lists[e]), (int(v) for v in rank_lists[e])))
+        k = len(group)
+        if not 1 <= k <= max_dup:
+            raise ValueError("replica count per expert must be in [1, max_dup]")
+        if len({phy for phy, _ in group}) != k or len({rank for _, rank in group}) != k:
+            raise ValueError("replica ids and ranks must be unique within an expert")
+        base = start[-1]
+        for j, (phy, rank) in enumerate(group):
+            if not 0 <= rank < ep_size:
+                raise ValueError("replica rank outside the EP group")
+            ranks.append(rank)
+            table[j][e] = phy
+            if k >= 2:
+                slots.append(n_weights)
+                table[4 + j][e] = n_weights if j < k - 1 else -1
+                n_weights += 1
+            else:
+                slots.append(-1)
+        table[7][e] = k
+        start.append(base + k)
+        for a in range(base, base + k - 1):
+            for b in range(a + 1, base + k):
+                pairs.append((a, b))
+    words = start + ranks + slots + [a for a, _ in pairs] + [b for _, b in pairs]
+    return torch.tensor(words, dtype=torch.int32), torch.tensor(table, dtype=torch.int32), n_weights
 
 
 def kernel_available() -> bool:

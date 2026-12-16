@@ -33,7 +33,7 @@ import unittest
 
 import torch
 
-from vllm_ascend.distributed.eplb.lplb.relief import build_relief_plan_multi
+from vllm_ascend.distributed.eplb.lplb.npu_solve import build_relief_plan_multi
 
 E, G, MAXD = 16, 8, 4
 

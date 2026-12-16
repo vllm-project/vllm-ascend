@@ -38,7 +38,7 @@ import torch
 
 from vllm_ascend.distributed.eplb.lplb import planner as planner_mod
 from vllm_ascend.distributed.eplb.lplb import tables
-from vllm_ascend.distributed.eplb.lplb.matrix_plan import build_matrix_plan
+from vllm_ascend.distributed.eplb.lplb.npu_solve import build_matrix_plan
 from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
 from vllm_ascend.distributed.eplb.lplb.tables import (
     build_layer_tables,
