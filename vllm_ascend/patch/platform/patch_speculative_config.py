@@ -214,17 +214,9 @@ def _normalize_glm_mla_dspark(self):
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
     source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
-    source_architectures = source.get("architectures") or ()
-    layer_config = source.get("transformer_layer_config") or {}
-    is_legacy_glm_mla = "Glm5DSparkForCausalLM" in source_architectures
-    # speculators #1053 exports dense MLA layers as deepseek_v3; existing checkpoints may
-    # keep the old nested glm5_dspark tag after re-saving.
-    is_speculators_glm_mla = (
-        "DSparkDraftModel" in source_architectures
-        and isinstance(layer_config, dict)
-        and layer_config.get("model_type") in ("deepseek_v3", "glm5_dspark")
-    )
-    if not (is_legacy_glm_mla or is_speculators_glm_mla):
+    from vllm_ascend.models.glm5_dspark import is_glm5_dspark_config
+
+    if not is_glm5_dspark_config(source):
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
     if any(not isinstance(getattr(config, name, None), int) or getattr(config, name) <= 0 for name in mla_fields):
