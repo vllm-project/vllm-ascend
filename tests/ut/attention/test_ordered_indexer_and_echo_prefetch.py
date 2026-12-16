@@ -93,7 +93,7 @@ def test_sparse_kv_offload_config_echo_validation():
         assert cfg.use_fused_overlap is False
         assert cfg.topk_buffer_size == 8192
         assert cfg.use_bf16_ordered_s2 is True
-        assert cfg.oproj_split_pct == 60
+        assert cfg.oproj_split_pct == 100
         assert cfg.echo_prefetch_mode == "split_oproj_prolog"
         assert cfg.wait_oproj_prefetch_after_matmul is False
 

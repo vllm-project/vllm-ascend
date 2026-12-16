@@ -35,7 +35,6 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
-from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -543,7 +542,6 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
-            "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
@@ -678,7 +676,6 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
@@ -728,8 +725,6 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
-    # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
-    npu_op_timeout_seconds: int = 60
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -1076,14 +1071,6 @@ class AscendConfig:
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
-
-        # Reject 0 because HCCL treats it as no timeout.
-        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
-            raise ValueError(
-                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
-            )
-        if vc.parallel_config.enable_fault_tolerance and is_950():
-            logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
 
     @property
@@ -1911,9 +1898,9 @@ class SparseKVOffloadConfig:
     use_direct_decode_slots: bool = True
     use_fp8_kv_cache: bool = True
     echo_prefetch_mode: Literal["split_oproj_prolog", "overlap", "serial"] = "split_oproj_prolog"
-    oproj_split_pct: int = 60
-    oproj_prefetch_aivs: int = 32
-    prolog_prefetch_aivs: int = 32
+    oproj_split_pct: int = 100
+    oproj_prefetch_aivs: int = 4
+    prolog_prefetch_aivs: int = 4
     wait_oproj_prefetch_after_matmul: bool = False
 
     @property
