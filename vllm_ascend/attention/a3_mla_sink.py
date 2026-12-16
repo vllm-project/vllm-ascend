@@ -41,6 +41,17 @@ def get_a3_mla_ops():
         if exc.name == OPERATOR_MODULE:
             return None
         raise
+    except ImportError as exc:
+        from vllm_ascend.logger import init_logger_ascend
+
+        init_logger_ascend(__name__).warning_once(
+            "flash-attn-npu is installed but its native module failed to "
+            "import (%s); falling back to the default MLA attention path. "
+            "Rebuild flash-attn-npu against the installed torch-npu to "
+            "restore the A3 split-Q MLA fast path.",
+            exc,
+        )
+        return None
     attention = getattr(module, "flash_attn_with_kvcache", None)
     metadata = getattr(module, "get_scheduler_metadata", None)
     if callable(attention) and callable(metadata):
@@ -280,9 +291,9 @@ class A3MLAAdapter:
             return_softmax_lse=return_softmax_lse,
         )
         if return_softmax_lse:
-            if not isinstance(result, (tuple, list)) or len(result) != 4:
-                raise ValueError("A3 MLA must return (out, lse, out_accum, lse_accum)")
-            output, lse, _, _ = result
+            if not isinstance(result, (tuple, list)) or len(result) != 2:
+                raise ValueError("A3 MLA must return (out, lse)")
+            output, lse = result
             if lse.shape != (cfg.num_heads, tokens) or lse.dtype != torch.float32 or lse.device != device:
                 raise ValueError("A3 provider LSE must be FP32 [H,T] on the Query device")
         else:
@@ -294,6 +305,14 @@ class A3MLAAdapter:
             # The provider's empty/all-masked rows may carry +inf LSE.
             # Ordinary MLA needs normalized rows before V-up. DCP defers this
             # to its existing pack/combine kernels using the same output mask.
+            if lse is None and cfg.sliding_window is not None:
+                from vllm_ascend.ops.triton.a3_mla_mask_transpose import try_mask_transpose
+
+                # V-up consumes head-major rows. Mask while packing them so
+                # the projection does not have to copy a strided transpose.
+                packed = try_mask_transpose(output, output_mask)
+                if packed is not None:
+                    return packed, None
             output.masked_fill_(output_mask[:, None, None], 0)
             if lse is not None:
                 lse.masked_fill_(output_mask[None, :], -torch.inf)

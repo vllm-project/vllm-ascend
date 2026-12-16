@@ -25,6 +25,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
@@ -1010,7 +1011,16 @@ class NPUModelRunner(GPUModelRunner):
         Upstream warmup requests prompt_logprobs=1, which lmhead TP cannot
         serve, and fine-grained TP must dispatch through a captured graph, so a
         plain dummy forward would not exercise the same path.
+
+        LoRA is excluded for the same prompt-logprob reason: computing them runs
+        a second compute_logits over every scheduled token, and the punica
+        wrapper chooses the LoRA path from state cached by the previous step
+        instead of the current batch. With adapters loaded only for the dummy
+        runs, that second pass faults the device (ERR00100 on A2) inside the
+        prompt-logprob chunking and aborts engine startup.
         """
+        if getattr(self, "lora_config", None) is not None:
+            return False
         if lmhead_tp_enable():
             return False
         return not self._finegrained_tp_requires_graph
@@ -1079,7 +1089,7 @@ class NPUModelRunner(GPUModelRunner):
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
-            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+            cu_num_logits_np: npt.NDArray[np.int32] = np.arange(num_reqs + 1, dtype=np.int32)
             cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
             expanded_idx_mapping = idx_mapping
             expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
@@ -1113,7 +1123,7 @@ class NPUModelRunner(GPUModelRunner):
         # See _pad_query_start_loc_for_fia.
         # Inputs are still global here; eager PCP descriptors carry local counts.
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
-        query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
+        query_start_loc_np: npt.NDArray[np.int32] = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
@@ -1238,7 +1248,7 @@ class NPUModelRunner(GPUModelRunner):
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
-        seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
+        seq_lens_cpu_upper_bound_np: npt.NDArray[np.int32] = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
             num_computed_tokens_np,
             num_scheduled_tokens_upper_bound,
@@ -1810,7 +1820,9 @@ class NPUModelRunner(GPUModelRunner):
                 num_reqs_padded += 1
             return query_start_loc_np, num_reqs_padded
 
-        cumulative_padding = np.arange(1, num_padding_reqs + 1, dtype=np.int32) * num_padding_tokens // num_padding_reqs
+        cumulative_padding: npt.NDArray[np.int32] = (
+            np.arange(1, num_padding_reqs + 1, dtype=np.int32) * num_padding_tokens // num_padding_reqs
+        )
         query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = last_loc + cumulative_padding
         return query_start_loc_np, num_reqs_padded
 

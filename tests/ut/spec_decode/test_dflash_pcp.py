@@ -4,9 +4,12 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.config.vllm import set_current_vllm_config
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -50,10 +53,23 @@ def test_global_draft_batch_negotiates_its_own_capacity(monkeypatch, pcp_enabled
     assert received == [None if pcp_enabled else sync]
 
 
-@pytest.mark.parametrize("pcp_size,tp_size", [(1, 1), (1, 2), (2, 1), (2, 2), (8, 1)])
+def _candidate_model(head, capacity, top_k, *, excluded=0, scale=1.25, soft_cap=2.0):
+    config = MagicMock(model_config=None)
+    config.compilation_config.custom_ops = ["all"]
+    with set_current_vllm_config(config):
+        processor = LogitsProcessor(head.num_embeddings_padded - excluded, scale=scale, soft_cap=soft_cap)
+    return SimpleNamespace(
+        lm_head=head,
+        lmhead_tp_candidate_capacity=capacity,
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
+        candidate_logits_processor=processor,
+    )
+
+
+@pytest.mark.parametrize("pcp_size,tp_size,excluded", [(1, 1, 0), (1, 2, 5), (2, 1, 2), (2, 2, 0), (8, 1, 0)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 @pytest.mark.parametrize("vocab_range", ["small", "fp32_boundary", "above_fp32_boundary"])
-def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, tp_size, dtype, vocab_range):
+def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, tp_size, excluded, dtype, vocab_range):
     top_k, shard_size = 2, 4
     world_size = pcp_size * tp_size
     id_offset = {
@@ -76,14 +92,9 @@ def test_candidate_topk_covers_all_resident_vocab_shards(monkeypatch, pcp_size, 
             num_org_vocab_padding=1, org_vocab_start_index=id_offset + local_rank * shard_size
         ),
     )
-    model = SimpleNamespace(
-        lm_head=head,
-        lmhead_tp_candidate_capacity=2,
-        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
-        output_multiplier=1.0,
-        final_logit_softcapping=None,
-    )
-    logits[:, -1] = -float("inf")
+    # The draft cutoff can remove part or all of the final target shard.
+    model = _candidate_model(head, 2, top_k, excluded=excluded, scale=1.0, soft_cap=None)
+    logits[:, -max(1, excluded) :] = -float("inf")
     shard_values, shard_ids = [], []
     for rank in range(world_size):
         values, ids = logits[:, rank * shard_size : (rank + 1) * shard_size].topk(top_k, dim=-1)
@@ -180,13 +191,7 @@ def test_candidate_topk_lmhead_tp_preserves_each_dp_request(monkeypatch, rank, d
             num_org_vocab_padding=int(rank == world_size - 1), org_vocab_start_index=id_offset + rank * shard_size
         ),
     )
-    model = SimpleNamespace(
-        lm_head=head,
-        lmhead_tp_candidate_capacity=capacity,
-        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
-        output_multiplier=1.25,
-        final_logit_softcapping=2.0,
-    )
+    model = _candidate_model(head, capacity, top_k)
     ids, values = model_module.DFlash2Qwen3ForCausalLM.compute_candidates(model, hidden[rank, : counts[rank]])
     expected_values, expected_ids = full_logits[rank * capacity : rank * capacity + counts[rank]].topk(top_k, dim=-1)
     torch.testing.assert_close(ids, expected_ids + id_offset)
@@ -310,13 +315,7 @@ def test_candidate_topk_composes_standard_tp(monkeypatch, rank):
         num_embeddings_padded=fg_world * tp_world * shard_size,
         shard_indices=SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=rank * shard_size),
     )
-    model = SimpleNamespace(
-        lm_head=head,
-        lmhead_tp_candidate_capacity=capacity,
-        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
-        output_multiplier=1.25,
-        final_logit_softcapping=2.0,
-    )
+    model = _candidate_model(head, capacity, top_k)
     ids, values = model_module.DFlash2Qwen3ForCausalLM.compute_candidates(model, hidden[rank, : counts[rank]])
     expected_values, expected_ids = full_logits[rank * capacity : rank * capacity + counts[rank]].topk(top_k, dim=-1)
     torch.testing.assert_close(ids, expected_ids)

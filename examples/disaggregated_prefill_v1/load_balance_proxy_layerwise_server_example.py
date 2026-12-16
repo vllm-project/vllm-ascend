@@ -18,7 +18,6 @@
 # - Python 3.10+
 # - Install dependencies:
 #     pip install fastapi httpx regex uvicorn
-# - Copy this script alone; no other repository Python files are required.
 #
 # Step 1: Start Your Backend Servers
 # ----------------------------------
@@ -100,7 +99,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -110,8 +109,10 @@ from typing import TYPE_CHECKING, NamedTuple
 import httpx
 import regex as re
 import uvicorn
+from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
@@ -179,9 +180,14 @@ class SSEFrameParser:
         if not raw.strip():
             return None
         if not self._is_sse:
-            payload = json.loads(raw)
+            # A truncated or non-object plain JSON body is not a complete
+            # document; the caller decides what an EOF without one means.
+            try:
+                payload = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return None
             if not isinstance(payload, dict):
-                raise ValueError("Decoder response must be a JSON object")
+                return None
             return SSEFrame(payload, False, raw)
         # Preserve the existing tolerance for a valid final event without a
         # blank line, but never expose a partial JSON event to the client.
@@ -218,6 +224,23 @@ async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGene
         final_frame = parser.flush()
         if final_frame is not None:
             yield final_frame
+
+
+class RecomputeUnsupportedError(RuntimeError):
+    """Raised when a request cannot safely resume after recompute."""
+
+    code = "recompute_unsupported"
+
+
+class StopRecomputeUnsupportedError(RecomputeUnsupportedError):
+    """Raised when replay would reset stop-string matching across attempts."""
+
+    code = "stop_recompute_unsupported"
+
+
+class IncompleteNonStreamResponseError(RuntimeError):
+    """Raised when a non-streaming decode backend ends its response without a
+    complete JSON document (empty, sentinel-only or truncated body)."""
 
 
 # Add uvloop for faster event loop if available
@@ -454,7 +477,7 @@ class ProxyState:
             self.worker_token, ServerRole.PREFILL, server_key(server.host, server.port), token_count, kv_cache=True
         )
 
-    def select_decoder(self, token_count):
+    def select_decoder(self, token_count) -> int:
         key = self.scheduler.reserve(self.worker_token, ServerRole.DECODE, token_count)
         return self.decoder_indices[key]
 
@@ -697,12 +720,52 @@ def get_api_request_ids(api, req_id, req_data):
     return [get_api_request_id(api, req_id, prompt_idx) for prompt_idx in range(prompt_count)]
 
 
+def encode_response(payload: dict, is_sse: bool) -> bytes:
+    data = json.dumps(payload, ensure_ascii=False).encode()
+    return b"data: " + data + b"\n\n" if is_sse else data
+
+
+class CompletionStreamingResponse(StreamingResponse):
+    """Release the reservation even if sending the headers fails."""
+
+    def __init__(self, stream: AsyncGenerator[bytes, None], cleanup: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(stream, media_type="text/event-stream")
+        self.stream = stream
+        self.cleanup = cleanup
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    await self.stream.aclose()
+                finally:
+                    await self.cleanup()
+
+
 async def _handle_completions(api: str, request: Request):
+    cleanup_request_id: str | None = None
+    decoder_idx: int | None = None
+    decoder_score: float
+    stream_owns_cleanup = False
+
+    async def cleanup() -> None:
+        nonlocal decoder_idx, cleanup_request_id
+        with CancelScope(shield=True):
+            if decoder_idx is not None:
+                proxy_state.release_decoder(decoder_idx, decoder_score)
+                decoder_idx = None
+            if cleanup_request_id is not None:
+                await proxy_state.cleanup_request_batch(cleanup_request_id)
+                cleanup_request_id = None
+
     try:
         req_data = await request.json()
         req_body = await request.body()
         request_length = len(req_body)
-        request_id = await proxy_state.next_req_id()
+        request_id: str = await proxy_state.next_req_id()
+        cleanup_request_id = request_id
         request_ids_api = get_api_request_ids(api, request_id, req_data)
         proxy_state.register_request_batch(request_id, request_ids_api, req_data, request_length, api)
         req_data["kv_transfer_params"] = {
@@ -717,8 +780,6 @@ async def _handle_completions(api: str, request: Request):
         decoder_idx = proxy_state.select_decoder(decoder_score)
         decoder = proxy_state.decoders[decoder_idx]
         # logger.debug("Using %s %s", prefiller.url, decoder.url)
-        # Stream response from decoder
-        released_kv = False
 
         # Record request info for recompute
         stream_flag = bool(req_data.get("stream", False))
@@ -727,31 +788,41 @@ async def _handle_completions(api: str, request: Request):
         # while the non-streaming count comes from usage.completion_tokens, so
         # the unit is spelled out in the log field name.
         completion_count = "completion_frames" if stream_flag else "completion_tokens"
-        if "prompt" in req_data:
-            origin_prompt = req_data["prompt"]
-        elif chat_flag:
-            messages = req_data["messages"]
-            origin_prompt = messages[0].get("content", "")
-        else:
-            origin_prompt = ""
-        # refer to vLLM sampling_params: max_token default value
-        origin_max_tokens = req_data.get("max_tokens", 16)
+        messages = req_data.get("messages")
+        origin_prompt = messages[0].get("content") if messages else req_data.get("prompt")
+        # vLLM CompletionRequest uses 16 for both omitted and null max_tokens.
+        origin_max_tokens = req_data.get("max_tokens")
+        if origin_max_tokens is None:
+            origin_max_tokens = 16
 
         async def generate_stream():
-            nonlocal released_kv
+            nonlocal cleanup_request_id
+            attempt_id = request_id
+            public_response_id = None
             generated_token = ""
-            released_kv = False
+            next_logprob_offset = 0
             retry_count = 0
             retry = True
             completion_tokens = 0
+            # Non-streaming replies are assembled into one document instead of
+            # one JSON object per frame, so the accumulated document and whether
+            # a frame with choices ever arrived are tracked per decoder attempt.
+            received_document = False
+            final_document = None
             try:
                 while retry:
                     retry = False
+                    # Each decoder attempt emits a self-contained stream, so the
+                    # partially merged non-streaming document must be reset at
+                    # every attempt boundary.
+                    received_document = False
+                    final_document = None
+                    attempt_text_offset = next_logprob_offset
                     gen = stream_service_response_with_retry(
                         decoder.client,
                         api,
                         req_data,
-                        request_id=request_id,
+                        request_id=attempt_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
                     )
@@ -763,10 +834,30 @@ async def _handle_completions(api: str, request: Request):
                                 continue
                             chunk_json = frame.payload
                             chunk = frame.raw
+                            changed = False
+                            if public_response_id is None:
+                                public_response_id = chunk_json.get("id")
+                            elif retry_count and "id" in chunk_json and chunk_json["id"] != public_response_id:
+                                chunk_json["id"] = public_response_id
+                                changed = True
+                            usage = chunk_json.get("usage") or {}
                             choices = chunk_json.get("choices", [])
                             if not choices:
-                                yield chunk
+                                if not stream_flag:
+                                    # Non-streaming: merge usage and other
+                                    # non-choice fields into the final document
+                                    # instead of emitting a second JSON body.
+                                    if final_document is None:
+                                        final_document = dict(chunk_json)
+                                    else:
+                                        for k, v in chunk_json.items():
+                                            if k != "choices":
+                                                final_document[k] = v
+                                    continue
+                                yield encode_response(chunk_json, frame.is_sse) if changed else chunk
                                 continue
+                            if not stream_flag:
+                                received_document = True
 
                             choice = choices[0]
                             delta = choice.get("delta") or {}
@@ -774,14 +865,49 @@ async def _handle_completions(api: str, request: Request):
                             content = delta.get("content") or message.get("content") or choice.get("text") or ""
                             generated_token += content
 
+                            frame_end_offset = next_logprob_offset
+                            logprobs = choice.get("logprobs")
+                            if stream_flag and not chat_flag and logprobs is not None:
+                                offsets = logprobs.get("text_offset")
+                                tokens = logprobs.get("tokens")
+                                if offsets and tokens:
+                                    # Match vLLM's streaming cursor, including token_id placeholders.
+                                    frame_end_offset = attempt_text_offset + offsets[-1] + len(tokens[-1])
+                                    if attempt_text_offset:
+                                        logprobs["text_offset"] = [attempt_text_offset + offset for offset in offsets]
+                                        changed = True
+
                             stop_reason = choice.get("stop_reason")
-                            usage = chunk_json.get("usage", {})
                             completion_tokens = (
                                 (completion_tokens + 1)
                                 if stream_flag
                                 else (completion_tokens + usage.get("completion_tokens", 0))
                             )
                             if stop_reason == "recomputed":
+                                if not chat_flag and not isinstance(origin_prompt, str):
+                                    raise RecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; only a single text prompt "
+                                        "can be resumed. Please resend the complete request."
+                                    )
+                                if req_data.get("stop"):
+                                    raise StopRecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; resuming requests with stop strings "
+                                        "is unsupported because cross-attempt stop matching cannot be preserved. "
+                                        "Please resend the complete request."
+                                    )
+                                if any(
+                                    float(req_data.get(name) or 0) != 0
+                                    for name in ("frequency_penalty", "presence_penalty")
+                                ):
+                                    raise RecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; resuming with nonzero "
+                                        "frequency_penalty or presence_penalty would lose generated token counts. "
+                                        "Please resend the complete request."
+                                    )
+                                if len(request_ids_api) > 1 or (req_data.get("n") or 1) != 1:
+                                    raise RecomputeUnsupportedError(
+                                        "Cannot replay a recomputed multi-choice or batched completion"
+                                    )
                                 retry = True
                                 retry_count += 1
                                 previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
@@ -795,14 +921,11 @@ async def _handle_completions(api: str, request: Request):
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
                                 req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                                # The parent request id, unlike the pull-mode proxy, is
-                                # stable across a layerwise recompute round, so the
-                                # prefiller named below is the one that just failed.
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
                                     "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
                                     request_id,
-                                    proxy_state.req_to_prefiller.get(request_id, "-"),
+                                    proxy_state.req_to_prefiller.get(attempt_id, "-"),
                                     retry_count,
                                     len(generated_token),
                                     completion_count,
@@ -810,14 +933,57 @@ async def _handle_completions(api: str, request: Request):
                                     previous_max_tokens,
                                     req_data["max_tokens"],
                                 )
+                                # Isolate callbacks and completed P dispatch tasks by attempt.
+                                # A late callback from a retired attempt must never start the next one.
+                                await proxy_state.cleanup_request_batch(attempt_id)
+                                attempt_id = await proxy_state.next_req_id()
+                                cleanup_request_id = attempt_id
+                                proxy_state.register_request_batch(
+                                    attempt_id,
+                                    get_api_request_ids(api, attempt_id, req_data),
+                                    req_data,
+                                    request_length,
+                                    api,
+                                )
                                 break
-                            if retry_count > 0 and not stream_flag:
-                                if chat_flag:
-                                    choice["message"]["content"] = generated_token
+                            if not stream_flag:
+                                # Non-streaming: merge into final_document instead
+                                # of yielding a separate JSON object per frame.
+                                if retry_count:
+                                    if chat_flag:
+                                        choice["message"]["content"] = generated_token
+                                    else:
+                                        choice["text"] = generated_token
+                                if final_document is None:
+                                    final_document = dict(chunk_json)
                                 else:
-                                    choice["text"] = generated_token
-                                chunk = json.dumps(chunk_json).encode("utf-8")
-                            yield chunk
+                                    final_document["choices"] = choices
+                                    if "usage" in chunk_json:
+                                        final_document["usage"] = chunk_json["usage"]
+                                continue
+                            next_logprob_offset = frame_end_offset
+                            yield encode_response(chunk_json, frame.is_sse) if changed else chunk
+                    if not stream_flag and not retry:
+                        # A frame that only becomes complete at EOF (no trailing
+                        # blank line) is flushed by iter_response_frames, so its
+                        # content and retry signal are merged by the loop above.
+                        # The merged reply is complete only when a frame with
+                        # choices was received: a choices-less body (metadata or
+                        # usage only) still means the decode backend never
+                        # produced a document, so it goes down the 502 path below.
+                        if received_document and final_document is not None:
+                            yield json.dumps(final_document).encode("utf-8")
+                        else:
+                            # EOF arrived before any complete document: the decode
+                            # backend returned an empty, sentinel-only or truncated
+                            # body. Surface an upstream error instead of an empty 200.
+                            raise IncompleteNonStreamResponseError(
+                                f"decode backend returned no complete non-streaming response for request {request_id}"
+                            )
+            except IncompleteNonStreamResponseError:
+                # Propagate so the caller can answer with a 502 instead of an
+                # empty 200 body.
+                raise
             except Exception as e:
                 logger.error(
                     "Error during streaming from decoder %s: %s the aborted request %s "
@@ -831,6 +997,14 @@ async def _handle_completions(api: str, request: Request):
                     completion_tokens,
                     retry_count > 0,
                 )
+                if not stream_flag:
+                    # A non-streaming reply is one assembled document: swallowing
+                    # the error here would answer with a truncated JSON body, or
+                    # an empty 200 when the response never started, so surface it.
+                    raise
+                error_code = e.code if isinstance(e, RecomputeUnsupportedError) else "500"
+                yield encode_response({"error": {"message": str(e), "type": "server_error", "code": error_code}}, True)
+                yield b"data: [DONE]\n\n"
             finally:
                 # After streaming done, release tokens
                 logger.debug(
@@ -839,13 +1013,18 @@ async def _handle_completions(api: str, request: Request):
                     request_id,
                     retry_count,
                 )
-                proxy_state.release_decoder(decoder_idx, decoder_score)
-                await proxy_state.cleanup_request_batch(request_id)
+                await cleanup()
 
         if stream_flag:
-            return StreamingResponse(generate_stream(), media_type="text/event-stream")
-        else:
-            return StreamingResponse(generate_stream(), media_type="application/json")
+            response = CompletionStreamingResponse(generate_stream(), cleanup)
+            stream_owns_cleanup = True
+            return response
+        # Non-streaming: assemble the single JSON document and return it with a
+        # Content-Length instead of a chunked streaming response.
+        full_response = b""
+        async for chunk in generate_stream():
+            full_response += chunk
+        return Response(content=full_response, media_type="application/json")
     except Exception as e:
         import traceback
 
@@ -853,7 +1032,34 @@ async def _handle_completions(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
+        if isinstance(e, RecomputeUnsupportedError):
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": str(e),
+                        "type": "server_error",
+                        "code": e.code,
+                    }
+                },
+            )
+        if isinstance(e, IncompleteNonStreamResponseError):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": str(e),
+                        "type": "upstream_error",
+                        "code": "decode_backend_incomplete",
+                    }
+                },
+            )
         raise
+    finally:
+        # Until a streaming response takes ownership, setup failures and
+        # cancellation must release reservations even if the generator never ran.
+        if not stream_owns_cleanup:
+            await cleanup()
 
 
 @app.post("/v1/completions")

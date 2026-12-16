@@ -466,9 +466,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 False,
                 turboquant=get_ascend_config().enable_sparse_sfa_turboquant,
             )
-            if get_current_vllm_config().model_config.max_model_len > MAX_EXACT_FLOAT32_INTEGER:
+            # Auto-fit can lower max_model_len after layer construction, before graph capture.
+            model_config = vllm_config.model_config
+            native_int8 = get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            self._qli_model_config = model_config if native_int8 else None
+            if model_config.max_model_len > MAX_EXACT_FLOAT32_INTEGER:
                 raise ValueError("Sharded QLI's AiCore ID comparator supports at most 2**24 tokens.")
-            text_config = get_current_vllm_config().model_config.hf_text_config
+            text_config = model_config.hf_text_config
             expected_heads = getattr(text_config, "index_n_heads", getattr(text_config, "index_num_heads", self.n_head))
             if self.n_head != expected_heads:
                 raise ValueError("Sharded QLI requires complete replicated indexer heads on every DCP rank.")
@@ -1229,6 +1233,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.topk_tokens,
                 self._parallel_config.cp_kv_cache_interleave_size,
                 return_local=self._local_topk,
+                max_model_len=self._qli_model_config.max_model_len if self._qli_model_config is not None else None,
                 visible_lengths=pack_visible_lengths,
             )
         return DeviceOperator.indexer_select_post_process(

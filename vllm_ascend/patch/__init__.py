@@ -106,6 +106,13 @@
 #    Future Plan:
 #       Remove this patch when vLLM merge the PR.
 #
+#   Scheduler._get_local_prefix_cache_hit checks exact token hits across
+#   independent full-attention groups before a hybrid connector lookup.
+#   A partial tail and a complete block may occupy the same number of pages.
+#   Related upstream discussion: https://github.com/vllm-project/vllm/pull/69349
+#   Remove this override once all supported connector lookups validate
+#   coverage across full-attention groups before reporting a local prefix.
+#
 # ** 2. File: platform/patch_distributed.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `torch.distributed.all_reduce`, `torch.distributed.broadcast`
@@ -297,7 +304,7 @@
 #       together with entry 2 once upstream exposes the PD role.
 #   2. `get_kv_cache_config_from_groups` (in `vllm.v1.core.kv_cache_planning`
 #      on both supported versions, vLLM #61183),
-#      `HybridKVCacheCoordinator.find_longest_cache_hit` and
+#      `get_kv_cache_coordinator`, `HybridKVCacheCoordinator.find_longest_cache_hit` and
 #      `...find_longest_cache_hit_per_group`
 #    Why:
 #       On a pure PD prefill producer (`kv_transfer_config.is_kv_producer`
@@ -312,11 +319,14 @@
 #       attribute survives the scheduler-side deepcopy and is dropped by
 #       worker pickle IPC), read the PD role back in the coordinator, and
 #       skip the EAGLE drop in both lookup entry points on a pure producer.
+#       For a single full-attention group, the factory passes the producer
+#       exemption to Core's unitary coordinator via the use_eagle argument.
+#       Standalone unitary engines keep Core's draft replay policy.
 #       The EAGLE-group fallback marks FullAttention groups only.
 #       Checkpoint writes apply the role-gated drop to all Mamba managers,
 #       including unmarked target groups, matching the scheduler boundary.
 #    Related PR (if no, explain why):
-#       No upstream PR; producer-side drop exemption for hybrid PD.
+#       No upstream PR for the Ascend producer-side drop exemption.
 #    Future Plan:
 #       Remove once upstream exposes the PD role to the coordinator or
 #       removes the EAGLE last-block drop for verified prompt blocks.

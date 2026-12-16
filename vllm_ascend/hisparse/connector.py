@@ -33,6 +33,34 @@ class HiSparseConnector(CoreHiSparseConnector):
         worker._promote_imports = self._promote_imports
         self.connector_worker = worker
 
+    _restoring: set[str] | None = None
+
+    def enable_async_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.async_restore = True
+        else:
+            self._restoring = set()
+
+    def filter_restoring_requests(self, connector_output, metadata) -> None:
+        waiting = self._restoring
+        if waiting is None or not (waiting or connector_output.finished_recving):
+            return
+        if not connector_output.finished_recving and not (
+            metadata and (metadata.completed_transfer_counts or metadata.enqueued_transfer_counts)
+        ):
+            return
+        assert self.connector_scheduler is not None
+        coordinator = self.connector_scheduler.coordinator
+        waiting.update(connector_output.finished_recving or ())
+        ready = set()
+        for request_id in waiting:
+            state = coordinator.request_states.get(request_id)
+            # Ordinary spills do not block decode.
+            if state is None or not any(coordinator.pending_spills[i].restore for i in state.pending_pages.values()):
+                ready.add(request_id)
+        waiting.difference_update(ready)
+        connector_output.finished_recving = ready or None
+
     def bind_kv_cache_manager(self, kv_cache_manager):
         super().bind_kv_cache_manager(kv_cache_manager)
         if self._promote_imports:

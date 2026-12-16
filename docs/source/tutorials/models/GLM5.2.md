@@ -4,9 +4,11 @@
 
 !!! note
 
-    The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+    1. In addition to the configuration shown in this tutorial, you can deploy the model using the configurations and scripts provided by [vLLM Recipes](https://recipes.vllm.ai/zai-org/GLM-5.3).
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
+    2. The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+
+        **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2) uses a Mixture-of-Experts (MoE) architecture and targets complex systems engineering and long-horizon agentic tasks. [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) shares its base model with GLM-5.2 but has different post-training. This page covers both models; commands and validation results are version-specific unless explicitly stated otherwise.
 
@@ -2952,8 +2954,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     D0_IP="<D0_IP>"
     D1_IP="<D1_IP>"
 
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 0.0.0.0 --port 8000 \
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
+        --host "<PROXY_IP>" --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
@@ -3578,6 +3580,10 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     3. Wait for P0:8000 and all sixteen Decode APIs to become healthy. Start
        the [A3 PD proxy](#glm53-pd-a3-proxy) on a separate host, using the same
        Prefill endpoint and Decode ports 8000-8007. Its public port is 8000.
+       If `MooncakeConnectorV2` uses `use_layerwise=true`, use
+       `load_balance_proxy_layerwise_server_example.py` with a Decode-reachable
+       `--host`. See the [proxy guide](../features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment)
+       for callback ports based on `--port` and `--workers`.
     4. Send requests to the proxy using the served model name `glm5`:
 
     ```shell

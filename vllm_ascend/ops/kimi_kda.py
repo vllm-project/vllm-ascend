@@ -319,6 +319,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
+        spec = vllm_config.speculative_config
+        self._adaptive_verification = spec is not None and spec.enable_adaptive_verification
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
         self._packed_conv_eligible = False
         fine_tp = getattr(vllm_config, "additional_config", {}).get("finegrained_tp_config", {})
@@ -592,6 +594,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         packed_qkv_beta = None
         received_for_conv = None
         qkv_beta_ready = None
+        exchange_work = None
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
@@ -599,11 +602,20 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # The exchange must wait for packing, and can start while G runs on main.
                 qkv_beta_ready = main.record_event()
+            elif self._packed_conv_eligible and not get_mrv2_in_profile_run():
+                # Match the all_to_all_single layout. Keep both buffers on main
+                # and join the process-group work before consuming the output.
+                received = torch.empty_like(packed_qkv_beta)
+                exchange_work = torch.distributed.all_to_all_single(
+                    received, packed_qkv_beta, group=layout.group.device_group, async_op=True
+                )
         gate = self.g_proj(gate_hidden)[0]
         if gate_layout.group is not None:
             gate = gate.contiguous()
         if packed_qkv_beta is not None:
-            if qkv_beta_ready is not None:
+            if exchange_work is not None:
+                exchange_work.wait()
+            elif qkv_beta_ready is not None:
                 with npu_stream_switch(aux):
                     aux.wait_event(qkv_beta_ready)
                     packed_qkv_beta.record_stream(aux)
@@ -880,6 +892,30 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         *,
         num_accepted_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # A3 FLA bounds each accepted offset by this request's query length,
+        # even though it selects a slot from the previous verification step.
+        # Fixed-width batches filling every slot need no copy. Adaptive
+        # graphs can replay shorter queries in a full-sized token buffer.
+        if (
+            num_accepted_tokens is not None
+            and (q.shape[1] != state_indices.numel() or self._adaptive_verification)
+            and get_ascend_device_type() == AscendDeviceType.A3
+        ):
+            # Convolution used the original offsets. Rebase only recurrence
+            # inputs for active short rows, preserving the output slot table.
+            width = state_indices.shape[1]
+            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+            count = num_accepted_tokens
+            col = (count.long() - 1).clamp(0, width - 1)
+            src = state_indices.gather(1, col[:, None]).squeeze(1)
+            dst = state_indices[:, 0]
+            move = (lengths > 0) & (count > lengths) & (count <= width) & (src > 0) & (dst > 0)
+            state_copy = self._ascend_kda_state_copy
+            if state_copy is None:
+                raise RuntimeError("Short KDA verification requires an initialized state copy plan")
+            selected = state_copy.gather(recurrent_state, torch.where(move, src, -1), None)
+            state_copy.scatter(recurrent_state, selected, torch.where(move, dst, -1))
+            num_accepted_tokens = torch.where(move, 1, count)
         return run_recurrent_kda(
             q,
             k,

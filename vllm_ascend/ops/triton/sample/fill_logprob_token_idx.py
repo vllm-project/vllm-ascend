@@ -32,30 +32,35 @@ def _fill_logprob_token_ids_kernel(
     req_state_idx = tl.load(expanded_idx_mapping_ptr + batch_idx)
     num_custom = tl.load(num_per_req_token_ids_ptr + req_state_idx)
 
+    tid_base = out_token_ids_ptr + batch_idx * out_token_ids_stride + 1
+    mask_base = out_valid_mask_ptr + batch_idx * out_valid_mask_stride + 1
     block_size: tl.constexpr = min(PADDED_COLS, COL_BLOCK_SIZE)
-    for start in range(0, PADDED_COLS, block_size):
-        col = start + tl.arange(0, block_size)
-        tid_base = out_token_ids_ptr + batch_idx * out_token_ids_stride + 1
-        mask_base = out_valid_mask_ptr + batch_idx * out_valid_mask_stride + 1
 
-        if num_custom > 0:
-            # Override topk with per-request custom tokens.
-            src = per_req_token_ids_ptr + req_state_idx * per_req_token_ids_stride
-            valid = col < num_custom
-            # fix dynamic addr ptr by placing load inside the if-else block
+    # Bound each branch loop by its actual column count and keep tl.store
+    # inside each branch so Triton-Ascend sees a direct prefix mask
+    # (col < limit) and lowers to bounded subview stores instead of
+    # falling back to full-block read-modify-write (e.g., on A2/A3) or
+    # masked indirect stores (e.g., on A5).
+    if num_custom > 0:
+        # Override topk with per-request custom tokens.
+        src = per_req_token_ids_ptr + req_state_idx * per_req_token_ids_stride
+        custom_cols = tl.minimum(num_custom, PADDED_COLS)
+        for start in range(0, custom_cols, block_size):
+            col = start + tl.arange(0, block_size)
+            valid = col < custom_cols
             tokens = tl.load(src + col, mask=valid, other=0).to(tl.int64)
-        else:
-            # Fill with topk indices (no-op when NUM_TOPK == 0).
-            valid = col < NUM_TOPK
-            if NUM_TOPK > 0:
-                # fix dynamic addr ptr by placing load inside the if-else block
-                src = topk_indices_ptr + batch_idx * topk_indices_stride
-                tokens = tl.load(src + col, mask=valid, other=0).to(tl.int64)
-            else:
-                tokens = tl.full([block_size], 0, tl.int64)
-
-        tl.store(tid_base + col, tokens, mask=valid)
-        tl.store(mask_base + col, tl.full([block_size], 1, tl.int1), mask=valid)
+            tl.store(tid_base + col, tokens, mask=valid)
+            tl.store(mask_base + col, tl.full([block_size], 1, tl.int1), mask=valid)
+    elif NUM_TOPK > 0:
+        # Fill with topk indices (no-op when NUM_TOPK == 0).
+        src = topk_indices_ptr + batch_idx * topk_indices_stride
+        topk_cols: tl.constexpr = min(NUM_TOPK, PADDED_COLS)
+        for start in range(0, topk_cols, block_size):
+            col = start + tl.arange(0, block_size)
+            valid = col < topk_cols
+            tokens = tl.load(src + col, mask=valid, other=0).to(tl.int64)
+            tl.store(tid_base + col, tokens, mask=valid)
+            tl.store(mask_base + col, tl.full([block_size], 1, tl.int1), mask=valid)
 
 
 def fill_logprob_token_ids(

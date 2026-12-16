@@ -1,0 +1,8 @@
+pr: 26381
+entries:
+  - category: dependency
+    text: >-
+      Building or installing vLLM Ascend now requires triton-ascend
+      3.6.0+dev20261215 in place of 3.6.0.post2. Include the Ascend nightly
+      index (https://repo.huaweicloud.com/ascend/repos/pypi/nightly) or a
+      mirror that provides this wheel for your platform.

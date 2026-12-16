@@ -269,9 +269,12 @@ def _compress_qsa_groups_kernel(
             tl.where((offsets % 3 == 2) & (offsets < 3 * MROPE_SECTION_W), 2, 0),
         )
         if LOAD_ROPE_POSITIONS:
-            # The three position axes occupy a power-of-two vector of 4 lanes;
-            # axis is always 0/1/2, so the padded fourth lane is never selected.
-            rotary_position = tl.gather(position_values, axis, axis=0)
+            # Ascend gather cannot take INT64 data. Each reduction keeps one
+            # exact position from the four lanes and ignores the padding lane.
+            pos_t = tl.sum(tl.where(position_dims == 0, position_values, 0), axis=0)
+            pos_h = tl.sum(tl.where(position_dims == 1, position_values, 0), axis=0)
+            pos_w = tl.sum(tl.where(position_dims == 2, position_values, 0), axis=0)
+            rotary_position = tl.where(axis == 0, pos_t, tl.where(axis == 1, pos_h, pos_w))
         else:
             rotary_position = position_values
         rotary_position = tl.minimum(tl.maximum(rotary_position, 0), ROTARY_CACHE_ROWS - 1)
