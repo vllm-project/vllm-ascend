@@ -26,7 +26,7 @@ class LaunchRecorder:
 def host_functions():
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     names = {"summary_layout", "_summary_quantization_layout", "update_decode", "update_verify", "update_prefill"}
-    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    selected: list[ast.stmt] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     scope = {
         "torch": torch,
         "PROXY_DIM": 256,

@@ -129,7 +129,7 @@ def test_indexer_input_precision_output_before_int8(heads, position_dtype, dtype
     cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(dtype)
     positions = torch.arange(7, 7 + tokens, dtype=position_dtype)
 
-    def split(value):
+    def split(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return (
             value[:, : heads * PROXY],
             value[:, heads * PROXY : (heads + 1) * PROXY],

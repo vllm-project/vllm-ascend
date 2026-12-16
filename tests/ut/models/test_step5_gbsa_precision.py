@@ -25,8 +25,10 @@ def test_metadata_and_attention_use_matching_precision(monkeypatch, device_type,
     metadata_call = Mock(return_value=schedule)
     attention_call = Mock(return_value=(expected_output, None))
     cann_module = ModuleType("cann_ops_transformer.ops.attention.generic_block_sparse_attention")
-    cann_module.generic_block_sparse_attention_metadata = metadata_call
-    cann_module.generic_block_sparse_attention = attention_call
+    cann_module.__dict__.update(
+        generic_block_sparse_attention_metadata=metadata_call,
+        generic_block_sparse_attention=attention_call,
+    )
     monkeypatch.setitem(sys.modules, cann_module.__name__, cann_module)
     monkeypatch.setattr(gbsa, "append_current_region", lambda *args, **kwargs: (indices, counts))
 

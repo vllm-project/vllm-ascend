@@ -21,7 +21,7 @@ def adapter(monkeypatch):
     if npu is None:
         npu = ModuleType("torch_npu")
         monkeypatch.setitem(sys.modules, "torch_npu", npu)
-    calls = []
+    calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
 
     def quant_matmul(left, right, scale, *, output_dtype):
         assert left.dtype == right.dtype == torch.int8
@@ -34,6 +34,7 @@ def adapter(monkeypatch):
     monkeypatch.setattr(npu, "npu_quant_matmul", quant_matmul, raising=False)
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/step5/ops/indexer_region_score.py"
     spec = importlib.util.spec_from_file_location("step5_indexer_int8_under_test", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module, calls

@@ -10,6 +10,7 @@ import ast
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -20,14 +21,14 @@ SOURCES = ROOT / "vllm_ascend/models/step5"
 
 
 def cache_scope():
-    scope = {"__name__": __name__}
+    scope: dict[str, Any] = {"__name__": __name__}
     path = SOURCES / "summary_cache.py"
     exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), scope)
     return scope
 
 
 def load_node(path, name, scope, parent=None):
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree: ast.Module | ast.ClassDef = ast.parse(path.read_text(encoding="utf-8"))
     if parent is not None:
         tree = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == parent)
     node = next(node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == name)
@@ -182,7 +183,7 @@ def test_model_folds_query_scale_once_without_moving_signed_weights_before_relu(
 
 
 def test_hardware_profile_selects_int8_only_for_a3_and_keeps_gbsa_precision():
-    scope = {"__name__": __name__}
+    scope: dict[str, Any] = {"__name__": __name__}
     hardware = ROOT / "vllm_ascend/device/hardware.py"
     exec(compile(hardware.read_text(encoding="utf-8"), str(hardware), "exec"), scope)
     scope["get_device_config"] = lambda: SimpleNamespace(_device_type=scope["AscendDeviceType"].A3)

@@ -9,6 +9,7 @@ import ast
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/models/step5/sparse_attention.py"
 
@@ -41,7 +42,7 @@ class TestStep5EagerRegionBound(unittest.TestCase):
             for node in self.tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "_eager_decode_region_bound"
         )
-        scope = {"CommonAttentionMetadata": object}
+        scope: dict[str, Any] = {"CommonAttentionMetadata": object}
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), scope)
         self.bound = scope[node.name]
 

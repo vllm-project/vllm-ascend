@@ -13,6 +13,7 @@ import ast
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/models/step5/cache_config.py"
 MAIN_PAGE = 128 * 2 * 192 * 2
@@ -66,9 +67,11 @@ class TestStep5PPCachePlanes(unittest.TestCase):
             "get_step5_pool_bytes_per_block",
             "get_step5_kv_cache_config_from_groups",
         }
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        functions: list[ast.stmt] = [
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
+        ]
         self.profile = SimpleNamespace(step5_indexer_dtype="int8")
-        self.scope = {
+        self.scope: dict[str, Any] = {
             "get_current_hardware_profile": lambda: self.profile,
             "KVCacheGroupSpec": SimpleNamespace,
             "UniformTypeKVCacheSpecs": UniformSpecs,
@@ -96,7 +99,7 @@ class TestStep5PPCachePlanes(unittest.TestCase):
         self.assertEqual(result.num_blocks, blocks)
         self.assertEqual(len(tensors), len(owners))
         self.assertTrue(all(tensor.size == blocks * envelope for tensor in tensors))
-        starts = {}
+        starts: dict[int, int] = {}
         spans = []
         for tensor in tensors:
             self.assertEqual(starts.setdefault(tensor.offset, tensor.block_stride), tensor.block_stride)
