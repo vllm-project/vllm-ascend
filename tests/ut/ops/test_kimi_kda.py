@@ -27,7 +27,6 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
@@ -46,13 +45,12 @@ def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():
             head_parallel=True,
         )
     assert tuple(linear.weight.shape) == (10, 6)
-    if not vllm_version_is("0.34.0"):
-        # The head-parallel path bypasses the merged-layer constructor.
-        assert linear._checkpoint_output_sizes == [4, 8, 8]
-        assert not getattr(linear.weight, "fill_on_reload", False)
-        linear.weight.data.fill_(3)
-        linear._zero_output_padding(linear.weight)
-        torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
+    # The head-parallel path bypasses the merged-layer constructor.
+    assert linear._checkpoint_output_sizes == [4, 8, 8]
+    assert not getattr(linear.weight, "fill_on_reload", False)
+    linear.weight.data.fill_(3)
+    linear._zero_output_padding(linear.weight)
+    torch.testing.assert_close(linear.weight, torch.full_like(linear.weight, 3))
 
 
 class _RecordingLinear(nn.Module):
@@ -62,6 +60,21 @@ class _RecordingLinear(nn.Module):
 
     def forward(self, _input: torch.Tensor):
         return self.output, None
+
+
+@pytest.mark.parametrize("backend", ["triton", "flashkda", "flashinfer"])
+def test_ascend_kda_does_not_advertise_internal_prefill_checkpoints(backend):
+    from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
+
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.kda_prefill_backend = backend
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        compilation_config=SimpleNamespace(static_forward_context={"kda": attention}),
+    )
+    assert attention.get_cache_checkpoint_alignment() is None
+    assert get_kv_cache_checkpoint_alignment(config) is None
 
 
 @pytest.mark.parametrize("enabled", [False, True])

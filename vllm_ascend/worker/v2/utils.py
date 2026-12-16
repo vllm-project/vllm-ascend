@@ -31,7 +31,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         static_forward_context: dict[str, Any],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
-        cache_dtype: str | None = None,
         excluded_cache_components: set[tuple[str, int]] | None = None,
     ) -> None:
         # The upstream constructor changed between v0.28 and main. Set the two
@@ -40,21 +39,18 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         self.device = device
         self._meta = None
         runner_only_attn_layers = runner_only_attn_layers or set()
-        excluded_cache_components = excluded_cache_components or set()
+        excluded_cache_components = set(excluded_cache_components or ())
         groups = list(attn_groups_iter)
-        # The 4th component of an mxfp8 tuple is the static checkpoint V
-        # scale: clearing a recycled block must preserve it.
         layer_caches: dict[str, Any] = {}
         for group in groups:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
                 layer_obj = static_forward_context[layer_name]
-                kv_cache = layer_obj.kv_cache
-                layer_dtype = getattr(layer_obj, "kv_cache_dtype", None) or cache_dtype
-                if layer_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
-                    kv_cache = kv_cache[:3]
-                layer_caches[layer_name] = kv_cache
+                layer_caches[layer_name] = layer_obj.kv_cache
+                excluded_cache_components.update(
+                    (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
+                )
         component_count = 1
         for kv_cache in layer_caches.values():
             if isinstance(kv_cache, (tuple, list)):
@@ -69,7 +65,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 for layer_name in group.layer_names:
                     if layer_name in runner_only_attn_layers:
                         continue
-                    # Offload TopK views are query-row scratch, not paged KV.
+                    # Preserve static layer data and offload scratch views at their original indices.
                     if (layer_name, component_id) in excluded_cache_components:
                         continue
                     kv_cache = layer_caches[layer_name]

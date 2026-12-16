@@ -946,22 +946,12 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
-def scheduler_collects_stats(scheduler: object) -> bool:
-    """Read the stats flag shared by the scheduler and its KV cache manager."""
-    name = "log_stats" if vllm_version_is("0.34.0") else "collect_stats"
-    return bool(getattr(scheduler, name))
-
-
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
-    if vllm_version_is("0.34.0"):
-        return config.use_eagle()
     return config.uses_target_hidden_states
 
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
-    if vllm_version_is("0.34.0"):
-        return cache_config.mamba_cache_mode
     return "align" if cache_config.enable_prefix_caching else "none"
 
 
@@ -1641,10 +1631,12 @@ def should_skip_allreduce_across_dp_group(
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.draft_model_config is not None
         and vllm_config.parallel_config.data_parallel_size > 1
-        and vllm_config.parallel_config.enable_expert_parallel
-        and is_drafter_moe_model(vllm_config)
     ):
-        return False
+        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
+            return False
+        # DFly also needs the group vote when only the embedding is sharded.
+        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
+            return False
 
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":

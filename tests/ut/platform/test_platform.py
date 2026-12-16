@@ -116,7 +116,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
         SimpleNamespace(block_size=768, prefix_cacheable=True),
         SimpleNamespace(block_size=384, prefix_cacheable=True),
     ]
-    groups = [SimpleNamespace(kv_cache_spec=layout) for layout in layouts] if vllm_version_is("0.34.0") else layouts
+    groups = layouts
     local_groups = [groups[1]]
     with (
         patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
@@ -268,12 +268,8 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     )
     assert config.cache_config.block_size == 64
     layout = SimpleNamespace(block_size=768, prefix_cacheable=True)
-    if vllm_version_is("0.34.0"):
-        groups = [SimpleNamespace(kv_cache_spec=layout)]
-        grouping_method = "paired_sfa_cache_groups"
-    else:
-        groups = [layout]
-        grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
+    groups = [layout]
+    grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
         patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),
@@ -582,7 +578,7 @@ def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interl
         return
     _validate_initial_dcp_kv_interleave(config)
     layout = SimpleNamespace(block_size=128, prefix_cacheable=True)
-    groups = [SimpleNamespace(kv_cache_spec=layout)] if vllm_version_is("0.34.0") else [layout]
+    groups = [layout]
     adjust_dcp_kv_cache_interleave_size(config, groups)
     assert config.parallel_config.cp_kv_cache_interleave_size == 128
     _validate_initial_dcp_kv_interleave(config)
@@ -702,11 +698,10 @@ def test_qsa_validates_auto_interleave_after_kv_grouping():
     _validate_target_dcp_config(config)
     _validate_initial_dcp_kv_interleave(config)
     assert parallel.cp_kv_cache_interleave_size == 1
-    spec = SimpleNamespace(block_size=126, prefix_cacheable=True)
-    group = SimpleNamespace(kv_cache_spec=spec) if vllm_version_is("0.34.0") else spec
+    group = SimpleNamespace(block_size=126, prefix_cacheable=True)
     with pytest.raises(ValueError, match="divisible by compression ratio"):
         adjust_dcp_kv_cache_interleave_size(config, [group])
-    spec.block_size = 128
+    group.block_size = 128
     adjust_dcp_kv_cache_interleave_size(config, [group])
     assert parallel.cp_kv_cache_interleave_size == 128
 
@@ -1175,7 +1170,7 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
         dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             _fix_upstream_eplb_config(vllm_config, dynamic_config)
         else:
             with self.assertRaisesRegex(ValueError, "rebalance=True"):
