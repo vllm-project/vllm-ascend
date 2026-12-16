@@ -337,20 +337,24 @@ def fa3(monkeypatch):
     return Proxy()
 
 
-@pytest.mark.parametrize("pcp_size, expected", [(1, None), (2, 5)])
-def test_fa3_pcp_reorder_threshold(fa3, pcp_size, expected):
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,threshold,supports_update",
+    [(1, 1, None, True), (2, 1, 5, True), (1, 2, None, False), (2, 2, 1, False)],
+)
+def test_fa3_context_parallel_metadata(fa3, pcp_size, dcp_size, threshold, supports_update):
     from vllm.v1.attention.backend import AttentionBackend
 
     assert AttentionBackend.supports_pcp.__func__(fa3.AscendFlashAttentionBackend)
 
     config = NS(
-        parallel_config=NS(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=1),
+        parallel_config=NS(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size),
         speculative_config=NS(num_speculative_tokens=3, max_num_new_slots_for_drafting=1),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode=None),
     )
     builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=128), [], config, torch.device("cpu"))
-    assert builder.reorder_batch_threshold == expected
+    assert builder.reorder_batch_threshold == threshold
+    assert builder.supports_draft_decode_metadata_update is supports_update
 
 
 @pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
@@ -584,7 +588,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
         connector_layout.assert_called_once_with(config)
     if draft_kv_dtype is not None:
         assert draft_config.cache_config.kv_cache_layout is None
-    config.parallel_config = NS(prefill_context_parallel_size=1)
+    config.parallel_config = NS(prefill_context_parallel_size=1, decode_context_parallel_size=1)
     config.scheduler_config = NS(max_num_seqs=2)
     config.compilation_config = NS(
         cudagraph_capture_sizes=[], cudagraph_mode=None, static_forward_context={"draft": NS(impl=impl)}
@@ -795,6 +799,27 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
 
 
+def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.block_size = 128
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    captured = torch.zeros(1, dtype=torch.int32)
+    metadata = NS(
+        scheduler_metadata={spec: captured},
+        seq_lens=torch.tensor([127], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        block_tables=torch.zeros((1, 2), dtype=torch.int32),
+        max_query_len=1,
+        causal=True,
+    )
+    fa3.get_scheduler_metadata.side_effect = lambda **kwargs: kwargs["cache_seqlens"].clone()
+    for length in (128, 129):
+        metadata.seq_lens.fill_(length)
+        builder.update_draft_decode_metadata(metadata)
+        assert metadata.scheduler_metadata[spec] is captured
+        assert captured.item() == length
+
+
 def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.device = torch.device("cpu")
@@ -910,7 +935,7 @@ def test_scheduler_warmup_precedes_metadata_builder(
         speculative_config=NS(method=method, enforce_eager=eager) if method else None,
         model_config=NS(dtype=torch.float16),
         cache_config=NS(block_size=block_size),
-        parallel_config=NS(prefill_context_parallel_size=1),
+        parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(
             cudagraph_capture_sizes=[],
