@@ -418,6 +418,49 @@ def _call_lim(ops, cache, leader, scale_dtype=torch.float16):
     return plan
 
 
+def test_long_decode_request_falls_back():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
+    # [15, 1] passes an average-length check, but the first request exceeds
+    # LIM's 14 query rows; the plan then falls back to swap_in.
+    metadata = _make_metadata([15, 1], [256, 256])
+    metadata.max_decode_query_len = 15
+    assert ops.plan_for_batch(cache, leader, metadata) is None
+    metadata = _make_metadata([14, 1], [256, 256])
+    metadata.max_decode_query_len = 14
+    assert ops.plan_for_batch(cache, leader, metadata) is not None
+
+
+def test_payload_is_allocated_once_and_keeps_the_activation_dtype():
+    ops = _make_ops()
+    # The KV dtype primes the buffer so the memory is profiled.
+    ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.int8)
+    assert ops.copy_out.dtype == torch.int8
+    switched = ops._ensure_payload(torch.bfloat16)
+    # Every layer's lookup primes again with the KV dtype: it must not undo the
+    # activation dtype the first Copy-SFA call switched to.
+    ops.configure_payload(num_heads=8, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.int8)
+    assert ops.copy_out is switched
+
+
+def test_reserved_pool_is_replaced_only_before_the_first_lim_call():
+    ops = _make_ops()
+    ops.reserve_pool(4)
+    reserved = ops.cache_slots
+    assert reserved.shape == (ops.max_num_reqs + 1, 4 * BLOCK)
+    # The index table is wider than reserved: the first LIM call replaces the
+    # pool. Afterwards its address is baked into captured graphs.
+    ops._native = _KernelStub()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    _call_lim(ops, cache, leader)
+    assert ops.cache_slots is not reserved
+    assert ops.cache_slots.shape == (ops.max_num_reqs + 1, 20 * BLOCK)
+    with pytest.raises(RuntimeError, match="width changed"):
+        ops._pool(4)
+
+
 def test_lim_call_passes_the_kernel_contract():
     ops = _make_ops()
     cache, leader = _make_handles()

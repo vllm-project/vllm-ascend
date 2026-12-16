@@ -1341,6 +1341,13 @@ def test_negative_prefill_length_keeps_the_capacity_of_valid_rows(prefill_mask_b
     assert capacities == [2]
 
 
+def test_metadata_reports_the_longest_decode_request(prefill_mask_builder):
+    # From the scheduler's CPU query boundaries: [15, 1] must not pass as an
+    # average of 8 rows.
+    assert prefill_mask_builder([0, 15, 16], 16, num_decodes=2).max_decode_query_len == 15
+    assert prefill_mask_builder([0, 4], 4, num_decodes=0).max_decode_query_len == 0
+
+
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype):
     rows = 3

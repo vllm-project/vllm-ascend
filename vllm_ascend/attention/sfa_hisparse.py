@@ -148,6 +148,16 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
     c8_overlap: bool = False
+    # Query rows of the longest decode request; 0 when there is none or the
+    # scheduler's CPU query boundaries are unavailable.
+    max_decode_query_len: int = 0
+
+
+def _max_decode_query_len(common_attn_metadata, num_decodes: int) -> int:
+    boundaries = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+    if num_decodes <= 0 or boundaries is None:
+        return 0
+    return int(torch.diff(boundaries[: num_decodes + 1].to(torch.int64)).max())
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
@@ -177,6 +187,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index))
         metadata.num_reqs = common_attn_metadata.num_reqs
         metadata.c8_overlap = metadata.num_decode_tokens > 0
+        # From the scheduler's CPU query boundaries: no device read.
+        metadata.max_decode_query_len = _max_decode_query_len(common_attn_metadata, metadata.num_decodes)
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
