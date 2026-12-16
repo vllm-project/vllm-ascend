@@ -1,0 +1,9 @@
+pr: 26467
+entries:
+  - category: performance
+    text: >-
+      On A3, MiniMax-M3.1-Flash W8A8 shared experts with TP8 sequence parallelism
+      now exchange INT8 activations and row scales during unpadded 16K and 32K
+      prefill steps, reducing shared-expert input communication without a new setting.
+    model: MiniMax-M3.1-Flash
+    hardware: [A3]
