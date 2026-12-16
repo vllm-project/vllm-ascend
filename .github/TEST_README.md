@@ -111,9 +111,9 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 |------|------|
 | `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
-| `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
-| `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
-| `.github/workflows/scripts/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
+| `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
+| `.github/workflows/configs/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
 `runner_mapping` maps test paths to default logical partitions such as
 `a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
@@ -206,7 +206,7 @@ The directory decides the default runner. The routing metadata needs no other ch
 
 ## Adding a Curated Suite
 
-Add a named list to `curated_tests` in `.github/workflows/scripts/test_config.yaml`:
+Add a named list to `curated_tests` in `.github/workflows/configs/test_config.yaml`:
 
 ```yaml
 curated_tests:
