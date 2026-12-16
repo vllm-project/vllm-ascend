@@ -28,6 +28,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     GM_ADDR stats,
     GM_ADDR workspace, GM_ADDR tiling) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIV_1_0);
     GET_TILING_DATA(tilingData, tiling);
     (void)workspace;
 
@@ -78,7 +79,12 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[24] = tilingData.byteMissMask;
     AscendC::TPipe pipe;
     Resolver resolver(descriptor, pipe);
-    resolver.Process();
+    if (TILING_KEY_IS(2)) {
+        resolver.Process();
+        resolver.AccumulateStats();
+    } else if (TILING_KEY_IS(0)) {
+        resolver.Process();
+    }
 }
 
 #else

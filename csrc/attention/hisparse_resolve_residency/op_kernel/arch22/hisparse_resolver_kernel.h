@@ -1158,7 +1158,6 @@ public:
             ResetGroupState();
             ProcessBlock(block);
         }
-        AccumulateStats();
     }
 
     __aicore__ inline void ProcessBlock(int32_t block)

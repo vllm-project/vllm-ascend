@@ -243,6 +243,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                     OP_LOGE(context->GetNodeName(), "Cannot schedule resolver statistics."),
                     return ge::GRAPH_FAILED);
     }
+    context->SetTilingKey(reduceStats ? 2 : 0);
     context->SetBlockDim(blocks);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
