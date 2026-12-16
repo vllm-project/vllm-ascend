@@ -106,6 +106,7 @@ class BigTensorLoader(BigTensorDefaultLoader):
         weight_nz_mode = additional_config.get("weight_nz_mode", 1)
         return {
             "model": model_config.model,
+            "revision": getattr(model_config, "revision", None),
             "dtype": str(model_config.dtype).replace("torch.", ""),
             "quantization": model_config.quantization,
             "tp": pc.tensor_parallel_size,
@@ -452,6 +453,8 @@ class BigTensorLoader(BigTensorDefaultLoader):
         """Refuse to restore a snapshot converted under a different config
         (model/dtype/quant/parallel layout)."""
         if saved_fp is None:
+            if fingerprint and fingerprint.get("revision") is not None:
+                raise RuntimeError("snapshot restore: cannot verify the requested model revision without a fingerprint")
             logger.warning(
                 "snapshot restore: snapshot predates config fingerprinting; skipping (model/parallel layout) validation"
             )
