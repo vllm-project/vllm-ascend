@@ -217,8 +217,10 @@ class UrmaGroup:
                 result = resolve_residency(*args, **kwargs)
             finally:
                 self._capture.reset(token)
-            if capture.next_follower not in (0, len(followers)):
-                raise RuntimeError("HiSparse URMA intercepted only part of a four-layer decode group")
+            if capture.next_follower != len(followers):
+                raise RuntimeError(
+                    f"HiSparse URMA expected {len(followers)} follower gathers in order, got {capture.next_follower}"
+                )
             return result
 
         return _swap_in
@@ -228,13 +230,13 @@ class UrmaGroup:
         from .urma_sync import defer_follower_wait
 
         capture = self._capture.get()
-        if capture is None:
+        if capture is None or ops is capture.leader.cache_ops:
             return False
         if (
             capture.next_follower >= len(capture.followers)
             or ops is not capture.followers[capture.next_follower].cache_ops
         ):
-            return False
+            raise RuntimeError("HiSparse URMA received out-of-order or unexpected follower gather")
         if capture.next_follower == 0:
             capture.ticket = prefetch_followers(
                 capture.leader,

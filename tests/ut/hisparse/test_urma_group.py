@@ -37,6 +37,7 @@ def _make_case():
     members = [SimpleNamespace(draft_layer=False) for _ in range(4)]
 
     def fake_swap_in(*_args, **_kwargs):
+        assert not dispatch.gather_follower(leader.cache_ops, None, None, None)
         for f in followers:
             assert dispatch.gather_follower(
                 f.cache_ops,
@@ -104,6 +105,41 @@ def test_standalone_select_swap_in_and_gather_follower():
 
     assert calls[0] == ("prefetch", 3, (4, 8))
     assert sum(1 for c in calls if c[0] == "wait") == 3
+
+
+@pytest.mark.parametrize(
+    "order,match",
+    [
+        ((), "expected 3 follower gathers in order, got 0"),
+        ((1, 2), "expected 3 follower gathers in order, got 2"),
+        ((3, 2), "out-of-order"),
+        ((1, 3), "out-of-order"),
+        ((1, 1), "out-of-order"),
+        ((1, 2, 3, 3), "out-of-order"),
+    ],
+)
+def test_select_swap_in_rejects_invalid_follower_order(order, match):
+    case, _ = _make_case()
+    shared = case.group.shared_topk
+
+    def resolve():
+        for index in order:
+            assert case.dispatch.gather_follower(
+                case.group.followers[index - 1].cache_ops,
+                shared.swap_host_physical_rows,
+                shared.swap_device_physical_rows,
+                shared.swap_counts,
+            ), "Unexpected AIV fallback"
+
+    with (
+        patch.object(urma_group, "get_forward_context", return_value=case.mode),
+        patch("vllm_ascend.hisparse.urma_prefetch.prefetch_followers"),
+        pytest.raises(RuntimeError, match=match),
+        urma_sync.capture_scope(SimpleNamespace()),
+    ):
+        case.dispatch.select_swap_in(case.cache, case.metadata, resolve)()
+
+    assert not case.dispatch.gather_follower(case.group.followers[0].cache_ops, None, None, None)
 
 
 def test_disabled_hisparse_short_circuits_before_runtime_probe():
