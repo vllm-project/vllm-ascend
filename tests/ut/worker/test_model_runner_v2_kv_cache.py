@@ -370,7 +370,6 @@ def grouped_copy_runner():
         "attention": torch.arange(32, 64).reshape(4, 8),
     }
     runner._cow_page_views = {}
-    runner.kv_block_zeroer = None
     return runner
 
 

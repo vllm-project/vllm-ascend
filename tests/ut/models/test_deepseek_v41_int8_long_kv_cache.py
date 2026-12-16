@@ -18,12 +18,11 @@ from vllm_ascend.core.kv_cache_interface import (
     register_ascend_kv_cache_specs,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    V41Int8LongKVCacheConfig,
+    DSV41_INT8_CACHE_DTYPE,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
 )
-from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE
 
 
 def _cache_specs(int8_long_kv=False):
@@ -89,9 +88,7 @@ def test_int8_long_kv_views_and_capacity(draft_layers):
     assert get_deepseek_v41_pool_bytes_per_block(groups) == page
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
-    assert isinstance(cfg, V41Int8LongKVCacheConfig)
     assert cfg.num_blocks == 3 and cfg.needs_kv_cache_zeroing
-    assert len(cfg.page_owners) == 2
     assert all(d.size == 3 * page and d.block_stride == page // 2 for d in cfg.kv_cache_tensors)
     assert kv_cache_utils.generate_scheduler_kv_cache_config([cfg]).num_blocks == 3
     (raw,), caches = allocate_cache_views(cfg)
@@ -127,40 +124,18 @@ def test_int8_long_kv_rejects_padded_ring_pages():
 
 
 def test_int8_long_kv_block_copy():
-    from vllm.v1.worker.utils import AttentionGroup
-
     from tests.deepseek_v41_utils import allocate_cache_views
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
     groups = _cache_groups(_cache_specs(int8_long_kv=True))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
-    assert isinstance(cfg, V41Int8LongKVCacheConfig)
     (raw,), caches = allocate_cache_views(cfg)
     raw.fill_(1)
-    runner = object.__new__(NPUModelRunner)
-    runner.kv_cache_config = cfg
-    runner.compilation_config = NS(static_forward_context={n: NS(kv_cache=v) for n, v in caches.items()})
-
-    owners = [
-        AttentionGroup(backend=DeepseekV41CacheBackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=gid)
-        for gid, group in enumerate(groups)
-        for name, spec in group.kv_cache_specs.items()
-    ]
-    runner.device = torch.device("cpu")
-    runner.attn_groups = [owners]
-    runner.kernel_block_sizes = [g.block_size for g in groups]
-    runner._init_kv_zero_meta()
-    ops = runner.kv_block_zeroer
-    addrs, strides, sizes, *_ = ops._meta
-    slot_stride = (128 << 10) // 4  # The zeroer measures page widths and strides in 32-bit words.
-    assert sorted(addrs.tolist()) == [raw.data_ptr(), raw.data_ptr() + cfg.num_blocks * (128 << 10)]
-    assert strides.tolist() == sizes.tolist() == [slot_stride, slot_stride]
     slots = raw.view(2, cfg.num_blocks, -1)
     slots[:, 1].fill_(7)
     slots[:, 2].fill_(13)
-    ops.copy_blocks([KVCacheBlockCopy(1, 2), KVCacheBlockCopy(2, 1)])
+    copy_kv_cache_blocks_inplace(caches.values(), cfg.num_blocks, [KVCacheBlockCopy(1, 2), KVCacheBlockCopy(2, 1)])
     assert torch.all(slots[:, 1] == 13) and torch.all(slots[:, 2] == 7)
     assert torch.all(slots[:, 0] == 1)
 
@@ -302,7 +277,6 @@ def test_int8_long_kv_rank_planner(pcp, tp):
         ranks = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs] * 8, budgets, groups)
     assert len(ranks) == 8
     for rank in ranks:
-        assert isinstance(rank, V41Int8LongKVCacheConfig)
         assert rank.num_blocks == 256 and rank.kv_cache_tensors == ranks[0].kv_cache_tensors
         assert {d.size for d in rank.kv_cache_tensors} == {256 * page}
     assert len(kv_cache_utils.generate_scheduler_kv_cache_config(ranks).kv_cache_groups) == 23

@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+import torch_npu
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
@@ -53,8 +54,11 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
-from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE, pack_long_kv_int8
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    DSV41_INT8_CACHE_DTYPE,
+    LONG_KV_INT8_QUANT_GROUP_SIZE,
+    STATE_RING_ROWS,
+)
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -357,6 +361,14 @@ def _request_counts(common: Any, num_reqs: int):
     num_prefill_tokens = int(query_lens_cpu[flags].sum().item())
     num_decode_tokens = int(query_lens_cpu[~flags].sum().item())
     return num_decodes, num_decode_tokens, num_prefills, num_prefill_tokens
+
+
+def pack_long_kv_int8(rows: torch.Tensor) -> torch.Tensor:
+    """Pack each post-RoPE latent as 512 signed codes followed by eight FP32 scales."""
+    row_count, width = rows.shape
+    values, scales = torch_npu.npu_dynamic_quant(rows.reshape(-1, LONG_KV_INT8_QUANT_GROUP_SIZE), dst_type=torch.int8)
+    scale_bytes = scales.reshape(row_count, width // LONG_KV_INT8_QUANT_GROUP_SIZE).view(torch.int8)
+    return torch.cat((values.view_as(rows), scale_bytes), dim=-1)
 
 
 def scatter_cache_sk(
@@ -1424,7 +1436,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
         compressed = req.cache_kind in {"long_kv", "index_k"}
-        if req.cache_kind == "swa" and "v41_group_slots" in kwargs:
+        if req.cache_kind == "swa" and not self._uses_a5_packed_cache and "v41_group_slots" in kwargs:
             slots, group_id = kwargs["v41_group_slots"]
             key = f"swa_slots:b{req.storage_block_size}"
             if key not in self.common_v41_batch_metadata:

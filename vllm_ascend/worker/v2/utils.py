@@ -7,14 +7,11 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.logger import logger
-from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 
 class AscendV2KVBlockZeroer(KVBlockZeroer):
@@ -108,38 +105,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
     def warmup(self, num_kv_blocks: int) -> None:
         for zeroer in self._zeroers:
             zeroer.warmup(num_kv_blocks)
-
-
-class KVCacheBlockOps(KVBlockZeroer):
-    """Clear and copy the physical block views provided by a cache layout."""
-
-    def __init__(
-        self,
-        device: torch.device,
-        kv_cache_config: KVCacheConfig,
-        page_owners: tuple[str, ...],
-        attn_groups: Iterable[AttentionGroup],
-        kernel_block_sizes: list[int],
-        static_forward_context: dict[str, Any],
-    ) -> None:
-        self.num_blocks = kv_cache_config.num_blocks
-        self.pages: list[torch.Tensor] = []
-        group_by_name = {name: group for group in attn_groups for name in group.layer_names}
-        placements = {desc.layers[0]: desc for desc in kv_cache_config.kv_cache_tensors}
-        page_groups: list[AttentionGroup] = []
-        page_context: dict[str, SimpleNamespace] = {}
-        for name in page_owners:
-            # Runtime cache binding already validates alignment of the page stride.
-            owner = static_forward_context[name].kv_cache
-            width = placements[name].block_stride // owner.element_size()
-            page = owner.as_strided((self.num_blocks, width), (width, 1)).view(torch.uint8)
-            self.pages.append(page)
-            page_context[name] = SimpleNamespace(kv_cache=page)
-            page_groups.append(replace(group_by_name[name], layer_names=[name], kernel_block_stride=0))
-        super().__init__(device, page_groups, kernel_block_sizes, page_context, self.num_blocks)
-
-    def copy_blocks(self, copies: list[KVCacheBlockCopy]) -> None:
-        copy_kv_cache_blocks_inplace(self.pages, self.num_blocks, copies)
 
 
 # TODO(vllm-project/vllm-ascend#24634): Remove this entry and the surrounding

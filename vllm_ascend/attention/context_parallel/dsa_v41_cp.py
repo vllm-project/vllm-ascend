@@ -540,7 +540,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                     causal=common_attn_metadata.causal,
                 )
 
-        batch_swa = self._cache_kind == "swa" and "v41_group_slots" in kwargs
+        batch_swa = self._cache_kind == "swa" and not self._uses_a5_packed_cache and "v41_group_slots" in kwargs
         if batch_swa:
             if "local_swa_slots" not in shared:
                 shared["local_swa_slots"] = self._local_slots(

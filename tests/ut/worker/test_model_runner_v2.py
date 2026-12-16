@@ -1,5 +1,4 @@
 import ast
-import weakref
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -19,8 +18,6 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
-from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -40,7 +37,6 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -2622,48 +2618,6 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
     assert torch.all(dedicated == 37)
 
 
-@pytest.mark.parametrize("use_layout_ops", [False, True], ids=["default", "layout"])
-def test_kv_block_copy_runs_after_zeroing(monkeypatch, use_layout_ops):
-    runner = _make_runner()
-    runner.device = torch.device("cpu")
-    runner.kernel_block_sizes = []
-    runner.compilation_config.static_forward_context = {}
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
-    runner.kv_cache_config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
-    counts = np.zeros(1, dtype=np.int32)
-    runner.req_states = SimpleNamespace(
-        num_computed_tokens_np=counts,
-        prefill_len=SimpleNamespace(np=counts),
-        num_computed_prefill_tokens=counts.copy(),
-    )
-    default_pages = torch.arange(12, dtype=torch.uint8).view(3, 4)
-    physical_pages = default_pages + 16
-    runner.kv_caches = [default_pages]
-    runner.replayssm_block_copy_tensors = []
-    active, inactive = (physical_pages, default_pages) if use_layout_ops else (default_pages, physical_pages)
-    original_inactive = inactive.clone()
-
-    def zero_block_ids(block_ids):
-        active[block_ids] = 0
-
-    if use_layout_ops:
-        runner.kv_block_zeroer = SimpleNamespace(
-            zero_block_ids=zero_block_ids,
-            copy_blocks=lambda copies: copy_kv_cache_blocks_inplace([physical_pages], 3, copies),
-        )
-    else:
-        runner._init_kv_zero_meta()
-        monkeypatch.setattr(runner.kv_block_zeroer, "zero_block_ids", zero_block_ids)
-    output = SchedulerOutput.make_empty()
-    output.new_block_ids_to_zero = [1]
-    output.kv_cache_block_copies = [KVCacheBlockCopy(0, 1)]
-    runner.update_requests(output)
-
-    torch.testing.assert_close(active[1], active[0])
-    torch.testing.assert_close(inactive, original_inactive)
-    assert output.kv_cache_block_copies == [KVCacheBlockCopy(0, 1)]
-
-
 def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
     import vllm_ascend.worker.v2.model_runner as model_runner_mod
 
@@ -2704,24 +2658,6 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()
     assert cls.call_args.kwargs["excluded_cache_components"] == exclusions
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
-
-
-def test_shutdown_drops_kv_page_views_before_parent_cleanup():
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
-    page = torch.empty((1, 4), dtype=torch.uint8)
-    page_ref = weakref.ref(page)
-    runner.kv_block_zeroer = SimpleNamespace(pages=[page])
-    del page
-
-    def parent_shutdown():
-        assert runner.kv_block_zeroer is None
-        assert page_ref() is None
-
-    with patch.object(GPUModelRunner, "shutdown", side_effect=parent_shutdown) as parent:
-        runner.shutdown()
-
-    parent.assert_called_once_with()
 
 
 def test_shutdown_releases_c8_views_and_unwraps_zeroer():

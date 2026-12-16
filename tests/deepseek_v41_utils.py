@@ -345,7 +345,7 @@ def pack_test_caches(caches, layers, device_table, swa_table, swa_pages):
     blocks = 1 + long_pages + 20 * swa_pages
     cfg = make_cache_config(blocks, int8_long_kv=True)
     (backing,), packed = allocate_cache_views(cfg, device=device_table.device)
-    assert backing.numel() == blocks * (256 << 10) and len(cfg.page_owners) == 2
+    assert backing.numel() == blocks * (256 << 10)
     packed_long_table = device_table + 1
     packed_sources = {}
     for owner, (cache, slots, latent) in caches.items():

@@ -60,7 +60,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
+from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -160,7 +160,6 @@ from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
-    KVCacheBlockOps,
     communicator_switch,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
@@ -184,7 +183,6 @@ class NPUModelRunner(GPUModelRunner):
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
     kv_connector: KVConnector
-    kv_block_zeroer: KVBlockZeroer | None
     max_num_reqs: int
     max_num_tokens: int
 
@@ -538,17 +536,6 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
-        page_owners = getattr(self.kv_cache_config, "page_owners", None)
-        if page_owners is not None:
-            self.kv_block_zeroer = KVCacheBlockOps(
-                self.device,
-                self.kv_cache_config,
-                page_owners,
-                (g for groups in self.attn_groups for g in groups),
-                self.kernel_block_sizes,
-                self.compilation_config.static_forward_context,
-            )
-            return
         offload_manager = getattr(self, "sparse_kv_offload_manager", None)
         excluded_cache_components = (
             offload_manager.get_topk_cache_components() if offload_manager is not None else set()
@@ -852,10 +839,6 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
-        else:
-            self.kv_block_zeroer = None
-        # A zeroer can hold cache views. Drop the local reference before the parent frees memory.
-        del zeroer
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
@@ -1104,16 +1087,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.max_num_tokens = global_tokens
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        copies = scheduler_output.kv_cache_block_copies
-        if not copies:
+        if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
-
-        copy_blocks = getattr(self.kv_block_zeroer, "copy_blocks", None)
-        if copy_blocks is not None:
-            # The parent stages requests and clears newly allocated pages first.
-            super().update_requests(replace(scheduler_output, kv_cache_block_copies=None))
-            copy_blocks(copies)
-            return
         with defer_grouped_kv_cache_copies(
             scheduler_output,
             getattr(self, "kv_cache_config", None),

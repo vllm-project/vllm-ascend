@@ -183,13 +183,16 @@ def collect_specs(runtime, prefix="model"):
     return build_v41_cache_specs(runtime.model_config.hf_text_config, runtime, prefix)
 
 
-def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime, monkeypatch):
+@pytest.mark.parametrize("int8_long_kv, num_swa_groups", [(False, 10), (True, 20)])
+def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(
+    runtime, monkeypatch, int8_long_kv, num_swa_groups
+):
     from vllm_ascend.models.deepseek_v41 import cache_config
     from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
     runtime.cache_config.block_size = 128
-    config = make_cache_config(256, block_size=runtime.cache_config.block_size, int8_long_kv=True)
+    config = make_cache_config(256, block_size=runtime.cache_config.block_size, int8_long_kv=int8_long_kv)
     groups = config.kv_cache_groups
     attn_groups: list[list[SimpleNamespace]] = [[] for _ in groups]
     swa_groups = []
@@ -199,7 +202,7 @@ def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime,
         spec = layers[names[0]]
         if not isinstance(spec, AscendSlidingWindowMLASpec):
             continue
-        assert len(names) == 2
+        assert len(names) == 40 // num_swa_groups
         swa_groups.append((gid, names))
         builder = AscendDSAV41SWAMetadataBuilder(spec, names, runtime, torch.device("cpu"))
         attn_groups[gid].append(
@@ -210,7 +213,7 @@ def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime,
                 build_metadata=builder.build,
             )
         )
-    assert len(swa_groups) == 20
+    assert len(swa_groups) == num_swa_groups
 
     def build(tokens, offset, capture=False):
         slots = torch.arange(len(groups))[:, None] * 128 + torch.arange(12)[None, :] + offset
@@ -236,9 +239,9 @@ def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime,
             )
         assert div.call_count == 1
         addresses = []
-        for gid, (first, second) in swa_groups:
-            metadata = result[first]
-            assert result[second] is metadata
+        for gid, names in swa_groups:
+            metadata = result[names[0]]
+            assert all(result[name] is metadata for name in names)
             flat = slots[gid, :tokens]
             expected = torch.stack((flat // 128, flat % 128), dim=-1).int()
             expected[-1].fill_(-1)
@@ -246,7 +249,7 @@ def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime,
             torch.testing.assert_close(metadata.slot_mapping, expected)
             torch.testing.assert_close(metadata.flat_slot_mapping, flat)
             addresses.append((metadata.slot_mapping.data_ptr(), metadata.flat_slot_mapping.data_ptr()))
-        assert len(set(addresses)) == 20
+        assert len(set(addresses)) == num_swa_groups
         return addresses
 
     pointers = build(8, 126, capture=True)

@@ -470,7 +470,8 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    batch_v41_swa = getattr(kv_cache_config, "batch_swa_slot_mapping", False)
+    # DSpark drafts use one or two groups but share the full slot matrix with the target.
+    batch_v41_swa = sum(bool(g) for g in attn_groups) > 2
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:

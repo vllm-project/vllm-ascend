@@ -2,13 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Framework-side V4.1 cache placements within a shared allocation."""
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from itertools import chain, zip_longest
-from typing import ClassVar
 
 import torch
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
-from vllm.logger import logger
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 # Both supported versions expose planning helpers in kv_cache_planning.
@@ -31,12 +29,13 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE, LONG_KV_INT8_QUANT_GROUP_SIZE
 from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
+DSV41_INT8_CACHE_DTYPE = "dsv41_int8"
+LONG_KV_INT8_QUANT_GROUP_SIZE = 64
 INT8_LONG_KV_SLOTS = 2
 STATE_RING_ROWS = 32
 
@@ -231,14 +230,6 @@ def get_layer_tuples(specs):
         layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_spec is not None else ()), *aliases))
         page_sizes.append(capacity)
     return page_sizes, layer_tuples
-
-
-@dataclass(kw_only=True)
-class V41Int8LongKVCacheConfig(KVCacheConfig):
-    # Each owner starts at byte zero of its physical slot.
-    page_owners: tuple[str, ...]
-
-    batch_swa_slot_mapping: ClassVar[bool] = True
 
 
 def _has_int8_long_kv(specs):
@@ -447,18 +438,9 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
             if is_mla:
                 component_offset += spec.unpadded_page_size_bytes
         slot_offset += num_blocks * page_size
-    fields = dict(
+    return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
-    if int8_long_kv:
-        logger.info(
-            "V4.1 INT8 long KV uses %d shared blocks, %s bytes per slot and %d groups",
-            num_blocks,
-            page_sizes,
-            len(groups),
-        )
-        return V41Int8LongKVCacheConfig(**fields, page_owners=tuple(names[0] for names in layer_tuples))
-    return KVCacheConfig(**fields)

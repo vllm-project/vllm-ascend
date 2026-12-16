@@ -10,12 +10,12 @@ import torch_npu  # noqa: F401
 from vllm.forward_context import override_forward_context
 
 from tests.deepseek_v41_utils import pack_test_caches, small_op_attention
-from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, pack_long_kv_int8
 from vllm_ascend.core.kv_cache_compat import register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE, pack_long_kv_int8
+from vllm_ascend.models.deepseek_v41.cache_config import DSV41_INT8_CACHE_DTYPE
 from vllm_ascend.utils import enable_custom_op
 
 PAGE, HEADS, DIM, WINDOW, TOPK = 128, 8, 512, 128, 512

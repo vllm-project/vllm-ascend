@@ -22,6 +22,7 @@ import torch
 import vllm.distributed as vllm_distributed
 from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
@@ -708,7 +709,6 @@ class TestPCPMetadata:
     @pytest.mark.parametrize("specialized", [True, False])
     def test_pcp_batch_swa_slots(self, builders, monkeypatch, world, tp, rank, scenario, sharded, specialized):
         from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-        from vllm_ascend.models.deepseek_v41.cache_config import V41Int8LongKVCacheConfig
         from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
         template = builders(world, rank, decode_sharded=sharded, specialized=specialized)["swa"]
@@ -733,14 +733,13 @@ class TestPCPMetadata:
                 )
             )
         type(template).prepare_shared_buffers(owners)
-        cfg = V41Int8LongKVCacheConfig(
+        cfg = KVCacheConfig(
             num_blocks=1024,
             kv_cache_tensors=[],
             kv_cache_groups=[
                 KVCacheGroupSpec(group[0].layer_names if group else [f"group.{gid}"], spec)
                 for gid, group in enumerate(groups)
             ],
-            page_owners=("model.layers.0.swa_cache", "model.layers.1.swa_cache"),
         )
         batch_slots = Mock(wraps=owners[0]._batch_swa_slots)
         global_batch_slots = Mock(wraps=owners[0]._global_builder._batch_swa_slots)
