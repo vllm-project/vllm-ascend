@@ -43,6 +43,7 @@ def make_builder(cls, ratio=0):
         ),
     )
     builder._device_metadata_enabled = False
+    builder._prefill_row_shard = None
     builder.compressor_metadata_buffers = None
     builder._sas_variant_buffers = {}
     builder._step_rope_buffers = {}
