@@ -6,6 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import cast
 
 import torch
 import vllm.envs as envs
@@ -97,6 +98,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
+from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -249,6 +251,13 @@ class BaseKVPoolWorker(ABC):
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         self.backend = extra_config.get("backend", "mooncake")
         self.backend_name = self.backend.lower()
+        self._qsa_whole_block_memcache = (
+            self.backend_name == "memcache"
+            and not use_layerwise
+            and not self.use_kvpp
+            and has_hisparse_cache_layout(kv_cache_config)
+            and is_qsa_hisparse_enabled(vllm_config)
+        )
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
@@ -381,14 +390,20 @@ class BaseKVPoolWorker(ABC):
     def _hisparse_pcp_group_sharding(self) -> tuple[tuple[int, int], ...]:
         if self.pcp_size == 1 or not has_hisparse_cache_layout(self.kv_cache_config):
             return ()
-        assert self.kv_cache_config is not None
-        groups = []
+        config = cast(KVCacheConfig, self.kv_cache_config)
+        qsa = is_qsa_hisparse_enabled(self.vllm_config)
+        sharding = []
         for group_id in self.cacheable_group_ids:
-            group = self.kv_cache_config.kv_cache_groups[group_id]
-            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+            group = config.kv_cache_groups[group_id]
+            # QSA also transfers the aligned recurrent state of each TP rank.
+            if not (
+                group.host_resident
+                or group.role == KVCacheGroupRole.HISPARSE_INDEXER
+                or (qsa and self.group_uses_align_state[group_id])
+            ):
                 raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
-            groups.append((group_id, self.get_group_tp_size(group_id)))
-        return tuple(groups)
+            sharding.append((group_id, self.get_group_tp_size(group_id)))
+        return tuple(sharding)
 
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
@@ -814,6 +829,7 @@ class BaseKVPoolWorker(ABC):
         return result
 
     _transfer_layout: HiSparseTransferLayout | None = None
+    _qsa_whole_block_memcache = False
 
     def _get_host_num_blocks(self, name: str) -> int | None:
         layout = self._transfer_layout
@@ -907,12 +923,22 @@ class BaseKVPoolWorker(ABC):
 
         self._align_kv_ptrs(registered_regions)
 
+        coalesce_groups: set[int] = set()
         if self.kv_cache_config is not None and self.use_hybrid:
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
                 layer_names = [name for name in group_spec.layer_names if name not in (excluded_layer_names or ())]
                 if self.use_kvpp:
                     layer_names = [name for name in layer_names if name in kv_caches]
                 self._infer_cache_group_metadata(group_id, layer_names)
+                if self._qsa_whole_block_memcache and group_spec.role == KVCacheGroupRole.HISPARSE_INDEXER:
+                    # A single transfer must stay within one registered allocation.
+                    storages = {
+                        self._get_storage_key(cache)
+                        for name in layer_names
+                        for cache in self._as_cache_tuple(kv_caches[name])
+                    }
+                    if len(storages) == 1:
+                        coalesce_groups.add(group_id)
         else:
             self._infer_cache_group_metadata(0, list(kv_caches.keys()))
 
@@ -942,6 +968,7 @@ class BaseKVPoolWorker(ABC):
             group_num_layers=self.group_num_layers,
             group_layer_cache_entry_offsets=self.group_layer_cache_entry_offsets,
             group_cache_entry_segments=self.group_cache_entry_segments,
+            coalesce_groups=coalesce_groups,
         )
 
         if self.tp_mismatch:
@@ -1415,13 +1442,29 @@ class BaseKVPoolWorker(ABC):
             )
             return present
 
+        replay_masks = None
+
+        def probe_replay_state(group_id, hashes, lookup_mask):
+            nonlocal replay_masks
+            if replay_masks is not None:
+                return query_group_hits(group_id, hashes, replay_masks[group_id])
+            hits = query_group_hits(group_id, hashes, lookup_mask)
+            # Only try the final checkpoint if the first group is complete.
+            # Cold requests keep the normal single pass over all groups.
+            if group_id == coordinator.cacheable_group_ids[0] and len(hits) == len(hashes):
+                replay_masks = coordinator.load_mask(block_hashes, token_len)
+            return hits
+
         hit = coordinator.find_reachable_hit_tokens(
             block_hashes,
             token_len,
-            query_group_hits,
+            probe_replay_state if self._qsa_whole_block_memcache and not hbm_hit_tokens else query_group_hits,
             log_context="KV pool coordinator lookup",
             hbm_hit_tokens=hbm_hit_tokens,
         )
+        if replay_masks is not None and hit != token_len:
+            # A shorter prompt may have published an earlier checkpoint.
+            hit = coordinator.find_reachable_hit_tokens(block_hashes, token_len, query_group_hits)
         return StoreLookupResult(hit)
 
     def lookup_scheduler(

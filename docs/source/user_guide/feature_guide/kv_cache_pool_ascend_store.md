@@ -917,6 +917,9 @@ Expected output: MetaService starts successfully with no errors.
 
 Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
 
+For co-located workers, if your Memcache version supports `local_first`, set `ock.mmc.alloc_strategy = local_first` in `mmc-meta.conf` before starting MetaService.
+To prefer each writer's own pool, set `"memcache_backend_id_prefix": "node0"` in the AscendStore connector's `kv_connector_extra_config`. Use a unique prefix per instance. Each worker appends its device ID. Leave the prefix unset if you already assign backend IDs.
+
 When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before running the vLLM launcher.
 
 === "PD Disaggregation Scenario"

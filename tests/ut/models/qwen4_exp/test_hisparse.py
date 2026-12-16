@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import hisparse
@@ -65,17 +66,23 @@ def test_dense_draft_prefill_uses_standard_gbsa_with_hisparse():
     assert metadata.qsa_request_plan is None
 
 
-def test_mtp3_graph_capture_keeps_verification_tokens_in_decode():
-    query_len = 4
+def _hisparse_builder(speculative_config=None):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        speculative_config=speculative_config,
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, prefill_context_parallel_size=1, pcp_shard_decode_requests=False
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )
-    builder = hisparse.AscendQSAHiSparseMetadataBuilder(
+    return hisparse.AscendQSAHiSparseMetadataBuilder(
         SimpleNamespace(block_size=128), ["attention"], config, torch.device("cpu")
     )
+
+
+def test_mtp3_graph_capture_keeps_verification_tokens_in_decode():
+    query_len = 4
+    builder = _hisparse_builder(SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0))
     query_starts = torch.tensor([0, query_len], dtype=torch.int32)
     common = SimpleNamespace(
         num_reqs=1,
@@ -85,12 +92,123 @@ def test_mtp3_graph_capture_keeps_verification_tokens_in_decode():
         slot_mapping=torch.arange(query_len),
         query_start_loc=query_starts,
         query_start_loc_cpu=query_starts,
+        num_input_tokens=query_len,
+        pcp_context=None,
         token_to_req_indices=lambda buffer: buffer[:query_len].zero_(),
     )
 
     metadata = builder.build_for_cudagraph_capture(common)
     assert metadata.num_decode_tokens == query_len
     assert metadata.hisparse_for_capture
+
+
+def test_pcp_decode_graph_pads_queries_and_gathers_remote_rows(monkeypatch):
+    from vllm_ascend.models.qwen4_exp.qsa import qsa_metadata_build_scope
+
+    config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, prefill_context_parallel_size=2, pcp_shard_decode_requests=True
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=8),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+    )
+    builder = hisparse.AscendQSAHiSparseMetadataBuilder(
+        SimpleNamespace(block_size=128), ["attention"], config, torch.device("cpu")
+    )
+    starts = torch.zeros(2, dtype=torch.int32)
+    common = hisparse.AscendCommonAttentionMetadata(
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=starts[:1],
+        num_reqs=1,
+        num_actual_tokens=0,
+        num_input_tokens=4,
+        max_query_len=1,
+        max_seq_len=1,
+        block_table_tensor=starts[:1, None],
+        slot_mapping=torch.full((4,), -1),
+        pcp_context=SimpleNamespace(
+            global_batch=SimpleNamespace(is_prefilling_np=[False]),
+            local_request_state_indices=torch.tensor([-1]),
+        ),
+    )
+    # Reusing the empty eager mapping would truncate this rank's graph input.
+    common._token_to_req_indices_cache = starts[:0]
+    monkeypatch.setattr(
+        "vllm.v1.attention.ops.metadata.compute_token_to_req_indices",
+        lambda starts, buffer, mapped, total: buffer[:total].zero_(),
+    )
+    with qsa_metadata_build_scope(full_graph=True):
+        metadata = builder.build(0, common)
+    assert metadata.num_decode_tokens == metadata.req_id_per_token.numel() == 4
+    assert metadata.pcp_gather_kv and metadata.hisparse_num_write_tokens == 8
+    assert common.num_actual_tokens == 0
+
+    # No local prefill, but this rank must join a remote prefill even for replicated decode.
+    builder.is_pcp_decode_sharded = False
+    common.pcp_context.global_batch.is_prefilling_np = [True]
+    common.pcp_context.local_request_state_indices = torch.tensor([7])
+    with qsa_metadata_build_scope(full_graph=True):
+        remote = builder.build(0, common)
+    assert remote.num_prefills == 0 and remote.pcp_has_global_prefill and remote.pcp_gather_kv
+    assert remote.hisparse_request_state_indices.tolist() == [7]
+    assert remote.hisparse_request_state_indices.data_ptr() == metadata.hisparse_request_state_indices.data_ptr()
+
+
+@pytest.mark.parametrize("short", [None, "slots", "gather"])
+def test_pcp_writes_gathered_rows_in_resident_slot_order(monkeypatch, short):
+    key = torch.arange(4).reshape(2, 1, 2)
+    value = key + 4
+    local_rows = torch.cat((key, value), dim=-1).flatten(1)
+    gathered = torch.cat((local_rows, local_rows + 8))
+    states = torch.tensor([9], dtype=torch.int32)
+    slots = torch.tensor([6, -1, 2, 3], dtype=torch.int32)
+    resident = torch.empty(1, 8, 4)
+    cache = Mock(
+        view=SimpleNamespace(cache=resident),
+        slot_mapping=slots[:-1] if short == "slots" else slots,
+        runtime=SimpleNamespace(eager_host_mirror=True),
+    )
+    cache.index_group_caches = [cache]
+    group = Mock(logical_topk_indices=torch.empty(2, 7, dtype=torch.int32))
+    layer = SimpleNamespace(
+        index_group=group, hisparse_cache=cache, num_kv_heads=1, indexer=SimpleNamespace(token_topk=4)
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        pcp_gather_kv=True,
+        pcp_has_global_prefill=False,
+        hisparse_num_write_tokens=4,
+        hisparse_request_state_indices=states,
+        block_size=128,
+        req_id_per_token=torch.zeros(2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+    )
+    pcp = Mock()
+    pcp.all_gather.return_value = gathered[:-1] if short == "gather" else gathered
+    store = Mock()
+    monkeypatch.setattr(hisparse, "get_pcp_group", lambda: pcp)
+    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
+    monkeypatch.setattr(hisparse, "_attend_resolved_rows", Mock())
+    selected = torch.zeros(2, 4, dtype=torch.int32)
+
+    args = layer, metadata, None, selected, key, key, value, torch.empty_like(key)
+    if short:
+        with pytest.raises(ValueError, match="expected 4 KV rows"):
+            hisparse.run_qsa_hisparse(*args)
+        store.assert_not_called()
+        cache.swap_in.assert_not_called()
+        return
+
+    hisparse.run_qsa_hisparse(*args)
+    assert cache.host_mirror_required
+    torch.testing.assert_close(pcp.all_gather.call_args.args[0], local_rows)
+    _, written_slots, rows = store.call_args.args
+    torch.testing.assert_close(written_slots, slots)
+    torch.testing.assert_close(rows, gathered)
+    assert cache.runtime.request_state_indices is states
 
 
 def test_expand_indices_keeps_full_topk_and_residual_tokens():
@@ -152,11 +270,12 @@ def test_decode_packs_rows_across_cache_gaps_and_preserves_tail(monkeypatch):
 
 
 def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
     start = 24 * 1024
     query = torch.zeros(3, 1, 8)
     resident = torch.zeros(1, 128, 16)
     table = torch.arange(start // 128 + 1, dtype=torch.int32)[None, :]
-    prefill_requests = torch.zeros(2, dtype=torch.int32)
     host = torch.empty(128, 32)[:, ::2]
     cache = Mock(runtime=SimpleNamespace(host_cache=host, row_width=16))
     slots = torch.arange(3)
@@ -165,24 +284,32 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
     resolve.return_value = physical
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
-    group.stage_prefill_rows.return_value = resident.expand(table.numel(), -1, -1), table, prefill_requests
+    group.cache.return_value = cache
+    cache.stage_prefill_rows.return_value = resident.expand(table.numel(), -1, -1)
+    group.stage_prefill_rows.side_effect = lambda *args: HiSparseMLAIndexGroup.stage_prefill_rows(group, *args)
     layer = SimpleNamespace(
         index_group=group, hisparse_cache=cache, num_kv_heads=1, head_dim=8, indexer=SimpleNamespace(token_topk=4)
-    )
-    metadata = SimpleNamespace(
-        num_actual_tokens=3,
-        num_decode_tokens=1,
-        num_decodes=1,
-        num_reqs=2,
-        slot_mapping=slots,
-        block_size=128,
-        req_id_per_token=torch.tensor([0, 1, 1], dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
     )
     side = SimpleNamespace(
         logical_positions=torch.tensor([6, start, start + 1]),
         seq_lens=torch.tensor([7, start + 2]),
     )
+    starts = torch.tensor([0, 1, 3], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_actual_tokens=3,
+        num_input_tokens=3,
+        num_reqs=2,
+        max_query_len=2,
+        pcp_context=None,
+        block_table_tensor=table.expand(2, -1),
+        slot_mapping=slots,
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=side.seq_lens,
+        seq_lens_cpu_upper_bound=side.seq_lens,
+        token_to_req_indices=lambda _: torch.tensor([0, 1, 1], dtype=torch.int32),
+    )
+    metadata = _hisparse_builder().build(0, common)
     selection = torch.tensor([[0, 4, 5, 6], [3, start, -1, -1], [5, start, start + 1, -1]], dtype=torch.int32)
     store, attend_decode, attend = Mock(), Mock(), Mock()
     monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
@@ -204,8 +331,8 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     assert source.data_ptr() == host.data_ptr()
     assert source.shape == (1, 128, 16)
     _, _, _, compact, staged_table, requests, positions, lengths, _ = attend.call_args.args
-    assert staged_table is table
-    torch.testing.assert_close(requests, prefill_requests)
+    assert staged_table is metadata.prefill.host_staging_plan.block_table
+    torch.testing.assert_close(requests, torch.zeros(2, dtype=torch.int32))
     torch.testing.assert_close(compact, selection[1:])
     torch.testing.assert_close(positions, side.logical_positions[1:])
     torch.testing.assert_close(lengths, side.seq_lens[1:])
@@ -223,6 +350,7 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     metadata = SimpleNamespace(
         num_actual_tokens=1,
         num_decode_tokens=1,
+        pcp_gather_kv=False,
         slot_mapping=slots,
         block_size=128,
         req_id_per_token=torch.zeros(1, dtype=torch.int32),
@@ -276,6 +404,7 @@ def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch
     metadata = SimpleNamespace(
         num_actual_tokens=1,
         num_decode_tokens=1,
+        pcp_gather_kv=False,
         slot_mapping=torch.tensor([0]),
         block_size=128,
         req_id_per_token=torch.tensor([0]),

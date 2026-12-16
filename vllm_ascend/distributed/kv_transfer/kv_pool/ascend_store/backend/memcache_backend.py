@@ -3,6 +3,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from enum import Enum
 from typing import Any
 
@@ -10,6 +11,7 @@ import regex as re
 import torch
 from vllm.config import ParallelConfig
 from vllm.logger import logger
+from vllm.utils.system_utils import set_env_var
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
@@ -363,6 +365,7 @@ class MemcacheBackend(Backend):
         _validate_device_ub_qos()
         self.device_id = torch.npu.current_device() if device_id is None else device_id
         self._init_bm = init_bm
+        self._backend_id_prefix = (extra_config or {}).get("memcache_backend_id_prefix")
         self._lazy_init = lazy_init and _get_memcache_protocol() == "device_sdma"
 
         self.store: Any | None = None
@@ -409,7 +412,6 @@ class MemcacheBackend(Backend):
         # creates an otherwise unnecessary EngineCore NPU context.
         if self._init_bm:
             self.set_device()
-        store = DistributedObjectStore()
 
         # memfabric validates the host driver version during init. Surface the
         # effective version for diagnosis; the init failure below includes the
@@ -418,8 +420,18 @@ class MemcacheBackend(Backend):
         if driver_version is not None:
             logger.info("Memcache driver Innerversion=%s", driver_version)
 
+        # local_first groups writers by backend ID. Workers sharing an IP can
+        # opt into per-device placement without forcing a replica destination.
+        backend_id_env = "MMC_LOCAL_SERVICE_BACKEND_ID"
+        env = (
+            set_env_var(backend_id_env, f"{self._backend_id_prefix}-{self.device_id}")
+            if self._init_bm and self._backend_id_prefix and backend_id_env not in os.environ
+            else nullcontext()
+        )
         try:
-            res = store.init(self.device_id, init_bm=self._init_bm)
+            with env:
+                store = DistributedObjectStore()
+                res = store.init(self.device_id, init_bm=self._init_bm)
         except ValueError as e:
             logger.error("Configuration loading failed. error=%s. Check memcache config and environment.", e)
             raise

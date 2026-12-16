@@ -73,6 +73,7 @@ def _cache_configs(
     in_flight_blocks=2,
     block_size=BLOCK_SIZE,
     hot_units=1,
+    dense_draft=False,
 ):
     # Register Core types before the combined builder adds its import-only spec.
     register_all_kvcache_specs(None)
@@ -88,6 +89,7 @@ def _cache_configs(
         parallel_config=SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1, world_size=1),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=device_blocks,
+            kv_cache_layout=None,
             prefix_cache_retention_interval=None,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
@@ -114,9 +116,19 @@ def _cache_configs(
         cache_role=SparseCacheRole.INDEXER,
     )
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(
-        config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-    )
+    layers = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    if dense_draft:
+        from dataclasses import replace
+
+        from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+
+        config.model_config.hf_config.model_type = "qwen4_exp"
+        config.speculative_config = SimpleNamespace(
+            method="mtp", num_speculative_tokens=3, max_num_new_slots_for_drafting=0
+        )
+        spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+        layers["mtp"] = replace(FullAttentionManager.layer_config(spec), is_draft=True)
+    groups = builder.get_kv_cache_groups(config, layers)
     cache = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=device_blocks)
     if host_blocks is not None:
         # Model the number of usable Host pages left after other requests.
@@ -380,3 +392,55 @@ def test_hisparse_slab_padding_is_idempotent():
     repeated = aligned_hisparse_allocation_config(aligned)
     assert [t.size for t in repeated.kv_cache_tensors] == [t.size for t in aligned.kv_cache_tensors]
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="requires the native HiSparse planner")
+@pytest.mark.parametrize("page", [128, 512])
+def test_qsa_store_keeps_indexer_pages_aligned_with_recurrent_checkpoints(page):
+    from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime
+
+    runtime = make_hisparse_runtime("qwen4_exp")
+    indexer = MLAAttentionSpec(
+        block_size=page, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
+    )
+    layers = builder_inputs(
+        {
+            "main": MLAAttentionSpec(
+                block_size=page,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
+                is_index_group_leader=True,
+            ),
+            "indexer": indexer,
+            "state": MambaSpec(block_size=page, shapes=((9 * indexer.page_size_bytes,),), dtypes=(torch.uint8,)),
+        }
+    )
+    builder = AscendKVCacheConfigBuilder()
+    runtime.kv_transfer_config = _transfer_config(None)
+    _, packed, *_ = builder.get_kv_cache_groups(runtime, layers)
+    assert packed.block_size == 9 * indexer.block_size
+
+    runtime.kv_transfer_config = _transfer_config("AscendStoreConnector")
+    _, pooled, *_ = builder.get_kv_cache_groups(runtime, layers)
+    assert pooled.block_size == indexer.block_size
+    assert pooled.kv_cache_specs["indexer"] == indexer
+    assert pooled.enable_kv_transfer
+
+
+def test_qsa_pool_uses_core_hisparse_placement(monkeypatch):
+    config, cache = _cache_configs(dense_draft=True, block_size=128)
+
+    def reject_dense_placement(*args):
+        pytest.fail("QSA HiSparse must place Host, Resident and Hot groups together in Core")
+
+    builder = AscendKVCacheConfigBuilder()
+    monkeypatch.setattr(builder, "_get_native_pool_bytes_per_block", reject_dense_placement)
+    planned = builder.get_kv_cache_config_from_groups(config, cache.kv_cache_groups, cache.num_blocks)
+    assert planned.hisparse_host_num_blocks == cache.hisparse_host_num_blocks
+    assert planned.kv_cache_tensors == cache.kv_cache_tensors
+    assert planned.kv_transfer_config is config.kv_transfer_config
+    assert planned.transfer_group_ids == (0, 1, 4)
+    assert planned.transfer_group_index_by_layer == {"source0": 0, "indexer": 1, "mtp": 2}
+    assert planned.kv_cache_groups[4].layer_names == ["mtp"]

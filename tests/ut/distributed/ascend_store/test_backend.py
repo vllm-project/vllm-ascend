@@ -1889,6 +1889,7 @@ class TestMemcacheBackendMethods(unittest.TestCase):
 
         with patch.object(MemcacheBackend, "__init__", lambda self, pc: None):
             backend = MemcacheBackend.__new__(MemcacheBackend)
+            backend._backend_id_prefix = None
             backend.store = MagicMock()
             backend.device_id = 0
             # Set internal state to avoid lazy init logic during tests
@@ -1987,6 +1988,24 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             with self.subTest(key_infos=key_infos):
                 b.store.batch_get_key_info.return_value = key_infos
                 self.assertEqual(b.batch_is_readable(keys), [False] * len(keys))
+
+    def test_local_first_backend_id_is_scoped_to_worker_init(self):
+        key = "MMC_LOCAL_SERVICE_BACKEND_ID"
+        observed = []
+        store = MagicMock()
+        store.init.side_effect = lambda *args, **kwargs: observed.append(os.getenv(key)) or 0
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(sys.modules["memcache_hybrid"], "DistributedObjectStore", return_value=store, create=True),
+            patch.object(MemcacheBackend, "set_device"),
+            patch.object(memcache_module.time, "sleep"),
+        ):
+            config = {"memcache_backend_id_prefix": "worker"}
+            MemcacheBackend(MagicMock(), device_id=3, extra_config=config)
+            self.assertNotIn(key, os.environ)
+            os.environ[key] = "configured"
+            MemcacheBackend(MagicMock(), device_id=3, extra_config=config)
+        self.assertEqual(observed, ["worker-3", "configured"])
 
     def test_setup_uses_captured_device(self):
         b = self._make_backend()

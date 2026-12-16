@@ -210,7 +210,7 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
 
 
 @pytest.mark.parametrize("precomputed_index", [False, True])
-@pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk"])
+@pytest.mark.parametrize("pcp_mode", ["none", "restore", "row_map", "skip_topk", "hisparse"])
 def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_mode, precomputed_index) -> None:
     pcp = pcp_mode != "none"
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: pcp_mode in ("row_map", "skip_topk"))
@@ -263,6 +263,10 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_m
     indexer.raw_key_cache = SimpleNamespace(prefix=side_prefix)
     layer.indexer = indexer
     layer.impl = Mock()
+    if pcp_mode == "hisparse":
+        layer.hisparse_cache = Mock()
+        run_hisparse = Mock()
+        monkeypatch.setattr("vllm_ascend.models.qwen4_exp.hisparse.run_qsa_hisparse", run_hisparse)
 
     projected_q = torch.arange(16, dtype=torch.float32).reshape(2, 8)
     projected_k = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -300,6 +304,10 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp_m
     assert indexer.call_args.kwargs["projected_index_key"] is index_key
     layer._project_qkv_gate.assert_called_once_with(qkv, positions, gate_out=gate)
     torch.testing.assert_close(gate, projected_gate.view_as(gate))
+    if pcp_mode == "hisparse":
+        gather.assert_not_called()
+        torch.testing.assert_close(run_hisparse.call_args.args[5], projected_k.view(2, 1, 4))
+        return
     layer.impl.do_kv_cache_update.assert_called_once()
     update_args = layer.impl.do_kv_cache_update.call_args.args
     expected_key = projected_k.view(2, 1, 4)
@@ -529,12 +537,24 @@ def test_pcp_indexer_row_map_keeps_raw_key_and_position_slots_logical(monkeypatc
     torch.testing.assert_close(compression_args[7][-2:], torch.tensor([-1, -1]))
 
 
-def test_pcp_indexer_replaces_registered_cache_owners() -> None:
+@pytest.mark.parametrize("page", [128, 512])
+def test_pcp_indexer_replaces_registered_cache_owners(monkeypatch, cpu_token_to_req, page) -> None:
+    from vllm_ascend.models.qwen4_exp import hisparse
+
     static_context: dict[str, object] = {}
-    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=static_context))
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=static_context),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(block_size=page, cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
+        attention_config=SimpleNamespace(hisparse_config={}),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
+        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=8),
+        speculative_config=None,
+        num_speculative_tokens=0,
+    )
     cache_args = dict(
         vllm_config=config,
-        cache_config=SimpleNamespace(block_size=128),
+        cache_config=config.cache_config,
         dtype=torch.bfloat16,
         head_size=128,
         compress_ratio=4,
@@ -545,7 +565,22 @@ def test_pcp_indexer_replaces_registered_cache_owners() -> None:
     indexer.compressed_key_cache = qsa.qsa_indexer.QSACompressedKeyCache(**cache_args, prefix="compressed")
     raw, compressed = indexer.raw_key_cache, indexer.compressed_key_cache
 
-    indexer.configure_pcp_cache_backends(config)
+    def init_attention(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.indexer = indexer
+        self.kv_cache_torch_dtype = torch.bfloat16
+        self.kv_cache_dtype = "auto"
+        self.num_kv_heads, self.head_dim = 1, 128
+        self.topk_indices_buffer = torch.empty(8, 4, dtype=torch.int32)
+        indexer.token_topk = 4
+
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
+    monkeypatch.setattr(hisparse, "get_sparse_mla_index_group_max_rows", lambda _: 8)
+    group_builder = Mock()
+    group_builder.return_value.register_layer.return_value = (Mock(), None)
+    monkeypatch.setattr(hisparse, "SparseMLAIndexGroupBuilder", group_builder)
+    layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix="model.layers.0.self_attn")
+    assert layer.attn_backend is hisparse.AscendQSAHiSparseBackend
 
     assert static_context == {"raw": indexer.raw_key_cache, "compressed": indexer.compressed_key_cache}
     assert indexer.raw_key_cache is not raw
@@ -556,6 +591,19 @@ def test_pcp_indexer_replaces_registered_cache_owners() -> None:
         assert cache.compress_ratio == original.compress_ratio
         assert cache.get_attn_backend().supports_pcp()
         assert cache.get_attn_backend().get_builder_cls() is qsa.AscendPCPQSAIndexerMetadataBuilder
+
+    assert indexer.raw_key_cache.get_kv_cache_config(config).spec.block_size == 4
+    spec = indexer.compressed_key_cache.get_kv_cache_config(config).spec
+    assert spec.block_size == page and spec.num_states == page // 4
+    # A chunk crossing from logical page 1 to 2, mapped to non-adjacent physical pages.
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata", qsa.qsa_indexer._build_qsa_metadata_torch)
+    device = torch.device("cpu")
+    common = create_common_attn_metadata(BatchSpec([2 * page + 4], [8]), page, device)
+    common.block_table_tensor = torch.tensor([[0, 3, 1]], dtype=torch.int32)
+    common.slot_mapping = torch.arange(8)
+    builder = qsa.AscendPCPQSAIndexerMetadataBuilder(spec, ["compressed"], config, device)
+    metadata = builder.build(0, common)
+    assert metadata.slot_mapping.tolist() == [-1, -1, -1, page - 1, -1, -1, -1, page // 4]
 
 
 def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch, non_dcp_config) -> None:

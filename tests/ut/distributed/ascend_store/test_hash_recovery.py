@@ -150,6 +150,27 @@ def bare_worker(coord, db, store, kv_role="kv_both"):
     return worker
 
 
+def test_whole_block_lookup_probes_replay_state_then_recovers_shorter_prefix():
+    coord = coordinator.AscendStoreCoordinator(groups(), 16, 4, [16, 16], ["default", "default"])
+    db = metadata.ChunkedTokenDatabase(
+        [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(8)]
+    store = ByteStore()
+    store.exists = Mock(wraps=store.exists)
+    worker = bare_worker(coord, db, store)
+    worker._qsa_whole_block_memcache = True
+    for group in range(2):
+        for h in (hashes[3], hashes[7]):
+            store.values[db._get_key_prefix(group) + metadata.block_hash_to_str(h)] = b"cached"
+
+    assert worker._lookup_with_coordinator(32, hashes, [0, 1], True).hit_length == 32
+    assert [len(call.args[0]) for call in store.exists.call_args_list] == [2, 1]
+
+    del store.values[db._get_key_prefix(1) + metadata.block_hash_to_str(hashes[7])]
+    assert worker._lookup_with_coordinator(32, hashes, [0, 1], True).hit_length == 16
+
+
 @pytest.mark.parametrize("store_job_id", [None, 99])
 def test_boundary_save_lookup_and_physical_page_replay(store_job_id):
     coord = coordinator.AscendStoreCoordinator(

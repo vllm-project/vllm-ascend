@@ -593,6 +593,16 @@ class TestChunkedTokenDatabase(unittest.TestCase):
         self.assertEqual(addr[0], 1000 + 5 * 160)
         self.assertEqual(addr[1], 2000 + 5 * 320)
 
+    def test_full_block_coalesces_only_adjacent_entries_with_equal_stride(self):
+        self.db.set_group_buffers(
+            {0: [1000, 1160, 1400, 1560]},
+            {0: [160] * 4},
+            {0: [800, 800, 800, 960]},
+            coalesce_groups={0},
+        )
+        self.assertEqual(self.db.prepare_value(0, 16, [1]), ([1800, 2200, 2520], [320, 160, 160], 1))
+        self.assertEqual(self.db.prepare_value(0, 8, [1]), ([1800, 1960, 2200, 2520], [80] * 4, 1))
+
     def test_prepare_value_layer_selects_group_with_segmented_partial_range(self):
         db = ChunkedTokenDatabase([self.meta, self.meta], [16, 16], None)
         db.set_group_buffers(
