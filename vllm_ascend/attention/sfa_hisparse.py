@@ -35,7 +35,12 @@ from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
-from vllm_ascend.hisparse.urma_group import resolve_direct, select_batch_resolver
+from vllm_ascend.hisparse.urma_group import (
+    register_urma_index_layer,
+    resolve_direct,
+    resolve_urma_mode,
+    select_batch_resolver,
+)
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.utils import vllm_version_is
 
@@ -243,9 +248,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = C8_ROW_BYTES
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
-        from vllm_ascend.hisparse.urma_group import can_use_urma_prefetch, register_urma_index_layer
-
-        if can_use_urma_prefetch(self.vllm_config):
+        if resolve_urma_mode(self.vllm_config).enabled:
             self.index_group, self.index_group_index = register_urma_index_layer(
                 builder,
                 self.has_indexer and not self.skip_topk,

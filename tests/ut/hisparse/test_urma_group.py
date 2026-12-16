@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Unit tests for standalone Follower URMA group dispatch."""
 
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -168,23 +169,43 @@ def test_batch_resolver_rejects_invalid_follower_order(order, match):
 
 def test_disabled_hisparse_short_circuits_before_runtime_probe():
     disabled = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
-    with patch.object(urma_group, "_is_urma_runtime_available", return_value=True) as probe:
-        assert not urma_group.is_urma_prefetch_available(None)
-        assert not urma_group.is_urma_prefetch_available(disabled)
+    with patch.object(urma_group, "_urma_runtime_error", return_value=None) as probe:
+        assert not urma_group.resolve_urma_mode(None).enabled
+        assert not urma_group.resolve_urma_mode(disabled).enabled
         probe.assert_not_called()
 
 
-def test_is_urma_prefetch_available_non_a5():
+def test_non_a5_disables_collocated_prefetch():
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace()),
         model_config=SimpleNamespace(enforce_eager=False),
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
         kv_transfer_config=None,
     )
-    urma_group._is_urma_runtime_available.cache_clear()
+    urma_group._select_urma_mode.cache_clear()
     fake_profile = SimpleNamespace(supports=lambda _cap: False)
     try:
         with patch.object(urma_group, "get_current_hardware_profile", return_value=fake_profile):
-            assert urma_group.is_urma_prefetch_available(config) is False
+            assert urma_group.resolve_urma_mode(config) is urma_group.UrmaMode.DISABLED
     finally:
-        urma_group._is_urma_runtime_available.cache_clear()
+        urma_group._select_urma_mode.cache_clear()
+
+
+def test_shared_runtime_probe_does_not_require_local():
+    sdk = SimpleNamespace(
+        Scene=SimpleNamespace(SHARED=1),
+        Executor=SimpleNamespace(AICPU=1),
+        OffloadConfig=object,
+        Offload=SimpleNamespace(get_dva=lambda: None, sparse_copy=lambda: None),
+    )
+    with (
+        patch.dict(sys.modules, memfabric_hybrid=SimpleNamespace(offload=sdk)),
+        patch.object(urma_group, "get_current_hardware_profile") as profile,
+        patch("vllm_ascend.hisparse.urma_prefetch._device_builder"),
+    ):
+        profile.return_value.supports.return_value = True
+        assert urma_group._urma_runtime_error() is None
+        sdk.Offload.sparse_copy = None
+        assert "sparse_copy" in urma_group._urma_runtime_error()
+        del sdk.Offload.get_dva
+        assert "get_dva" in urma_group._urma_runtime_error()

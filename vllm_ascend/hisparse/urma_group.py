@@ -4,7 +4,8 @@
 
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import cache
+from enum import Enum, auto
+from functools import cache, lru_cache
 from typing import Any
 
 import torch
@@ -16,54 +17,93 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.hisparse.cache_ops import _cache_layout
 
 
-def is_urma_prefetch_available(vllm_config) -> bool:
-    """Evaluate the current deployment before probing the optional URMA runtime."""
-    if vllm_config is None or vllm_config.attention_config.hisparse_config is None:
-        return False
-    mode = vllm_config.compilation_config.cudagraph_mode
-    if vllm_config.model_config.enforce_eager or mode is None or not mode.has_full_cudagraphs():
-        return False
+class UrmaMode(Enum):
+    DISABLED = auto()
+    COLLOCATED = auto()
+    PD_MTE = auto()
+    PD_URMA = auto()
 
-    from .host_pool import is_memfabric_pd_deployment, use_pd_shared_urma
-
-    if is_memfabric_pd_deployment(vllm_config.kv_transfer_config):
-        if not use_pd_shared_urma(vllm_config):
-            return False
-        try:
-            from memfabric_hybrid import offload
-
-            if not (hasattr(offload.Scene, "SHARED") and hasattr(offload.Offload, "get_dva")):
-                return False
-        except Exception:
-            return False
-    return _is_urma_runtime_available()
+    @property
+    def enabled(self) -> bool:
+        return self in (UrmaMode.COLLOCATED, UrmaMode.PD_URMA)
 
 
-@cache
-def _is_urma_runtime_available() -> bool:
-    """Cache only the hardware, SDK and SIMT library probe."""
+def resolve_urma_mode(config) -> UrmaMode:
+    """Share the deployment decision across layer construction, profiling and allocation."""
+    from .host_pool import memfabric_pd_options
+
+    if config is None:
+        return UrmaMode.DISABLED
+    transfer = getattr(config, "kv_transfer_config", None)
+    pd, extra = memfabric_pd_options(transfer)
+    parallel = None
+    if extra is not None:
+        requested = extra.get("hisparse_shared_urma", False)
+        if not isinstance(requested, bool):
+            raise ValueError("MooncakeConnectorV2 hisparse_shared_urma must be a JSON boolean")
+        if not requested:
+            return UrmaMode.PD_MTE
+        p = config.parallel_config
+        parallel = (
+            p.tensor_parallel_size,
+            p.pipeline_parallel_size,
+            p.prefill_context_parallel_size,
+            p.decode_context_parallel_size,
+        )
+    elif pd:
+        # A producer has no Decode-side follower pool.
+        return UrmaMode.DISABLED
+
+    if config.attention_config.hisparse_config is None:
+        if parallel is not None:
+            raise ValueError("hisparse_shared_urma=true requires HiSparse")
+        return UrmaMode.DISABLED
+    graph = config.compilation_config.cudagraph_mode
+    return _select_urma_mode(
+        parallel, config.model_config.enforce_eager, graph is not None and graph.has_full_cudagraphs()
+    )
+
+
+@lru_cache(maxsize=16)
+def _select_urma_mode(pd_parallel: tuple[int, int, int, int] | None, eager: bool, full_graph: bool) -> UrmaMode:
+    """Cache immutable inputs only. A collocated worker owns its pool even under TP."""
+    required = pd_parallel is not None
+    if required and pd_parallel != (1, 1, 1, 1):
+        raise ValueError(f"hisparse_shared_urma=true requires TP=PP=PCP=DCP=1, got {pd_parallel}")
+    if eager or not full_graph:
+        if required:
+            raise ValueError("hisparse_shared_urma=true requires FULL graph capture with enforce_eager=False")
+        return UrmaMode.DISABLED
+
+    reason = _urma_runtime_error()
+    if reason is not None:
+        if required:
+            raise RuntimeError(f"hisparse_shared_urma=true requires SHARED+AICPU: {reason}")
+        return UrmaMode.DISABLED
+    return UrmaMode.PD_URMA if required else UrmaMode.COLLOCATED
+
+
+def _urma_runtime_error() -> str | None:
     if not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_URMA_PREFETCH):
-        return False
+        return "Ascend 950 URMA prefetch capability unavailable"
     try:
         from memfabric_hybrid import offload
 
-        _ = offload.Offload, offload.OffloadConfig, offload.Scene.LOCAL, offload.Executor.AICPU
+        _ = offload.OffloadConfig, offload.Scene.SHARED, offload.Executor.AICPU
+        for method in ("get_dva", "sparse_copy"):
+            if not callable(getattr(offload.Offload, method, None)):
+                return f"MemFabric Offload requires a callable {method}"
         from .urma_prefetch import _device_builder
 
         _device_builder()
-    except Exception:
-        return False
-    return True
-
-
-def can_use_urma_prefetch(vllm_config) -> bool:
-    """Use the same deployment gate for group construction and bank profiling."""
-    return is_urma_prefetch_available(vllm_config)
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
     """Profile only groups that can use rank-local URMA during FULL decode."""
-    if not can_use_urma_prefetch(vllm_config):
+    if not resolve_urma_mode(vllm_config).enabled:
         return
 
     from .urma_prefetch import profile_descriptor_bank

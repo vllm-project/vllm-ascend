@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the shared Host lifetime without replacing Core worker methods."""
 
+from inspect import unwrap
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -170,7 +172,8 @@ def test_core_pool_plan_selects_memfabric_allocator(
     config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
     config.compilation_config = NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     # Keep private allocator cases independent of the host's optional URMA SDK.
-    monkeypatch.setattr(urma_group, "_is_urma_runtime_available", lambda: False)
+    monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))
+    monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: "no SDK")
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()
@@ -194,7 +197,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     tp_group = NS(rank_in_group=0)
 
     def allocate_shared(sizes, *, group):
-        assert shared or connector in ("pd_memfabric", "pd_shared_fallback")
+        assert shared or connector == "pd_memfabric"
         assert sizes == [64]
         assert group is (tp_group if shared else None)
         return region
@@ -208,16 +211,17 @@ def test_core_pool_plan_selects_memfabric_allocator(
     if connector in ("pd_shared_urma", "pd_shared_fallback"):
         owners = []
         monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
-        monkeypatch.setattr(urma_group, "can_use_urma_prefetch", lambda cfg: True)
+        monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
 
-        def allocate_singleton(size, *, shared_singleton):
-            assert shared_singleton and tp_size == 1 and size == 64
+        def allocate_singleton(size):
+            assert tp_size == 1 and size == 64
             if connector == "pd_shared_fallback":
                 raise RuntimeError("missing SHARED DVA")
             return NS(tensor=backing[:size], _memfabric_cleanup=object(), _urma_pool=object())
 
         monkeypatch.setattr(host_pool, "allocate_urma_host", allocate_singleton)
-    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate_shared)
+    mte = Mock(side_effect=allocate_shared)
+    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
@@ -228,15 +232,20 @@ def test_core_pool_plan_selects_memfabric_allocator(
         num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[], hisparse_shared_host_pool=plan.shared_host_pool
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
+    if connector == "pd_shared_fallback" or (shared and connector == "pd_shared_urma"):
+        error = ValueError if shared else RuntimeError
+        with pytest.raises(error, match="TP=PP=PCP=DCP=1" if shared else "missing SHARED DVA"):
+            pool.allocate(64)
+        mte.assert_not_called()
+        assert not owners and pool.backing is None and pool.registered is None
+        return
     source = pool.allocate(64)
-    if shared or connector in ("pd_memfabric", "pd_shared_urma", "pd_shared_fallback"):
+    if shared or connector in ("pd_memfabric", "pd_shared_urma"):
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)
         assert manager.shared_region is pool.shared_region is (region if shared else None)
-        if connector in ("pd_shared_urma", "pd_shared_fallback"):
-            assert bool(owners) == (connector == "pd_shared_urma" and not shared)
-            assert manager.is_host_writer
-            if owners:
-                assert pool.registered._hisparse_registration._memfabric_cleanup is None
+        if connector == "pd_shared_urma":
+            assert owners and manager.is_host_writer
+            assert pool.registered._hisparse_registration._memfabric_cleanup is None
     else:
         assert pool.shared_region is None
         assert not hasattr(pool.registered._hisparse_registration, "offload_manager")

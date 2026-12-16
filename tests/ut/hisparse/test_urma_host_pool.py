@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """CPU tests for rank-local URMA initialization and Core's private pool fallback."""
 
+import ctypes
 import sys
 from inspect import unwrap
 from types import SimpleNamespace as NS
@@ -31,15 +32,17 @@ def local_pool(monkeypatch):
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", unwrap(runtime.allocate_pinned_host_pool))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
-    monkeypatch.setattr(urma_group, "_is_urma_runtime_available", lambda: True)
+    # Isolate the cached mode while the worker capabilities are mocked.
+    monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))
+    monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
     monkeypatch.setattr(urma_prefetch, "_device_builder", Mock())
     monkeypatch.setattr(host_pool, "triton", NS(cdiv=lambda x, y: (x + y - 1) // y))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
     arena = Mock()
     arena.initialize.return_value = 0
     arena.malloc.return_value = 4096
-    arena.host_get_device_pointer.return_value = 0
-    offload = NS(Offload=lambda: arena, OffloadConfig=NS, Scene=NS(LOCAL=1, SHARED=2), Executor=NS(AICPU=1))
+    arena.get_dva.return_value = 0
+    offload = NS(Offload=lambda: arena, OffloadConfig=NS, Scene=NS(SHARED=2), Executor=NS(AICPU=1))
     monkeypatch.setitem(sys.modules, "memfabric_hybrid", NS(offload=offload))
     monkeypatch.setattr("vllm.utils.network_utils.get_open_port", lambda: 19200)
     monkeypatch.setattr(host_pool, "_pd_urma_owners", [])
@@ -58,7 +61,7 @@ def test_missing_graph_mode_skips_probe_and_urma(local_pool, monkeypatch):
     pool, arena, check, mapped = local_pool
     pool.vllm_config.compilation_config.cudagraph_mode = None
     probe = Mock(return_value=True)
-    monkeypatch.setattr(urma_group, "_is_urma_runtime_available", probe)
+    monkeypatch.setattr(urma_group, "_urma_runtime_error", probe)
     assert pool.allocate(31).numel() == 31
     probe.assert_not_called()
     arena.initialize.assert_not_called()
@@ -92,7 +95,7 @@ def test_original_capacity_failure_propagates(local_pool):
 
 def test_sdk_error_releases_local_resources_before_retry(local_pool):
     pool, arena, check, mapped = local_pool
-    arena.host_register.side_effect = AttributeError("incompatible SDK")
+    arena.get_dva.side_effect = AttributeError("incompatible SDK")
     trace = Mock()
     trace.attach_mock(arena.free, "free")
     trace.attach_mock(arena.uninitialize, "uninitialize")
@@ -102,7 +105,7 @@ def test_sdk_error_releases_local_resources_before_retry(local_pool):
     assert trace.mock_calls == [call.free(4096), call.uninitialize(), call.mapped((31,), torch.int8, memfabric=False)]
 
 
-@pytest.mark.parametrize("method", ["uninitialize", "free", "sparse_copy"])
+@pytest.mark.parametrize("method", ["uninitialize", "free", "sparse_copy", "get_dva"])
 def test_missing_sdk_hook_skips_local_initialization(local_pool, method):
     pool, arena, check, mapped = local_pool
     delattr(arena, method)
@@ -121,18 +124,48 @@ def test_invalid_request_does_not_fall_back(local_pool):
     mapped.assert_not_called()
 
 
+@pytest.mark.parametrize("tp", [1, 8])
+def test_collocated_uses_one_shared_arena_per_worker(local_pool, monkeypatch, tp):
+    pool, arena, _, mapped = local_pool
+    pool.vllm_config.parallel_config = NS(tensor_parallel_size=tp)
+    storage = ctypes.create_string_buffer(4 * host_pool.mmap.PAGESIZE)
+    arena.malloc.return_value = ctypes.addressof(storage)
+    arena.get_dva.side_effect = lambda ptr: ptr + 8192
+    monkeypatch.setattr(
+        host_pool,
+        "torch",
+        NS(npu=torch.npu, int8=torch.int8, frombuffer=torch.frombuffer, device=lambda *_: NS(type="npu")),
+    )
+    source = pool.allocate(31)
+    cfg = arena.initialize.call_args.args[0]
+    assert (cfg.scene, cfg.executor, cfg.world_size, cfg.rank_id) == (2, 1, 1, 0)
+    assert cfg.store_url == "tcp://127.0.0.1:19200"
+    registration = pool.registered._hisparse_registration
+    assert registration.device_ptr == source.data_ptr() + 8192
+    assert registration._urma_pool.arena is arena
+    assert host_pool._pd_urma_owners == []
+    arena.host_register.assert_not_called()
+    arena.host_get_device_pointer.assert_not_called()
+    mapped.assert_not_called()
+    registration.close()
+    arena.free.assert_called_once_with(ctypes.addressof(storage))
+    arena.uninitialize.assert_called_once()
+
+
 def test_pd_shared_missing_dva_skips_initialization(local_pool):
     _, arena, _, _ = local_pool
     del arena.get_dva
-    assert host_pool._try_pd_shared_urma(31) is None
+    with pytest.raises(AttributeError, match="get_dva"):
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True)
     arena.initialize.assert_not_called()
     assert host_pool._pd_urma_owners == []
 
 
-def test_pd_shared_sdk_type_error_falls_back_cleanly(local_pool):
+def test_pd_shared_sdk_type_error_propagates(local_pool):
     _, arena, _, _ = local_pool
     arena.initialize.side_effect = TypeError("incompatible OffloadConfig")
-    assert host_pool._try_pd_shared_urma(31) is None
+    with pytest.raises(TypeError, match="incompatible OffloadConfig"):
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True)
     arena.initialize.assert_called_once()
     arena.free.assert_not_called()
     assert host_pool._pd_urma_owners == []
@@ -141,4 +174,4 @@ def test_pd_shared_sdk_type_error_falls_back_cleanly(local_pool):
 def test_pd_shared_urma_rejects_replacing_registered_owner(monkeypatch):
     monkeypatch.setattr(host_pool, "_pd_urma_owners", [(object(), object())])
     with pytest.raises(RuntimeError, match="Restart the D worker"):
-        host_pool._try_pd_shared_urma(31)
+        host_pool.AscendHiSparseOffloadManager(31, shared=False, singleton_urma=True)

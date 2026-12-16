@@ -46,7 +46,9 @@ class TestUrmaProfile(TestCase):
             compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
             kv_transfer_config=None,
         )
-        probe = patch.object(urma_group, "_is_urma_runtime_available", return_value=True)
+        urma_group._select_urma_mode.cache_clear()
+        self.addCleanup(urma_group._select_urma_mode.cache_clear)
+        probe = patch.object(urma_group, "_urma_runtime_error", return_value=None)
         self.probe = probe.start()
         self.addCleanup(probe.stop)
         for target, name, value in (
@@ -171,40 +173,56 @@ class TestUrmaProfile(TestCase):
             data_parallel_rank=6,
         )
 
-    def test_dp_shared_bank_skips_missing_sdk(self):
+    def test_dp_shared_requires_compatible_runtime(self):
         self._pd()
-        leader = _leader()
-        with patch.dict(sys.modules, {"memfabric_hybrid": None}):
-            self.profile(leader)
-        self.probe.assert_not_called()
-        self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
+        self.probe.return_value = "missing get_dva"
+        with self.assertRaisesRegex(RuntimeError, "missing get_dva"):
+            self.profile(_leader())
 
-    @patch.dict(sys.modules, memfabric_hybrid=NS(offload=NS(Scene=NS(SHARED=1), Offload=NS(get_dva=Mock()))))
     def test_dp_shared_bank_is_opt_in_and_singleton_only(self):
-        for role, enabled, tp, expect in [
-            ("kv_consumer", True, 1, True),
-            ("kv_both", True, 1, True),
-            ("kv_producer", True, 1, False),
-            ("kv_consumer", False, 1, False),
-            ("kv_consumer", True, 2, False),
+        for role, enabled, expected in [
+            ("kv_consumer", True, urma_group.UrmaMode.PD_URMA),
+            ("kv_both", True, urma_group.UrmaMode.PD_URMA),
+            ("kv_producer", True, urma_group.UrmaMode.DISABLED),
+            ("kv_consumer", False, urma_group.UrmaMode.PD_MTE),
         ]:
-            self.probe.reset_mock()
             self._pd(role, enabled)
-            self.config.parallel_config.tensor_parallel_size = tp
             leader = _leader()
+            self.assertIs(urma_group.resolve_urma_mode(self.config), expected)
             self.profile(leader)
-            self.assertEqual(urma_group.can_use_urma_prefetch(self.config), expect)
-            if role == "kv_producer":
-                self.probe.assert_not_called()
-            self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expect)
+            self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expected.enabled)
+        self.probe.assert_called_once_with()
+
+    def test_dp_shared_rejects_invalid_configuration_before_probe(self):
+        for field in (
+            "tensor_parallel_size",
+            "pipeline_parallel_size",
+            "prefill_context_parallel_size",
+            "decode_context_parallel_size",
+        ):
+            self._pd()
+            setattr(self.config.parallel_config, field, 2)
+            with self.assertRaisesRegex(ValueError, "TP=PP=PCP=DCP=1"):
+                self.profile(_leader())
         self._pd()
         self.config.model_config.enforce_eager = True
-        self.assertFalse(urma_group.can_use_urma_prefetch(self.config))
+        with self.assertRaisesRegex(ValueError, "enforce_eager"):
+            self.profile(_leader())
+        self.config.model_config.enforce_eager = False
+        self.config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+        with self.assertRaisesRegex(ValueError, "FULL graph"):
+            self.profile(_leader())
+        self._pd()
+        child = self.config.kv_transfer_config.kv_connector_extra_config["connectors"][0]
+        child["kv_connector_extra_config"].pop("transfer_backend")
+        with self.assertRaisesRegex(ValueError, "transfer_backend=memfabric"):
+            urma_group.resolve_urma_mode(self.config)
         self._pd(enabled="false")
-        with self.assertRaises(ValueError):
-            host_pool.use_pd_shared_urma(self.config)
+        with self.assertRaisesRegex(ValueError, "JSON boolean"):
+            urma_group.resolve_urma_mode(self.config)
+        self.probe.assert_not_called()
 
-    def _allocate_singleton(self, alias_offset):
+    def _allocate_singleton(self, alias_offset, *, invalid=False):
         arena = Mock()
         arena.initialize.return_value = 0
         backing = ctypes.create_string_buffer(4 * host_pool.mmap.PAGESIZE)
@@ -228,7 +246,17 @@ class TestUrmaProfile(TestCase):
             ),
             patch.object(host_pool, "_pd_urma_owners", []),
         ):
-            registration = host_pool._try_pd_shared_urma(656)
+            if invalid:
+                with (
+                    patch.object(host_pool, "MemFabricSharedHostRegion") as mte,
+                    self.assertRaisesRegex(RuntimeError, "contiguous AIV mapping"),
+                ):
+                    host_pool.AscendHiSparseOffloadManager(656, shared=False, singleton_urma=True)
+                mte.assert_not_called()
+                self.assertEqual(host_pool._pd_urma_owners, [])
+                registration = None
+            else:
+                registration = host_pool.allocate_urma_host(656)
         config = arena.initialize.call_args.args[0]
         self.assertEqual((config.scene, config.executor), ("shared", "aicpu"))
         self.assertEqual((config.world_size, config.rank_id, config.device_id), (1, 0, 6))
@@ -246,15 +274,20 @@ class TestUrmaProfile(TestCase):
         arena.free.assert_called_once_with(ctypes.addressof(backing))
         arena.uninitialize.assert_called_once()
 
-    def test_dp_shared_missing_dva_rolls_back_before_mte(self):
-        registration, arena, backing = self._allocate_singleton(0)
+    def test_dp_shared_missing_dva_rolls_back_without_mte(self):
+        registration, arena, backing = self._allocate_singleton(0, invalid=True)
         self.assertIsNone(registration)
         arena.free.assert_called_once_with(ctypes.addressof(backing))
         arena.uninitialize.assert_called_once()
         arena.sparse_copy.assert_not_called()
 
+    def test_dp_shared_rejects_sdk_error_code_as_address(self):
+        _, arena, backing = self._allocate_singleton(lambda _: -3, invalid=True)
+        arena.free.assert_called_once_with(ctypes.addressof(backing))
+        arena.uninitialize.assert_called_once()
+
     def test_dp_shared_rejects_non_linear_alias(self):
-        registration, arena, backing = self._allocate_singleton(lambda addr: 0x10000)
+        registration, arena, backing = self._allocate_singleton(lambda addr: 0x10000, invalid=True)
         self.assertIsNone(registration)
         arena.free.assert_called_once_with(ctypes.addressof(backing))
         arena.uninitialize.assert_called_once()

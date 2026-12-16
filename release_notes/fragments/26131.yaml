@@ -2,9 +2,8 @@ pr: 26131
 entries:
   - category: feature
     text: >-
-      Enable Ascend 950 follower-layer URMA prefetch for HiSparse FULL decode
-      groups when a compatible MemFabric offload build (LOCAL+AICPU for
-      collocated deployments; SHARED+AICPU with get_dva for pure-DP PD
-      disaggregation Decode workers, opted in via hisparse_shared_urma=true)
-      and the SIMT descriptor library are available, with graceful fallback to
-      mapped host memory / AIV gather.
+      Use a per-worker MemFabric SHARED+AICPU pool for Ascend 950 HiSparse
+      follower prefetch in FULL decode groups. Collocated workers can fall back
+      to mapped host memory. Pure-DP Decode workers that explicitly request
+      hisparse_shared_urma=true now report unsupported configurations and pool
+      failures instead of silently switching to MTE.
