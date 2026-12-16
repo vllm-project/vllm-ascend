@@ -133,25 +133,30 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 ### 5.1 Timeouts and KV Leases
 
-!!! note "Timeout for long sequences or high concurrency"
+The `MooncakeConnectorV1` example below uses a 480-second timeout for P to
+release KV blocks if D does not report completion. For longer waits, set
+`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P before starting the service.
+For example, `1800` allows 30 minutes, but also holds memory longer if D fails.
 
-    The fixed timeout below applies to `MooncakeConnectorV1`. For
-    `MooncakeConnectorV2`, configure `kv_lease_duration` instead; see
-    [MooncakeConnectorV2 KV Leases](pd_disaggregation_mooncake_multi_node.md#mooncakeconnectorv2-kv-leases).
+With `MooncakeConnectorV2`, default Pull uses [heartbeat-renewed KV leases](pd_disaggregation_mooncake_multi_node.md#mooncakeconnectorv2-kv-leases).
+Layerwise Push still checks `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P and D.
 
-    For long sequences or high concurrency, the default KV-cache release timeout of 480 seconds may be insufficient. Increase it as needed by setting `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` in the prefiller startup script:
+### 5.2 KV transfer settings
 
-    ```shell
-    export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
-    ```
+Pass `--kv-transfer-config` to both servers. In this example, both use
+`MooncakeConnectorV1`. Set `kv_role` to `kv_producer` on P and `kv_consumer`
+on D. Use separate `kv_port` values (`30000` and `30100`) on this host.
+The proxy connects to the HTTP ports (`13700` and `13701`).
 
-    The value is in seconds: `1800` allows 30 minutes before timeout.
-
-    Increasing this timeout generally does not affect inference accuracy or performance during normal operation. If a decoder (D) node fails while requests still have KV caches on the prefiller (P) node that the decoder has not received, a longer timeout delays releasing those caches. They continue to occupy HBM, reducing the memory available for other requests on the P node until they are released.
+Both servers describe the same `prefill` and `decode` topology in
+`kv_connector_extra_config`. For V2 and other topologies, see the
+[KV transfer settings](pd_disaggregation_mooncake_multi_node.md#kv-transfer-settings).
 
 ## 6. Start Prefiller and Decoder
 
-We can run the following scripts to launch a server on the prefiller/decoder NPU, respectively.
+Run the two commands in separate terminals on the same host. Replace the model
+path, host IP and network interface with your values. Each command starts one
+server directly on its assigned NPU. No external DP launcher is needed.
 
 === "Prefiller"
 
@@ -263,7 +268,50 @@ python load_balance_proxy_server_example.py \
 
 ## 8. Verify the Deployment
 
-### 8.1 Decode health probes without a prefill service
+Send a text-only request through the proxy to check the P/D path without
+depending on an external image URL.
+
+```shell
+curl -i http://192.0.0.1:8080/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "qwen25vl",
+        "messages": [{"role": "user", "content": "What is 2 + 2?"}],
+        "max_completion_tokens": 32,
+        "temperature": 0
+    }'
+```
+
+Expect HTTP `200` and a JSON response with a nonempty `choices[0].message.content`.
+For the V1 example, check the D log for `KV cache transfer for request` and
+`remote_session_id` from this request to confirm that D read KV from P.
+
+To test image input as well, replace the example URL below with an image
+that the servers can fetch. Check the returned message against the image.
+
+```shell
+curl -i http://192.0.0.1:8080/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "qwen25vl",
+        "messages": [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/qwen.png"}},
+                {"type": "text", "text": "What is the text in the illustration?"}
+            ]}
+            ],
+        "max_completion_tokens": 100,
+        "temperature": 0
+    }'
+```
+
+If you are troubleshooting a V2 deployment, you can also
+[probe D in isolation](#81-decode-health-probes-without-a-prefill-service).
+
+## 9. FAQ
+
+### 9.1 How can I probe Decode without a Prefill service? {: #81-decode-health-probes-without-a-prefill-service}
 
 With `MooncakeConnectorV2`, send a request directly to D with
 `do_virtual: true` and `do_remote_prefill: true` in `kv_transfer_params` to
@@ -294,24 +342,3 @@ disable prefix caching for this check, and request only a small number of output
 
 A successful probe confirms request completion on D. Generated text is not an
 accuracy result because historical KV cache was not transferred.
-
-### 8.2 Normal PD inference
-
-Check service health using the proxy server endpoint.
-
-```shell
-curl http://192.0.0.1:8080/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-        "model": "qwen25vl",
-        "messages": [
-            {"role": "system", "content": "You are a helpful assistant."},
-            {"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": "https://example.com/qwen.png"}},
-                {"type": "text", "text": "What is the text in the illustration?"}
-            ]}
-            ],
-        "max_completion_tokens": 100,
-        "temperature": 0
-    }'
-```

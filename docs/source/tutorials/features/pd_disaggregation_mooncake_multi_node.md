@@ -349,7 +349,21 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 Read this section before starting any service. It collects the topology, port, connector and timeout decisions that the launch commands in Section 6 depend on.
 
-### 5.1 Port Planning
+### 5.1 Port Planning and KV Transfer Settings {: #kv-transfer-settings}
+
+Pass `--kv-transfer-config` as a JSON object to each `vllm serve` command.
+
+| Field | How to set it |
+| --- | --- |
+| `kv_connector` | Use the same connector on P and D. The [A3 examples](#a3-transfer-mode) show two alternatives. |
+| `kv_role` | Use `kv_producer` on P and `kv_consumer` on D. |
+| `kv_port` | Base port for connector communication. Reserve the range described below separately from the HTTP and DP RPC ports. |
+| `kv_connector_extra_config` | In the A3 templates, describe both `prefill` and `decode` on each side. Set `dp_size` to the total ranks in that DP group and `tp_size` to the TP width of each rank. |
+
+`MooncakeConnectorV2` discovers the peer layout through the handshake. Omit
+the manual `prefill` and `decode` topology entries for V2. Keep the connector,
+role and port settings. For V2 Push, set `use_layerwise` to `true` in
+`kv_connector_extra_config` on both sides and use the layerwise proxy.
 
 Please note that each P/D node will occupy ports ranging from `kv_port` to `kv_port + num_chips` to initialize socket listeners. To avoid any issues, port conflicts should be prevented.
 
@@ -370,34 +384,32 @@ On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which
 
 #### 5.2.1 MooncakeConnectorV1 timeout
 
-!!! note "Timeout for long sequences or high concurrency"
+In the non-layerwise A3 example, P waits up to 480 seconds for D to report
+completion before releasing the KV blocks. For long queues, you can increase
+this limit on P before launch. A longer timeout also keeps blocks in HBM
+longer if D fails.
 
-    The fixed timeout below applies to `MooncakeConnectorV1`. For
-    `MooncakeConnectorV2`, use the renewable KV leases described below.
-
-    For long sequences or high concurrency, the default KV-cache release timeout of 480 seconds may be insufficient. Increase it as needed by setting `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` in the prefiller startup script:
-
-    ```shell
-    export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
-    ```
-
-    The value is in seconds: `1800` allows 30 minutes before timeout.
-
-    Increasing this timeout generally does not affect inference accuracy or performance during normal operation. If a decoder (D) node fails while requests still have KV caches on the prefiller (P) node that the decoder has not received, a longer timeout delays releasing those caches. They continue to occupy HBM, reducing the memory available for other requests on the P node until they are released.
+```shell
+export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
+```
 
 #### 5.2.2 MooncakeConnectorV2 KV Leases {: #mooncakeconnectorv2-kv-leases}
 
-`MooncakeConnectorV2` retains producer KV
-blocks with an initial 120-second lease. While a request is waiting on D or its
-KV transfer is in progress, a
-dedicated connector thread sends batched heartbeats every 20 seconds. Each
-heartbeat extends the deadline to the later of the existing deadline and
-80 seconds after receipt on P. Heartbeats do not depend on scheduler steps or
-model forward completion. P releases the blocks after aggregated transfer
-completion, or when the lease expires without renewal.
+**Pull (default).** P initially retains KV blocks for 120 seconds. While a
+request is waiting on D or its KV transfer is in progress, a dedicated connector
+thread on D sends batched heartbeats every 20 seconds. Each heartbeat extends
+the deadline to the later of the existing deadline and 80 seconds after receipt
+on P. Heartbeats run independently of scheduler steps and model execution.
+P releases the blocks after aggregated transfer completion or when the lease
+expires without renewal.
 
-Registration starts when the scheduler calls `on_new_request()`, before KV
-allocation. Once registered, requests keep renewing while waiting for scheduling
+**Layerwise Push (`use_layerwise=true`).** P checks the send timeout and D
+checks for missing completion notifications using
+`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds).
+Changing `kv_lease_duration` does not extend these Push timeouts.
+
+For Pull, heartbeat registration starts when the scheduler calls
+`on_new_request()`, before KV allocation. Once registered, requests keep renewing while waiting for scheduling
 or model execution. Requests still waiting in EngineCore's input queue before
 scheduler admission are not tracked and remain subject to the initial P lease.
 
@@ -433,11 +445,9 @@ to each side's existing `--kv-transfer-config`:
 }
 ```
 
-Heartbeats are always enabled for `MooncakeConnectorV2`. `kv_lease_duration`
-(default 120 seconds) replaces `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` for V2;
-there is no heartbeat switch or fallback to the former 480-second timeout.
-Configure the same duration on P and D, and upgrade P before D.
-MooncakeConnectorV1 keeps its existing timeout behavior.
+Pull heartbeats are always enabled. `kv_lease_duration` replaces
+`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` for Pull KV retention.
+There is no fallback to the V1 timeout.
 
 An aborted request with an in-flight read keeps its lease until worker
 completion is reported. If the entire D process stops running or the control
@@ -524,17 +534,16 @@ With `MultiConnector`, set `qos_priority` in the Mooncake P/D child connector's
 it does not configure or validate pooling backends or modify their `store`
 settings. Restart the serving processes after changing P/D QoS.
 
-### 5.4 Launcher Options
+### 5.4 Launcher Options {: #54-launcher-options}
 
-#### launch_online_dp.py
+#### Prepare the A3 external DP launcher
 
-Use `launch_online_dp.py` to launch external DP vLLM servers.
+On each of the four A3 nodes, copy
 [launch_online_dp.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
-
-#### run_dp_template.sh
-
-Modify `run_dp_template.sh` on each node.
-[run_dp_template.sh](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/run_dp_template.sh)
+and [run_dp_template.sh](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/run_dp_template.sh)
+from the same vLLM-Ascend revision into a working directory in the container.
+The launcher uses Python 3 and Bash and looks for `./run_dp_template.sh` in
+the current directory by default. Use `--template PATH` to select another file.
 
 `launch_online_dp.py` starts `dp-size-local` vLLM instances and passes nine positional arguments to `run_dp_template.sh`. The examples below correspond to [Start the service](#start-the-service).
 
@@ -551,7 +560,7 @@ Modify `run_dp_template.sh` on each node.
 
 !!! note
 
-    - The launcher validates only argument types and required options. Check the remaining constraints before deployment.
+    - The launcher checks the parallel sizes, the local rank range and the template path. Check device availability, port conflicts and rank overlap across nodes separately.
     - If speculative decoding is enabled, `num_speculative_tokens` should be subject to one of the following conditions:
         1. Hybrid Mamba models (e.g., Qwen-Next and Qwen3.5 series): `num_speculative_tokens` should be equal on P nodes and D nodes.
         2. Other models: `num_speculative_tokens` on P nodes should be 1, and `num_speculative_tokens` on D nodes should be greater or equal to 1.
@@ -578,9 +587,21 @@ Modify `run_dp_template.sh` on each node.
 
 ## 6. Start Prefiller and Decoder
 
-We can run the following scripts to launch a server on the prefiller/decoder node, respectively.
+### 6.1 A3 (2P1D) {: #a3-transfer-mode}
 
-### 6.1 A3 (2P1D)
+Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployment).
+
+| Mode | When to use it | Request flow |
+| --- | --- | --- |
+| Layerwise (`MooncakeLayerwiseConnector`) | Try this for long prompts when KV transfer adds to first-token latency. P can send each layer's KV while computing later layers. | The proxy contacts D first so D can reserve destination blocks before P sends KV. |
+| Non-layerwise (`MooncakeConnectorV1`) | Start here for a simpler setup or a baseline for measuring the benefit of overlap. | The proxy contacts P first, then forwards the transfer metadata to D. D pulls KV after prefill. |
+
+1. [Prepare the launcher and template](#54-launcher-options) on every node.
+2. For the chosen mode, copy the script from the tab for this node into
+   `run_dp_template.sh`, replacing the sample contents. Update `nic_name`,
+   `local_ip` and the model path. Leave `$1` through `$7` in place for the launcher.
+3. From the directory containing the scripts, run the [launch command](#start-the-service)
+   for this node once. The launcher starts one process per local DP rank.
 
 #### 6.1.1 Layerwise
 
@@ -1463,7 +1484,7 @@ models = [
         request_rate = 14,
         retry = 2,
         host_ip = "192.0.0.1", # Proxy service host IP
-        host_port = 9000,  # Proxy service Port
+        host_port = 1999,  # A3 example proxy port
         max_out_len = 10,
         batch_size=768,
         trust_remote_code=True,
@@ -1486,18 +1507,27 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
 
 ## 9. Verify the Deployment
 
-Check service health using the proxy server endpoint.
+Send a request to the A3 proxy from Section 7. For the D2RH example, use
+the proxy host with port `9000` and the served model name `dsv4`.
 
 ```shell
-curl http://192.0.0.1:1999/v1/completions \
+curl -i http://192.0.0.1:1999/v1/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "ds_r1",
         "prompt": "Who are you?",
-        "max_completion_tokens": 100,
+        "max_tokens": 100,
         "temperature": 0
     }'
 ```
+
+Expect HTTP `200` and a JSON response with nonempty `choices[0].text`.
+To verify the KV transfer for the A3 examples, check the logs during this request.
+
+- **Non-layerwise** – On D, look for `KV cache transfer for request` with
+  the elapsed time and `remote_session_id`.
+- **Layerwise** – With `VLLM_LOGGING_LEVEL=DEBUG` set before starting P,
+  look for `KV cache transfer task` with the layer number and remote session ID.
 
 ## 10. FAQ
 
