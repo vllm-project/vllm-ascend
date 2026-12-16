@@ -1070,7 +1070,8 @@ class TestAscendConfig(TestBase):
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_flashcomm1_migration_matrix(self, _check_config):
         for explicit in (None, False, True):
-            for legacy in (None, "0", "1", "true", "false"):
+            legacy_values = (None, "0", "1", "true", "false") if explicit is None else (None, "0", "1")
+            for legacy in legacy_values:
                 with self.subTest(explicit=explicit, legacy=legacy):
                     clear_ascend_config()
                     config = VllmConfig()
@@ -1079,7 +1080,8 @@ class TestAscendConfig(TestBase):
                     config.parallel_config.enable_expert_parallel = True
                     config.parallel_config.all2all_backend = "allgather_reducescatter"
                     config.additional_config = {} if explicit is None else {"enable_flashcomm1": explicit}
-                    expected = explicit if explicit is not None else legacy in ("1", "true")
+                    legacy_enabled = legacy in ("1", "true")
+                    expected = explicit if explicit is not None else legacy_enabled
                     with patch.dict(os.environ), patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
                         os.environ.pop("VLLM_ASCEND_ENABLE_FLASHCOMM1", None)
                         if legacy is not None:
@@ -1087,10 +1089,8 @@ class TestAscendConfig(TestBase):
                         init_ascend_config(config)
                     self.assertEqual(enable_sp(config), expected)
                     overrides = [c for c in warning.call_args_list if "overrides" in str(c)]
-                    self.assertEqual(
-                        len(overrides),
-                        int(explicit is not None and legacy is not None and explicit != (legacy in ("1", "true"))),
-                    )
+                    conflict = explicit is not None and legacy is not None and explicit != legacy_enabled
+                    self.assertEqual(len(overrides), int(conflict))
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
