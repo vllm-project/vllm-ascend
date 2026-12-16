@@ -140,6 +140,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         """
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
+            if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+                super().capture(
+                    forward_fn,
+                    model_state,
+                    input_buffers,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    progress_bar_desc=progress_bar_desc,
+                    specialize_spec_tokens=self.speculator.speculative_config.uses_dynamic_speculative_decoding(),
+                )
+                return
 
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool = False):
                 num_tokens = desc.num_tokens
@@ -186,19 +198,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     *(self.speculator.num_speculative_steps,),
                 )
 
-            if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
-                super().capture(
-                    forward_fn,
-                    model_state,
-                    input_buffers,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    progress_bar_desc=progress_bar_desc,
-                    specialize_spec_tokens=self.speculator.speculative_config.uses_dynamic_speculative_decoding(),
-                )
-            else:
-                CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
+            CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
