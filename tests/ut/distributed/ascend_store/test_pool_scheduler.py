@@ -549,6 +549,21 @@ class TestKVPoolScheduler(unittest.TestCase):
         for client in clients:
             client.close.assert_called_once_with()
 
+    def test_memcache_lookup_concurrency_cap(self):
+        backend = get_backend_class("memcache")
+        assert backend is not None
+        for requested in (32, 33, 1000):
+            with self.subTest(requested=requested), patch.object(backend, "create_scheduler_client") as create:
+                config = self._make_config("kv_both", {"backend": "memcache", "memcache_lookup_concurrency": requested})
+                scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
+                self.addCleanup(scheduler.shutdown_async_lookup)
+                self.assertEqual(create.call_count, 32)
+                self.assertEqual(scheduler._lookup_executor._max_workers, 32)
+                scheduler._lookup_running.update(Future() for _ in range(32))
+                request = SimpleNamespace(request_id="waiting", block_hashes=[b"h"])
+                self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (None, False))
+                self.assertNotIn(request.request_id, scheduler._lookup_jobs)
+
     def test_memcache_lookup_rejects_invalid_concurrency(self):
         for invalid in (0, -1, True, False, 1.5, "2", None):
             with self.subTest(invalid=invalid):

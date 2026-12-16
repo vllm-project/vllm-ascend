@@ -45,6 +45,7 @@ if TYPE_CHECKING:
         LayerwiseKVPoolWorker,
     )
 
+_MEMCACHE_MAX_LOOKUP_CONCURRENCY = 32
 MEMCACHE_UNMATCHED_STATE = -3101
 MEMCACHE_UNMATCHED_KEY = -3102
 
@@ -82,6 +83,13 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         concurrency = extra_config.get("memcache_lookup_concurrency", 1)
         if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
             raise ValueError("memcache_lookup_concurrency must be a positive integer")
+        if concurrency > _MEMCACHE_MAX_LOOKUP_CONCURRENCY:
+            logger.warning(
+                "memcache_lookup_concurrency=%d exceeds the maximum, using %d",
+                concurrency,
+                _MEMCACHE_MAX_LOOKUP_CONCURRENCY,
+            )
+            concurrency = _MEMCACHE_MAX_LOOKUP_CONCURRENCY
         self._lookup_concurrency = concurrency
         self._lookup_executor: ThreadPoolExecutor | None = None
         self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
