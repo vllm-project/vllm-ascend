@@ -169,7 +169,8 @@ def test_field_config_follows_emitted_keys(monkeypatch):
 
 
 @pytest.mark.parametrize("enable_evs", [True, False], ids=["evs", "stock"])
-def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs):
+@pytest.mark.parametrize("bare_only", [True, False], ids=["bare-only", "wrapper-first"])
+def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs, bare_only):
     """EVS frame wrappers must replace, not nest inside, Qwen3.5's wrapper."""
     vision_start, video_pad, vision_end = 10, 11, 12
     proc = object.__new__(AscendQwen3_5VLProcessor)
@@ -189,11 +190,7 @@ def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs):
             encode=lambda text, **kwargs: [{"<0.0 seconds>": 101, "<1.0 seconds>": 201}[text]]
         ),
     )
-    monkeypatch.setattr(
-        Qwen3VLMultiModalProcessor,
-        "_expands_only_video_token",
-        staticmethod(lambda *args: not enable_evs),
-    )
+    monkeypatch.setattr(Qwen3VLMultiModalProcessor, "_expands_only_video_token", bare_only)
     out_mm_kwargs = {
         "video": [
             {
@@ -203,19 +200,23 @@ def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs):
         ],
     }
 
-    # The raw video preprocessing flow differs across vLLM versions, but
-    # both expose the prompt update that selects the replacement target.
-    (video_update,) = (
-        update.resolve(0) for update in proc._get_prompt_updates(None, {}, out_mm_kwargs) if update.modality == "video"
-    )
+    updates = proc._get_prompt_updates(None, {}, out_mm_kwargs)
+    assert [u.target for u in updates if u.modality == "image"] == [[13]]
+    video_updates = [u.resolve(0) for u in updates if u.modality == "video"]
+    wrapper = [vision_start, video_pad, vision_end]
     if enable_evs:
-        prompt = [1, vision_start, video_pad, vision_end, 2]
-        assert video_update.target == [vision_start, video_pad, vision_end]
-        expected = [1, 101, vision_start, video_pad, video_pad, vision_end, 201, vision_start, vision_end, 2]
-        expanded_ids, _ = apply_token_matches(prompt, {"video": [[video_update]]})
-        assert expanded_ids == expected
+        assert [u.target for u in video_updates] == [wrapper]
     else:
-        assert video_update.target == [video_pad]
+        expected_targets = [[video_pad]] if bare_only else [wrapper, [video_pad]]
+        assert [u.target for u in video_updates] == expected_targets
+
+    expanded_ids, _ = apply_token_matches([1, *wrapper, 2], {"video": [video_updates]})
+    second_frame = [] if enable_evs else [video_pad, video_pad]
+    frames = [101, vision_start, video_pad, video_pad, vision_end, 201, vision_start, *second_frame, vision_end]
+    if not enable_evs and bare_only:
+        # Older HF processors keep the outer markers when pruning is disabled.
+        frames = [vision_start, *frames, vision_end]
+    assert expanded_ids == [1, *frames, 2]
 
 
 # ---------------------------------------------------------------------------
@@ -562,55 +563,6 @@ def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
     assert model.visual.seen.dtype == model.visual.dtype
     if enabled:
         assert model.input_norm.calls == 1
-
-
-@pytest.mark.parametrize("pruning_spec", [("evs", 0.75), ("vidcom2", 0.5)])
-def test_video_pruning_replaces_full_placeholder(pruning_spec, monkeypatch):
-    processor = object.__new__(AscendQwen3_5VLProcessor)
-    processor.info = SimpleNamespace(
-        ctx=SimpleNamespace(get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: pruning_spec))
-    )
-    upstream_calls = []
-
-    def upstream_expands_only_video_token(*args):
-        upstream_calls.append(args)
-        return True
-
-    monkeypatch.setattr(
-        Qwen3VLMultiModalProcessor,
-        "_expands_only_video_token",
-        staticmethod(upstream_expands_only_video_token),
-    )
-
-    # New code no longer overrides _expands_only_video_token on the class;
-    # it fully overrides _get_prompt_updates and filters results. The class
-    # attribute now delegates to upstream, so calling it on the processor
-    # reaches the mocked upstream.
-    assert processor._expands_only_video_token(object()) is True
-    assert len(upstream_calls) == 1
-
-
-@pytest.mark.parametrize("upstream_result", [False, True])
-def test_disabled_video_pruning_preserves_upstream_placeholder(upstream_result, monkeypatch):
-    processor = object.__new__(AscendQwen3_5VLProcessor)
-    processor.info = SimpleNamespace(
-        ctx=SimpleNamespace(get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: None))
-    )
-    hf_processor = object()
-    upstream_calls = []
-
-    def upstream_expands_only_video_token(*args):
-        upstream_calls.append(args)
-        return upstream_result
-
-    monkeypatch.setattr(
-        Qwen3VLMultiModalProcessor,
-        "_expands_only_video_token",
-        staticmethod(upstream_expands_only_video_token),
-    )
-
-    assert processor._expands_only_video_token(hf_processor) is upstream_result
-    assert len(upstream_calls) == 1
 
 
 @pytest.mark.parametrize(
