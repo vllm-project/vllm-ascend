@@ -610,17 +610,25 @@ class Qwen4ExpPreparedInputAdapter:
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
-        # Match both Python indexing and the Triton preparation kernel: a
-        # negative request index addresses from the end, so graph-padding -1
-        # rows use the final request rather than request zero.
-        req_i64 = token_to_req.to(torch.int64)
-        visible = torch.minimum(
-            positions.add(1).clamp_min(0),
-            raw.seq_lens[req_i64],
-        ).to(torch.int32)
-        # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
-        sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+        fused = None
+        if full_graph and request_layout and fixed_width:
+            from vllm_ascend.ops.triton.qwen4_exp.gbsa_decode import prepare_decode_counts
+
+            fused = prepare_decode_counts(token_to_req, positions, raw.seq_lens, num_kv_heads, max_groups)
+        if fused is None:
+            # Match both Python indexing and the Triton preparation kernel: a
+            # negative request index addresses from the end, so graph-padding -1
+            # rows use the final request rather than request zero.
+            req_i64 = token_to_req.to(torch.int64)
+            visible = torch.minimum(
+                positions.add(1).clamp_min(0),
+                raw.seq_lens[req_i64],
+            ).to(torch.int32)
+            # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
+            counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
+            sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+        else:
+            sparse_count, _ = fused
         sparse_idx = torch.zeros(
             (num_kv_heads, rows, max_groups),
             dtype=torch.int32,
@@ -685,7 +693,9 @@ class Qwen4ExpPreparedInputAdapter:
                 if (full_graph and used_q is not None)
                 else used_q
             )
-            if request_layout:
+            if fused is not None:
+                _, has_visible = fused
+            elif request_layout:
                 req_idx = torch.where(req_i64 < 0, req_i64 + requests, req_i64)
                 has_visible = ((positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
             else:
