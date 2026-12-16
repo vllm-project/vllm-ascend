@@ -702,7 +702,10 @@ typedef int (*InitHugeMemThreadLocal)(void *, bool);
 typedef void (*UnInitHugeMemThreadLocal)(void *, bool);
 typedef void (*ReleaseHugeMem)(void *, bool);
 
-#define EXEC_NPU_CMD(aclnn_api, ...)                                          \
+#define EXEC_NPU_CMD(aclnn_api, ...) \
+  EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, at::Tensor(), __VA_ARGS__)
+
+#define EXEC_NPU_CMD_WITH_WORKSPACE(aclnn_api, scratch_arg, ...)                                          \
   do {                                                                        \
     static const auto getWorkspaceSizeFuncAddr =                              \
         GetOpApiFuncAddr(#aclnn_api "GetWorkspaceSize");                      \
@@ -737,12 +740,16 @@ typedef void (*ReleaseHugeMem)(void *, bool);
                 "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg()); \
     void *workspace_addr = nullptr;                                           \
     /* Keep workspace alive until OpCommand::Run() completes. */              \
-    at::Tensor workspace_tensor;                                              \
+    at::Tensor workspace_tensor = (scratch_arg);                                              \
     if (workspace_size != 0) {                                                \
       at::TensorOptions options =                                             \
           at::TensorOptions(torch_npu::utils::get_npu_device_type());         \
-      workspace_tensor = at::empty({workspace_size}, options.dtype(kByte));   \
-      workspace_addr = const_cast<void *>(workspace_tensor.storage().data()); \
+      if (!workspace_tensor.defined()) {                                      \
+        workspace_tensor = at::empty({workspace_size}, options.dtype(kByte)); \
+      }                                                                       \
+      TORCH_CHECK(workspace_tensor.nbytes() >= workspace_size,                 \
+                  "Insufficient workspace for " #aclnn_api);                  \
+      workspace_addr = workspace_tensor.data_ptr(); \
     }                                                                         \
     auto acl_call = [converted_params, workspace_addr, workspace_size,        \
                      acl_stream, executor]() -> int {                         \

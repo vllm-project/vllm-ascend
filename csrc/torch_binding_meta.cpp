@@ -1606,7 +1606,7 @@ void npu_fused_quant_lightning_indexer_manage_meta(
 }
 
 // hisparse_resolve_residency: fully in-place (all outputs are caller-owned
-// buffers annotated (a!) in the schema and the op returns nothing), so there
+// buffers and optional workspace, with no return value), so there
 // are no shapes or dtypes to infer and the meta kernel is a no-op.
 void hisparse_resolve_residency_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
@@ -1615,7 +1615,8 @@ void hisparse_resolve_residency_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+    const std::optional<at::Tensor>&) {}
 
 void npu_indexer_region_score_ids_out_meta(
     const at::Tensor &query, const at::Tensor &weights, const at::Tensor &keySummary,
