@@ -37,7 +37,7 @@ applies. In addition:
 
 ### Operator layout
 
-A standalone operator can live directly under `vllm_ascend/ops/tilelang/`. Group related implementations by function or algorithm family. For example, KDA prefill and decode kernels that share state layout helpers can live together in `kda/`.
+A standalone operator can live directly under `vllm_ascend/ops/tilelang/`. Group related implementations by function or algorithm family. For example, prefill and decode kernels that implement the same recurrent algorithm can share a package and reuse its state layout helpers. A normalization kernel used by the same model belongs outside that package.
 
 A single production caller does not justify a model-specific directory. List the caller in the operator inventory and keep model-specific orchestration in the model layer or attention backend.
 
