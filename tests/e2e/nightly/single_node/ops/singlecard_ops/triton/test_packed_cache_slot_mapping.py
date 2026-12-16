@@ -232,7 +232,7 @@ def test_packed_cache_slots_keep_order_for_offset_views(monkeypatch, overlap):
 
 
 def test_packed_cache_slots_respect_replaced_device_backend():
-    from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DecodeReplayPrefixViews
 
     positions = torch.arange(4, dtype=torch.int64, device="npu")
     ends = torch.tensor([0, 4], dtype=torch.int32, device="npu")
@@ -254,6 +254,7 @@ def test_packed_cache_slots_respect_replaced_device_backend():
     builder._uses_a5_packed_cache = True
     builder._slot_mapping_2d = torch.zeros((4, 2), dtype=torch.int32, device="npu")
     builder._flat_slot_mapping = torch.zeros(4, dtype=torch.int64, device="npu")
+    builder._packed_slot_replay_views = DecodeReplayPrefixViews()
     builder.common_v41_metadata = {}
 
     def replacement(*args, coordinates_output, flat_output, **kwargs):
