@@ -55,6 +55,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     LoadSpec,
     ReqMeta,
+    StoreLookupResult,
 )
 
 # isort: on
@@ -132,7 +133,11 @@ def _make_gva_worker() -> LayerwiseKVPoolWorker:
     worker._is_layerwise_save_owner = MagicMock(return_value=True)
     worker._global_group_alloc_size = MagicMock(return_value=64)
     worker._pool_keys_missing = MagicMock(side_effect=lambda keys: set(keys))
-    worker._make_layerwise_full_key = lambda group_id, block_hash: f"g{group_id}@{block_hash}"
+    worker.layerwise_keys = SimpleNamespace(make_full_key=lambda gid, key, *_: f"g{gid}@{key}")
+    worker.metadata = [SimpleNamespace(head_or_tp_rank=0)]
+    worker.pp_rank = worker.pcp_rank = worker.dcp_rank = 0
+    worker._scheduler_gva_read_lease = None
+    worker._uses_scheduler_lease = False
     worker._make_layerwise_partial_key = lambda request, group_id, block_index, token_len: "partial"
     worker._layerwise_save_full_end = MagicMock(return_value=3)
     worker._compute_reachable_load_masks = MagicMock(return_value=None)
@@ -170,8 +175,8 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save([request])
 
         worker.m_store.batch_alloc.assert_not_called()
-        self.assertEqual(request.save_keys, [])
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [])
+        self.assertEqual(request.transfer.save_keys, [])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [])
 
     def test_save_preparation_handles_single_block(self):
         worker = _make_gva_worker()
@@ -182,8 +187,8 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save([request])
 
         worker.m_store.batch_alloc.assert_called_once()
-        self.assertEqual(request.save_keys, ["g0@h0"])
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [101])
+        self.assertEqual(request.transfer.save_keys, ["g0@h0"])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [101])
 
     def test_save_preparation_stops_at_full_block_table(self):
         worker = _make_gva_worker()
@@ -195,7 +200,7 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
 
         allocated_keys = worker.m_store.batch_alloc.call_args.args[0]
         self.assertEqual(allocated_keys, ["g0@h0", "g0@h1", "g0@h2"])
-        self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [101, 102, 103])
+        self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [101, 102, 103])
 
     def test_partial_save_failure_invalidates_whole_step(self):
         worker = _make_gva_worker()
@@ -204,8 +209,8 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
         first = _make_request(["h0", "h1"], [7, 8], 32)
         second = _make_request(["h2"], [9], 16)
         second.req_id = "r2"
-        first.save_keys = ["stale"]
-        second.save_keys = ["stale"]
+        first.transfer.save_keys = ["stale"]
+        second.transfer.save_keys = ["stale"]
 
         worker._data_plane._alloc_gvas_for_save([first, second])
 
@@ -213,8 +218,8 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
         worker.m_store.batch_alloc.assert_called_once()
         self.assertFalse(first.can_save)
         self.assertFalse(second.can_save)
-        self.assertEqual(first.save_keys, [])
-        self.assertEqual(second.save_keys, [])
+        self.assertEqual(first.transfer.save_keys, [])
+        self.assertEqual(second.transfer.save_keys, [])
         self.assertEqual(worker._record_failed_request.call_count, 2)
 
     def test_malformed_load_metadata_rejects_request(self):
@@ -251,8 +256,8 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
         valid_info = MagicMock()
         valid_info.size.return_value = 64
         valid_info.gva_list.return_value = [201]
-        worker.m_store.batch_get_key_info.side_effect = [[valid_info], [valid_info], []]
-        worker.m_store.batch_add_lease.return_value = [0]
+        worker.m_store.batch_get_key_info.return_value = [valid_info, None]
+        worker.m_store.batch_add_lease.return_value = [0, 0]
         first = _make_request(["h0"], [7], 16)
         first.load_spec = LoadSpec(vllm_cached_tokens=16, kvpool_cached_tokens=16, can_load=True)
         second = _make_request(["h1"], [8], 16)
@@ -261,6 +266,8 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
 
         worker._data_plane._prepare_load_gvas([first, second])
 
+        worker.m_store.batch_get_key_info.assert_called_once_with(["g0@h0", "g0@h1"])
+        self.assertEqual(first.transfer.load_block_gvas_np.tolist(), [201])
         self.assertTrue(first.can_save)
         self.assertTrue(first.load_spec.can_load)
         self.assertFalse(second.can_save)
@@ -275,14 +282,15 @@ class TestGVAPreparationBoundaries(unittest.TestCase):
             worker, LayerwiseKVPoolWorker
         )
         worker.num_kv_cache_groups = 2
+        worker.metadata.append(SimpleNamespace(head_or_tp_rank=0))
         worker.grouped_block_size = [16, 16]
         worker.cacheable_group_ids = [0, 1]
         worker.group_uses_align_state = [False, False]
         valid_info = MagicMock()
         valid_info.size.return_value = 64
         valid_info.gva_list.return_value = [201]
-        worker.m_store.batch_get_key_info.side_effect = [[valid_info], [valid_info], []]
-        worker.m_store.batch_add_lease.return_value = [0]
+        worker.m_store.batch_get_key_info.return_value = [valid_info, None]
+        worker.m_store.batch_add_lease.return_value = [0, 0]
         request = ReqMeta(
             req_id="r1",
             token_len_chunk=16,
@@ -326,12 +334,12 @@ class TestLookupRPCFailures(unittest.TestCase):
             thread_cls.return_value = MagicMock()
 
             worker = MagicMock()
-            worker.lookup_scheduler.return_value = 16
+            worker.lookup_scheduler.return_value = StoreLookupResult(16)
             server = LookupKeyServer(worker, config)
             if decoder_side_effect is not None:
                 server.decoder = MagicMock()
                 server.decoder.decode.side_effect = decoder_side_effect
-            socket.send.side_effect = send_error or (lambda _: setattr(server, "running", False))
+            socket.send_multipart.side_effect = send_error or (lambda _: setattr(server, "running", False))
             target = thread_cls.call_args.kwargs["target"]
             target()
 
@@ -340,7 +348,7 @@ class TestLookupRPCFailures(unittest.TestCase):
     def test_server_rejects_truncated_frame_list(self):
         socket, context, _ = self._make_server([LOOKUP_MSG])
 
-        socket.send.assert_called_once_with(RESP_ERR)
+        socket.send_multipart.assert_called_once_with([RESP_ERR])
         socket.close.assert_called_once_with(linger=0)
         context.term.assert_called_once_with()
 
@@ -354,7 +362,7 @@ class TestLookupRPCFailures(unittest.TestCase):
         ]
         socket, context, _ = self._make_server(frames, decoder_side_effect=ValueError("bad payload"))
 
-        socket.send.assert_called_once_with(RESP_ERR)
+        socket.send_multipart.assert_called_once_with([RESP_ERR])
         socket.close.assert_called_once_with(linger=0)
         context.term.assert_called_once_with()
 
@@ -367,22 +375,26 @@ class TestLookupRPCFailures(unittest.TestCase):
             b"hashes",
         ]
 
-        socket, _, poller = self._make_server(frames, decoder_side_effect=[[0], ["6830"]], poll_misses=2)
+        with patch.object(LOOKUP_MODULE, "MsgpackEncoder") as encoder_cls:
+            encoder = encoder_cls.return_value
+            encoder.encode.return_value = [b"hit"]
+            socket, _, poller = self._make_server(frames, decoder_side_effect=[[0], ["6830"]], poll_misses=2)
 
         self.assertEqual(poller.poll.call_count, 3)
-        socket.send.assert_called_once_with((16).to_bytes(4, "big"))
+        encoder.encode.assert_called_once_with((16, ()))
+        socket.send_multipart.assert_called_once_with([b"hit"])
 
     def test_server_receive_disconnect_does_not_attempt_reply(self):
         socket, context, _ = self._make_server([], receive_error=ZMQError("disconnected"))
 
-        socket.send.assert_not_called()
+        socket.send_multipart.assert_not_called()
         socket.close.assert_called_once_with(linger=0)
         context.term.assert_called_once_with()
 
     def test_server_send_disconnect_terminates_and_releases_context(self):
         socket, context, _ = self._make_server([LOOKUP_MSG], send_error=ZMQError("disconnected"))
 
-        socket.send.assert_called_once_with(RESP_ERR)
+        socket.send_multipart.assert_called_once_with([RESP_ERR])
         socket.close.assert_called_once_with(linger=0)
         context.term.assert_called_once_with()
 
@@ -400,7 +412,7 @@ class TestLookupRPCFailures(unittest.TestCase):
             decoder_side_effect=[[0], ValueError("payload too large")],
         )
 
-        socket.send.assert_called_once_with(RESP_ERR)
+        socket.send_multipart.assert_called_once_with([RESP_ERR])
         socket.close.assert_called_once_with(linger=0)
         context.term.assert_called_once_with()
 
@@ -414,10 +426,10 @@ class TestLookupRPCFailures(unittest.TestCase):
         socket = MagicMock()
         socket.send_multipart.side_effect = ZMQError("disconnected")
         make_socket.return_value = socket
-        encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"hashes"]]
+        encoder_cls.return_value.encode.side_effect = [[b"hashes"], [b"groups"]]
 
         client = LookupKeyClient(config)
-        self.assertEqual(client.lookup(64, [b"h0"]), 0)
+        self.assertEqual(client.lookup(64, [b"h0"]), StoreLookupResult(0))
 
         self.assertTrue(client.closed)
         socket.close.assert_called_once_with(linger=0)
@@ -431,13 +443,13 @@ class TestLookupRPCFailures(unittest.TestCase):
         config.parallel_config.data_parallel_rank = 0
         config.kv_transfer_config.kv_connector_extra_config = {}
         socket = MagicMock()
-        socket.recv.side_effect = ZMQError("timeout")
+        socket.recv_multipart.side_effect = ZMQError("timeout")
         make_socket.return_value = socket
-        encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"hashes"]]
+        encoder_cls.return_value.encode.side_effect = [[b"hashes"], [b"groups"]]
 
         client = LookupKeyClient(config)
 
-        self.assertEqual(client.lookup(64, [b"h0"]), 0)
+        self.assertEqual(client.lookup(64, [b"h0"]), StoreLookupResult(0))
         self.assertTrue(client.closed)
         socket.close.assert_called_once_with(linger=0)
         context_cls.return_value.term.assert_called_once_with()
@@ -445,18 +457,21 @@ class TestLookupRPCFailures(unittest.TestCase):
     @patch.object(LOOKUP_MODULE, "MsgpackEncoder")
     @patch.object(LOOKUP_MODULE.zmq, "Context")
     @patch.object(LOOKUP_MODULE, "make_zmq_socket")
-    def test_client_empty_reply_is_reported_as_miss(self, make_socket, context_cls, encoder_cls):
+    def test_client_zero_hit_reply_keeps_connection_open(self, make_socket, context_cls, encoder_cls):
         config = MagicMock()
         config.parallel_config.data_parallel_rank = 0
         config.kv_transfer_config.kv_connector_extra_config = {}
         socket = MagicMock()
-        socket.recv.return_value = b""
+        socket.recv_multipart.return_value = [b"miss"]
         make_socket.return_value = socket
-        encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"hashes"]]
+        encoder_cls.return_value.encode.side_effect = [[b"hashes"], [b"groups"]]
 
         client = LookupKeyClient(config)
 
-        self.assertEqual(client.lookup(64, [b"h0"]), 0)
+        client.decoder = MagicMock()
+        client.decoder.decode.return_value = (0, ())
+        self.assertEqual(client.lookup(64, [b"h0"]), StoreLookupResult(0))
+        client.decoder.decode.assert_called_once_with([b"miss"])
         self.assertFalse(client.closed)
         client.close()
 
@@ -473,7 +488,7 @@ class TestLookupRPCFailures(unittest.TestCase):
         client = LookupKeyClient(config)
         client.close()
 
-        self.assertEqual(client.lookup(64, [b"h0"]), 0)
+        self.assertEqual(client.lookup(64, [b"h0"]), StoreLookupResult(0))
         socket.send_multipart.assert_not_called()
         encoder_cls.return_value.encode.assert_not_called()
 
@@ -498,7 +513,6 @@ class TestLayerwiseAttentionGateFailure(unittest.TestCase):
             token_database=token_database,
             block_size=16,
             tp_rank=0,
-            tp_size=1,
             dcp_size=1,
             page_size_bytes=16,
             ready_event=threading.Event(),
@@ -508,7 +522,7 @@ class TestLayerwiseAttentionGateFailure(unittest.TestCase):
             num_layers=1,
             group_builders=[builder],
         )
-        thread._batch_copy_with_limits = MagicMock(return_value=0)
+        thread.m_store.store.batch_copy.return_value = 0
         return thread, load_finished
 
     def _make_load_task(self, gate):
@@ -527,7 +541,7 @@ class TestLayerwiseAttentionGateFailure(unittest.TestCase):
             wait_for_save_layers=(),
             transfer_tasks=[task],
             layer_id=0,
-            attention_start_gate=gate,
+            load_gate=gate,
         )
 
     def test_shutdown_while_waiting_for_attention_does_not_copy_or_mark_request_complete(self):
@@ -545,7 +559,7 @@ class TestLayerwiseAttentionGateFailure(unittest.TestCase):
         thread._handle_request(load_task)
 
         self.assertTrue(thread.load_disabled.is_set())
-        thread._batch_copy_with_limits.assert_not_called()
+        thread.m_store.store.batch_copy.assert_not_called()
         self.assertIn(7, thread._invalid_block_ids)
         self.assertNotIn("r1", thread.finished_requests)
         self.assertTrue(load_finished[0].is_set())
@@ -562,14 +576,14 @@ class TestLayerwiseAttentionGateFailure(unittest.TestCase):
 
         self.assertEqual(gate.wait.call_count, 2)
         self.assertFalse(thread.load_disabled.is_set())
-        thread._batch_copy_with_limits.assert_called_once()
+        thread.m_store.store.batch_copy.assert_called_once()
         self.assertIn("r1", thread.finished_requests)
         self.assertTrue(load_finished[0].is_set())
         self.assertEqual(thread.request_queue.unfinished_tasks, 0)
 
     def test_load_failure_after_gate_open_is_not_marked_finished(self):
         thread, load_finished = self._make_thread()
-        thread._batch_copy_with_limits.return_value = -1
+        thread.m_store.store.batch_copy.return_value = -1
         gate = MagicMock()
         gate.wait.return_value = True
         load_task = self._make_load_task(gate)
@@ -578,7 +592,7 @@ class TestLayerwiseAttentionGateFailure(unittest.TestCase):
         thread._handle_request(load_task)
 
         gate.wait.assert_called_once()
-        thread._batch_copy_with_limits.assert_called_once()
+        thread.m_store.store.batch_copy.assert_called_once()
         self.assertTrue(thread.load_disabled.is_set())
         self.assertTrue(thread.save_disabled.is_set())
         self.assertNotIn("r1", thread.finished_requests)
@@ -605,13 +619,13 @@ class TestLayerwiseAttentionGateFailure(unittest.TestCase):
 
         gate.wait.side_effect = wait_for_gate
         failure = OSError("copy I/O failed")
-        thread._batch_copy_with_limits.side_effect = failure
+        thread.m_store.store.batch_copy.side_effect = failure
         load_task = self._make_load_task(gate)
         thread.add_request(load_task)
         thread.start()
         try:
             self.assertTrue(waiting.wait(THREAD_WAIT_TIMEOUT_S))
-            thread._batch_copy_with_limits.assert_not_called()
+            thread.m_store.store.batch_copy.assert_not_called()
             self.assertFalse(load_finished[0].is_set())
             gate_open.set()
             self.assertTrue(load_finished[0].wait(THREAD_WAIT_TIMEOUT_S))
