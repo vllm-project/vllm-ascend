@@ -41,7 +41,7 @@ config:
     node_rank: 1
     master_addr: "${NODE_0_IP}"
     master_port: 7060
-    is_headless: false
+    is_headless: true
     dp_address: "${NODE_0_IP}"
 
   - node_index: 2
