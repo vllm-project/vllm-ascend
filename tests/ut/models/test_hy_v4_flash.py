@@ -981,6 +981,38 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
 
 
+@pytest.mark.parametrize(
+    ("pp", "expected_stage_sizes"),
+    [
+        (1, [12] * 7),
+        (2, [6] * 7),
+    ],
+)
+def test_hy4_packed_cache_groups_interleave_for_pipeline_parallelism(pp, expected_stage_sizes):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.uint8, cache_dtype_str=PACKED_CACHE_FORMAT)
+    full = MLAAttentionSpec(**geometry)
+    sliding = PackedSlidingWindowSpec(**geometry, sliding_window=8)
+    configs = {}
+    for index in range(12 * 7):
+        if index % 7 == 0:
+            configs[f"layer.{index}"] = FullAttentionManager.layer_config(full)
+        else:
+            configs[f"layer.{index}"] = SlidingWindowManager.layer_config(sliding, sliding_window=8)
+
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+    )
+    groups = AscendHYV4FlashForCausalLM.get_kv_cache_groups(vllm_config, configs)
+    stage_layers = 12 * 7 // pp
+    stage_sizes = [sum(int(name.rsplit(".", 1)[1]) < stage_layers for name in group.layer_names) for group in groups]
+    assert stage_sizes == expected_stage_sizes
+    assert [group.manager_cls for group in groups] == [FullAttentionManager] + [SlidingWindowManager] * 6
+
+
 def _decode_index_layer(cache, *, c8: bool):
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     nn.Module.__init__(layer)

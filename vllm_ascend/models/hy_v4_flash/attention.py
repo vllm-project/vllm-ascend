@@ -1310,7 +1310,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and self.cache_width % torch.int32.itemsize == 0
             and (
                 num_tokens <= MAX_FUSED_C8_WRITE_TOKENS
-                or (not full_graph and meta.prefill_reqs and all(meta.prefill_reqs))
+                or (not full_graph and meta.prefill_reqs and any(meta.prefill_reqs))
             )
         )
         keys = index_norm = None
