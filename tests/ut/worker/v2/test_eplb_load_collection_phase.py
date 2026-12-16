@@ -50,6 +50,8 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
             eplb_config=SimpleNamespace(
                 log_balancedness=log_balancedness,
                 policy=policy,
+                rebalance=True,
+                window_size=2,
                 communicator="torch_gloo",
             ),
         )
@@ -140,6 +142,9 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.expert_rearrangement_step_interval = 2
         state.expert_load_window_step = 0
         state.expert_load_window_size = 2
+        if not vllm_version_is("0.35.0"):
+            state.step_has_prefill = False
+            state.expert_load_window_has_prefill = torch.zeros(state.expert_load_window_size, dtype=torch.bool)
         state.should_record_tensor = None
         state._should_record_value = None
         state._has_fresh_recorded_load = False
