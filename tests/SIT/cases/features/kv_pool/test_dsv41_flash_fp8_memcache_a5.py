@@ -168,7 +168,7 @@ def test_dsv41_flash_fp8_memcache_dp8() -> None:
 
     run_pool_ab(
         case_name="a5_dsv41_flash_fp8_memcache_dp8",
-        pool_first=True,
+        pool_first=False,
         build_leg=_memcache_leg,
         accuracy=accuracy,
         hit=hit,

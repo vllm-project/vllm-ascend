@@ -160,7 +160,7 @@ def test_glm53_flash_w8a8_mxfp8_memcache_tp8() -> None:
 
     run_pool_ab(
         case_name="a5_glm53_flash_w8a8_mxfp8_memcache_tp8",
-        pool_first=True,
+        pool_first=False,
         build_leg=_memcache_leg,
         accuracy=accuracy,
         hit=hit,

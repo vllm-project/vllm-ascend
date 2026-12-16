@@ -309,7 +309,7 @@ def test_qwen38_w8a8_mxfp8_pool_ssd_ab(backend: str) -> None:
 
     run_pool_ab(
         case_name=f"a5_qwen38_w8a8_mxfp8_{backend}_ssd",
-        pool_first=True,
+        pool_first=False,
         build_leg=build_leg,
         accuracy=accuracy,
         hit=hit,

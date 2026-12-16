@@ -196,7 +196,7 @@ def test_dsv41_flash_a5_mooncake_perf() -> None:
         hit=hit,
         prompt_ids=prompt_ids,
         token_identity=False,
-        pool_first=True,
+        pool_first=False,
         perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
         perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
         # The seed ends one engine page after the shared prefix so the last
