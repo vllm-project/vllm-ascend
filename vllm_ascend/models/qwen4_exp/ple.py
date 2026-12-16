@@ -382,21 +382,18 @@ class AscendPLELayer(Qwen4ExpPLELayer):
 
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
     def _attach_pcp(self, metadata, context):
-        # Checkpoints need interior rows. Decode and draft verification keep
-        # the original global request layout and rollback semantics.
-        if (
-            context is None
-            or not context.segments_by_rank
-            or not all(context.segments_by_rank)
-            or not metadata.num_prefills
-            or metadata.num_decodes
-            or metadata.spec_sequence_masks is not None
-            or metadata.checkpoint is not None
-        ):
+        # All ranks must take the same path when any rank has no work.
+        segments = context.segments_by_rank if context is not None else None
+        if not segments or not all(segments):
+            return super()._attach_pcp(metadata, context)
+
+        # Checkpoints can require interior rows that the exchanged tails omit.
+        num_reqs = metadata.num_prefills
+        prefill_only = num_reqs > 0 and metadata.num_decodes == 0 and metadata.spec_sequence_masks is None
+        if not prefill_only or metadata.checkpoint is not None:
             return super()._attach_pcp(metadata, context)
 
         width = self.compilation_config.static_forward_context[self.layer_names[0]].conv_state_len
-        segments = context.segments_by_rank
         # Only a segment's last W inputs can occur in a later window. Keep
         # the first copy of replicated tokens, just like hidden_restore_idx.
         send_rows: list[list[int]] = [[] for _ in segments]
@@ -416,7 +413,6 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
         # Index [old request windows, rank-major gathered tails]. A window
         # can span several short chunks, but never crosses a request boundary.
         starts = context.global_batch.query_start_loc_np
-        num_reqs = metadata.num_prefills
 
         def window(req, end):
             start = int(starts[req])
