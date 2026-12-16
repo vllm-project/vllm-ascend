@@ -66,6 +66,11 @@ class FlashAttentionMetadata:
     prefill_reqs: tuple[bool, ...] = ()
     query_start_loc_device: torch.Tensor | None = None
     expanded_window_plan: tuple | None = None
+    flashmla_request_slots: torch.Tensor | None = None
+    flashmla_request_slots_cpu: tuple[int, ...] = ()
+    flashmla_seed_reqs: tuple[bool, ...] = ()
+    flashmla_seed_flags: torch.Tensor | None = None
+    flashmla_seq_lens: torch.Tensor | None = None
 
 
 def get_flash_attention_metadata(layer_name: str | None = None) -> FlashAttentionMetadata | None:
@@ -146,6 +151,7 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
             precise_decode_reqs,
             prefill_reqs=prefill_reqs,
             query_start_loc_device=getattr(meta, "query_start_loc", None),
+            flashmla_seq_lens=getattr(meta, "seq_lens", None),
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
@@ -232,6 +238,10 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             num_tokens,
             full_graph=full_graph,
         )
+        if not full_graph and getattr(layer, "flashmla_cache", None) is not None and meta.flashmla_request_slots_cpu:
+            from .flashmla import seed_cache
+
+            seed_cache(layer, cache, meta, block_size)
         if (
             getattr(layer, "use_expanded_window_prefill", False)
             and not full_graph
@@ -1049,6 +1059,23 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     seq_lens = meta.decode_seq_lens
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
+    if (
+        getattr(layer, "flashmla_cache", None) is not None
+        and meta.flashmla_request_slots is not None
+        and 1 <= num_queries <= BATCH_VERIFY_MAX_QUERIES
+        and query.dtype == torch.bfloat16
+        and meta.block_table.dtype == torch.int32
+        and layer.topk_snapshot is None
+    ):
+        from .flashmla import attend_window, window_plan
+
+        plan = window_plan(layer, meta, num_tokens, query.device)
+        context = attend_window(layer, meta, query, plan=plan)
+        value = _head_bmm(context, wv)
+        out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
+        out[:num_tokens].masked_fill_(plan.write_slots[:, None] < 0, 0)
+        logger.info_once("HYV4 Flash uses public FlashMLA BAND attention with a persistent decode cache.")
+        return
     geometry = {}
     if layer.use_pd_decode:
         # Cache only read-only tensors within this forward and stream.

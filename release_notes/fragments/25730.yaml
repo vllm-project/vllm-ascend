@@ -1,0 +1,12 @@
+pr: 25730
+entries:
+  - category: performance
+    text: >-
+      HY4 inference on Ascend 950 can reuse persistent IndexPool keys and
+      sliding-window FlashMLA caches during Decode, together with fused iHC
+      and overlapping projection/MoE execution. Supported W4A8/W4A4 deployments
+      require no new switch.
+  - category: bugfix
+    text: >-
+      HY4 Prefill with 128-token KV pages copies IndexPool keys through Triton,
+      avoiding IndexCopy failures on nonzero-offset views of shared KV pools.

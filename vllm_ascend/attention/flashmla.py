@@ -161,11 +161,16 @@ class FlashMLAConfig:
     layout_kv: str = FLASHMLA_KV_LAYOUT
     return_softmax_lse: bool = False
     sliding_window: int | None = None
+    block_size: int = FLASHMLA_BLOCK_SIZE
 
     def __post_init__(self) -> None:
         if self.num_heads not in MLA_FLASH_SUPPORTED_Q_HEADS:
             raise ValueError(f"FlashMLA requires local Q heads in {MLA_FLASH_SUPPORTED_Q_HEADS}, got {self.num_heads}")
         _check_mask_and_kv_layout(self.mask_mode, self.layout_kv, self.sliding_window)
+        if self.block_size not in (64, FLASHMLA_BLOCK_SIZE):
+            raise ValueError("FlashMLA requires 64- or 128-token KV pages")
+        if self.block_size == 64 and self.mask_mode != FLASHMLA_BAND_MASK_MODE:
+            raise ValueError("FlashMLA 64-token pages require BAND attention")
 
     def window_kwargs(self) -> dict[str, int]:
         # Omitting the attributes preserves the ABI of pre-BAND CANN wheels.
@@ -237,7 +242,7 @@ def _check_attention_inputs(
     batch_size = _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
     if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, FLASHMLA_QK_DIM):
         raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {FLASHMLA_QK_DIM}")
-    cache_tail = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    cache_tail = (getattr(config, "block_size", FLASHMLA_BLOCK_SIZE), FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
         raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
@@ -323,6 +328,7 @@ class FlashMLAImpl:
         metadata: torch.Tensor,
         seqused_q: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Consume caller-owned paged KV and return latent output in NTD order.
 
@@ -336,6 +342,10 @@ class FlashMLAImpl:
             raise ValueError("FlashMLA q must be BF16 or FP16")
         if metadata.ndim != 1:
             raise ValueError("FlashMLA metadata must be a vector")
+        if sinks is not None:
+            _check_tensor("sinks", sinks, (self.config.num_heads,), torch.float32)
+            if sinks.device != q.device:
+                raise ValueError("FlashMLA sinks must be on the same device as q")
         output, lse = self.attention_op(
             q,
             k_cache,
@@ -355,6 +365,7 @@ class FlashMLAImpl:
             layout_out="NTD",
             return_softmax_lse=self.config.return_softmax_lse,
             **self.config.window_kwargs(),
+            **({"sinks": sinks} if sinks is not None else {}),
         )
         if self.config.return_softmax_lse:
             # TND queries return NTD latent output and NT FP32 statistics.

@@ -100,3 +100,193 @@ def test_model_fp32_head_matches_original_projection(tokens, axes, bias, tp):
     actual = processor._apply_head(head, hidden, embedding_bias)
     assert actual.dtype == torch.float32 and actual.shape == expected.shape
     assert torch.equal(actual.cpu(), expected.cpu())
+
+
+@pytest.mark.parametrize(
+    "page,batch,queries,clip_admission",
+    [
+        (64, 1, 1, False),
+        (64, 2, 6, False),
+        (64, 8, 6, False),
+        (64, 16, 6, True),
+        (128, 2, 6, True),
+        (128, 16, 6, False),
+    ],
+)
+@torch.inference_mode()
+def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
+    monkeypatch, page, batch, queries, clip_admission
+):
+    """Exercise real C8 values, ring reuse, clipped Q6 and empty-rank replay."""
+    from vllm_ascend.models.hy_v4_flash import flashmla
+    from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import attend_compact_c8, window_c8_selection
+    from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows
+    from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_c8_rows
+
+    torch.manual_seed(25730)
+    device = torch.device("npu")
+    ring_pages = 11
+    blocks = batch * ring_pages + 1
+    raw = torch.zeros(blocks, 1, page, 1000, dtype=torch.uint8, device=device)
+    cache = raw.view(-1, 1000)
+    # Initialize the transferred C8 page pool; BF16 cache is derived from these
+    # encoded values, never from the original unquantized random input.
+    initial = torch.randn(blocks * page, 1, 512, dtype=torch.bfloat16, device=device) * 0.2
+    payload, scales = torch_npu.npu_dynamic_block_quant(
+        initial, dst_type=torch.float8_e4m3fn, row_block_size=1, col_block_size=128
+    )
+    rope = torch.randn(blocks * page, 64, dtype=torch.bfloat16, device=device) * 0.2
+    write_c8_rows(cache, torch.arange(blocks * page, device=device), payload, rope, scales)
+    cache[:page].zero_()
+    layer = SimpleNamespace(
+        kv_cache=raw,
+        use_flashmla_window=True,
+        local_heads=64,
+        scale=0.0625,
+        window=512,
+        learnable_sink_param=torch.linspace(-2, 2, 64, device=device),
+    )
+    flashmla.initialize_cache(layer, batch, page, device)
+    forward = SimpleNamespace(additional_kwargs={})
+    monkeypatch.setattr(flashmla, "get_forward_context", lambda: forward)
+    base_lengths = [1, 58, 506, 507, 508, 609, 133099, 262100]
+    admitted = [base_lengths[i % len(base_lengths)] for i in range(batch)]
+    columns = (max(admitted) + 5 * queries + page - 1) // page
+    table_cpu = torch.tensor(
+        [[1 + request * ring_pages + p % ring_pages for p in range(columns)] for request in range(batch)],
+        dtype=torch.int32,
+    )
+    table = table_cpu.to(device)
+    admission = SimpleNamespace(
+        seq_lens=tuple(admitted),
+        query_start_loc=tuple(range(batch + 1)),
+        block_table=table,
+        flashmla_request_slots_cpu=tuple(range(batch)),
+        flashmla_seq_lens=torch.tensor(admitted, dtype=torch.int32, device=device),
+        slot_mapping=torch.ones(batch, dtype=torch.int64, device=device),
+    )
+    flashmla.seed_cache(layer, cache, admission, page)
+    lengths = torch.tensor(admitted, dtype=torch.int32, device=device) + queries
+    live = torch.ones(batch, queries, dtype=torch.bool, device=device)
+    slots = torch.empty(batch * queries, dtype=torch.int64, device=device)
+    q = (torch.randn(batch * queries, 64, 576, device=device) * 0.1).bfloat16()
+    values = (torch.randn(batch * queries, 1, 512, device=device) * 0.2).bfloat16()
+    payload, scales = torch_npu.npu_dynamic_block_quant(
+        values, dst_type=torch.float8_e4m3fn, row_block_size=1, col_block_size=128
+    )
+    rope = (torch.randn(batch * queries, 64, device=device) * 0.2).bfloat16()
+    meta = SimpleNamespace(
+        query_start_loc=tuple(range(0, batch * queries + 1, queries)),
+        seq_lens=tuple(admitted),
+        block_table=table,
+        decode_seq_lens=lengths,
+        slot_mapping=slots,
+        flashmla_request_slots=torch.arange(batch, dtype=torch.int32, device=device),
+        flashmla_seed_flags=torch.zeros(batch, dtype=torch.bool, device=device),
+    )
+
+    def update_slots():
+        positions = lengths[:, None].long() - queries + torch.arange(queries, device=device)
+        physical = torch.gather(table, 1, positions // page).long() * page + positions % page
+        slots.copy_(physical.masked_fill(~live, -1).flatten())
+
+    def step():
+        forward.additional_kwargs = {}
+        flashmla.write_cache(layer, meta, payload, rope, scales)
+        write_c8_rows(cache, slots, payload, rope, scales)
+        return flashmla.attend_window(layer, meta, q)
+
+    def check(actual):
+        logical = lengths[:, None].long() - queries + torch.arange(queries, device=device)
+        logical.masked_fill_(~live, -1)
+        expected = []
+        for first in range(0, batch, 8):
+            stop = min(batch, first + 8)
+            selected, metadata = window_c8_selection(logical[first:stop], 512)
+            packed = gather_packed_c8_rows(cache, table[first:stop], page, selected.flatten(1))
+            expected.append(
+                attend_compact_c8(
+                    q[first * queries : stop * queries],
+                    packed.view(-1, 512, 656),
+                    selected.flatten(0, 1),
+                    layer.learnable_sink_param,
+                    layer.scale,
+                    prepared_metadata=metadata,
+                )
+            )
+        expected = torch.cat(expected)
+        valid = live.flatten()
+        torch.testing.assert_close(actual[valid].float(), expected[valid].float(), atol=0.004, rtol=0.025)
+        if valid.any():
+            assert torch.isfinite(actual[valid]).all()
+        assert torch.equal(layer.flashmla_cache[0].cpu(), torch.zeros_like(layer.flashmla_cache[0]).cpu())
+
+    update_slots()
+    check(step())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        actual = step()
+    for mode in ("all", "reorder", "graph_admission", "reuse", "mixed", "clipped", "empty"):
+        meta.flashmla_seed_flags.zero_()
+        lengths.add_(queries)
+        q.add_(0.03125)
+        payload.copy_(torch.randn_like(values).to(torch.float8_e4m3fn))
+        scales.mul_(0.9)
+        rope.add_(0.015625)
+        if mode == "reorder":
+            # Reverse batch rows while request identities/rings remain stable.
+            table.copy_(table.flip(0))
+            lengths.copy_(lengths.flip(0))
+            meta.flashmla_request_slots.copy_(meta.flashmla_request_slots.flip(0))
+        elif mode == "graph_admission":
+            # New owner/history arrives on an otherwise normal graph replay.
+            # Reorder moves long requests to the front. Select the longest so
+            # a missing leading Q6 history cannot hide behind a short sequence.
+            cold_request = int(lengths.argmax())
+            owner = int(meta.flashmla_request_slots[cold_request])
+            first_page = 1 + owner * layer.flashmla_ring_pages
+            layer.flashmla_cache[first_page : first_page + layer.flashmla_ring_pages].fill_(42)
+            meta.flashmla_seed_flags[cold_request] = True
+            if clip_admission:
+                live[cold_request, 1:] = False
+        elif mode == "reuse":
+            # Re-admit new short requests into the same state slots; only the
+            # new valid window is seeded, previous long histories stay masked.
+            new_lengths = tuple(17 + i for i in range(batch))
+            admission.seq_lens = new_lengths
+            admission.flashmla_seq_lens.copy_(torch.tensor(new_lengths, dtype=torch.int32, device=device))
+            admission.flashmla_request_slots_cpu = tuple(reversed(range(batch)))
+            flashmla.seed_cache(layer, cache, admission, page)
+            lengths.copy_(torch.tensor(new_lengths, device=device, dtype=torch.int32) + queries)
+            live.fill_(True)
+        elif mode == "clipped":
+            live[:, max(1, queries // 2) :] = False
+            if batch > 1:
+                live[-1].zero_()
+        elif mode == "empty":
+            live.zero_()
+        elif mode == "mixed":
+            # An eager admission also writes current C8 rows for warm requests.
+            # The next graph must retain those values as historical KV.
+            update_slots()
+            write_c8_rows(cache, slots, payload, rope, scales)
+            admission.query_start_loc = meta.query_start_loc
+            admission.seq_lens = tuple(lengths.cpu().tolist())
+            admission.flashmla_seq_lens = lengths
+            admission.flashmla_request_slots_cpu = tuple(meta.flashmla_request_slots.cpu().tolist())
+            admission.flashmla_seed_reqs = (False,) * (batch - 1) + (True,)
+            admission.slot_mapping = slots
+            forward.additional_kwargs = {}
+            flashmla.seed_cache(layer, cache, admission, page)
+            lengths.add_(queries)
+        update_slots()
+        graph.replay()
+        check(actual)
+        if mode == "graph_admission":
+            end = int(lengths[cold_request]) - queries
+            history = torch.arange(max(0, end - 512), end, device=device)
+            packed = gather_packed_c8_rows(cache, table[cold_request : cold_request + 1], page, history[None])
+            expected_rows = dequantize_c8_rows(packed).bfloat16()[0]
+            dst = first_page * page + history % (layer.flashmla_ring_pages * page)
+            assert torch.equal(layer.flashmla_cache.view(-1, 576)[dst].cpu(), expected_rows.cpu())

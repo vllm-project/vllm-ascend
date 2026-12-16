@@ -1223,6 +1223,12 @@ class FlashModelState(AscendModelState):
         self._decode_optimizations = uses_decode_fusions(vllm_config) and device.type == "npu"
         self._graph_decode = False
         self._graph_hashes = None
+        layers = vllm_config.compilation_config.static_forward_context
+        self._flashmla_request_slots = (
+            torch.full((vllm_config.scheduler_config.max_num_seqs,), -1, dtype=torch.int32, device=device)
+            if any(getattr(layer, "flashmla_cache", None) is not None for layer in layers.values())
+            else None
+        )
         if model.token_lookback_depth and vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs():
             state = self._flash_model.engram_hash
             capacity = min(
@@ -1256,7 +1262,8 @@ class FlashModelState(AscendModelState):
             if layer is not None and hasattr(layer, "decode_index_pages"):
                 layer.decode_index_pages = None
                 layer.decode_index_scales = None
-        self._pool_refresh = None
+        slots = getattr(self, "_flashmla_request_slots", None)
+        self._pool_refresh = torch.zeros_like(slots) if slots is not None else None
         self._pool_requests = set()
         shared: dict[tuple, tuple[torch.Tensor, torch.Tensor | None]] = {}
         for layer in group_layers:
@@ -1293,9 +1300,10 @@ class FlashModelState(AscendModelState):
         # A PD consumer can enter graph replay without an eager page refresh.
         # Track request identity across slot reordering, and reseed after a gap.
         refresh = getattr(self, "_pool_refresh", None)
+        previous_requests = getattr(self, "_pool_requests", ())
         if refresh is not None:
             if not self._graph_decode or input_batch.is_dummy:
-                self._pool_requests.clear()
+                self._pool_requests = set()
                 refresh.zero_()
             else:
                 ids = input_batch.req_ids[: input_batch.num_reqs]
@@ -1311,8 +1319,22 @@ class FlashModelState(AscendModelState):
             and not kwargs.get("for_capture", False)
         ):
             with flash_metadata_batch():
-                return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
-        return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+                metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        else:
+            metadata = super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
+        slots = getattr(self, "_flashmla_request_slots", None)
+        if slots is not None:
+            from .flashmla import prepare_request_slots
+
+            prepare_request_slots(
+                metadata,
+                input_batch,
+                slots,
+                sync_lengths=not self._graph_decode and not input_batch.is_dummy,
+                seeded_requests=previous_requests,
+                seed_flags=refresh,
+            )
+        return metadata
 
     def prepare_engram_dummy_inputs(self, num_reqs, num_tokens):
         if self._graph_hashes is None:
