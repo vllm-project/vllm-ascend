@@ -88,8 +88,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto* attentionBlockStride = attrs->GetInt(kAttentionBlockStrideAttr);
     const auto* unionRows = attrs->GetInt(kMaxUnionRowsAttr);
     const auto* attentionCapacity = attrs->GetInt(kAttentionCapacityAttr);
+    const auto* probationAge = attrs->GetInt(kProbationAgeAttr);
     OP_CHECK_IF(hostRows == nullptr || hotBlockSize == nullptr || attentionBlockStride == nullptr ||
-                    unionRows == nullptr || attentionCapacity == nullptr,
+                    unionRows == nullptr || attentionCapacity == nullptr || probationAge == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(*unionRows <= 0 || *unionRows > hot,
@@ -115,29 +116,24 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const bool arch22 = socVersion == platform_ascendc::SocVersion::ASCEND910B ||
                         socVersion == platform_ascendc::SocVersion::ASCEND910_93;
     const auto* age = context->GetOutputShape(kAgesOutput);
-    const auto* probationAge = attrs->GetInt(kProbationAgeAttr);
+    const auto* pending = context->GetOutputShape(kPendingAgeOutput);
     const bool withAge = age != nullptr && age->GetOriginShape().GetDimNum() != 0;
-    OP_CHECK_IF(probationAge == nullptr || *probationAge < 0 || *probationAge > INT16_MAX,
+    const bool withPending = pending != nullptr && pending->GetOriginShape().GetDimNum() != 0;
+    OP_CHECK_IF(*probationAge < 0 || *probationAge > (withAge ? kMaxBoundaryAge : INT16_MAX),
                 OP_LOGE(context->GetNodeName(), "invalid HiSparse probation age."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(withAge && *probationAge > kMaxBoundaryAge,
-                OP_LOGE(context->GetNodeName(), "Compact boundaries require probation age <= 11."),
+    OP_CHECK_IF(withAge != withPending,
+                OP_LOGE(context->GetNodeName(), "HiSparse ages and pending counters must be provided together."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(withAge && (!arch22 || age->GetOriginShape().GetDimNum() != 2 ||
-                          age->GetOriginShape().GetDim(0) != tagShape.GetDim(0) ||
-                          age->GetOriginShape().GetDim(1) != kBoundaryStride),
-                OP_LOGE(context->GetNodeName(), "Invalid arch22 age or boundary state shape."),
-                return ge::GRAPH_FAILED);
-    const auto* pending = context->GetOutputShape(kPendingAgeOutput);
-    const bool withPending = pending != nullptr && pending->GetOriginShape().GetDimNum() != 0;
-    OP_CHECK_IF(withAge != withPending || (withAge && hot % kAgeAlignment != 0),
-                OP_LOGE(context->GetNodeName(), "RPLRU requires aligned ages and pending counters."),
-                return ge::GRAPH_FAILED);
-    OP_CHECK_IF(withPending && (pending->GetOriginShape().GetDimNum() != 2 ||
-                    pending->GetOriginShape().GetDim(0) != tagShape.GetDim(0) ||
-                    pending->GetOriginShape().GetDim(1) != kPendingAgeStride),
-                OP_LOGE(context->GetNodeName(), "invalid HiSparse pending-age shape."),
-                return ge::GRAPH_FAILED);
+    if (withAge) {
+        const auto matchesState = [&tagShape](const auto& shape, int64_t width) {
+            return shape.GetDimNum() == 2 && shape.GetDim(0) == tagShape.GetDim(0) && shape.GetDim(1) == width;
+        };
+        OP_CHECK_IF(!matchesState(age->GetOriginShape(), kBoundaryStride) ||
+                        !matchesState(pending->GetOriginShape(), kPendingAgeStride),
+                    OP_LOGE(context->GetNodeName(), "invalid HiSparse age or pending counter shape."),
+                    return ge::GRAPH_FAILED);
+    }
     const uint64_t ubBudget = arch22 ? resolver_arch22_ub_budget(platformUbBytes)
                                      : resolver_simt_ub_budget(platformUbBytes);
     OP_CHECK_IF(ubBudget == 0,
