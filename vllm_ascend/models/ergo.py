@@ -12,6 +12,7 @@ from vllm.models.ergo.nvidia.moe import ErgoMoE
 from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 class AscendErgoAttention(ErgoAttention):
@@ -72,6 +73,7 @@ ergo_model.residual_norm = _residual_norm
 class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
     # Each expert's projected rows are normalized before the router-weighted combine.
     requires_per_route_post_gemm2 = True
+    dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         if not isinstance(vllm_config.quant_config, AscendModelOptMxFp8Config):
