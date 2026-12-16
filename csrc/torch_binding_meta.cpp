@@ -11,6 +11,7 @@
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
+#include "kernels/ds_sample_meta.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -81,10 +82,7 @@ std::tuple<at::Tensor, at::Tensor> ds_sample_meta(
     bool,
     const c10::optional<at::Tensor>&,
     bool out_int64) {
-    auto sampled = at::empty_symint(
-        c10::SymDimVector{logits.sym_size(0)}, logits.options().dtype(out_int64 ? at::kLong : at::kInt));
-    auto probs = at::empty_symint(c10::SymDimVector{logits.sym_size(0)}, logits.options().dtype(at::kFloat));
-    return {sampled, probs};
+    return ds_sample_output_meta(logits, out_int64);
 }
 #endif
 

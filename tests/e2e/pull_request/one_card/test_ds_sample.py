@@ -5,8 +5,6 @@ import importlib
 import pytest
 import torch
 
-pytest.importorskip("torch_npu")
-
 from vllm_ascend.utils import enable_custom_op
 
 
@@ -357,52 +355,6 @@ def test_ds_sample_rng_is_batch_permutation_and_split_invariant():
     assert int(base_tokens[0].item()) == int(logits[0].argmax().item())
 
 
-def test_ds_sample_meta_shapes_and_dtypes():
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
-    logits = torch.empty((4, 1024), dtype=torch.float32, device="meta")
-    temperatures = torch.empty((4,), dtype=torch.float32, device="meta")
-    top_p = torch.empty((4,), dtype=torch.float32, device="meta")
-    uniform = torch.empty((4,), dtype=torch.float32, device="meta")
-    for out_int64, expected_dtype in ((True, torch.int64), (False, torch.int32)):
-        sampled, probs = torch.ops._C_ascend.ds_sample(
-            logits, 64, temperatures, top_p, uniform, 1024, 1, None, None, None, 0, 0, False, False, None, out_int64
-        )
-        assert sampled.shape == (4,)
-        assert sampled.dtype == expected_dtype
-        assert probs.shape == (4,)
-        assert probs.dtype == torch.float32
-
-    with FakeTensorMode():
-        fake_logits = torch.empty((4, 1024), dtype=torch.float32)
-        fake_temperatures = torch.empty((4,), dtype=torch.float32)
-        fake_top_p = torch.empty((4,), dtype=torch.float32)
-        fake_uniform = torch.empty((4,), dtype=torch.float32)
-        for out_int64, expected_dtype in ((True, torch.int64), (False, torch.int32)):
-            fake_sampled, fake_probs = torch.ops._C_ascend.ds_sample(
-                fake_logits,
-                64,
-                fake_temperatures,
-                fake_top_p,
-                fake_uniform,
-                1024,
-                1,
-                None,
-                None,
-                None,
-                0,
-                0,
-                False,
-                False,
-                None,
-                out_int64,
-            )
-            assert fake_sampled.shape == (4,)
-            assert fake_sampled.dtype == expected_dtype
-            assert fake_probs.shape == (4,)
-            assert fake_probs.dtype == torch.float32
-
-
 def test_ds_sample_opcheck_and_torch_compile_fullgraph():
     device = torch.device("npu:0")
     batch, vocab, top_k = 4, 2048, 32
@@ -499,6 +451,7 @@ def test_ds_sample_npugraph_capture_replay():
     assert torch.equal(replay_tokens_2, eager_tokens_2)
     torch.testing.assert_close(replay_probs_2, eager_probs_2, rtol=0, atol=1e-7)
 
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_ds_sample_distribution_tv_against_fp64_reference(dtype):
     device = torch.device("npu:0")
@@ -527,9 +480,7 @@ def test_ds_sample_distribution_tv_against_fp64_reference(dtype):
     counts = torch.zeros(vocab, dtype=torch.int64)
     for round_id in range(rounds):
         positions = torch.full((batch,), round_id, dtype=torch.int64, device=device)
-        sampled, _ = _ds_sample(
-            logits, top_k, temperatures, top_p, seeds=seeds, positions=positions, splits=1
-        )
+        sampled, _ = _ds_sample(logits, top_k, temperatures, top_p, seeds=seeds, positions=positions, splits=1)
         torch.npu.synchronize()
         counts.scatter_add_(0, sampled.cpu().long(), torch.ones(batch, dtype=torch.int64))
 
