@@ -35,7 +35,8 @@ def axis_masks(half, sections, device):
 def native_slots(inputs, ratio, ring_width, schedule):
     """All layers in this schedule share page tables, never their KV contents."""
     pos, raw_page, group_rows = inputs.positions, inputs.raw_pages, inputs.group_rows
-    key = ("slots", ratio, ring_width)
+    page_size = inputs.group_page_size
+    key = ("slots", ratio, ring_width, page_size)
     if key not in schedule:
         start = pos - (ratio - 1)
         base = raw_page * ring_width
@@ -49,9 +50,16 @@ def native_slots(inputs, ratio, ring_width, schedule):
             index = pos // ratio
             complete = (pos + 1) % ratio == 0
         width = group_rows.numel() // pos.numel()
+        if page_size is not None:
+            # Partial groups must read/write the last live slot, even at a page boundary.
+            index = torch.where(complete, index, index - 1).clamp_min(0)
+            offset = index % page_size
+            index = index // page_size
         index = index.clamp_max(width - 1)
         if pos.numel() > 1:
             index = index + torch.arange(pos.numel(), device=pos.device) * width
         slot = group_rows.index_select(0, index)
+        if page_size is not None:
+            slot = slot * page_size + offset
         schedule[key] = start, history, complete.view(-1, 1, 1), slot, base + pos % ring_width
     return schedule[key]

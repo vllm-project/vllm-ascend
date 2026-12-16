@@ -70,7 +70,7 @@ class _Ascend310PModelStateMixin:
     def _record_capture_seq_lens(self, seq_lens: torch.Tensor) -> None:
         """Record the largest captured view for each physical buffer."""
         data_ptr = seq_lens.data_ptr()
-        if getattr(self, "_requires_exact_qsa_graph", False):
+        if getattr(self, "requires_exact_qsa_graph", False):
             if not hasattr(self, "_qsa_seq_lens_by_size"):
                 self._qsa_seq_lens_by_size = {}
             self._qsa_seq_lens_by_size.setdefault(seq_lens.numel(), {})[data_ptr] = seq_lens

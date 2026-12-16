@@ -11,6 +11,10 @@ def _page_major_index_cache(cache):
     return cache
 
 
+def _supports_direct_group_pages(groups):
+    return groups.shape[1] in (128, 160) and groups.is_contiguous()
+
+
 def _live_slots(slots):
     live = (slots >= 0).nonzero().flatten()
     return live, slots.index_select(0, live)

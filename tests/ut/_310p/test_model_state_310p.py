@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Unit tests for 310P model-state classes."""
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -307,6 +308,8 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
 
         prepare.reset_mock()
         assert step(5) == 1
+        assert state.native_replay_length(batch.req_ids[0], int(batch.idx_mapping_np[0])) == 5
+        assert state.native_replay_length("unknown", 0) is None
         prepared = main.qsa_310_decode_inputs
         _, schedule = prepared.native_inputs(0, 1)
         schedule["length_snapshot"] = pos.clone()
@@ -500,7 +503,7 @@ def test_prefetch_decode_ple_snapshots_reordered_requests(monkeypatch):
 
 
 def test_long_qsa_refreshes_only_current_capture_size():
-    state = object.__new__(Ascend310PModelState)
+    state = object.__new__(AscendQwen4Exp310ModelState)
     state._capture_seq_lens_by_ptr = {}
     state._requires_exact_qsa_graph = True
     shared = torch.full((33,), -1, dtype=torch.int32)
@@ -551,3 +554,100 @@ def test_decode_ple_hash_batch_matches_reference():
         history = torch.arange(2 * n).reshape(n, 2) % 10
         expected = ple_ngram_ids(tokens, torch.arange(n + 1), history, *constants, 9, 2, return_cpu=True)
         assert torch.equal(state._lookup_decode_ple(tokens, history)[0], expected)
+
+
+@pytest.mark.parametrize("width", [128, 160])
+def test_compact_group_tables_match_expanded_slots_with_remaps(width):
+    from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import native_slots
+    from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import SparseDecodeBatch, SparseDecodeInputs
+
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4097))
+    state._graph_arange = torch.arange(2048)
+    state._graph_qsa_capacity = 2
+    state._qsa_compress_ratio = 4
+    state._use_native_qsa_decode = True
+    kv = torch.empty(8, 4 * width, 1, 8)
+    layer = SimpleNamespace(
+        kv_cache=(kv, kv),
+        indexer=SimpleNamespace(compressed_key_cache=SimpleNamespace(kv_cache=torch.empty(8, 1, width, 8))),
+    )
+    state._graph_qsa_layers = (layer,)
+    state._init_long_qsa_graph_inputs()
+    assert state._group_page_size == width
+    assert state._graph_group_columns.numel() == (1024 + width - 1) // width
+    for n in (1, 4, 4 * width, 4 * width + 1, 4 * width + 3, 4 * width + 4):
+        for next_page in (2, 5):
+            table = np.array([[3, next_page], [4, 6]])
+            batch = SimpleNamespace(
+                num_reqs=2, seq_lens_np=np.array([n, n]), block_tables_np=(table, np.array([[0], [1]]), table)
+            )
+            state._stage_native_rows(batch, (0, 1, 2), layer)
+            rows = tuple(
+                SparseDecodeInputs(*row, main_page_table=True, group_page_size=width) for row in state._long_rows
+            )
+            inputs, schedule = SparseDecodeBatch(rows, True).native_inputs(0, 2)
+            last = max(0, n // 4 - 1)
+            expected = table[:, last // width] * width + last % width
+            assert native_slots(inputs, 4, 96, schedule)[3].tolist() == expected.tolist()
+            assert rows[0].group_rows.tolist() == [3] + [next_page if last >= width else 3] * (
+                state._graph_group_columns.numel() - 1
+            )
+    assert state._host_columns.size == 0
+
+
+def test_enforced_eager_preserves_prefill_flags_and_skips_graph_history():
+    from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+
+    config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True), num_speculative_tokens=0)
+    with patch.object(AscendQwen4ExpModelState, "__init__", return_value=None):
+        state = AscendQwen4Exp310ModelState(config, None, None, torch.device("cpu"))
+    state.vllm_config = config
+    state.qsa_prepared_input_adapter = SimpleNamespace(_layers=(SimpleNamespace(layer_name="main"),))
+    assert not state.native_single_replay
+    assert not state.requires_exact_qsa_graph
+    assert not state.defer_sampled_history(None, None, None, None)
+    batch = SimpleNamespace(is_prefilling_np=np.array([False, True]))
+    with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace()}):
+        metadata = state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
+    assert metadata["main"].qsa_310_is_prefilling.tolist() == [False, True]
+
+
+def test_ple_lookup_enters_inference_mode_in_worker():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    layer = Mock(eos_token_id=0, heads_per_ngram=1)
+    state._graph_ple_layers = [layer]
+    state._ple_hash_constants_cpu = {layer: (torch.tensor([1, 2]), torch.tensor([7]), torch.tensor([0]))}
+    layer.ngram_embedding._cpu_checkpoint.lookup_native_batch.side_effect = (
+        lambda *args: torch.is_inference_mode_enabled()
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(state._lookup_decode_ple, torch.tensor([3]), torch.tensor([[4]])).result() == [True]
+        assert not pool.submit(torch.is_inference_mode_enabled).result()
+
+
+@pytest.mark.parametrize("batch", [1, 4, 33])
+@pytest.mark.parametrize("dilation", [1, 2])
+def test_ple_four_taps_match_strided_decode(batch, dilation):
+    from vllm_ascend._310p.models.qwen4_exp.ple import ple_graph_decode
+
+    gen = torch.Generator().manual_seed(123)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen, dtype=torch.float16)
+
+    slots = torch.arange(batch).flip(0)
+    initialized = slots % 3 != 0
+    offsets = slots % 2
+    state = rand(batch + 1, 3 * dilation + 1, 8)
+    inputs, weights, residual, outer = rand(batch, 8), rand(8, 4), rand(batch, 8), rand(batch, 8)
+    expected = state.clone()
+    history = torch.stack([state[s, o : o + 3 * dilation] for s, o in zip(slots, offsets, strict=True)])
+    history[~initialized] = 0
+    seq = torch.cat((history, inputs[:, None]), dim=1)
+    expected[slots, : 3 * dilation] = seq[:, 1:]
+    conv = (seq[:, ::dilation].transpose(1, 2).float() * weights.float()).sum(-1).half()
+    result = residual + torch.nn.functional.silu(conv.float()).half() + outer
+    ple_graph_decode(inputs, residual, outer, state, weights, dilation, (slots, initialized, offsets))
+    torch.testing.assert_close(residual, result, rtol=0, atol=0)
+    torch.testing.assert_close(state, expected, rtol=0, atol=0)

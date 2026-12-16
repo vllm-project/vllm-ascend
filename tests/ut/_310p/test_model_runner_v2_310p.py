@@ -1058,7 +1058,7 @@ def test_native_decode_batch_reuse_refreshes_dynamic_inputs():
         _native_single_batch=previous,
         speculator=None,
         cache_config=SimpleNamespace(enable_prefix_caching=False),
-        model_state=SimpleNamespace(_native_decode_cache=(("r", 0), 5, {})),
+        model_state=SimpleNamespace(native_replay_length=lambda req, slot: 5 if (req, slot) == ("r", 0) else None),
         req_states=SimpleNamespace(
             req_id_to_index={"r": 0},
             num_computed_tokens_np=np.array([5]),

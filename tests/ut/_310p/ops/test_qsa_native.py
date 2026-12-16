@@ -47,15 +47,30 @@ def test_schedule_refreshes_counts(monkeypatch, heads):
         assert ops.generic_block_sparse_attention_metadata.call_args.args[1] is count
 
 
-def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
+@pytest.mark.parametrize(
+    "dtype,page,phases,native",
+    [
+        (torch.float16, 128, [False, True], True),
+        (torch.float32, 128, [False, True], False),
+        (torch.float16, 96, [False, True], False),
+        (torch.float16, 128, [True, True], False),
+        (torch.float16, 128, [], False),
+    ],
+)
+def test_native_eager_decode_and_prefill_tail(monkeypatch, dtype, page, phases, native):
     monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
     n = 3
-    positions = torch.tensor([2048, 2049, 4096])
-    raw = SimpleNamespace(num_actual_tokens=n, logical_positions=positions, query_start_loc=torch.tensor([0, 2, n]))
-    main = SimpleNamespace(slot_mapping=torch.arange(n), block_table=torch.tensor([[5], [2]]))
-    compressed = SimpleNamespace(block_table=torch.tensor([[9], [3]]))
-    x = torch.zeros(n, 1, 1)
-    cache = x.new_zeros((6, 1, 1, 1))
+    positions = torch.tensor([4096, 2047, 2048])
+    raw = SimpleNamespace(
+        num_actual_tokens=n, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, n])
+    )
+    main = SimpleNamespace(
+        slot_mapping=torch.arange(n), block_table=torch.tensor([[2], [5]]), qsa_310_is_prefilling=phases
+    )
+    compressed = SimpleNamespace(block_table=torch.tensor([[3], [9]]))
+    x = torch.zeros(n, 1, 1, dtype=dtype)
+    cache = x.new_zeros((6, page, 1, 1))
+    monkeypatch.setattr(qsa_sparse, "_dense_request", lambda *args: None)
     monkeypatch.setattr(
         qsa_sparse,
         "_selected_tokens",
@@ -90,8 +105,8 @@ def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
         1 / 16,
         2048,
     )
-    assert calls == [(1, 3, 4097, 4097)]
-    assert (output[:2] == 0).all() and (output[2:] == 2).all()
+    assert calls == ([(1, 3, 4097, 4097)] if native else [])
+    assert output.flatten().tolist() == [2 if native else 0, 0, 0]
 
 
 def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch):
@@ -100,7 +115,9 @@ def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch):
     raw = SimpleNamespace(
         num_actual_tokens=2, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, 2])
     )
-    main = SimpleNamespace(slot_mapping=torch.tensor([127, 255]), block_table=torch.tensor([[0], [1]]))
+    main = SimpleNamespace(
+        qsa_310_is_prefilling=[False, True], slot_mapping=torch.tensor([127, 255]), block_table=torch.tensor([[0], [1]])
+    )
     x = torch.zeros(2, 1, 1, dtype=torch.float16)
     cache = x.new_zeros((2, 128, 1, 1))
     monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x, cache))
@@ -221,3 +238,10 @@ def test_sparse_decode_maps_are_cached_by_full_span():
     assert first_two.positions.tolist() == [0, 1]
     assert first_schedule is not first_two_schedule
     assert batch.native_inputs(0, 1)[0] is first
+
+
+@pytest.mark.parametrize("compact", [{"main_page_table": True}, {"group_page_size": 128}])
+def test_torch_graph_rejects_page_tables_before_cache_access(compact):
+    row = SparseDecodeInputs(*(torch.zeros(1, dtype=torch.long) for _ in range(5)), **compact)
+    with pytest.raises(ValueError, match="native schedule"):
+        qsa_sparse._graph_sparse_chunk(*([None] * 8), row, 1 / 16, 2048, None)

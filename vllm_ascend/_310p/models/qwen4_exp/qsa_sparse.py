@@ -12,6 +12,7 @@ from .native_decode_schedule import GBSA_PAGE, GROUP_SIZE
 from .qsa_cache import (
     _live_slots,
     _page_major_index_cache,
+    _supports_direct_group_pages,
     _supports_direct_main_pages,
     _write_graph_slots,
     _write_slots,
@@ -174,37 +175,37 @@ def sparse_paged_qsa(
     page_size = cache_k.shape[1]
     ratio = indexer.compress_ratio
     output.zero_()
+    phases = getattr(main, "qsa_310_is_prefilling", None)
     for req, (first, stop) in enumerate(zip(starts[:-1], starts[1:])):
         last_dense = min(stop, first + max(0, budget - logical[first])) if first < stop else first
         # Native single-query Decode is also available outside graph replay.
         # Prefill retains the existing dense-prefix and tiled sparse paths.
         if (
             stop == first + 1
+            and phases is not None
+            and req < len(phases)
+            and not phases[req]
             and req < getattr(raw, "num_decodes", 0)
             and query.dtype == torch.float16
             and logical[first] >= GROUP_SIZE - 1
             and get_ascend_config().enable_native_sparse_attention
             and _supports_direct_main_pages(cache, GBSA_PAGE)
         ):
-            last_dense = first
+            from .qsa_native import native_attention, select_groups
+
+            visible = raw.logical_positions[first:stop] + 1
+            length = logical[stop - 1] + 1
+            selected = select_groups(index_query[first:stop], group_cache, compressed.block_table[req], visible, length)
+            output[first:stop].copy_(
+                native_attention(
+                    query[first:stop], cache_k, cache_v, main.block_table[req], selected, visible, scale, length
+                )
+            )
+            continue
         if first < last_dense:
             _dense_request(
                 query, output, cache_k, cache_v, main.block_table[req], page_size, logical, first, last_dense, scale
             )
-        if stop - last_dense == 1 and get_ascend_config().enable_native_sparse_attention:
-            from .qsa_native import native_attention, select_groups
-
-            visible = raw.logical_positions[last_dense:stop] + 1
-            length = logical[stop - 1] + 1
-            selected = select_groups(
-                index_query[last_dense:stop], group_cache, compressed.block_table[req], visible, length
-            )
-            output[last_dense:stop].copy_(
-                native_attention(
-                    query[last_dense:stop], cache_k, cache_v, main.block_table[req], selected, visible, scale, length
-                )
-            )
-            continue
         for start in range(last_dense, stop, _SPARSE_ROWS_PER_TILE):
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
             query_positions = raw.logical_positions[start:end].long()
@@ -267,11 +268,17 @@ def graph_sparse_paged_qsa(
 
 
 def _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget, schedule):
+    if (inputs.main_page_table or inputs.group_page_size is not None) and schedule is None:
+        raise ValueError("Compact QSA page tables require a native schedule")
     pos, raw_page = inputs.positions, inputs.raw_pages
     main_slot, kv_rows, group_rows = inputs.main_slots, inputs.kv_rows, inputs.group_rows
     ratio = indexer.compress_ratio
     raw = _page_major_index_cache(indexer.raw_key_cache.key_cache)
     groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
+    if inputs.group_page_size is not None and (
+        inputs.group_page_size != groups.shape[1] or not _supports_direct_group_pages(groups)
+    ):
+        raise ValueError("Compact QSA group tables require matching direct index pages")
     ring_width = raw.shape[1]
     raw = raw.flatten(0, 1)
     group_pages = groups

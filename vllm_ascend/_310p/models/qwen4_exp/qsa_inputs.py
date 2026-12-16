@@ -22,6 +22,7 @@ class SparseDecodeInputs:
     group_rows: torch.Tensor
     main_page_table: bool = False
     context_capacity: int | None = None
+    group_page_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class SparseDecodeBatch:
                     group_rows=torch.cat([row.group_rows for row in rows]),
                     main_page_table=rows[0].main_page_table,
                     context_capacity=rows[0].context_capacity,
+                    group_page_size=rows[0].group_page_size,
                 )
             )
         return schedule["maps"], schedule

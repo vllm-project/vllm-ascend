@@ -16,7 +16,12 @@ from .native_decode_schedule import (
     MAIN_SOFTMAX_SCALE,
     TOPK,
 )
-from .qsa_cache import _page_major_index_cache, _supports_direct_main_pages, _write_graph_slots
+from .qsa_cache import (
+    _page_major_index_cache,
+    _supports_direct_group_pages,
+    _supports_direct_main_pages,
+    _write_graph_slots,
+)
 
 
 def select_groups(query, cache, table, visible, final_length):
@@ -213,15 +218,29 @@ def native_decode(
         raise ValueError("310P native QSA requires one query per request, four index heads, D256 and context <= 65537")
     # LI and GBSA have independent page contracts. A 384-token page is three
     # GBSA pages even though its 96 compressed groups need repacking for LI.
-    direct_index = group_page in (128, 160) and physical_groups.is_contiguous()
+    direct_index = _supports_direct_group_pages(physical_groups)
     direct_kv = _supports_direct_main_pages(cache, GBSA_PAGE)
     if inputs.main_page_table and not direct_kv:
         raise ValueError("Compact QSA page tables require a direct main KV layout")
-    schema = (query.shape[1], kv_heads, capacity, main_page, group_page, query.device, direct_index, direct_kv)
+    schema = (
+        query.shape[1],
+        kv_heads,
+        capacity,
+        main_page,
+        group_page,
+        query.device,
+        direct_index,
+        direct_kv,
+        inputs.group_page_size,
+        inputs.main_page_table,
+    )
     if schema not in native_schedules:
         schedule = NativeDecodeSchedule.allocate(query.shape[1], kv_heads, capacity, query.device, batch)
         if direct_index:
-            index_table = (group_rows.view(batch, -1)[:, ::group_page] // group_page).to(torch.int32).contiguous()
+            pages = group_rows.view(batch, -1)
+            if inputs.group_page_size is None:
+                pages = pages[:, ::group_page] // group_page
+            index_table = pages.to(torch.int32).contiguous()
             gather_rows = None
         else:
             gather_rows, index_table = batch_pages(group_rows, batch, 128)

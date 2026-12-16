@@ -250,10 +250,10 @@ class NPUModelRunner310V2(NPUModelRunner):
         """Refresh mutable fields of a consecutive, unpadded native Decode step."""
         previous = getattr(self, "_native_single_batch", None)
         self._native_single_batch = None
-        cache = getattr(self.model_state, "_native_decode_cache", None)
+        replay_length = getattr(self.model_state, "native_replay_length", None)
         if (
             previous is None
-            or cache is None
+            or replay_length is None
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_desc.num_tokens != 1
             or (batch_desc.num_reqs or 1) != 1
@@ -268,12 +268,11 @@ class NPUModelRunner310V2(NPUModelRunner):
             return None
         req = req_ids[0]
         idx = self.req_states.req_id_to_index[req]
-        key, last_seq, _ = cache
-        if idx < 0 or key[:2] != (req, idx) or int(previous.idx_mapping_np[0]) != idx:
+        if idx < 0 or int(previous.idx_mapping_np[0]) != idx:
             return None
         pos = int(self.req_states.num_computed_tokens_np[idx])
         prefill = int(self.req_states.prefill_len.np[idx])
-        if pos != last_seq or pos < prefill or prefill != int(previous.prefill_len_np[0]):
+        if pos != replay_length(req, idx) or pos < prefill or prefill != int(previous.prefill_len_np[0]):
             return None
 
         current = shallow_copy(previous)
@@ -520,7 +519,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             and not batch_has_prefill
             and batch_desc.cg_mode == CUDAGraphMode.FULL
             and not scheduler_output.has_structured_output_requests
-            and getattr(getattr(self, "model_state", None), "_native_single_replay", False) is True
+            and getattr(getattr(self, "model_state", None), "native_single_replay", False) is True
         ):
             self._native_single_batch = input_batch
         return input_batch
@@ -729,7 +728,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             if (
                 desc.cg_mode == CUDAGraphMode.FULL
                 and desc.num_tokens != num_tokens
-                and getattr(getattr(runner, "model_state", None), "_requires_exact_qsa_graph", False)
+                and getattr(getattr(runner, "model_state", None), "requires_exact_qsa_graph", False)
             ):
                 return BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.NONE,
