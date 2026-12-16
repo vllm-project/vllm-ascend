@@ -514,6 +514,7 @@ class EchoDecode:
         cfg = manager.sparse_kv_offload_config
         self.prefetch_mode: str = cfg.echo_prefetch_mode
         self.split_prefetch_enabled: bool = self.prefetch_mode == "split_oproj_prolog"
+        self.megamoe_prefetch_enabled: bool = self.prefetch_mode == "megamoe"
         self.split_pct: int = int(cfg.oproj_split_pct)
         self.oproj_aivs: int = int(cfg.oproj_prefetch_aivs)
         self.prolog_aivs: int = int(cfg.prolog_prefetch_aivs)
@@ -548,7 +549,7 @@ class EchoDecode:
             k_bytes=manager.token_size_bytes_k,
             v_bytes=manager.token_size_bytes_v,
             blocks=self.owner_load_aivs,
-            need_slice=self.split_prefetch_enabled and 0 < self.split_pct <= 100,
+            need_slice=(self.split_prefetch_enabled or self.megamoe_prefetch_enabled) and 0 < self.split_pct <= 100,
         )
         self._validate_cache_layout(manager, host_blocks)
 
@@ -828,6 +829,34 @@ class EchoDecode:
         self.prefetched = following
         return True
 
+    def prefetch_at_megamoe(self) -> bool:
+        """Launch full next-layer history prefetch right before MegaMoe, after aclnnMm + TopK."""
+        if (
+            self.side is None
+            or not self.megamoe_prefetch_enabled
+            or self.pending is None
+            or self.prefetched is not None
+        ):
+            return False
+        following, group, pages = self.pending
+        start_ev, done_ev = self.events[following]
+        start_ev.record(torch.npu.current_stream(self.device))
+        with torch.npu.stream(self.side):
+            self.side.wait_event(start_ev)
+            self.copy_slice(
+                following,
+                group,
+                pages,
+                EchoLoadSource.HISTORY,
+                0,
+                100,
+                self.oproj_aivs,
+            )
+            done_ev.record(self.side)
+        self.prefetched = following
+        self.stage1_enqueued += 1
+        return True
+
     def prefetch_history(self, pred_layer: int) -> bool:
         """Single-stage history prefetch fallback (when echo_prefetch_mode == "overlap")."""
         if self.side is None or self.pending is None or self.prefetched is not None:
@@ -919,6 +948,14 @@ def maybe_dispatch_echo_split_prefetch(layer: torch.nn.Module) -> tuple[int, int
         if echo.prefetch_stage2_prolog(lid):
             return (2, lid)
     return (0, -1)
+
+
+def maybe_dispatch_echo_megamoe_prefetch() -> bool:
+    """Invoke next-layer KV prefetch right before MegaMoe when echo_prefetch_mode == 'megamoe'."""
+    echo = _ACTIVE_ECHO_DECODE
+    if echo is None or not echo.megamoe_prefetch_enabled or echo.pending is None or echo.prefetched is not None:
+        return False
+    return echo.prefetch_at_megamoe()
 
 
 def maybe_wait_echo_oproj_prefetch(stage_role: tuple[int, int]) -> None:

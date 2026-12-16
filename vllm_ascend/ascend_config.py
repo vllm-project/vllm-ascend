@@ -1897,7 +1897,7 @@ class SparseKVOffloadConfig:
     use_bf16_ordered_s2: bool = True
     use_direct_decode_slots: bool = True
     use_fp8_kv_cache: bool = True
-    echo_prefetch_mode: Literal["split_oproj_prolog", "overlap", "serial"] = "split_oproj_prolog"
+    echo_prefetch_mode: Literal["split_oproj_prolog", "megamoe", "overlap", "serial"] = "split_oproj_prolog"
     oproj_split_pct: int = 100
     oproj_prefetch_aivs: int = 64
     prolog_prefetch_aivs: int = 64

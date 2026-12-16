@@ -652,6 +652,10 @@ class FusedMC2CommImpl(MoECommMethod):
                 routed_scaling_factor = getattr(layer, "routed_scaling_factor", None)
             if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
                 topk_weights = topk_weights * routed_scaling_factor
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.echo_decode import (
+            maybe_dispatch_echo_megamoe_prefetch,
+        )
+        maybe_dispatch_echo_megamoe_prefetch()
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
             fused_experts_input.topk_ids.to(torch.int32),
