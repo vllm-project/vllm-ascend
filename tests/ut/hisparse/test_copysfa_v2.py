@@ -10,11 +10,11 @@ import torch
 
 import vllm_ascend.hisparse.fused_ops as fused_ops
 from vllm_ascend.hisparse.fused_ops import (
+    _COPYSFA_V2_PACKAGE,
     C8_ROW_BYTES,
     LIM_CACHE_BLOCK_SIZE,
     AscendHiSparseFusedOps,
     FusedPlan,
-    _COPYSFA_V2_PACKAGE,
 )
 
 
@@ -35,7 +35,7 @@ def _make_ops(v2: bool):
     ops.resident_null_block = 0
     ops._copysfa_v2_requested = v2
     ops._copysfa_v2 = None
-    ops._ensure_payload = lambda dtype: None
+    ops._ensure_payload = lambda dtype: ops.copy_out
     ops.copy_out = torch.zeros(4, 4, 1, 512)
     ops.topk_src = torch.zeros(4, 1, 8, dtype=torch.int32)
     ops.topk_dst = torch.zeros(4, 1, 8, dtype=torch.int32)
@@ -73,9 +73,8 @@ def test_v2_keyword_contract_matches_v1(monkeypatch, tmp_path):
     vendor = tmp_path / "vendors" / "customize"
     vendor.mkdir(parents=True)
     v2_entry = _Recorder()
-    monkeypatch.setitem(
-        sys.modules, _COPYSFA_V2_PACKAGE, SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=v2_entry)
-    )
+    module = SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=v2_entry)
+    monkeypatch.setitem(sys.modules, _COPYSFA_V2_PACKAGE, module)
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(vendor))
 
     ops_v1, v1_recorder = _make_ops(v2=False)
