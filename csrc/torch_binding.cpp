@@ -814,9 +814,11 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
         return index_params_by_mapping ? tensor.numel() >= 1 : tensor.numel() == batch_size_i64;
     };
     TORCH_CHECK(batch_or_request_count_ok(temperatures),
-                "temperatures must have B entries, or at least 1 request entry when indexed by mapping");
+                "temperatures must have B entries (or a non-empty request-indexed array when "
+                "index_params_by_mapping=True; every non-negative mapping entry must be in range)");
     TORCH_CHECK(batch_or_request_count_ok(top_p),
-                "top_p must have B entries, or at least 1 request entry when indexed by mapping");
+                "top_p must have B entries (or a non-empty request-indexed array when "
+                "index_params_by_mapping=True; every non-negative mapping entry must be in range)");
 
     const int32_t* mapping_ptr = nullptr;
     if (has_mapping) {
@@ -832,7 +834,8 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
         same_device(*top_k_per_row, "top_k_per_row");
         TORCH_CHECK(top_k_per_row->scalar_type() == at::kInt && top_k_per_row->dim() == 1 &&
                         batch_or_request_count_ok(*top_k_per_row),
-                    "top_k_per_row must be int32 with B entries (or request-indexed entries)");
+                    "top_k_per_row must be int32 with B entries (or a non-empty request-indexed array when "
+                    "index_params_by_mapping=True; every non-negative mapping entry must be in range)");
         topk_ptr = top_k_per_row->data_ptr<int32_t>();
     }
 
@@ -843,7 +846,8 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
         same_device(*seeds, "seeds");
         TORCH_CHECK(seeds->scalar_type() == at::kLong && seeds->dim() == 1 &&
                         (has_mapping ? seeds->numel() >= 1 : seeds->numel() == batch_size_i64),
-                    "seeds must be int64 with B entries (or request-indexed entries)");
+                    "seeds must be int64 with B entries (or a non-empty request-indexed array when "
+                    "expanded_idx_mapping is provided; every non-negative mapping entry must be in range)");
         same_device(*positions, "positions");
         TORCH_CHECK(positions->scalar_type() == at::kLong && positions->dim() == 1 &&
                         positions->numel() == batch_size_i64,

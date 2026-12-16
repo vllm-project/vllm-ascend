@@ -364,7 +364,6 @@ __aicore__ inline void SampleFromTopKInUB(
     PipeBarrier<PIPE_V>();
 
     // 2. Vectorized Safe Softmax with Temperature in UB:
-    // 2. Vectorized Safe Softmax with Temperature in UB:
     //    probs = exp((x - max_x) / temp) / sum(exp(...))
     sync_v_to_s();
     // Canonicalize equal-value ties by ascending token_id for strict batch/split determinism
@@ -690,7 +689,7 @@ public:
         }
         if (this->is_stage1_to_ws) {
             wsValGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(ws_val_gm));
-            wsIdxGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(ws_idx_gm));
+            wsIdxGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(ws_idx_gm));
         } else {
             tempGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(temp_gm));
             toppGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(topp_gm));
@@ -946,8 +945,7 @@ public:
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             store_ub_to_gm(wsValGm, candVal, out_off, row_k);
-            auto candIdxI = candIdx.ReinterpretCast<int32_t>();
-            store_ub_to_gm(wsIdxGm, candIdxI, out_off, row_k);
+            store_ub_to_gm(wsIdxGm, candIdx, out_off, row_k);
             SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
             WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         } else {
@@ -1000,16 +998,17 @@ private:
 
     GlobalTensor<float> inGm, wsValGm, tempGm, toppGm, randGm, outProbGm;
     GlobalTensor<bfloat16_t> inGmBf16;
-    GlobalTensor<int32_t> wsIdxGm, outTokGm, mapGm, topkGm;
-    GlobalTensor<uint32_t> seedsU32Gm, posU32Gm;
+    GlobalTensor<uint32_t> wsIdxGm, seedsU32Gm, posU32Gm;
+    GlobalTensor<int32_t> outTokGm, mapGm, topkGm;
 
     uint32_t batch_size = 0, vocab_size = 0, k = 0, splits = 1, filtered_cap = 1024;
     uint64_t seed_count = 0, temperature_count = 0, top_p_count = 0, top_k_count = 0;
     uint32_t rng_draw_index = 0, rng_stream_id = 0;
     bool is_stage1_to_ws = false, use_internal_rng = false, has_mapping = false;
     bool index_params_by_mapping = false, is_drafting = false, has_per_row_topk = false, out_int64 = false;
-// ============================================================================
 };
+
+// ============================================================================
 // DS-Sample Stage 2 Merge + In-UB Softmax + Top-P + Sampling
 // ============================================================================
 class DsSampleMergeKernel {

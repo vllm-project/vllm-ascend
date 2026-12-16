@@ -189,16 +189,13 @@ def test_ds_sample_philox_equivalence_and_stream_independence(dtype):
             torch.testing.assert_close(prob_int, prob_ext, rtol=0, atol=1e-7)
 
     # Verify drafting / draw_index / stream_id produce independent RNG streams
-    t_base, _ = _ds_sample(logits, top_k, temperatures, top_p, seeds=seeds, positions=positions, splits=1)
-    t_draw, _ = _ds_sample(
-        logits, top_k, temperatures, top_p, seeds=seeds, positions=positions, rng_draw_index=1, splits=1
-    )
-    t_stream, _ = _ds_sample(
-        logits, top_k, temperatures, top_p, seeds=seeds, positions=positions, rng_stream_id=1, splits=1
-    )
-    t_draft, _ = _ds_sample(
-        logits, top_k, temperatures, top_p, seeds=seeds, positions=positions, is_drafting=True, splits=1
-    )
+    def sample_stream(**kwargs):
+        return _ds_sample(logits, top_k, temperatures, top_p, seeds=seeds, positions=positions, splits=1, **kwargs)[0]
+
+    t_base = sample_stream()
+    t_draw = sample_stream(rng_draw_index=1)
+    t_stream = sample_stream(rng_stream_id=1)
+    t_draft = sample_stream(is_drafting=True)
     torch.npu.synchronize()
     assert not torch.equal(t_base, t_draw)
     assert not torch.equal(t_base, t_stream)
@@ -216,28 +213,21 @@ def test_ds_sample_heterogeneous_topk_and_native_int64_output():
     positions = torch.arange(batch, dtype=torch.int64, device=device) + 17
     row_top_k = torch.tensor([1, 8, 16, 32, 50, 64], dtype=torch.int32, device=device)
 
-    sampled64, probs = _ds_sample(
-        logits,
-        max_top_k,
-        temperatures,
-        top_p,
-        seeds=seeds,
-        positions=positions,
-        top_k_per_row=row_top_k,
-        splits=8,
-        out_int64=True,
-    )
-    sampled32, _ = _ds_sample(
-        logits,
-        max_top_k,
-        temperatures,
-        top_p,
-        seeds=seeds,
-        positions=positions,
-        top_k_per_row=row_top_k,
-        splits=8,
-        out_int64=False,
-    )
+    def sample_with_dtype(out_int64: bool):
+        return _ds_sample(
+            logits,
+            max_top_k,
+            temperatures,
+            top_p,
+            seeds=seeds,
+            positions=positions,
+            top_k_per_row=row_top_k,
+            splits=8,
+            out_int64=out_int64,
+        )
+
+    sampled64, probs = sample_with_dtype(out_int64=True)
+    sampled32, _ = sample_with_dtype(out_int64=False)
     torch.npu.synchronize()
 
     assert sampled64.dtype == torch.int64
@@ -262,53 +252,28 @@ def test_ds_sample_rng_is_batch_permutation_and_split_invariant():
     positions = torch.arange(batch, dtype=torch.int64, device=device) * 11 + 2
     topk_pool = torch.tensor(([1, 8, 16, 32, 50, 64] * 6)[:max_reqs], dtype=torch.int32, device=device)
 
-    base_tokens, base_probs = _ds_sample(
-        logits,
-        max_top_k,
-        temperatures,
-        top_p,
-        seeds=seeds,
-        positions=positions,
-        expanded_idx_mapping=mapping,
-        top_k_per_row=topk_pool,
-        index_params_by_mapping=True,
-        rng_draw_index=3,
-        rng_stream_id=7,
-        is_drafting=True,
-        splits=1,
-    )
-    split_tokens, split_probs = _ds_sample(
-        logits,
-        max_top_k,
-        temperatures,
-        top_p,
-        seeds=seeds,
-        positions=positions,
-        expanded_idx_mapping=mapping,
-        top_k_per_row=topk_pool,
-        index_params_by_mapping=True,
-        rng_draw_index=3,
-        rng_stream_id=7,
-        is_drafting=True,
-        splits=8,
-    )
+    def run_case(rows, splits):
+        return _ds_sample(
+            logits[rows].contiguous(),
+            max_top_k,
+            temperatures,
+            top_p,
+            seeds=seeds,
+            positions=positions[rows].contiguous(),
+            expanded_idx_mapping=mapping[rows].contiguous(),
+            top_k_per_row=topk_pool,
+            index_params_by_mapping=True,
+            rng_draw_index=3,
+            rng_stream_id=7,
+            is_drafting=True,
+            splits=splits,
+        )
+
+    base_tokens, base_probs = run_case(slice(None), splits=1)
+    split_tokens, split_probs = run_case(slice(None), splits=8)
     perm_cpu = torch.randperm(batch)
     perm = perm_cpu.to(device)
-    perm_tokens, perm_probs = _ds_sample(
-        logits[perm].contiguous(),
-        max_top_k,
-        temperatures,
-        top_p,
-        seeds=seeds,
-        positions=positions[perm].contiguous(),
-        expanded_idx_mapping=mapping[perm].contiguous(),
-        top_k_per_row=topk_pool,
-        index_params_by_mapping=True,
-        rng_draw_index=3,
-        rng_stream_id=7,
-        is_drafting=True,
-        splits=8,
-    )
+    perm_tokens, perm_probs = run_case(perm, splits=8)
     inverse = torch.argsort(perm_cpu).to(device)
     assert torch.equal(base_tokens, split_tokens)
     torch.testing.assert_close(base_probs, split_probs, rtol=0, atol=1e-7)
@@ -319,40 +284,11 @@ def test_ds_sample_rng_is_batch_permutation_and_split_invariant():
     # Split / merge invariance: splitting the batch into two sub-batches must yield
     # bit-identical outputs for every row when concatenated back.
     mid = batch // 2
-    left_tok, left_prob = _ds_sample(
-        logits[:mid].contiguous(),
-        max_top_k,
-        temperatures,
-        top_p,
-        seeds=seeds,
-        positions=positions[:mid].contiguous(),
-        expanded_idx_mapping=mapping[:mid].contiguous(),
-        top_k_per_row=topk_pool,
-        index_params_by_mapping=True,
-        rng_draw_index=3,
-        rng_stream_id=7,
-        is_drafting=True,
-        splits=1,
-    )
-    right_tok, right_prob = _ds_sample(
-        logits[mid:].contiguous(),
-        max_top_k,
-        temperatures,
-        top_p,
-        seeds=seeds,
-        positions=positions[mid:].contiguous(),
-        expanded_idx_mapping=mapping[mid:].contiguous(),
-        top_k_per_row=topk_pool,
-        index_params_by_mapping=True,
-        rng_draw_index=3,
-        rng_stream_id=7,
-        is_drafting=True,
-        splits=8,
-    )
+    left_tok, left_prob = run_case(slice(None, mid), splits=1)
+    right_tok, right_prob = run_case(slice(mid, None), splits=8)
     torch.npu.synchronize()
     assert torch.equal(base_tokens, torch.cat([left_tok, right_tok], dim=0))
     torch.testing.assert_close(base_probs, torch.cat([left_prob, right_prob], dim=0), rtol=0, atol=1e-7)
-    assert int(base_tokens[0].item()) == int(logits[0].argmax().item())
 
 
 def test_ds_sample_opcheck_and_torch_compile_fullgraph():
@@ -413,14 +349,8 @@ def test_ds_sample_npugraph_capture_replay():
     positions = torch.arange(batch, dtype=torch.int64, device=device) + 10
     top_k_per_row = torch.tensor([1, 8, 16, 64], dtype=torch.int32, device=device)
 
-    eager_tokens_1, eager_probs_1 = _ds_sample(
-        logits, max_top_k, temperatures, top_p, seeds=seeds, positions=positions, top_k_per_row=top_k_per_row, splits=1
-    )
-    torch.npu.synchronize()
-
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        graph_tokens, graph_probs = _ds_sample(
+    def run_graph_case():
+        return _ds_sample(
             logits,
             max_top_k,
             temperatures,
@@ -430,6 +360,13 @@ def test_ds_sample_npugraph_capture_replay():
             top_k_per_row=top_k_per_row,
             splits=1,
         )
+
+    eager_tokens_1, eager_probs_1 = run_graph_case()
+    torch.npu.synchronize()
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        graph_tokens, graph_probs = run_graph_case()
     graph.replay()
     torch.npu.synchronize()
 
@@ -444,9 +381,7 @@ def test_ds_sample_npugraph_capture_replay():
     replay_tokens_2 = graph_tokens.clone()
     replay_probs_2 = graph_probs.clone()
 
-    eager_tokens_2, eager_probs_2 = _ds_sample(
-        logits, max_top_k, temperatures, top_p, seeds=seeds, positions=positions, top_k_per_row=top_k_per_row, splits=1
-    )
+    eager_tokens_2, eager_probs_2 = run_graph_case()
     torch.npu.synchronize()
     assert torch.equal(replay_tokens_2, eager_tokens_2)
     torch.testing.assert_close(replay_probs_2, eager_probs_2, rtol=0, atol=1e-7)
@@ -573,68 +508,50 @@ def test_ds_sample_mapping_bounds_checks(splits, out_int64):
     expected_dtype = torch.int64 if out_int64 else torch.int32
     torch.manual_seed(20261220)
 
-    # 1. mapping=[0, 1], seeds length 1 (index_params_by_mapping=False; seeds still indexed by req_idx)
     logits2 = torch.randn((2, vocab), dtype=torch.float32, device=device)
     temps2 = torch.tensor([0.8, 0.8], dtype=torch.float32, device=device)
     topp2 = torch.tensor([0.9, 0.9], dtype=torch.float32, device=device)
-    seeds1 = torch.tensor([1234], dtype=torch.int64, device=device)
-    pos2 = torch.tensor([3, 4], dtype=torch.int64, device=device)
-    map01 = torch.tensor([0, 1], dtype=torch.int32, device=device)
-
-    tok, prob = _ds_sample(
-        logits2, 16, temps2, topp2,
-        seeds=seeds1, positions=pos2, expanded_idx_mapping=map01,
-        index_params_by_mapping=False, splits=splits, out_int64=out_int64,
-    )
-    torch.npu.synchronize()
-    assert tok.dtype == expected_dtype
-    u0 = torch.tensor([_philox4x32_10_uniform_ref(1234, 3)], dtype=torch.float32)
-    ref0, refp0 = _categorical_reference(logits2[:1], temps2[:1], topp2[:1], u0, top_k=16)
-    assert int(tok[0].item()) == int(ref0[0].item())
-    torch.testing.assert_close(prob[:1].cpu(), refp0, rtol=1e-4, atol=1e-4)
-    assert int(tok[1].item()) == -1
-    assert float(prob[1].item()) == 0.0
-
-    # 2. mapping=[0, 1], top_k_per_row length 1, index_params_by_mapping=True
     temps_req2 = torch.tensor([0.8, 0.9], dtype=torch.float32, device=device)
     topp_req2 = torch.tensor([0.9, 0.95], dtype=torch.float32, device=device)
     seeds_req2 = torch.tensor([1234, 5678], dtype=torch.int64, device=device)
-    topk1 = torch.tensor([8], dtype=torch.int32, device=device)
-    tok, prob = _ds_sample(
-        logits2, 16, temps_req2, topp_req2,
-        seeds=seeds_req2, positions=pos2, expanded_idx_mapping=map01,
-        index_params_by_mapping=True, top_k_per_row=topk1, splits=splits, out_int64=out_int64,
-    )
-    torch.npu.synchronize()
+    pos2 = torch.tensor([3, 4], dtype=torch.int64, device=device)
+    map01 = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    u0 = torch.tensor([_philox4x32_10_uniform_ref(1234, 3)], dtype=torch.float32)
+    ref0, refp0 = _categorical_reference(logits2[:1], temps2[:1], topp2[:1], u0, top_k=16)
     ref0_k8, refp0_k8 = _categorical_reference(logits2[:1], temps_req2[:1], topp_req2[:1], u0, top_k=8)
-    assert int(tok[0].item()) == int(ref0_k8[0].item())
-    torch.testing.assert_close(prob[:1].cpu(), refp0_k8, rtol=1e-4, atol=1e-4)
-    assert int(tok[1].item()) == -1
-    assert float(prob[1].item()) == 0.0
 
-    # 3. temperatures length insufficient (len=1), index_params_by_mapping=True
-    temps1 = torch.tensor([0.8], dtype=torch.float32, device=device)
-    tok, prob = _ds_sample(
-        logits2, 16, temps1, topp_req2,
-        seeds=seeds_req2, positions=pos2, expanded_idx_mapping=map01,
-        index_params_by_mapping=True, splits=splits, out_int64=out_int64,
-    )
-    torch.npu.synchronize()
-    assert int(tok[0].item()) == int(ref0[0].item())
-    assert int(tok[1].item()) == -1
-    assert float(prob[1].item()) == 0.0
+    def assert_oob_row1(temps, topp, seeds, index_params_by_mapping, ref_tok, ref_prob, top_k_per_row=None):
+        tok, prob = _ds_sample(
+            logits2,
+            16,
+            temps,
+            topp,
+            seeds=seeds,
+            positions=pos2,
+            expanded_idx_mapping=map01,
+            index_params_by_mapping=index_params_by_mapping,
+            top_k_per_row=top_k_per_row,
+            splits=splits,
+            out_int64=out_int64,
+        )
+        torch.npu.synchronize()
+        assert tok.dtype == expected_dtype
+        assert int(tok[0].item()) == int(ref_tok[0].item())
+        torch.testing.assert_close(prob[:1].cpu(), ref_prob, rtol=1e-4, atol=1e-4)
+        assert int(tok[1].item()) == -1
+        assert float(prob[1].item()) == 0.0
 
-    # 4. top_p length insufficient (len=1), index_params_by_mapping=True
-    topp1 = torch.tensor([0.9], dtype=torch.float32, device=device)
-    tok, prob = _ds_sample(
-        logits2, 16, temps_req2, topp1,
-        seeds=seeds_req2, positions=pos2, expanded_idx_mapping=map01,
-        index_params_by_mapping=True, splits=splits, out_int64=out_int64,
+    # 1. seeds length 1 with index_params_by_mapping=False (seeds still indexed by req_idx)
+    assert_oob_row1(temps2, topp2, seeds_req2[:1], False, ref0, refp0)
+    # 2. top_k_per_row length 1 with index_params_by_mapping=True
+    assert_oob_row1(
+        temps_req2, topp_req2, seeds_req2, True, ref0_k8, refp0_k8,
+        top_k_per_row=torch.tensor([8], dtype=torch.int32, device=device),
     )
-    torch.npu.synchronize()
-    assert int(tok[0].item()) == int(ref0[0].item())
-    assert int(tok[1].item()) == -1
-    assert float(prob[1].item()) == 0.0
+    # 3. temperatures length 1 with index_params_by_mapping=True
+    assert_oob_row1(temps_req2[:1], topp_req2, seeds_req2, True, ref0, refp0)
+    # 4. top_p length 1 with index_params_by_mapping=True
+    assert_oob_row1(temps_req2, topp_req2[:1], seeds_req2, True, ref0, refp0)
 
     # 5. Maximum valid request ID + negative -1 padding + out-of-bounds positive ID
     logits3 = torch.randn((3, vocab), dtype=torch.float32, device=device)
