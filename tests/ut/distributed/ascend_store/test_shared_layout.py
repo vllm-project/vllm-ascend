@@ -16,7 +16,7 @@ from vllm_ascend.utils import vllm_version_is
 
 from .test_shared_io import MemoryBackend
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
     from vllm.model_executor.layers.mamba.mamba_utils import create_conv_temporal_state_spec
 
 
@@ -102,7 +102,7 @@ def state(tp, rank, source, orientation, store_tp=4):
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         spec = create_conv_temporal_state_spec(spec, {"q": qk, "k": qk, "v": v})
     size = spec.state_content_size_bytes
     stride = size + 16
@@ -253,7 +253,7 @@ def test_flash_kda_allocated_page_layout(monkeypatch, layerwise):
                 dtypes=(torch.bfloat16, torch.float32),
                 mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             )
-            if not vllm_version_is("0.34.0"):
+            if not vllm_version_is("0.35.0"):
                 spec = create_conv_temporal_state_spec(spec, {"q": 1024, "k": 1024, "v": 1024})
             layout = SharedPoolLayout(
                 KeyMetadata("flash", 0, 0, 0),

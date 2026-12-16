@@ -142,7 +142,7 @@ def _fixture(names=("cancel",), *, admit=True):
     connector.is_consumer = True
     connector.is_producer = False
     upstream = Scheduler.__new__(Scheduler)
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         upstream.kv_checksum = None
     upstream._pending_encoder_input_ids = {}
     upstream.requests = {request.request_id: request for request in requests.values()}
