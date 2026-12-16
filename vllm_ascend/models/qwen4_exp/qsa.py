@@ -1612,11 +1612,13 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             # Share a schedule only across layers using the same local heads and paged KV layout.
             context = self.vllm_config.compilation_config.static_forward_context
             for name in layer_names:
-                if attn_metadata.get(name) is not main_metadata:
-                    continue
                 member = context.get(name)
                 cache = getattr(member, "kv_cache", None)
-                if not _qsa_cache_is_bound(cache) or not cache or _compact_qsa_width(member) - 3 != candidate_slots:
+                if (
+                    not _qsa_cache_is_bound(cache)
+                    or not cache
+                    or (member is not layer and _compact_qsa_width(member) - 3 != candidate_slots)
+                ):
                     geometry = None
                     break
                 kv_heads, layout = resolve_qsa_kv_layout(cache[0])
