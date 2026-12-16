@@ -2767,13 +2767,14 @@ def test_pp_exact_counts_override_device_length_exemption(model_type):
 
 
 def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
-    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
+    from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
     from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
-    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
+    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
     runner, _, _ = _device_length_runner("kimi_linear")
+    runner.num_computed_tokens_stream = Mock()
     runner.model_config.architecture = "KimiK31ForConditionalGeneration"
     runner.parallel_config = SimpleNamespace(
         pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
@@ -2784,9 +2785,9 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
     runner.speculator.attn_backends = {"draft": draft_backend}
     runner.speculator.attn_groups = [[SimpleNamespace(backend=draft_backend, layer_names=["draft"])]]
     runner.attn_groups = [
-        [SimpleNamespace(backend=KimiKDAHostMetadataBackend, layer_names=["kda"])],
-        [SimpleNamespace(backend=AscendSFABackend, layer_names=["sfa"])],
-        [SimpleNamespace(backend=AscendSFAIndexerBackend, layer_names=["indexer"])],
+        [SimpleNamespace(metadata_builders=[object.__new__(KimiKDAHostMetadataBuilder)], layer_names=["kda"])],
+        [SimpleNamespace(metadata_builders=[object.__new__(AscendSFAMetadataBuilder)], layer_names=["sfa"])],
+        [SimpleNamespace(metadata_builders=[object.__new__(AscendSFAIndexerMetadataBuilder)], layer_names=["indexer"])],
         *runner.speculator.attn_groups,
     ]
     return runner
@@ -2825,7 +2826,7 @@ def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
     elif unsupported == "drafter_type":
         runner.speculator = SimpleNamespace(attn_groups=runner.speculator.attn_groups)
     elif unsupported == "target_backend":
-        runner.attn_groups.append([SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"])])
+        runner.attn_groups.append([SimpleNamespace(metadata_builders=[object()], layer_names=["other_target"])])
     elif unsupported == "draft_backend":
         runner.speculator.attn_backends["draft"] = AscendAttentionBackend
         runner.speculator.attn_groups[0][0].backend = AscendAttentionBackend
@@ -3161,7 +3162,7 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu
@@ -3305,7 +3306,7 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
 
 
 def test_supports_v2_triton_warmup():
-    """The two V2 Triton warmup skip conditions live on NPUModelRunner.
+    """The three V2 Triton warmup skip conditions live on NPUModelRunner.
 
     Moving them here keeps the pre-capture call site from reaching into the
     runner's private ``_finegrained_tp_requires_graph`` flag.
@@ -3313,18 +3314,23 @@ def test_supports_v2_triton_warmup():
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     runner = object.__new__(NPUModelRunner)
+    lora_on = SimpleNamespace(max_loras=4)
     cases = (
-        (False, False, True),
-        (True, False, False),
-        (False, True, False),
-        (True, True, False),
+        (None, False, False, True),
+        (None, True, False, False),
+        (None, False, True, False),
+        (None, True, True, False),
+        # LoRA skips the warmup even when neither TP condition applies.
+        (lora_on, False, False, False),
+        (lora_on, True, False, False),
     )
-    for lmhead_tp, finegrained_graph, expected in cases:
+    for lora_config, lmhead_tp, finegrained_graph, expected in cases:
+        runner.lora_config = lora_config
         runner._finegrained_tp_requires_graph = finegrained_graph
         with patch(
             "vllm_ascend.worker.v2.model_runner.lmhead_tp_enable",
             return_value=lmhead_tp,
         ):
             assert runner.supports_v2_triton_warmup() is expected, (
-                f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
+                f"lora={lora_config is not None} lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
             )

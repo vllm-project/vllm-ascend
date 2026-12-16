@@ -4,9 +4,11 @@
 
 !!! note
 
-    The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+    1. In addition to the configuration shown in this tutorial, you can deploy the model using the configurations and scripts provided by [vLLM Recipes](https://recipes.vllm.ai/Qwen/Qwen3.6-35B-A3B).
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
+    2. The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+
+        **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.6-35B-A3B is a sparse MoE model in the Qwen3.6 family, with 35B total parameters and about 3B activated parameters per token. It uses the hybrid attention architecture used by Qwen3.5-style models, and is suitable for long-context online serving on Ascend hardware.
 
@@ -1290,7 +1292,7 @@ Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### 10.1 Why does the service report OOM during startup or soon after accepting requests?
 
@@ -1308,6 +1310,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable prefix caching for repeated-prefix workloads. For random benchmark datasets or memory-constrained long-context workloads, compare with `--no-enable-prefix-caching`.
 
-### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

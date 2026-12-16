@@ -1,0 +1,22 @@
+pr: 26124
+entries:
+  - category: performance
+    text: A3 sliding-window MLA reduces value projection overhead for BF16 decode steps with eight tokens and six local heads.
+  - category: performance
+    text: DFlash2 spends less time scoring candidate tokens in small decode batches on A3.
+  - category: performance
+    text: Small A3 DCP8 and DCP16 decode batches spend less time sorting BF16 sharded indexer candidates when the local token IDs fit in 14 bits.
+  - category: performance
+    text: A3 DCP8 and DCP16 decode can merge dense Top-K 2048 candidates faster across different batch sizes and KV interleaves.
+  - category: bugfix
+    text: Kimi C8 sparse attention on A3 now preserves Top-K order when physical KV pages move, preventing page placement from changing the reduction order.
+  - category: bugfix
+    text: Hybrid PD decode checks the cached token count of each full-attention group before reusing a prefix, including partially cached blocks.
+  - category: bugfix
+    text: Balance scheduling now preserves partially cached KV blocks when resuming requests and avoids conflicting writes when the remote cache holds a longer prefix.
+  - category: bugfix
+    text: DFlash2 keeps placeholder tokens and candidates from a larger target vocabulary within the draft codebook bounds.
+  - category: bugfix
+    text: Kimi models using YaRN now apply the configured attention scale in the A3 MLA adapter.
+  - category: bugfix
+    text: Kimi speculative decoding on A3 now reads the committed recurrent state for each request when verification lengths differ within a batch or shrink near the context limit.

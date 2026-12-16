@@ -3515,6 +3515,61 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         first.shared_block_data.block_gvas_arr, [100] if case == "partial" else [100, 200]
                     )
 
+    def test_pcp_stagger_rotates_only_paired_shared_reads(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+            KVCacheStoreLayerRecvingThread,
+        )
+
+        worker = make_worker(
+            self,
+            use_layerwise=True,
+            pcp_size=3,
+            pcp_rank=2,
+            enforce_eager=True,
+            extra_config={"backend": "memcache"},
+        )
+        worker.kv_recv_thread = object.__new__(KVCacheStoreLayerRecvingThread)
+        waiter = MagicMock()
+        self.assertTrue(worker.set_external_slot_release_waiter(waiter))
+        worker.layer_load_tasks = [[LayerTransferTask(i, [])] for i in range(worker.num_layers)]
+        ids = np.array([7, 3, 1, 4, 6])
+        gvas = ids * 100 + 42
+        for leased in (False, True):
+            with self.subTest(leased=leased):
+                worker._uses_scheduler_lease = leased
+                shared = SharedBlockData(ids, gvas, ["r1"], [True], load_keys=["lease"])
+                worker.kv_recv_thread.build_shared_data = MagicMock(return_value=shared)
+                worker._build_shared_load_data()
+
+                worker.kv_recv_thread.build_shared_data.assert_called_once()
+                for tasks in worker.layer_load_tasks:
+                    self.assertIs(tasks[0].shared_block_data, shared)
+                np.testing.assert_array_equal(shared.block_ids_arr, [4, 6, 7, 3, 1])
+                np.testing.assert_array_equal(shared.block_gvas_arr, shared.block_ids_arr * 100 + 42)
+                np.testing.assert_array_equal(ids, [7, 3, 1, 4, 6])
+                self.assertEqual(shared.load_keys, ["lease"])
+        # The receive thread waits at copy time, never during block selection.
+        waiter.assert_not_called()
+
+    def test_pcp_stagger_preserves_unsupported_reads(self):
+        worker = make_worker(self, use_layerwise=True, pcp_size=2, pcp_rank=1, extra_config={"backend": "memcache"})
+        for blocks in ([], [2], [2, 1, 2]):
+            with self.subTest(blocks=blocks):
+                ids = np.array(blocks, dtype=np.int64)
+                gvas = np.arange(len(ids)) + 100
+                shared = SharedBlockData(ids, gvas, ["r1"], [True])
+                worker._stagger_shared_read(shared)
+                self.assertIs(shared.block_ids_arr, ids)
+                self.assertIs(shared.block_gvas_arr, gvas)
+
+    def test_pcp_stagger_skips_rank_zero_and_other_backends(self):
+        for backend, size, rank in [("memcache", 1, 0), ("memcache", 2, 0), ("mooncake", 2, 1)]:
+            with self.subTest(backend=backend, size=size, rank=rank):
+                worker = make_worker(
+                    self, use_layerwise=True, pcp_size=size, pcp_rank=rank, extra_config={"backend": backend}
+                )
+                self.assertFalse(worker._stagger_gva_reads)
+
     def test_shared_load_data_without_reuse_keeps_single_build_per_group(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
             KVCacheStoreLayerRecvingThread,
@@ -4292,7 +4347,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
     @staticmethod
     def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save"):
-        block_ids = np.arange(len(block_hashes), dtype=np.int64)
+        block_ids: np.ndarray = np.arange(len(block_hashes), dtype=np.int64)
         return ReqMeta(
             req_id=req_id,
             token_len_chunk=16 * len(block_hashes),

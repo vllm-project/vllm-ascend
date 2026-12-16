@@ -96,6 +96,17 @@ def _merged_worker_events(
 
 
 class TestAscendStoreKVEvents(unittest.TestCase):
+    def test_paired_cp_events_wait_for_only_owning_stages(self):
+        events = AscendStoreKVEvents(num_workers=64, group_required_reports=(64, 32))
+        full, partial = _cpu_event(b"full", 0), _cpu_event(b"partial", 1)
+        events.add_events([partial] * 31 + [full] * 63)
+        self.assertEqual(events.pop_common_events(), [])
+        events.add_events([partial])
+        self.assertEqual(events.pop_common_events(), [partial])
+        events.add_events([full])
+        self.assertEqual(events.pop_common_events(), [full])
+        self.assertFalse(events.has_events())
+
     def test_event_lifecycle(self):
         event = _cpu_event(b"h")
         ev = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=(2,))
@@ -136,6 +147,7 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         worker = types.SimpleNamespace(
             dcp_size=1,
             use_kvpp=False,
+            _paired_cp=False,
             sharded_mamba_group_ids={2},
             group_uses_align_state=[False, True],
             put_step=2,

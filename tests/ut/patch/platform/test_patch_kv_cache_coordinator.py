@@ -192,6 +192,53 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
     )
 
 
+@pytest.mark.parametrize(
+    ("role", "expected_blocks"),
+    [("kv_producer", 2), ("kv_consumer", 1), ("kv_both", 1), (None, 1)],
+)
+def test_single_group_mtp_prefix_hit(role, expected_blocks):
+    register_all_kvcache_specs(None)
+    init_none_hash(sha256)
+    config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["target", "draft"], FA_SPEC, is_eagle_group=True)],
+    )
+    if role is not None:
+        config.kv_transfer_config = _kv_transfer_config(
+            is_kv_producer=role != "kv_consumer", is_kv_consumer=role != "kv_producer"
+        )
+    # DCP shards one logical cache block across ranks.
+    block_size = HASH_BLOCK_SIZE * 16
+    coordinator = mod.get_kv_cache_coordinator(
+        config,
+        max_model_len=4 * block_size,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+        dcp_world_size=16,
+        use_eagle=True,
+        num_prefill_lookahead=1,
+    )
+    request = Request(
+        request_id="warm",
+        prompt_token_ids=list(range(2 * block_size + 1)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    length = request.num_prompt_tokens
+    coordinator.allocate_new_blocks(request.request_id, length, length)
+    coordinator.cache_blocks(request, length)
+    coordinator.free(request.request_id)
+
+    blocks, hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, length - 1)
+    assert hit == expected_blocks * block_size
+    assert len(blocks[0]) == expected_blocks
+    # A fully cached aligned prompt must still leave its last token for logits.
+    _, aligned_hit, _ = coordinator.find_longest_cache_hit(request.block_hashes, 2 * block_size - 1)
+    assert aligned_hit == (expected_blocks - 1) * block_size
+
+
 @pytest.mark.parametrize("num_pages", [1, 5])
 def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
     register_all_kvcache_specs(None)

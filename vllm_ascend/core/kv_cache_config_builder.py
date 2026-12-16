@@ -37,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    get_layerwise_gva_config,
     get_layerwise_offload_config,
     get_spec_reuse_rules,
     plan_layerwise_cache_reuse,
@@ -595,6 +596,30 @@ def _attach_transfer_and_speculation_metadata(
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     kv_cache_config.kv_transfer_config = kv_transfer_config
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if (
+        parallel is not None
+        and get_layerwise_gva_config(kv_transfer_config, producer_only=True) is not None
+        and parallel.pipeline_parallel_size > 1
+        and parallel.tensor_parallel_size == 1
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size > 1
+    ):
+        # Resolve the identity in EngineCore before the scheduler and NPU workers
+        # independently mutate their runtime compile factors.
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+            layerwise_cp_layout_digest,
+        )
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
+
+        spans = infer_group_block_sizes(
+            vllm_config.cache_config.block_size,
+            kv_cache_config.kv_cache_groups,
+            dcp_size=parallel.decode_context_parallel_size,
+        )
+        kv_cache_config.layerwise_cp_identity = (
+            tuple(spans),
+            layerwise_cp_layout_digest(vllm_config, kv_cache_config, spans),
+        )
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import resident_mla_context_group_ids

@@ -1,0 +1,7 @@
+pr: 26418
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a possible NPU SMMU fault on Ascend A2/A3 when Model Runner V2
+      batches custom logprob_token_ids requests with full-vocabulary or large
+      non-power-of-two logprobs requests.
