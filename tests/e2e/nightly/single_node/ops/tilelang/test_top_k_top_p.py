@@ -252,3 +252,26 @@ def test_top_k_search_keeps_ties_before_top_p():
         actual = try_apply_top_k_top_p(logits, k, prob)
         assert actual is not None
         torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+def test_top_k_top_p_candidate_collisions():
+    """Two, three and four winners in a lane exercise both cache limits."""
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    vocab_size = 32768
+    configure_top_k_top_p(device, vocab_size, None)
+    logits = torch.full((4, vocab_size), float("-inf"), dtype=torch.float32)
+    logits[:, 1] = 1.0
+    logits[0, [0, 64, 8192, 8256]] = 3.0
+    logits[1, [0, 64, 128, 8192]] = 3.0
+    logits[2, [0, 64, 128, 192]] = 3.0
+    # The fourth value ties across the cut. All five winners must enter top-p.
+    logits[3, [0, 64, 128, 192, 256]] = 3.0
+    logits = logits.to(device)
+    k = torch.full((4,), 4, dtype=torch.int32, device=device)
+    p = torch.full((4,), 0.625, device=device)
+    for prob in (None, p):
+        expected = _cann_baseline(logits, k, prob)
+        actual = try_apply_top_k_top_p(logits, k, prob)
+        assert actual is not None
+        assert torch.equal(actual.cpu(), expected.cpu())

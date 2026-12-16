@@ -25,12 +25,20 @@
   operations, `T.dual_copy` or global workspace.
   1. Scan the row in pipelined chunks to find its maximum, a lower bound for
      negative logits, and the number of non-negative entries.
+     With at least four chunks and enough spare UB, the same pass keeps
+     the three largest values per vector lane in each chunk. The first
+     two vectors are contiguous per chunk. The third vectors follow them.
   2. For active top-k, search ordered FP32 logit keys by counting tokens at
      or above three trial thresholds per round. Negative logits use the
      monotone key `+inf_bits - |bits|`. For k=1 use the row maximum directly.
      Stop when a probe keeps exactly k tokens. Its threshold selects the
      same set as the k-th logit. If a tie spans the cut, no probe can keep
      exactly k, so the search continues and keeps every boundary tie.
+     Let `B` be the largest fourth value across chunks and lanes. If more
+     than k cached values exceed `B`, search the cache. Above `B` the
+     counts are exact. At or below `B` both counts exceed k, so each probe
+     makes the same decision, including the early exit. Otherwise search
+     the full row.
   3. For active top-p, sum eligible weights and collect the mass below
      `-1`, `0` and `1` to narrow the initial search interval. Split the
      reduction across two accumulators when the chunk lengths allow it.
@@ -40,6 +48,11 @@
      token's weight at this bound, skip the search. Otherwise probe three
      raw logit thresholds per round, for at most 16 rounds.
      Recompute weights to measure `D(t)` and compare it with `B`.
+     When the top-k cut is strictly above every third value, at most two
+     weights per lane can contribute to a probe. Read just the first two
+     cached vectors per chunk. Adding two weights gives the same FP32 sum
+     in either order. The lane reduction and compensated chunk order stay
+     unchanged. Other rows use the full scan.
      Using raw logits for comparisons preserves their order even if subtracting
      the row maximum rounds two distinct values to the same FP32 value.
   5. If the remaining budget at a lower bound cannot discard another eligible
@@ -76,7 +89,8 @@
   pipeline depth is capped at two stages. Vocabulary sizes that do not fit one
   stage in UB are rejected before warmup, so the caller falls back instead of
   compiling. Tie counts are packed into UINT16, so a chunk must not exceed
-  65535 elements.
+  65535 elements. Caching uses 768 bytes per chunk and is disabled if
+  it would reduce the pipeline depth or if top-k is absent.
 - The runner calls `configure_top_k_top_p` once per worker device and vocabulary.
   The worker registers one wrapper with the shared JIT registry. Memory profiling
   may compile the combined mode first. Warmup compiles only the missing modes
@@ -119,7 +133,9 @@ Top-k must retain exactly the same IDs as CANN. For top-p, rounding can
 move the cutoff. Each row may differ by at most three IDs or less than
 0.5% of the IDs retained by CANN. The test rejects ID swaps and changes
 between empty and nonempty sets. It checks every retained TileLang logit
-against the input bit for bit. A regression case checks the full mask for distinct logits that
+against the input bit for bit. A multi-chunk test checks both cache limits
+with multiple winners in one lane, including ties that expand beyond k.
+A regression case checks the full mask for distinct logits that
 round to the same shifted value and for a true tie. The module also asserts warmup reuse (no recompilation at
 run time) and rejects cold ACL Graph capture.
 
