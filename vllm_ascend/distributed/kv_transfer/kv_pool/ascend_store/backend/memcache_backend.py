@@ -369,28 +369,24 @@ class MemcacheBackend(Backend):
         pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
         dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-
-        # With PCP + DCP, each context shard commits independently. Give each
-        # shard its own object so an early commit cannot hide a missing shard.
-        # Sharded recurrent states already have separate PCP head-shard keys.
-        is_stacked_pcp_dcp = pcp_size > 1 and dcp_size > 1
-        kv_cache_groups = kv_cache_config.kv_cache_groups
-        dcp_sharded_group_ids: set[int] | None = None
-        if is_stacked_pcp_dcp:
-            _validate_stacked_pcp_dcp_topology(vllm_config, tp_size, pcp_size, dcp_size)
-            dcp_sharded_group_ids = {
-                group_id
-                for group_id, group in enumerate(kv_cache_groups)
-                # PCP-sharded groups must not also be DCP-sharded.
-                if group.dcp_sharded and group_id not in pcp_sharded_group_ids
-            }
-        raw_block_sizes = infer_group_block_sizes(1, kv_cache_groups)
-        corrected_state_spans = infer_group_block_sizes(1, kv_cache_groups, dcp_size=dcp_size) != [
+        # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
+        # Their GVA payloads start at offset zero: use separate objects instead
+        # of the shared-region layout used by standalone TP+DCP. Recurrent
+        # states already have separate PCP head-shard keys, not DCP token shards.
+        separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
+        # Outside the one-to-one TP1 layout, keep each physical PCP/TP
+        # worker's GVA shard addressable through its own completion key.
+        use_physical_shards = pcp_size > 1 and dcp_size > 1 and not separate_dcp_shards
+        if use_physical_shards:
+            pcp_sharded_group_ids = set(range(num_groups))
+        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        raw_block_sizes = infer_group_block_sizes(1, groups)
+        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
         namespace = (
             _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if is_stacked_pcp_dcp or corrected_state_spans
+            if separate_dcp_shards or use_physical_shards or corrected_state_spans
             else ""
         )
         namespace = with_mtp_layer_order_namespace(vllm_config, namespace)

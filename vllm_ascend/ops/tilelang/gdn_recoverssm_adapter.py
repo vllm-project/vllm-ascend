@@ -133,7 +133,7 @@ def register_gdn_warmup(
     expected_heads = (hf.linear_num_key_heads // tp, hf.linear_num_value_heads // tp)
     expected_dtype = _gdn_checkpoint_dtype(vllm_config)
     capacity = int(vllm_config.scheduler_config.max_num_seqs)
-    align = get_mamba_cache_mode(vllm_config.cache_config) == "align"
+    align = get_mamba_cache_mode(vllm_config) == "align"
     first_cache = caches[0]
     checkpoint = first_cache.checkpoint
     if (first_cache.num_key_heads, checkpoint.shape[1]) != expected_heads or checkpoint.dtype != expected_dtype:
