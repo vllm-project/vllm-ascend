@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_ascend.ascend_config import get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import vllm_version_is
 

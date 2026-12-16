@@ -21,7 +21,7 @@ import torch
 from vllm.v1.worker.gpu.states import RequestState
 
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
-from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
 
 class AscendRequestState(RequestState):

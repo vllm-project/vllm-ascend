@@ -1552,7 +1552,7 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """
     compilation_config = vllm_config.compilation_config
     scheduler_config = vllm_config.scheduler_config
-    from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
     speculative_config = vllm_config.speculative_config
     tree_shape = TreeShape.from_config(vllm_config)

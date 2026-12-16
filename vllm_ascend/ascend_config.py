@@ -32,6 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -661,61 +662,6 @@ class ExpertOffloadConfig:
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
         return self
-
-
-@config(config=ConfigDict(frozen=True))
-class TreeSpecConfig:
-    """Configure MegaTree's fixed-width DFlash2 candidate lattice."""
-
-    budget: int = Field(ge=1, le=128, strict=True)
-    candidate_size: Literal[64] = 64
-
-    def validate_runtime(self, vllm_config: VllmConfig) -> None:
-        spec = vllm_config.speculative_config
-        draft = spec.draft_model_config if spec is not None else None
-        if (
-            spec is None
-            or spec.method != "dflash"
-            or draft is None
-            or "DFlash2DraftModel" not in (draft.architectures or ())
-        ):
-            raise ValueError("MegaTree requires a DFlash2 draft model")
-        import torch
-
-        target = vllm_config.model_config
-        if "Qwen3_5ForConditionalGeneration" not in target.architectures or target.dtype != torch.bfloat16:
-            raise ValueError("MegaTree requires a BF16 Qwen3.x hybrid target")
-        if spec.num_speculative_tokens != 15:
-            raise ValueError("MegaTree requires num_speculative_tokens=15")
-        if (
-            spec.enable_adaptive_verification
-            or spec.uses_dynamic_speculative_decoding()
-            or spec.prefill_context_kv_only
-        ):
-            raise ValueError("MegaTree requires fixed-depth speculative decoding on the target")
-        parallel = vllm_config.parallel_config
-        if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
-            raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
-        if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
-            raise ValueError("MegaTree does not support decode context parallelism")
-        if gdn_tree_recoverssm_enabled(vllm_config) and getattr(
-            vllm_config.mamba_config, "enable_stochastic_rounding", False
-        ):
-            # Stochastic page rounding would randomize the committed
-            # checkpoint trajectory between identical steps.
-            raise ValueError(
-                "RecoverSSM tree verification does not support stochastic rounding"
-            )
-        if gdn_tree_recoverssm_enabled(vllm_config) and vllm_config.scheduler_config.async_scheduling:
-            # The RecoverSSM commit reads the acceptance against this step's
-            # attention metadata after the forward pass; async scheduling may
-            # already have swapped in the next step's tables by then.
-            raise ValueError(
-                "MegaTree with use_replayssm requires synchronous scheduling"
-            )
-
-
-_TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)
 
 
 @config
@@ -2502,26 +2448,3 @@ def get_ascend_config():
     return _ASCEND_CONFIG
 
 
-def gdn_tree_recoverssm_enabled(vllm_config: VllmConfig) -> bool:
-    """Resolve RecoverSSM for MegaTree before or after platform validation."""
-    if get_tree_spec_config(vllm_config) is None:
-        return False
-    cache = getattr(vllm_config, "cache_config", None)
-    return bool(getattr(cache, "_ascend_tree_recoverssm", False) or getattr(cache, "use_replayssm", False))
-
-
-def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfig | None:
-    """Read the Tree option before platform initialization or from the active config."""
-    if vllm_config is None:
-        try:
-            return get_ascend_config().tree_spec_config
-        except RuntimeError:
-            return None
-
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    if "tree_spec_config" not in additional_config:
-        return None
-    try:
-        return _TREE_SPEC_CONFIG_ADAPTER.validate_python(additional_config["tree_spec_config"])
-    except ValueError as exc:
-        raise ValueError(f"Invalid additional_config.tree_spec_config: {exc}") from exc

@@ -159,7 +159,6 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
-from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
 from vllm_ascend.worker.v2.utils import (
@@ -311,7 +310,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # AscendRequestState has extra `num_computed_tokens_cpu` attribute.
         # so reinitialize req_states here.
-        tree_shape = TreeShape.from_config(self.vllm_config)
+        tree_shape = AscendTreeSpecManager.resolve_shape(self.vllm_config)
         self.req_states: AscendRequestState = AscendRequestState(
             max_num_reqs=self.max_num_reqs,
             max_model_len=self.max_model_len,
@@ -325,7 +324,7 @@ class NPUModelRunner(GPUModelRunner):
                 and self.speculative_config.method in ("ngram", "ngram_gpu", "suffix")
             ),
         )
-        self.tree_spec_manager = AscendTreeSpecManager(self, tree_shape) if tree_shape is not None else None
+        self.tree_spec_manager = AscendTreeSpecManager.maybe_create(self, tree_shape)
         # The upstream speculator was constructed with the discarded upstream
         # request state. This construction does not use that speculator: it
         # binds n-gram/suffix to the new state and selects Ascend implementations for
@@ -343,7 +342,7 @@ class NPUModelRunner(GPUModelRunner):
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
-            tree_enabled=tree_shape is not None,
+            tree_enabled=self.tree_spec_manager is not None,
         )
         if self._is_diffusion_gemma:
             # Diffusion uses upstream input preparation rather than the FIA
@@ -372,7 +371,9 @@ class NPUModelRunner(GPUModelRunner):
             self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
         )
         self.decode_query_len = (
-            tree_shape.target_verification_width if tree_shape is not None else verification_width + bonus_tokens
+            self.tree_spec_manager.shape.target_verification_width
+            if self.tree_spec_manager is not None
+            else verification_width + bonus_tokens
         )
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally

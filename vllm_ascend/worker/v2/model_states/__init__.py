@@ -88,7 +88,7 @@ def _resolve_ascend_model_state_cls(
 
             return AscendHybridEncoderModelState
 
-        from vllm_ascend.ascend_config import get_tree_spec_config
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
         from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
             AscendMambaHybridModelState,
         )
