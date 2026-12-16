@@ -2516,18 +2516,11 @@ public:
         PipeBarrier<PIPE_V>();
     }
 
-    // Shared 512-wide PIPE_V miss-slot filter over ordered hash indices ordTile16[0..512):
-    // Gathers values[ordTile16[i]], sets vNegMask where values[h] < 0 (miss), populates h32 with
-    // int32 hash indices, and compacts miss hash indices into hFiltered, returning miss count.
-    __aicore__ inline uint64_t FilterMissSlots512Vec(
-        LocalTensor<uint16_t> hFiltered,
-        LocalTensor<int32_t> h32,
-        LocalTensor<uint8_t> vNegMask,
-        LocalTensor<int16_t> ordTile16,
-        LocalTensor<int32_t> hOff,
-        LocalTensor<int16_t> vGathered,
-        LocalTensor<float> vF,
-        const GatherMaskParams &gm16)
+    // The single-core path can compact the int32 indices directly for both
+    // the Host gather and rank assignment. Other paths keep int16 indices.
+    __aicore__ inline void BuildMissMask512Vec(
+        LocalTensor<int32_t> h32, LocalTensor<uint8_t> vNegMask, LocalTensor<int16_t> ordTile16,
+        LocalTensor<int32_t> hOff, LocalTensor<int16_t> vGathered, LocalTensor<float> vF)
     {
         Cast(vF, ordTile16, RoundMode::CAST_NONE, 512);
         PipeBarrier<PIPE_V>();
@@ -2542,6 +2535,22 @@ public:
         PipeBarrier<PIPE_V>();
         CompareScalar(vNegMask, vF, 0.0f, CMPMODE::LT, 512);
         PipeBarrier<PIPE_V>();
+    }
+
+    // Shared 512-wide PIPE_V miss-slot filter over ordered hash indices ordTile16[0..512):
+    // Gathers values[ordTile16[i]], sets vNegMask where values[h] < 0 (miss), populates h32 with
+    // int32 hash indices, and compacts miss hash indices into hFiltered, returning miss count.
+    __aicore__ inline uint64_t FilterMissSlots512Vec(
+        LocalTensor<uint16_t> hFiltered,
+        LocalTensor<int32_t> h32,
+        LocalTensor<uint8_t> vNegMask,
+        LocalTensor<int16_t> ordTile16,
+        LocalTensor<int32_t> hOff,
+        LocalTensor<int16_t> vGathered,
+        LocalTensor<float> vF,
+        const GatherMaskParams &gm16)
+    {
+        BuildMissMask512Vec(h32, vNegMask, ordTile16, hOff, vGathered, vF);
         uint64_t cnt16 = 0;
         GatherMask(hFiltered, ordTile16.ReinterpretCast<uint16_t>(),
                    vNegMask.ReinterpretCast<uint16_t>(), true, uint32_t(512), gm16, cnt16);
@@ -4168,6 +4177,26 @@ public:
         }
     }
 
+    template <typename Index>
+    __aicore__ inline void AssignMissRanks(__ubuf__ int16_t *valuesPtr, const __ubuf__ Index *hfPtr,
+                                           int32_t n, int32_t &mFound)
+    {
+        int32_t mf = mFound;
+        int32_t i = 0;
+        for (; i + 3 < n; i += 4) {
+            valuesPtr[int32_t(hfPtr[i])]     = int16_t(-(mf + 2));
+            valuesPtr[int32_t(hfPtr[i + 1])] = int16_t(-(mf + 3));
+            valuesPtr[int32_t(hfPtr[i + 2])] = int16_t(-(mf + 4));
+            valuesPtr[int32_t(hfPtr[i + 3])] = int16_t(-(mf + 5));
+            mf += 4;
+        }
+        for (; i < n; ++i) {
+            valuesPtr[int32_t(hfPtr[i])] = int16_t(-(mf + 2));
+            ++mf;
+        }
+        mFound = mf;
+    }
+
     // 100% vectorized, zero-SyncAll, zero-GM-workspace single-core-per-group fast path
     // used by ProcessCoopEntry() when concurrency saturates the chip (G * kMinCoopCores > blockDim).
     // Shares TranslateBlock128TileVec, ComputeHashVec, VecHash2ProbeCold, BatchInsertOrdered*,
@@ -4464,19 +4493,35 @@ public:
                 int32_t swToggle = 0;
                 const int32_t vecU = (uniqueCold / 512) * 512;
                 Sync<HardEvent::S_V>();
+                // Keep padded lanes safe for the rounded Gather. Every
+                // subsequent compacted index is also a valid offset into keys.
+                if (d.ages) {
+                    Duplicate(hMiss32, int32_t(0), 512);
+                    PipeBarrier<PIPE_V>();
+                }
                 for (int32_t off = 0; off < vecU; off += 512) {
-                    const uint64_t cnt16 = FilterMissSlots512Vec(
-                        hFiltered, h32, vNegMask, orderedSave16[off], hOff, vGathered, vF, gm16);
-                    if (cnt16 > 0) {
-                        const int32_t n = int32_t(cnt16);
+                    uint64_t count = 0;
+                    if (d.ages) {
+                        BuildMissMask512Vec(h32, vNegMask, orderedSave16[off], hOff, vGathered, vF);
+                        GatherMask(hMiss32, h32, vNegMask.ReinterpretCast<uint32_t>(), true, uint32_t(512), gm32, count);
+                        PipeBarrier<PIPE_V>();
+                    } else {
+                        count = FilterMissSlots512Vec(
+                            hFiltered, h32, vNegMask, orderedSave16[off], hOff, vGathered, vF, gm16);
+                    }
+                    if (count > 0) {
+                        const int32_t n = int32_t(count);
                         const int32_t nVec = (n + 63) & ~63;
                         const int32_t cur = swToggle & 1;
                         ++swToggle;
-                        uint64_t cnt32 = 0;
-                        Duplicate(hMiss32, int32_t(0), nVec);
-                        PipeBarrier<PIPE_V>();
-                        GatherMask(hMiss32, h32, vNegMask.ReinterpretCast<uint32_t>(), true, uint32_t(512), gm32, cnt32);
-                        PipeBarrier<PIPE_V>();
+                        if (!d.ages) {
+                            uint64_t cnt32 = 0;
+                            Duplicate(hMiss32, int32_t(0), nVec);
+                            PipeBarrier<PIPE_V>();
+                            GatherMask(hMiss32, h32, vNegMask.ReinterpretCast<uint32_t>(),
+                                       true, uint32_t(512), gm32, cnt32);
+                            PipeBarrier<PIPE_V>();
+                        }
                         ShiftLeft(hOff.ReinterpretCast<uint32_t>(), hMiss32.ReinterpretCast<uint32_t>(), uint32_t(2), nVec);
                         PipeBarrier<PIPE_V>();
                         if (swBusy[cur]) {
@@ -4492,21 +4537,13 @@ public:
                         swBusy[cur] = true;
 
                         Sync<HardEvent::V_S>();
-                        auto *hfPtr = reinterpret_cast<const __ubuf__ int16_t *>(hFiltered.GetPhyAddr());
-                        int32_t mf = mFound;
-                        int32_t i = 0;
-                        for (; i + 3 < n; i += 4) {
-                            valuesPtr[int32_t(hfPtr[i])]     = int16_t(-(mf + 2));
-                            valuesPtr[int32_t(hfPtr[i + 1])] = int16_t(-(mf + 3));
-                            valuesPtr[int32_t(hfPtr[i + 2])] = int16_t(-(mf + 4));
-                            valuesPtr[int32_t(hfPtr[i + 3])] = int16_t(-(mf + 5));
-                            mf += 4;
+                        if (d.ages) {
+                            AssignMissRanks(valuesPtr, reinterpret_cast<const __ubuf__ int32_t *>(hMiss32.GetPhyAddr()),
+                                            n, mFound);
+                        } else {
+                            AssignMissRanks(valuesPtr, reinterpret_cast<const __ubuf__ int16_t *>(hFiltered.GetPhyAddr()),
+                                            n, mFound);
                         }
-                        for (; i < n; ++i) {
-                            valuesPtr[int32_t(hfPtr[i])] = int16_t(-(mf + 2));
-                            ++mf;
-                        }
-                        mFound = mf;
                         Sync<HardEvent::S_V>();
                     }
                 }
@@ -4560,7 +4597,38 @@ public:
             Sync<HardEvent::S_MTE2>();
             LoadSuffixes(suffixes, deferred < INT16_MAX ? deferred + 1 : INT16_MAX);
         }
-        {
+        // Without hits, a full or entirely empty queue is already in victim order.
+        // Mixed rows still need the stable empty-first partition.
+        if (d.ages && totalHits == 0 && (!needHoles || onlyHoles)) {
+            // DMA the queue directly into the victim buffer, retaining bounds checks.
+            auto minV = extra[0].ReinterpretCast<int16_t>();
+            auto maxV = extra[256].ReinterpretCast<int16_t>();
+            Sync<HardEvent::S_MTE2>();
+            DataCopyPad(evictFull16, globalLru[lruRowBase],
+                        DataCopyExtParams{1, uint32_t(hot * sizeof(int16_t)), 0, 0, 0},
+                        DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
+            Sync<HardEvent::S_V>();
+            Duplicate(minV, int16_t(hot), 512);
+            Duplicate(maxV, int16_t(-1), 512);
+            PipeBarrier<PIPE_V>();
+            Sync<HardEvent::MTE2_V>();
+            for (int32_t off = 0; off < hot; off += 512) {
+                Min(minV, minV, evictFull16[off], 512);
+                Max(maxV, maxV, evictFull16[off], 512);
+                PipeBarrier<PIPE_V>();
+            }
+            if (!ValidateLruMinMax512Vec(minV, maxV, extra[512].ReinterpretCast<float>(), extra[1024])) {
+                error = -1;
+                Publish(true);
+                return;
+            }
+            evictCnt = hot;
+            // All slots survived hit filtering. Leave next at P-1 so FinishSuffixRanks
+            // does not convert these lengths again. ExcludePrefix handles an empty row.
+            for (int32_t a = 0; a < int32_t(d.probationAge); ++a) {
+                suffixes.count[a] = hot - suffixes.cut[a];
+            }
+        } else {
             constexpr int32_t p3Chunk = 512;
             auto hitBitmap16 = order[kHitBmOff].ReinterpretCast<uint16_t>();
             LocalTensor<int16_t> lruBufs[2] = {

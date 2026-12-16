@@ -959,6 +959,68 @@ def test_rplru_cooperative_scattered_holes_and_hits(layout):
 
 
 @_arch22_only
+def test_rplru_single_core_miss_order_and_age_boundaries():
+    """Saturate A2/A3 with full, empty, scattered-hole and mixed-hit groups."""
+    groups, hot, block, rows, topk = 64, 10240, 128, 4, 2048
+    states = torch.arange(groups, dtype=torch.int32)
+    source = torch.arange(1, 1 + groups * 2 * hot // block, dtype=torch.int32).view(groups, -1)
+    table = torch.arange(1, 1 + groups * hot // block, dtype=torch.int32).view(groups, -1)
+    tags = source[:, :1] * block + torch.arange(hot, dtype=torch.int32)
+    queue = torch.randperm(hot, generator=torch.Generator().manual_seed(SEED))
+    tags[1::4] = -1
+    holes = queue[1:1540:3]
+    tags[2::4, holes] = -1
+    # Keep the last 2048 slots young. An empty row has no live suffix.
+    ages = torch.zeros((groups, 16), dtype=torch.int16)
+    ages[:, :4] = 2048
+    ages[1::4] = 0
+    device_ages = ages.npu()
+    pending = torch.zeros((groups, 8), dtype=torch.int32, device="npu")
+    new = hot + torch.arange(513, dtype=torch.int32)
+    logical = new[torch.arange(rows * topk) % len(new)].repeat(groups, 1)
+    # Three mixed 512-wide tiles and one scalar-tail miss, then MTP duplicates.
+    mixed = torch.arange(1537, dtype=torch.int32)
+    mixed[::3] = new
+    hit_slots = queue[513:1537]
+    mixed[mixed < hot] = hit_slots.int()
+    logical[3::4] = mixed[torch.arange(rows * topk) % len(mixed)]
+    actual, _ = run_resolver(
+        logical.view(-1, topk),
+        table,
+        states.repeat_interleave(rows),
+        states,
+        source,
+        torch.zeros_like(source),
+        tags,
+        queue.short().repeat(groups, 1),
+        block=block,
+        union_rows=rows * topk,
+        host_rows=groups * 2 * hot + block,
+        attention_capacity=groups * hot + block,
+        policy_args=(device_ages, 4, pending),
+    )
+    out, _, sh, sd, sc, final_tags, final_queue, _ = (x.cpu() for x in actual)
+    victims = queue[:513].repeat(groups, 1)
+    victims[2::4] = holes
+    host = source[:, :1] * block + new
+    tags.scatter_(1, victims, host)
+    expected = torch.cat((queue[513:-2048], queue[:513], queue[-2048:])).repeat(groups, 1)
+    expected[1::4] = torch.cat((queue[513:], queue[:513]))
+    expected[2::4] = torch.cat((queue[:-2048][~torch.isin(queue[:-2048], holes)], holes, queue[-2048:]))
+    expected[3::4] = torch.cat((queue[1537:-2048], queue[:513], queue[-2048:], hit_slots))
+    ages[:, 0] = 0
+    ages[3::4, :4] += 1024
+    torch.testing.assert_close(sc.view(groups, rows), torch.tensor([513, 0, 0, 0], dtype=torch.int32).repeat(groups, 1))
+    torch.testing.assert_close(sh[::rows, :513], host)
+    torch.testing.assert_close(sd[::rows, :513], table[:, :1] * block + victims.int())
+    slots = torch.where(logical < hot, logical, victims.gather(1, (logical - hot).clamp_min(0).long()).int())
+    torch.testing.assert_close(out.view(groups, -1), table[:, :1] * block + slots)
+    torch.testing.assert_close(final_tags, tags)
+    torch.testing.assert_close(final_queue, expected.short())
+    torch.testing.assert_close(device_ages.cpu(), ages)
+
+
+@_arch22_only
 def test_hisparse_resolve_residency_empty_state_tables():
     logical = torch.zeros((1, 4), dtype=torch.int32, device="npu")
     table = torch.empty((0, 1), dtype=torch.int32, device="npu")
