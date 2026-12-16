@@ -914,9 +914,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 # A draft layer keeps the swap_in path every step and owns hot
                 # rows that only the resolver writes; any other layer reaching
                 # this branch fell back, and the two hot bookkeepings part here.
+                # Warmup/capture forwards run this resolver on dummy rows, so
+                # the hook drops no history and skips the cross-stream reset
+                # that graph capture rejects (EE1016).
                 fused = getattr(cache.runtime.cache_ops, "fused", None)
                 if fused is not None and not cache.draft_layer:
-                    fused.on_native_decode(cache.runtime)
+                    fused.on_native_decode(
+                        cache.runtime,
+                        capture=metadata.hisparse_for_capture or torch.npu.is_current_stream_capturing(),
+                    )
                 # Keep mixed prefill/decode batches on the NPU residency resolver.
                 # The generic index-group resident shortcut uses the CUDA sparse
                 # index converter when a batch also contains prefill tokens.
