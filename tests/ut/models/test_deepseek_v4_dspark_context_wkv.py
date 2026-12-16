@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.models.deepseek_v4 import dspark as dspark_module
 from vllm_ascend.models.deepseek_v4.dspark import DeepseekV4DSparkModel
 
@@ -39,7 +40,7 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
     def layer(*args, **kwargs):
         result = torch.nn.Module()
         result.use_sequence_parallel_moe = False
-        impl = MagicMock(spec=dspark_module.AscendDSAImpl)
+        impl = MagicMock(spec=AscendDSAImpl)
         draft_impls.append(impl)
         result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
         return result

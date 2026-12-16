@@ -43,6 +43,7 @@ def make_query_metadata(query_lengths):
 
 def make_speculator():
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = False
     spec.dtype = torch.bfloat16
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
@@ -155,7 +156,12 @@ def test_dspark_flashmla_selection_requires_all_mla_groups(monkeypatch, choices,
 
 def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABackend, flashmla_choices=(False,)):
     monkeypatch.setattr(draft_backend, "get_impl_cls", staticmethod(lambda: object))
-    monkeypatch.setattr(DSparkSpeculator, "__init__", lambda self, config, device: setattr(self, "vllm_config", config))
+
+    def init(self, config, device):
+        self.vllm_config = config
+        self.context_kv_only = False
+
+    monkeypatch.setattr(DSparkSpeculator, "__init__", init)
     monkeypatch.setattr(shared, "build_dspark_draft_config", lambda config: config)
     config = SimpleNamespace(
         attention_config=AttentionConfig(),

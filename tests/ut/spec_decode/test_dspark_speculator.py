@@ -27,6 +27,7 @@ _HIDDEN = 8
 def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.vllm_config = vllm_config
+    spec.context_kv_only = False
     spec.draft_model_config = SimpleNamespace(hf_config=draft_hf_config)
     vllm_config.speculative_config = SimpleNamespace(draft_model_config=spec.draft_model_config)
     return spec
@@ -168,6 +169,7 @@ def test_process_weight_preserves_the_unrotated_projection():
 @pytest.mark.parametrize("num_rows", [0, 3, 8, 9])
 def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows, lmhead_enabled):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = False
     spec.max_num_reqs, spec.num_speculative_steps = 4, 2
     inputs_seen = []
     weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)

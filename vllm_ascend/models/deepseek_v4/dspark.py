@@ -42,7 +42,7 @@ from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSpark
 from vllm.model_executor.models.utils import PPMissingLayer, WeightsMapper, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
 
-from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
+from vllm_ascend.attention.dsa_v1 import OProjBufferPool
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
 from vllm_ascend.models.deepseek_v4.model import (
     AscendDeepseekV4ForCausalLM,
@@ -112,9 +112,8 @@ def _init_draft_oproj_pool(layers: nn.ModuleDict, vllm_config: VllmConfig) -> OP
         return pool
     for layer in layers.values():
         impl = layer.self_attn.dsa_attn.dsa_attn.impl
-        if isinstance(impl, AscendDSAImpl):
-            impl._oproj_buffer_pool = pool
-            impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
+        impl._oproj_buffer_pool = pool
+        impl.reserve_oproj_buffers(torch.device(current_platform.device_type), vllm_config.model_config.dtype)
     return pool
 
 
@@ -122,7 +121,6 @@ def _context_kv_layer_modules(layers: nn.ModuleDict) -> Iterable[nn.Module]:
     for layer in layers.values():
         attn = layer.self_attn
         yield attn.kv_norm
-        yield attn.dsa_attn.swa_cache_layer
         yield attn.dsa_attn.dsa_attn
 
 

@@ -66,7 +66,7 @@ class LmheadTPDraftSamplingMixin:
 
     def _lmhead_tp_validate_draft_sampling(self) -> None:
         """Validate LM-head TP only for workers that sample drafts."""
-        if getattr(self, "context_kv_only", False) is True or not lmhead_tp_enable():
+        if not lmhead_tp_enable():
             return
         if not self._lmhead_tp_sample_draft_supported:
             raise NotImplementedError(
