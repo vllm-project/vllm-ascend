@@ -670,7 +670,10 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
     if any(t.element_size() != 1 or not t[:1].is_contiguous() for t in (k, v)):
         raise ValueError("QSA Union requires byte-sized K/V with contiguous page contents")
     scale_bytes = k.shape[0] * GBSA_PAGE_SIZE * heads * (dim // MX_GROUP_SIZE)
-    if any(t.dtype != torch.uint8 or t.shape[0] != k.shape[0] or t.numel() != scale_bytes or not t[:1].is_contiguous() for t in (ks, vs)):
+    if any(
+        t.dtype != torch.uint8 or t.shape[0] != k.shape[0] or t.numel() != scale_bytes or not t[:1].is_contiguous()
+        for t in (ks, vs)
+    ):
         raise ValueError("QSA Union requires page-contiguous K/V scale bytes covering the physical pool")
     shape = (max(n, 1), *k.shape[1:-1], dim)
     if n:

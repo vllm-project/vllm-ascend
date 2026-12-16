@@ -120,7 +120,7 @@ def qsa_gbsa_attention(
                     raise ValueError("QSA MX paged scales must have contiguous page contents")
             elif not scale.is_contiguous():
                 raise ValueError("QSA MX Q scale must be a contiguous E8M0 tensor")
-        if v_scale.shape[0] > 1 and (v_scale.stride(0) * v_scale.element_size()) % 512:
+        if not v_scale.is_contiguous() and v_scale.shape[0] > 1 and (v_scale.stride(0) * v_scale.element_size()) % 512:
             raise ValueError("QSA MX V scale page stride must be aligned to 512 bytes for CANN GBSA")
     elif k_scale is not None or v_scale is not None:
         raise ValueError("QSA MX GBSA requires all three scales")

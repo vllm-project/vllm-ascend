@@ -28,7 +28,6 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAKVCacheFormat,
     QSAMXFP4Spec,
     QSAMXFP8Spec,
-    QSAMXSpec,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
 )
