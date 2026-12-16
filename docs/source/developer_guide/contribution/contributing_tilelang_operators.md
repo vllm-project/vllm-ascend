@@ -37,7 +37,24 @@ applies. In addition:
 
 ### Operator layout
 
-A standalone operator can live directly under `vllm_ascend/ops/tilelang/`. Group related implementations by function or algorithm family. For example, prefill and decode kernels that implement the same recurrent algorithm can share a package and reuse its state layout helpers. A normalization kernel used by the same model belongs outside that package.
+A standalone operator can live directly under `vllm_ascend/ops/tilelang/`. Group related implementations by function or algorithm family.
+
+In this example, one model uses two operators. The prefill and decode kernels for recurrent attention share the helpers in `_state_layout.py`. The independent normalization operator fits in a single module. Both operator documents live under `docs/`.
+
+```text
+vllm_ascend/ops/tilelang/
+├── README.md
+├── __init__.py
+├── docs/
+│   ├── normalization.md
+│   └── recurrent_attention.md
+├── normalization.py
+└── recurrent_attention/
+    ├── __init__.py
+    ├── _state_layout.py
+    ├── prefill.py
+    └── decode.py
+```
 
 A single production caller does not justify a model-specific directory. List the caller in the operator inventory and keep model-specific orchestration in the model layer or attention backend.
 
