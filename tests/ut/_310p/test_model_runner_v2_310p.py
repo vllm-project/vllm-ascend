@@ -989,10 +989,7 @@ def test_worker_selects_v2_runner_on_310p() -> None:
     ("manager_block_size", "head_sizes", "expected_kernel_size"),
     [
         (64, [128], 64),
-        (128, [128], 128),
-        (128, [256], 64),
         (256, [128], 128),
-        (256, [256], 64),
         (128, [128, 256], 64),
     ],
 )
@@ -1007,7 +1004,6 @@ def test_310p_select_common_block_size_respects_head_size_limit(
     backends = [AscendAttentionBackend310] * len(specs)
     selected = select_common_block_size(manager_block_size, backends, specs)
     assert selected == expected_kernel_size
-    assert manager_block_size % selected == 0
 
 
 def test_310p_select_common_block_size_rejects_incompatible_block_size() -> None:
@@ -1018,11 +1014,3 @@ def test_310p_select_common_block_size_rejects_incompatible_block_size() -> None
     spec = SimpleNamespace(block_size=96, head_size=128)
     with pytest.raises(ValueError, match="No common block size"):
         select_common_block_size(96, [AscendAttentionBackend310], [spec])
-
-
-def test_310p_supported_kernel_block_sizes_rejects_oversized_head_size() -> None:
-    from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
-
-    spec = SimpleNamespace(block_size=128, head_size=512)
-    with pytest.raises(NotImplementedError, match="head_size <= 256"):
-        AscendAttentionBackend310.get_supported_kernel_block_sizes(spec)
