@@ -20,6 +20,7 @@ import atexit
 import gc
 import mmap
 import os
+import threading
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
 
@@ -61,8 +62,15 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
     python_unmap_and_release(*allocation_handle)
 
 
+def _noop_empty_cache(*args, **kwargs) -> None:
+    """Drop-in replacement for empty_cache() while a CaMem pool is active."""
+
+
 # Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
+
+# Serializes pool context bookkeeping (active tags and empty_cache hook state).
+_POOL_CONTEXT_LOCK = threading.Lock()
 
 
 def get_pluggable_allocator(
@@ -144,6 +152,10 @@ class CaMemAllocator(CuMemAllocator):
         )
         super().__init__()
         self.current_tag: str = CaMemAllocator.default_tag
+        self._pool_base_tag: str = self.current_tag
+        self._active_pool_contexts: list[tuple[object, str, int]] = []
+        self._active_pools: set[int] = set()
+        self._empty_cache_originals: dict[tuple[int, str], tuple[object, str, object]] = {}
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
@@ -304,36 +316,101 @@ class CaMemAllocator(CuMemAllocator):
 
         assert isinstance(tag, str)
 
-        old_tag = self.current_tag
-        self.current_tag = tag
+        old_tag, token = self._enter_pool_context(tag)
         try:
             if tag != old_tag:
-                # Older pools of this tag are never reused, so trim them.
+                # Older pools of this tag are never reused, but a pool that is
+                # still open by an outer context must not be trimmed.
+                with _POOL_CONTEXT_LOCK:
+                    active_pools = set(self._active_pools)
                 for pool, _ in self.allocator_and_pools.get(tag, []):
-                    self._trim(pool)
+                    if id(pool) not in active_pools:
+                        self._trim(pool)
             with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
-                # start to hit another PyTorch bug in PyTorch 2.6,
-                # possibly because of gc-related issue w.r.t. the allocator and
-                # the memory pool.
-                # to avoid the issue, we keep a reference of the data.
-                # see https://github.com/pytorch/pytorch/issues/146431 .
-                self.allocator_and_pools.setdefault(tag, []).append(data)
-                yield
-                # Pluggable allocators do not release free blocks on
-                # empty_cache(); trim the pool explicitly.
-                self._trim(data[0])
+                with _POOL_CONTEXT_LOCK:
+                    self._active_pools.add(id(data[0]))
+                try:
+                    # Keep the pool alive for tensors whose lifetimes outlast this
+                    # context; see https://github.com/pytorch/pytorch/issues/146431 .
+                    self.allocator_and_pools.setdefault(tag, []).append(data)
+                    yield
+                    # Pluggable allocators do not release free blocks on
+                    # empty_cache(); trim the pool explicitly.
+                    self._trim(data[0])
+                finally:
+                    with _POOL_CONTEXT_LOCK:
+                        self._active_pools.discard(id(data[0]))
         finally:
-            # PyTorch's bug, calling torch.cuda.empty_cache() will error
-            # when using pluggable allocator, see
-            # https://github.com/pytorch/pytorch/issues/145168 .
-            # if we have some memory allocated and then freed,
-            # the memory will not be released.
-            # right now it is fine, because we only use this allocator
-            # during weight loading and kv cache creation, where we only
-            # allocate memory.
-            # TODO: we need to find a way to release the memory,
-            # i.e. calling torch.cuda.empty_cache()
-            self.current_tag = old_tag
+            self._exit_pool_context(token)
+
+    def _enter_pool_context(self, tag: str) -> tuple[str, object]:
+        """Enter a pool context and return (previous tag, token).
+
+        Pool contexts may nest on the same thread (vLLM enters ``runtime`` and
+        then ``kv_cache`` during KV-cache init) and must exit in reverse order.
+        Cross-thread overlap is rejected: the allocation callback reads one
+        process-wide ``current_tag``, so a second thread entering a pool would
+        relabel the first thread's allocations.
+        """
+        thread_id = threading.get_ident()
+        with _POOL_CONTEXT_LOCK:
+            active = self._active_pool_contexts
+            if active and active[0][2] != thread_id:
+                raise RuntimeError(
+                    "CaMemAllocator.use_memory_pool() cannot be entered from another thread while a "
+                    f"pool context is active (owner thread: {active[0][2]}, current thread: {thread_id})."
+                )
+            previous_tag = self.current_tag
+            if not active:
+                self._pool_base_tag = previous_tag
+                self._empty_cache_originals = {
+                    (id(module), name): (module, name, getattr(module, name))
+                    for module, name in self._empty_cache_targets()
+                }
+                for module, name in self._empty_cache_targets():
+                    setattr(module, name, _noop_empty_cache)
+            token = object()
+            active.append((token, tag, thread_id))
+            self.current_tag = tag
+            return previous_tag, token
+
+    def _exit_pool_context(self, token: object) -> None:
+        with _POOL_CONTEXT_LOCK:
+            active = self._active_pool_contexts
+            for index, (entry_token, _tag, _thread) in enumerate(active):
+                if entry_token is token:
+                    active.pop(index)
+                    break
+            else:
+                return
+            if active:
+                self.current_tag = active[-1][1]
+            else:
+                self.current_tag = self._pool_base_tag
+                for module, name, original in self._empty_cache_originals.values():
+                    setattr(module, name, original)
+                self._empty_cache_originals = {}
+            if index != len(active):
+                raise RuntimeError("CaMemAllocator.use_memory_pool() contexts must exit in reverse order of entry.")
+
+    @staticmethod
+    def _empty_cache_targets():
+        # vLLM main calls torch.accelerator.empty_cache() directly, and its
+        # torch 2.13 implementation goes to C++ without touching the
+        # torch.npu/cuda Python functions, so it needs its own entry.
+        # transfer_to_npu also exposes *.memory.empty_cache as separate
+        # bound aliases; replacing the top-level attribute does not update them.
+        targets = []
+        for module_name in ("npu", "cuda", "accelerator"):
+            module = getattr(torch, module_name, None)
+            if module is None:
+                continue
+            if hasattr(module, "empty_cache"):
+                targets.append((module, "empty_cache"))
+            memory = getattr(module, "memory", None)
+            if memory is not None and hasattr(memory, "empty_cache"):
+                targets.append((memory, "empty_cache"))
+        return targets
 
     def _trim(self, pool) -> None:
         for allocation in pool.snapshot():

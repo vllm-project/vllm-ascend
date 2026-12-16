@@ -14,6 +14,7 @@
 #
 
 import gc
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -536,10 +537,159 @@ class TestCaMem(PytestBase):
         mock_ctx.__exit__.return_value = None
 
         with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+            originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+            assert len(originals) >= 3
             with allocator.use_memory_pool(tag="my_tag"):
                 assert allocator.current_tag == "my_tag"
-            # restore old tag after context manager exits
+                for module, name, original in originals:
+                    assert getattr(module, name) is not original
+                    getattr(module, name)(device="npu:0")
+            # restore the allocator hook and tag after the context exits
+            for module, name, original in originals:
+                assert getattr(module, name) is original
             assert allocator.current_tag == old_tag
+
+    def test_use_memory_pool_restores_empty_cache_on_error(self):
+        allocator = CaMemAllocator.get_instance()
+        originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.return_value = "data"
+        mock_ctx.__exit__.return_value = None
+
+        with (
+            patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx),
+            pytest.raises(RuntimeError, match="test error"),
+            allocator.use_memory_pool(tag="my_tag"),
+        ):
+            raise RuntimeError("test error")
+
+        for module, name, original in originals:
+            assert getattr(module, name) is original
+        assert getattr(allocator, "_active_pool_contexts", []) == []
+
+    def test_use_memory_pool_nested_contexts_restore_tags(self):
+        allocator = CaMemAllocator.get_instance()
+        originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+        base_tag = allocator.current_tag
+        outer_pool, inner_pool = MagicMock(), MagicMock()
+        outer_pool.snapshot.return_value = []
+        inner_pool.snapshot.return_value = []
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.side_effect = [(outer_pool, "allocator"), (inner_pool, "allocator")]
+        mock_ctx.__exit__.return_value = None
+
+        with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+            with allocator.use_memory_pool(tag="runtime"):
+                for module, name, original in originals:
+                    assert getattr(module, name) is not original
+                with allocator.use_memory_pool(tag="kv_cache"):
+                    assert allocator.current_tag == "kv_cache"
+                    for module, name, original in originals:
+                        assert getattr(module, name) is not original
+                assert allocator.current_tag == "runtime"
+                for module, name, original in originals:
+                    assert getattr(module, name) is not original
+            for module, name, original in originals:
+                assert getattr(module, name) is original
+        assert allocator.current_tag == base_tag
+        assert allocator._active_pool_contexts == []
+        assert allocator._active_pools == set()
+
+    def test_use_memory_pool_trim_skips_active_outer_pool(self):
+        allocator = CaMemAllocator.get_instance()
+        weight_pool, runtime_pool, inner_weight_pool = MagicMock(), MagicMock(), MagicMock()
+        for pool in (weight_pool, runtime_pool, inner_weight_pool):
+            pool.snapshot.return_value = []
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.side_effect = [
+            (weight_pool, "allocator"),
+            (runtime_pool, "allocator"),
+            (inner_weight_pool, "allocator"),
+        ]
+        mock_ctx.__exit__.return_value = None
+        trimmed = []
+        original_trim = allocator._trim
+        allocator._trim = lambda pool: trimmed.append(pool)
+        try:
+            with (
+                patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx),
+                allocator.use_memory_pool(tag="weights"),
+                allocator.use_memory_pool(tag="runtime"),
+                allocator.use_memory_pool(tag="weights"),
+            ):
+                pass
+        finally:
+            allocator._trim = original_trim
+        # The outer weights pool is still active when the inner weights context opens.
+        assert trimmed.count(weight_pool) == 1
+
+    def test_use_memory_pool_rejects_cross_thread_overlap(self):
+        allocator = CaMemAllocator.get_instance()
+        originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+        base_tag = allocator.current_tag
+        pool = MagicMock()
+        pool.snapshot.return_value = []
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.return_value = (pool, "allocator")
+        mock_ctx.__exit__.return_value = None
+        entered = threading.Event()
+        release = threading.Event()
+        holder_errors = []
+
+        def hold():
+            try:
+                with allocator.use_memory_pool(tag="holder"):
+                    entered.set()
+                    release.wait(timeout=10)
+            except Exception as exc:  # noqa: BLE001
+                holder_errors.append(exc)
+
+        with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+            thread = threading.Thread(target=hold)
+            thread.start()
+            try:
+                assert entered.wait(timeout=10)
+                with (
+                    pytest.raises(RuntimeError, match="another thread"),
+                    allocator.use_memory_pool(tag="intruder"),
+                ):
+                    pass
+            finally:
+                release.set()
+                thread.join(timeout=15)
+        assert not holder_errors
+        assert not thread.is_alive()
+        for module, name, original in originals:
+            assert getattr(module, name) is original
+        assert allocator.current_tag == base_tag
+        assert allocator._active_pool_contexts == []
+
+    def test_use_memory_pool_rejects_out_of_order_exit(self):
+        allocator = CaMemAllocator.get_instance()
+        originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+        base_tag = allocator.current_tag
+        outer_pool, inner_pool = MagicMock(), MagicMock()
+        outer_pool.snapshot.return_value = []
+        inner_pool.snapshot.return_value = []
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.side_effect = [(outer_pool, "allocator"), (inner_pool, "allocator")]
+        mock_ctx.__exit__.return_value = None
+
+        with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+            outer = allocator.use_memory_pool(tag="outer")
+            inner = allocator.use_memory_pool(tag="inner")
+            outer.__enter__()
+            inner.__enter__()
+            try:
+                with pytest.raises(RuntimeError, match="reverse order"):
+                    outer.__exit__(None, None, None)
+                assert allocator.current_tag == "inner"
+            finally:
+                inner.__exit__(None, None, None)
+            for module, name, original in originals:
+                assert getattr(module, name) is original
+        assert allocator.current_tag == base_tag
+        assert allocator._active_pool_contexts == []
 
     def test_use_memory_pool_keeps_all_pools_per_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()
