@@ -82,11 +82,15 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime.model_config.hf_config.index_topk = 2048
     runtime.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
     runtime.model_config.max_model_len = 2048
-    runtime.attention_config.hisparse_config = SimpleNamespace(device_buffer_size=None, eager_host_mirror=True)
+    runtime.attention_config.hisparse_config = SimpleNamespace(
+        device_buffer_size=None, eager_host_mirror=True, auto_total_host_mem_gib=None
+    )
     runtime.speculative_config = None
     runtime.kv_transfer_config = None
     runtime.max_in_flight_tokens = 1024
-    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    runtime.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=1, pipeline_parallel_size=1, tensor_parallel_size=1
+    )
     runtime.cache_config = SimpleNamespace(
         kv_cache_layout=layout,
         mamba_cache_mode="align",
@@ -237,7 +241,11 @@ def test_hybrid_hisparse_preserves_recurrent_manager_policy():
     inputs["state.1"] = replace(inputs["state.1"], manager_config=second)
 
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_hisparse_runtime(), inputs)
-    assert [(group.layer_names, group.manager_config) for group in groups if state in group.distinct_specs] == [
+    assert [
+        (group.layer_names, group.manager_config)
+        for group in groups
+        if state in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
+    ] == [
         (["state.0"], first),
         (["state.1"], second),
     ]
@@ -266,7 +274,10 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
     base_host, base_indexer, base_resident, base_hot, *base_states = target_groups
     assert (host, indexer, resident, states) == (base_host, base_indexer, base_resident, base_states)
     assert base_hot.manager_config.params.blocks_per_request == 32
-    assert hot == replace(base_hot, manager_config=base_hot.manager_config.replace_params(blocks_per_request=48))
+    assert hot == replace(
+        base_hot,
+        manager_config=base_hot.manager_config.replace_params(blocks_per_request=48),  # type: ignore[call-arg]
+    )
 
 
 @pytest.mark.parametrize("method", [None, "ngram", "ngram_gpu"])
@@ -646,11 +657,19 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     builder = AscendKVCacheConfigBuilder()
     config = make_runtime()
     config.cache_config = SimpleNamespace(
-        num_gpu_blocks_override=override, prefix_cache_retention_interval=None, enable_extensible_kv_cache=False
+        num_gpu_blocks_override=override,
+        prefix_cache_retention_interval=None,
+        enable_extensible_kv_cache=False,
+        enable_prefix_caching=False,
+        resolved_gpu_memory_utilization=1.0,
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
     )
     config.model_config.original_max_model_len = config.model_config.max_model_len = 16
     config.max_in_flight_tokens = config.model_config.max_model_len
-    config.parallel_config = SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+    )
     spec = LegacyMLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
     )
@@ -662,7 +681,21 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
-    results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
+    assert p is not None
+    if vllm_version_is("0.35.0"):
+        results = kv_cache_planning.get_kv_cache_configs(
+            config,
+            [specs, specs],
+            [100 * p, 80 * p],
+            groups,  # type: ignore[operator]
+        )
+    else:
+        _, results = kv_cache_planning.plan_kv_cache(
+            config,
+            [specs, specs],
+            [100 * p, 80 * p],
+            groups,  # type: ignore[operator]
+        )
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]
@@ -671,4 +704,4 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     config.cache_config.num_gpu_blocks_override = 99
     replanned = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     assert replanned.num_blocks == 3
-    assert {tensor.size for tensor in replanned.kv_cache_tensors} == {3 * p}
+    assert {tensor.size for tensor in replanned.kv_cache_tensors} == {3 * p}  # type: ignore[operator]

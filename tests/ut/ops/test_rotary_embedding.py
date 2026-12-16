@@ -753,7 +753,11 @@ class TestAscendGemma4RotaryEmbedding:
         accordingly.
         """
         check_parent_init_signature_has_not_changed(
-            Gemma4RotaryEmbedding.__init__, AscendGemma4RotaryEmbedding.__init__
+            Gemma4RotaryEmbedding.__init__,
+            AscendGemma4RotaryEmbedding.__init__,
+            # vLLM main added scaling_factor; the 0.35.0 parent lacks it, so the
+            # Ascend subclass keeps forwarding it under a version guard.
+            allowed_child_extra={"scaling_factor"},
         )
 
 

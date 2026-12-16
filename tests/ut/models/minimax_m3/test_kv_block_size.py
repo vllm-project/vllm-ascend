@@ -50,6 +50,7 @@ def make_config(architecture, dtype):
             kv_cache_dtype_skip_layers=["0", "1", "2"],
             skip_page_size_padded=None,
             mamba_page_size_padded=None,
+            sliding_window_cache_dtype=None,
         ),
     )
 

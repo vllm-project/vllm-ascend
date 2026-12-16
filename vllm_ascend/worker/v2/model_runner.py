@@ -141,11 +141,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
-
-if not vllm_version_is("0.35.0"):
-    from vllm.distributed.pp_transport import NcclBroadcast
-
-
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -220,18 +215,18 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        if self.use_pp:
+        if self.pcp_manager is not None:
+            # Profile/capture dummy prefills are PCP-partitioned before
+            # initialize_kv_cache calls set_runner_state; _finalize_partition
+            # reads vllm_config to build the attention state.
+            self.pcp_manager.vllm_config = vllm_config
+        if self.use_pp and vllm_version_is("0.35.0"):
+            # 0.35.0 broadcasts through a sibling device group of the PP group,
+            # which lacks Ascend's HCCL options; replace it with a dedicated
+            # HCCL subgroup. Main uses the `pp_broadcast` GroupCoordinator,
+            # which already creates that HCCL group with the right options.
             assert self.pp_handler is not None
-            broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.35.0"):
-                old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
-            else:
-                sampled_broadcast = self.pp_handler.broadcasts["sampled"]
-                assert isinstance(sampled_broadcast, NcclBroadcast)
-                old_broadcast_group = sampled_broadcast.group
-                for channel in self.pp_handler.broadcasts.values():
-                    assert isinstance(channel, NcclBroadcast) and channel.group is old_broadcast_group
-                    broadcasts.append(channel)
+            old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
@@ -241,11 +236,7 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.35.0"):
-                    self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
-                else:
-                    for channel in broadcasts:
-                        channel.group = broadcast_group
+                self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
@@ -319,6 +310,10 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+            # Main links the speculator before profile_run; profile prefills are
+            # PCP-partitioned there, so the new speculator must see the manager.
+            if not vllm_version_is("0.35.0"):
+                self.speculator.pcp_manager = self.pcp_manager
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(

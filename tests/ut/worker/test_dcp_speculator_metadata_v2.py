@@ -73,6 +73,10 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         spec.supports_decode_metadata_update = False
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
+    else:
+        # vLLM main's dflash/dspark propose consults the model state for draft
+        # input preparation; falsy falls back to prepare_dflash_inputs.
+        spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda *args: False)
     spec.attn_architecture = architecture
     spec.attn_backends = {"draft.layer": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend}
     if kind in ("dspark", "dflash"):
@@ -499,7 +503,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
     # lengths before upstream builds metadata and dispatches the captured graph.
     device_lengths = spec.input_buffers.seq_lens
 
-    def prepare_inputs(*args):
+    def prepare_inputs(*args, **kwargs):
         device_lengths[:2] = target[:2] + width - rejected
 
     monkeypatch.setattr(upstream_dflash, "prepare_dflash_inputs", prepare_inputs)
