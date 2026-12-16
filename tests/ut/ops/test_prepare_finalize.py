@@ -56,8 +56,12 @@ def test_uneven_dp_round_trip(monkeypatch):
         assert input_split_sizes == splits and group is config.dp_group.device_group
         out.copy_(x.split(splits)[1])
 
-    monkeypatch.setattr(pf.torch_npu.distributed, "all_gather_into_tensor_uneven", gather, raising=False)
-    monkeypatch.setattr(pf.torch_npu.distributed, "reduce_scatter_tensor_uneven", scatter, raising=False)
+    monkeypatch.setattr(
+        pf.torch_npu,
+        "distributed",
+        SimpleNamespace(all_gather_into_tensor_uneven=gather, reduce_scatter_tensor_uneven=scatter),
+        raising=False,
+    )
     extra.capturing = True
     assert layer._uneven_dp_splits(QuantType.W4A8) is None
     extra.capturing = False
