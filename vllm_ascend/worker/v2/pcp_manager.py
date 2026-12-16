@@ -552,6 +552,24 @@ class AscendPCPManager(PCPManager):
             return round_robin
         return owners
 
+    def _iter_planned_rank_chunks(
+        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray, owners: np.ndarray
+    ) -> Iterator[tuple[int, int, int]]:
+        """Merge upstream prefill chunks with the rank's planned decodes in request order."""
+        decode_chunks = (
+            (int(req_idx), 0, int(num_scheduled_tokens[req_idx])) for req_idx in np.flatnonzero(owners == rank)
+        )
+        if not is_prefilling.any():
+            return decode_chunks
+
+        # Keep upstream offsets even for short prefills with fewer chunks than ranks.
+        prefill_chunks = (
+            chunk
+            for chunk in super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            if is_prefilling[chunk[0]]
+        )
+        return merge(prefill_chunks, decode_chunks, key=itemgetter(0))
+
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
@@ -560,23 +578,8 @@ class AscendPCPManager(PCPManager):
             owners = self._decode_owner_ranks
             if owners is None:
                 yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
-                return
-
-            decode_chunks = (
-                (int(req_idx), 0, int(num_scheduled_tokens[req_idx])) for req_idx in np.flatnonzero(owners == rank)
-            )
-            if not is_prefilling.any():
-                yield from decode_chunks
-                return
-
-            # Keep upstream prefill offsets and request order, including short
-            # prefills with fewer chunks than ranks.
-            prefill_chunks = (
-                chunk
-                for chunk in super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
-                if is_prefilling[chunk[0]]
-            )
-            yield from merge(prefill_chunks, decode_chunks, key=itemgetter(0))
+            else:
+                yield from self._iter_planned_rank_chunks(rank, num_scheduled_tokens, is_prefilling, owners)
             return
 
         pcp_size = self.pcp_world_size
@@ -671,6 +674,34 @@ class AscendPCPManager(PCPManager):
         self._segments_by_rank = segments
         return segments, counts
 
+    def _apply_decode_partition_plan(
+        self, partition_input: AscendInputBatch, batch_desc: BatchExecutionDescriptor
+    ) -> None:
+        """Validate the plan against the effective batch before installing its decode owners."""
+        plan = self._decode_partition_plan
+        if plan is None:
+            if (
+                self.decode_balance_enabled
+                and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+                and self.vllm_config.speculative_config is not None
+                and bool(np.any((partition_input.num_scheduled_tokens > 0) & ~partition_input.is_prefilling_np))
+            ):
+                # PP stages derive the same layout independently. A single stage
+                # falling back to round-robin would restore rows in the wrong order.
+                raise RuntimeError("PCP decode plan lost under PP+speculation; refusing silent round-robin fallback.")
+            return
+
+        # Rejection correction may change context lengths after planning, but
+        # ownership depends on the original request order, counts and phases.
+        if not (
+            plan.req_ids == tuple(partition_input.req_ids)
+            and np.array_equal(plan.num_scheduled_tokens, partition_input.num_scheduled_tokens)
+            and np.array_equal(plan.is_prefilling_np, partition_input.is_prefilling_np)
+        ):
+            raise RuntimeError("PCP partition metadata changed after decode planning.")
+        self.validate_decode_dispatch(batch_desc)
+        self._decode_owner_ranks = plan.owner_ranks
+
     def partition_batch(
         self,
         input_batch: AscendInputBatch,
@@ -690,34 +721,8 @@ class AscendPCPManager(PCPManager):
                 is_prefilling_np=effective_is_prefilling,
                 has_prefill=bool(effective_is_prefilling.any()),
             )
-        plan = self._decode_partition_plan
         try:
-            if plan is None and (
-                self.decode_balance_enabled
-                and self.vllm_config.parallel_config.pipeline_parallel_size > 1
-                and self.vllm_config.speculative_config is not None
-                and bool(np.any((input_batch.num_scheduled_tokens > 0) & ~effective_is_prefilling))
-            ):
-                # Each PP stage derives its plan independently from shared
-                # scheduler counts, so row alignment across stages only holds
-                # when every stage applies the same deterministic layout. A
-                # stage that lost its plan here would silently dispatch its
-                # decode rows round-robin while other stages still gather by
-                # the planned owners — cross-stage tensors would restore in
-                # the wrong order. Refuse that failure mode loudly instead.
-                raise RuntimeError("PCP decode plan lost under PP+speculation; refusing silent round-robin fallback.")
-            if plan is not None:
-                if not (
-                    plan.req_ids == tuple(input_batch.req_ids)
-                    and np.array_equal(plan.num_scheduled_tokens, input_batch.num_scheduled_tokens)
-                    and np.array_equal(plan.is_prefilling_np, partition_input.is_prefilling_np)
-                ):
-                    raise RuntimeError("PCP partition metadata changed after decode planning.")
-                # Cost used the scheduler snapshot. Execution lengths may have
-                # been rejection-corrected in prepare_inputs since then; they
-                # do not change ownership or token/request capacity.
-                self.validate_decode_dispatch(batch_desc)
-                self._decode_owner_ranks = plan.owner_ranks
+            self._apply_decode_partition_plan(partition_input, batch_desc)
             local_batch = super().partition_batch(partition_input, batch_desc)
         finally:
             # The plan and owner map belong to this step. Clear them on
