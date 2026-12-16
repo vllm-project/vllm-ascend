@@ -34,6 +34,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.gdn_checkpoint import FlaCheckpointSelection, prepare_fla_checkpoint_selection
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
@@ -167,6 +168,7 @@ class GDNSpecCausalConv1dMetadata:
 class GDNPrefillMetadata:
     causal_conv1d: GDNCausalConv1dMetadata
     chunk: GDNChunkedPrefillMetadata
+    fla_checkpoint_selection: FlaCheckpointSelection | None = None
 
 
 @dataclass
@@ -630,6 +632,26 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_num_rows = attn_metadata.non_spec_query_start_loc.size(0) - 1
         # MRV2 builds complete request metadata for recurrent attention.
         # Fresh requests must ignore reused convolution state on every rank.
+        selection = None
+        checkpoint = getattr(attn_metadata, "checkpoint", None)
+        if (
+            checkpoint is not None
+            and getattr(self.kv_cache_spec, "dtypes", ())[-1:] == (torch.bfloat16,)
+            and getattr(checkpoint, "query_lens", None) is not None
+            and getattr(checkpoint, "offsets", None) is not None
+            and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+        ):
+            chunk_size = (
+                32 if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32) else 64
+            )
+            # Offsets masked on-device for null pages remain unused by the
+            # exporter. For live pages, host and device offsets are identical.
+            selection = prepare_fla_checkpoint_selection(
+                checkpoint.query_lens,
+                checkpoint.offsets,
+                chunk_size,
+                attn_metadata.prefill_query_start_loc.device,
+            )
         attn_metadata.non_spec_prefill_metadata = GDNPrefillMetadata(
             causal_conv1d=GDNCausalConv1dMetadata(
                 query_start_loc=attn_metadata.non_spec_query_start_loc,
@@ -637,6 +659,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 initial_state_mode=initial_state_mode,
             ),
             chunk=chunk_metadata,
+            fla_checkpoint_selection=selection,
         )
         return attn_metadata
 
