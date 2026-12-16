@@ -1423,8 +1423,8 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 #### Step 1: Install Yuanrong Datasystem
 
 ```bash
-pip install /path/to/openyuanrong_datasystem-*.whl
-python -c "from yr.datasystem.kv_client import DataPlacementPolicy; from yr.datasystem.hetero_client import HeteroClient; print('Yuanrong Datasystem is ready')"
+pip install openyuanrong-datasystem
+python -c "import yr.datasystem; print('Yuanrong Datasystem is ready')"
 dscli --version
 ```
 
