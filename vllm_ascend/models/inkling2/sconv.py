@@ -62,10 +62,21 @@ def request_write_indices(mappings, start, end):
     return indices
 
 
+def request_read_indices(request, offset):
+    """Share page lookups only within this request and forward pass."""
+
+    @cache
+    def indices(table, block_size, first):
+        pos = torch.arange(first, offset, device=table.device)
+        return table[request, pos // block_size], pos % block_size
+
+    return indices
+
+
 class SplitVisitCache(dict):
     """Attention and short convolution each address their own manager's pages."""
 
-    def __init__(self, owner, md, state, conv_md, request, indices, offset):
+    def __init__(self, owner, md, state, conv_md, read_indices, indices, offset):
         super().__init__()
         self.state = state
         self.attention = owner.kv_cache if md is not None else None
@@ -80,22 +91,18 @@ class SplitVisitCache(dict):
         if offset:
             window = owner.sliding_window
             first = max(0, offset - window + 1) if window is not None else 0
-            pos = torch.arange(first, offset, device=key.device)
-            block_size = key.shape[1]
-            blocks = md.block_tables[request, pos // block_size]
+            blocks, offsets = read_indices(md.block_tables, key.shape[1], first)
             for name, tensor in (("key", key), ("value", value)):
-                self[name] = tensor[blocks, pos % block_size]
+                self[name] = tensor[blocks, offsets]
 
             taps = state.sliding_window - 1
             count = min(offset, taps)
             if count:
-                pos = torch.arange(offset - count, offset, device=key.device)
-                block_size = state.cache_block_size
-                blocks = conv_md.block_table[request, pos // block_size]
-                previous = state.kv_cache[blocks, :, pos % block_size]
+                blocks, offsets = read_indices(conv_md.block_table, state.cache_block_size, offset - count)
+                previous = state.kv_cache[blocks, :, offsets]
                 for name, (begin, width) in zip(STREAMS, state.stream_ranges, strict=True):
                     rows = previous[..., begin : begin + width].flatten(1)
-                    self[name] = F.pad(rows, (0, 0, taps - count, 0))
+                    self[name] = rows if count == taps else F.pad(rows, (0, 0, taps - count, 0))
 
     def write_kv(self, k, v):
         if self.attention is not None:

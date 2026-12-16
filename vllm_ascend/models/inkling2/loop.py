@@ -9,7 +9,7 @@ from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
 
 from .model import AscendInkling2ForConditionalGeneration, AscendInkling2Model
-from .sconv import SplitVisitCache, request_write_indices, static_conv
+from .sconv import SplitVisitCache, request_read_indices, request_write_indices, static_conv
 
 
 def block_mix(blocks, query):
@@ -51,7 +51,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
             for name in (self.layers[i].attn.cache_layers[p].layer_name, self.layers[i].conv_states[p].prefix)
         )
 
-    def _run_layer(self, i, blocks, bank, cache, offset):
+    def _run_layer(self, i, blocks, bank, cache, offset, tau):
         layer = self.layers[i]
         c, w, cfg = self.common, layer.weights, self.cfg
         local = layer.is_local
@@ -68,7 +68,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         for j, stream in enumerate(("attn", "k", "v")):
             value = dest[j] if messages is None else blend(dest[j], messages[j], w, stream)
             inputs.append(rms_norm(value.float(), w[norm_keys[j] + ".weight"].float(), cfg["rms_norm_eps"]).bfloat16())
-        projected = layer.attn(inputs, w, cache, offset)
+        projected = layer.attn(inputs, w, cache, offset, tau)
         attn = static_conv(projected, w["attn_sconv.weight"], cache, "attention_output")
         new_block = i % cfg["n_layers_per_attn_res_block"] == 0
         prev = blocks if new_block else blocks[:-1]
@@ -82,6 +82,9 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         return [*prev, (partial + moe.float()).bfloat16()]
 
     def _run_visits(self, inputs_embeds, cache, offset):
+        cfg = self.cfg
+        pos = torch.arange(offset, offset + len(inputs_embeds), device=inputs_embeds.device)
+        tau = 1 + cfg["log_scaling_alpha"] * ((pos.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
         blocks = [inputs_embeds]
         prelude, bank = blocks, None
         for i, p in self.layer_visits:
@@ -91,7 +94,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
                 else:
                     bank = blocks[len(prelude) :]
                     blocks = prelude
-            blocks = self._run_layer(i, blocks, bank if p else None, cache(i, p), offset)
+            blocks = self._run_layer(i, blocks, bank if p else None, cache(i, p), offset, tau)
         last = block_mix(blocks, self.common["attn_res.output_query"])[0]
         return rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
 
@@ -112,12 +115,14 @@ class AscendInkling2LoopModel(AscendInkling2Model):
 
             indices = request_write_indices(mappings, start, end) if mappings else {}
 
-            def visit_cache(i, p, request=request, indices=indices, offset=offset):
+            reads = request_read_indices(request, offset)
+
+            def visit_cache(i, p, reads=reads, indices=indices, offset=offset):
                 layer = self.layers[i]
                 owner, state = layer.attn.cache_layers[p], layer.conv_states[p]
                 attn_md = meta[owner.layer_name] if md else None
                 conv_md = meta[state.prefix] if md else None
-                return SplitVisitCache(owner, attn_md, state, conv_md, request, indices, offset)
+                return SplitVisitCache(owner, attn_md, state, conv_md, reads, indices, offset)
 
             outputs.append(self._run_visits(inputs_embeds[start:end], visit_cache, offset))
             start = end
