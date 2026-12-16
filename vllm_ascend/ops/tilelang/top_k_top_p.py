@@ -184,6 +184,67 @@ def top_k_top_p_tl(
                 T.simd.vsts(counts_ub[3 + j], total, one, "ONEPT_B32")
 
     @T.macro
+    def accumulate_top_p_stats(
+        offset_elems: T.int32,
+        num_vecs: T.int32,
+        work_ub: T.Buffer,
+        stats_ub: T.Buffer,
+        top_k_thresholds_ub: T.Buffer,
+        masses_ub: T.Buffer,
+    ) -> None:
+        with T.SimdVF():
+            full = T.simd.pset(FP32_BITS)
+            one = T.simd.pset(FP32_BITS, "PAT_VL1")
+            max_value = T.simd.vld(stats_ub[0], "BRC_B32")
+            threshold = T.simd.vld(top_k_thresholds_ub[0], "BRC_B32")
+            zero = T.simd.vdup(0.0, T.float32, full)
+            mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+            negative_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+            low_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+            below_unit_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+            for a in T.unroll(ACC_GROUPS, explicit=True):
+                mass[a] = zero
+                negative_mass[a] = zero
+                below_unit_mass[a] = zero
+                low_mass[a] = zero
+            for group in T.serial(num_vecs // ACC_GROUPS):
+                for a in T.unroll(ACC_GROUPS, explicit=True):
+                    values = T.simd.vld(work_ub[offset_elems + (group * ACC_GROUPS + a) * VL])
+                    eligible = T.simd.alloc_var(T.bool)
+                    eligible = T.simd.vcmp(values, threshold, full, "ge")
+                    finite = T.simd.vcmps(values, T.float32(float("-inf")), full, "ne")
+                    eligible = T.simd.vand(eligible, finite, full)
+                    shifted = T.simd.vsub(values, max_value, full)
+                    weights = T.simd.alloc_var(T.float32)
+                    weights = T.simd.vexp(shifted, eligible)
+                    weights = T.simd.vsel(weights, zero, eligible)
+                    low = T.simd.vcmps(values, -1.0, full, "lt")
+                    low_mass[a] = T.simd.vadd(low_mass[a], weights, low, "MODE_MERGING")
+                    below_unit = T.simd.vcmps(values, 1.0, full, "lt")
+                    below_unit_mass[a] = T.simd.vadd(below_unit_mass[a], weights, below_unit, "MODE_MERGING")
+                    below_zero = T.simd.vcmp(values, zero, full, "lt")
+                    negative_mass[a] = T.simd.vadd(negative_mass[a], weights, below_zero, "MODE_MERGING")
+                    mass[a] = T.simd.vadd(mass[a], weights, full)
+            if ACC_GROUPS == 2:
+                low_mass[0] = T.simd.vadd(low_mass[0], low_mass[1], full)
+                mass[0] = T.simd.vadd(mass[0], mass[1], full)
+                negative_mass[0] = T.simd.vadd(negative_mass[0], negative_mass[1], full)
+                below_unit_mass[0] = T.simd.vadd(below_unit_mass[0], below_unit_mass[1], full)
+            prev = T.simd.vld(masses_ub[0], "BRC_B32")
+            offset = T.simd.vld(stats_ub[2], "BRC_B32")
+            addend = T.simd.vsub(T.simd.vcadd(mass[0], full), offset, full)
+            total = T.simd.vadd(prev, addend, full)
+            lost = T.simd.vsub(T.simd.vsub(total, prev, full), addend, full)
+            T.simd.vsts(stats_ub[2], lost, one, "ONEPT_B32")
+            T.simd.vsts(masses_ub[0], total, one, "ONEPT_B32")
+            low_sum = T.simd.vadd(T.simd.vld(stats_ub[6], "BRC_B32"), T.simd.vcadd(low_mass[0], full), full)
+            T.simd.vsts(stats_ub[6], low_sum, one, "ONEPT_B32")
+            unit_sum = T.simd.vadd(T.simd.vld(stats_ub[1], "BRC_B32"), T.simd.vcadd(below_unit_mass[0], full), full)
+            T.simd.vsts(stats_ub[1], unit_sum, one, "ONEPT_B32")
+            neg_sum = T.simd.vadd(T.simd.vld(masses_ub[7], "BRC_B32"), T.simd.vcadd(negative_mass[0], full), full)
+            T.simd.vsts(masses_ub[7], neg_sum, one, "ONEPT_B32")
+
+    @T.macro
     def accumulate_top_p_masses(
         offset_elems: T.int32,
         num_vecs: T.int32,
@@ -389,8 +450,8 @@ def top_k_top_p_tl(
                     non_negative_count = T.simd.alloc_var(T.float32)
                     non_negative_count = T.simd.vdup(0.0, T.float32, full)
                     one_count = T.simd.vdup(1.0, T.float32, full)
-                    # Skip candidate selection and sign counting for disabled k and k=1.
-                    if CACHE_K and (requested_top_k <= 1 or requested_top_k >= vocab_size):
+                    # With top-p enabled even k=1 may need several tied maxima.
+                    if CACHE_K and (not top_k_active or (requested_top_k == 1 and not top_p_active)):
                         for vector in T.serial(length // VL):
                             values = T.simd.vld(work_ub[vector * VL])
                             chunk_max = T.simd.vmax(chunk_max, values, full)
@@ -547,8 +608,9 @@ def top_k_top_p_tl(
                     # weights per lane. Their sum is independent of order, and
                     # we still reduce the original lanes and chunks in sequence.
                     use_cached_p = T.alloc_var(T.bool, False)
-                    if CACHE_K and top_k_active and requested_top_k > 1:
+                    if CACHE_K and top_k_active:
                         use_cached_p = top_k_thresholds_ub[0] > stats_ub[6]
+                    # Use the same candidate pairs for normalization and probes.
                     # Group by raw logit. Use exp weights only to measure the
                     # discarded tail. The sign pivot keeps the bit-key span in int32.
                     # Mass slots hold the total, budget, lower bound, three
@@ -557,71 +619,17 @@ def top_k_top_p_tl(
                     stats_ub[1] = 0.0
                     stats_ub[2] = 0.0
                     stats_ub[6] = 0.0
-                    for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
-                        chunk_base = chunk * BD
-                        length = T.min(BD, vocab_size - chunk_base)
-                        load_logits_chunk(logits, row, chunk_base, length, work_ub)
-                        with T.SimdVF():
-                            full = T.simd.pset(FP32_BITS)
-                            one = T.simd.pset(FP32_BITS, "PAT_VL1")
-                            max_value = T.simd.vld(stats_ub[0], "BRC_B32")
-                            threshold = T.simd.vld(top_k_thresholds_ub[0], "BRC_B32")
-                            zero = T.simd.vdup(0.0, T.float32, full)
-                            mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
-                            negative_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
-                            low_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
-                            below_unit_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
-                            for a in T.unroll(ACC_GROUPS, explicit=True):
-                                mass[a] = zero
-                                negative_mass[a] = zero
-                                below_unit_mass[a] = zero
-                                low_mass[a] = zero
-                            for group in T.serial(length // (VL * ACC_GROUPS)):
-                                for a in T.unroll(ACC_GROUPS, explicit=True):
-                                    values = T.simd.vld(work_ub[(group * ACC_GROUPS + a) * VL])
-                                    eligible = T.simd.alloc_var(T.bool)
-                                    eligible = T.simd.vcmp(values, threshold, full, "ge")
-                                    finite = T.simd.vcmps(values, neg_inf, full, "ne")
-                                    eligible = T.simd.vand(eligible, finite, full)
-                                    shifted = T.simd.vsub(values, max_value, full)
-                                    weights = T.simd.alloc_var(T.float32)
-                                    weights = T.simd.vexp(shifted, eligible)
-                                    weights = T.simd.vsel(weights, zero, eligible)
-                                    low = T.simd.vcmps(values, -1.0, full, "lt")
-                                    low_mass[a] = T.simd.vadd(low_mass[a], weights, low, "MODE_MERGING")
-                                    below_unit = T.simd.vcmps(values, 1.0, full, "lt")
-                                    below_unit_mass[a] = T.simd.vadd(
-                                        below_unit_mass[a], weights, below_unit, "MODE_MERGING"
-                                    )
-                                    below_zero = T.simd.vcmp(values, zero, full, "lt")
-                                    negative_mass[a] = T.simd.vadd(
-                                        negative_mass[a], weights, below_zero, "MODE_MERGING"
-                                    )
-                                    mass[a] = T.simd.vadd(mass[a], weights, full)
-                            if ACC_GROUPS == 2:
-                                low_mass[0] = T.simd.vadd(low_mass[0], low_mass[1], full)
-                                mass[0] = T.simd.vadd(mass[0], mass[1], full)
-                                negative_mass[0] = T.simd.vadd(negative_mass[0], negative_mass[1], full)
-                                below_unit_mass[0] = T.simd.vadd(below_unit_mass[0], below_unit_mass[1], full)
-                            prev = T.simd.vld(masses_ub[0], "BRC_B32")
-                            offset = T.simd.vld(stats_ub[2], "BRC_B32")
-                            addend = T.simd.vsub(T.simd.vcadd(mass[0], full), offset, full)
-                            total = T.simd.vadd(prev, addend, full)
-                            lost = T.simd.vsub(T.simd.vsub(total, prev, full), addend, full)
-                            T.simd.vsts(stats_ub[2], lost, one, "ONEPT_B32")
-                            T.simd.vsts(masses_ub[0], total, one, "ONEPT_B32")
-                            low_sum = T.simd.vadd(
-                                T.simd.vld(stats_ub[6], "BRC_B32"), T.simd.vcadd(low_mass[0], full), full
+                    if CACHE_K and use_cached_p:
+                        for chunk in T.serial(N_CHUNKS):
+                            accumulate_top_p_stats(
+                                2 * chunk * VL, 2, candidates_ub, stats_ub, top_k_thresholds_ub, masses_ub
                             )
-                            T.simd.vsts(stats_ub[6], low_sum, one, "ONEPT_B32")
-                            unit_sum = T.simd.vadd(
-                                T.simd.vld(stats_ub[1], "BRC_B32"), T.simd.vcadd(below_unit_mass[0], full), full
-                            )
-                            T.simd.vsts(stats_ub[1], unit_sum, one, "ONEPT_B32")
-                            neg_sum = T.simd.vadd(
-                                T.simd.vld(masses_ub[7], "BRC_B32"), T.simd.vcadd(negative_mass[0], full), full
-                            )
-                            T.simd.vsts(masses_ub[7], neg_sum, one, "ONEPT_B32")
+                    else:
+                        for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
+                            chunk_base = chunk * BD
+                            length = T.min(BD, vocab_size - chunk_base)
+                            load_logits_chunk(logits, row, chunk_base, length, work_ub)
+                            accumulate_top_p_stats(0, length // VL, work_ub, stats_ub, top_k_thresholds_ub, masses_ub)
 
                     # At p=0 retain one maximum, even for very large tied rows.
                     masses_ub[1] = T.if_then_else(
@@ -834,21 +842,20 @@ def top_k_top_p_tl(
                 if filter_active:
                     with T.SimdVF():
                         full = T.simd.pset(FP32_BITS)
-                        masked_logits = T.simd.alloc_var(T.float32)
                         neg_inf_vec = T.simd.vdup(neg_inf, T.float32, full)
                         threshold = T.simd.vld(top_k_thresholds_ub[0], "BRC_B32")
-                        for vector in T.serial(length // VL):
-                            values = T.simd.vld(work_ub[vector * VL])
-                            keep = T.simd.alloc_var(T.bool)
-                            if need_tie_mask:
-                                keep = T.simd.pld(
-                                    mask_ub[(chunk_base // VL + vector) * MASK_WORDS_PER_VECTOR],
-                                    "US",
-                                )
-                            else:
+                        # A row uses either a tie mask or a single threshold.
+                        # Select the loop once per chunk to avoid a branch per vector.
+                        if need_tie_mask:
+                            for vector in T.serial(length // VL):
+                                values = T.simd.vld(work_ub[vector * VL])
+                                keep = T.simd.pld(mask_ub[(chunk_base // VL + vector) * MASK_WORDS_PER_VECTOR], "US")
+                                T.simd.vsts(work_ub[vector * VL], T.simd.vsel(values, neg_inf_vec, keep), full)
+                        else:
+                            for vector in T.serial(length // VL):
+                                values = T.simd.vld(work_ub[vector * VL])
                                 keep = T.simd.vcmp(values, threshold, full, "ge")
-                            masked_logits = T.simd.vsel(values, neg_inf_vec, keep)
-                            T.simd.vsts(work_ub[vector * VL], masked_logits, full)
+                                T.simd.vsts(work_ub[vector * VL], T.simd.vsel(values, neg_inf_vec, keep), full)
                 T.copy(work_ub[:length], output[row, chunk_base : chunk_base + length])
 
     return _top_k_top_p

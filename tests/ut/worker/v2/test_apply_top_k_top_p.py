@@ -113,7 +113,7 @@ def test_topk_topp_default_mask_value_masks_with_neg_inf(monkeypatch):
     "device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType._310P, None]
 )
 def test_top_k_top_p_capability_dispatch(device_type, monkeypatch):
-    """Import-time selection picks the NPU backend for every real profile.
+    """Only A5 tries TileLang before falling back to the native NPU backend.
 
     Loaded through an isolated module copy so the implementation already
     imported by other tests in this process is not changed.
@@ -132,24 +132,26 @@ def test_top_k_top_p_capability_dispatch(device_type, monkeypatch):
     profile = (
         get_hardware_profile(device_type) if device_type is not None else SimpleNamespace(supports=lambda _: False)
     )
-    with patch("vllm_ascend.device.hardware_profile.get_current_hardware_profile", return_value=profile):
+    with (
+        patch("vllm_ascend.device.hardware_profile.get_current_hardware_profile", return_value=profile),
+        patch("vllm_ascend.ops.tilelang.HAS_TILELANG", True),
+    ):
         spec.loader.exec_module(module)
 
-    # The public entry wraps the two backends to honor the upstream ``mask_value``
-    # contract, so it is never identical to either backend object. Verify the
-    # routing instead: swap both backends for recording doubles and observe
-    # which one a plain, default-mask_value call reaches, matching how
-    # production samplers invoke the entry positionally.
+    # Simulate an unsupported shape and verify that the native fallback still runs.
+    fake_tilelang = Mock(return_value=None)
+    monkeypatch.setattr(module, "_apply_top_k_top_p_tilelang", fake_tilelang)
     fake_npu = Mock()
     fake_pytorch = Mock()
     monkeypatch.setattr(module, "_apply_top_k_top_p_npu", fake_npu)
     monkeypatch.setattr(module, "_apply_top_k_top_p_pytorch", fake_pytorch)
-    # This test only asserts aclnn-vs-PyTorch routing, so pin the TileLang gate
-    # off instead of depending on whether TileLang is installed.
-    monkeypatch.setattr(module, "_USE_TILELANG_TOP_K_TOP_P", False)
 
     module.apply_top_k_top_p(torch.zeros(2, 8), torch.tensor([4, 4]), None)
 
+    if device_type == AscendDeviceType.A5:
+        fake_tilelang.assert_called_once()
+    else:
+        fake_tilelang.assert_not_called()
     if device_type is None:
         fake_pytorch.assert_called_once()
         fake_npu.assert_not_called()

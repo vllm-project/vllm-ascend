@@ -25,8 +25,8 @@
   operations, `T.dual_copy` or global workspace.
   1. Scan the row in pipelined chunks to find its maximum, a lower bound for
      negative logits, and the number of non-negative entries.
-     With at least four chunks and enough spare UB, the same pass keeps
-     the three largest values per vector lane in each chunk. The first
+     With top-k enabled, at least four chunks and enough spare UB, the
+     same pass can keep three values per lane per chunk. The first
      two vectors are contiguous per chunk. The third vectors follow them.
   2. For active top-k, search ordered FP32 logit keys by counting tokens at
      or above three trial thresholds per round. Negative logits use the
@@ -34,9 +34,9 @@
      Stop when a probe keeps exactly k tokens. Its threshold selects the
      same set as the k-th logit. If a tie spans the cut, no probe can keep
      exactly k, so the search continues and keeps every boundary tie.
-     Let `B` be the largest fourth value across chunks and lanes. If more
-     than k cached values exceed `B`, search the cache. Above `B` the
-     counts are exact. At or below `B` both counts exceed k, so each probe
+     Let `U` be the largest fourth value across chunks and lanes. If more
+     than k cached values exceed `U`, search the cache. Above `U` the
+     counts are exact. At or below `U` both counts exceed k, so each probe
      makes the same decision, including the early exit. Otherwise search
      the full row.
   3. For active top-p, sum eligible weights and collect the mass below
@@ -49,18 +49,20 @@
      raw logit thresholds per round, for at most 16 rounds.
      Recompute weights to measure `D(t)` and compare it with `B`.
      When the top-k cut is strictly above every third value, at most two
-     weights per lane can contribute to a probe. Read just the first two
-     cached vectors per chunk. Adding two weights gives the same FP32 sum
-     in either order. The lane reduction and compensated chunk order stay
-     unchanged. Other rows use the full scan.
+     weights per lane can contribute to the normalization or a probe.
+     Both stages read only the first two cached vectors per chunk. This
+     also handles k=1 when multiple tokens tie for the maximum. Adding
+     two weights gives the same FP32 sum in either order. The lane
+     reduction and compensated chunk order stay unchanged. Other rows
+     use the full scan.
      Using raw logits for comparisons preserves their order even if subtracting
      the row maximum rounds two distinct values to the same FP32 value.
   5. If the remaining budget at a lower bound cannot discard another eligible
      token, apply that bound directly. Otherwise compute the boundary quota
      and visit chunks from high token IDs to low. A chunk that needs only
      some of its ties uses a prefix scan to select the highest IDs.
-  6. Copy the original logits to the output and replace excluded values with
-     `-inf`.
+  6. Choose the tie mask or the threshold once per output chunk, outside
+     the vector loop. Copy retained logits verbatim and write `-inf` elsewhere.
 - **Supported products**: 950PR&950DT Products
 
 ## Parameters
@@ -127,7 +129,7 @@ pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_top_k_top_p.py
 The module is guarded by
 `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), ...)` and
 compares against the aclnn operator this kernel replaces,
-`torch_npu.npu_top_k_top_p`, for FP32, 64/320 vocabularies, k-only,
+`torch_npu.npu_top_k_top_p`, for FP32, vocabularies of 64, 320, 1024 and 32768 tokens, k-only,
 p-only and combined masks, extreme magnitudes, `-inf` rows and boundary ties.
 Top-k must retain exactly the same IDs as CANN. For top-p, rounding can
 move the cutoff. Each row may differ by at most three IDs or less than
