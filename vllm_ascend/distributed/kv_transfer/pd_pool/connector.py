@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     validate_shared_pool,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata
+from vllm_ascend.distributed.kv_transfer.pd_pool.parallel import PoolPDParallelConfig
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
@@ -67,6 +68,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 handoff_schema=groups["handoff_schema"],
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
+                parallel_config=PoolPDParallelConfig.from_parallel_config(vllm_config.parallel_config),
+                pcp_replica_compatible=groups.get("pcp_replica_compatible", False),
+                pcp_compatible=groups.get("pcp_compatible", False),
+                pcp_handoff_schema=groups.get("pcp_handoff_schema"),
             )
         else:
             pool = KVPoolWorker(vllm_config, False, kv_cache_config)
@@ -141,7 +146,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         return self._get_worker().pool.build_connector_worker_meta()
 
     def has_pending_push_work(self):
-        return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())
+        return bool(self.scheduler and (self.scheduler.releases or self.scheduler.pool.has_pending_push_work()))
 
     def register_kv_caches(self, caches):
         self._get_worker().pool.register_kv_caches(caches)
@@ -153,6 +158,8 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         self._get_worker().prepare(connector_metadata)
 
     def start_load_kv(self, forward_context, **kwargs):
+        # PCP may shard the decode batch or leave a worker without model work.
+        # Its receive obligations still come from the full connector metadata.
         self._get_worker().start_load(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name):

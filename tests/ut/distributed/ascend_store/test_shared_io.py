@@ -12,6 +12,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout impo
     PoolObject,
     PoolRange,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mapping import SequenceLayout, map_sequence_range
 
 
 class MemoryBackend:
@@ -273,6 +274,39 @@ def test_incomplete_or_failed_copy_never_published():
         io.copy(session)
     io.abort(session)
     assert not backend.readable and backend.leases == {"shared-key"}
+
+
+def test_logical_mapping_reads_partial_objects_into_destination_positions():
+    backend = MemoryBackend()
+    io = MemcacheStoreLayoutIO(backend)
+    # Two complete pool objects contain the producer's interleaved sequence
+    # shards. The consumer only needs tokens [1, 7), in its unsharded layout.
+    sources = [ctypes.create_string_buffer(value, 4) for value in (b"0246", b"1357")]
+    for rank, source in enumerate(sources):
+        whole = PoolObject(f"sequence-{rank}", 4, 0, (PoolRange("layer", ctypes.addressof(source), 0, 4),))
+        session = io.begin([whole], writing=True)
+        io.copy(session)
+        io.finish(session)
+    destination = ctypes.create_string_buffer(b"........", 8)
+    ranges = {rank: [] for rank in range(2)}
+    for copy in map_sequence_range(SequenceLayout(2), SequenceLayout(), 0, 1, 7):
+        ranges[copy.source_rank].append(
+            PoolRange(
+                "layer",
+                ctypes.addressof(destination) + copy.destination_start,
+                copy.source_start,
+                copy.token_count,
+            )
+        )
+    # size remains the FULL source object size; selected segments describe
+    # source offsets and destination addresses, with no staging allocation.
+    reads = [PoolObject(f"sequence-{rank}", 4, 0, tuple(parts)) for rank, parts in ranges.items()]
+    reader = io.begin(reads, writing=False)
+    io.copy(reader)
+    io.finish(reader)
+    assert destination.raw == b".123456."
+    assert not backend.leases
+    assert [backend.objects[f"sequence-{rank}"].raw for rank in range(2)] == [b"0246", b"1357"]
 
 
 def test_missing_read_fails_closed():

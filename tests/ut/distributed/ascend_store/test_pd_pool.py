@@ -203,11 +203,14 @@ def test_loaded_groups_distinguish_pd_from_prefix_after_allocation():
 
 @pytest.mark.parametrize("layerwise", [False, True])
 @pytest.mark.parametrize("length", [1, 3, 4])
-def test_pd_tail_and_full_block_copy_and_retention(monkeypatch, layerwise, length):
+@pytest.mark.parametrize("pcp_size", [1, 2, 3])
+def test_pd_tail_and_full_block_copy_and_retention(monkeypatch, layerwise, length, pcp_size):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
-    for rank in range(2):
+    for worker_rank in range(2 * pcp_size):
+        pcp_rank, rank = divmod(worker_rank, 2)
         common, caches = transfer(backend, 2, rank, layerwise, True)
+        common.worker.pcp_size, common.worker.pcp_rank = pcp_size, pcp_rank
         producer = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
         tail = PoolPDRequest("p", length, "prompt", [[1]], [b"h2", b"h4"])
         full = ReqMeta(
@@ -497,6 +500,7 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
         do_remote_decode=False,
         pool_pd_protocol=POOL_PD_PROTOCOL,
         pool_pd_store_tp=1,
+        pool_pd_parallel={"version": 1, "tp_size": 1, "pcp_size": 1, "dcp_size": 1, "interleave_size": 1},
         remote_num_prompt_tokens=3,
         pool_pd_handoff_id=scheduler.handoff_ids[req.request_id],
     )
@@ -602,7 +606,7 @@ def test_decode_writeback_inherits_only_validated_producer_prompt(external_token
     scheduler.build_connector_meta(output)
     assert pool.build_connector_meta.call_args.kwargs["writeback_starts"] == {"r": 31}
 
-    scheduler.update_connector_output(SimpleNamespace(failed_recving={"r"}))
+    scheduler.update_connector_output(SimpleNamespace(failed_recving={"r"}, finished_recving=None))
     scheduler.build_connector_meta(output)
     assert pool.build_connector_meta.call_args.kwargs["writeback_starts"] == {}
 
@@ -880,7 +884,7 @@ def test_pd_allocation_failure_propagates_and_cleans_up(monkeypatch, full):
     metadata = PoolPDMetadata(step(*saves), tails=[good, bad])
     if full:
         worker.prepare(metadata)
-        with pytest.raises(RuntimeError, match="MemCache handoff soft pin failed"):
+        with pytest.raises(RuntimeError, match="handoff contains unreadable objects"):
             worker.finish()
     else:
         with pytest.raises(MemCacheAllocationError):

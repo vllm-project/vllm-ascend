@@ -28,6 +28,11 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * platform/patch_mamba_config.py:
+#   Target: hybrid block-size alignment for Pool PD.
+#   Why: KDA head partitioning changes local state sizes across PCP layouts.
+#   How: derive a common legal block size while respecting explicit sizes.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each

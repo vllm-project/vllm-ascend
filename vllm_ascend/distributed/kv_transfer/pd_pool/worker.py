@@ -10,7 +10,7 @@ from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
-from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, pin
+from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, handoff_reference_count, pin
 
 
 class PoolPDWorker:
@@ -34,12 +34,31 @@ class PoolPDWorker:
 
     def _plans(self, request, *, tail_only, writing, keys_only=False):
         plans = []
+        parallel_worker = getattr(self.transfer, "worker", self.pool)
+        pcp_size = getattr(parallel_worker, "pcp_size", 1)
+        if not writing and keys_only and getattr(parallel_worker, "pcp_rank", 0) != 0:
+            return ()
 
         def add_keys(layout, keys):
             shards = getattr(layout, "store_tp", 1)
-            divisor = shards if writing else max(self.pool.tp_size, shards)
             store_tp = self.handoff_store_tp if request.store_tp is None else request.store_tp
-            plans.extend(list(keys) * (store_tp // divisor))
+            if writing and pcp_size > 1:
+                # Pin exactly the objects owned by this replica, including
+                # existing pool hits. Data-write deduplication is insufficient:
+                # each new handoff still needs its own references.
+                keys = tuple(key for key in keys if self.transfer.owns_write(layout, key))
+            shares = handoff_reference_count(
+                # State objects partition TP x PCP heads, rather than the
+                # physical TP used by attention. Each state object gets one
+                # share; D releases exactly the finer shards it consumes.
+                shards if getattr(layout, "pcp_head_sharded", False) else store_tp,
+                shards,
+                consumer_tp=None if writing else parallel_worker.tp_size,
+            )
+            plans.extend(list(keys) * shares)
+
+        def add_objects(layout, objects):
+            plans.extend(self.transfer.write_objects(layout, objects) if writing else objects)
 
         # Async receive reserves only the remotely computed prompt prefix.
         # The final prompt token is recomputed locally; if it is alone in a
@@ -49,7 +68,7 @@ class PoolPDWorker:
         if not writing and not keys_only and request.local_tokens >= receive_end:
             return ()
         for gid, layout in self.transfer.request_state_layouts():
-            if writing and layout.writer_rank != 0:
+            if writing and pcp_size == 1 and layout.writer_rank != 0:
                 continue
             blocks = request.block_ids[gid]
             if not keys_only and len(blocks) != 1:
@@ -57,9 +76,11 @@ class PoolPDWorker:
             if keys_only:
                 add_keys(layout, (layout.snapshot_key(None, request.prompt_digest, cache_end),))
             else:
-                plans.extend(layout.snapshot(blocks[0], request.prompt_digest, cache_end))
+                add_objects(layout, layout.snapshot(blocks[0], request.prompt_digest, cache_end))
         for gid, layout, draft in self.transfer.prefix_layouts(request.store_tp):
-            if writing and layout.replicated and layout.writer_rank != 0:
+            if not writing and getattr(layout, "pcp_head_sharded", False):
+                layout = self.transfer.state_layout_for_source(layout, request.producer_parallel)
+            if writing and pcp_size == 1 and layout.replicated and layout.writer_rank != 0:
                 continue
             complete, remainder = divmod(cache_end, layout.chunk_size)
             blocks = request.block_ids[gid]
@@ -71,9 +92,18 @@ class PoolPDWorker:
                 # non-aligned request tails. They are not ordinary checkpoints.
                 digest = f"pd_state_{cache_end}_{request.prompt_digest}"
                 if keys_only:
-                    add_keys(layout, layout.object_keys(digest))
+                    if not writing and pcp_size > 1 and getattr(layout, "pcp_head_sharded", False):
+                        # After ALL D workers finish, PCP0 releases the union
+                        # of the PCP head slices belonging to this TP rank.
+                        # This preserves the producer's existing one-pin per
+                        # head object budget without guessing D's topology.
+                        first = parallel_worker.tp_rank * layout.store_tp // parallel_worker.tp_size
+                        last = (parallel_worker.tp_rank + 1) * layout.store_tp // parallel_worker.tp_size
+                        add_keys(layout, tuple(layout.key(shard, digest) for shard in range(first, last)))
+                    else:
+                        add_keys(layout, layout.object_keys(digest))
                 else:
-                    plans.extend(layout.objects(0, blocks[index], digest))
+                    add_objects(layout, layout.objects(0, blocks[index], digest))
                 continue
             first = 0 if keys_only else request.local_tokens // layout.chunk_size
             unhashed = None
@@ -104,7 +134,7 @@ class PoolPDWorker:
                     if keys_only:
                         add_keys(layout, layout.object_keys(digest))
                     else:
-                        plans.extend(layout.objects(index * layout.chunk_size, block_id, digest))
+                        add_objects(layout, layout.objects(index * layout.chunk_size, block_id, digest))
             needs_tail = keys_only or writing or receive_end > complete * layout.chunk_size
             if remainder and needs_tail and (keys_only or request.local_tokens < request.prompt_tokens):
                 if not keys_only and (complete >= len(blocks) or blocks[complete] <= 0):
@@ -112,12 +142,18 @@ class PoolPDWorker:
                 if unhashed is not None and blocks[complete] not in unhashed:
                     raise ValueError("PD tail requires a private destination block")
                 if keys_only:
-                    add_keys(layout, layout.object_keys(layout.partial_digest(request.prompt_digest, remainder)))
+                    keys = (
+                        layout.partial_object_keys(request.prompt_digest, remainder)
+                        if hasattr(layout, "partial_object_keys")
+                        else layout.object_keys(layout.partial_digest(request.prompt_digest, remainder))
+                    )
+                    add_keys(layout, keys)
                 else:
-                    plans.extend(
+                    add_objects(
+                        layout,
                         layout.partial_objects(
                             complete * layout.chunk_size, blocks[complete], request.prompt_digest, remainder
-                        )
+                        ),
                     )
         return tuple(plans)
 
@@ -127,6 +163,12 @@ class PoolPDWorker:
         for request in self.handoff_requests:
             ttl_ms = int(request.handoff_ttl_s * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
+            # Full-prefix saves may have skipped an allocation failure. Check
+            # this replica's entire handoff, including earlier chunks and hits,
+            # before relying on soft pins (currently mocked by MemCache).
+            unique_keys = list(dict.fromkeys(keys))
+            if unique_keys and not all(self.transfer.io.batch_is_exist(unique_keys)):
+                raise RuntimeError(f"Pool PD handoff contains unreadable objects: req={request.request_id}")
             pin(self.transfer.io.backend, keys, ttl_ms)
             logger.info(
                 "Pool PD SOFT_PIN req=%s objects=%d ttl_s=%s", request.request_id, len(keys), request.handoff_ttl_s
@@ -157,7 +199,7 @@ class PoolPDWorker:
         self.transfer.start_load(metadata.pool)
         for request in metadata.releases:
             try:
-                self._release_handoff(request)
+                self._release_handoff(request, completed=True)
             except Exception:
                 logger.exception("Pool PD release failed for %s; leaving cleanup to TTL", request.request_id)
         for request in metadata.receives:
@@ -177,30 +219,14 @@ class PoolPDWorker:
         self._validate_handoff(request)
         plans = self._plans(request, tail_only=False, writing=False)
         if plans:
-            addresses, sizes = [], []
-            for plan in plans:
-                parts = sorted(plan.ranges, key=lambda part: part.offset)
-                offset = 0
-                for part in parts:
-                    if part.offset != offset or part.size <= 0:
-                        raise ValueError("PD key read requires a complete ordered object")
-                    offset += part.size
-                if offset != plan.size or not parts:
-                    raise ValueError("PD key read does not cover the complete object")
-                addresses.append([part.address for part in parts])
-                sizes.append([part.size for part in parts])
-            # The SDK owns read protection and completes the native copies before
-            # returning. Only then can this consumer drop its handoff references.
-            results = self.transfer.io.backend.get([plan.key for plan in plans], addresses, sizes)
-            if results is None or len(results) != len(plans) or any(results):
-                raise RuntimeError(f"MemCache PD key read failed: {results}")
+            self._read_objects(plans)
         self._release_handoff(request)
         logger.info(
             "Pool PD GET req=%s cache_tokens=%s objects=%d bytes=%d",
             request.request_id,
             request.cache_tokens,
             len(plans),
-            sum(plan.size for plan in plans),
+            sum(part.size for plan in plans for part in plan.ranges),
         )
 
     def _validate_handoff(self, request):
@@ -211,7 +237,55 @@ class PoolPDWorker:
             if request.handoff_schema != expected:
                 raise ValueError("Incompatible pool PD cache schema for producer Store TP")
 
-    def _release_handoff(self, request):
+    @staticmethod
+    def _ordered_ranges(plan):
+        """Whole GET needs contiguous coverage. Leased slices may leave gaps."""
+        parts = sorted(plan.ranges, key=lambda part: part.offset)
+        offset = 0
+        for part in parts:
+            if (
+                part.size <= 0
+                or part.offset < offset
+                or part.offset + part.size > plan.size
+                or (not plan.partial_read and part.offset != offset)
+            ):
+                raise ValueError("PD key read requires a complete ordered object")
+            offset = part.offset + part.size
+        if not parts or (not plan.partial_read and offset != plan.size):
+            raise ValueError("PD key read does not cover the complete object")
+        return parts
+
+    def _read_objects(self, plans):
+        addresses, sizes, whole, sliced = [], [], [], []
+        for plan in plans:
+            parts = self._ordered_ranges(plan)
+            if plan.partial_read:
+                sliced.append(plan)
+                continue
+            whole.append(plan)
+            addresses.append([part.address for part in parts])
+            sizes.append([part.size for part in parts])
+        # The SDK owns read protection and completes the native copies before
+        # returning. Only then can this consumer drop its handoff references.
+        if whole:
+            results = self.transfer.io.backend.get([plan.key for plan in whole], addresses, sizes)
+            if results is None or len(results) != len(whole) or any(results):
+                raise RuntimeError(f"MemCache PD key read failed: {results}")
+        if sliced:
+            session = self.transfer.io.begin(sliced, writing=False)
+            try:
+                self.transfer.io.copy(session)
+                self.transfer.io.finish(session)
+            finally:
+                self.transfer.io.abort(session)
+
+    def _release_handoff(self, request, *, completed=False):
+        parallel = getattr(self.transfer, "worker", self.pool)
+        if getattr(parallel, "pcp_size", 1) > 1 and not completed:
+            # The scheduler sends a release only after Core has aggregated
+            # finished_recving from the entire TP x PCP world, including
+            # failed/cancelled receives whose native accesses have drained.
+            return
         self._validate_handoff(request)
         if request.handoff_id:
             keys = self._plans(request, tail_only=False, writing=False, keys_only=True)

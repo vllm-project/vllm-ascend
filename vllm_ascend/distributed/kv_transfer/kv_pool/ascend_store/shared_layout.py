@@ -42,6 +42,7 @@ class PoolObject:
     segments: tuple[PoolRange, ...]
     range_index: PoolRangeIndex | None = field(default=None, compare=False, repr=False)
     bound_segments: tuple[PoolRange, ...] = field(default=(), compare=False, repr=False)
+    partial_read: bool = False
 
     @property
     def ranges(self) -> tuple[PoolRange, ...]:
@@ -427,6 +428,10 @@ class SharedPoolLayout:
     def register(self, caches: Mapping[str, Sequence[torch.Tensor]], num_blocks: int):
         if num_blocks <= 0 or self.num_blocks:
             raise ValueError("Register a positive block count exactly once")
+        # Preserve the actual registered views for request-specific state
+        # resharding on D. A second descriptor references the same storage;
+        # it does not allocate, pack or change the model's cache.
+        self.registered_caches = {name: tuple(values) for name, values in caches.items()}
         views = []
         layer_layouts = {}
         for name, spec in self.specs.items():
@@ -525,5 +530,141 @@ class SharedPoolLayout:
                             cursor += size
                             token += count
             key = self.key(shard, self.partial_digest(digest, valid_tokens))
-            result.append(PoolObject(key, cursor, block_id, tuple(ranges)))
+            # An incomplete compression group has no persistent row yet.
+            # Its content lives entirely in the separately transferred ring.
+            if cursor:
+                result.append(PoolObject(key, cursor, block_id, tuple(ranges)))
         return tuple(result)
+
+    def partial_object_keys(self, digest: str, valid_tokens: int) -> tuple[str, ...]:
+        if self.state or not 0 < valid_tokens < self.chunk_size:
+            raise ValueError("Partial keys require an incomplete attention chunk")
+        if not any(
+            valid_tokens // component.tokens_per_state
+            for parts in self.component_views.values()
+            for component, _ in parts
+        ):
+            return ()
+        return self.object_keys(self.partial_digest(digest, valid_tokens))
+
+    def global_state_schema(self):
+        """Logical GDN/KDA state, independent of TP/PCP and page padding."""
+        if not self.state or not getattr(self, "pcp_head_sharded", False):
+            raise ValueError("Global state schema requires a registered head-sharded state")
+        from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+        orientation = get_conv_state_layout()
+        channel_axis = 1 if orientation == "SD" else 0
+        owners = []
+        for name, spec in self.specs.items():
+            conv, recurrent = (list(shape) for shape in spec.shapes)
+            conv[channel_axis] *= self.local_tp
+            recurrent[0] *= self.local_tp
+            owners.append((name, tuple(conv), tuple(recurrent), tuple(map(str, spec.dtypes)), str(spec.mamba_type)))
+        return (
+            "shared_pcp_gdn_v1",
+            self.cache_prefix,
+            self.block_size,
+            self.hash_block_size,
+            orientation,
+            tuple(owners),
+        )
+
+
+class PCPStateReadLayout:
+    """Intersect source head objects with D's existing packed state pages.
+
+    A source object can be wider than D's local slice. Its size and key still
+    describe the COMPLETE published object; ranges select only the needed
+    bytes. Such plans must use the leased GVA reader, not the whole-key GET.
+    Only committed GDN/KDA head states use this adapter.
+    """
+
+    def __init__(self, destination, source_shards):
+        from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+        self.destination = destination
+        self.specs = destination.specs
+        self.local_tp = destination.local_tp
+        self.rank = destination.rank
+        self.store_tp = source_shards
+        self.chunk_size = destination.chunk_size
+        self.block_size = destination.block_size
+        self.hash_block_size = destination.hash_block_size
+        self.state = self.pcp_head_sharded = True
+        self.replicated = False
+        source_specs = {}
+        axis = 1 if get_conv_state_layout() == "SD" else 0
+        for owner, spec in self.specs.items():
+            local_heads = spec.shapes[1][0]
+            source_heads, remainder = divmod(local_heads * self.local_tp, source_shards)
+            if remainder or source_heads < 1:
+                raise ValueError("Producer TP x PCP must divide every global state head count")
+            conv, recurrent = (list(shape) for shape in spec.shapes)
+            channels, remainder = divmod(conv[axis] * source_heads, local_heads)
+            if remainder:
+                raise ValueError("PCP convolution channels must divide into complete heads")
+            conv[axis], recurrent[0] = channels, source_heads
+            source_specs[owner] = replace(spec, shapes=(tuple(conv), tuple(recurrent)), page_size_padded=None)
+        # Construct the exact source schema without allocating any source-sized
+        # tensor. Padding is local allocator geometry, excluded from the key.
+        self.source = SharedPoolLayout(
+            destination.metadata,
+            source_specs,
+            local_tp=source_shards,
+            store_tp=source_shards,
+            rank=0,
+            chunk_size=self.chunk_size,
+            hash_block_size=self.hash_block_size,
+            cache_prefix=destination.cache_prefix,
+        )
+        self.family = self.source.family
+
+    def key(self, shard, digest):
+        return self.source.key(shard, digest)
+
+    @property
+    def local_shards(self):
+        # Every layer must have the same normalized ownership interval, even
+        # when its number of heads differs.
+        first = self.rank * self.store_tp // self.local_tp
+        last = ((self.rank + 1) * self.store_tp + self.local_tp - 1) // self.local_tp
+        return tuple(range(first, last))
+
+    def object_keys(self, digest):
+        return tuple(self.key(shard, digest) for shard in self.local_shards)
+
+    def objects(self, start, block_id, digest):
+        if start != 0 or not 0 <= block_id < self.destination.num_blocks:
+            raise ValueError("PCP state read requires a valid checkpoint page")
+        objects = []
+        for shard in self.local_shards:
+            ranges, offset = [], 0
+            for index, (owner, spec) in enumerate(self.specs.items()):
+                local_heads = spec.shapes[1][0]
+                source_heads = local_heads * self.local_tp // self.store_tp
+                local_first = self.rank * local_heads
+                source_first = shard * source_heads
+                first = max(local_first, source_first)
+                last = min(local_first + local_heads, source_first + source_heads)
+                base = self.destination.registered_caches[owner][0][block_id].data_ptr()
+                local_segments = self.destination.layout._segments[index]
+                source_segments = self.source.layout._segments[index]
+                for local, remote in zip(local_segments, source_segments, strict=True):
+                    local_offset, local_size, _ = local
+                    _, source_size, _ = remote
+                    width, remainder = divmod(local_size, local_heads)
+                    if remainder or source_size != width * source_heads:
+                        raise ValueError("PCP state segment does not preserve complete head units")
+                    if first < last:
+                        ranges.append(
+                            PoolRange(
+                                owner,
+                                base + local_offset + (first - local_first) * width,
+                                offset + (first - source_first) * width,
+                                (last - first) * width,
+                            )
+                        )
+                    offset += source_size
+            objects.append(PoolObject(self.key(shard, digest), offset, block_id, tuple(ranges), partial_read=True))
+        return tuple(objects)
