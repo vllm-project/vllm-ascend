@@ -1,0 +1,249 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+from __future__ import annotations
+
+from typing import Any
+from unittest import mock
+
+import command_router as cr
+import pytest
+
+
+def _make_event(
+    body: str,
+    *,
+    is_pr: bool = True,
+    user_type: str = "User",
+    issue_number: int = 42,
+    comment_id: int = 1001,
+) -> dict[str, Any]:
+    issue: dict[str, Any] = {"number": issue_number}
+    if is_pr:
+        issue["pull_request"] = {
+            "url": f"https://api.github.com/repos/vllm-project/vllm-ascend/pulls/{issue_number}"
+        }
+    return {
+        "comment": {
+            "id": comment_id,
+            "body": body,
+            "user": {"login": "alice", "type": user_type},
+        },
+        "issue": issue,
+        "repository": {"full_name": "vllm-project/vllm-ascend"},
+    }
+
+
+def _make_pr(labels: list[str], number: int = 42) -> dict[str, Any]:
+    return {
+        "number": number,
+        "state": "open",
+        "merged": False,
+        "title": "[Feature] Demo PR",
+        "body": "PR description",
+        "user": {"login": "alice"},
+        "head": {"sha": "abc1234", "ref": "feat/demo"},
+        "base": {"ref": "main", "sha": "def5678"},
+        "labels": [{"name": name} for name in labels],
+    }
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_event", "expected_args", "expected_legacy"),
+    [
+        ("/ci run", "run-command", "", False),
+        ("  \n/ci rerun\n", "rerun-command", "", False),
+        ("/ci cancel", "cancel-command", "", False),
+        (
+            "/ci e2e tests/e2e/pull_request/foo.py",
+            "e2e-command",
+            "tests/e2e/pull_request/foo.py",
+            False,
+        ),
+        ("/ci nightly --module ops", "nightly-command", "--module ops", False),
+        ("/ci weekly --soc a3", "weekly-command", "--soc a3", False),
+        ("/ci presmoke --os ubuntu", "presmoke-command", "--os ubuntu", False),
+        ("/ci download", "download-command", "", False),
+        (
+            "/ci ignore-owner vllm_ascend/ops/",
+            "ignore-owner-command",
+            "vllm_ascend/ops/",
+            False,
+        ),
+        ("/ci ignore-owner clear", "ignore-owner-clear-command", "", False),
+        ("/image build a2", "image-build-command", "a2", False),
+        ("/image nightly", "image-nightly-command", "", False),
+        (
+            "/pr cherry-pick releases/v0.18.0",
+            "cherry-pick-command",
+            "releases/v0.18.0",
+            False,
+        ),
+        ("/pr revert", "revert-command", "", False),
+        ("/pr main2main --rebase", "main2main-command", "--rebase", False),
+        ("/issue wait-feedback", "wait-feedback-command", "", False),
+        # Temporary legacy flat aliases
+        ("/run", "run-command", "", True),
+        ("/rerun", "rerun-command", "", True),
+        (
+            "/e2e tests/e2e/pull_request/bar.py",
+            "e2e-command",
+            "tests/e2e/pull_request/bar.py",
+            True,
+        ),
+        ("/ignore-owner-clear", "ignore-owner-clear-command", "", True),
+        ("/cherry-pick releases/v0.18.0", "cherry-pick-command", "releases/v0.18.0", True),
+        ("/wait-feedback", "wait-feedback-command", "", True),
+    ],
+)
+def test_parse_valid_commands(
+    body: str,
+    expected_event: str,
+    expected_args: str,
+    expected_legacy: bool,
+) -> None:
+    parsed = cr.parse_command(body)
+    assert isinstance(parsed, cr.RouteMatch)
+    assert parsed.spec.event_type == expected_event
+    assert parsed.args == expected_args
+    assert parsed.legacy_alias is expected_legacy
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "looks good to me",
+        "/usr/bin/python3 foo.py",
+        "/ai-review focus on memory",
+        "",
+    ],
+)
+def test_parse_ignores_non_commands(body: str) -> None:
+    assert cr.parse_command(body) is None
+
+
+@pytest.mark.parametrize("body", ["/ci", "/ci unknown", "/image", "/image push", "/pr", "/issue foo"])
+def test_parse_domain_syntax_errors(body: str) -> None:
+    parsed = cr.parse_command(body)
+    assert isinstance(parsed, cr.RouteError)
+    assert "Supported commands:" in parsed.message
+
+
+@pytest.mark.parametrize(
+    ("body", "labels", "should_dispatch"),
+    [
+        ("/image build a2", [], False),
+        ("/image build a2", ["nightly-image-build"], False),
+        ("/image build a2", ["image-build"], True),
+        ("/image nightly", [], False),
+        ("/image nightly", ["image-build"], True),
+        ("/ci e2e tests/e2e/pull_request/a.py", [], False),
+        ("/ci e2e tests/e2e/pull_request/a.py", ["ready-precise"], True),
+        ("/ci e2e tests/e2e/pull_request/a.py", ["ready-a5"], True),
+        ("/ci e2e tests/e2e/pull_request/a.py", ["main2main"], True),
+        ("/e2e tests/e2e/pull_request/a.py", [], False),
+    ],
+)
+def test_handle_event_enforces_label_prerequisites(
+    body: str,
+    labels: list[str],
+    should_dispatch: bool,
+) -> None:
+    event = _make_event(body, is_pr=True)
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        calls.append((method, url, payload))
+        if method == "GET" and "/pulls/42" in url:
+            return _make_pr(labels)
+        return None
+
+    with mock.patch.object(cr, "github_request", side_effect=fake_request):
+        rc = cr.handle_event(event, "vllm-project/vllm-ascend", "tok", "rtok")
+
+    assert rc == 0
+    dispatches = [c for c in calls if c[1].endswith("/dispatches")]
+    if should_dispatch:
+        assert len(dispatches) == 1
+        client_payload = dispatches[0][2]["client_payload"]
+        assert client_payload["pull_request"]["head"]["sha"] == "abc1234"
+        assert client_payload["github"]["payload"]["comment"]["id"] == 1001
+    else:
+        assert len(dispatches) == 0
+        comments = [c for c in calls if c[1].endswith("/issues/42/comments")]
+        assert len(comments) == 1
+        assert "requires" in comments[0][2]["body"]
+
+
+def test_handle_event_rejects_wrong_issue_type() -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        calls.append((method, url, payload))
+        return None
+
+    with mock.patch.object(cr, "github_request", side_effect=fake_request):
+        cr.handle_event(_make_event("/ci run", is_pr=False), "o/r", "t", "rt")
+        cr.handle_event(_make_event("/issue wait-feedback", is_pr=True), "o/r", "t", "rt")
+
+    assert not any(c[1].endswith("/dispatches") for c in calls)
+    comments = [c[2]["body"] for c in calls if c[1].endswith("/comments")]
+    assert len(comments) == 2
+    assert "only be used on pull requests" in comments[0]
+    assert "only be used on issues" in comments[1]
+
+
+def test_handle_event_ignores_bot_comments() -> None:
+    with mock.patch.object(cr, "github_request") as mock_req:
+        rc = cr.handle_event(
+            _make_event("/ci run", user_type="Bot"), "o/r", "t", "rt"
+        )
+    assert rc == 0
+    mock_req.assert_not_called()
+
+
+def test_handle_event_posts_deprecation_notice_for_legacy_alias() -> None:
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def fake_request(
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        calls.append((method, url, payload))
+        if method == "GET":
+            return _make_pr(["ready-precise"])
+        return None
+
+    with mock.patch.object(cr, "github_request", side_effect=fake_request):
+        cr.handle_event(_make_event("/rerun", is_pr=True), "o/r", "t", "rt")
+
+    dispatches = [c for c in calls if c[1].endswith("/dispatches")]
+    assert len(dispatches) == 1
+    assert dispatches[0][2]["event_type"] == "rerun-command"
+    comments = [c[2]["body"] for c in calls if c[1].endswith("/comments")]
+    assert any("deprecated" in body and "/ci rerun" in body for body in comments)
