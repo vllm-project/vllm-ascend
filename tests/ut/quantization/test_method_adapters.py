@@ -1,6 +1,8 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
+import vllm.model_executor.utils as vllm_model_executor_utils
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.parameter import BlockQuantScaleParameter
@@ -59,6 +61,77 @@ def test_mx_scale_weight_loader_accepts_pre_sharded_scale():
 
     weight_loader.assert_not_called()
     torch.testing.assert_close(param, loaded_weight)
+
+
+def _copy_weight_preserves_e8m0_bytes() -> bool:
+    if not hasattr(torch, "float8_e8m0fnu"):
+        return False
+    dst = torch.zeros(1, dtype=torch.uint8)
+    src = torch.tensor([128], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    try:
+        vllm_model_executor_utils.copy_weight_(dst, src)
+    except (RuntimeError, NotImplementedError):
+        return False
+    return int(dst.item()) == 128
+
+
+def test_mx_scale_weight_loader_delegates_to_copy_weight():
+    weight_loader = MagicMock()
+    loader = _make_mx_scale_weight_loader(
+        weight_loader,
+        tp_rank=3,
+        input_size_per_partition=528,
+        group_size=32,
+    )
+
+    # Exact-shape / TP=1 / pre-sharded path.
+    param_exact = torch.nn.Parameter(torch.empty(2, 17, dtype=torch.uint8), requires_grad=False)
+    param_exact.input_dim = 1
+    loaded_exact = torch.arange(2 * 17, dtype=torch.uint8).reshape(2, 17)
+    with patch(f"{MODULE}.copy_weight_", wraps=vllm_model_executor_utils.copy_weight_) as mock_copy:
+        loader(param_exact, loaded_exact)
+    mock_copy.assert_called_once()
+    assert mock_copy.call_args.args[0].data_ptr() == param_exact.data.data_ptr()
+    assert torch.equal(param_exact, loaded_exact)
+
+    # Unaligned TP boundary path.
+    param_unaligned = torch.nn.Parameter(torch.empty(2, 17, dtype=torch.uint8), requires_grad=False)
+    param_unaligned.input_dim = 1
+    loaded_full = torch.arange(2 * 66, dtype=torch.uint8).reshape(2, 66)
+    with patch(f"{MODULE}.copy_weight_", wraps=vllm_model_executor_utils.copy_weight_) as mock_copy:
+        loader(param_unaligned, loaded_full)
+    mock_copy.assert_called_once()
+    assert mock_copy.call_args.args[0].data_ptr() == param_unaligned.data.data_ptr()
+    assert torch.equal(param_unaligned, loaded_full[:, 49:66])
+    weight_loader.assert_not_called()
+
+
+def test_mx_scale_weight_loader_preserves_e8m0_bytes():
+    if not _copy_weight_preserves_e8m0_bytes():
+        pytest.skip("Requires vLLM copy_weight_ with byte-container support (vllm#65256)")
+
+    weight_loader = MagicMock()
+    loader = _make_mx_scale_weight_loader(
+        weight_loader,
+        tp_rank=3,
+        input_size_per_partition=528,
+        group_size=32,
+    )
+
+    # Exact-shape / TP=1 / pre-sharded path covering all 256 E8M0 encodings.
+    raw_exact = torch.arange(256, dtype=torch.uint8).reshape(2, 128)
+    param_exact = torch.nn.Parameter(torch.empty_like(raw_exact), requires_grad=False)
+    param_exact.input_dim = 1
+    loader(param_exact, raw_exact.view(torch.float8_e8m0fnu))
+    assert torch.equal(param_exact, raw_exact)
+
+    # Unaligned TP boundary path (non-contiguous narrow) covering all 256 encodings.
+    raw_full = torch.arange(16 * 66, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(16, 66)
+    param_unaligned = torch.nn.Parameter(torch.empty(16, 17, dtype=torch.uint8), requires_grad=False)
+    param_unaligned.input_dim = 1
+    loader(param_unaligned, raw_full.view(torch.float8_e8m0fnu))
+    assert torch.equal(param_unaligned, raw_full[:, 49:66])
+    weight_loader.assert_not_called()
 
 
 class TestAscendLinearMethod(TestBase):

@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import vllm.model_executor.utils as vllm_model_executor_utils
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -2134,6 +2135,84 @@ def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(mon
         source_rank = rank if shard == "q" else rank // args["num_heads"]
         assert torch.equal(weight.narrow(0, source_rank * len(piece), len(piece)), piece)
         offset += len(piece)
+    assert torch.equal(param, expected)
+
+
+def _copy_weight_preserves_e8m0_bytes() -> bool:
+    if not hasattr(torch, "float8_e8m0fnu"):
+        return False
+    dst = torch.zeros(1, dtype=torch.uint8)
+    src = torch.tensor([128], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    try:
+        vllm_model_executor_utils.copy_weight_(dst, src)
+    except (RuntimeError, NotImplementedError):
+        return False
+    return int(dst.item()) == 128
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_minimax_m3_weight_loaders_delegate_to_copy_weight(monkeypatch, packed: bool) -> None:
+    tp, rank = 2, 1
+    monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
+    monkeypatch.setattr(
+        msa_m3_module.AscendColumnParallelLinear, "__init__", lambda self, **kw: torch.nn.Module.__init__(self)
+    )
+    if packed:
+        layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
+        shard_ids = layer.shard_ids
+        parts = [torch.arange(n * 4, dtype=torch.uint8).reshape(n, 4) for n in (32, 16, 16, 16, 4)]
+        local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
+    else:
+        layer = AscendMiniMaxM3IndexerLinear(8, 4, 4, replicate_index_query=True)
+        shard_ids = ("index_q", "index_k")
+        parts = [torch.arange(n * 4, dtype=torch.uint8).reshape(n, 4) for n in (16, 4)]
+        local = parts
+    layer.tp_size, layer.tp_rank = tp, rank
+    expected = torch.cat(local)
+    param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)
+    param.output_dim = 0
+
+    with patch.object(msa_m3_module, "copy_weight_", wraps=vllm_model_executor_utils.copy_weight_) as mock_copy:
+        for shard, weight in zip(shard_ids, parts):
+            layer.weight_loader(param, weight, shard)
+
+    assert mock_copy.call_count == len(shard_ids)
+    assert torch.equal(param, expected)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_minimax_m3_weight_loaders_preserve_e8m0_bytes(monkeypatch, packed: bool) -> None:
+    if not _copy_weight_preserves_e8m0_bytes():
+        pytest.skip("Requires vLLM copy_weight_ with byte-container support (vllm#65256)")
+
+    tp, rank = 2, 1
+    monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
+    monkeypatch.setattr(
+        msa_m3_module.AscendColumnParallelLinear, "__init__", lambda self, **kw: torch.nn.Module.__init__(self)
+    )
+    if packed:
+        layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
+        shard_ids = layer.shard_ids
+        parts = [
+            torch.arange(n * 16, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(n, 16)
+            for n in (32, 16, 16, 16, 4)
+        ]
+        local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
+    else:
+        layer = AscendMiniMaxM3IndexerLinear(8, 4, 4, replicate_index_query=True)
+        shard_ids = ("index_q", "index_k")
+        parts = [torch.arange(n * 16, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(n, 16) for n in (16, 4)]
+        local = parts
+    layer.tp_size, layer.tp_rank = tp, rank
+    expected = torch.cat(local)
+    param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)
+    param.output_dim = 0
+
+    for shard, weight in zip(shard_ids, parts):
+        layer.weight_loader(param, weight.view(torch.float8_e8m0fnu), shard)
+
     assert torch.equal(param, expected)
 
 

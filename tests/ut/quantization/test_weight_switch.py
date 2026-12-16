@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import vllm.model_executor.utils as vllm_model_executor_utils
 
 from vllm_ascend.weight_switch import (
     OProjectionMode,
@@ -135,6 +136,85 @@ def test_prepare_layer_for_parallel_weight_load_uses_one_composed_checkpoint_sli
 
     state = method.enable_weight_switch(layer, config)
     assert state.gather_parts["weight"].full_tensor.shape == (3, 4)
+
+
+def _copy_weight_preserves_bytes(src_dtype: torch.dtype) -> bool:
+    dst = torch.zeros(1, dtype=torch.uint8)
+    src = torch.tensor([128], dtype=torch.uint8).view(src_dtype)
+    try:
+        vllm_model_executor_utils.copy_weight_(dst, src)
+    except (RuntimeError, NotImplementedError):
+        return False
+    return int(dst.item()) == 128
+
+
+def test_prepare_layer_for_parallel_weight_load_delegates_to_copy_weight() -> None:
+    class _LoadLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_size = 8
+            self.input_size_per_partition = 4
+            self.output_size = 3
+            self.output_size_per_partition = 3
+            self.weight_scale = torch.nn.Parameter(torch.empty(3, 4, dtype=torch.uint8), requires_grad=False)
+            self.weight_scale.input_dim = 1
+            self.weight_scale.weight_loader = MagicMock(
+                side_effect=AssertionError("direct loading must not call the original TP loader")
+            )
+
+    class _LoadMethod(WeightSwitchMixin):
+        supports_weight_switch = True
+        weight_switch_gather_specs = (WeightSwitchGatherSpec("weight_scale", gather_dim=1),)
+
+    layer = _LoadLayer()
+    method = _LoadMethod()
+    config = WeightSwitchConfig(group=object(), world_size=2, rank=1)
+    method.prepare_layer_for_parallel_weight_load(layer, config, WeightLoadPartition(world_size=4, rank=1))
+
+    full_scales = torch.arange(24, dtype=torch.uint8).reshape(3, 8)
+    with patch(
+        "vllm_ascend.weight_switch.linear.copy_weight_",
+        wraps=vllm_model_executor_utils.copy_weight_,
+    ) as mock_copy:
+        layer.weight_scale.weight_loader(layer.weight_scale, full_scales)
+
+    mock_copy.assert_called_once()
+    assert mock_copy.call_args.args[0].data_ptr() == layer.weight_scale.data.data_ptr()
+    assert torch.equal(layer.weight_scale, full_scales[:, 2:4])
+
+
+@pytest.mark.parametrize("dtype_name", ["float8_e8m0fnu", "float4_e2m1fn_x2"])
+def test_prepare_layer_for_parallel_weight_load_preserves_byte_container_bytes(dtype_name: str) -> None:
+    src_dtype = getattr(torch, dtype_name, None)
+    if src_dtype is None or not _copy_weight_preserves_bytes(src_dtype):
+        pytest.skip(f"Requires vLLM copy_weight_ with {dtype_name} byte-container support (vllm#65256)")
+
+    class _LoadLayer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_size = 512
+            self.input_size_per_partition = 256
+            self.output_size = 4
+            self.output_size_per_partition = 4
+            self.weight_scale = torch.nn.Parameter(torch.empty(4, 128, dtype=torch.uint8), requires_grad=False)
+            self.weight_scale.input_dim = 1
+            self.weight_scale.weight_loader = MagicMock(
+                side_effect=AssertionError("direct loading must not call the original TP loader")
+            )
+
+    class _LoadMethod(WeightSwitchMixin):
+        supports_weight_switch = True
+        weight_switch_gather_specs = (WeightSwitchGatherSpec("weight_scale", gather_dim=1),)
+
+    layer = _LoadLayer()
+    method = _LoadMethod()
+    config = WeightSwitchConfig(group=object(), world_size=2, rank=1)
+    method.prepare_layer_for_parallel_weight_load(layer, config, WeightLoadPartition(world_size=4, rank=1))
+
+    # Shard rank 1 covers columns 64..128 across 4 rows = 256 elements covering all byte values.
+    raw_full = torch.arange(4 * 256, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(4, 256)
+    layer.weight_scale.weight_loader(layer.weight_scale, raw_full.view(src_dtype))
+    assert torch.equal(layer.weight_scale, raw_full[:, 64:128])
 
 
 def test_parallel_projection_prepares_pcp_load_shard_before_runtime_switching() -> None:

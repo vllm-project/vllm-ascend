@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import vllm.model_executor.utils as vllm_model_executor_utils
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import vllm_ascend.attention.attention_c8_mxfp as mxfp_kv_cache
@@ -398,3 +399,93 @@ class TestQuantWeightLoader(TestBase):
         ):
             _quant_weight_loader(param, loaded)
         self.assertTrue(torch.equal(param, torch.full((8,), 130, dtype=torch.uint8)))
+
+    @staticmethod
+    def _copy_weight_preserves_e8m0_bytes() -> bool:
+        if not hasattr(torch, "float8_e8m0fnu"):
+            return False
+        dst = torch.zeros(1, dtype=torch.uint8)
+        src = torch.tensor([128], dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        try:
+            vllm_model_executor_utils.copy_weight_(dst, src)
+        except (RuntimeError, NotImplementedError):
+            return False
+        return int(dst.item()) == 128
+
+    def test_quant_weight_loader_delegates_to_copy_weight(self):
+        # Single-element path (0-D scalar loaded into 1-element parameter).
+        param_single = torch.full((1,), 127, dtype=torch.uint8)
+        loaded_single = torch.tensor(131, dtype=torch.uint8)
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.copy_weight_",
+            wraps=vllm_model_executor_utils.copy_weight_,
+        ) as mock_copy:
+            _quant_weight_loader(param_single, loaded_single)
+        mock_copy.assert_called_once()
+        self.assertEqual(mock_copy.call_args.args[0].data_ptr(), param_single.data.data_ptr())
+        self.assertEqual(int(param_single.item()), 131)
+
+        # Multi-element path.
+        param_vec = torch.full((8,), 127, dtype=torch.uint8)
+        loaded_vec = torch.arange(8, dtype=torch.uint8).reshape(8, 1)
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.copy_weight_",
+                wraps=vllm_model_executor_utils.copy_weight_,
+            ) as mock_copy,
+            patch(
+                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_rank",
+                return_value=0,
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_world_size",
+                return_value=1,
+            ),
+        ):
+            _quant_weight_loader(param_vec, loaded_vec)
+        mock_copy.assert_called_once()
+        self.assertEqual(mock_copy.call_args.args[0].data_ptr(), param_vec.data.data_ptr())
+        self.assertTrue(torch.equal(param_vec, torch.arange(8, dtype=torch.uint8)))
+
+    def test_quant_weight_loader_preserves_e8m0_bytes(self):
+        if not self._copy_weight_preserves_e8m0_bytes():
+            self.skipTest("Requires vLLM copy_weight_ with byte-container support (vllm#65256)")
+
+        # Multi-element column vector covering all 256 E8M0 encodings.
+        raw = torch.arange(256, dtype=torch.uint8)
+        param = torch.full((256,), 127, dtype=torch.uint8)
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_rank",
+                return_value=0,
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_tensor_model_parallel_world_size",
+                return_value=1,
+            ),
+        ):
+            _quant_weight_loader(param, raw.reshape(256, 1).view(torch.float8_e8m0fnu))
+        self.assertTrue(torch.equal(param, raw))
+
+        # Single-element scalar E8M0 (128 represents 2.0, must keep byte 128 rather than casting to 2).
+        param_single = torch.full((1,), 127, dtype=torch.uint8)
+        scalar_e8m0 = torch.tensor(128, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        _quant_weight_loader(param_single, scalar_e8m0)
+        self.assertEqual(int(param_single.item()), 128)
+
+        # End-to-end check with process_weights_after_loading: E8M0 128 -> reciprocal 0.5.
+        method = AscendC8MXFPKVCacheAttentionMethod.__new__(AscendC8MXFPKVCacheAttentionMethod)
+        layer = torch.nn.Module()
+        layer.num_kv_heads = 2
+        layer.head_size_v = 4
+        method.create_weights(layer)
+        e8m0_scale = torch.full((8,), 128, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+        layer.v_cache_scale.weight_loader(layer.v_cache_scale, e8m0_scale)
+        self.assertTrue(torch.equal(layer.v_cache_scale, torch.full((8,), 128, dtype=torch.uint8)))
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+        with patch(
+            "vllm_ascend.quantization.methods.kv_cache.mxfp_c8.get_current_vllm_config",
+            return_value=vllm_config,
+        ):
+            method.process_weights_after_loading(layer)
+        self.assertTrue(torch.equal(layer.v_cache_scale_float_reciprocal, torch.full((8,), 0.5, dtype=torch.bfloat16)))
