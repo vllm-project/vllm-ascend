@@ -134,7 +134,7 @@ from .cache_config import (
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
-from .decoder_replay_layers import dsv41_decoder_replay_forward, make_decoder_replay
+from .decoder_replay_layers import make_decoder_replay
 from .engram import (
     create_engram_hash_state,
     engram_cpu_offload,
@@ -1728,15 +1728,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
             self.decoder_replay_start = self.end_layer
             self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
-            self.decoder_replay_layer_name: str | None = None
-            if self.decoder_replay_layers is not None:
-                self.decoder_replay_layer_name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
-                static_forward_context = vllm_config.compilation_config.static_forward_context
-                if self.decoder_replay_layer_name in static_forward_context:
-                    raise ValueError(f"Duplicate decoder replay layer name: {self.decoder_replay_layer_name}")
-                # Custom ops resolve the mutable per-forward replay state through
-                # ForwardContext, following the same pattern as Ascend DSA ops.
-                static_forward_context[self.decoder_replay_layer_name] = self.decoder_replay_layers
 
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
@@ -2512,20 +2503,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
-                assert self.decoder_replay_layer_name is not None
                 num_late_aux = sum(
                     self.decoder_replay_start <= layer_idx < self.end_layer
                     for layer_idx in self.aux_hidden_state_layers
                 )
-                replay_outputs = dsv41_decoder_replay_forward(
-                    hidden_states,
-                    pre_mix,
-                    positions,
-                    input_ids,
-                    num_late_aux,
-                    self.decoder_replay_layer_name,
-                    image_token_mask,
-                )
+                states = (hidden_states, pre_mix, positions, input_ids)
+                if self.decoder_replay_layers.skip_decoder:
+                    replay_outputs = self.decoder_replay_layers(*states, num_late_aux=num_late_aux)
+                elif image_token_mask is None:
+                    replay_outputs = self.decoder_replay_layers(*states)
+                else:
+                    # Compact the image mask with the same rows as the routing IDs.
+                    replay_outputs = self.decoder_replay_layers(*states, image_token_mask)
+                if len(replay_outputs) - 2 != num_late_aux:
+                    raise RuntimeError(
+                        f"Decoder replay returned {len(replay_outputs) - 2} auxiliary outputs, expected {num_late_aux}"
+                    )
                 hidden_states, pre_mix, *late_aux = replay_outputs
                 aux_hidden_states.extend(late_aux)
                 last_layer = self.layers[self.end_layer - 1]
