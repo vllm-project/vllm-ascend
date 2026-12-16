@@ -537,14 +537,15 @@ class TestKVPoolScheduler(unittest.TestCase):
         assert backend is not None
         for concurrency in (1, 2, 18):
             with self.subTest(concurrency=concurrency):
-                clients = [MagicMock() for _ in range(concurrency)]
+                worker_clients = [MagicMock() for _ in range(concurrency)] if concurrency > 1 else []
+                clients = [MagicMock(), *worker_clients]
                 config = self._make_config(
                     "kv_both", {"backend": "memcache", "memcache_lookup_concurrency": concurrency}
                 )
                 with patch.object(backend, "create_scheduler_client", side_effect=clients) as create:
                     scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
                     self.addCleanup(scheduler.shutdown_async_lookup)
-                    self.assertEqual(create.call_count, concurrency)
+                    self.assertEqual(create.call_count, len(clients))
                     self.assertIs(scheduler.store_scheduler, clients[0])
                     if concurrency > 1:
                         barrier = Barrier(concurrency)
@@ -554,12 +555,13 @@ class TestKVPoolScheduler(unittest.TestCase):
                             return scheduler.store_scheduler
 
                         for _ in range(2):
-                            jobs = [scheduler._lookup_executor.submit(current_client) for _ in clients]
-                            self.assertCountEqual([job.result(timeout=10) for job in jobs], clients)
-                    self.assertEqual(create.call_count, concurrency)
+                            jobs = [scheduler._lookup_executor.submit(current_client) for _ in worker_clients]
+                            self.assertCountEqual([job.result(timeout=10) for job in jobs], worker_clients)
+                            self.assertIs(scheduler.store_scheduler, clients[0])
+                    self.assertEqual(create.call_count, len(clients))
                     scheduler.shutdown_async_lookup()
                     clients[0].close.assert_not_called()
-                    for client in clients[1:]:
+                    for client in worker_clients:
                         client.close.assert_called_once_with()
 
     def test_disabled_memcache_lookup_skips_extra_clients(self):
@@ -595,7 +597,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 config = self._make_config("kv_both", {"backend": "memcache", "memcache_lookup_concurrency": requested})
                 scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
                 self.addCleanup(scheduler.shutdown_async_lookup)
-                self.assertEqual(create.call_count, 32)
+                self.assertEqual(create.call_count, 33)
                 self.assertEqual(scheduler._lookup_executor._max_workers, 32)
                 scheduler._lookup_running.update(Future() for _ in range(32))
                 request = SimpleNamespace(request_id="waiting", block_hashes=[b"h"])
