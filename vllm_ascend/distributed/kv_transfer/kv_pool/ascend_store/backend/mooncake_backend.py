@@ -849,6 +849,18 @@ class MooncakeBackend(Backend):
             raise RuntimeError("Mooncake client does not support batch_get_session_end")
         return int(method(keys))
 
+    def _staging_for_transfer(
+        self, operation: str, memory_location: MemoryLocation | None
+    ) -> MooncakeHostStaging | None:
+        """Ordinary pools may omit the location. Mixed pools must specify Host or Device."""
+        staging = self._host_staging
+        if staging is None:
+            if memory_location is MemoryLocation.HOST:
+                raise RuntimeError("Mooncake Host buffers have not been registered")
+        elif memory_location not in (MemoryLocation.HOST, MemoryLocation.DEVICE):
+            raise ValueError(f"Unsupported Mooncake {operation} memory location: {memory_location!r}")
+        return staging
+
     def put(
         self,
         keys: list[str],
@@ -860,20 +872,16 @@ class MooncakeBackend(Backend):
     ) -> list[bool] | bool:
         # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; mooncake placement is governed by its own replicate config.
-        staging = self._host_staging
-        if memory_location is MemoryLocation.HOST:
-            if staging is None:
-                raise RuntimeError("Mooncake Host buffers have not been registered")
+        staging = self._staging_for_transfer("PUT", memory_location)
+        if staging is None:
+            self.ensure_initialized()
+            assert self.store is not None
+        elif memory_location is MemoryLocation.HOST:
             with staging.send_lock:
                 if not staging.ready:
                     return False
                 return staging.put(keys, addrs, sizes, self._build_replicate_config())
-        if staging is not None and memory_location is not MemoryLocation.DEVICE:
-            raise ValueError(f"Unsupported Mooncake PUT memory location: {memory_location!r}")
 
-        if staging is None:
-            self.ensure_initialized()
-            assert self.store is not None
         try:
             with staging.send_lock if staging is not None else nullcontext():
                 if staging is not None and not staging.ready:
@@ -916,28 +924,24 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
-        staging = self._host_staging
-        if memory_location is MemoryLocation.HOST:
-            if staging is None:
-                raise RuntimeError("Mooncake Host buffers have not been registered")
+        staging = self._staging_for_transfer("GET", memory_location)
+        if staging is None:
+            if self._lazy_init and not self._store_initialized:
+                logger.error(
+                    "Failed to get %d keys out of %d. Store is not initialized; "
+                    "call put() first to trigger initialization.",
+                    len(keys),
+                    len(keys),
+                )
+                logger.debug("Failed to get key details. keys=%s", keys)
+                return None
+            assert self.store is not None
+        elif memory_location is MemoryLocation.HOST:
             with staging.recv_lock:
                 if not staging.ready:
                     return None
                 return staging.get(keys, addrs, sizes)
-        if staging is not None and memory_location is not MemoryLocation.DEVICE:
-            raise ValueError(f"Unsupported Mooncake GET memory location: {memory_location!r}")
 
-        if staging is None and self._lazy_init and not self._store_initialized:
-            logger.error(
-                "Failed to get %d keys out of %d. Store is not initialized; "
-                "call put() first to trigger initialization.",
-                len(keys),
-                len(keys),
-            )
-            logger.debug("Failed to get key details. keys=%s", keys)
-            return
-        if staging is None:
-            assert self.store is not None
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
             len(keys),

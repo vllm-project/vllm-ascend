@@ -34,6 +34,22 @@ def test_ordinary_backend_does_not_swallow_missing_store(operation):
         getattr(backend, operation)(["key"], [[100]], [[8]])
 
 
+def test_device_only_registration_bypasses_host_staging(monkeypatch):
+    sdk = Mock()
+    sdk.register_buffer.return_value = 0
+    backend = make_backend(sdk)
+    backend._use_store_independent_te = True
+    staging = Mock()
+    monkeypatch.setattr(mooncake_backend, "MooncakeHostStaging", staging)
+
+    backend.register_buffer([BufferDescriptor(address=100, size_bytes=32)])
+
+    staging.assert_not_called()
+    assert backend._host_staging is None
+    sdk.register_buffer.assert_called_once_with(100, 32)
+    assert backend._device_regions == {100: 32}
+
+
 def test_backend_recovery_releases_non_staged_store():
     sdk = Mock()
     sdk.close.return_value = 0
@@ -235,6 +251,25 @@ def test_host_batch_length_mismatch_precedes_copy_and_submit(registered, monkeyp
             bulk.put(**args, config=None)
         else:
             bulk.get(**args)
+    copy_key.assert_not_called()
+    sdk.batch_put_from_multi_buffers.assert_not_called()
+    sdk.batch_get_into_multi_buffers.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["put", "get"])
+@pytest.mark.parametrize(("offsets", "sizes"), [([], []), ([0], [4, 4]), ([0, 4], [4])])
+def test_invalid_key_parts_fail_before_first_batch(registered, monkeypatch, operation, offsets, sizes):
+    bulk, sdk, host, _ = registered
+    ptr = ctypes.addressof(host)
+    # Even when the first key fills the buffer, validate the next key before any transfer.
+    args = (["first", "invalid"], [[ptr], [ptr + 16 + offset for offset in offsets]], [[16], sizes])
+    copy_key = Mock()
+    monkeypatch.setattr(bulk, "_copy_key", copy_key)
+    with pytest.raises(ValueError):
+        if operation == "put":
+            bulk.put(*args, config=None)
+        else:
+            bulk.get(*args)
     copy_key.assert_not_called()
     sdk.batch_put_from_multi_buffers.assert_not_called()
     sdk.batch_get_into_multi_buffers.assert_not_called()

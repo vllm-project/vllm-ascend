@@ -67,6 +67,7 @@ class MooncakeHostStaging:
             raise
 
     def register(self, buffers: list[BufferDescriptor]) -> None:
+        """Register a layout that MooncakeBackend has identified as containing Host buffers."""
         if len({buffer.address for buffer in buffers}) != len(buffers):
             raise ValueError("Mooncake bulk buffer addresses must be distinct")
         self._host_spans = sorted(
@@ -74,8 +75,6 @@ class MooncakeHostStaging:
             for buffer in buffers
             if buffer.memory_location is MemoryLocation.HOST
         )
-        if not self._host_spans:
-            raise ValueError("Mooncake bulk transfer requires explicit Host Source buffer ranges")
         # HIXL cannot register HiSparse's already mapped/pinned pages (Resource_Busy).
         # Use ordinary DDR for Store and keep the Indexer slab on the direct device path.
         for staging in (self._send, self._recv):
@@ -157,8 +156,8 @@ class MooncakeHostStaging:
             yield slice(begin, len(sizes)), staged
 
     def _validate_host_key(self, addrs: list[int], sizes: list[int]) -> int:
-        if not addrs or len(addrs) != len(sizes):
-            raise ValueError("invalid Mooncake Host Source key geometry")
+        if not addrs:
+            raise ValueError("Mooncake Host key has no buffers")
         key_bytes = 0
         for addr, size in zip(addrs, sizes, strict=True):
             index = bisect_right(self._host_spans, addr, key=_SPAN_START) - 1
@@ -179,14 +178,17 @@ class MooncakeHostStaging:
         try:
             raw_results = submit(keys, *args)
             codes = require_aligned_batch_results(operation, keys, raw_results)
-            if _UNCONFIRMED_TRANSFER_CODES.intersection(codes):
-                raise RuntimeError(f"{operation} completion unconfirmed")
-            return codes
         except Exception:
-            # A timed-out DMA may still access these buffers (Mooncake#4491).
-            # Returning to the transfer thread would allow their immediate reuse.
             logger.exception("Cannot confirm %s completion, terminating worker", operation)
-            os._exit(1)
+        else:
+            unconfirmed = _UNCONFIRMED_TRANSFER_CODES.intersection(codes)
+            if not unconfirmed:
+                return codes
+            logger.error("Cannot confirm %s completion, error codes %s, terminating worker", operation, unconfirmed)
+
+        # A timed-out DMA may still access these buffers (Mooncake#4491).
+        # Returning to the transfer thread would allow their immediate reuse.
+        os._exit(1)
 
     def shutdown(self) -> None:
         # The pool normally joins both threads first. Also exclude concurrent
