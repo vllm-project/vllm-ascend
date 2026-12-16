@@ -2152,6 +2152,20 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
             raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
 
 
+def validate_full_graph_ep_lora(vllm_config: VllmConfig) -> None:
+    """Check the AllGather layout once when a MoE graph manager has FULL candidates."""
+    # Defer the distributed import until the worker has initialized its EP group.
+    from vllm.distributed import get_ep_group
+
+    parallel = vllm_config.parallel_config
+    if vllm_config.lora_config is None or not parallel.enable_expert_parallel or get_ep_group().world_size == 1:
+        return
+    if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
+        raise ValueError("Full-graph EP LoRA requires MoE sequence parallelism off and PCP size 1.")
+    if parallel.expert_placement_strategy != "linear" or get_ascend_config().mix_placement:
+        raise ValueError("Full-graph EP LoRA requires linear expert placement.")
+
+
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
     # Set "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True" by default to optimize NPU memory management.
     # Find more details at https://docs.vllm.ai/projects/ascend/en/latest/faqs.html#how-to-handle-the-out-of-memory-issue

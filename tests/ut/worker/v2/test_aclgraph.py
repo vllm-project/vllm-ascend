@@ -67,8 +67,8 @@ def test_ep_lora_layout_checked_only_for_full_candidates(monkeypatch, sp, pcp, p
     config.parallel_config.use_sequence_parallel_moe = sp
     config.parallel_config.expert_placement_strategy = placement
     monkeypatch.setattr(aclgraph_utils, "is_moe_model", lambda _: True)
-    monkeypatch.setattr(aclgraph_utils, "get_ep_group", lambda: SimpleNamespace(world_size=2))
-    monkeypatch.setattr(aclgraph_utils, "get_ascend_config", lambda: SimpleNamespace(mix_placement=mixed))
+    monkeypatch.setattr("vllm.distributed.get_ep_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr("vllm_ascend.platform.get_ascend_config", lambda: SimpleNamespace(mix_placement=mixed))
 
     monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "__init__", _native_parent_init)
     runner = SimpleNamespace(update_stream=None)
@@ -278,8 +278,8 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
     monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
     monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
-    monkeypatch.setattr(aclgraph_utils, "get_ep_group", afc.get_ep_group)
-    monkeypatch.setattr(aclgraph_utils, "get_ascend_config", lambda: SimpleNamespace(mix_placement=False))
+    monkeypatch.setattr("vllm.distributed.get_ep_group", afc.get_ep_group)
+    monkeypatch.setattr("vllm_ascend.platform.get_ascend_config", lambda: SimpleNamespace(mix_placement=False))
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", 1024)
     monkeypatch.setattr(

@@ -25,11 +25,11 @@ from vllm_ascend.ascend_forward_context import (
     select_draft_moe_comm_routes,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.platform import validate_full_graph_ep_lora
 from vllm_ascend.utils import is_drafter_moe_model
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     model_capture_wrapper,
-    validate_full_graph_ep_lora,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
 
