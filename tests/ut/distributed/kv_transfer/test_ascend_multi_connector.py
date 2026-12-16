@@ -1,5 +1,6 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
+import sys
 from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -182,10 +183,12 @@ def test_mooncake_remaps_only_shared_engine_buffers(shared_mooncake_engine, name
 
 
 @pytest.mark.parametrize("store_first", [True, False])
-def test_pd_and_store_share_one_registration_across_kv_remap(shared_mooncake_engine, store_first):
+def test_pd_and_store_share_one_registration_across_kv_remap(shared_mooncake_engine, store_first, mocker):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
+
+    with patch.dict(sys.modules, {"mooncake.store": SimpleNamespace(ReplicateConfig=MagicMock())}):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
     engine = shared_mooncake_engine
     pd = object.__new__(MooncakePullConnector)
@@ -197,10 +200,12 @@ def test_pd_and_store_share_one_registration_across_kv_remap(shared_mooncake_eng
     multi = object.__new__(AscendMultiConnector)
     multi._connectors = [store, pd] if store_first else [pd, store]
 
-    multi.unregister_kv_caches()
-    multi.unregister_kv_caches()
-    multi.restore_kv_caches()
-    multi.restore_kv_caches()
+    for hook in ("unregister_kv_caches", "restore_kv_caches"):
+        pd_hook = mocker.spy(pd, hook)
+        store_hook = mocker.spy(store, hook)
+        for count in (1, 2):
+            getattr(multi, hook)()
+            assert pd_hook.call_count == store_hook.call_count == count
     assert engine.mock_calls == [call.unregister_memory(0x1000), call.register_memory(0x1000, 64)]
 
 
