@@ -98,15 +98,14 @@ class TestPyHcclCommunicator(TestBase):
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 collective()
 
-    @patch("torch.Stream", SimpleNamespace)
-    @patch("torch.npu.Stream")
-    def test_broadcast_generic_stream(self, npu_stream):
+    @patch.object(torch, "npu")
+    def test_broadcast_generic_stream(self, npu):
         comm = PyHcclCommunicator.__new__(PyHcclCommunicator)
         comm.available = True
         comm.disabled = False
         comm.hccl = MagicMock()
         comm.comm = MagicMock()
-        npu_stream.return_value.npu_stream = 5678
+        npu.Stream.return_value = SimpleNamespace(npu_stream=5678)
 
         for stream_id, device_index in ((0, 0), (7, 1)):
             with self.subTest(stream_id=stream_id, device_index=device_index):
@@ -116,7 +115,7 @@ class TestPyHcclCommunicator(TestBase):
                 tensor.data_ptr.return_value = 1
                 tensor.numel.return_value = 1
                 comm.broadcast(tensor, src=0, stream=stream)
-                npu_stream.assert_called_with(stream_id=stream_id, device_index=device_index, device_type=20)
+                npu.Stream.assert_called_with(stream_id=stream_id, device_index=device_index, device_type=20)
                 self.assertEqual(comm.hccl.hcclBroadcast.call_args.args[-1].value, 5678)
 
     def test_close_disabled_communicator(self):
