@@ -29,8 +29,9 @@ select TopK from the resulting pool, even when E is zero. The current supported
 model uses TopK = 6.
 
 The public routing options are `expert_offload_config.protected_positions` and
-`expert_offload_config.suffix_experts`. Set both to enable the pool. Currently,
-enabling it requires DSpark; other speculative methods are rejected at startup.
+`expert_offload_config.suffix_experts`. With weight offload enabled, setting
+both requires DSpark. With offload disabled, the same fields enable
+[resident expert pooling](center_expert_pool.md).
 
 In batches without prefill, a real one-token request with zero scheduled drafts
 also becomes a contributor. Its selected experts expand the pool available to

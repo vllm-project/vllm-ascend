@@ -54,17 +54,34 @@ def make_configs():
     return vc, ac
 
 
-@pytest.mark.parametrize(
-    "options", [{"enabled": True, "num_device_experts": 4}, {"enabled": "true", "num_device_experts": "4"}]
-)
-def test_default_off_and_explicit_enable(options):
-    disabled = ExpertOffloadConfig()
-    assert not disabled.enabled and disabled.num_device_experts is None
-    validate_expert_offload_config(disabled, None, None)
-    config = TypeAdapter(ExpertOffloadConfig).validate_python(options)
-    assert config.enabled is True and config.num_device_experts == 4
+def test_default_off():
+    config = ExpertOffloadConfig()
+    assert not config.weight_offload_enabled and config.num_device_experts is None
+    validate_expert_offload_config(config, None, None)
+
+
+@pytest.mark.parametrize("flag", ["weight_offload_enabled", "enabled"])
+@pytest.mark.parametrize("value,slots", [(True, 4), ("true", "4")])
+def test_weight_offload_flag_and_legacy_alias(flag, value, slots):
+    adapter = TypeAdapter(ExpertOffloadConfig)
+    config = adapter.validate_python({flag: value, "num_device_experts": slots})
+    assert config.weight_offload_enabled is config.enabled is True
+    assert config.num_device_experts == 4
+    serialized = adapter.dump_python(config)
+    assert serialized["weight_offload_enabled"] is True and "enabled" not in serialized
     validate_expert_offload_config(config, *make_configs())
     validate_expert_offload_layer(config, 8, 2)
+
+
+@pytest.mark.parametrize("flag", ["weight_offload_enabled", "enabled"])
+def test_weight_offload_requires_capacity(flag):
+    with pytest.raises(ValueError, match="num_device_experts"):
+        TypeAdapter(ExpertOffloadConfig).validate_python({flag: True})
+
+
+def test_weight_offload_rejects_duplicate_flags():
+    with pytest.raises(ValueError, match="enabled"):
+        TypeAdapter(ExpertOffloadConfig).validate_python({"weight_offload_enabled": False, "enabled": True})
 
 
 @pytest.mark.parametrize(
@@ -88,7 +105,7 @@ def test_async_multi_request_and_checkpoint_drafting(method, async_scheduling):
                 ),
             ),
         )
-    validate_expert_offload_config(ExpertOffloadConfig(enabled=True, num_device_experts=68), vc, ac)
+    validate_expert_offload_config(ExpertOffloadConfig(weight_offload_enabled=True, num_device_experts=68), vc, ac)
 
 
 def test_full_decode_graph_configuration():
@@ -97,7 +114,7 @@ def test_full_decode_graph_configuration():
     vc, ac = make_configs()
     vc.model_config.enforce_eager = False
     vc.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
-    validate_expert_offload_config(ExpertOffloadConfig(enabled=True, num_device_experts=68), vc, ac)
+    validate_expert_offload_config(ExpertOffloadConfig(weight_offload_enabled=True, num_device_experts=68), vc, ac)
 
 
 def make_pool_configs(protected=2, suffix=2, *, method="dspark", draft_tokens=5):
@@ -119,7 +136,7 @@ def make_pool_configs(protected=2, suffix=2, *, method="dspark", draft_tokens=5)
             ),
         )
     config = ExpertOffloadConfig(
-        enabled=True,
+        weight_offload_enabled=True,
         num_device_experts=84,
         protected_positions=protected,
         suffix_experts=suffix,
@@ -128,20 +145,43 @@ def make_pool_configs(protected=2, suffix=2, *, method="dspark", draft_tokens=5)
     return config, vc, ac
 
 
-@pytest.mark.parametrize("suffix", [0, 2])
-def test_pool_validation_rejects_enabled_pool_before_disabled_offload_returns(suffix):
-    config = TypeAdapter(ExpertOffloadConfig).validate_python(
-        {"enabled": False, "protected_positions": 2, "suffix_experts": suffix}
-    )
-    with pytest.raises(ValueError, match="requires enabled expert offload"):
-        validate_expert_offload_config(config, None, None)
+@pytest.mark.parametrize("draft_tokens,suffix", [(1, 0), (3, 1), (7, 8), (16, 2)])
+def test_resident_pool_skips_offload_constraints(draft_tokens, suffix):
+    config = ExpertOffloadConfig(protected_positions=1, suffix_experts=suffix)
+    vc, ac = make_configs()
+    vc.model_config.is_moe = True
+    vc.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=draft_tokens)
+    vc.parallel_config.tensor_parallel_size = 8
+    vc.parallel_config.enable_expert_parallel = True
+    ac.enable_fused_mc2 = 3
+    validate_expert_offload_config(config, vc, ac)
+
+
+@pytest.mark.parametrize(
+    "protected,suffix,is_moe,drafts,error",
+    [
+        (0, 1, True, 3, "protected_positions"),
+        (1, -1, True, 3, "suffix_experts"),
+        (1, 1, False, 3, "MoE target"),
+        (1, 1, True, None, "speculative decoding"),
+        (1, 1, True, 0, "speculative decoding"),
+    ],
+)
+def test_resident_pool_validation(protected, suffix, is_moe, drafts, error):
+    config = ExpertOffloadConfig(weight_offload_enabled=False, protected_positions=protected, suffix_experts=suffix)
+    vc, ac = make_configs()
+    vc.model_config.is_moe = is_moe
+    if drafts is not None:
+        vc.speculative_config = SimpleNamespace(num_speculative_tokens=drafts)
+    with pytest.raises(ValueError, match=error):
+        validate_expert_offload_config(config, vc, ac)
 
 
 @pytest.mark.parametrize("protected,suffix", [(None, 0), (None, 2), (2, None)])
 @pytest.mark.parametrize("offload_enabled", [False, True])
 def test_pool_validation_requires_both_parameters_before_any_early_return(protected, suffix, offload_enabled):
     config = ExpertOffloadConfig(
-        enabled=offload_enabled,
+        weight_offload_enabled=offload_enabled,
         num_device_experts=84 if offload_enabled else None,
         protected_positions=protected,
         suffix_experts=suffix,
@@ -178,7 +218,7 @@ def test_pool_validation_requires_dspark_with_positive_draft_tokens(method, draf
 def test_pool_validation_keeps_native_routing_when_parameters_are_omitted(offload_enabled, explicit_nulls):
     options = {"protected_positions": None, "suffix_experts": None} if explicit_nulls else {}
     config = ExpertOffloadConfig(
-        enabled=offload_enabled,
+        weight_offload_enabled=offload_enabled,
         num_device_experts=84 if offload_enabled else None,
         **options,
     )
