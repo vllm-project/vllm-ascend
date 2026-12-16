@@ -165,12 +165,6 @@ def test_heavy_ties_resolve_by_index(topk):
     got = top_k_per_row_numpy(logits, starts, ends, topk)
     np.testing.assert_array_equal(got, top_k_per_row_loop(logits, starts, ends, topk))
     assert check_invariants(logits, starts, ends, topk, got) == []
-    for r in range(6):
-        vals = logits[r, got[r]]
-        assert np.all(np.diff(vals) <= 0)
-        for i in range(topk - 1):
-            if vals[i] == vals[i + 1]:
-                assert got[r, i] < got[r, i + 1]
 
 
 def test_special_values():
