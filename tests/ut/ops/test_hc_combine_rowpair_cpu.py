@@ -309,7 +309,7 @@ def test_rowpair_large_offsets_are_widened_before_multiplication(rows, strides):
 def test_segmented_norm_widens_row_before_block_load(monkeypatch):
     tile = CpuTile()
     tile.program = 8
-    scope = {"tl": tile}
+    scope: dict[str, Any] = {"tl": tile}
     _load_hc_functions({"_hc_combine_final_norm_segmented_kernel"}, scope)
 
     class FirstLoad(Exception):
