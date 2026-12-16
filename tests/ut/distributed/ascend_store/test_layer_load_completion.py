@@ -514,7 +514,8 @@ def test_multi_group_completion_waits_for_every_group(block_key, group_ids):
             assert release_second_group.wait(timeout=5)
         return [16]
 
-    def get_gva(gvas, addrs, sizes, direction, *, uses_scheduler_lease):
+    def get_gva(gvas, addrs, sizes, direction, *, uses_scheduler_lease, stream=0, async_get_flag=0):
+        assert stream == async_get_flag == 0
         assert not uses_scheduler_lease
         assert gvas.tolist() == [1000 + group_id for group_id in group_ids]
         assert addrs.tolist() == [100 + group_id for group_id in group_ids]
@@ -1312,6 +1313,7 @@ def test_worker_layer_hook_only_submits_device_wait(reuse, kvpp):
 def test_layer_hooks_do_not_create_acknowledgement_events(monkeypatch, block_key):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.__dict__.update(
+        _uses_scheduler_lease=False,
         pp_size=1,
         num_layers=3,
         current_layer=0,
@@ -1363,13 +1365,27 @@ def test_step_fence_consumes_prefetch_without_layer_hook():
 @pytest.mark.parametrize("recurrent", [False, True])
 @pytest.mark.parametrize("draft", [False, True])
 @pytest.mark.parametrize("kvpp", [False, True])
-@pytest.mark.parametrize("use_layerwise_transfer,block_key", [(True, False), (False, True), (False, False)])
+@pytest.mark.parametrize(
+    "use_layerwise_transfer,block_key,async_get",
+    [(True, False, False), (False, True, False), (False, False, False), (True, False, True)],
+)
 @pytest.mark.parametrize("num_groups", [1, 2])
 @pytest.mark.parametrize("enforce_eager", [False, True])
 def test_npu_wait_startup_keeps_host_events_only_for_kvpp(
-    reuse, shared_source, recurrent, draft, kvpp, use_layerwise_transfer, block_key, num_groups, enforce_eager
+    reuse,
+    shared_source,
+    recurrent,
+    draft,
+    kvpp,
+    use_layerwise_transfer,
+    block_key,
+    num_groups,
+    enforce_eager,
+    async_get,
 ):
     worker = SimpleNamespace(
+        _memcache_load_stream_enabled=async_get,
+        _memcache_async_get=async_get,
         use_layerwise_transfer=use_layerwise_transfer,
         use_block_key_layerwise=block_key,
         num_kv_cache_groups=num_groups,
@@ -1402,18 +1418,32 @@ def test_npu_wait_startup_keeps_host_events_only_for_kvpp(
     )
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker"
 
+    worker.m_store.store.batch_copy = SimpleNamespace(__doc__="stream: int")
+
     def ready_receiver(*args, **kwargs):
         assert (args[7] is not None) is kvpp
         assert kwargs["abort_on_load_failure"] is (
             num_groups > 1 or block_key or reuse or shared_source or recurrent or draft or kvpp
         )
+        assert kwargs["load_stream_handle"] == (1234 if async_get else 0)
+        assert kwargs["async_get_flag"] == (2 if async_get else 0)
         args[6].set()
         return Mock()
 
     with (
+        patch.dict("sys.modules", {"memcache_hybrid": SimpleNamespace(MMC_GET_ASYNC_ON_STREAM=2)}),
+        patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend._get_memcache_protocol",
+            return_value="host_shm",
+        ),
         patch(f"{module}.KVCacheStoreLayerRecvingThread", side_effect=ready_receiver),
         patch.object(layerwise_worker.torch.npu, "SyncLaunchStream") as make_signal_stream,
     ):
+        make_signal_stream.return_value.npu_stream = 1234
+        if async_get and (not enforce_eager or kvpp or shared_source):
+            with pytest.raises(ValueError, match="Async GET requires"):
+                LayerwiseKVPoolWorker._start_kv_transfer_threads(worker)
+            return
         LayerwiseKVPoolWorker._start_kv_transfer_threads(worker)
 
     assert (worker.layer_load_finished_events is not None) is kvpp
@@ -1789,3 +1819,78 @@ def test_multi_group_deferred_reset_guards(monkeypatch, override):
     else:
         stream.synchronize.assert_not_called()
         assert receiver._previous_load_reset is stream.record_event.return_value
+
+
+@pytest.mark.parametrize("wait_first", [True, False])
+def test_async_get_waits_for_current_layer_only(wait_first):
+    producer, consumer, signal = Mock(), Mock(), Mock()
+    completion = load_completion.LayerLoadCompletion(signal, producer, async_get=True)
+    with patch.object(load_completion.torch.npu, "current_stream", return_value=consumer):
+        completion.prepare()
+        if wait_first:
+            completion.wait()
+        completion.record()
+        completion.wait()
+        if wait_first:
+            signal.wait.assert_called_once_with(consumer)
+            signal.record.assert_called_once_with(producer)
+            producer.record_event.assert_not_called()
+        else:
+            producer.record_event.assert_called_once_with()
+            consumer.wait_event.assert_called_once_with(producer.record_event.return_value)
+            signal.record.assert_not_called()
+        consumer.wait_stream.assert_not_called()
+        completion.reset_device_event(consumer)
+        completion.mark_consumed()
+        completion.reset()
+        assert completion._record_first is None
+
+
+@pytest.mark.parametrize("last_layer,copy_result", [(True, 0), (False, 0), (True, -1)])
+def test_non_reuse_async_get_drains_before_lease_release(last_layer, copy_result):
+    receiver = make_receiver()
+    receiver._async_get_flag = 2
+    receiver._load_stream_handle = 1234
+    receiver.final_layer_id = 0 if last_layer else 2
+    receiver._batch_copy = Mock(return_value=copy_result)
+    task = make_multi_group_load(receiver, False, (0,))
+    producer = task.completion.producer_stream
+    consumer = task.completion.wait.return_value
+
+    def publish(req_id):
+        assert req_id == "request"
+        producer.synchronize.assert_called_once_with()
+
+    receiver.set_finished_request = Mock(side_effect=publish)
+    assert receiver._copy_gva_layers(task) is (copy_result == 0)
+    if last_layer and copy_result == 0:
+        receiver.set_finished_request.assert_called_once_with("request")
+    else:
+        receiver.set_finished_request.assert_not_called()
+        producer.synchronize.assert_not_called()
+
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker._layer_load_completions = {0: task.completion}
+    worker._device_prefetch_window = True
+    worker.layerwise_offload = False
+    worker._reset_layer_load_events(receiver)
+    producer.synchronize.assert_called_once_with()
+    consumer.synchronize.assert_not_called()
+    assert receiver._pending_get_stream is None
+
+
+def test_async_get_sync_failure_does_not_publish_completion():
+    receiver = make_receiver()
+    receiver._async_get_flag = 2
+    receiver._load_stream_handle = 1234
+    receiver.final_layer_id = 0
+    receiver._batch_copy = Mock(return_value=0)
+    receiver.set_finished_request = Mock()
+    task = make_multi_group_load(receiver, False, (0,))
+    task.completion.producer_stream.synchronize.side_effect = RuntimeError("GET stream failed")
+
+    with patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate, pytest.raises(SystemExit):
+        receiver._copy_gva_layers(task)
+
+    terminate.assert_called_once_with(1)
+    receiver.set_finished_request.assert_not_called()

@@ -824,6 +824,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
 
 
 class KVCacheStoreLayerRecvingThread(KVTransferThread):
+    _load_stream_handle: int = 0
+    _async_get_flag: int = 0
+
     def __init__(
         self,
         m_store: Backend,
@@ -845,6 +848,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         load_abort_event: threading.Event | None = None,
         load_session_lock: threading.Lock | None = None,
         abort_on_load_failure: bool = False,
+        load_stream_handle: int = 0,
+        async_get_flag: int = 0,
     ):
         super().__init__(
             m_store,
@@ -859,6 +864,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self.layer_save_finished_events = layer_save_finished_events
         self.sync_save_events = sync_save_events
         self.final_layer_id = num_layers - 1
+        self._load_stream_handle = load_stream_handle
+        self._async_get_flag = async_get_flag
+        self._pending_get_stream: torch.npu.SyncLaunchStream | None = None
         self.external_slot_release_waiter = external_slot_release_waiter
         self.save_failure_checker = save_failure_checker
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
@@ -1135,6 +1143,16 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if self._async_load_error is not None:
             raise RuntimeError("Layerwise asynchronous GET failed") from self._async_load_error
 
+    def finish_async_gets(self) -> None:
+        """Called by the receiver, or by the worker after draining the receive queue."""
+        if self._pending_get_stream is None:
+            return
+        try:
+            self._pending_get_stream.synchronize()
+        except Exception:
+            abort_npu_load_protocol("async GET stream synchronization")
+        self._pending_get_stream = None
+
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
         if data.compute_boundary is not None:
             data.compute_boundary.synchronize()
@@ -1201,7 +1219,20 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy(gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease)
+        if self._async_get_flag:
+            if data.completion is None or self.external_slot_release_waiter is not None:
+                raise RuntimeError("Async GET requires a layer-owned completion and exclusive slot ownership")
+            # Even a failed batch may already have submitted some shards.
+            self._pending_get_stream = data.completion.producer_stream
+        res = self._batch_copy(
+            gvas_array,
+            addr_array,
+            size_array,
+            1,
+            uses_scheduler_lease=data.uses_scheduler_lease,
+            stream=self._load_stream_handle,
+            async_get_flag=self._async_get_flag,
+        )
         if layer_id <= 2 or res != 0:
             logger.debug(
                 "load_thread: layer=%d groups=%d blocks=%d res=%d",
@@ -1214,6 +1245,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             return False
 
         if layer_id == self.final_layer_id:
+            # Do not publish host-visible completion ahead of the last DMA.
+            self.finish_async_gets()
             for req_id in all_req_ids:
                 if req_id in last_chunk_req_ids:
                     self.set_finished_request(req_id)

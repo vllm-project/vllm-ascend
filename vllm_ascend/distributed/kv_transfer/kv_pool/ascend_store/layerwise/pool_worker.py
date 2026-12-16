@@ -123,6 +123,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
         backend_name = extra_config.get("backend", "mooncake").lower()
+        self._memcache_load_stream_enabled = extra_config.get("memcache_load_stream", False)
+        if not isinstance(self._memcache_load_stream_enabled, bool):
+            raise ValueError("memcache_load_stream must be a boolean")
+        if self._memcache_load_stream_enabled and (backend_name != "memcache" or not use_layerwise):
+            raise ValueError("memcache_load_stream requires layerwise Memcache")
+        self._memcache_async_get = extra_config.get("memcache_async_get", False)
+        if not isinstance(self._memcache_async_get, bool) or (
+            self._memcache_async_get and not self._memcache_load_stream_enabled
+        ):
+            raise ValueError("memcache_async_get requires memcache_load_stream=true")
         self.layerwise_backend = get_backend_class(backend_name)
         self.layerwise_data_plane = (
             self.layerwise_backend.layerwise_data_plane if self.layerwise_backend is not None else None
@@ -570,12 +580,41 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
             return
-        # A queued record can get stuck behind compute waiting for that same
-        # signal. Bypass the shared task queue only for completion records.
+        # A queued record can get stuck behind compute waiting for that same signal.
         load_done_stream = torch.npu.SyncLaunchStream()
+        load_stream_handle = 0
+        async_flag = 0
+        if getattr(self, "_memcache_load_stream_enabled", False):
+            # The experimental pybind wheel exposes the keyword in its overload docs.
+            # Reject a legacy wheel before any consumer waits are submitted.
+            if "stream:" not in (self.m_store.store.batch_copy.__doc__ or ""):
+                raise RuntimeError("memcache_load_stream requires a stream-aware Memcache wheel")
+            # Keep the owner alive and resolve the native handle before any queued waits.
+            if self._memcache_async_get:
+                from memcache_hybrid import MMC_GET_ASYNC_ON_STREAM
+
+                from ..backend.memcache_backend import _get_memcache_protocol
+
+                if (
+                    _get_memcache_protocol() != "host_shm"
+                    or self.use_kvpp
+                    or self.has_shared_kv
+                    or self.external_slot_release_waiter is not None
+                    or not self.vllm_config.model_config.enforce_eager
+                ):
+                    raise ValueError("Async GET requires eager host_shm without KVPP or shared sources")
+                async_flag = MMC_GET_ASYNC_ON_STREAM
+            # Order completion records on the same native stream as all GET shards.
+            self._memcache_load_stream = load_done_stream if async_flag else torch.npu.Stream()
+            load_stream_handle = self._memcache_load_stream.npu_stream
+            if not load_stream_handle:
+                raise RuntimeError("Failed to get a dedicated Memcache load stream")
+            logger.info("Memcache layer GET stream enabled, async flag=%d", async_flag)
         load_wait_stream = torch.npu.Stream()
         self._layer_load_completions = {
-            layer_id: LayerLoadCompletion(torch.npu.ExternalEvent(), load_done_stream, load_wait_stream)
+            layer_id: LayerLoadCompletion(
+                torch.npu.ExternalEvent(), load_done_stream, load_wait_stream, async_get=bool(async_flag)
+            )
             for layer_id in range(self.num_layers)
         }
         # KVPP's broadcast runs on a separate host thread. It still needs
@@ -627,6 +666,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             invalid_block_ids_lock=self._invalid_block_ids_lock,
             load_abort_event=self._layer_load_aborted,
             load_session_lock=self._load_session_lock,
+            load_stream_handle=load_stream_handle,
+            async_get_flag=async_flag,
             abort_on_load_failure=(
                 self.num_kv_cache_groups > 1
                 or self.use_block_key_layerwise
@@ -1705,6 +1746,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             abort_npu_load_protocol("step consumer fence submission")
 
         _wait_for_transfer_queue(recv_thread)
+        # A non-reuse step can skip the physical last layer. Its earlier
+        # GETs must finish before get_finished releases the source leases.
+        recv_thread.finish_async_gets()
         try:
             for fence in fences:
                 fence.synchronize()

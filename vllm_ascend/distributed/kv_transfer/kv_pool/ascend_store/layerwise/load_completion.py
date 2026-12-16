@@ -34,11 +34,15 @@ class LayerLoadCompletion:
         done: torch.npu.ExternalEvent,
         producer_stream: torch.npu.SyncLaunchStream,
         wait_stream: torch.npu.Stream | None = None,
+        *,
+        async_get: bool = False,
     ) -> None:
         self.done = done
         self.producer_stream = producer_stream
         self._wait_stream = wait_stream
         self._lock = threading.Lock()
+        self._async_get = async_get
+        self._record_first: torch.npu.Event | None = None
         self._ready = False
         self._event_used = False
         self.submitted = False
@@ -60,6 +64,7 @@ class LayerLoadCompletion:
         self._event_used = False
         self.submitted = False
         self._observed = False
+        self._record_first = None
 
     def wait(self, failure_checker: Callable[[], None] | None = None) -> torch.npu.Stream | None:
         if not self.submitted or self._observed:
@@ -81,6 +86,8 @@ class LayerLoadCompletion:
                 if not self._ready:
                     self.done.wait(waiter)
                     self._event_used = True
+                elif self._record_first is not None:
+                    stream.wait_event(self._record_first)
             if self._event_used and waiter != stream:
                 stream.wait_stream(waiter)
         except Exception:
@@ -105,10 +112,14 @@ class LayerLoadCompletion:
             self.done.reset(stream)
 
     def record(self) -> None:
-        # GET must have completed all backend writes before publishing ready.
+        # Async GET has enqueued all shards, but the device may still be writing.
         with self._lock:
             if not self.submitted or self._ready:
                 raise RuntimeError("Expected one record per submitted layer load")
             if self._event_used:
                 self.done.record(self.producer_stream)
+            elif self._async_get:
+                # Snapshot this layer only. Waiting on the producer stream later
+                # could include future layers that need the current buffer.
+                self._record_first = self.producer_stream.record_event()
             self._ready = True

@@ -315,6 +315,20 @@ class TestKVTransferThread(unittest.TestCase):
         self.assertEqual(transfer._batch_copy(*arrays, 1, uses_scheduler_lease=True), 0)
         batch_copy.assert_called_once_with(*arrays, 1, 1)
 
+        handle = 1 << 40
+        for lease, flag in ((False, 0), (True, 1)):
+            batch_copy.reset_mock()
+            self.assertEqual(transfer._batch_copy(*arrays, 1, uses_scheduler_lease=lease, stream=handle), 0)
+            batch_copy.assert_called_once_with(*arrays, 1, flag, stream=handle)
+            batch_copy.reset_mock()
+            ret = transfer._batch_copy(*arrays, 1, uses_scheduler_lease=lease, stream=handle, async_get_flag=2)
+            self.assertEqual(ret, 0)
+            batch_copy.assert_called_once_with(*arrays, 1, flag | 2, stream=handle)
+
+        batch_copy.reset_mock()
+        self.assertEqual(transfer._batch_copy(*arrays, 0, stream=handle), 0)
+        batch_copy.assert_called_once_with(*arrays, 0)
+
     def test_queue_lifecycle(self):
         t, _ = self._make_thread()
         req = MagicMock()

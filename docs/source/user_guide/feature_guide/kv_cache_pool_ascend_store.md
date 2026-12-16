@@ -827,6 +827,27 @@ pip install "memfabric-hybrid>=1.3.0"
 pip install "memcache-hybrid>=1.3.0"
 ```
 
+##### Optional dedicated stream for layerwise GETs
+
+The standard installation above is sufficient for the default GET path.
+The following experimental options require compatible Memcache and MemFabric
+builds that support a caller-provided NPU stream. Set them in
+`AscendStoreConnector`'s `kv_connector_extra_config` with `backend` set to
+`"memcache"` and `use_layerwise` set to `true`.
+
+| Option | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `memcache_load_stream` | Boolean | `false` | Pass a dedicated stream to `batch_copy` for GETs. The binding must accept the `stream` keyword. |
+| `memcache_async_get` | Boolean | `false` | Allow GET submission to return before the device finishes copying. Requires `memcache_load_stream` and the `MMC_GET_ASYNC_ON_STREAM` flag in `memcache_hybrid`. |
+
+For asynchronous GETs, use `host_shm` and `--enforce-eager`. Ensure that
+MemFabric registers the host buffers for asynchronous DMA before use.
+The experimental MemFabric build tested here uses `MF_PIN_HOST_SHM=1`.
+Each layer waits for its own copy before reading KV. Both regular pooling
+and shared-buffer reuse are supported. Leave asynchronous GETs disabled for KVPP, shared KV
+sources and connectors that manage slot release externally. Omit both
+options to keep the default behavior. Neither option changes PUTs.
+
 #### Step 3: Configure Memcache Config File
 
 Find the installation path:

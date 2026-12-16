@@ -338,13 +338,18 @@ class KVTransferThread(threading.Thread):
         direction: int,
         *,
         uses_scheduler_lease: bool = False,
+        stream: int = 0,
+        async_get_flag: int = 0,
     ) -> int:
         if len(gvas) == 0:
             return 0
 
         assert self.m_store.store is not None
         batch_copy = self.m_store.store.batch_copy
-        if uses_scheduler_lease and direction == 1:
+        if stream and direction == 1:
+            flag = _MEMCACHE_GET_DATA_FOR_LAYER_WISE if uses_scheduler_lease else 0
+            res = batch_copy(gvas, addrs, sizes, direction, flag | async_get_flag, stream=stream)
+        elif uses_scheduler_lease and direction == 1:
             res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
         else:
             res = batch_copy(gvas, addrs, sizes, direction)

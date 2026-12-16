@@ -7,3 +7,10 @@ entries:
       The host can continue dispatching work while the NPU waits for
       prefetched KV data. A failed multi-group or reused-buffer restore
       terminates the worker to prevent use of incomplete KV or state.
+  - category: config
+    text: >-
+      Layerwise Memcache users with stream-capable Memcache and MemFabric
+      builds can enable memcache_load_stream and memcache_async_get in
+      kv_connector_extra_config to overlap KV loads with compute in eager
+      host_shm mode, with or without buffer reuse. Both options default to
+      false, so existing deployments require no changes.
