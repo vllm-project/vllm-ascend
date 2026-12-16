@@ -53,6 +53,23 @@ ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 _SNAPSHOT_BUFFER_BYTES = 512 << 20
 
 
+def _owns_host_offload(module: nn.Module) -> bool:
+    """``HostOffloadOwner`` protocol (models/host_offload.py): the module owns host-offloaded memory."""
+    return callable(getattr(module, "close_host_offload", None))
+
+
+def _is_host_offloaded_param(name: str, tensor: torch.Tensor, modules_by_name: dict[str, nn.Module]) -> bool:
+    """A CPU param of a host-offload owner aliases its host memory (e.g. the
+    Engram dp-shared tables): the owning subsystem streams it from the
+    checkpoint on every start, so the snapshot neither persists it (206GiB
+    per rank for DSV4.1 on A5, 8x that on a shared path) nor requires it
+    for coverage. Tables kept on the device are ordinary weights."""
+    if tensor.device.type != "cpu":
+        return False
+    owner = modules_by_name.get(name.rpartition(".")[0])
+    return owner is not None and _owns_host_offload(owner)
+
+
 class _SnapshotBlobWriter:
     """Bounded hand-off between weight serialization and the background writer.
 
@@ -605,9 +622,14 @@ class BigTensorLoader(BigTensorDefaultLoader):
             if isinstance(runtime_name, str):
                 target_entry["runtime_name"] = runtime_name
 
+        modules_by_name = dict(model.named_modules())
+        skipped_host_bytes = 0
         for name, t in model.state_dict().items():
             if t.device.type == "meta":
                 skipped_meta_bytes += t.numel() * t.element_size()
+                continue
+            if _is_host_offloaded_param(name, t, modules_by_name):
+                skipped_host_bytes += t.numel() * t.element_size()
                 continue
             param_obj = param_objects.get(name)
             obj_primary = param_obj_primaries.get(id(param_obj)) if param_obj is not None else None
@@ -755,6 +777,14 @@ class BigTensorLoader(BigTensorDefaultLoader):
             "scalar_attrs": scalar_attrs or {},
         }
         n_spot = sum(1 for e in entries.values() if "sha256" in e)
+        if skipped_host_bytes:
+            logger.info(
+                "save_snapshot rank=%d skipped host-offloaded table params (%.2fGB): "
+                "CPU params aliasing host memory owned by their subsystem (e.g. engram "
+                "dp-shared tables), streamed from the checkpoint on every start",
+                rank,
+                skipped_host_bytes / (1024**3),
+            )
         if skipped_meta_bytes:
             logger.info(
                 "save_snapshot rank=%d skipped meta-device placeholders "
@@ -963,6 +993,23 @@ class BigTensorLoader(BigTensorDefaultLoader):
         return param
 
     @staticmethod
+    def _reload_host_offload_tables(model: nn.Module) -> None:
+        """Stream the host-offloaded tables (e.g. Engram) that the snapshot skipped.
+
+        The fresh path fills them through the param weight loader; restore
+        never calls ``load_weights``, so the owner is asked directly, like
+        RFork's ``load_local_weights``. Owners served by an external pool or a
+        remote reader return early from ``load_checkpoint`` themselves."""
+        for module in model.modules():
+            if not _owns_host_offload(module):
+                continue
+            load = getattr(module, "load_checkpoint", None)
+            path = getattr(module, "_checkpoint_path", None)
+            key = getattr(module, "_checkpoint_key", None)
+            if callable(load) and path is not None and key is not None:
+                load(path, key)
+
+    @staticmethod
     def _check_coverage(
         model: nn.Module, tensors: dict, null_attrs: set[str], name_to_module: dict, removed_params: set[str]
     ) -> None:
@@ -971,9 +1018,17 @@ class BigTensorLoader(BigTensorDefaultLoader):
         model_keys = set(model_state)
         missing = [n for n in model_keys if n not in tensors]
         exempt = null_attrs | removed_params
-        # Meta tensors carry no bytes and are deliberately absent from the
-        # snapshot; their owning subsystem materializes them independently.
-        unexpected = [n for n in missing if n not in exempt and model_state[n].device.type != "meta"]
+        # Meta tensors carry no bytes and host-offloaded tables are streamed
+        # by their owning subsystem; both are deliberately absent from the
+        # snapshot and materialized independently of it.
+        modules_by_name = dict(model.named_modules())
+        unexpected = [
+            n
+            for n in missing
+            if n not in exempt
+            and model_state[n].device.type != "meta"
+            and not _is_host_offloaded_param(n, model_state[n], modules_by_name)
+        ]
         if unexpected:
             raise RuntimeError(
                 f"snapshot restore: {len(unexpected)} model params not in snapshot, "
@@ -1726,6 +1781,7 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 with set_default_torch_dtype(model_config.dtype), target_device:
                     model = initialize_model(vllm_config=vllm_config, model_config=model_config, prefix=prefix)
                 self.restore_snapshot(model, target_device, fingerprint)
+                self._reload_host_offload_tables(model)
                 return model.eval()
             except Exception:
                 logger.exception(
