@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -22,12 +23,13 @@ PROBE_TIMEOUT_SECONDS = 180
 PROBE_STOP_TIMEOUT_SECONDS = 10
 
 
-def comm_resource_signature(serving_environment):
+def comm_resource_signature(serving_environment, device_count=4):
     environment = {**os.environ, **serving_environment}
-    # Match RemotePDServer's ordinal slicing without expanding beyond its four devices.
+    # Match RemotePDServer's ordinal slicing without expanding the allocation.
     inherited = environment.get("ASCEND_RT_VISIBLE_DEVICES")
-    assigned = tuple(inherited.split(",")[:4]) if inherited else ("0", "1", "2", "3")
-    assert len(assigned) == len(set(assigned)) == 4 and all(item.isdecimal() for item in assigned)
+    assigned = tuple(inherited.split(",")[:device_count]) if inherited else tuple(map(str, range(device_count)))
+    if not all(item.isdecimal() for item in assigned) or len(set(map(int, assigned))) != device_count:
+        raise ValueError(f"Expected {device_count} distinct NPU IDs for HIXL discovery, got {assigned}")
     # Include inherited transport/runtime inputs as well as the explicit serving environment.
     relevant = {
         key: value
@@ -102,10 +104,10 @@ def run_probe(root, index, assigned, environment):
         command = [
             sys.executable,
             "-m",
-            "tests.e2e.common.glm53flash_comm_res",
+            "tests.e2e.common.hixl_comm_res",
             str(output),
             str(index),
-            environment["VLLM_HOST_IP"],
+            environment.get("VLLM_HOST_IP") or environment.get("HCCL_IF_IP", ""),
             str(len(assigned)),
         ]
         with (output / "console.log").open("wb") as stream:
@@ -170,21 +172,27 @@ def read_endpoints(log_dir):
                 # This test uses the single-node device mesh.
                 # Fail on a different schema/protocol rather than invent fields.
                 assert entry["protocol"] == "ub_ctp" and entry["placement"] == "device", entry
-                assert entry["comm_id"] and entry["dst_eid"] and entry["net_instance_id"], entry
+                # Keep entries without a peer in the discovery report for diagnosis.
+                assert entry["comm_id"] and entry["net_instance_id"], entry
                 entries[index] = entry
     assert entries and sorted(entries) == list(range(len(entries))), f"Incomplete endpoint logs: {log_dir}"
     return [entries[index] for index in range(len(entries))]
 
 
-def mesh_pair_count(left, right):
-    return sum(
-        a["comm_id"] == b["dst_eid"]
-        and b["comm_id"] == a["dst_eid"]
-        and a["plane"] == b["plane"]
-        and a["net_instance_id"] == b["net_instance_id"]
+def mesh_endpoints(left, right):
+    """Return only device endpoints with a matching reverse edge on the peer."""
+    return [
+        a
         for a in left
-        for b in right
-    )
+        if a["dst_eid"]
+        and any(
+            a["comm_id"] == b["dst_eid"]
+            and a["dst_eid"] == b["comm_id"]
+            and a["plane"] == b["plane"]
+            and a["net_instance_id"] == b["net_instance_id"]
+            for b in right
+        )
+    ]
 
 
 def probe_device(output, device, host_ip, expected_count):
@@ -193,13 +201,14 @@ def probe_device(output, device, host_ip, expected_count):
     import torch_npu  # noqa: F401
     from mooncake.engine import TransferEngine  # type: ignore[import-not-found]  # Installed in the NPU CI image.
     from vllm.platforms import current_platform
+    from vllm.utils.network_utils import get_ip
 
     assert torch.npu.device_count() == expected_count
     torch.npu.set_device(device)
     physical = current_platform.visible_device_id_to_physical_device_id(device)
     engine = TransferEngine()
     (output / "initialize-started").touch()
-    status = engine.initialize(host_ip, "P2PHANDSHAKE", "ascend", "")
+    status = engine.initialize(host_ip or get_ip(), "P2PHANDSHAKE", "ascend", "")
     (output / "initialize-finished").touch()
     assert status == 0, f"Discovery initialization failed: {status}"
     record = {
@@ -219,12 +228,22 @@ def probe_device(output, device, host_ip, expected_count):
     print(json.dumps(record), flush=True)
 
 
-def prepare_comm_resources(root, serving_environment):
+def prepare_comm_resources(root, serving_environment, *, pd_sizes=None):
+    """Probe both PD device groups together. GLM requires all pairs in its four-device allocation."""
     environment = {**os.environ, **serving_environment}
+    if pd_sizes is not None:
+        # Discover the topology independently of the serving-time link preference.
+        if json.loads(environment.get("ASCEND_GLOBAL_RESOURCE_CONFIG") or "{}") == {
+            "comm_resource_config.link_priority": "PEER2PEER"
+        }:
+            environment.pop("ASCEND_GLOBAL_RESOURCE_CONFIG")
+        environment["TEST_MF_TRANSPORT_FULL_MESH"] = "1"
     for key in ("ASCEND_GLOBAL_RESOURCE_CONFIG", "MC_ASCEND_GLOBAL_RESOURCE_CONFIG"):
         assert not environment.get(key), f"Unexpected runner override prevents local mesh discovery: {key}"
-    assert json.loads(environment.get("ASCEND_LOCAL_COMM_RES", "{}")) == {"version": "1.3"}
-    assigned, _ = comm_resource_signature(serving_environment)
+    if json.loads(environment.get("ASCEND_LOCAL_COMM_RES") or "{}") != {"version": "1.3"}:
+        raise ValueError("HIXL discovery requires automatic LocalCommRes version 1.3")
+    count = sum(pd_sizes) if pd_sizes is not None else 4
+    assigned, _ = comm_resource_signature(serving_environment, count)
     root.mkdir(parents=True, exist_ok=False)
     # Only discovery needs DEBUG endpoint records; serving uses INFO.
     log_levels = [
@@ -237,25 +256,66 @@ def prepare_comm_resources(root, serving_environment):
     results = [run_probe(root, index, assigned, environment) for index in range(len(assigned))]
 
     full_ids = [item["physical"] for item in results]
-    assert len(set(full_ids)) == 4
-    matrix = [[mesh_pair_count(a["endpoints"], b["endpoints"]) for b in results] for a in results]
+    if len(set(full_ids)) != count:
+        raise ValueError(f"Duplicate physical NPU IDs in HIXL discovery: {full_ids}")
+    links = [[mesh_endpoints(a["endpoints"], b["endpoints"]) for b in results] for a in results]
+    matrix = [[len(pair) for pair in row] for row in links]
     (root / "discovery.json").write_text(
         json.dumps({"assigned": assigned, "probes": results, "matrix": matrix}, indent=2)
     )
     print("Flash PD communication resources:", {"physical_devices": full_ids, "endpoint_pairs": matrix}, flush=True)
-    assert all(matrix[i][j] > 0 for i in range(4) for j in range(4) if i != j), (
-        "Full-allocation discovery still lacks reciprocal mesh endpoints",
-        matrix,
-    )
+    # Single-node PD only transfers KV across the split. Every cross-group
+    # pair needs matching direct endpoints in both directions.
+    split = pd_sizes[0] if pd_sizes is not None else None
+    missing = [
+        (full_ids[i], full_ids[j])
+        for i in range(count)
+        for j in range(i + 1, count)
+        if (split is None or i < split <= j) and not matrix[i][j]
+    ]
+    if missing:
+        raise ValueError(
+            f"Missing reciprocal HIXL endpoints for physical NPU pairs {missing}. See {root}/discovery.json"
+        )
     resources = root / "resources"
     resources.mkdir()
-    for record in results:
+    for i, record in enumerate(results):
         endpoints = record["endpoints"]
+        if pd_sizes is None:
+            assert all(entry["dst_eid"] for entry in endpoints), endpoints
+        else:
+            endpoints = [e for e in endpoints if any(i != j and e in pair for j, pair in enumerate(links[i]))]
         instances = {entry["net_instance_id"] for entry in endpoints}
         assert len(instances) == 1
         data = {"version": "1.3", "net_instance_id": endpoints[0]["net_instance_id"], "endpoint_list": endpoints}
         (resources / f"ub_endpoint_npu_{record['physical']}.json").write_text(json.dumps(data, indent=2))
     return resources
+
+
+def prepare_hixl_pd_commands(commands, serving_environment, pd_sizes, log_dir=Path("/tmp/test-logs")):
+    """Inject per-physical-NPU resources into a private copy of both serve commands."""
+    if len(commands) != 2 or len(pd_sizes) != 2 or min(pd_sizes) <= 0:
+        raise ValueError("HIXL discovery requires one prefill and one decode server")
+    prepared = [list(cmd) for cmd in commands]
+    configs = []
+    for cmd in prepared:
+        index = cmd.index("--kv-transfer-config") + 1
+        cfg = json.loads(cmd[index])
+        if cfg.get("kv_connector") != "MooncakeConnectorV2":
+            raise ValueError("HIXL discovery requires MooncakeConnectorV2")
+        extra = cfg.setdefault("kv_connector_extra_config", {})
+        if "ascend_local_comm_res_path" in extra:
+            raise ValueError("Cannot combine HIXL discovery with an explicit ascend_local_comm_res_path")
+        configs.append((cmd, index, cfg))
+    if {cfg["kv_role"] for _, _, cfg in configs} != {"kv_producer", "kv_consumer"}:
+        raise ValueError("HIXL discovery requires one kv_producer and one kv_consumer")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="hixl-", dir=log_dir)) / "discovery"
+    resources = prepare_comm_resources(root, serving_environment, pd_sizes=pd_sizes)
+    for cmd, index, cfg in configs:
+        cfg["kv_connector_extra_config"]["ascend_local_comm_res_path"] = str(resources)
+        cmd[index] = json.dumps(cfg, separators=(",", ":"))
+    return prepared
 
 
 if __name__ == "__main__":
