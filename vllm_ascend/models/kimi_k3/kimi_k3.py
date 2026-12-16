@@ -592,6 +592,8 @@ def store_mla_draft_context_kv(
     cos: torch.Tensor,
     sin: torch.Tensor,
     slot_mapping: torch.Tensor | list[torch.Tensor | None] | tuple[torch.Tensor | None, ...] | None,
+    *,
+    project_kv_only: bool = False,
 ) -> None:
     """Project draft context during profiling and write the selected layers once KV cache is bound."""
     for layer_idx, layer in enumerate(layers):
@@ -613,8 +615,14 @@ def store_mla_draft_context_kv(
                 continue
 
         assert attn.fused_qkv_a_proj is not None and attn.q_lora_rank is not None
-        qkv_lora = attn.fused_qkv_a_proj(context_states)[0]
-        kv_no_split = qkv_lora[..., attn.q_lora_rank :].contiguous()
+        if project_kv_only and slots is not None and context_states.dtype == torch.bfloat16:
+            # Ordinary context writes consume only the KV rows. Slice the live
+            # weight so reloading it also updates the context projection.
+            kv_weight = attn.fused_qkv_a_proj.weight[attn.q_lora_rank :]
+            kv_no_split = torch.ops.vllm.unquantized_gemm(context_states, kv_weight, None)
+        else:
+            qkv_lora = attn.fused_qkv_a_proj(context_states)[0]
+            kv_no_split = qkv_lora[..., attn.q_lora_rank :].contiguous()
         if slots is not None:
             attn.impl.exec_kv_prefill(kv_no_split, cos, sin, cache, slots, return_bf16_kv=False)
 
@@ -1026,12 +1034,18 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         prefix_delta: PrefixDelta | None = None,
         *,
         defer_shared_add: bool = False,
+        aux_hidden_states: list[torch.Tensor] | None = None,
         **kwargs,
     ):
         if self.use_attn_residuals:
             assert residual is not None
             return self.forward_attn_residual(
-                positions, hidden_states, residual, prefix_delta, defer_shared_add=defer_shared_add
+                positions,
+                hidden_states,
+                residual,
+                prefix_delta,
+                defer_shared_add=defer_shared_add,
+                aux_hidden_states=aux_hidden_states,
             )
         assert prefix_delta is None
         return super().forward(positions, hidden_states, residual, **kwargs)
@@ -1078,6 +1092,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         prefix_delta: PrefixDelta | None,
         *,
         defer_shared_add: bool = False,
+        aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, PrefixDelta]:
         """Run Kimi attention residuals with Ascend attention and MoE.
 
@@ -1090,6 +1105,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # second result, whereas upstream's `_apply_attn_res` mutates
         # `prefix_sum` in place; capture it explicitly to mirror upstream.
         if isinstance(prefix_delta, tuple):
+            # The preceding layer must finish its expert add before an aux tap.
+            assert aux_hidden_states is None
             shared, routed = prefix_delta
             hidden_states, prefix_sum = torch.ops._C_ascend.attn_res_fwd_with_expert_add(
                 hidden_states,
@@ -1105,9 +1122,17 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
                 self.block_write_idx if self.is_block_write_layer else -1,
             )
         else:
-            hidden_states, prefix_sum, _ = self.prepare_attn_residual(
-                hidden_states, block_residual, addend=prefix_delta
+            hidden_states, prefix_sum, materialized = self.prepare_attn_residual(
+                hidden_states,
+                block_residual,
+                addend=prefix_delta,
+                return_materialized=aux_hidden_states is not None,
             )
+            if aux_hidden_states is not None:
+                # The draft consumes the mixture before the target's input RMSNorm.
+                aux_hidden_states.append(materialized)
+            # Otherwise this aliases the normalized input. Don't retain it through the MLP.
+            del materialized
         if self.is_block_write_layer:
             prefix_sum = None
 
@@ -1121,11 +1146,10 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused O-projection also returns a token shard on its fallback
         # path. Reducing it again would shrink the prefix relative to the bank.
         if self.use_sequence_parallel and not self.fuse_o_proj_mm_reduce_scatter:
-            if isinstance(self.self_attn, AscendKimiK3DeltaAttention):
-                tp_size = get_tensor_model_parallel_world_size()
-                num_pad_rows = (-hidden_states.shape[0]) % tp_size
-                if num_pad_rows > 0:
-                    hidden_states = pad_rows(hidden_states, num_pad_rows)
+            tp_size = get_tensor_model_parallel_world_size()
+            num_pad_rows = (-hidden_states.shape[0]) % tp_size
+            if num_pad_rows > 0:
+                hidden_states = pad_rows(hidden_states, num_pad_rows)
             hidden_states = sp_reduce_scatter(hidden_states)
 
         if prefix_sum is None:
@@ -1502,29 +1526,13 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
         ):
-            if materialized_aux and layer_idx in self.aux_hidden_state_layers:
-                # Capture the layer input before the layer consumes it. This
-                # fused call has no bank writeback, so it has no side effects
-                # on the residual state.
-                assert not isinstance(prefix_delta, tuple)
-                prefix_input = hidden_states + prefix_delta if prefix_delta is not None else hidden_states
-                aux_hidden_states.append(
-                    torch.ops._C_ascend.attn_res_fwd(
-                        prefix_input,
-                        None,
-                        residual,
-                        layer.self_attention_res_proj.weight,
-                        layer.self_attention_res_norm.weight,
-                        layer.self_attention_res_norm.variance_epsilon,
-                        layer.prev_valid_blocks,
-                        return_materialized=True,
-                    )[2]
-                )
+            capture_aux = materialized_aux and layer_idx in self.aux_hidden_state_layers
             hidden_states, residual, prefix_delta = layer(
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
                 prefix_delta=prefix_delta,
+                aux_hidden_states=aux_hidden_states if capture_aux else None,
                 # Aux capture, the PP handoff and the model output consume a
                 # single delta. Defer only when the next layer consumes it.
                 defer_shared_add=(

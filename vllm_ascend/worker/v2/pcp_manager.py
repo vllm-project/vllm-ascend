@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pp_group
@@ -449,7 +450,7 @@ class AscendPCPManager(PCPManager):
                     prefill_runs_as_decode,
                 )
             }
-            local_flags = np.zeros(local_batch.num_reqs_after_padding, dtype=np.bool_)
+            local_flags: npt.NDArray[np.bool_] = np.zeros(local_batch.num_reqs_after_padding, dtype=np.bool_)
             local_flags[: local_batch.num_reqs] = np.fromiter(
                 (global_flags[int(req_state)] for req_state in local_batch.idx_mapping_np[: local_batch.num_reqs]),
                 dtype=np.bool_,

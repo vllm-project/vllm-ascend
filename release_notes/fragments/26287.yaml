@@ -1,0 +1,8 @@
+pr: 26287
+entries:
+  - category: feature
+    text: >-
+      Model Runner V2 now supports Entropy Verify with Block Verification.
+      To enable both, set `speculative_config.rejection_sample_method="block"`
+      and `additional_config.rejection_sampler_config.enable_entropy_verify=true`.
+      Entropy Verify remains off by default and can change the sampling distribution when enabled.

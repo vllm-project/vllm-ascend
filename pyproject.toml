@@ -18,8 +18,8 @@ requires = [
     "setuptools>=64",
     "setuptools-scm>=8",
     "transformers==5.19.0",
-    "torch-npu==2.13.0.post1",
-    "torch==2.13.0",
+    "torch-npu==2.13.0.post1+dev20261216",
+    "torch==2.13.0+cpu",
     "torchvision",
     "wheel",
     "msgpack",
@@ -33,7 +33,7 @@ requires = [
     "arctic-inference==0.1.1",
     "memfabric-hybrid===1.5.0.dev20261213",
     "memcache-hybrid===1.5.0.dev20261213",
-    "triton-ascend===3.6.0.post2"
+    "triton-ascend===3.6.0+dev20261215"
 ]
 build-backend = "setuptools.build_meta"
 
