@@ -483,7 +483,12 @@ def maybe_trans_nz(
         kwargs["customize_dtype"] = customize_dtype
     if input_dtype is not None:
         kwargs["input_dtype"] = input_dtype
-    return torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ, **kwargs)
+    try:
+        return torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ, **kwargs)
+    except RuntimeError:
+        # 310P: bf16 ND->FRACTAL_NZ TransData is unsupported in the op store.
+        # Fall back to ND layout; kernels consume ND weights via torch ops.
+        return weight
 
 
 def maybe_trans_nz_with_scale(

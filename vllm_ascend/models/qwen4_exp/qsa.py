@@ -51,7 +51,10 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 )
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
+from vllm_ascend._310p.hot import hot as _hot
+from vllm_ascend.device.device_config import is_310p as _is_310p
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from vllm.models.qwen4_exp.amd.qsa_indexer import apply_qsa_rmsnorm
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .topk_buffer import share_topk_buffer
 
@@ -289,10 +292,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             first_positions = first_positions[:, 0]
         pooled = pooled.reshape(-1, 1, self.index_head_dim)
         if not self._fused_norm_rope_eligible(pooled, first_positions):
-            return super().normalize_compressed_keys(
-                original_pooled,
-                original_positions,
-            )
+            # 310P bring-up: fp16 path. Upstream normalize assumes bf16-fused
+            # shapes; do norm+rope here directly.
+            from vllm_ascend.models.qwen4_exp.qsa import apply_qsa_rope  # reuse helper
+            keys = pooled.reshape(-1, self.index_head_dim)
+            keys = apply_qsa_rmsnorm(self.k_layernorm, keys).reshape(-1, 1, self.index_head_dim)
+            if getattr(self.rotary_emb, "mrope_section", None):
+                positions = first_positions.transpose(0, 1) if first_positions.dim() == 2 else first_positions
+            else:
+                positions = first_positions[:, 0] if first_positions.dim() == 2 else first_positions
+            return apply_qsa_rope(self.rotary_emb, positions, keys)
         return self._fused_norm_rope(
             pooled,
             self.k_layernorm,
@@ -886,6 +895,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         if vllm_config.parallel_config.prefill_context_parallel_size == 1:
             super().__init__(vllm_config=vllm_config, **kwargs)
+            self._setup_torch_qsa_310p(vllm_config)
             # Rebind as each layer is constructed to limit live allocations.
             share_topk_buffer(self)
             return
@@ -897,6 +907,30 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         super().__init__(vllm_config=local_config, **kwargs)
         # The raw/compressed cache owners were built by the same local constructor.
         self.indexer.configure_pcp_cache_backends(vllm_config)
+        self._setup_torch_qsa_310p(vllm_config)
+
+    def _setup_torch_qsa_310p(self, vllm_config: VllmConfig) -> None:
+        """Bind the 310P eager Torch QSA path (``_310p/models/qwen4_exp/qsa_torch``).
+
+        CANN ships no 310P GBSA / LightningIndexerV2 kernels, so 310P runs the
+        paged Torch reference: dense paged GQA while the sequence fits the
+        indexer budget, group selection plus paged gathers beyond it.
+        """
+        self._torch_qsa_310p = _is_310p()
+        self._dense_qsa_budget = 0
+        self._long_qsa_310 = False
+        if not self._torch_qsa_310p:
+            return
+        budget = int(vllm_config.model_config.hf_text_config.indexer_budget)
+        self._dense_qsa_budget = budget
+        self._long_qsa_310 = vllm_config.model_config.max_model_len > budget
+        if vllm_config.model_config.dtype == torch.float16:
+            # Keep every QSA cache in the serving dtype: the 310P Torch
+            # reference gathers and scatters these tensors directly.
+            self.kv_cache_torch_dtype = torch.float16
+            self.indexer.indexer_dtype = torch.float16
+            self.indexer.raw_key_cache.dtype = torch.float16
+            self.indexer.compressed_key_cache.dtype = torch.float16
 
     def _main_fused_norm_rope_eligible(
         self,
@@ -1005,6 +1039,43 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 raise RuntimeError("Fused QSA preparation requires an output gate")
             gate.copy_(projected_gate.view_as(gate))
 
+        if self._torch_qsa_310p:
+            if query is None or key is None or value is None:
+                raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+            qsa_torch = _hot("vllm_ascend._310p.models.qwen4_exp.qsa_torch")
+            if self._long_qsa_310:
+                qsa_torch.sparse_paged_qsa(
+                    self.indexer,
+                    hidden_states,
+                    positions,
+                    query,
+                    key,
+                    value,
+                    self.kv_cache,
+                    output,
+                    main_metadata,
+                    side_metadata,
+                    metadata[self.indexer.compressed_key_cache.prefix],
+                    self.impl.scale,
+                    self._dense_qsa_budget,
+                    layer_key=self.indexer.prefix,
+                )
+            else:
+                qsa_torch.dense_paged_qsa(
+                    query,
+                    key,
+                    value,
+                    self.kv_cache,
+                    output,
+                    main_metadata,
+                    side_metadata,
+                    self.impl.scale,
+                    self._dense_qsa_budget,
+                    share_request_kv=True,
+                    layer_key=self.indexer.prefix,
+                )
+            return
+
         # Main's indexer returns (selection, prepared main outputs); Ascend
         # fuses its own Q/K/V preparation, so the second element stays None.
         selected = self.indexer(
@@ -1045,6 +1116,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 seq_lens=side_metadata.seq_lens,
             )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]

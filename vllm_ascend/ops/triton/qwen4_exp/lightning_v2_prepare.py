@@ -3,6 +3,7 @@
 
 import math
 
+from vllm.platforms import current_platform
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -77,6 +78,15 @@ def prepare_qsa_lightning_v2_inputs(
     # length outputs span requests. Each store has its own bounds mask, so
     # covering the longest range is sufficient to initialize every output.
     # BLOCK_SIZE controls vector tiling, independently of the compression ratio.
+    # 310P: torch mirror of the prepare kernel.
+    if not current_platform.is_cuda_alike():
+        lengths = sequence_lengths.to(torch.int64)
+        compressed = lengths // compress_ratio
+        residual = lengths - compressed * compress_ratio
+        starts = query_start_loc.to(torch.int64)
+        cu_q = torch.minimum(starts, torch.full_like(starts, rows))
+        weights.fill_(score_weight)
+        return weights, cu_q, compressed, residual
     block_size = 256
     grid = (triton.cdiv(max(requests + 1, weights.numel()), block_size),)
     _prepare_qsa_lightning_v2_inputs_kernel[grid](

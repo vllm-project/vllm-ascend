@@ -401,6 +401,7 @@ class Ascend310PSampler:
     def __call__(self, logits: torch.Tensor, input_batch) -> SamplerOutput:
         self._maybe_bind_vocab_size(logits.shape[-1])
 
+
         expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping_np = input_batch.idx_mapping_np
         num_reqs = input_batch.num_reqs

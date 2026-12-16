@@ -15,7 +15,7 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from typing_extensions import Self
@@ -229,6 +229,88 @@ class AscendQwen4ExpForCausalLM(upstream_model.Qwen4ExpForCausalLM):
     def get_model_state_cls():
         from .model_state import AscendQwen4ExpModelState
 
+        # 310P bring-up (_310p_mixin): compose the Triton-free 310P model
+        # state mixin so custom_sampler() installs Ascend310PSampler.
+        from vllm_ascend.device.device_config import is_310p
+        if is_310p():
+            from vllm_ascend._310p.worker.v2.model_state import _Ascend310PModelStateMixin
+
+            import numpy as np_
+
+            class _Qwen4Exp310StateMixin:
+                """CPU-first postprocess for the mamba acceptance state.
+
+                The upstream MambaHybrid postprocess reads a device-side
+                idx_mapping with per-row .item() syncs; under PIECEWISE graph
+                replay the buffer it reads is capture-stale and yields garbage
+                indices (out-of-bounds crash on the first sampled step).
+                Computing the acceptance counts on the host keeps the step
+                free of stale reads.
+                """
+
+                _num_accepted_tokens_cpu: Any
+
+                def postprocess_state(
+                    self,
+                    idx_mapping: torch.Tensor,
+                    num_sampled: torch.Tensor | int,
+                    num_computed_tokens: torch.Tensor | None = None,
+                ) -> None:
+                    num_reqs = idx_mapping.shape[0]
+                    import os as _os
+                    if _os.environ.get("PW_BREADCRUMB") == "1":
+                        from vllm.distributed import get_tensor_model_parallel_rank as _rk
+                        with open(f"/logs/pw_bc_r{_rk()}.txt", "a") as _f:
+                            _f.write(f"pp_state enter nr={num_reqs}\n")
+                    if num_reqs:
+                        idx_np = (
+                            idx_mapping.numpy()
+                            if idx_mapping.is_cpu
+                            else idx_mapping.cpu().numpy()
+                        )
+                        if isinstance(num_sampled, int):
+                            sampled_np = np_.full(
+                                num_reqs, max(num_sampled, 1), dtype=np_.int32
+                            )
+                        else:
+                            sampled_np = np_.maximum(
+                                num_sampled.numpy()
+                                if num_sampled.is_cpu
+                                else num_sampled.cpu().numpy(),
+                                1,
+                            )
+                        valid = idx_np >= 0
+                        accepted = self._num_accepted_tokens_cpu
+                        accepted[idx_np[valid]] = sampled_np[valid]
+                        self.num_accepted_tokens_gpu.copy_(
+                            torch.from_numpy(accepted), non_blocking=True
+                        )
+                        if _os.environ.get("PW_BREADCRUMB") == "1":
+                            from vllm.distributed import get_tensor_model_parallel_rank as _rk
+                            with open(f"/logs/pw_bc_r{_rk()}.txt", "a") as _f:
+                                _f.write("pp_state done\n")
+                    if self.recoverssm is not None:
+                        raise NotImplementedError(
+                            "RecoverSSM is not supported on the 310P Qwen4Exp path"
+                        )
+
+            class Composed(_Qwen4Exp310StateMixin, _Ascend310PModelStateMixin, AscendQwen4ExpModelState):
+                """310P Qwen4Exp state with CPU-first acceptance postprocess."""
+
+                def __init__(self, vllm_config, model, encoder_cache, device):
+                    # AscendQwen4ExpModelState.__init__ runs the full upstream
+                    # chain (MambaHybrid -> AscendState); the mixin adds the
+                    # CPU mirror of the acceptance counts afterwards.
+                    AscendQwen4ExpModelState.__init__(
+                        self, vllm_config, model, encoder_cache, device
+                    )
+                    self._num_accepted_tokens_cpu = np_.ones(
+                        self.max_num_reqs, dtype=np_.int32
+                    )
+
+            composed = Composed
+            return composed
+
         return AscendQwen4ExpModelState
 
 
@@ -265,6 +347,88 @@ class AscendQwen4ExpForConditionalGeneration(_AscendVLPreprocessMixin, upstream_
     @staticmethod
     def get_model_state_cls():
         from .model_state import AscendQwen4ExpModelState
+
+        # 310P bring-up (_310p_mixin): compose the Triton-free 310P model
+        # state mixin so custom_sampler() installs Ascend310PSampler.
+        from vllm_ascend.device.device_config import is_310p
+        if is_310p():
+            from vllm_ascend._310p.worker.v2.model_state import _Ascend310PModelStateMixin
+
+            import numpy as np_
+
+            class _Qwen4Exp310StateMixin:
+                """CPU-first postprocess for the mamba acceptance state.
+
+                The upstream MambaHybrid postprocess reads a device-side
+                idx_mapping with per-row .item() syncs; under PIECEWISE graph
+                replay the buffer it reads is capture-stale and yields garbage
+                indices (out-of-bounds crash on the first sampled step).
+                Computing the acceptance counts on the host keeps the step
+                free of stale reads.
+                """
+
+                _num_accepted_tokens_cpu: Any
+
+                def postprocess_state(
+                    self,
+                    idx_mapping: torch.Tensor,
+                    num_sampled: torch.Tensor | int,
+                    num_computed_tokens: torch.Tensor | None = None,
+                ) -> None:
+                    num_reqs = idx_mapping.shape[0]
+                    import os as _os
+                    if _os.environ.get("PW_BREADCRUMB") == "1":
+                        from vllm.distributed import get_tensor_model_parallel_rank as _rk
+                        with open(f"/logs/pw_bc_r{_rk()}.txt", "a") as _f:
+                            _f.write(f"pp_state enter nr={num_reqs}\n")
+                    if num_reqs:
+                        idx_np = (
+                            idx_mapping.numpy()
+                            if idx_mapping.is_cpu
+                            else idx_mapping.cpu().numpy()
+                        )
+                        if isinstance(num_sampled, int):
+                            sampled_np = np_.full(
+                                num_reqs, max(num_sampled, 1), dtype=np_.int32
+                            )
+                        else:
+                            sampled_np = np_.maximum(
+                                num_sampled.numpy()
+                                if num_sampled.is_cpu
+                                else num_sampled.cpu().numpy(),
+                                1,
+                            )
+                        valid = idx_np >= 0
+                        accepted = self._num_accepted_tokens_cpu
+                        accepted[idx_np[valid]] = sampled_np[valid]
+                        self.num_accepted_tokens_gpu.copy_(
+                            torch.from_numpy(accepted), non_blocking=True
+                        )
+                        if _os.environ.get("PW_BREADCRUMB") == "1":
+                            from vllm.distributed import get_tensor_model_parallel_rank as _rk
+                            with open(f"/logs/pw_bc_r{_rk()}.txt", "a") as _f:
+                                _f.write("pp_state done\n")
+                    if self.recoverssm is not None:
+                        raise NotImplementedError(
+                            "RecoverSSM is not supported on the 310P Qwen4Exp path"
+                        )
+
+            class Composed(_Qwen4Exp310StateMixin, _Ascend310PModelStateMixin, AscendQwen4ExpModelState):
+                """310P Qwen4Exp state with CPU-first acceptance postprocess."""
+
+                def __init__(self, vllm_config, model, encoder_cache, device):
+                    # AscendQwen4ExpModelState.__init__ runs the full upstream
+                    # chain (MambaHybrid -> AscendState); the mixin adds the
+                    # CPU mirror of the acceptance counts afterwards.
+                    AscendQwen4ExpModelState.__init__(
+                        self, vllm_config, model, encoder_cache, device
+                    )
+                    self._num_accepted_tokens_cpu = np_.ones(
+                        self.max_num_reqs, dtype=np_.int32
+                    )
+
+            composed = Composed
+            return composed
 
         return AscendQwen4ExpModelState
 

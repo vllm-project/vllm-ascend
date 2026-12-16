@@ -189,7 +189,11 @@ class Qwen4ExpPreparedInputAdapter:
                     layer._qsa_prepared_cos_sin = prepared
                 continue
             safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
-            gathered = cache[safe_positions]
+            # 310P: aclnnIndex rejects BF16 inputs (soc < 910B). Gather via fp32.
+            if cache.is_npu and cache.dtype == torch.bfloat16:
+                gathered = cache.float()[safe_positions].to(torch.bfloat16)
+            else:
+                gathered = cache[safe_positions]
             target_dtype = layer.q_norm.weight.dtype
             if gathered.device != layer.q_norm.weight.device:
                 gathered = gathered.to(layer.q_norm.weight.device)

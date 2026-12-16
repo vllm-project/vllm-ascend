@@ -29,7 +29,15 @@ from vllm_ascend.utils import maybe_trans_nz
 
 class AscendUnquantizedEmbeddingMethod310(UnquantizedEmbeddingMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.weight_nz = maybe_trans_nz(layer.weight)
+        w = layer.weight
+        if not w.is_npu:
+            w = w.to(torch.device("npu", torch.npu.current_device()))
+            layer.weight = torch.nn.Parameter(w, requires_grad=False)
+        try:
+            layer.weight_nz = maybe_trans_nz(layer.weight)
+        except RuntimeError:
+            # 310P: huge embedding tables may reject FRACTAL_NZ; ND is fine for F.embedding.
+            layer.weight_nz = layer.weight
 
     def apply(
         self,

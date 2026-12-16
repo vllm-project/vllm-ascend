@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare per-query visible KV lengths for Qwen4Exp Union Prefill."""
 
+from vllm.platforms import current_platform
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -39,6 +40,15 @@ def prepare_qsa_visible_lengths(
     if visible_lengths.shape[0] < rows:
         raise ValueError("QSA visible-length buffer is too small")
     if rows == 0:
+        return
+    if not current_platform.is_cuda_alike():
+        # 310P: torch mirror
+        req = token_to_req[:rows].to(torch.int64)
+        req = torch.where(req < 0, req + seq_lens.shape[0], req)
+        req = req.clamp(0, seq_lens.shape[0] - 1)
+        pos = logical_positions[:rows].to(torch.int32)
+        ln = seq_lens[req].to(torch.int32)
+        visible_lengths[:rows] = torch.minimum(torch.maximum(pos + 1, torch.zeros_like(pos)), ln)
         return
     _prepare_qsa_visible_lengths_kernel[(rows,)](
         logical_positions,

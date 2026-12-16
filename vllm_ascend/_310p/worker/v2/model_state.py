@@ -68,6 +68,11 @@ class _Ascend310PModelStateMixin:
 
     def _record_capture_seq_lens(self, seq_lens: torch.Tensor) -> None:
         """Record the largest captured view for each physical buffer."""
+        # Dynamically composed state classes (e.g. AscendQwen4Exp310ModelState)
+        # reuse their upstream __init__, which never created the capture map;
+        # lazy-init keeps the FULL-graph contract intact for them.
+        if not hasattr(self, "_capture_seq_lens_by_ptr"):
+            self._capture_seq_lens_by_ptr = {}
         data_ptr = seq_lens.data_ptr()
         recorded = self._capture_seq_lens_by_ptr.get(data_ptr)
         if recorded is None or seq_lens.numel() > recorded.numel():
@@ -75,6 +80,8 @@ class _Ascend310PModelStateMixin:
 
     def _refresh_capture_seq_lens(self, runtime_seq_lens: torch.Tensor) -> None:
         """Copy runtime lengths to buffers read by FULL graph replay."""
+        if not hasattr(self, "_capture_seq_lens_by_ptr"):
+            return
         for capture_seq_lens in self._capture_seq_lens_by_ptr.values():
             num_seq_lens = min(capture_seq_lens.numel(), runtime_seq_lens.numel())
             capture_seq_lens[:num_seq_lens].copy_(runtime_seq_lens[:num_seq_lens], non_blocking=True)

@@ -41,7 +41,212 @@ from vllm_ascend.ops.triton_ple import (
 )
 
 
+def _silu_cast(acc: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    # Match _store_ple_conv_output: cast conv result to the residual dtype
+    # before SiLU (mirrors F.conv1d materialization), then fuse.
+    conv = acc.to(dtype).to(torch.float32)
+    y = (conv * torch.sigmoid(conv)).to(dtype)  # conv_output materializes fp16
+    return y
+
+
+def _ple_conv_torch_generic(
+    inputs,
+    conv_weights,
+    conv_state,
+    residual,
+    outer_residual,
+    state_indices,
+    query_start_loc=None,
+    num_accepted_tokens=None,
+    has_initial_states=None,
+    spec_query_len=1,
+    token_indices=None,
+    dilation=1,
+    activation=0,
+    mode="decode",
+) -> None:
+    del activation  # the Triton kernels apply SiLU unconditionally
+    T, C = inputs.shape
+    # The wrapper passes the raw conv1d weight of shape [C, K]; the kernels
+    # index it as w[k, c] (weights_by_tap). Normalize to [K, C] here.
+    if conv_weights.shape[0] == C and conv_weights.shape[0] != conv_weights.shape[1]:
+        conv_weights = conv_weights.transpose(0, 1).contiguous()
+    K, _ = conv_weights.shape
+    state_len = (K - 1) * dilation
+    num_slots = conv_state.shape[0]
+    dev = inputs.device
+    dt = residual.dtype if residual is not None else inputs.dtype
+
+    if token_indices is not None:
+        eff_rows = token_indices.numel()
+        inputs = inputs[torch.as_tensor(token_indices, device=dev).long()] \
+            if False else inputs
+        T = eff_rows
+
+    if mode == "decode":
+        _decode(inputs, conv_weights, conv_state, residual, outer_residual,
+                state_indices, has_initial_states, token_indices,
+                dilation, state_len, dt)
+        return
+
+    # prefill / spec: token -> request via query_start_loc
+    qsl = query_start_loc.to(torch.int64)
+    num_reqs = state_indices.numel()
+    toks = torch.arange(T, device=dev, dtype=torch.int64)
+    req = torch.searchsorted(qsl[1:], toks, right=True).clamp(max=num_reqs - 1)
+    q_start = qsl[req]
+    j = toks - q_start
+    total_real = int(qsl[num_reqs])
+    in_range = toks < total_real
+
+    sid = state_indices.to(torch.int64).clamp_(max=num_slots - 1)  # per-req slot
+    sid_r = sid[req]
+    state_ok = sid_r >= 0
+    sid_safe = torch.where(state_ok, sid_r, torch.zeros_like(sid_r))
+
+    if mode == "spec":
+        acc_per_tok = num_accepted_tokens.to(torch.int64)[req]
+        slot_off = acc_per_tok.sub(1).clamp_(0, spec_query_len - 1)
+    else:
+        slot_off = torch.zeros_like(req)
+    has_init = (has_initial_states.to(torch.int64)[req] != 0) \
+        if has_initial_states is not None else torch.ones_like(req, dtype=torch.bool)
+    read_state = state_ok & has_init
+    out_ok = in_range & state_ok if mode == "prefill" else in_range
+
+    base = conv_state[sid_safe]  # (T, window, C) view copy; rows reused below
+    acc = torch.zeros(T, C, dtype=torch.float32, device=dev)
+    for k in range(K):
+        h = j + dilation * k
+        from_state = h <= state_len - 1
+        state_tap = torch.where(
+            (from_state & read_state)[:, None],
+            base[torch.arange(T, device=dev), (h + slot_off).clamp_(max=conv_state.shape[1] - 1)],
+            torch.zeros(1, device=dev, dtype=base.dtype),
+        )
+        input_pos = q_start + h - state_len
+        safe_pos = input_pos.clamp_(min=0, max=T - 1)
+        input_tap = torch.where(
+            (~from_state & out_ok)[:, None],
+            inputs[safe_pos],
+            torch.zeros(1, device=dev, dtype=inputs.dtype),
+        )
+        tap = torch.where(from_state[:, None], state_tap, input_tap).to(torch.float32)
+        acc += conv_weights[k].to(torch.float32)[None, :] * tap
+
+    y = _silu_cast(acc, dt)
+    y = torch.where(out_ok[:, None], y, torch.zeros_like(y))
+    if residual is not None:
+        # Triton: (residual + conv_output) cast to dtype, then + outer in fp32.
+        y = (residual[:T].to(torch.float32) + y.to(torch.float32)).to(dt)
+    if outer_residual is not None:
+        y = (outer_residual[:T].to(torch.float32) + y.to(torch.float32)).to(dt)
+    if residual is not None:
+        residual[:T] = y
+    elif outer_residual is not None:
+        outer_residual[:T] = y
+
+    _writeback_prefill(inputs, conv_state, state_indices, qsl,
+                       has_initial_states, state_len, num_slots, mode,
+                       slot_off, spec_query_len)
+
+
+def _writeback_prefill(inputs, conv_state, state_indices, qsl,
+                       has_initial_states, state_len, num_slots, mode,
+                       slot_off, spec_query_len) -> None:
+    num_reqs = state_indices.numel()
+    sid = state_indices.to(torch.int64).clamp_(max=num_slots - 1)
+    for r in range(num_reqs):
+        q_start, q_end = int(qsl[r]), int(qsl[r + 1])
+        qlen = q_end - q_start
+        if qlen <= 0:
+            continue
+        slot = int(sid[r])
+        src_ok = slot >= 0
+        if not src_ok:
+            continue
+        off = int(slot_off[r]) if mode == "spec" else 0
+        width = state_len + (qlen - 1 if mode == "spec" else qlen)
+        src = conv_state[slot].clone()
+        for i in range(width):
+            if i >= conv_state.shape[1]:
+                break
+            m = (1 + i) if mode == "spec" else (qlen + i)
+            from_state = m <= state_len - 1
+            pos = q_start + m - state_len
+            if from_state:
+                value = src[min(off + m, src.shape[0] - 1)]
+            elif 0 <= int(pos) < inputs.shape[0]:
+                value = inputs[int(pos)]
+            else:
+                break  # beyond this request's tokens: nothing to append
+            conv_state[slot, i] = value
+
+
+def _decode(inputs, conv_weights, conv_state, residual, outer_residual,
+            state_indices, has_initial_states, token_indices,
+            dilation, state_len, dt) -> None:
+    T, C = inputs.shape
+    if conv_weights.shape[0] == C and conv_weights.shape[0] != conv_weights.shape[1]:
+        conv_weights = conv_weights.transpose(0, 1).contiguous()
+    K = conv_weights.shape[0]
+    num_slots = conv_state.shape[0]
+    dev = inputs.device
+    rows = token_indices if token_indices is not None else torch.arange(
+        T, device=dev, dtype=torch.int64)
+    n = int(rows.numel())
+    sid = state_indices[:n].to(torch.int64).clamp_(max=num_slots - 1) \
+        if state_indices.numel() >= n else state_indices.to(torch.int64)
+    state_ok = sid >= 0
+    has_init = (has_initial_states[:n].to(torch.int64) != 0) \
+        if has_initial_states is not None else state_ok
+
+    acc = torch.zeros(n, C, dtype=torch.float32, device=dev)
+    for k in range(K):
+        h = dilation * k
+        if h < state_len:
+            tap = torch.where(
+                (state_ok & has_init)[:, None],
+                conv_state[sid, h],
+                torch.zeros(1, device=dev, dtype=conv_state.dtype),
+            )
+        else:
+            tap = inputs[rows.long()]
+        acc += conv_weights[k].to(torch.float32)[None, :] * tap.to(torch.float32)
+
+    y = _silu_cast(acc, dt)
+    y = torch.where(state_ok[:, None], y, torch.zeros_like(y))
+    if residual is not None:
+        y = (residual[:n].to(torch.float32) + y).to(dt)
+    if outer_residual is not None:
+        y = (outer_residual[:n].to(torch.float32) + y.to(torch.float32)).to(dt)
+    if residual is not None:
+        residual[rows.long()] = y
+    elif outer_residual is not None:
+        outer_residual[rows.long()] = y
+
+    # fused state writeback: shift by one, append current token. The Triton
+    # kernel writes rows 0..STATE_LEN-1 unconditionally for state_ok slots
+    # (new rows come from state when has_init, else zeros via masked load).
+    tok_vals = inputs[rows.long()]
+    old = conv_state[sid].clone()  # (n, WIN, C) pre-update snapshot
+    for i in range(state_len):
+        if i < state_len - 1:
+            src = old[:, i + 1]
+        else:
+            src = tok_vals
+        src = torch.where((state_ok & has_init)[:, None], src,
+                          torch.zeros_like(src))
+        dst = torch.where(state_ok[:, None], src, old[:, i])
+        conv_state[sid, i] = dst.to(conv_state.dtype)
+
+
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
+    # 310P bring-up: triton kernels unavailable; route through a torch mirror.
+    from vllm.platforms import current_platform as _cp
+    if not _cp.is_cuda_alike():
+        _ple_conv_torch_generic(*args, mode=mode, **kwargs)
+        return
     if mode == "prefill":
         ple_conv_prefill(*args, **kwargs)
     elif mode == "decode":

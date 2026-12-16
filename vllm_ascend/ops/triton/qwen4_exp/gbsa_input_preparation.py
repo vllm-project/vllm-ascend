@@ -116,6 +116,44 @@ def prepare_qsa_gbsa_inputs(
     if rows == 0:
         cu_query.zero_()
         return sparse_idx, sparse_count, visible, cu_query, row_table
+
+    from vllm.platforms import current_platform as _cp
+    if not _cp.is_cuda_alike():
+        # 310P: pure-torch mirror of _prepare_qsa_gbsa_rows_kernel.
+        requests_count = seq_lens.shape[0]
+        req64 = token_to_req.to(torch.int64).clamp(min=-requests_count, max=requests_count - 1)
+        req64 = torch.where(req64 < 0, req64 + requests_count, req64)
+        pos32 = logical_positions.to(torch.int32)
+        len32 = seq_lens[req64].to(torch.int32)
+        current_visible = torch.minimum(torch.maximum(pos32 + 1, torch.zeros_like(pos32)), len32)
+
+        tail = compact_indices[:, groups:groups + 3].to(torch.int32)  # [rows, 3]
+        valid_tail = (tail >= 0) & (tail < len32.reshape(-1, 1))
+        tail_end = torch.where(valid_tail, tail + 1, torch.zeros_like(tail)).to(torch.int64).max(dim=1).values.to(torch.int32)
+        has_tail = valid_tail.any(dim=1)
+        visible_l = torch.where(has_tail, tail_end, (current_visible // 4) * 4)
+
+        grp = compact_indices[:, :groups].to(torch.int32)  # [rows, groups]
+        grp_valid = (grp >= 0) & (grp < (visible_l.reshape(-1, 1) // 4))
+        count = grp_valid.sum(dim=1).to(torch.int32)  # [rows]
+
+        # stable partition: valid keep prefix order, invalid go after count
+        prefix = grp_valid.to(torch.int64).cumsum(dim=1)
+        dest = torch.where(grp_valid, prefix - 1, count.reshape(-1, 1) + torch.arange(groups, device=grp.device).reshape(1, -1) - prefix)
+        dest = dest.to(torch.int64).clamp(min=0, max=groups - 1)
+        packed = torch.zeros_like(grp)
+        rows_idx = torch.arange(rows, device=grp.device).reshape(-1, 1).expand_as(dest)
+        packed[(rows_idx.reshape(-1), dest.reshape(-1))] = grp.reshape(-1)
+
+        for h in range(num_kv_heads):
+            sparse_idx[h] = packed
+            sparse_count[h] = count
+        visible.copy_(visible_l)
+        cu_query[0:rows] = torch.arange(rows, dtype=torch.int64, device=compact_indices.device)
+        cu_query[rows] = rows
+        row_table.copy_(block_table[:rows])
+        return sparse_idx, sparse_count, visible, cu_query, row_table
+
     group_block = triton.next_power_of_2(groups)
     _prepare_qsa_gbsa_rows_kernel[(rows,)](
         compact_indices,

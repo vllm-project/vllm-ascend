@@ -19,6 +19,14 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
 
+
+_HC_OPS_OK: bool = hasattr(torch.ops.vllm, "qwen4_exp_ascend_grouped_gemma_rmsnorm")
+
+
+def _hc_custom_ops_available() -> bool:
+    """310P bring-up: compiled HC ops may be absent; decided at import time."""
+    return _HC_OPS_OK
+
 @triton.jit
 def _grouped_gemma_rmsnorm_kernel(
     x_ptr,
@@ -63,6 +71,8 @@ def _grouped_gemma_rmsnorm(
     eps: float,
     num_groups: int,
 ) -> torch.Tensor:
+    if x.device.type == "npu" and not _hc_custom_ops_available():
+        return _fallback_grouped_gemma_rmsnorm(x, weight, eps, num_groups)
     num_groups = int(num_groups)
     eps = float(eps)
     if x.ndim != 2:
@@ -97,7 +107,6 @@ def _grouped_gemma_rmsnorm(
     return output
 
 
-@triton.jit
 def _hc_silu_kernel(
     x_ptr,
     output_ptr,
@@ -147,7 +156,6 @@ def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
     return output
 
 
-@triton.jit
 def _hc_gate_mix_kernel(
     x_ptr,
     gate_ptr,
@@ -312,7 +320,6 @@ def _hc_gate_mix(
     return output
 
 
-@triton.jit
 def _hc_combine_kernel(
     residual_ptr,
     block_output_ptr,
@@ -435,7 +442,6 @@ def _validate_combine_final_inputs(
     return rows, group_dim
 
 
-@triton.jit
 def _hc_combine_final_kernel(
     residual_ptr,
     block_output_ptr,
@@ -550,7 +556,6 @@ def combine_final(
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
 
 
-@triton.jit
 def _hc_combine_norm_kernel(
     residual_ptr,
     block_output_ptr,
@@ -782,13 +787,13 @@ def grouped_gemma_rmsnorm(
     eps: float,
     num_groups: int,
 ) -> torch.Tensor:
-    if x.device.type != "npu":
+    if x.device.type != "npu" or not _hc_custom_ops_available():
         return _fallback_grouped_gemma_rmsnorm(x, weight, eps, num_groups)
     return torch.ops.vllm.qwen4_exp_ascend_grouped_gemma_rmsnorm(x, weight, eps, num_groups)
 
 
 def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
-    if x.device.type != "npu":
+    if x.device.type != "npu" or not _hc_custom_ops_available():
         return F.silu(x.float() / hc_count).to(x.dtype)
     return torch.ops.vllm.qwen4_exp_ascend_hc_silu(x, hc_count)
 
@@ -798,7 +803,7 @@ def hc_gate_mix(
     gate: torch.Tensor,
     hc_count: int,
 ) -> torch.Tensor:
-    if x.device.type != "npu":
+    if x.device.type != "npu" or not _hc_custom_ops_available():
         return _fallback_hc_gate_mix(x, gate, hc_count)
     return torch.ops.vllm.qwen4_exp_ascend_hc_gate_mix(x, gate, hc_count)
 
@@ -809,7 +814,7 @@ def hc_combine(
     injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    if residual.device.type != "npu":
+    if residual.device.type != "npu" or not _hc_custom_ops_available():
         return _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine(residual, block_output, injection_logits, hc_count)
 
@@ -822,7 +827,7 @@ def hc_combine_norm(
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if residual.device.type != "npu":
+    if residual.device.type != "npu" or not _hc_custom_ops_available():
         combined = _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
         normalized = _fallback_grouped_gemma_rmsnorm(combined, norm_weight, eps, hc_count)
         return combined, normalized

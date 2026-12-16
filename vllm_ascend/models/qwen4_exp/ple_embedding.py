@@ -89,7 +89,9 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         logger.info("PLE registered host table released")
 
     def allocate_embedding_weight(self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype) -> torch.Tensor:
-        allowed = (self._weight_dtype, self._scale_dtype) if self._quantized else (torch.bfloat16,)
+        # 310P bring-up: bf16 kernels are largely absent on this SoC; serve the
+        # PLE host table in fp16 when the model dtype demands it.
+        allowed = (self._weight_dtype, self._scale_dtype) if self._quantized else (torch.bfloat16, torch.float16)
         if dtype not in allowed:
             raise ValueError(f"Unsupported PLE host storage dtype: {dtype}")
         device = torch.device("npu", torch.npu.current_device())

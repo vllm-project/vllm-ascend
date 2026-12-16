@@ -190,9 +190,27 @@ def qsa_union_gbsa_attention(
 
     if block_table.shape[1] * GBSA_PAGE_SIZE > (1 << 23):
         raise ValueError("Union index encoding exceeds exact FP32 sort range")
-    union_inputs = build_qsa_union_inputs_from_compact(
-        compact_indices, prepared.visible_lengths, prepared.group_row_map
-    )
+    try:
+        union_inputs = build_qsa_union_inputs_from_compact(
+            compact_indices, prepared.visible_lengths, prepared.group_row_map
+        )
+    except (AttributeError, RuntimeError):
+        # 310P: _C_ascend.qsa_union_inputs absent. Derive per-row groups and
+        # counts from the compact buffer, then run the torch union builder.
+        _groups = compact_indices.shape[1] - 3
+        _grp = compact_indices[:, :_groups].to(torch.int32)
+        _tail = compact_indices[:, _groups:].to(torch.int32)
+        _pos = logical_positions.to(torch.int32).reshape(-1)
+        _req = token_to_req.to(torch.int64).clamp(0, seq_lens.shape[0] - 1)
+        _len32 = seq_lens[_req].to(torch.int32)
+        _vis = torch.minimum(_pos + 1, _len32)
+        _gvalid = (_grp >= 0) & (_grp < (_vis.reshape(-1, 1) // 4))
+        _cnt = _gvalid.sum(dim=1, dtype=torch.int32)
+        _sparse_idx = _grp.reshape(1, -1, _groups)
+        _sparse_count = _cnt.reshape(1, -1)
+        union_inputs = _build_qsa_union_inputs_torch(
+            _sparse_idx, _sparse_count, _vis.to(torch.int32)
+        )
     cu_q = prepared.cu_q
     selected_lengths = prepared.seq_lens
     selected_table = prepared.block_table
@@ -233,9 +251,27 @@ def qsa_union_gbsa_attention_batch(
         raise ValueError("Each packed query segment must have one request")
     if block_table.shape[1] * GBSA_PAGE_SIZE > (1 << 23):
         raise ValueError("Union index encoding exceeds exact FP32 sort range")
-    union_inputs = build_qsa_union_inputs_from_compact(
-        compact_indices, prepared.visible_lengths, prepared.group_row_map
-    )
+    try:
+        union_inputs = build_qsa_union_inputs_from_compact(
+            compact_indices, prepared.visible_lengths, prepared.group_row_map
+        )
+    except (AttributeError, RuntimeError):
+        # 310P: _C_ascend.qsa_union_inputs absent. Derive per-row groups and
+        # counts from the compact buffer, then run the torch union builder.
+        _groups = compact_indices.shape[1] - 3
+        _grp = compact_indices[:, :_groups].to(torch.int32)
+        _tail = compact_indices[:, _groups:].to(torch.int32)
+        _pos = logical_positions.to(torch.int32).reshape(-1)
+        _req = token_to_req.to(torch.int64).clamp(0, seq_lens.shape[0] - 1)
+        _len32 = seq_lens[_req].to(torch.int32)
+        _vis = torch.minimum(_pos + 1, _len32)
+        _gvalid = (_grp >= 0) & (_grp < (_vis.reshape(-1, 1) // 4))
+        _cnt = _gvalid.sum(dim=1, dtype=torch.int32)
+        _sparse_idx = _grp.reshape(1, -1, _groups)
+        _sparse_count = _cnt.reshape(1, -1)
+        union_inputs = _build_qsa_union_inputs_torch(
+            _sparse_idx, _sparse_count, _vis.to(torch.int32)
+        )
     cu_q = prepared.cu_q
     table = prepared.block_table
     lengths = prepared.seq_lens

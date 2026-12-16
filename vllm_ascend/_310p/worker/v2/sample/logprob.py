@@ -24,4 +24,9 @@ def gather_logprobs(
     else:
         indices = token_ids_i64.to(torch.int32)
         values = token_logprobs
-    return LogprobsTensors(indices, values, token_ranks)
+    out = LogprobsTensors(indices, values, token_ranks)
+    import os as _os
+    if _os.environ.get("QSA_PROBE_TAG"):
+        with open("/logs/logprob_probe_%s.txt" % _os.environ["QSA_PROBE_TAG"], "a") as _f:
+            _f.write("gather type=%s num=%s idx=%s vals=%s ranks=%s" % (type(out).__name__, num_logprobs, tuple(indices.shape), tuple(values.shape), tuple(token_ranks.shape)) + chr(10))
+    return out

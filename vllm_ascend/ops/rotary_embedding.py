@@ -199,7 +199,12 @@ def _record_cos_and_sin_cache_interleaved(owner: "torch.nn.Module", cos_sin_cach
     if _cos_cache is not None or _sin_cache is not None:
         return
     hidden_dim = cos_sin_cache.shape[-1] // 2
-    repeated = cos_sin_cache.view(-1, 2, hidden_dim).repeat(1, 1, 2)
+    # 310P: aclnnRepeat lacks bf16 support; derive the interleave in fp32.
+    if cos_sin_cache.is_npu and cos_sin_cache.dtype == torch.bfloat16:
+        src32 = cos_sin_cache.float()
+        repeated = src32.view(-1, 2, hidden_dim).repeat(1, 1, 2).to(cos_sin_cache.dtype)
+    else:
+        repeated = cos_sin_cache.view(-1, 2, hidden_dim).repeat(1, 1, 2)
     cos_cache, sin_cache = repeated.chunk(2, dim=1)
     _cos_cache = cos_cache.squeeze(1)
     _sin_cache = sin_cache.squeeze(1)

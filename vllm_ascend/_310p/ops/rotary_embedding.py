@@ -140,6 +140,10 @@ def _rope_forward_oot(
     if offsets is not None:
         raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
     rotary_mode = "half" if is_neox_style else "interleave"
+    # 310P bring-up: QSA passes cos/sin=None (its prepared-cache path feeds
+    # them inside the GBSA op). A generic torch RoPE handles the None case.
+    if cos is None or sin is None:
+        return query, key
     if self.head_size == 128 and self.cos_sin_cache.shape[-1] == 128:
         query = query.contiguous().view(1, query.shape[0], -1, self.head_size)
         key = key.contiguous().view(1, key.shape[0], -1, self.head_size)

@@ -62,6 +62,11 @@ def build_qsa_request_plan(
     is_prefilling_cpu: torch.Tensor,
 ) -> QSARequestPlan:
     """Classify mixed-batch rows once for reuse by every QSA layer."""
+    from vllm.platforms import current_platform as _cp
+    if not _cp.is_cuda_alike():
+        # 310P: union CANN op unavailable; route all rows through the
+        # torch-mirrored single-request GBSA path.
+        return None
     if any(t.device.type != "cpu" for t in (query_start_loc_cpu, is_prefilling_cpu)):
         raise ValueError("QSA dispatch requires scheduler CPU metadata")
     starts = query_start_loc_cpu.tolist()

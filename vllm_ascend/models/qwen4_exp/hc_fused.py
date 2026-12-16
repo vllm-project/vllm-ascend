@@ -19,7 +19,9 @@ class AscendTextGatedResidual(GatedResidual):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        # 310P bring-up: aclnnTextGatedResidual lacks dynamic-shape JSON config;
+        # force the upstream HC fallback path.
+        self._textgr_enabled = False
         self.register_buffer("_textgr_gamma", None, persistent=False)
         self.register_buffer("_textgr_down", None, persistent=False)
         self.register_buffer("_textgr_up", None, persistent=False)

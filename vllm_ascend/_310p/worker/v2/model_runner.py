@@ -815,9 +815,11 @@ class NPUModelRunner310V2(NPUModelRunner):
                 ) + spec.num_speculative_blocks
             max_num_blocks_per_group.append(max_num_blocks)
 
-        self.attn_groups, attn_cg_support, self.kernel_block_sizes = init_attn_backend(
+        self.qsa_family_caches = {}
+        self.attn_groups, attn_cg_support, kernel_block_sizes = init_attn_backend(
             kv_cache_config, self.vllm_config, self.device
         )
+        self.kernel_block_sizes = kernel_block_sizes
         self._adjust_kernel_block_sizes(kv_cache_config)
         self.block_tables = Ascend310PBlockTables(
             block_sizes=block_sizes,
@@ -911,23 +913,47 @@ class NPUModelRunner310V2(NPUModelRunner):
             if max_head_size > 256:
                 raise NotImplementedError(f"310P paged attention requires head_size <= 256, got {max_head_size}.")
             backend = self.attn_groups[group_id][0].backend
+            def _bs_val(bs):
+                if hasattr(bs, "base"):
+                    return int(bs.base)
+                return int(bs)
+            # 310P bring-up: hybrid QSA groups publish 128-only kernel blocks,
+            # but the dense FullAttention shard (block 640 / head 256) needs 64.
+            _extra_sizes = [s for s in (64, 32)
+                            if _ATTENTION_BLOCK_SIZE_LIMIT // max_head_size >= s
+                            and all(spec.block_size % s == 0 for spec in attention_specs)]
+            _supported = [getattr(b, "base", b) for b in backend.get_supported_kernel_block_sizes()]
+            _supported = _supported + [s for s in _extra_sizes if s not in _supported]
             supported_sizes = [
                 block_size
-                for block_size in backend.get_supported_kernel_block_sizes()
-                if block_size * max_head_size <= _ATTENTION_BLOCK_SIZE_LIMIT
-                and all(spec.block_size % block_size == 0 for spec in attention_specs)
+                for block_size in _supported
+                if _bs_val(block_size) * max_head_size <= _ATTENTION_BLOCK_SIZE_LIMIT
+                and all(spec.block_size % _bs_val(block_size) == 0 for spec in attention_specs)
             ]
             if not supported_sizes:
+                detail = [
+                    (type(s).__name__, int(s.block_size), int(s.head_size),
+                     [getattr(b, "base", b) for b in backend.get_supported_kernel_block_sizes()])
+                    for s in attention_specs
+                ]
                 raise NotImplementedError(
                     f"310P paged attention requires block_size * head_size <= {_ATTENTION_BLOCK_SIZE_LIMIT} "
-                    "and a kernel block size that divides every attention cache block size in the group."
+                    f"and a kernel block size that divides every attention cache block size in the group. "
+                    f"specs={detail} group={group_id}"
                 )
             self.kernel_block_sizes[group_id] = supported_sizes[0]
 
     def _init_kv_zero_meta(self) -> None:
         self.kv_block_zeroer = AscendKVBlockZeroer310V2(self.device, is_pin_memory_available())
+        def _310_groups():
+            for groups in self.attn_groups:
+                for group in groups:
+                    bm = getattr(group.backend, "__module__", "") + "." + type(group.backend).__name__
+                    if "qwen4_exp" in bm:
+                        continue
+                    yield group
         self.kv_block_zeroer.init_meta(
-            attn_groups_iter=(group for groups in self.attn_groups for group in groups),
+            attn_groups_iter=_310_groups(),
             kernel_block_sizes=self.kernel_block_sizes,
             cache_dtype=self.cache_config.cache_dtype,
             runner_only_attn_layers=getattr(self, "runner_only_attn_layers", set()),
@@ -1004,6 +1030,80 @@ class NPUModelRunner310V2(NPUModelRunner):
                 if isinstance(kv_cache_spec, AttentionSpec):
                     backend = cache_key[1]
                     kernel_block_size = cache_key[2]
+                    # 310P bring-up: QSA (GBSA) backend manages its own 128-page
+                    # cache layout and allocates in its own forward path; skip the
+                    # 310 NZ allocator entirely for it.
+                    _bm = getattr(backend, "__module__", "") + "." + backend.__name__
+                    if "qwen4_exp" in _bm and ("qsa" in _bm or "gdn" in _bm or "indexer" in _bm):
+                        # QSA-family layers (main K/V, raw index ring and
+                        # compressed index keys) use plain ND caches that are
+                        # kernel-page major: this runner hands kernel-granular
+                        # block tables to the QSA metadata builders, and the
+                        # Torch reference in _310p/models/qwen4_exp/qsa_torch.py
+                        # addresses the caches through cache.shape[1] rows per
+                        # block-table entry.
+                        block_size = int(kv_cache_spec.block_size)
+                        kernel_block = int(self.kernel_block_sizes[layer_group_ids[layer_name]])
+                        if block_size % kernel_block:
+                            raise NotImplementedError(
+                                f"310P QSA caches need a kernel block dividing {block_size}, got {kernel_block}."
+                            )
+                        pages_per_block = block_size // kernel_block
+                        pages = max(1, num_blocks) * pages_per_block
+                        from vllm.logger import logger as _lg
+
+                        for name in cache_layer_names:
+                            spec = layer_specs[name]
+                            if isinstance(spec, kv_cache_interface.CircularBufferSpec):
+                                # One page per request, capacity rows wide:
+                                # circular_qsa_slot_mapping addresses rows
+                                # as block_id * capacity + position % capacity
+                                # with capacity = spec.num_states.
+                                bound = torch.zeros(
+                                    max(1, num_blocks),
+                                    1,
+                                    int(spec.num_states),
+                                    int(spec.head_size),
+                                    dtype=spec.dtype,
+                                    device=self.device,
+                                )
+                                kv_caches[name] = bound
+                            elif int(getattr(spec, "tokens_per_state", 1)) != 1:
+                                rows = int(spec.num_states) // pages_per_block
+                                bound = torch.zeros(
+                                    pages,
+                                    1,
+                                    rows,
+                                    int(spec.head_size),
+                                    dtype=spec.dtype,
+                                    device=self.device,
+                                )
+                                kv_caches[name] = bound
+                            else:
+                                k_cache = torch.zeros(
+                                    pages,
+                                    kernel_block,
+                                    int(spec.num_kv_heads),
+                                    int(spec.head_size),
+                                    dtype=spec.dtype,
+                                    device=self.device,
+                                )
+                                v_cache = torch.zeros_like(k_cache)
+                                kv_caches[name] = (k_cache, v_cache)
+                            self.qsa_family_caches[name] = kv_caches[name]
+                            _c = kv_caches[name]
+                            _lg.info(
+                                "310P QSA cache alloc: %s %s bs=%s kb=%s -> %s %s",
+                                name,
+                                type(spec).__name__,
+                                block_size,
+                                kernel_block,
+                                [tuple(x.shape) for x in _c] if isinstance(_c, tuple) else tuple(_c.shape),
+                                str(_c[0].dtype) if isinstance(_c, tuple) else str(_c.dtype),
+                            )
+                        continue
+                    if not issubclass(backend, AscendAttentionBackend310):
+                        continue
                     if not issubclass(backend, AscendAttentionBackend310):
                         raise TypeError(f"310P selected unexpected attention backend {backend}.")
                     blocks_per_kv_block = kv_cache_spec.block_size // kernel_block_size
@@ -1363,6 +1463,11 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_batch: Ascend310PInputBatch,
         grammar_output: GrammarOutput | None,
     ):
+        import os as _os
+        if _os.environ.get("PW_BREADCRUMB") == "1":
+            from vllm.distributed import get_tensor_model_parallel_rank as _rk
+            with open(f"/logs/pw_bc_r{_rk()}.txt", "a") as _f:
+                _f.write(f"sample enter nr={input_batch.num_reqs}\n")
         # TODO: Refactor 310P sampling to use Triton Dispatcher after vLLM RFC
         # #45133 lands.
         logits = self.model.compute_logits(hidden_states[input_batch.logits_indices])
@@ -1374,7 +1479,8 @@ class NPUModelRunner310V2(NPUModelRunner):
             self._sampled_tokens_cpu = None
             # Penalties and bad words read host history. MTP also uses it
             # to prepare the next draft, including steps with no drafts.
-            if self.speculator is not None or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
+            _needs_hist = getattr(self.sampler, "needs_cpu_token_history", None)
+            if self.speculator is not None or (_needs_hist is not None and _needs_hist(input_batch.idx_mapping_np)):
                 self._sampled_tokens_cpu = sampler_output.sampled_token_ids.detach().to("cpu")
             num_reqs = input_batch.num_reqs
             np.copyto(
@@ -1468,6 +1574,11 @@ class NPUModelRunner310V2(NPUModelRunner):
                 valid_reqs,
                 last_tokens.to(self.req_states.last_sampled_tokens.dtype).view(-1, 1),
             )
+        import os as _os
+        if _os.environ.get("PW_BREADCRUMB") == "1":
+            from vllm.distributed import get_tensor_model_parallel_rank as _rk
+            with open(f"/logs/pw_bc_r{_rk()}.txt", "a") as _f:
+                _f.write(f"pre-postprocess nr={self._postprocess_idx_mapping_np.size}\n")
         self.model_state.postprocess_state(
             torch.from_numpy(self._postprocess_idx_mapping_np),
             num_sampled_cpu,

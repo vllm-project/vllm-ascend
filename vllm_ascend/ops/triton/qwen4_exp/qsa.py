@@ -369,7 +369,27 @@ def qsa_store_cache_rows(
 ) -> None:
     """Store fixed-width rows in a strided QSA cache."""
     if cache.device.type != "npu" or not HAS_TRITON:
-        raise RuntimeError("QSA NPU cache stores require Triton")
+        # 310P: simple advanced-indexing store.
+        slot = slot_mapping.reshape(-1).to(torch.int64)
+        n = min(slot.shape[0], rows.shape[0])
+        if n:
+            page = (slot[:n] // cache.shape[1]).to(torch.int64)
+            off = (slot[:n] % cache.shape[1]).to(torch.int64)
+            r = rows[:n].reshape(n, -1)[..., :cache.shape[3]].to(cache.dtype)
+            # loop writes (advanced indexing on bf16 is unreliable on 310P)
+            for i in range(n):
+                if int(slot[i]) < 0:
+                    continue  # pad sentinel slot: nothing to store
+                cache[int(page[i]), int(off[i]), 0] = r[i]
+            if not getattr(qsa_store_cache_rows, "_verified", False):
+                qsa_store_cache_rows._verified = True
+                try:
+                    with open("/logs/qsa_store_probe.txt", "w") as _pf:
+                        _pf.write(f"n={n} all_slots={slot[:n].tolist()} "
+                                  f"cache_shape={tuple(cache.shape)}")
+                except Exception:
+                    pass
+        return
     if cache.ndim != 4 or cache.shape[2] != 1:
         raise ValueError("QSA cache must be [pages, page_size, 1, width]")
     if not all(cache.shape):
@@ -458,7 +478,49 @@ def qsa_compress_groups_with_ratio(
     Both modes support positive compression ratios up to the state-ring size.
     """
     if raw_keys.device.type != "npu" or not HAS_TRITON:
-        raise RuntimeError("QSA NPU compression requires Triton")
+        # 310P bring-up: triton unavailable; torch mean-pool mirror.
+        rows_t = token_to_req.numel()
+        if rows_t == 0:
+            return None if compressed_cache is not None else (
+                torch.empty((0, 1, raw_keys.shape[2]), dtype=raw_keys.dtype, device=raw_keys.device),
+                torch.empty((0, 3), dtype=torch.int64, device=raw_keys.device),
+            )
+        # pooled[t] = mean over the compress window ending at t
+        ratio = max(1, int(compress_ratio))
+        pool_len = min(ratio, rows_t)
+        # Fixed-size windows; rows before the first full window average only
+        # their real members (matches the kernel's sum/count pooling).
+        pad_n = ratio - 1
+        pad = torch.zeros(pad_n, *raw_keys.shape[1:], dtype=raw_keys.dtype, device=raw_keys.device) if pad_n > 0 else raw_keys[:0]
+        padded = torch.cat([pad, raw_keys], dim=0)  # [rows_t + ratio-1, 1, hs]
+        windows = padded.unfold(0, ratio, 1).float()  # [rows_t, 1, ratio, hs]
+        row_counts = torch.clamp(
+            torch.arange(1, rows_t + 1, device=raw_keys.device, dtype=raw_keys.dtype), max=ratio
+        )  # [rows_t]: real members per window
+        pooled_t = (windows.sum(dim=-1) / row_counts.view(-1, 1, 1)).to(raw_keys.dtype)  # [rows, 1, hs]
+        idx_back = (torch.arange(rows_t, device=raw_keys.device) - (pool_len - 1)).clamp(min=0)
+        first_pos = raw_positions[idx_back, 0]  # [rows, 3] full rope positions
+        # upstream normalize expects the fused 128-width contract; pad heads.
+        _hs = pooled_t.shape[-1]
+        if _hs != 128:
+            _pad = torch.zeros(*pooled_t.shape[:-1], 128, dtype=pooled_t.dtype, device=pooled_t.device)
+            _pad[..., :_hs] = pooled_t
+            pooled_t = _pad
+        if compressed_cache is not None:
+            # normalized store path
+            if norm_weight is not None:
+                pf = pooled_t.float()
+                nf = norm_weight.float()
+                pooled_t = (pf * torch.rsqrt(pf.pow(2).mean(-1, keepdim=True) + norm_eps) * (1.0 + nf)).to(raw_keys.dtype)
+            slots = compressed_slots.to(torch.int64).clamp(min=0)
+            page = slots // 128
+            off = slots % 128
+            for i in range(rows_t):
+                if rope_cache is not None:
+                    rope_cache[page[i], off[i]] = raw_positions[i, 0]
+                compressed_cache[page[i], off[i], 0] = pooled_t[i, 0]
+            return None
+        return pooled_t, first_pos
     rows = token_to_req.numel()
     if compress_ratio <= 0:
         raise ValueError("QSA compression ratio must be positive")
