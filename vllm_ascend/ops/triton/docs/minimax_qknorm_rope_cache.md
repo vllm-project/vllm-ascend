@@ -70,7 +70,7 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_
 
 Unit tests cover the fusion guard, fallback, dummy and fake forwards, separate index projections, and cache-insertion order. NPU tests cover 1 to 8192 tokens, several head layouts, partial and full RoPE, shuffled and negative slots, untouched cache regions, non-contiguous inputs, empty inputs, and graph replay after `positions` or slots change. A3 large-prefill validation additionally samples output/cache correctness and latency at 32768, 65536, 131072, and 262144 tokens. Dynamic-cache cases use 3, 64, 5392, and 8192 blocks. Two FP8 cases are skipped when A5 is not available.
 
-The INT8 tests compare the C8 layouts against a two-step reference: a BF16-mode call of the same kernel provides the post-RoPE index/K rows (the quantization input the separate C8 path also uses), and a CPU `amax * (1/127)` + round-to-nearest-even chain provides the expected `(scale, int8)` pair (the main-cache V entries divide out the static per-channel table first). Scales and untouched-slot behavior (int8 stays 0, ledgers stay at their 1.0 initialization) are compared exactly; int8 entries are compared exactly except for a near-tie tolerance — a `|Δq| ≤ 1` difference is accepted only when the fp64 quotient is within `2^-16` of a `.5` boundary, because the on-device FP32 division is not IEEE-correctly-rounded and can flip the rounding direction of an exact tie (observed once in 64,896 elements; the pair stays self-consistent with the scale it was produced from, which is the scoring-op contract).
+The INT8 tests compare the C8 layouts against a two-step reference: a BF16-mode call of the same kernel provides the post-RoPE index/K rows (the quantization input the separate C8 path also uses), and a CPU `amax * (1/127)` + round-to-nearest-even chain provides the expected `(scale, int8)` pair (the main-cache V entries divide out the static per-channel table first). Scales, untouched slots and INT8 codes must match exactly, including halfway rounding cases.
 
 ## Compilation and performance regression tests
 
@@ -156,3 +156,46 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_u
 
 The same FP8-query tests are exposed to A5 PR CI through
 `tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache_fp8_a5.py`.
+
+## A3 packed INT8 queries
+
+The fused decode path can write INT8 main and index queries together with
+contiguous FP32 output scales of shape `[tokens, heads]` for each query.
+This applies to packed BF16 projections with INT8 main and index caches,
+one local KV head and sharded indexer pages. One normalization and rotation
+pass covers both projections. Cache writes still use the raw V rows.
+Each query is rounded to BF16 before per-head quantization. Index rows
+with zero amplitude use a positive scale of one as required by MsaIndexScoreV2.
+The caller passes the scales into the score and attention operators.
+Calls without scale buffers retain the original query dtypes and layout.
+
+### Full prefill tiles and accuracy
+
+MiniMax M3 uses tiled prefill for unpadded multiples of 32 BF16 rows or 16 C8 rows with NeoX
+rotation. Each contiguous BF16 row contains 16 Q heads, one K, one V,
+one index Q and one index K, each 128 wide with 64 rotary channels.
+Position and slot vectors are INT32 or INT64. Negative slots skip insertion.
+BF16 uses contiguous caches. C8 requires main page strides of 33,280 bytes
+and K-scale strides of 8,320 FP32 elements. Other shapes use the general
+kernel. BF16 groups four Q rows and 32 KV rows. C8 groups 16 rows for
+the smaller heads to bound live vector storage. Each grid is capped by
+both the number of vector cores and the number of complete tiles.
+The C8 wrapper passes page size, head width and validated page strides
+as compile-time constants. Index K and its scales have separate dense storage.
+
+Projection, weights and V calibration are read-only. K, V, index K,
+dynamic scales and supplied query scale buffers are updated in place.
+Lengths are runtime arguments. Head geometry, layout, epsilon and
+optional scale pointers distinguish compiled variants.
+
+The prefill test compares 4,096 rows against the same inputs with both
+tile switches off for BF16 and C8, using contiguous and scattered slots.
+Compare packed decode
+with BF16 RoPE followed by NPU dynamic quantization. Require identical
+INT8 codes. For floating outputs at least 99% must be within
+atol + rtol * abs(reference) and the maximum error must respect the cap.
+BF16 uses (rtol, atol, cap) = (2^-6, 2^-6, 1), FP32 uses (2^-10, 2^-16, 0.01).
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py -k 'packed_int8 or prefill_tile'
+```

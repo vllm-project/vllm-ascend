@@ -1,0 +1,4 @@
+pr: 25923
+entries:
+  - category: performance
+    text: MiniMax M3 sparse attention can now quantize packed queries during cache preparation and exchange compact indexer candidates across tensor-parallel ranks. Eligible configurations select these paths automatically.

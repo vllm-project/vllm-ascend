@@ -26,15 +26,18 @@ from vllm.utils.math_utils import round_up
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTINEL
 
 get_aicore_num: Callable[[], Any] | None
+get_vectorcore_num: Callable[[], Any] | None
 init_device_properties_triton: Callable[[], Any] | None
 
 try:
     from vllm_ascend.ops.triton.triton_utils import (
         get_aicore_num,
+        get_vectorcore_num,
         init_device_properties_triton,
     )
 except ImportError:
     get_aicore_num = None
+    get_vectorcore_num = None
     init_device_properties_triton = None
 
 # One sparse block == one KV page.
@@ -421,6 +424,14 @@ def _index_topk_postprocess_kernel(
 
 
 @triton.jit
+def _decode_forced_pages(num_blocks, TOPK: tl.constexpr, INIT_BLOCKS: tl.constexpr, LOCAL_BLOCKS: tl.constexpr):
+    recent = tl.maximum(num_blocks - LOCAL_BLOCKS, 0)
+    initial_count = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
+    recent_count = tl.minimum(num_blocks - recent, TOPK - initial_count)
+    return recent, initial_count, initial_count + recent_count
+
+
+@triton.jit
 def _index_topk_sorted_postprocess_kernel(
     ti_in_ptr,
     ti_out_ptr,
@@ -456,10 +467,7 @@ def _index_topk_sorted_postprocess_kernel(
     mask = (rows[:, None] < total_q) & (cols[None, :] < TOPK)
     read_cols = cols[None, :]
     if INIT_BLOCKS or LOCAL_BLOCKS:
-        recent = tl.maximum(num_blocks - LOCAL_BLOCKS, 0)
-        initial_count = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
-        recent_count = tl.minimum(num_blocks - recent, TOPK - initial_count)
-        forced_count = initial_count + recent_count
+        recent, initial_count, forced_count = _decode_forced_pages(num_blocks, TOPK, INIT_BLOCKS, LOCAL_BLOCKS)
         read_cols = tl.maximum(cols[None, :] - forced_count[:, None], 0)
     raw = tl.load(
         ti_in_ptr + head * stride_in_h + rows[:, None] * stride_in_q + read_cols * stride_in_t,
@@ -485,6 +493,60 @@ def _index_topk_sorted_postprocess_kernel(
         selected,
         mask,
     )
+
+
+@triton.jit(do_not_specialize=["rows", "tokens", "rank_stride", "decode_query_len"])
+def _merge_index_decode_topk16_kernel(
+    packed,
+    seq_lens,
+    indices,
+    counts,
+    rows,
+    tokens,
+    rank_stride,
+    decode_query_len,
+    SEQ_STRIDE: tl.constexpr,
+    WORLD: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    INIT_BLOCKS: tl.constexpr,
+    LOCAL_BLOCKS: tl.constexpr,
+):
+    topk: tl.constexpr = 16
+    col = tl.arange(0, WORLD * topk)
+    for row in range(tl.program_id(0), rows, tl.num_programs(0)):
+        token = row % tokens
+        seq_len = tl.load(seq_lens + token // decode_query_len * SEQ_STRIDE)
+        visible = tl.maximum(seq_len - decode_query_len + token % decode_query_len + 1, 0)
+        num_blocks = (visible + PAGE_SIZE - 1) // PAGE_SIZE
+        if INIT_BLOCKS or LOCAL_BLOCKS:
+            recent, initial_count, forced_count = _decode_forced_pages(num_blocks, topk, INIT_BLOCKS, LOCAL_BLOCKS)
+        else:
+            forced_count = 0
+        source = (col // topk) * rank_stride + (row * topk + col % topk) * 2
+        ids = tl.load(packed + source).to(tl.float32)
+        scores = tl.load(packed + source + 1).to(tl.float32, bitcast=True)
+        valid = ids >= 0
+        valid &= tl.abs(scores) < float("inf")
+        scores = tl.where(valid, scores, -float("inf"))
+        ranked = tl.extra.cann.extension.sort(scores, dim=0, descending=True)
+        ids = tl.where(valid, ids, float("inf"))
+        cutoff = tl.max(tl.where(col == topk - forced_count - 1, ranked, -float("inf")), axis=0)
+        priority = tl.where(scores > cutoff, -ids - 1.0, tl.where(scores == cutoff, ids, float("inf")))
+        eligible = tl.extra.cann.extension.sort(priority, dim=0, descending=False)
+        candidates = tl.where(eligible < 0, -eligible - 1.0, eligible)
+        if INIT_BLOCKS or LOCAL_BLOCKS:
+            winners = tl.gather(candidates, tl.maximum(col - forced_count, 0), 0)
+            forced = tl.where(col < initial_count, col, recent + col - initial_count)
+            winners = tl.where(col < forced_count, forced.to(tl.float32), winners)
+        else:
+            winners = candidates
+        valid = (col < tl.minimum(topk, num_blocks)) & (winners >= 0) & (winners < num_blocks)
+        count = tl.sum(valid.to(tl.int32), axis=0)
+        keys = tl.where(valid, winners, float("inf"))
+        ordered = tl.extra.cann.extension.sort(keys, dim=0, descending=False)
+        selected = tl.where(ordered == float("inf"), -1, ordered).to(tl.int32)
+        tl.store(indices + row * topk + col, selected, col < topk)
+        tl.store(counts + row, count)
 
 
 # ---------------------------------------------------------------------------
@@ -798,6 +860,48 @@ def minimax_m3_index_topk(
         topk_idx.stride(2),
     )
     return topk_idx
+
+
+def merge_index_decode_topk16(
+    packed: torch.Tensor,
+    seq_lens: torch.Tensor,
+    decode_query_len: int,
+    *,
+    init_blocks: int,
+    local_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge packed INT32 [TP, local_heads, tokens, 16, 2] page ID and score pairs for GBSA."""
+    if packed.dtype != torch.int32 or packed.ndim != 5 or packed.shape[-2:] != (16, 2):
+        raise ValueError("Expected INT32 packed candidates of shape [TP, local_heads, tokens, 16, 2]")
+    # AllGather may leave a gap between ranks, but the kernel flattens each rank's rows.
+    if not packed.shape[0] or not packed[0].is_contiguous():
+        raise ValueError("Expected contiguous packed candidates within each TP rank")
+    world, heads, tokens, topk, _ = packed.shape
+    rows = heads * tokens
+    indices = torch.empty((heads, tokens, topk), dtype=torch.int32, device=packed.device)
+    counts = torch.empty((heads, tokens), dtype=torch.int32, device=packed.device)
+    if not rows:
+        return indices, counts
+    if init_device_properties_triton is None or get_vectorcore_num is None:
+        raise RuntimeError("MiniMax TopK16 merge requires the Ascend Triton device utilities")
+    init_device_properties_triton()
+    _merge_index_decode_topk16_kernel[(min(rows, get_vectorcore_num()),)](
+        packed,
+        seq_lens,
+        indices,
+        counts,
+        rows,
+        tokens,
+        packed.stride(0),
+        decode_query_len,
+        seq_lens.stride(0),
+        world,
+        SPARSE_BLOCK_SIZE,
+        init_blocks,
+        local_blocks,
+        multibuffer=False,
+    )
+    return indices, counts
 
 
 def _decode_index_postprocess_sorted(

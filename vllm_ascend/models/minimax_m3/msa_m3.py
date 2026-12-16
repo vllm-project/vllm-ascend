@@ -43,7 +43,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -211,6 +211,23 @@ def _active_decode_num_reqs(
     if decode_query_len <= 0:
         return 0
     return min(num_decodes, num_decode_tokens // decode_query_len)
+
+
+def _prepare_prefill_lens(
+    metadata: CommonAttentionMetadata, start: int, end: int, query_lens_cpu: torch.Tensor, context_lens: torch.Tensor
+) -> torch.Tensor:
+    # PrefillNoCache means the entire KV sequence is the scheduled query.
+    # In particular, do not substitute optimistic host lengths after rejection.
+    if start == 0 and getattr(metadata, "attn_state", None) is AscendAttentionState.PrefillNoCache:
+        # A pageable host copy of zeros can serialize the pipeline.
+        context_lens.zero_()
+        return query_lens_cpu
+    kv_lens_cpu = metadata.seq_lens[start:end].detach().cpu()
+    context_lens.copy_(
+        (kv_lens_cpu - query_lens_cpu).to(device=context_lens.device, dtype=torch.int32, non_blocking=True),
+        non_blocking=True,
+    )
+    return kv_lens_cpu
 
 
 def _active_prefill_num_reqs(
@@ -549,14 +566,8 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             prefill_end = num_decodes + active_prefills
             prefill_query_lens_cpu = qsl_cpu[num_decodes + 1 : prefill_end + 1] - qsl_cpu[num_decodes:prefill_end]
             prefill_context_lens = self.context_len_buffer[num_decodes:prefill_end]
-            prefill_seq_lens_cpu = seq_lens[num_decodes:prefill_end].detach().cpu()
-            prefill_context_lens.copy_(
-                (prefill_seq_lens_cpu - prefill_query_lens_cpu).to(
-                    device=self.context_len_buffer.device,
-                    dtype=torch.int32,
-                    non_blocking=True,
-                ),
-                non_blocking=True,
+            prefill_seq_lens_cpu = _prepare_prefill_lens(
+                common_attn_metadata, num_decodes, prefill_end, prefill_query_lens_cpu, prefill_context_lens
             )
             prefill_start_loc = None
             if _USE_ASCENDC_INDEX_SCORE_PREFILL:
@@ -731,6 +742,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         self,
         index_query: torch.Tensor,
         packed_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        query_scale: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
@@ -773,6 +786,7 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                     local_blocks=self.local_blocks,
                     local_page_limits=d.local_page_limits,
                     local_start_loc=cast(torch.Tensor, d.start_loc),
+                    query_scale=query_scale[:num_decode_tokens] if query_scale is not None else None,
                 )
             elif _USE_ASCENDC_INDEX_SCORE_DECODE:
                 decode_topk, decode_select_num_idx = minimax_m3_index_decode_ascendc(
@@ -844,6 +858,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                 first_head = group.rank_in_group * self.num_index_heads // group.world_size
                 prefill_iq = prefill_iq[:, first_head : first_head + self.num_kv_heads].contiguous()
             if _USE_ASCENDC_INDEX_SCORE_PREFILL:
+                # Keep each request intact. Splitting at a page boundary changes
+                # the scorer's start_loc and can change TopK once the history exceeds K pages.
                 prefill_topk = minimax_m3_index_prefill_ascendc(
                     prefill_iq,
                     prefill_kv,
@@ -927,11 +943,15 @@ class AscendMiniMaxM3Indexer(nn.Module):
         self,
         index_query: torch.Tensor,
         packed_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        query_scale: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
+        if query_scale is not None:
+            return self.impl(index_query, query_scale=query_scale)
         if packed_query is None:
             return self.impl(index_query)
         return self.impl(index_query, packed_query)
@@ -1245,23 +1265,17 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             active_prefills = _active_prefill_num_reqs(num_prefills, num_prefill_tokens, qsl_cpu, num_decodes)
             prefill_end = num_decodes + active_prefills
             prefill_kv_lens = seq_lens[num_decodes:prefill_end]
-            prefill_kv_lens_cpu = prefill_kv_lens.detach().cpu()
+            prefill_query_lens_cpu = qsl_cpu[num_decodes + 1 : prefill_end + 1] - qsl_cpu[num_decodes:prefill_end]
+            prefill_context_lens = self.context_len_buffer[num_decodes:prefill_end]
+            prefill_kv_lens_cpu = _prepare_prefill_lens(
+                common_attn_metadata, num_decodes, prefill_end, prefill_query_lens_cpu, prefill_context_lens
+            )
             prefill_block_lens_cpu = torch.div(
                 prefill_kv_lens_cpu + self.block_size - 1,
                 self.block_size,
                 rounding_mode="floor",
             )
             max_kv_blocks = int(prefill_block_lens_cpu.max().item()) if prefill_block_lens_cpu.numel() else 0
-            prefill_query_lens_cpu = qsl_cpu[num_decodes + 1 : prefill_end + 1] - qsl_cpu[num_decodes:prefill_end]
-            prefill_context_lens = self.context_len_buffer[num_decodes:prefill_end]
-            prefill_context_lens.copy_(
-                (prefill_kv_lens_cpu - prefill_query_lens_cpu).to(
-                    device=self.context_len_buffer.device,
-                    dtype=torch.int32,
-                    non_blocking=True,
-                ),
-                non_blocking=True,
-            )
             cu_seqlens_q = self.prefill_cu_seqlens_q_buffer[: active_prefills + 1]
             torch.sub(
                 query_start_loc[num_decodes : prefill_end + 1],
@@ -1386,6 +1400,9 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             torch.Tensor | None,
         ],
         output: torch.Tensor,
+        *,
+        return_direct: bool = False,
+        query_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
@@ -1426,7 +1443,9 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     dtype=torch.float32,
                     device=query.device,
                 )
-            minimax_m3_sparse_attn_decode(
+            # A full decode bucket can pass the contiguous GBSA result directly to O projection.
+            direct = return_direct and not main_md.num_prefills and num_decode_tokens == output.shape[0]
+            decoded = minimax_m3_sparse_attn_decode(
                 q[:num_decode_tokens],
                 kv_cache,
                 decode_topk,
@@ -1434,16 +1453,19 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 d.seq_lens,
                 self.num_kv_heads,
                 self.scale,
-                out[:num_decode_tokens],
+                None if direct else out[:num_decode_tokens],
                 d.decode_query_len,
                 block_size=self.block_size,
                 select_num_idx=decode_select_num_idx,
                 dequant_scale=self._dequant_scale,
                 cu_seqlens_q=d.cu_seqlens_q,
                 gbsa_metadata_cache=d.gbsa_metadata_cache,
+                q_scale=query_scale[:num_decode_tokens] if query_scale is not None else None,
                 indices_are_sorted=_USE_ASCENDC_INDEX_SCORE_DECODE or _TRITON_DECODE_SUPPORTS_SORTED_INDICES,
                 **int8_scales,
             )
+            if direct:
+                return decoded.view_as(output)
 
         if main_md.num_prefills > 0:
             p = main_md.prefill
@@ -1451,6 +1473,9 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             prefill_counts = None
             if isinstance(prefill_topk, tuple):
                 prefill_topk, prefill_counts = prefill_topk
+            direct = (
+                return_direct and not num_decode_tokens and num_tokens == output.shape[0] and q.dtype == output.dtype
+            )
             # Prefill priority: Union -> native GBSA.
             if self.use_union_attention:
                 assert p.union_gbsa_metadata is not None
@@ -1460,7 +1485,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 elif not union_counts_match_indices(counts, prefill_topk):
                     # Recount and sort the actual selections when CANN returns incompatible counts.
                     counts = None
-                minimax_m3_sparse_attn_union(
+                result = minimax_m3_sparse_attn_union(
                     q[num_decode_tokens:],
                     kv_cache,
                     prefill_topk,
@@ -1472,11 +1497,13 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     p.max_query_len,
                     p.max_seq_len,
                     self.scale,
-                    out[num_decode_tokens:],
+                    None if direct else out[num_decode_tokens:],
                     p.union_gbsa_metadata[(self.num_heads, self.topk_blocks)],
                     select_num_idx=counts,
                     indices_are_sorted=counts is not None,
                 )
+                if direct:
+                    return result.view_as(output)
             else:
                 minimax_m3_sparse_attn(
                     q[num_decode_tokens:],
@@ -1883,32 +1910,32 @@ def minimax_m3_sparse_forward_fake(
 def minimax_m3_fused_sparse_forward(
     qkv: torch.Tensor,
     positions: torch.Tensor,
-    attn_output: torch.Tensor,
+    q_size: int,
     layer_name: str,
     index_qk: torch.Tensor | None = None,
-) -> None:
+) -> torch.Tensor:
     forward_context = get_forward_context()
+    output = qkv.new_empty((qkv.shape[0], q_size))
     if not isinstance(forward_context.attn_metadata, dict):
-        attn_output.zero_()
-        return
+        return output.zero_()
     layer = forward_context.no_compile_layers[layer_name]
-    layer._run_fused_sparse_attention(qkv, positions, attn_output, index_qk)
+    return layer._run_fused_sparse_attention(qkv, positions, output, index_qk)
 
 
 def minimax_m3_fused_sparse_forward_fake(
     qkv: torch.Tensor,
     positions: torch.Tensor,
-    attn_output: torch.Tensor,
+    q_size: int,
     layer_name: str,
     index_qk: torch.Tensor | None = None,
-) -> None:
-    return
+) -> torch.Tensor:
+    return qkv.new_empty((qkv.shape[0], q_size))
 
 
 direct_register_custom_op(
     op_name="minimax_m3_fused_sparse_forward",
     op_func=minimax_m3_fused_sparse_forward,
-    mutates_args=["attn_output"],
+    mutates_args=[],
     fake_impl=minimax_m3_fused_sparse_forward_fake,
     dispatch_key="PrivateUse1",
 )
