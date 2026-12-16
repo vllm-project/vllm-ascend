@@ -53,9 +53,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
-    AscendDeviceType,
     dispose_tensor,
-    get_ascend_device_type,
     is_rl_weight_update_enabled,
     npu_stream_switch,
     shared_expert_tp_enable,
@@ -75,10 +73,6 @@ SWIGLU_MX_QUANT_MODE = 2
 # required to keep each reduction within a single output row.
 DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT = 64
 DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH = 128
-
-SHARED_INT8_GATHER_TP_SIZE = 8
-SHARED_INT8_GATHER_HIDDEN_SIZE = 6144
-SHARED_INT8_GATHER_LOCAL_TOKENS = (2048, 4096)
 
 
 class SharedExpertParallelMode(Enum):
@@ -959,22 +953,15 @@ class AscendSharedExperts:
         """
         if (
             self.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
-            and get_ascend_device_type() == AscendDeviceType.A3
-            and self.moe_config.tp_group.world_size == SHARED_INT8_GATHER_TP_SIZE
-            and hidden_states.ndim == 2
-            and hidden_states.shape[1] == SHARED_INT8_GATHER_HIDDEN_SIZE
-            and hidden_states.shape[0] in SHARED_INT8_GATHER_LOCAL_TOKENS
-            and _EXTRA_CTX.num_tokens == hidden_states.shape[0] * SHARED_INT8_GATHER_TP_SIZE
-            and hidden_states.dtype == torch.bfloat16
             and getattr(self.layer, "expert_gate", None) is None
-            and self.quant_type == QuantType.W8A8
             and self._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
         ):
             # Dynamic quantization is row-local. Gather INT8 rows and their
             # FP32 scales in the same TP order as the original BF16 gather.
+            # Trim SP padding before Gate-Up, matching _gather_sp_input.
             x, scale = torch_npu.npu_dynamic_quant(hidden_states)
-            full_x = tensor_model_parallel_all_gather(x, dim=0)
-            full_scale = tensor_model_parallel_all_gather(scale.reshape(-1, 1), dim=0)
+            full_x = tensor_model_parallel_all_gather(x, dim=0)[: _EXTRA_CTX.num_tokens]
+            full_scale = tensor_model_parallel_all_gather(scale.reshape(-1, 1), dim=0)[: _EXTRA_CTX.num_tokens]
             return PreparedSharedExpertInput(
                 hidden_states=hidden_states,
                 is_gathered=True,
