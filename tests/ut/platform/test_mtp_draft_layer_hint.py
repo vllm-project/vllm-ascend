@@ -32,6 +32,7 @@ def test_mtp_draft_layers_without_speculative_config_are_reported():
     message = _warned_messages(logger_mock)[0]
     assert "--speculative-config" in message
     assert "1 MTP draft layer(s)" in message
+    assert "num_nextn_predict_layers" in message
     assert "glm5_next" in message
 
 
@@ -68,6 +69,37 @@ def test_multimodal_text_config_draft_layers_are_reported():
 
     assert len(logger_mock.warning_once.call_args_list) == 1
     assert "deepseek_v4_vision" in _warned_messages(logger_mock)[0]
+
+
+def test_qwen4_exp_mtp_num_hidden_layers_are_reported():
+    """Qwen4Exp declares its draft layers in ``mtp_num_hidden_layers`` only."""
+    hf_config = SimpleNamespace(model_type="qwen4_exp")
+    hf_text_config = SimpleNamespace(model_type="qwen4_exp_text", mtp_num_hidden_layers=1)
+    logger_mock = MagicMock()
+
+    with patch("vllm_ascend.platform.logger", logger_mock):
+        _warn_if_mtp_draft_layers_unused(_vllm_config(hf_config, hf_text_config=hf_text_config))
+
+    assert len(logger_mock.warning_once.call_args_list) == 1
+    message = _warned_messages(logger_mock)[0]
+    assert "1 MTP draft layer(s)" in message
+    assert "mtp_num_hidden_layers" in message
+    assert "num_nextn_predict_layers" not in message
+    assert "qwen4_exp" in message
+
+
+def test_text_config_only_model_type_is_reported():
+    """A model config that only populates ``hf_text_config`` is named by it."""
+    hf_text_config = SimpleNamespace(model_type="glm5_next_text", num_nextn_predict_layers=1)
+    logger_mock = MagicMock()
+
+    with patch("vllm_ascend.platform.logger", logger_mock):
+        _warn_if_mtp_draft_layers_unused(_vllm_config(None, hf_text_config=hf_text_config))
+
+    assert len(logger_mock.warning_once.call_args_list) == 1
+    message = _warned_messages(logger_mock)[0]
+    assert "glm5_next_text" in message
+    assert "unknown" not in message
 
 
 def test_missing_model_config_is_not_reported():
