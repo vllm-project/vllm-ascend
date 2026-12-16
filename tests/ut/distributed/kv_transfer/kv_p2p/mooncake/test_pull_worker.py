@@ -3875,6 +3875,19 @@ def test_persistent_replica_rr_staggers_mixed_parallel_dimensions_and_deployment
         ]
         assert set(step_sessions) == expected_8
 
+    # 6e. Non-positive remote interleave size (0 or negative) safely falls back without ZeroDivisionError.
+    for bad_interleave in (0, -1):
+        bad_pp_metadata = replace(dcp8_remote.metadata_by_pp_rank[0], cp_kv_cache_interleave_size=bad_interleave)
+        phase = unequal_il8_threads[2]._compute_layer_selection_phase(
+            0,
+            0,
+            bad_pp_metadata,
+            remote_pp_size=1,
+            remote_pcp_size=1,
+            remote_tp_size=8,
+        )
+        assert phase == 2
+
     # 7. DP2 x PP2 pulling from Prefill PP1 x PCP4 (complete validated metadata): covers all 4 distinct replicas.
     pcp4_remote = make_metadata_groups(
         engine_id="engine-pcp4",
