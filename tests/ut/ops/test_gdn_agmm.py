@@ -16,6 +16,7 @@ from vllm_ascend.patch.worker import patch_qwen3_5
 @pytest.fixture
 def case(monkeypatch):
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "CCU_SCHED")
+    monkeypatch.delenv("HCCL_ALGO", raising=False)
     profile = Mock()
     profile.supports.return_value = True
     monkeypatch.setattr(gdn_agmm, "get_current_hardware_profile", lambda: profile)
@@ -128,6 +129,14 @@ def test_fallback_precedes_collective(case, reason, monkeypatch):
     case.op.assert_not_called()
 
 
+def test_standalone_collective_override_skips_mc2(case, monkeypatch):
+    monkeypatch.setenv("HCCL_ALGO", "allgather:sole{level0=mesh};reducescatter:sole{level0=mesh}")
+    assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384) is None
+    case.op.assert_not_called()
+    monkeypatch.delenv("HCCL_ALGO")
+    assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384) is not None
+
+
 def test_decoder_reuses_gathered_input(case, monkeypatch):
     class Attention(torch.nn.Module):
         forward = gdn.AscendGatedDeltaNetAttention.forward_with_projection
@@ -141,7 +150,8 @@ def test_decoder_reuses_gathered_input(case, monkeypatch):
     attn.tp_size, attn.num_v_heads, attn.head_v_dim = 8, 8, 2
     attn.in_proj_qkvz = case.layer.in_proj_qkvz
     attn.in_proj_ba = Mock(return_value=(object(), None))
-    attn.out_proj = lambda x: (x, None)
+    partial = torch.empty(16384, 4096, device="meta", dtype=torch.bfloat16)
+    attn.out_proj = Mock(pcp_group=None, return_value=(partial, None))
     layer = Mock(
         spec=patch_qwen3_5.AscendQwen3_5DecoderLayer,
         use_attn_reduce_scatter_for_moe=True,
@@ -156,7 +166,8 @@ def test_decoder_reuses_gathered_input(case, monkeypatch):
     monkeypatch.setattr(patch_qwen3_5, "_QWEN3_5_LAYER_ORIGINAL_INIT", lambda *args, **kwargs: None)
     monkeypatch.setattr(patch_qwen3_5, "enable_dense_sp", lambda _: False)
     monkeypatch.setattr(patch_qwen3_5, "sp_all_gather", gather)
-    monkeypatch.setattr(patch_qwen3_5, "sp_reduce_scatter", lambda x: x)
+    reduce_scatter = Mock(return_value=case.shard)
+    monkeypatch.setattr(patch_qwen3_5, "sp_reduce_scatter", reduce_scatter)
     monkeypatch.setattr(patch_qwen3_5, "_sequence_parallel_dense_mlp_forward", lambda _, x: x)
     monkeypatch.setattr(gdn, "get_forward_context", lambda: case.context)
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", core, raising=False)
@@ -167,5 +178,7 @@ def test_decoder_reuses_gathered_input(case, monkeypatch):
     patch_qwen3_5.AscendQwen3_5DecoderLayer.forward(layer, case.shard, None, torch.arange(16384))
     hook.assert_called_once()
     gather.assert_not_called()
+    attn.out_proj.assert_called_once()
+    reduce_scatter.assert_called_once_with(partial)
     attn.in_proj_ba.assert_called_once_with(gathered)
     assert core.call_args.args[0] is projected

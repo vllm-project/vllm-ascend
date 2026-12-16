@@ -46,10 +46,8 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
-from vllm_ascend.ops.gdn_agmm import QWEN_SP_PREFILL_TOKENS, supports_gdn_agmm, supports_qwen_sp_fusion, try_gdn_agmm
+from vllm_ascend.ops.gdn_agmm import supports_gdn_agmm, try_gdn_agmm
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.ops.linear import AscendRowParallelLinear
-from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -269,7 +267,7 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             else:
                 hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
 
-        if use_sp and not getattr(self, "_attention_owns_reduce_scatter", False):
+        if use_sp:
             hidden_states = sp_reduce_scatter(hidden_states)
 
         # Fully Connected
@@ -306,55 +304,6 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         return hidden_states, residual
 
 
-# Limit the eager CCU path to the measured Qwen3.5 output projection tile.
-_MMRS_WEIGHT_SHAPE = (4096, 1024)
-
-
-class _QwenAttentionMMRS(SequenceParallelMMReduceScatterOp):
-    def _is_pure_prefill(self, metadata) -> bool:
-        # GDN counts speculative rows separately from ordinary decode rows.
-        return super()._is_pure_prefill(metadata) and not getattr(metadata, "num_spec_decodes", 0)
-
-
-def _install_attention_mmrs(layer, config: VllmConfig) -> bool:
-    """Move the SP reduction into a compatible attention output projection."""
-    if (
-        not layer.use_attn_reduce_scatter_for_moe
-        or not supports_qwen_sp_fusion(config)
-        or layer.layer_scale
-        or not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE)
-    ):
-        return False
-
-    if layer.layer_type == "linear_attention":
-        proj = layer.linear_attn.out_proj
-        name = layer.linear_attn.prefix
-    elif layer.layer_type == "full_attention":
-        proj = layer.self_attn.o_proj
-        name = layer.self_attn.attn.layer_name
-    else:
-        return False
-
-    if (
-        not isinstance(proj, AscendRowParallelLinear)
-        or proj.custom_op is not None
-        or getattr(proj, "pcp_group", None) is not None
-        or getattr(proj, "out_dtype", None) is not None
-        or getattr(proj, "weight", None) is None
-        or proj.weight.shape != _MMRS_WEIGHT_SHAPE
-    ):
-        return False
-
-    op = _QwenAttentionMMRS(
-        proj, attention_layer_name=name, min_tokens=QWEN_SP_PREFILL_TOKENS, max_tokens=QWEN_SP_PREFILL_TOKENS + 1
-    )
-    if not op.enabled:
-        return False
-    # Both the fused and ordinary MMRS paths now return a token shard.
-    proj.custom_op = op
-    return True
-
-
 _QWEN3_5_LAYER_ORIGINAL_INIT = Qwen3_5DecoderLayer.__init__
 
 
@@ -365,7 +314,6 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     prefix: str = "",
 ) -> None:
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
-    self._attention_owns_reduce_scatter = _install_attention_mmrs(self, vllm_config)
     dense_sp = enable_dense_sp(vllm_config)
     self._use_gdn_agmm = (
         layer_type == "linear_attention"
