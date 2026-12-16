@@ -273,6 +273,88 @@ class TestQwenMoEAdapter(unittest.TestCase):
         boundary = torch.ops.vllm.ascend_qwen_moe_eager
         self.assertEqual(sum(n.target == boundary for n in graphs[0].graph.nodes), 1)
 
+    def test_backend_capture_declaration_pins_only_safe_implementation(self):
+        backend = Mock(return_value="fused")
+        registry = Mock()
+        capability = NS(CAPTURE_SAFE="capture_safe")
+        with patch.dict(
+            sys.modules,
+            {
+                "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
+                "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
+                "flashinfer.fused_moe": NS(qwen_add_rms_norm_moe=backend),
+                "flashinfer.runtime": NS(GraphCapability=capability, get_global_registry=lambda: registry),
+            },
+        ):
+            for declaration, updates, safe in (
+                ("capture_safe", (), True),
+                ("not_capturable", (), False),
+                ("capture_safe", ("workspace",), False),
+            ):
+                with self.subTest(declaration=declaration, updates=updates):
+                    registry.graph_requirements.return_value = (declaration, updates)
+                    loaded = self.op.load_backend()
+                    self.assertEqual(getattr(loaded, "graph_capture_safe", False) is True, safe)
+                    if safe:
+                        self.assertEqual(loaded("input"), "fused")
+                        backend.assert_called_with("input", kernel_id=self.op.QWEN_A3_KERNEL)
+                    else:
+                        self.assertIs(loaded, backend)
+            registry.graph_requirements.side_effect = KeyError("old registry")
+            self.assertIs(self.op.load_backend(), backend)
+
+    def test_capture_boundary_selects_fusion_or_original_and_rejects_unsafe_backend(self):
+        x, residual = torch.ones(4, 8), torch.full((4, 8), 2.0)
+        adapter = Mock(graph_capture_safe=True, return_value=(x * 7, residual * 9))
+        layer = NS(
+            _qwen_moe_adapter=adapter,
+            post_attention_layernorm=Mock(side_effect=lambda x, r: (x + 1, r + 1)),
+            mlp=Mock(side_effect=lambda x: x * 5),
+        )
+        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
+        op = torch.ops.vllm.ascend_qwen_moe_capture
+        adapter.can_run.return_value = True
+        y, r = op(x, residual, "layer")
+        torch.testing.assert_close(y, x * 7)
+        torch.testing.assert_close(r, residual * 9)
+        adapter.can_run.return_value = False
+        y, r = op(x, residual, "layer")
+        torch.testing.assert_close(y, (x + 1) * 5)
+        torch.testing.assert_close(r, residual + 1)
+        adapter.graph_capture_safe = False
+        with (
+            patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: True), create=True),
+            self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "CAPTURE_SAFE"),
+        ):
+            self.op.qwen_moe_capture(NS(device=NS(type="npu")), residual, "layer")
+        self.assertEqual(layer.mlp.call_count, 1)
+
+    def test_adapter_traces_capture_or_legacy_op_from_fixed_capability(self):
+        for safe in (True, False):
+            with self.subTest(safe=safe):
+                adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock(graph_capture_safe=safe))
+                adapter.layer_name = "layer"
+                adapter.can_run = Mock(return_value=True)
+                adapter.backend = Mock(side_effect=lambda x, r, *args, **kwargs: (x * 3, r + 2))
+                self.op.get_forward_context.return_value = NS(
+                    no_compile_layers={"layer": NS(_qwen_moe_adapter=adapter)}
+                )
+                graphs = []
+
+                def compiler(gm, inputs, graphs=graphs):
+                    graphs.append(gm)
+                    return gm.forward
+
+                compiled = torch.compile(adapter.run, backend=compiler, fullgraph=True, dynamic=True)
+                for tokens in (4, 7):
+                    x = torch.ones(tokens, 2048)
+                    y, r = compiled(x, x)
+                    torch.testing.assert_close(y, x * 3)
+                    torch.testing.assert_close(r, x + 2)
+                op = torch.ops.vllm.ascend_qwen_moe_capture if safe else torch.ops.vllm.ascend_qwen_moe_eager
+                self.assertEqual(len(graphs), 1)
+                self.assertEqual(sum(n.target == op for n in graphs[0].graph.nodes), 1)
+
     def test_nz_round_trip_including_signed_nibbles(self):
         # Multiple E/K/N blocks detect permutations a uniform tensor cannot.
         packed = torch.arange(2 * 32 * 64).to(torch.int8).reshape(2, 32, 64)

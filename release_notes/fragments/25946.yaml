@@ -7,10 +7,10 @@ entries:
       using shared expert-weight storage.
       Enable it with ascend_fusion_config.qwen_add_rms_norm_moe set to auto or
       required, the matching Ascend910C FlashInfer wheel, and TASK_QUEUE_ENABLE=0.
-      P uses PIECEWISE when graphs are enabled: surrounding operations are
-      captured while the fused MoE executes eagerly outside capture. Explicit
-      eager execution remains available; the FlashInfer package need not support
-      direct capture of this operator.
+      P uses PIECEWISE when graphs are enabled. With an A3 FlashInfer package
+      declaring CAPTURE_SAFE, the fused MoE is captured and replayed inside
+      graph pieces. Older packages retain eager MoE execution between captured
+      pieces. Explicit eager execution remains available.
       D nodes, mixed-role engines and instances without KV transfer retain their
       original MoE and graph settings, including when required is configured.
       It is off by default, and unsupported configurations retain the original

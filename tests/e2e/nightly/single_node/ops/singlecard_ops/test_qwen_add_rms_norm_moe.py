@@ -174,56 +174,69 @@ class CapturedPiece(torch.nn.Module):
         return self.outputs
 
 
-@pytest.mark.parametrize("tokens", [1, 128])
+@pytest.mark.parametrize("tokens", [1, 128, 16384, 32768])
+@pytest.mark.parametrize("capture_moe", [False, True])
 @torch.inference_mode()
-def test_piecewise_replay_keeps_moe_eager(decoder, tokens):
+def test_piecewise_replay_selects_capture_or_legacy_boundary(decoder, tokens, capture_moe):
     from vllm.compilation.backends import split_graph
 
     from vllm_ascend.ops.fused_moe import qwen_add_rms_norm_moe as integration
 
     decoder.mlp.experts.router.top_k = 8
     backend = load_backend()
+    if capture_moe and getattr(backend, "graph_capture_safe", False) is not True:
+        pytest.skip("requires the A3 CAPTURE_SAFE FlashInfer package")
     calls = []
 
     def checked_backend(*args, **kwargs):
         capturing = torch.npu.is_current_stream_capturing()
         calls.append(capturing)
-        assert not capturing, "non-capturable FlashInfer must stay outside graph capture"
+        if not capture_moe:
+            assert not capturing, "non-capturable FlashInfer must stay outside graph capture"
         return backend(*args, **kwargs)
 
+    checked_backend.graph_capture_safe = capture_moe
     decoder._qwen_moe_adapter = QwenMoEAdapter(decoder, "required", checked_backend)
+    decoder._qwen_moe_adapter.layer_name = "test_layer"
 
     class Model(torch.nn.Module):
         def forward(self, attention, residual):
-            y, r = torch.ops.vllm.ascend_qwen_moe_eager(attention * 2, residual, "test_layer")
+            y, r = decoder._qwen_moe_adapter.run(attention * 2, residual)
             return y + 1, r + 1
 
     graph = torch.fx.symbolic_trace(Model())
     split, pieces = split_graph(graph, ["vllm::ascend_qwen_moe_eager"])
-    assert sum(piece.is_splitting_graph for piece in pieces) == 1
+    assert sum(piece.is_splitting_graph for piece in pieces) == (0 if capture_moe else 1)
     captured = []
     for piece in pieces:
         if not piece.is_splitting_graph:
             wrapped = CapturedPiece(piece.graph)
             setattr(split, piece.submod_name, wrapped)
             captured.append(wrapped)
-    assert len(captured) == 2
+    assert len(captured) == (1 if capture_moe else 2)
     generator = torch.Generator().manual_seed(6133)
     context = SimpleNamespace(no_compile_layers={"test_layer": decoder}, additional_kwargs={})
-    # No whole-graph capture: use the same partitioner as production, leave
-    # the split op eager, and replay the two surrounding captured pieces.
+    # The production partitioner includes the capture-safe MoE in the piece;
+    # legacy packages retain two surrounding pieces and an eager MoE boundary.
     with (
         patch.object(integration, "get_forward_context", return_value=context),
         patch("vllm_ascend.ascend_forward_context.get_forward_context", return_value=context),
     ):
-        for _ in range(2):
+        for _ in range(3):
             inputs = tuple(
                 (torch.randint(-4, 5, (tokens, 2048), generator=generator) / 16).bfloat16().npu() for _ in range(2)
             )
             expected = Model()(*inputs)
+            calls_before = len(calls)
             actual = split(*inputs)
             torch.npu.synchronize()
             torch.testing.assert_close(actual[0], expected[0], rtol=0.0156, atol=0.0156)
             torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
-    assert calls == [False] * 4
+            if capture_moe and calls_before > 1:
+                # Subsequent replay must not execute the Python backend again.
+                assert len(calls) == calls_before
+    if capture_moe:
+        assert calls.count(True) == 1
+    else:
+        assert calls == [False] * 6
     assert all(piece.graph is not None for piece in captured)
