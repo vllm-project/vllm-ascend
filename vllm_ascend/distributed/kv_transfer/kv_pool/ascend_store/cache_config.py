@@ -208,6 +208,10 @@ def infer_group_block_sizes(
 
     block_sizes: list[int] = []
     for group in kv_cache_groups:
+        if isinstance(group, KVCacheGroup) and not group.kv_cache_specs:
+            # A PP stage may own no layers of this group, but still builds its lookup keys.
+            block_sizes.append(group.block_size * (dcp_size if group.dcp_sharded else 1))
+            continue
         spec = get_group_layout(group)
         if isinstance(spec, UniformTypeKVCacheSpecs):
             spec = next(iter(spec.kv_cache_specs.values()))

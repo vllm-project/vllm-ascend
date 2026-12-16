@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Attach PP cache-group ownership to resolved KV cache configs.
+"""Preserve metadata missing from the scheduler's KV cache config.
 
-Collect group owners from the worker projections before Mooncake builds keys.
-On v0.35 the scheduler receives one worker's projected config. On main the
-engine also needs the map on its separate scheduler config.
+On v0.35.0 capture PP ownership before the scheduler copies one worker.
+On main Mooncake reads the native stage plan, so only Ascend transfer and
+speculation metadata need to be propagated.
 """
 
 import functools
@@ -56,12 +56,11 @@ def collect_group_owner_stages(
 def attach_group_owner_stages(
     kv_cache_configs: Sequence[Any],
     parallel_config: Any,
-) -> dict[int, tuple[int, ...]]:
-    """Attach the PP owner map to the workers and return it for the scheduler."""
+) -> None:
+    """Attach the PP owner map to each v0.35.0 worker config."""
     owner_stages = collect_group_owner_stages(kv_cache_configs, parallel_config)
     for config in kv_cache_configs:
         config.pp_group_owner_stages = owner_stages
-    return owner_stages
 
 
 if vllm_version_is("0.35.0"):
@@ -83,7 +82,6 @@ else:
         from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 
         scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
-        scheduler.pp_group_owner_stages = attach_group_owner_stages(workers, vllm_config.parallel_config)
         # Core now builds a separate, tensor-free scheduler config. Only the
         # worker builder sees the transfer role and physical reuse allocation.
         if not is_qsa_hisparse_enabled(vllm_config):

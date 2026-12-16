@@ -17,7 +17,7 @@ from vllm_ascend.utils import vllm_version_is
 
 
 class TestPatchKVCacheOwnerMap(unittest.TestCase):
-    def test_get_kv_cache_configs_attaches_owner_map(self):
+    def test_engine_propagates_version_specific_cache_metadata(self):
         configs = [
             SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[])]),
             SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"])]),
@@ -60,7 +60,7 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
             self.assertIs(workers, configs)
             self.assertIs(planned.kv_transfer_config, configs[0].kv_transfer_config)
             for config in (planned, *workers):
-                self.assertEqual(config.pp_group_owner_stages, {0: (1,)})
+                self.assertFalse(hasattr(config, "pp_group_owner_stages"))
 
     def test_owner_map_survives_real_config_copy(self):
         def make_config(layer_names):
