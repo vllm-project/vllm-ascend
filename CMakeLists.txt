@@ -55,7 +55,7 @@ ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
-if(SOC_VERSION MATCHES "ascend910b")
+if(SOC_VERSION MATCHES "ascend910b|ascend910_93")
     list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sampling/small_k.cpp)
 endif()
 
@@ -116,7 +116,7 @@ set(
 )
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
-if(SOC_VERSION MATCHES "ascend910b")
+if(SOC_VERSION MATCHES "ascend910b|ascend910_93")
     target_sources(vllm_ascend_C PRIVATE csrc/sampling/small_k.cpp)
 endif()
 if(SOC_VERSION MATCHES "ascend910_93.*")
