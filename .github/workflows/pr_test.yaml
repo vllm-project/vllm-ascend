@@ -892,10 +892,18 @@ jobs:
 
       - name: Select A5 tests
         id: scope-a5
-        # Temporarily keep A5 allocation opt-in while runner capacity is limited.
-        # CI-pipeline-only PRs (e.g. runner-pool migrations) also need the A5
-        # suite to validate the routing they change.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
+        # The A5 curated suite no longer requires the dedicated ready-a5 label:
+        # the a5-fed pool now has enough capacity. It runs automatically with
+        # any run-enabling E2E label (ready-precise / main2main / ready-a5),
+        # still gated on src or ci_pipeline_logic paths so docs-only PRs do
+        # not allocate the runner. ready-a5 alone keeps its "A5-only" meaning.
+        if: >-
+          ${{
+            (contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
+             contains(github.event.pull_request.labels.*.name, 'main2main') ||
+             contains(github.event.pull_request.labels.*.name, 'ready-a5')) &&
+            (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
+          }}
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
           python3 .github/workflows/scripts/select_tests.py \
@@ -904,7 +912,15 @@ jobs:
 
       - name: Set no-tests output for A5 when not requested or relevant paths unchanged
         id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true') }}
+        if: >-
+          ${{
+            (
+              !contains(github.event.pull_request.labels.*.name, 'ready-precise') &&
+              !contains(github.event.pull_request.labels.*.name, 'main2main') &&
+              !contains(github.event.pull_request.labels.*.name, 'ready-a5')
+            ) ||
+            (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true')
+          }}
         run: |
           {
             echo "has_tests=false"
@@ -1053,7 +1069,11 @@ jobs:
           needs.cpu-ut.result == 'success'
         ) &&
         needs.select-tests.outputs.has_tests_a5 == 'true' &&
-        contains(github.event.pull_request.labels.*.name, 'ready-a5')
+        (
+          contains(github.event.pull_request.labels.*.name, 'ready-precise') ||
+          contains(github.event.pull_request.labels.*.name, 'main2main') ||
+          contains(github.event.pull_request.labels.*.name, 'ready-a5')
+        )
       }}
     name: run-selected-tests-a5 (vllm@${{ matrix.vllm_version }})
     strategy:
@@ -1494,8 +1514,8 @@ jobs:
                 if [ "${HAS_TESTS_A5}" = "true" ]; then
                   TESTS_A5_RESULT="${{ needs.run-selected-tests-a5.result }}"
                   echo "run-selected-tests-a5: ${TESTS_A5_RESULT}"
-                  if [ "${TESTS_A5_RESULT}" = "skipped" ] && [ "${HAS_READY_A5_LABEL}" != "true" ]; then
-                    echo "::notice::run-selected-tests-a5 was skipped because ready-a5 is not set"
+                  if [ "${TESTS_A5_RESULT}" = "skipped" ] && [ "${HAS_READY_A5_LABEL}" != "true" ] && [ "${HAS_READY_LABEL}" != "true" ] && [ "${HAS_MAIN2MAIN_LABEL}" != "true" ]; then
+                    echo "::notice::run-selected-tests-a5 was skipped because no run-enabling label (ready-precise / main2main / ready-a5) is set"
                   elif [ "${TESTS_A5_RESULT}" != "success" ]; then
                     add "The A5 test suite ended as '${TESTS_A5_RESULT}', expected 'success' ('cancelled' means a job timed out or was cancelled). Open the run-selected-tests-a5 job above for details."
                   fi
