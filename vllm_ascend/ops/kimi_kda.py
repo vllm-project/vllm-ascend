@@ -511,6 +511,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # Some vLLM versions call this hook without a dtype.
         self._pack_conv_weights()
 
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # AscendC KDA scatters only the final recurrent state. The inherited
+        # alignment describes upstream kernels that also export interior states.
+        return None
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:
             return KimiKDARecoverSSMMetadataBackend

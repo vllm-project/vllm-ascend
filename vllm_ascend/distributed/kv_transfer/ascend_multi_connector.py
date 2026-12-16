@@ -415,7 +415,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         req_id = request.request_id
         assignments = {}
         chosen_connector = -1
-        if not vllm_version_is("0.34.0") and self._range_load:
+        if not vllm_version_is("0.35.0") and self._range_load:
             # Resolve only the adopted prefix. Observers need its full length
             # but must not participate in async load completion.
             if num_external_tokens > 0:
@@ -458,7 +458,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def _record_exclusive_hit(self, request: "Request", index: int, start: int, tokens: int, load_async: bool) -> None:
         # DSpark and preempted requests must use their designated provider.
-        if not vllm_version_is("0.34.0") and self._range_load:
+        if not vllm_version_is("0.35.0") and self._range_load:
             self._load_plans[request.request_id] = self._single_load_plan(
                 request,
                 index,
@@ -539,7 +539,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             self._load_plans.pop(request.request_id, None)
             self._async_load_connectors_to_send.pop(request.request_id, None)
 

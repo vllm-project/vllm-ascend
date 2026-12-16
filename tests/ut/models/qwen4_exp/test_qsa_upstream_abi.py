@@ -644,10 +644,7 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         vllm_config=config,
         compress_ratio=4,
     )
-    if hasattr(qsa.QSARawKeyCache, "get_kv_cache_config"):
-        raw_spec = raw_cache.get_kv_cache_config(config).spec
-    else:
-        raw_spec = raw_cache.get_kv_cache_spec(config)
+    raw_spec = raw_cache.get_kv_cache_config(config).spec
     assert not raw_spec.dcp_sharded
     raw_builder = qsa.AscendPCPQSAIndexerMetadataBuilder(raw_spec, ["raw"], config, device)
     # Rank 0 reads the head and tail separately. Compression sees all four rows across the owner boundary.
@@ -1073,6 +1070,7 @@ def test_target_topk_sharing_respects_parallel_modes(
         torch.nn.Module.__init__(self)
         assert vllm_config.parallel_config.prefill_context_parallel_size == 1
         assert vllm_config.parallel_config.decode_context_parallel_size == 1
+        self.attn_output_gate = True
         self.indexer = SimpleNamespace(
             configure_pcp_cache_backends=Mock(), configure_cache_format=Mock(), compress_ratio=4
         )

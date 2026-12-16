@@ -711,13 +711,29 @@ class TestGetCacheScaleMapper(TestBase):
         )
 
     @staticmethod
-    def _mxfp8_dtype():
-        # C8-MXFP is enabled with --kv-cache-dtype mxfp8; the config property
-        # reads the current vllm config, which tests must provide.
+    def _cache_dtype(dtype):
         return patch(
             "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config_or_none",
-            return_value=SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8")),
+            return_value=SimpleNamespace(cache_config=SimpleNamespace(cache_dtype=dtype)),
         )
+
+    def test_static_mxfp4_v_mapping_depends_on_recipe_and_cache_dtype(self):
+        static_v = "QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL"
+        prefix = "model.layers.0.self_attn."
+        for dtype, recipe, enabled in (
+            ("mxfp4", static_v, True),
+            ("mxfp4", "QK_MXFP4_DYNAMIC", False),
+            ("auto", static_v, False),
+        ):
+            with self.subTest(dtype=dtype, recipe=recipe), self._cache_dtype(dtype):
+                config = AscendModelSlimConfig({"fa_quant_type": "FAKQuant", prefix + "quant_type": recipe})
+                mapper = config.get_cache_scale_mapper()
+                self.assertEqual(config.enable_fa_quant, not enabled)
+                target = "attn.v_cache_scale" if enabled else "mla_attn.mla_attn.fa_v.scale"
+                self.assertEqual(mapper._map_name(prefix + "fa_v.scale"), prefix + target)
+                if enabled:
+                    self.assertIsNone(mapper._map_name(prefix + "fa_k.scale"))
+                    self.assertIsNone(mapper._map_name(prefix + "fa_v.offset"))
 
     def test_qfa_int8_quant_flag_detected_from_per_layer_quant_type(self):
         config = AscendModelSlimConfig(
@@ -761,7 +777,7 @@ class TestGetCacheScaleMapper(TestBase):
         self.assertTrue(config._has_mxfp_c8_recipe)
         self.assertFalse(config.enable_mxfp_c8_quant)
 
-        with self._mxfp8_dtype():
+        with self._cache_dtype("mxfp8"):
             self.assertTrue(config.enable_mxfp_c8_quant)
             mapper = config.get_cache_scale_mapper()
         self.assertEqual(
@@ -782,7 +798,7 @@ class TestGetCacheScaleMapper(TestBase):
         )
         self.assertTrue(config._has_mxfp_c8_recipe)
 
-        with self._mxfp8_dtype():
+        with self._cache_dtype("mxfp8"):
             mapper = config.get_cache_scale_mapper()
             self.assertFalse(config.enable_fa_quant)
             self.assertEqual(

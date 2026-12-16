@@ -128,7 +128,7 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
         ),
     )
     host_block_table = torch.zeros((3, 1), dtype=torch.int32)
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         impl.hisparse_cache.source_block_table = host_block_table
         impl.hisparse_cache.swap_in = lambda *args, **kwargs: physical_decode
     else:

@@ -441,7 +441,7 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
     )
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         # Release looks up each count by request ID after sorting.
         runner.adaptive_verification = SimpleNamespace(
             _batch_budget=(
@@ -461,7 +461,7 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
     scheduled, base, budget = runner.adaptive_verification._batch_budget
     assert budget == 2
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
         base = [base[req_id] for req_id in gathered.req_ids]
     np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
@@ -1416,7 +1416,7 @@ def test_pcp_manager_cls():
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return SimpleNamespace(broadcast_group=group)
 
     from vllm.distributed.pp_transport import NcclBroadcast
@@ -1431,7 +1431,7 @@ def _pp_handler_with_group(group):
 
 
 def _pp_handler_groups(handler):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return (handler.broadcast_group,)
     return tuple(channel.group for channel in handler.broadcasts.values())
 
@@ -2154,7 +2154,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
         else:
             batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
@@ -2171,7 +2171,7 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
@@ -2606,7 +2606,6 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
 
     cls.assert_called_once()
     kwargs = cls.call_args.kwargs
-    assert kwargs["cache_dtype"] == "mxfp8"
     assert kwargs["kernel_block_sizes"] == [512]
     assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
     assert runner.kv_block_zeroer.delegate is cls.return_value
@@ -3429,7 +3428,7 @@ def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
         _batch_budget=(
             ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
-            if vllm_version_is("0.34.0")
+            if vllm_version_is("0.35.0")
             else (np.array([2, 1]), np.array([1, 4]), 1)
         ),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),

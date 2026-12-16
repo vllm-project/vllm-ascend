@@ -17,8 +17,8 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def _draft_pp_context(pp_size):
-    if vllm_version_is("0.34.0"):
-        return patch.object(eagle_utils, "get_pp_group", return_value=SimpleNamespace(world_size=pp_size))
+    if vllm_version_is("0.35.0"):
+        return patch.object(eagle_utils, "in_single_pp_stage", return_value=pp_size > 1)
     return nullcontext()
 
 

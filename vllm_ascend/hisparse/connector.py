@@ -6,13 +6,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+from vllm_ascend.utils import vllm_version_is
 
 
 def _has_pending_restore(coordinator, state) -> bool:
-    if hasattr(state, "in_flight_transfers"):
-        return any(coordinator.pending_transfers[i].is_restore for i in state.in_flight_transfers.values())
-    # vLLM 0.34.0
-    return any(coordinator.pending_spills[i].restore for i in state.pending_pages.values())
+    if vllm_version_is("0.35.0"):
+        return any(coordinator.pending_spills[i].restore for i in state.pending_pages.values())
+    return any(coordinator.pending_transfers[i].is_restore for i in state.in_flight_transfers.values())
 
 
 class HiSparseConnector(CoreHiSparseConnector):

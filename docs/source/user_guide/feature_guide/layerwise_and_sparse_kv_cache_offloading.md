@@ -206,7 +206,7 @@ Decode keeps its active KV cache in NPU memory.
 For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
 and recurrent state, and compressed indexer K/V. The uncompressed indexer,
 PLE, hidden-state, independent-layer, and draft model caches remain in NPU
-memory. Recurrent-state reuse requires `--mamba-cache-mode align` and zero
+memory. Recurrent-state reuse requires `--enable-prefix-caching` and zero
 Prefill checkpoint blocks.
 
 The following log confirms that buffer reuse is enabled:

@@ -34,7 +34,6 @@ from vllm_ascend.distributed.eplb.placement import (
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
-from vllm_ascend.utils import vllm_version_is
 
 
 def is_eplb_load_collection_phase_matched(
@@ -192,7 +191,7 @@ class AscendEPLBController(EPLBController):
         if rows:
             if getattr(self.parallel_config.eplb_config, "log_balancedness", False) and self.state is None:
                 # Main eagerly constructs a policy. Static logging only records load.
-                policy = None if vllm_version_is("0.34.0") else DefaultEplbPolicy()
+                policy = DefaultEplbPolicy()
                 self.state = AscendEplbState(self.parallel_config, self.device, policy)
             apply_static_rows_to_model(
                 moe_model,
