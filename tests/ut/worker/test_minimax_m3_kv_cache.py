@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -198,7 +198,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert len({id(t) for t in raw.values()}) == len(specs) - len(pairs)
 
     coordinator = get_kv_cache_coordinator(
-        generate_scheduler_kv_cache_config([config]),
+        deepcopy(config),
         max_model_len=8192,
         max_in_flight_tokens=512,
         enable_caching=True,
