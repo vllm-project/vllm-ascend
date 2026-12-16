@@ -29,9 +29,14 @@ AI_REVIEW_PASSED_LABEL = "ai-review-passed"
 MARKER_PREFIX = "<!-- ai-review-"
 GUIDE_MARKER = "<!-- ai-review-guide -->"
 SUMMARY_MARKER = "<!-- ai-review-summary -->"
-NOTICE_MARKER = "<!-- ai-review-notice -->"
 FINDING_MARKER = "<!-- ai-review-finding -->"
 STATE_DATA_MARKER = "\n<!-- ai-review-state\n"
+REVIEW_REMINDER = (
+    "\n\n> [!WARNING]\n"
+    "> Please do not push new commits or use other `/ai-review` commands until this review finishes.\n"
+    ">\n"
+    "> **If you push new commits, the current review round will be discarded.**"
+)
 SEVERITIES = ("MUST-FIX", "SHOULD-FIX", "NIT")
 MAX_ROUNDS = 15
 MAX_SUMMARY_CHARS = 65_000  # Leave space for the running, failed or discarded banner.
@@ -131,10 +136,6 @@ def actions_run_url():
     return f"{project_url()}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
 
 
-def parse_allowlist(text: str) -> set[str]:
-    return {name for line in text.splitlines() if (name := line.partition("#")[0].strip())}
-
-
 def remove_labels(repo, pr, labels, *names):
     for name in names:
         if name in labels:
@@ -218,6 +219,9 @@ def command_feedback(repo, comment_id, level, title, detail, *, focus=None, summ
     focus_marker = "\n\n<!-- ai-review-focus -->\n"
     endpoint = f"{repo}/issues/comments/{comment_id}"
     original, _, receipt = gh(endpoint)["body"].partition(marker)
+    # The first round posts its final receipt on the usage guide itself.
+    if original.startswith(GUIDE_MARKER):
+        original = original.replace(REVIEW_REMINDER, "", 1)
     focus_block = (
         receipt.partition(focus_marker)[2]
         if focus is None
@@ -561,46 +565,38 @@ def clean_review_comments(repo, pr, labels, bot_id):
 
 
 def startup_guide(pull, actor):
-    allowlist_url = f"{project_url()}/blob/{os.environ['GITHUB_SHA']}/.github/agent-review/allowlist.txt"
     return (
         f"{GUIDE_MARKER}\n"
         "> [!NOTE]\n"
         f"> **AI Review started** for @{pull['user']['login']} (enabled by `{actor}`)"
-        f" · [View run]({actions_run_url()})\n\n"
-        "<details>\n"
+        f" · [View run]({actions_run_url()}){REVIEW_REMINDER}\n\n"
+        "<details open>\n"
         "<summary>How to use AI Review</summary>\n\n"
-        "**Quick workflow**\n\n"
-        "1. **Round 1 runs automatically** and posts each finding as an inline thread.\n"
-        "2. **Push fixes or reply in a thread** if you disagree or want to add context.\n"
-        "3. **Comment `/ai-review`** to run the next round (pushing commits alone won't trigger a review).\n\n"
-        "**Commands**\n\n"
-        "| Command | What it does | Who |\n"
+        "Round 1 runs automatically. Follow the links in the summary to review each finding, "
+        "then push a fix or reply in the thread.\n\n"
+        "**For another round, post `/ai-review` as a new PR comment** in the **Conversation** tab. "
+        "Pushes and thread replies alone won't start a review.\n\n"
+        "| Command | What it does | Who can use it |\n"
         "| --- | --- | --- |\n"
-        "| `/ai-review` *(optional `<focus>`)* | **Run the next round.** `<focus>` is optional — "
-        "add a note to focus on a file or question (e.g. `/ai-review check error handling`). "
-        "| Author / Allowlist |\n"
-        "| `/ai-review-waive <ID> <reason>` | **Waive an open finding.** Use `all` for a shared reason. "
-        "| Author / Allowlist |\n"
-        "| `/ai-review-restart` *(optional `<focus>`)* | **Start over from Round 1**, "
-        "ignoring prior rounds. | Allowlist only |\n"
-        "| `/ai-review-clean` | **Delete all AI review comments** and reset state on this PR. "
-        "| Allowlist only |\n\n"
-        "For separate reasons, put `/ai-review-waive` on its own line followed by one ID and reason per line.\n\n"
+        "| `/ai-review [focus]` | Review changes and replies since the last round. | PR author or triage+ |\n"
+        "| `/ai-review-waive <ID> <reason>` | Waive a finding without using a round. "
+        "Use `all` for a shared reason. | PR author or triage+ |\n"
+        "| `/ai-review-restart [focus]` | Start over at Round 1 with a new summary. "
+        "Previous comments stay visible. | Triage+ only |\n"
+        "| `/ai-review-clean` | Delete AI review comments and threads, including human replies. | Triage+ only |\n\n"
+        "You can add a focus note, e.g. `/ai-review check error handling`. "
+        "The bot posts updates on your command comment.\n\n"
+        "**Waiving multiple findings with different reasons**\n\n"
         "```text\n/ai-review-waive\nF001 The caller validates inputs.\nF004 This version is unsupported.\n```\n\n"
-        f"- **Allowlist:** See [allowlisted operators]({allowlist_url}).\n"
-        "- **Round quota:** Re-applying `ai-review` resets the quota without running a new round.\n"
+        "**Triage+** means anyone who can apply labels. Once a summary exists, removing and reapplying "
+        f"`ai-review` resets the {MAX_ROUNDS}-round quota without starting a review.\n"
         "</details>"
     )
 
 
-def enable_review(repo, pull, actor, listed, labels):
+def enable_review(repo, pull, actor):
     """Handle first-time activation or reset the quota on an existing board."""
     pr = pull["number"]
-    if not listed:
-        remove_labels(repo, pr, labels, AI_REVIEW_LABEL)
-        notice = f"{NOTICE_MARKER}\n> [!WARNING]\n> Only an allowlisted operator can enable AI review."
-        post_comment(repo, pr, notice)
-        return
     bot_id = gh("user")["id"]
     summary_id, state, _ = load_state(repo, pr, bot_id)
     if summary_id:
@@ -612,7 +608,7 @@ def enable_review(repo, pull, actor, listed, labels):
     return {"pr": pr, "command": "labeled", "argument": "", "actor": actor, "guide_id": guide_id}
 
 
-def authorize(repo, event, workspace):
+def authorize(repo, event):
     """Authorize events, complete lightweight actions immediately, and queue AI review runs."""
     actor = event["sender"]["login"]
     comment = event.get("comment")
@@ -643,17 +639,19 @@ def authorize(repo, event, workspace):
             remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
         return
 
-    listed = actor in parse_allowlist((workspace / ".github/agent-review/allowlist.txt").read_text())
     if command == "labeled":
         if enabled:
-            return enable_review(repo, pull, actor, listed, labels)
+            return enable_review(repo, pull, actor)
         return
 
-    if command in ("/ai-review-clean", "/ai-review-restart") and not listed:
-        command_feedback(
-            repo, comment["id"], "CAUTION", "Permission denied", "Only an allowlisted operator can use this command."
-        )
-        return
+    author_allowed = command in ("/ai-review", "/ai-review-waive")
+    if not author_allowed or actor != pull["user"]["login"]:
+        permissions = gh(f"{repo}/collaborators/{actor}/permission")["user"]["permissions"]
+        if not permissions["triage"]:
+            who = "the PR author or users with triage access" if author_allowed else "users with triage access"
+            command_feedback(repo, comment["id"], "CAUTION", "Permission denied", f"Only {who} can use this command.")
+            return
+
     if command == "/ai-review-clean":
         bot_id = gh("user")["id"]
         issue_count, review_count = clean_review_comments(repo, pr, labels, bot_id)
@@ -666,18 +664,9 @@ def authorize(repo, event, workspace):
         )
         return
 
-    if not listed and actor != pull["user"]["login"]:
-        command_feedback(
-            repo,
-            comment["id"],
-            "CAUTION",
-            "Permission denied",
-            "Only the PR author or an allowlisted operator can use this command.",
-        )
-        return
     if not enabled:
         command_feedback(
-            repo, comment["id"], "WARNING", "Not enabled", "Ask an allowlisted operator to apply the `ai-review` label."
+            repo, comment["id"], "WARNING", "Not enabled", "Apply the `ai-review` label first (triage access required)."
         )
         return
 
@@ -705,7 +694,7 @@ def authorize(repo, event, workspace):
         comment["id"],
         "NOTE",
         title,
-        f"Current head `{pull['head']['sha'][:12]}` · [View run]({actions_run_url()})",
+        f"Current head `{pull['head']['sha'][:12]}` · [View run]({actions_run_url()}){REVIEW_REMINDER}",
     )
     return {
         "pr": pr,
@@ -2686,7 +2675,7 @@ def run_stages(repo, comment_id, pr_head, run_link, manifest, interactions, outp
             comment_id,
             "NOTE",
             "Review scope planned",
-            f"Current head `{pr_head[:12]}` · {run_link}",
+            f"Current head `{pr_head[:12]}` · {run_link}{REVIEW_REMINDER}",
             focus=plan["focus_reply"],
         )
     t1 = time.monotonic()
@@ -2865,16 +2854,16 @@ def main():
     if args.phase == "redact-artifact":
         redact_artifact(args.directory, os.environ.get("AI_REVIEW_KEY", "").encode())
         return
-    workspace = Path(os.environ["GITHUB_WORKSPACE"])
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     repo = "repos/" + os.environ["GITHUB_REPOSITORY"]
     if args.phase == "authorize":
-        request = authorize(repo, event, workspace)
+        request = authorize(repo, event)
         if request:
             with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
                 print("request=" + json.dumps(request), file=stream)
         return
 
+    workspace = Path(os.environ["GITHUB_WORKSPACE"])
     output = (
         Path(os.environ["RUNNER_TEMP"])
         / "ai-review"

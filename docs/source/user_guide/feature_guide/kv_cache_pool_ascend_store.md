@@ -35,7 +35,7 @@ KV Cache supports the following three external storage backends, choose the stor
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | • Mooncake >= 0.3.11.post1 (non-default tenant requires >= 0.3.12).<br>• Mooncake wheel requires glibc >= 2.35.<br>• Layerwise support requires Mooncake >= 0.3.14. |
+    | Software Dependencies | • Mooncake >= 0.3.14.post1.<br>• Mooncake wheel requires glibc >= 2.35. |
     | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios, Store/PD traffic separation applies to A3 and 950PR&950DT Products. |
 
 === "Memcache backend"
@@ -224,6 +224,13 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     | `tenant_quota_connector_uri` | str | No default | Required when multi-tenant enabled | Quota file path or etcd endpoints | Tenant quota file path or etcd endpoints. |
 
     </details>
+
+    For layerwise pooling, a large `--max-num-batched-tokens` can lengthen a
+    prefill step. If the Mooncake Store read lease expires before all KV block
+    reads finish, those reads can fail. Increase `--default_kv_lease_ttl` (in
+    milliseconds) on `mooncake_master` to cover the time from opening the read
+    session through the last layerwise read. Verify the setting under
+    representative load.
 
 #### Step 3: (Optional) Multi-Tenant Configuration
 
@@ -781,7 +788,6 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/bin/urma_admin:/usr/bin/urma_admin \
         -v /lib/route.conf:/lib/route.conf \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /usr/local/dcmi:/usr/local/dcmi \

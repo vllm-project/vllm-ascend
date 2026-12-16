@@ -345,6 +345,12 @@ jobs:
           uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
           python3 -c "import fla_npu.ops.ascendc"
 
+      - name: Install FlashInfer Ascend for A2 and A3 selected tests
+        if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
+        env:
+          NPU_TYPE: ${{ matrix.group.npu_type }}
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0.dev0"
+
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
         timeout-minutes: 10
@@ -375,8 +381,9 @@ jobs:
           fi
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
           PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
-          python3 -m pip install --no-deps --force-reinstall --only-binary=:all: \
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
             "deep-gemm-ascend===0.1.6+gfd5d22d.cann9.3.0.20261203200000" \
+            "deep-gemm-pod===0.1.6+gd488218.cann9.3.0.20261203200000" \
             "deep-ep-ascend===1.1.0+ga161447.cann9.3.0.20261203200000" \
             "deep-select-ascend===1.0.0+gbfa4507.cann9.3.0.20261203200000" \
             "flash-mla-ascend===0.1.0+gbfba1fd.cann9.3.0.20261203200000" \
@@ -384,7 +391,7 @@ jobs:
             "deep-jit-cache-a5===26.12.0+cann9.3.0.20261203200000.tl0115"
           cache_dir="$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')"
           TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
-            "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
+            "import deep_gemm, deep_gemm_pod, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
           {
             echo "DG_JIT_CACHE_DIR=$RUNNER_TEMP/deep_gemm_jit:${cache_dir}/dg_jit"
             echo "EP_JIT_CACHE_DIR=$RUNNER_TEMP/deep_ep_jit:${cache_dir}/ep_jit"
@@ -587,11 +594,8 @@ jobs:
       if: ${{ !cancelled() && inputs.enable-coverage }}
       needs: selected-tests
       runs-on: linux-amd64-cpu-2-hk
-      # Host python on linux-amd64-cpu-2-hk has no pip. Use the repo-built
-      # lint image (Dockerfile.lint) instead of get-pip.py on the shared
-      # runner (L2-ci#container-contract).
       container:
-        image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+        image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
       continue-on-error: true
       env:
         OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_PRECISION }}
@@ -785,9 +789,6 @@ jobs:
         - name: Upload coverage to OBS
           run: |
             set -euo pipefail
-            if ! python3 -c "from obs import ObsClient" >/dev/null 2>&1; then
-              python3 -m pip install esdk-obs-python --quiet
-            fi
             python3 - <<'EOF'
             import os
             from obs import ObsClient
@@ -824,12 +825,6 @@ jobs:
             set +e
             echo "pruned=false" >> "$GITHUB_OUTPUT"
             OBS_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/${COVERAGE_OBJECT_EXTRA}"
-            if ! python3 -c "import yaml" >/dev/null 2>&1; then
-              if ! python3 -m pip install pyyaml --quiet; then
-                echo "::warning::Failed to install pyyaml; skip prune"
-                exit 0
-              fi
-            fi
             http_code=$(curl -sSL --retry 3 -o extra_recommended_tests.yaml -w "%{http_code}" "${OBS_URL}" || echo "000")
             if [ "${http_code}" != "200" ] || [ ! -s extra_recommended_tests.yaml ]; then
               echo "Unable to download ${COVERAGE_OBJECT_EXTRA} from OBS (HTTP ${http_code}); skip prune"
@@ -866,9 +861,6 @@ jobs:
             if [ ! -s extra_recommended_tests.yaml ]; then
               echo "No pruned extra_recommended_tests.yaml to upload"
               exit 0
-            fi
-            if ! python3 -c "from obs import ObsClient" >/dev/null 2>&1; then
-              python3 -m pip install esdk-obs-python --quiet
             fi
             python3 - <<'EOF'
             import os

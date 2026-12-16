@@ -144,7 +144,56 @@ def test_inconsistent_presampled_metadata_is_rejected(processor):
         processor.info._get_video_second_idx_glm46v({"fps": 24.0, "do_sample_frames": False, "frames_indices": [0]}, 2)
 
 
+@pytest.mark.parametrize(
+    "default_resize,overrides",
+    [(True, {"do_resize": False}), (False, {}), (False, {"do_resize": True}), (True, {})],
+)
+def test_estimated_image_patches_match_preprocessing(default_resize, overrides):
+    processor = Glm5NextImageProcessor(do_resize=default_resize)
+    image = torch.zeros(3, 28, 28, dtype=torch.uint8)
+    estimate = processor.get_number_of_image_patches(28, 28, overrides)
+    output = processor(images=[image], return_tensors="pt", **overrides)
+    assert estimate == int(output["image_grid_thw"][0].prod())
+
+
+@pytest.mark.parametrize("height,width,merge_size", [(42, 28, 2), (28, 29, 2), (28, 28, 4)])
+def test_unresized_image_requires_complete_merge_blocks(height, width, merge_size):
+    processor = Glm5NextImageProcessor()
+    kwargs = {"do_resize": False, "merge_size": merge_size}
+    expected = f"must be multiples of {processor.patch_size * merge_size}"
+    with pytest.raises(ValueError, match=expected):
+        processor.get_number_of_image_patches(height, width, kwargs)
+    image = torch.zeros(3, height, width, dtype=torch.uint8)
+    with pytest.raises(ValueError, match=expected):
+        processor(images=[image], **kwargs)
+
+
 def test_image_prompt_update_is_unchanged(processor):
     grid = torch.tensor([1, 4, 4])
     updates = processor._get_prompt_updates({}, {}, {"image": [{"image_grid_thw": SimpleNamespace(data=grid)}]})
     assert next(update for update in updates if update.modality == "image").replacement(0) == [1] * 4
+
+
+def test_repeated_timestamp_encodings_are_local_to_each_video(processor, monkeypatch):
+    info = processor.info
+    tokenizer = info.get_tokenizer()
+    labels = ["0.0 seconds", "1.0 seconds"]
+    tokenizer.add_tokens(labels)
+    encode = tokenizer.encode
+    expected = [5]
+    for label in labels:
+        expected.extend(([3, 1, 4] + encode(label, add_special_tokens=False)) * 4)
+    expected.append(6)
+    calls = []
+
+    def counted(text, **kwargs):
+        calls.append(text)
+        return encode(text, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "encode", counted)
+    video = torch.zeros(16, 3, 28, 28, dtype=torch.uint8)
+    metadata = dict(fps=8, frames_indices=list(range(len(video))), do_sample_frames=False)
+    for _ in range(2):
+        calls.clear()
+        assert info._construct_video_placeholder(video, metadata, torch.tensor([8, 2, 2])) == expected
+        assert calls == labels

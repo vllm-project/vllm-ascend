@@ -42,6 +42,7 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -149,8 +150,12 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
 
 
 def model_supports_dcp(model_config: Any) -> bool:
-    """Whether the model enables MLA or uses Ascend SFA attention."""
-    return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)
+    """Whether the model's attention backend supports DCP."""
+    return (
+        getattr(model_config, "use_mla", False)
+        or model_uses_sfa_sparse(model_config)
+        or get_producer_dcp_validator(model_config) is not None
+    )
 
 
 def extract_dsv4_layer_index(config: Any, layer_name: str) -> int:
@@ -941,22 +946,12 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
-def scheduler_collects_stats(scheduler: object) -> bool:
-    """Read the stats flag shared by the scheduler and its KV cache manager."""
-    name = "log_stats" if vllm_version_is("0.34.0") else "collect_stats"
-    return bool(getattr(scheduler, name))
-
-
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
-    if vllm_version_is("0.34.0"):
-        return config.use_eagle()
     return config.uses_target_hidden_states
 
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
-    if vllm_version_is("0.34.0"):
-        return cache_config.mamba_cache_mode
     return "align" if cache_config.enable_prefix_caching else "none"
 
 
@@ -2246,21 +2241,6 @@ def get_rotation_matrix(rotation_path: Path | None) -> torch.Tensor:
             rotation_path,
         )
         raise e
-
-
-def use_updatable_graph(
-    attn_backend,
-) -> bool:
-    if attn_backend is None:
-        return False
-
-    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-
-    if issubclass(attn_backend, AscendAttentionBackend):
-        return True
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
-
-    return issubclass(attn_backend, AscendMLABackend)
 
 
 def _is_glm_model(model_config) -> bool:

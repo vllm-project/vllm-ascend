@@ -642,6 +642,7 @@ def test_build_attn_metadata_delegates_offload_kwargs_once():
     def factory(*args, **kwargs):
         calls.append("factory")
         assert kwargs["offload_kwargs"] is offload_kwargs
+        assert kwargs["draft_index"] == 1
         return nullcontext()
 
     def parent(*args, **kwargs):
@@ -841,6 +842,8 @@ def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
 def test_set_attn_detects_architecture():
     """Test detection of the attention architecture."""
 
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+
     class FA3Backend:
         @staticmethod
         def full_cls_name():
@@ -852,6 +855,7 @@ def test_set_attn_detects_architecture():
         (AscendSFABackend, "SFA"),
         (AscendAttentionBackend, "GQA"),
         (FA3Backend, "FA3"),
+        (AscendFlashAttentionBackend, "CANN_FLASH_ATTN"),
     ]
     for backend, expected in cases:
         speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
@@ -906,7 +910,7 @@ def test_capture_single_step_only_captures_prefill():
     speculator.decode_cudagraph_manager.capture.assert_not_called()
 
 
-@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.34.0") else [3, 0])
+@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.35.0") else [3, 0])
 def test_capture_multi_step_respects_target_verification(verification_width):
     """A prefill producer can keep a multi-step drafter but verify no drafts."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)

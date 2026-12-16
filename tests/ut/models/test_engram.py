@@ -252,8 +252,14 @@ def test_remote_embedding_accepts_quantized_rows_without_allocating_table(monkey
 
 
 @pytest.mark.parametrize("dp_rank", [1, 2])
-@pytest.mark.parametrize("storage_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "mxfp8"])
-def test_edp_row_shard_loads_checkpoint_offset_and_preserves_padding(tmp_path, monkeypatch, dp_rank, storage_dtype):
+@pytest.mark.parametrize(
+    ("storage_dtype", "host"),
+    [(torch.bfloat16, False), (torch.float8_e4m3fn, False), (torch.float8_e4m3fn, True)],
+    ids=["bf16", "mxfp8", "host-mxfp8"],
+)
+def test_edp_row_shard_loads_checkpoint_offset_and_preserves_padding(
+    tmp_path, monkeypatch, dp_rank, storage_dtype, host
+):
     key = "layers.1.engram.embed.weight"
     scale_key = "layers.1.engram.embed.scale"
     source = torch.linspace(-32, 32, 130 * 64).reshape(130, 64).to(storage_dtype)
@@ -282,10 +288,23 @@ def test_edp_row_shard_loads_checkpoint_offset_and_preserves_padding(tmp_path, m
     original_device = torch.device
     monkeypatch.setattr(torch, "device", lambda *_args, **_kwargs: original_device("cpu"))
 
-    table = embedding_mod.AscendParallelEngramEmbedding(130, 64, (44, 43, 43), 0, storage_dtype=storage_dtype)
+    # Force row sharding even when local sharing and divisible heads would
+    # normally select a single rank-zero UVA allocation.
+    heads = (32, 32, 32, 34) if host else (44, 43, 43)
+    table = embedding_mod.AscendParallelEngramEmbedding(
+        130,
+        64,
+        heads,
+        0,
+        storage_dtype=storage_dtype,
+        cpu_offload=host,
+        dp_shared_memory=host,
+        deep_ep_offload=host,
+    )
+    assert table._shared_group is None
     start, end = dp_rank * 64, (dp_rank + 1) * 64
     assert table.edp_row_sharded and table._engram_dp_group is group
-    assert table.n_hash_cols == table.part_n_hash_cols == 3
+    assert table.n_hash_cols == table.part_n_hash_cols == len(heads)
     assert table.head_start == 0
     assert (table.vocab_start_idx, table.vocab_end_idx) == (start, end)
 
@@ -303,6 +322,21 @@ def test_edp_row_shard_loads_checkpoint_offset_and_preserves_padding(tmp_path, m
         torch.testing.assert_close(table.weight_scale_inv, expected_scales)
     else:
         assert table.weight_scale_inv is None
+
+
+def test_deep_ep_offload_rejects_conflicting_host_backend():
+    with pytest.raises(ValueError, match="cannot be combined with another host storage backend"):
+        embedding_mod.AscendParallelEngramEmbedding(
+            130,
+            64,
+            (32, 32, 32, 34),
+            0,
+            storage_dtype=torch.float8_e4m3fn,
+            cpu_offload=True,
+            dp_shared_memory=True,
+            deep_ep_offload=True,
+            remote_reader=object(),
+        )
 
 
 @pytest.mark.parametrize("quantized", [False, True])

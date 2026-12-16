@@ -1,5 +1,8 @@
 import math
 from collections.abc import Callable
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -8,14 +11,25 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.lightning_indexer import (
+    qsa_select_paged_tokens_lightning_v2,
+    store_quantized_indexer_rows,
+)
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import (
+    _pack_dynamic_qk,
+    quantize_qsa_mxfp4,
+    store_qsa_mxfp4_kv,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     pack_qsa_group_indices_npu,
+    qsa_compress_groups_with_ratio,
     quantize_qsa_indexer_rows,
     store_qsa_mxfp8_kv,
 )
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
+requires_a5 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
 requires_qsa_devices = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
@@ -82,7 +96,7 @@ def test_gbsa_sort_preserves_wide_integer_group_ids(dtype, stride):
     assert counts.item() == 5
 
 
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
+@requires_a5
 @pytest.mark.parametrize(("tokens", "heads"), [(1023, 1), (256, 4), (257, 4)])
 def test_qsa_indexer_fp8_rounding(tokens, heads):
     # These shapes cover both sides of the 1024-row boundary and partial tiles.
@@ -101,7 +115,7 @@ def test_qsa_indexer_fp8_rounding(tokens, heads):
     torch.testing.assert_close(codes.view(torch.uint8).cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
+@requires_a5
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
 def test_qsa_mxfp8_store_across_pages(heads, hnd):
     # Keep different K/V page pitches and check untouched padding as well.
@@ -126,15 +140,35 @@ def test_qsa_mxfp8_store_across_pages(heads, hnd):
         assert torch.equal(cache.cpu(), expected)
 
 
-@requires_a3
+@torch.inference_mode()
+def test_qsa_compress_strided_metadata() -> None:
+    # Interleave invalid metadata with two complete groups from one request.
+    logical = torch.arange(8).repeat_interleave(2).npu()[::2]
+    keys = logical.bfloat16().view(8, 1, 1).repeat(1, 1, 128)
+    positions = logical.view(8, 1, 1).expand(8, 1, 3)
+    ring = torch.zeros((1, 4, 1, 128), dtype=torch.bfloat16, device="npu")
+    table = torch.zeros((1, 1), dtype=torch.int32, device="npu")
+    owners = torch.tensor([0, -1] * 8, dtype=torch.int32, device="npu")[::2]
+    starts = torch.tensor([0, 0, 8, 0], dtype=torch.int32, device="npu")[::2]
+    slots = torch.tensor([-1] * 6 + [1, -1] + [-1] * 6 + [2, -1], device="npu")[::2]
+    result = qsa_compress_groups_with_ratio(keys, positions, ring, table, owners, starts, logical, slots, 4)
+    assert result is not None
+    pooled, first = result
+    torch.testing.assert_close(first[-1].cpu(), torch.full((3,), 4, dtype=torch.int64))
+    expected = torch.tensor([1.5, 5.5], dtype=torch.bfloat16).view(2, 1, 1)
+    torch.testing.assert_close(pooled[3::4].cpu(), expected.expand(2, 1, 128), rtol=0, atol=0)
+
+
+@requires_qsa_devices
+@pytest.mark.parametrize("stride", [1, 2])
 @pytest.mark.parametrize("write_kv", [False, True])
 @torch.inference_mode()
-def test_qsa_pack_supports_non_power_of_two_output_width(write_kv) -> None:
+def test_qsa_pack_supports_non_power_of_two_output_width(write_kv, stride) -> None:
     groups, ratio = 512, 4
     block_indices = torch.arange(groups, dtype=torch.int32).repeat(2, 1).npu()
-    query_positions = torch.tensor([2048, 4094], dtype=torch.int64).npu()
+    query_positions = torch.tensor([2048, 4094], dtype=torch.int64).repeat_interleave(stride).npu()[::stride]
     sequence_lengths = torch.tensor([4096, 4096], dtype=torch.int32).npu()
-    token_to_req = torch.tensor([0, 1], dtype=torch.int32).npu()
+    token_to_req = torch.tensor([0, 1], dtype=torch.int32).repeat_interleave(stride).npu()[::stride]
     kv = {}
     if write_kv:
         key = torch.arange(256, dtype=torch.bfloat16, device="npu").reshape(2, 128)
@@ -403,12 +437,10 @@ def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(packed: bool) -> None:
         assert cu_query is offsets and row_table is block_table
 
 
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 GBSA")
+@requires_a5
 @pytest.mark.parametrize("query_width", [1, 3])
 @torch.inference_mode()
 def test_qsa_request_page_table_graph_replay(query_width):
-    from types import SimpleNamespace
-
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
@@ -519,3 +551,268 @@ def test_qsa_request_page_table_graph_replay(query_width):
         # Eager dispatch uses the actual request boundaries, including uneven draft widths.
         meta = prepare([2, 4, 3], [199, 267, 130], eager=True)
         torch.testing.assert_close(dispatch(meta), reference(), rtol=0, atol=0)
+
+
+# Keep reference values independent of the kernel's packing and launch helpers.
+ASCEND_MAX_CORE_DIM = 65535
+MX_CHANNELS_PER_SCALE = 32
+MX_CHANNELS_PER_SCALE_PAIR = 2 * MX_CHANNELS_PER_SCALE
+E8M0_BIAS = 127
+
+
+@requires_a5
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("tokens", [1, 1023, 1024, 1025])
+def test_mxfp4_four_head_pack_matches_independent_heads(tokens, dtype):
+    heads, dim = 4, 128
+    x = torch.randn(tokens, heads, dim, dtype=dtype, generator=torch.Generator().manual_seed(293))
+    x[:, 0].zero_()
+    x[:, 1, 0] = torch.finfo(dtype).max
+    x = x.npu()
+    # Keep the reference per-head and check that the actual launch packs a full token.
+    expected, expected_scales = quantize_qsa_mxfp4(x.flatten(0, 1))
+    with patch.object(_pack_dynamic_qk, "run", wraps=_pack_dynamic_qk.run) as launch:
+        packed, scales = quantize_qsa_mxfp4(x)
+    assert launch.call_args.args[-2:] == (tokens, heads * dim)
+    assert torch.equal(packed.cpu(), expected.unflatten(0, (tokens, heads)).cpu())
+    assert torch.equal(
+        scales.view(torch.uint8).cpu(), expected_scales.view(torch.uint8).unflatten(0, (tokens, heads)).cpu()
+    )
+
+
+@requires_a5
+@pytest.mark.parametrize("rows", [ASCEND_MAX_CORE_DIM, ASCEND_MAX_CORE_DIM + 1, ASCEND_MAX_CORE_DIM + 2])
+def test_mxfp4_qk_grid_boundary(rows):
+    dtype = torch.float16 if rows == ASCEND_MAX_CORE_DIM else torch.bfloat16
+    x = torch.ones((rows, 1, 192), dtype=dtype)
+    # A finite FP16 maximum overflows during FA3 normalization. Its scale must still be 2**14.
+    x[0].fill_(torch.finfo(torch.float16).max)
+    # With amax=1.875, FA3 selects scale 0.5. Halfway values round away from zero.
+    x[-1, 0, :4] = torch.tensor([1.875, 0.125, -0.625, 1.25])
+    packed, scales = quantize_qsa_mxfp4(x.npu())
+    expected = torch.full(packed.shape, 0x66, dtype=torch.uint8)
+    expected[-1, 0, : MX_CHANNELS_PER_SCALE // 2] = 0x44
+    expected[-1, 0, :2] = torch.tensor([0x16, 0x5B], dtype=torch.uint8)
+    expected_scales = torch.full(scales.shape, E8M0_BIAS - 2, dtype=torch.uint8)
+    expected_scales[0] = E8M0_BIAS + 14
+    expected_scales[-1, 0, 0, 0] = E8M0_BIAS - 1
+    assert torch.equal(packed.cpu(), expected)
+    assert torch.equal(scales.view(torch.uint8).cpu(), expected_scales)
+
+
+@requires_a5
+@pytest.mark.parametrize("dim,hnd", [(192, False), (256, True)])
+def test_mxfp4_kv_grid_stride(dim, hnd):
+    # Of 65,536 logical tasks, only the final two valid rows straddling a page boundary should be stored.
+    heads = 4
+    tokens = (ASCEND_MAX_CORE_DIM + 1) // heads
+    # The projection retains an extra graph-padding row beyond the live slot map.
+    key = torch.ones((tokens + 1, heads, dim), dtype=torch.bfloat16, device="npu")
+    inv = torch.exp2(torch.arange(heads * dim).reshape(heads, dim) % 5 - 2)
+    midpoint = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -8.0])
+    value = (midpoint.repeat(dim // midpoint.numel()) / inv).bfloat16().npu().expand_as(key)
+    slots = torch.full((tokens, 2), -1, dtype=torch.int64)
+    slots[-3:, 0] = torch.tensor([GBSA_PAGE_SIZE - 1, 2 * GBSA_PAGE_SIZE, GBSA_PAGE_SIZE])
+    axes = (heads, GBSA_PAGE_SIZE) if hnd else (GBSA_PAGE_SIZE, heads)
+    widths = (dim // 2, dim // 2, dim // MX_CHANNELS_PER_SCALE)
+    backing = [torch.zeros((2, *axes, w, 2), dtype=torch.uint8, device="npu") for w in widths]
+    k_cache, v_cache, k_scale = (x[..., 0] for x in backing)
+    store_qsa_mxfp4_kv(key, value, inv.npu(), k_cache, v_cache, k_scale, slots.npu()[:, 0], is_hnd=hnd)
+    packed_v = torch.tensor([0xA1, 0xC3, 0xE5, 0xF7], dtype=torch.uint8).repeat(dim // midpoint.numel())
+    for data, code in zip(backing, (0x66, packed_v, E8M0_BIAS - 2)):
+        expected = torch.zeros(data.shape, dtype=torch.uint8)
+        rows = expected.transpose(1, 2) if hnd else expected
+        rows[0, -1, ..., 0] = rows[1, 0, ..., 0] = code
+        assert torch.equal(data.cpu(), expected)
+
+
+def _native_c4_decode_reference(dim: int) -> torch.Tensor:
+    from vllm_ascend.ops.gbsa import (
+        GBSAQuantMode,
+        generic_block_sparse_attention,
+        generic_block_sparse_attention_metadata,
+    )
+
+    # Hand-pack two contiguous pages in request order, independent of Triton and the reversed page table.
+    def packed(shape, code):
+        return torch.full(shape, code, dtype=torch.uint8, device="npu")
+
+    def scale(shape, exponent):
+        # E8M0 stores the power-of-two exponent with a bias of 127.
+        return packed(shape, exponent + E8M0_BIAS).view(torch.float8_e8m0fnu)
+
+    # E2M1 pairs (+4, +4) and (-4, -4) with an E8M0 exponent of -2 encode Q/K values of +/-1.
+    q = packed((2, 12, dim // 2), 0x66)
+    k = packed((2, GBSA_PAGE_SIZE, 1, dim // 2), 0xEE)
+    k[0, 4] = k[1, 0] = 0x66
+    # Unit-scale V pairs (+2, -1) and (-2, +1), low nibble first.
+    v = packed(k.shape, 0xA4)
+    v[0, 4] = v[1, 1:4] = 0x2C
+
+    # Explicitly select group 1 for the fifth token. QSA uses implicit causal tails.
+    groups = torch.tensor([[[0, 1], [0, -1]]], dtype=torch.int32, device="npu")
+    counts = groups.new_tensor([[2, 1]])
+    common = dict(
+        cu_seqlens_q=torch.arange(3, dtype=torch.int64, device="npu"),
+        seqused_kv=groups.new_tensor([5, 4]),
+        quant_mode=GBSAQuantMode.FP4_E2M1_DYNAMIC_CX,
+        softmax_precision=0,
+        residual_block_mode=0,
+    )
+    metadata = generic_block_sparse_attention_metadata(
+        groups, counts, 12, 1, dim, [1, 4], max_seqlen_q=1, max_seqlen_kv=GBSA_PAGE_SIZE, **common
+    )
+    result, _ = generic_block_sparse_attention(
+        q,
+        k,
+        v,
+        groups,
+        counts,
+        [1, 4],
+        metadata=metadata,
+        block_table=groups.new_tensor([[0], [1]]),
+        q_dequant_scale=scale((2, 12, dim // MX_CHANNELS_PER_SCALE_PAIR, 2), -2),
+        k_dequant_scale=scale((2, GBSA_PAGE_SIZE, 1, dim // MX_CHANNELS_PER_SCALE_PAIR, 2), -2),
+        v_dequant_scale=scale((2, 2, 1, dim, 2), 0),
+        attention_out_dtype=torch.bfloat16,
+        softmax_scale=dim**-0.5,
+        **common,
+    )
+    return result.cpu()
+
+
+@requires_a5
+@pytest.mark.parametrize("dim", [192, 256])
+def test_c4_decode_gbsa(dim):
+    import_module("vllm_ascend.vllm_ascend_C")
+
+    # The only positive key on page 1 belongs to the incomplete group, so omitting the tail flips the answer.
+    query = torch.ones(2, 12, dim, device="npu", dtype=torch.bfloat16)
+    q, qs = quantize_qsa_mxfp4(query)
+    keys = torch.full((2 * GBSA_PAGE_SIZE, 1, dim), -1, dtype=torch.bfloat16)
+    target = torch.tensor([-2, 1], dtype=torch.bfloat16).repeat(dim // 2)
+    values = (-target).expand_as(keys).clone()
+    # Use the same positive peak on both pages. Page 0 puts it in a complete
+    # group and page 1 in the tail, so both rows exercise comparable logits.
+    keys[0] = 1
+    tail = GBSA_PAGE_SIZE + 4
+    keys[tail] = 1
+    values[1:4, 0] = target  # Missing the peak on page 0 now flips the sign too.
+    values[tail, 0] = target
+    slots = torch.arange(len(keys), device="npu")
+    ks = torch.empty(2, GBSA_PAGE_SIZE, 1, dim // MX_CHANNELS_PER_SCALE, dtype=torch.uint8, device="npu")
+    vs = torch.full((2, 2, 1, dim, 2), E8M0_BIAS, dtype=torch.uint8, device="npu").view(torch.float8_e8m0fnu)
+    lengths = torch.tensor([5, 4], device="npu")
+    indices = torch.tensor([[0, 4, -1, -1], [0, -1, -1, -1]], device="npu", dtype=torch.int32)
+    table = torch.tensor([[1], [0]], device="npu", dtype=torch.int32)
+    expected_sign = torch.stack((target, -target)).sign()[:, None].expand_as(query)
+    reference = _native_c4_decode_reference(dim)
+    # Native mode 4 can rescale the markers. A wrong page or missing peak reverses their signs.
+    assert torch.equal(reference.sign(), expected_sign)
+    metadata = (indices, table, torch.arange(2, device="npu"), lengths - 1, lengths)
+    k_scale = ks.view(torch.float8_e8m0fnu).unflatten(-1, (dim // MX_CHANNELS_PER_SCALE_PAIR, 2))
+    # Separate K/V, interleaved K/V, and interleaved K/V with two padding rows.
+    for pitch in (GBSA_PAGE_SIZE, 2 * GBSA_PAGE_SIZE, 2 * GBSA_PAGE_SIZE + 2):
+        backing = torch.zeros(2, pitch, 1, dim // 2, dtype=torch.uint8, device="npu")
+        k = backing[:, :GBSA_PAGE_SIZE]
+        v = torch.empty_like(k) if pitch == GBSA_PAGE_SIZE else backing[:, GBSA_PAGE_SIZE : 2 * GBSA_PAGE_SIZE]
+        store_qsa_mxfp4_kv(keys.npu(), values.npu(), torch.ones(dim, device="npu"), k, v, ks, slots, is_hnd=False)
+        result = qsa_gbsa_attention(
+            q, k, v, *metadata, torch.empty_like(query), q_scale=qs, k_scale=k_scale, v_scale=vs
+        )
+        torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+
+
+@requires_a5
+@torch.inference_mode()
+def test_c4_gbsa_preserves_full_topk_and_causal_tail():
+    import_module("vllm_ascend.vllm_ascend_C")
+
+    # Four queries in one request see 0, 1, 2, 3 residual tokens respectively.
+    # With zero logits, V markers measure the contributions of the last complete
+    # group and the tail relative to the first complete group, independent of scale.
+    full, dim, heads = 2048, 256, 12
+    groups = full // 4  # Each complete group consumes four tokens of the TopK budget.
+    pages = full // GBSA_PAGE_SIZE + 1
+    q = torch.zeros(4, heads, dim // 2, dtype=torch.uint8, device="npu")
+    k = torch.zeros(pages, GBSA_PAGE_SIZE, 1, dim // 2, dtype=torch.uint8, device="npu")
+    v = torch.zeros_like(k)
+    values = v.view(-1, dim // 2)
+    values[full - 4 : full, 0] = 0x02  # E2M1 pair (1, 0)
+    values[full : full + 4, 0] = 0x20  # (0, 1), including the first invisible token
+    values[:4, 1] = 0x02
+    compact = torch.full((4, groups + 3), -1, dtype=torch.int32)
+    compact[:, :groups] = torch.arange(groups)
+    for i in range(4):
+        compact[i, groups : groups + i] = torch.arange(full, full + i)
+
+    def unit_scales(*shape):
+        return torch.full(shape, E8M0_BIAS, device="npu", dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    out = (
+        qsa_gbsa_attention(
+            q,
+            k,
+            v,
+            compact.npu(),
+            torch.arange(pages, device="npu", dtype=torch.int32)[None, :],
+            torch.zeros(4, device="npu", dtype=torch.int32),
+            torch.arange(full - 1, full + 3, device="npu", dtype=torch.int32),
+            torch.tensor([full + 3], device="npu", dtype=torch.int32),
+            torch.empty(4, heads, dim, dtype=torch.bfloat16, device="npu"),
+            query_start_loc=torch.tensor([0, 4], dtype=torch.int64, device="npu"),
+            max_query_len=4,
+            q_scale=unit_scales(4, heads, dim // MX_CHANNELS_PER_SCALE_PAIR, 2),
+            k_scale=unit_scales(pages, GBSA_PAGE_SIZE, 1, dim // MX_CHANNELS_PER_SCALE_PAIR, 2),
+            v_scale=unit_scales(pages, 2, 1, dim, 2),
+        )
+        .cpu()
+        .float()
+    )
+    assert (out[..., 2] > 0).all()
+    expected = torch.tensor([[4, i] for i in range(4)], dtype=torch.float32)
+    # The ratio of two BF16 channels estimates a token count. Allow only a fraction of one token.
+    token_count_atol = 0.05
+    torch.testing.assert_close(
+        out[..., :2] * 4 / out[..., 2:3], expected[:, None].expand(-1, heads, -1), atol=token_count_atol, rtol=0
+    )
+
+
+@requires_a5
+@torch.inference_mode()
+def test_qsa_mxfp4_topk_reads_strided_pages_and_group_scales():
+    # The larger amax selects the next FA3 scale and produces two exact
+    # FP4 midpoints. OCP with nearest-even gives the opposite Top1 results.
+    # Only the final 64 rows have valid slots, including the winner of the second query.
+    dim, states_per_page, compression = 128, 32, 4
+    states = 2 * states_per_page
+    length = states * compression
+    rows = torch.zeros(ASCEND_MAX_CORE_DIM + 2, 1, dim, dtype=torch.bfloat16)
+    keys = rows[-states:]
+    second_pair = MX_CHANNELS_PER_SCALE_PAIR
+    keys[7, 0, :3] = torch.tensor([1.25, 0.125, 1.875])
+    keys[-1, 0, :2] = torch.tensor([1.0, 0.375])
+    keys[-1, 0, second_pair : second_pair + 3] = torch.tensor([1.25, 0.125, 1.875])
+    keys[7, 0, second_pair : second_pair + 2] = torch.tensor([1.0, 0.375])
+    query = torch.zeros(2, 4, dim, dtype=torch.bfloat16)
+    query[0, :, :2] = 1
+    query[1, :, second_pair : second_pair + 2] = 1
+    packet_bytes = dim // 2 + dim // MX_CHANNELS_PER_SCALE
+    packet = torch.zeros(4, states_per_page, 1, packet_bytes, dtype=torch.uint8, device="npu")[::2]
+    slots = torch.full((len(rows),), -1, dtype=torch.int64)
+    slots[-states:] = (torch.arange(states) + states_per_page) % states
+    store_quantized_indexer_rows(packet, slots.npu(), rows.npu())
+    metadata = SimpleNamespace(
+        seq_lens=torch.full((2,), length, dtype=torch.int32, device="npu"),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32, device="npu"),
+        logical_positions=torch.full((2,), length - 1, device="npu"),
+        token_to_req=torch.tensor([0, 1], dtype=torch.int32, device="npu"),
+        block_table=torch.tensor([[1, 0], [1, 0]], dtype=torch.int32, device="npu"),
+        num_actual_tokens=2,
+    )
+    selected = qsa_select_paged_tokens_lightning_v2(
+        query.npu(), packet, metadata, token_topk=compression, compress_ratio=compression
+    )
+    expected = torch.full((2, compression), -1, dtype=torch.int32)
+    expected[:, 0] = torch.tensor([7, states - 1], dtype=torch.int32)
+    torch.testing.assert_close(selected.cpu(), expected)

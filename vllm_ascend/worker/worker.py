@@ -31,10 +31,10 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
+import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
-from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
@@ -59,6 +59,7 @@ from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -88,7 +89,6 @@ from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runti
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
-    SlidingWindowSpec,
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_placement import (
@@ -121,7 +121,7 @@ from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
-from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -137,7 +137,7 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
-if vllm_version_is("0.34.0"):
+if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
 else:
     from vllm.distributed.pp_transport import AsyncIntermediateTensors
@@ -197,6 +197,40 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             yield
         finally:
             gpu_worker.HAS_TRITON = has_triton
+
+
+def _min_free_bytes_across_ranks(free_bytes: int) -> int:
+    """Return the smallest warmup memory budget among the ranks running the batch.
+
+    The V2 warmup builds synthetic batches and runs them through the model on every
+    rank. Shapes must match across TP/PP/DP ranks because the forwards contain
+    collectives, so the batch may only be scaled by a budget that all ranks agree
+    on. A rank-local reading makes ``max_num_tokens`` rank-dependent (observed on
+    A2: 147 vs 151 tokens -> 29 vs 30 warmup requests), which deadlocks the
+    collectives inside the warmup and leaves the device idle until the sync
+    watchdog fires (507034).
+
+    The reduction must stay on the existing gloo CPU group: issuing the first
+    collective on the default/NPU HCCL group at this point lazily allocates a
+    multi-GiB HCCL buffer while the device is already nearly full, which OOMs
+    engine startup.
+    """
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return free_bytes
+    world = get_world_group()
+    if world.world_size <= 1:
+        return free_bytes
+    budget = torch.tensor([free_bytes], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group)
+    return int(budget.item())
+
+
+def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) -> int:
+    """Scale the warmup token budget down when free memory is below ``headroom``."""
+    if free_bytes >= headroom:
+        return max_num_tokens
+    scale = max(free_bytes, 0) / float(headroom)
+    return max(1, int(max_num_tokens * scale))
 
 
 class NPUWorker(GPUWorker):
@@ -310,9 +344,6 @@ class NPUWorker(GPUWorker):
     def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_restore is not validated on Ascend.")
 
-    def _scoped_allocator_max_split(self, max_split_size_mb: int):
-        raise NotImplementedError("GPUWorker._scoped_allocator_max_split is not validated on Ascend.")
-
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         raise NotImplementedError("GPUWorker._compile_or_warm_up_model is not validated on Ascend.")
 
@@ -322,15 +353,8 @@ class NPUWorker(GPUWorker):
     def _get_cudagraph_capture_context(self) -> AbstractContextManager[None]:
         raise NotImplementedError("GPUWorker._get_cudagraph_capture_context is not validated on Ascend.")
 
-    def get_compilation_match_table(self) -> dict[str, int]:
-        raise NotImplementedError("GPUWorker.get_compilation_match_table is not validated on Ascend.")
-
     def annotate_profile(self, scheduler_output):
         raise NotImplementedError("GPUWorker.annotate_profile is not validated on Ascend.")
-
-    @property
-    def randomize_dummy_inputs(self) -> bool:
-        raise NotImplementedError("GPUWorker.randomize_dummy_inputs is not validated on Ascend.")
 
     def save_sharded_state(
         self,
@@ -462,6 +486,8 @@ class NPUWorker(GPUWorker):
             if has_kv_transfer_group():
                 get_kv_transfer_group().restore_kv_caches()
             global_te.reregister_buffer()
+            if isinstance(self.model_runner, NPUModelRunner):
+                self.model_runner._zero_null_block()
 
         # Restore only what a sleep tore down: a discard releases the KV pool
         # but leaves HCCL groups and ACL graphs valid.
@@ -560,10 +586,6 @@ class NPUWorker(GPUWorker):
 
         release_static_kernels()
         self._static_kernel_runtime_initialized = False
-
-    def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
-        self.cache_config.num_gpu_blocks = num_gpu_blocks
-        self.cache_config.num_cpu_blocks = num_cpu_blocks
 
     def _get_gpu_memory_utilization(self) -> float:
         utilization = self.cache_config.gpu_memory_utilization
@@ -814,7 +836,7 @@ class NPUWorker(GPUWorker):
 
             prepare_hisparse_workspaces(self.vllm_config.compilation_config.static_forward_context)
 
-        randomize_inputs = envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS and self.parallel_config.data_parallel_size > 1
+        randomize_inputs = self.randomize_dummy_inputs
 
         # Fast path: user has explicitly specified KV cache size via
         # --kv-cache-memory. Still run profile_run() to compile the model,
@@ -853,7 +875,7 @@ class NPUWorker(GPUWorker):
         ):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
                 release_peak_increase = peak - profile_result.before_profile.torch_peak
 
@@ -917,16 +939,10 @@ class NPUWorker(GPUWorker):
             if transfer is not None and transfer.has_connector("AscendStoreConnector"):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
             return available_memory
-        if vllm_version_is("0.34.0"):
-            layouts = self.get_kv_cache_spec()
-            if not isinstance(layouts, dict) or not layouts:
-                return available_memory
-            kv_cache_groups = get_kv_cache_groups(self.vllm_config, layouts)
-        else:
-            configs = self.get_kv_cache_layer_configs()
-            if not configs:
-                return available_memory
-            kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
+        configs = self.get_kv_cache_layer_configs()
+        if not configs:
+            return available_memory
+        kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
         if not kv_cache_groups:
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
@@ -951,9 +967,12 @@ class NPUWorker(GPUWorker):
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         shares_attention_pool = False
         # V2 is the only model runner; its KV-cache helpers apply unconditionally.
-        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
+        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache, can_use_unified_kv_cache
 
         shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
+        # Use the allocator's backend declaration for overlaid group storage;
+        # model names alone do not establish that a shared pool is supported.
+        declared_shared_pool = can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the
         # `or is_step_model` budget gate below.
@@ -964,9 +983,11 @@ class NPUWorker(GPUWorker):
             "step5_vl",
             "step5_mtp",
         )
+        # A backend declaration does not bypass the common runner guards;
+        # sparse or compressed runners keep the existing per-layer budget calculation.
         if (
             has_attention
-            and (has_mamba or is_step_model or shares_attention_pool)
+            and (has_mamba or is_step_model or shares_attention_pool or declared_shared_pool)
             and layout.is_block_compact
             and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
             and not getattr(model_runner, "use_sparse", False)
@@ -1091,8 +1112,16 @@ class NPUWorker(GPUWorker):
         else:
             empty_cache_context = nullcontext()
 
-        with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
-            self.model_runner.load_model()
+        with empty_cache_context, set_current_vllm_config(self.vllm_config):
+            if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
+                # Runtime state must survive a weights-only reload.
+                self.model_runner.load_model(
+                    weights_allocation_context=context,
+                    runtime_allocation_context=allocator.use_memory_pool(tag="runtime"),
+                )
+            else:
+                with context:
+                    self.model_runner.load_model()
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1146,6 +1175,17 @@ class NPUWorker(GPUWorker):
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)
+
+        # Mirror upstream, which clears the adapters its dummy runs loaded before
+        # warming up kernels. The Ascend punica wrapper caches `no_lora` from the
+        # last update_metadata instead of deriving it per call, so dummy adapters
+        # left behind make a later compute_logits apply LoRA slots that no longer
+        # hold weights. Guarded because runners without LoRA support (and the
+        # non-NPUModelRunner mocks in the unit tests) do not expose it.
+        dummy_lora_config = getattr(self.model_runner, "lora_config", None)
+        remove_dummy_loras = getattr(self.model_runner, "maybe_remove_all_loras", None)
+        if dummy_lora_config is not None and remove_dummy_loras is not None:
+            remove_dummy_loras(dummy_lora_config)
 
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
 
@@ -1203,11 +1243,13 @@ class NPUWorker(GPUWorker):
                 # equal it: a free-memory reading just below the requirement has to
                 # scale the batch down too.
                 warmup_headroom = 16 << 30  # bytes; transient plus a margin
-                free_bytes = torch.npu.mem_get_info()[0]
+                # Use one budget for all ranks: the synthetic forwards below run
+                # collectives, so a rank that scales differently would hang them.
+                free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
                 original_max_num_tokens = self.model_runner.max_num_tokens
-                if free_bytes < warmup_headroom:
-                    scale = max(free_bytes, 0) / float(warmup_headroom)
-                    self.model_runner.max_num_tokens = max(1, int(original_max_num_tokens * scale))
+                scaled_max_num_tokens = _warmup_token_budget(free_bytes, warmup_headroom, original_max_num_tokens)
+                if scaled_max_num_tokens != original_max_num_tokens:
+                    self.model_runner.max_num_tokens = scaled_max_num_tokens
                     logger.info(
                         "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
                         free_bytes / (1 << 30),
@@ -1229,7 +1271,18 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
-                    torch.npu.empty_cache()
+                    # A device fault inside the warmup leaves the ACL context
+                    # unusable, and the release below then raises and hides the
+                    # traceback that aborted startup. Cleanup must never mask the
+                    # original failure. LoRA engines never reach this block: the
+                    # capability gate skips the warmup for them.
+                    try:
+                        torch.npu.empty_cache()
+                    except Exception:
+                        logger.warning(
+                            "V2 warmup: releasing the cache failed after the warmup; ignoring it.",
+                            exc_info=True,
+                        )
                     # The synthetic warmup requests share the runner's request-state
                     # pool with real ones. Their release goes through the upstream
                     # scheduler path and can leave slots behind (observed on a2
@@ -1372,64 +1425,37 @@ class NPUWorker(GPUWorker):
             return {(pp_rank, pcp_rank, tp_rank): metadata}
         return {(pp_rank, tp_rank): metadata}
 
-    if not vllm_version_is("0.34.0"):
+    def get_kv_cache_layer_configs(self):
+        """Return native declarations to Core after Ascend profiles the layouts."""
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
-        def get_kv_cache_layer_configs(self):
-            """Return native declarations to Core after Ascend profiles the layouts."""
-            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+        from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
-            from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
-
-            configs = self.model_runner.get_kv_cache_layer_configs()
-            layouts = {name: config.spec for name, config in configs.items()}
-            if KVPPConfig.from_vllm_config(self.vllm_config).size > 1:
-                register_kvpp_draft_layers(
-                    self.vllm_config, self.model_runner, layouts, is_last_pp_rank=get_pp_group().is_last_rank
-                )
-                speculative = self.vllm_config.speculative_config
-                if (
-                    speculative is not None
-                    and speculator_uses_target_hidden_states(speculative)
-                    and any(config.manager_cls is SlidingWindowManager for config in configs.values())
-                ):
-                    unify_hybrid_kv_cache_specs(configs)
-                    configs = {
-                        name: replace(config, spec=bridge_attention_layout(config)) for name, config in configs.items()
-                    }
-                if any(config.manager_cls is not FullAttentionManager for config in configs.values()):
-                    raise ValueError("KVPP requires full-attention cache allocation.")
-                self._record_kvpp_allocation({name: config.spec for name, config in configs.items()})
-            if get_ascend_config().sparse_kv_offload_config.enabled:
-                self.kv_cache_spec = {name: config.spec for name, config in configs.items()}
-            return configs
+        configs = self.model_runner.get_kv_cache_layer_configs()
+        layouts = {name: config.spec for name, config in configs.items()}
+        if KVPPConfig.from_vllm_config(self.vllm_config).size > 1:
+            register_kvpp_draft_layers(
+                self.vllm_config, self.model_runner, layouts, is_last_pp_rank=get_pp_group().is_last_rank
+            )
+            speculative = self.vllm_config.speculative_config
+            if (
+                speculative is not None
+                and speculator_uses_target_hidden_states(speculative)
+                and any(config.manager_cls is SlidingWindowManager for config in configs.values())
+            ):
+                unify_hybrid_kv_cache_specs(configs)
+                configs = {
+                    name: replace(config, spec=bridge_attention_layout(config)) for name, config in configs.items()
+                }
+            if any(config.manager_cls is not FullAttentionManager for config in configs.values()):
+                raise ValueError("KVPP requires full-attention cache allocation.")
+            self._record_kvpp_allocation({name: config.spec for name, config in configs.items()})
+        if get_ascend_config().sparse_kv_offload_config.enabled:
+            self.kv_cache_spec = {name: config.spec for name, config in configs.items()}
+        return configs
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        if not vllm_version_is("0.34.0"):
-            return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
-        kv_cache_spec = self.model_runner.get_kv_cache_spec()
-        kvpp_config = KVPPConfig.from_vllm_config(self.vllm_config)
-        if kvpp_config.size > 1:
-            register_kvpp_draft_layers(
-                self.vllm_config,
-                self.model_runner,
-                kv_cache_spec,
-                is_last_pp_rank=get_pp_group().is_last_rank,
-            )
-            speculative_config = self.vllm_config.speculative_config
-            if (
-                speculative_config is not None
-                and speculator_uses_target_hidden_states(speculative_config)
-                and any(isinstance(spec, SlidingWindowSpec) for spec in kv_cache_spec.values())
-            ):
-                # Use the same full-allocation specs for KVPP budgeting and
-                # the engine's cache groups. Attention compute stays windowed.
-                kv_cache_spec = dict(kv_cache_spec)
-                unify_hybrid_kv_cache_specs(kv_cache_spec)
-            self._record_kvpp_allocation(kv_cache_spec)
-        if get_ascend_config().sparse_kv_offload_config.enabled:
-            # reserve kv_cache_spec for sparse kv offload memory profile usage.
-            self.kv_cache_spec = kv_cache_spec
-        return kv_cache_spec
+        return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
 
     def _record_kvpp_allocation(self, kv_cache_spec: dict[str, KVCacheSpec]) -> None:
         kvpp_rank = (
@@ -1438,19 +1464,6 @@ class NPUWorker(GPUWorker):
         )
         self._kvpp_cache_allocation_plan = create_kvpp_cache_allocation_plan(self.vllm_config, kv_cache_spec, kvpp_rank)
 
-    def update_max_model_len(self, max_model_len: int) -> None:
-        """Update max_model_len after auto-fit to NPU memory.
-
-        This is called when max_model_len=-1 is used and the engine
-        automatically determines the maximum context length that fits
-        in GPU memory. Workers need to update their cached max_model_len
-        to match the engine's decision.
-        """
-        self.model_config.max_model_len = max_model_len
-        if self.model_runner is not None:
-            self.model_runner.update_max_model_len(max_model_len)
-        logger.debug("Updated max_model_len to %s", max_model_len)
-
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         """Return the sleep-mode pool for ``tag``, or a no-op context."""
         if self.vllm_config.model_config.enable_sleep_mode:
@@ -1458,21 +1471,46 @@ class NPUWorker(GPUWorker):
             return allocator.use_memory_pool(tag=tag)
         return nullcontext()
 
+    def set_kv_cache_layout(self, kv_cache_layout: str, cp_kv_cache_interleave_size: int) -> None:
+        """Apply the resolved interleave to draft configs before workspace profiling."""
+        super().set_kv_cache_layout(kv_cache_layout, cp_kv_cache_interleave_size)
+        speculator = getattr(self.model_runner, "speculator", None)
+        if speculator is None:
+            return
+        for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
+            if config is not None and config.parallel_config.decode_context_parallel_size > 1:
+                config.parallel_config.cp_kv_cache_interleave_size = cp_kv_cache_interleave_size
+
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
         # EngineCore resolves these after planning the cache groups. Adopt the
         # final values before building worker attention metadata.
+        kv_cache_layout = getattr(kv_cache_config, "kv_cache_layout", None)
+        if isinstance(kv_cache_layout, str):
+            record_kv_cache_layout(self.cache_config, kv_cache_layout)
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
 
         speculator = getattr(self.model_runner, "speculator", None)
-        if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
-            # EngineCore has published the final interleave. Sync draft config
-            # copies before initializing the KV cache and attention metadata.
-            interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
-            for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
-                if config is not None and config.parallel_config.decode_context_parallel_size > 1:
-                    config.parallel_config.cp_kv_cache_interleave_size = interleave_size
+        if speculator is not None:
+            resolved_layout = getattr(self.cache_config, "kv_cache_layout", None)
+            if isinstance(resolved_layout, str):
+                # Draft loaders (DFlash/DSpark/EAGLE/target_dependent_ar) may copy
+                # CacheConfig via replace() during load_model(), before the
+                # set_kv_cache_layout RPC updates the worker's CacheConfig in place.
+                # Mirror the resolved layout onto those detached draft CacheConfig
+                # copies before KV cache allocation and attention builder init.
+                draft_configs = [getattr(speculator, "draft_vllm_config", None)]
+                static_forward_context = getattr(self.vllm_config.compilation_config, "static_forward_context", None)
+                if isinstance(static_forward_context, dict):
+                    draft_configs.extend(
+                        getattr(getattr(layer, "impl", None), "vllm_config", None)
+                        for layer in static_forward_context.values()
+                    )
+                for config in draft_configs:
+                    cache_config = getattr(config, "cache_config", None)
+                    if cache_config is not None and cache_config is not self.cache_config:
+                        record_kv_cache_layout(cache_config, resolved_layout)
 
         speculative = self.vllm_config.speculative_config
         if (
@@ -1564,9 +1602,6 @@ class NPUWorker(GPUWorker):
                 return
             profiler.stop()
 
-    def synchronize_device(self) -> None:
-        torch.npu.synchronize()
-
     def get_encoder_cudagraph_stats(self) -> dict[str, Any] | None:
         """Return serializable encoder graph state for diagnostics.
 
@@ -1604,9 +1639,9 @@ class NPUWorker(GPUWorker):
             self.model_runner._dummy_run(
                 num_tokens,
                 uniform_decode=True,
-                skip_gdn_state_update=True,
-                keep_eplb_recording=True,
-                **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
+                is_idle_dp=True,
+                num_active_loras=0,
+                **({} if vllm_version_is("0.35.0") else {"allow_skip_drafts": True}),
             )
 
     def probe_forward(self) -> str | None:
@@ -1617,7 +1652,6 @@ class NPUWorker(GPUWorker):
                     self.model_runner.decode_query_len,
                     uniform_decode=True,
                     num_active_loras=0,
-                    skip_gdn_state_update=True,
                     skip_eplb=True,
                 )
             self.synchronize_device()
@@ -1650,12 +1684,6 @@ class NPUWorker(GPUWorker):
         init_ascend_model_parallel(self.parallel_config, self.vllm_config.engram_config)
         ensure_ec_transfer_initialized(self.vllm_config)
 
-    def get_supported_pooling_tasks(self):
-        return self.model_runner.get_supported_pooling_tasks()
-
-    def update_config(self, overrides: dict[str, Any]) -> None:
-        self.model_runner.update_config(overrides)
-
     def _refresh_recurrent_gate_biases(self) -> None:
         # TODO: Once recurrentGDN supports BF16 self.dt_bias and GDN uses it directly,
         # remove the derived FP32 bias refresh hooks from weight updates and reloads.
@@ -1675,12 +1703,6 @@ class NPUWorker(GPUWorker):
             self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
-        if vllm_version_is("0.34.0"):
-            # This release predates WeightReloadValidator in the upstream loader.
-            for module in self.model_runner.get_model().modules():
-                validate = getattr(module, "validate_weight_reload", None)
-                if validate is not None:
-                    validate()
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
