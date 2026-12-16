@@ -27,12 +27,12 @@
 # ----------------------------------------------------------------------------------
 
 # * platform/patch_speculative_config.py (formal HY4 DFly):
-#   Target: SpeculativeConfig.hf_config_override and __post_init__ in vLLM 0.34.
+#   Target: SpeculativeConfig.hf_config_override and __post_init__ in vLLM 0.35.
 #   Why: The formal checkpoint embeds DFly metadata at the VL config root;
 #        upstream only recognizes the preview HYV4 autoregressive MTP head.
 #   How: Derive an independent dense draft config for this architecture, route
 #        method=mtp to causal block drafting and declare its MRV2 speculator.
-#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/26292
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/26477
 #   Future plan: Remove this branch once Core derives formal HY4 DFly configs.
 # --------------------------------
 # What's Patched and how it works:
@@ -1377,7 +1377,7 @@
 # How: the worker extension installs local wrappers at begin, copies raw native
 #      tensors into bounded buffers, and restores the methods before end export.
 #      No global registration or class replacement; disabled unless requested.
-# Related PR: https://github.com/vllm-project/vllm-ascend/pull/26292
+# Related PR: https://github.com/vllm-project/vllm-ascend/pull/26477
 # Future plan: replace these temporary instance hooks with a native resolver
 #              observer and MRV2 step-lifecycle callback when available. Remove
 #              the wrappers after coverage preserves target/draft attribution.

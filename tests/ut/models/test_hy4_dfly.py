@@ -122,6 +122,39 @@ class TestHY4DFly(TestCase):
         self.assertTrue(spec.model.anchor_hidden[1:].eq(0).all())
         self.assertEqual(spec.input_buffers.is_padding.tolist(), [False] * 4 + [True] * 12)
 
+    def test_hisparse_reader_requires_matching_geometry_and_independent_groups(self):
+        from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+
+        spec = AscendHY4DFlySpeculator.__new__(AscendHY4DFlySpeculator)
+        spec.num_query_per_req, spec.max_num_reqs = 4, 2
+        config = SimpleNamespace(target_index_topk=2048, context_local_window=None)
+
+        def layer():
+            runtime = SimpleNamespace(
+                index_group=SimpleNamespace(followers=[]),
+                is_group_leader=True,
+                kv_dtype=torch.bfloat16,
+                row_width=576,
+                region_stride=16384,
+                max_swap_rows=8,
+            )
+            impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+            impl.topk, impl.qk_rope_head_dim, impl.enable_sparse_sfa_c8 = 2176, 64, False
+            return SimpleNamespace(impl=impl, hisparse_cache=SimpleNamespace(runtime=runtime))
+
+        owner, reader = layer(), layer()
+        spec._bind_hisparse_reader(owner, reader, config)
+        self.assertEqual((owner.impl.dfly_query_width, reader.impl.dfly_query_width), (0, 4))
+        for key, value in (("region_stride", 8192), ("max_swap_rows", 7), ("row_width", 512), ("kv_dtype", torch.int8)):
+            reader = layer()
+            setattr(reader.hisparse_cache.runtime, key, value)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "geometry"):
+                spec._bind_hisparse_reader(owner, reader, config)
+            self.assertEqual(reader.impl.dfly_query_width, 0)
+        owner.hisparse_cache.runtime.index_group.followers.append(object())
+        with self.assertRaisesRegex(ValueError, "independent"):
+            spec._bind_hisparse_reader(owner, layer(), config)
+
     def test_hisparse_draft_slots_are_private_but_page_tables_stay_live(self):
         from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 

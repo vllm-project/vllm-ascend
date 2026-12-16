@@ -1,0 +1,14 @@
+pr: 26477
+entries:
+  - category: feature
+    text: >-
+      Users can try the embedded Hy4-FP8 DFly draft with HiSparse on Ascend
+      950 in text-only TP8 eager mode. This experimental adapter requires
+      --load-format dummy and BF16 KV. It keeps speculative query KV private
+      to protect target history. Device validation is pending.
+  - category: feature
+    text: >-
+      Users can collect native HiSparse swap counts with
+      --worker-extension-cls vllm_ascend.hisparse.miss_stats.MissStatsExtension
+      and explicit begin and end RPCs. Offline analysis excludes private
+      draft KV from history references and accepts earlier inline captures.
