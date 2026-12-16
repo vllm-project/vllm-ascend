@@ -1452,7 +1452,7 @@ This section extends the model context for PD separation on A2 series, A3 series
 
     The runtime must also size the Qwen4Exp MTP draft's position cache for the configured context length. The 0.32 RC branch applies the Qwen4Exp-specific fix in [PR #21347](https://github.com/vllm-project/vllm-ascend/pull/21347). With main, use a compatible vLLM build with the upstream draft position-cache expansion, such as vLLM v0.34.0, and verify the long-context request on your target image.
 
-On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-and-text case. Stop that deployment before starting this case.
+On 950DT products, stop the basic PD deployment before starting this case. Both use ports 8088 (Prefill), 8092 (Decode), and 8087 (proxy). The colocated service also uses port 8087.
 
 === "A2 series"
 
@@ -1752,128 +1752,192 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
 
 === "950DT products"
 
-    This case uses eight devices on a single 950DT products host, with TP4 × DP1 for both Prefill and Decode. Both roles set the maximum combined input and output length to 1,010,000 tokens, with up to 16 active sequences and 4096 batch tokens. Initialize the environment as described in [Section 4](#4-installation) and run each role in a separate terminal.
+    Use the 950DT configuration from Section 5.2 with the three long-context settings above. Prefill and Decode each use four devices with TP2 × DP2 (EP4), up to 64 active sequences per engine, and a batch budget of 4096 tokens. Initialize CANN and ATB as described in Section 4.1. Set `local_ip` and `nic_name` in separate Prefill and Decode terminals.
 
     **Prefill:**
 
     ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
     unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+    unset all_proxy ALL_PROXY
 
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    export PYTHONHASHSEED=0
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    unset VLLM_VERSION
+    export VLLM_RPC_TIMEOUT=3600000
+    export HCCL_EXEC_TIMEOUT=3600
+    export HCCL_CONNECT_TIMEOUT=120
+    export VLLM_ASCEND_ENABLE_MLAPO=1
+    export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+    export VLLM_USE_FASTOKENS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_BUFFSIZE=8192
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export ASCEND_BUFFER_POOL=0:0
+    export HCCL_IF_BASE_PORT=62000
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
-    export HCCL_BUFFSIZE=512
-    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+    export no_proxy="localhost,127.0.0.1,${local_ip}"
+    export NO_PROXY="${no_proxy}"
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --api-server-count 1 \
         --host 0.0.0.0 \
-        --port 8247 \
-        --served-model-name qwen38-megamoe-sp-pd \
+        --port 8088 \
+        --served-model-name qwen38-flash-next-950-dt-pd \
         --trust-remote-code \
         --quantization ascend \
-        --tensor-parallel-size 4 \
-        --pipeline-parallel-size 1 \
-        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --data-parallel-size 2 \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 13388 \
         --max-model-len 1010000 \
-        --max-num-seqs 16 \
+        --max-num-seqs 64 \
         --max-num-batched-tokens 4096 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.90 \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"NONE"}' \
-        --additional-config '{"enable_shared_expert_dp":true,"enable_flashcomm1":true,"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
-        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+        --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"32470","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4},"decode":{"dp_size":1,"tp_size":4}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":30000,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
 
     **Decode:**
 
     ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+    nic_name="<SERVICE_NETWORK_INTERFACE>"
+
     unset CPLUS_INCLUDE_PATH CPATH C_INCLUDE_PATH
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+    unset all_proxy ALL_PROXY
 
+    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
+    export PYTHONHASHSEED=0
+    export VLLM_HOST_IP="${local_ip}"
+    export HCCL_IF_IP="${local_ip}"
+    export GLOO_SOCKET_IFNAME="${nic_name}"
+    export TP_SOCKET_IFNAME="${nic_name}"
+    export HCCL_SOCKET_IFNAME="${nic_name}"
+    unset VLLM_VERSION
+    export VLLM_RPC_TIMEOUT=3600000
+    export HCCL_EXEC_TIMEOUT=3600
+    export HCCL_CONNECT_TIMEOUT=120
+    export VLLM_ASCEND_ENABLE_MLAPO=1
+    export VLLM_USE_V1=1
     export VLLM_USE_MODELSCOPE=True
+    export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+    unset VLLM_USE_FASTOKENS
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_BUFFSIZE=8192
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export ASCEND_BUFFER_POOL=0:0
+    export HCCL_IF_BASE_PORT=63000
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
-    export HCCL_BUFFSIZE=512
-    export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+    export no_proxy="localhost,127.0.0.1,${local_ip}"
+    export NO_PROXY="${no_proxy}"
+    export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
     vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8-mxfp \
+        --api-server-count 1 \
         --host 0.0.0.0 \
-        --port 8248 \
-        --served-model-name qwen38-megamoe-sp-pd \
+        --port 8092 \
+        --served-model-name qwen38-flash-next-950-dt-pd \
         --trust-remote-code \
         --quantization ascend \
-        --tensor-parallel-size 4 \
-        --data-parallel-size 1 \
+        --tensor-parallel-size 2 \
+        --data-parallel-size 2 \
+        --data-parallel-address "${local_ip}" \
+        --data-parallel-rpc-port 13389 \
         --max-model-len 1010000 \
-        --max-num-seqs 16 \
+        --max-num-seqs 64 \
         --max-num-batched-tokens 4096 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.90 \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
         --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
-        --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false},"scheduler_config":{"recompute_scheduler_enable":true}}' \
         --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --hf-overrides '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}' \
-        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"32480","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4},"decode":{"dp_size":1,"tp_size":4}}}'
+        --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30100,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":2},"decode":{"dp_size":2,"tp_size":2}}}'
     ```
 
     **Proxy:**
 
-    After both model APIs are ready, run the proxy from the vLLM-Ascend repository root:
+    Confirm TP2 × DP2 (EP4) and `max_model_len=1010000` in both startup logs. Check that both APIs list `qwen38-flash-next-950-dt-pd` before starting the proxy.
 
     ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+
+    curl --fail "http://${local_ip}:8088/v1/models"
+    curl --fail "http://${local_ip}:8092/v1/models"
+    ```
+
+    Run the proxy from the vLLM Ascend repository root.
+
+    ```bash
+    local_ip="<LOCAL_SERVICE_IP>"
+
     unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
 
     python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 0.0.0.0 \
-        --port 8246 \
-        --prefiller-hosts 127.0.0.1 \
-        --prefiller-ports 8247 \
-        --decoder-hosts 127.0.0.1 \
-        --decoder-ports 8248
+        --host "${local_ip}" \
+        --port 8087 \
+        --prefiller-hosts "${local_ip}" \
+        --prefiller-ports 8088 \
+        --decoder-hosts "${local_ip}" \
+        --decoder-ports 8092
     ```
 
     **Service Verification:**
 
-    Check the startup logs for TP4 × DP1 on both roles and `max_model_len=1010000`. Prepare `long-context-request.json` as a chat-completion request with `model` set to `qwen38-megamoe-sp-pd`, the long input in `messages`, and `max_tokens` set to the required output budget. Keep the processed input plus output budget within 1,010,000 tokens, then run:
+    Prepare `long-context-request.json` with `model` set to `qwen38-flash-next-950-dt-pd`, the long input in `messages`, and the output budget in `max_tokens`. Keep the total within 1,010,000 tokens. Send the request through the proxy from another terminal.
 
     ```bash
-    curl --fail "http://127.0.0.1:8247/v1/models"
-    curl --fail "http://127.0.0.1:8248/v1/models"
-    curl --fail "http://127.0.0.1:8246/v1/chat/completions" \
+    local_ip="<LOCAL_SERVICE_IP>"
+
+    curl --fail "http://${local_ip}:8087/v1/chat/completions" \
         -H "Content-Type: application/json" \
         --data-binary @long-context-request.json
     ```
 
     Verify the response content and `usage.prompt_tokens` against the test input. Successful API startup alone does not verify long-context inference.
-
-    **Key parameters:**
-
-    - Both roles use TP4 × DP1 without pipeline parallelism. The Mooncake declarations use `tp_size=4` and `dp_size=1` for both roles.
-    - Both roles use Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
-    - Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, and enables static kernels and recompute scheduling.
-    - Both roles enable Engram CPU offload with `dp_shared_memory=false` and use `HCCL_BUFFSIZE=512`. The supplied configuration sets the engine-ready timeout to 2400 seconds on Prefill and 4800 seconds on Decode; the model-execution timeout is 3000 seconds on both roles.
-    - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.5 PD Separation with MemCache Three-Tier KV Cache Pool
 
@@ -2581,7 +2645,7 @@ Verify generation through `/v1/chat/completions`, using the API address and mode
 | A3 series long-context PD proxy | `http://127.0.0.1:25570` | `qwen38-flash-next-a3-pd` |
 | 950DT products PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products image-and-text 10k PD proxy | `http://127.0.0.1:8246` | `qwen38-megamoe-sp-pd` |
-| 950DT products long-context PD proxy | `http://127.0.0.1:8246` | `qwen38-megamoe-sp-pd` |
+| 950DT products long-context PD proxy | `http://<LOCAL_SERVICE_IP>:8087` | `qwen38-flash-next-950-dt-pd` |
 | 950DT products three-tier pooling PD proxy | `http://127.0.0.1:8249` | `qwen38-megamoe-sp-pd` |
 
 For PD, first complete the matching startup and proxy checks in [Section 5.2](#52-basic-pd-separation-deployment), [Section 5.3](#53-image-and-text-10k-pd-separation-deployment), [Section 5.4](#54-long-context-pd-separation-deployment), or [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Pooling also requires the SSD eviction/restore checks in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool).
@@ -2807,10 +2871,10 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | 950DT products | Decode (image-and-text 10k) | 4–7 | 2 × 1 × 2 | 143360 | 64 | 8192 |
 | A2 series | Prefill (long-context) | 0–7 on prefill host | 2 × 4 × 1 (EP2) | 1010000 | 32 | 8192 |
 | A3 series | Prefill (long-context) | 0–7 | 2 × 4 × 1 (EP2) | 1010000 | 32 | 8192 |
-| 950DT products | Prefill (long-context) | 0–3 | 4 × 1 × 1 | 1010000 | 16 | 4096 |
+| 950DT products | Prefill (long-context) | 0–3 | 2 × 1 × 2 (EP4) | 1010000 | 64 | 4096 |
 | A2 series | Decode (long-context) | 0–7 on decode host | 2 × 1 × 4 (EP8) | 1010000 | 32 | 8192 |
 | A3 series | Decode (long-context) | 8–15 | 2 × 1 × 4 (EP8) | 1010000 | 32 | 8192 |
-| 950DT products | Decode (long-context) | 4–7 | 4 × 1 × 1 | 1010000 | 16 | 4096 |
+| 950DT products | Decode (long-context) | 4–7 | 2 × 1 × 2 (EP4) | 1010000 | 64 | 4096 |
 | A3 series | Prefill (128k/1k three-tier pooling) | 0–7 | 2 × 2 × 2 (EP4) | 262144 | 32 | 8192 |
 | A3 series | Decode (128k/1k three-tier pooling) | 8–15 | 2 × 1 × 4 (EP8) | 262144 | 32 | 8192 |
 | 950DT products | Prefill (three-tier pooling) | 0–3 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
