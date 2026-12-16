@@ -27,7 +27,7 @@ from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -666,35 +666,27 @@ def normalize_engram_config(vllm_config: VllmConfig) -> None:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Single-worker expert offload with optional lossy DSpark routing."""
+    """Expert weight offload and optional pooling for resident or offloaded experts."""
 
-    enabled: bool = False
+    weight_offload_enabled: bool = Field(
+        default=False, validation_alias=AliasChoices("weight_offload_enabled", "enabled")
+    )
     num_device_experts: int | None = Field(default=None, gt=0)
     # Both parameters must be set to opt in; None preserves native routing.
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
 
+    @property
+    def enabled(self) -> bool:
+        """Compatibility accessor for callers using the original offload flag."""
+        return self.weight_offload_enabled
+
     @model_validator(mode="after")
     def _validate_capacity(self):
-        if self.enabled and self.num_device_experts is None:
-            raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.weight_offload_enabled and self.num_device_experts is None:
+            raise ValueError("expert_offload_config.num_device_experts is required when weight_offload_enabled is true")
         return self
-
-
-@config(config=ConfigDict(frozen=True))
-class ExpertPoolConfig:
-    """Opt-in expert pooling for resident speculative target routing."""
-
-    enabled: bool = False
-    protected_positions: int = Field(default=1, ge=1)
-    suffix_experts: int = Field(default=1, ge=0)
-
-    def validate_runtime(self, vc: VllmConfig) -> None:
-        if vc.model_config is None or not vc.model_config.is_moe:
-            raise ValueError("expert_pool_config requires a MoE target model")
-        if not vc.num_speculative_tokens:
-            raise ValueError("expert_pool_config requires speculative decoding")
 
 
 @config
@@ -946,7 +938,6 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
-    expert_pool_config: ExpertPoolConfig = dataclasses.field(default_factory=ExpertPoolConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
@@ -1299,8 +1290,6 @@ class AscendConfig:
 
         # mix_placement mutex
         self._check_mix_placement()
-        if self.expert_pool_config.enabled:
-            self.expert_pool_config.validate_runtime(vc)
 
         # sparse KV offload vs packed SFA main cache mutex
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))

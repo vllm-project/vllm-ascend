@@ -60,8 +60,7 @@ def test_rejects_invalid_verification_metadata(pool_module, bounds, drafts, padd
 
 
 def test_graph_roles_refresh_at_same_device_address(pool_module):
-    config = SimpleNamespace(protected_positions=1, suffix_experts=1)
-    pool = pool_module.CenterExpertPool(config, torch.device("cpu"), 24, 8, 8)
+    pool = pool_module.CenterExpertPool("cpu", 24, 8, 8, protected_positions=1, suffix_experts=1)
     address = pool.roles.data_ptr()
     pool.prepare(batch([0, 8, 16], [7, 7]))
     assert pool.active
@@ -73,8 +72,7 @@ def test_graph_roles_refresh_at_same_device_address(pool_module):
 
 
 def test_mc2_padding_does_not_contribute(pool_module):
-    config = SimpleNamespace(protected_positions=1, suffix_experts=1)
-    pool = pool_module.CenterExpertPool(config, torch.device("cpu"), 10, 8, 8)
+    pool = pool_module.CenterExpertPool("cpu", 10, 8, 8, protected_positions=1, suffix_experts=1)
     pool.prepare(batch([0, 5], [4], padded=10))
     assert pool.roles[:16].tolist() == [1, 2, 2, 2, 2] + [0] * 11
     pool.prepare(batch([0, 18], [7], padded=18))
@@ -226,54 +224,6 @@ def test_glm_pool_wrapper_rejects_an_incomplete_native_route(operator_module):
 
 
 @pytest.fixture
-def pool_config_class():
-    import ast
-
-    from pydantic import ConfigDict, Field
-
-    root = Path(__file__).resolve().parents[4]
-    path = root / "vllm_ascend/config_utils.py"
-    spec = importlib.util.spec_from_file_location("center_config_helpers", path)
-    helpers = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helpers)
-    config_path = root / "vllm_ascend/ascend_config.py"
-    tree = ast.parse(config_path.read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ExpertPoolConfig")
-    module = ast.parse("from __future__ import annotations\n")
-    module.body.append(cls)
-    namespace = {"__name__": __name__, "config": helpers.config, "ConfigDict": ConfigDict, "Field": Field}
-    exec(compile(ast.fix_missing_locations(module), str(config_path), "exec"), namespace)
-    return namespace["ExpertPoolConfig"]
-
-
-@pytest.mark.parametrize("options", [{"protected_positions": 0}, {"suffix_experts": -1}, {"zero_suffix_layers": [6]}])
-def test_invalid_pool_parameters_are_rejected(pool_config_class, options):
-    with pytest.raises(ValueError):
-        pool_config_class(**options)
-
-
-def test_pool_config_is_opt_in_and_typed(pool_config_class):
-    config = pool_config_class()
-    assert not config.enabled
-    assert (config.protected_positions, config.suffix_experts) == (1, 1)
-    assert pool_config_class(enabled="false").enabled is False
-
-
-@pytest.mark.parametrize("width", [1, 3, 7, 16])
-def test_pool_admission_only_needs_moe_and_speculation(pool_config_class, width):
-    config = pool_config_class(enabled=True)
-    vc = SimpleNamespace(model_config=SimpleNamespace(is_moe=True), num_speculative_tokens=width)
-    config.validate_runtime(vc)
-    vc.num_speculative_tokens = 0
-    with pytest.raises(ValueError, match="speculative decoding"):
-        config.validate_runtime(vc)
-    vc.num_speculative_tokens = width
-    vc.model_config.is_moe = False
-    with pytest.raises(ValueError, match="MoE target"):
-        config.validate_runtime(vc)
-
-
-@pytest.fixture
 def routing_runtime(monkeypatch):
     comm_types = SimpleNamespace(FUSED_MC2=object(), MC2=object(), ALLTOALL=object(), ALLGATHER=object())
     graph_modes = SimpleNamespace(NONE=object(), FULL=object(), PIECEWISE=object())
@@ -342,8 +292,7 @@ def routing_runtime(monkeypatch):
 
 
 def make_pool(pool_module, runtime, *, tp=1, width=4):
-    config = SimpleNamespace(protected_positions=1, suffix_experts=1)
-    pool = pool_module.CenterExpertPool(config, "cpu", 32, width, tp)
+    pool = pool_module.CenterExpertPool("cpu", 32, width, tp, protected_positions=1, suffix_experts=1)
     assert pool.bind(SimpleNamespace(modules=lambda: [runtime.layer(runtime.router)])) == 1
     return pool
 
@@ -489,6 +438,42 @@ def test_adaptive_roles_use_actual_admitted_drafts_without_host_copy(monkeypatch
     request_batch.cu_num_logits = torch.tensor([0, 1, 4, 5], dtype=torch.int32)
     pool.prepare(request_batch)
     assert pool.roles[:12].tolist() == [0, 1, 2, 2] + [0] * 8
+
+
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("suffix", [None, 0, 1])
+def test_model_state_only_creates_resident_pool_for_explicit_pair_without_offload(monkeypatch, offload, suffix):
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_ascend.ascend_config import ExpertOffloadConfig
+    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
+    from vllm_ascend.worker.v2.model_states import default
+
+    def init_state(self, vc, model, encoder_cache, device):
+        self.model = model
+        self.max_num_tokens = 32
+
+    config = ExpertOffloadConfig(
+        weight_offload_enabled=offload,
+        num_device_experts=84 if offload else None,
+        protected_positions=1 if suffix is not None else None,
+        suffix_experts=suffix,
+    )
+    ac = SimpleNamespace(
+        expert_offload_config=config, sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_force_eplb=False
+    )
+    parallel = SimpleNamespace(
+        tensor_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1, enable_dbo=False
+    )
+    vc = SimpleNamespace(parallel_config=parallel, speculative_config=SimpleNamespace(), num_speculative_tokens=3)
+    monkeypatch.setattr(default, "get_ascend_config", lambda: ac)
+    monkeypatch.setattr(DefaultModelState, "__init__", init_state)
+    monkeypatch.setattr(CenterExpertPool, "bind", lambda self, model: 1)
+    pool = default.AscendModelState(vc, torch.nn.Identity(), None, "cpu").center_expert_pool
+    if offload or suffix is None:
+        assert pool is None
+    else:
+        assert (pool.protected_positions, pool.suffix_experts) == (1, suffix)
 
 
 def test_model_state_prepares_real_batches_and_clears_dummy_roles(monkeypatch):
