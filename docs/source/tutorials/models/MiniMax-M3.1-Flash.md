@@ -12,7 +12,7 @@ MiniMax-M3.1-Flash is a multimodal Mixture-of-Experts model with approximately 4
 
 This document covers supported features, environment and model preparation, single-node deployment, PD separation, functional verification, accuracy and performance evaluation, performance tuning, and troubleshooting.
 
-MiniMax-M3.1-Flash is supported on the vLLM Ascend `main` branch and in `v0.32.0rc`. This guide is written based on the `main` branch. Use the deployment image for your hardware from [Section 4](#4-installation).
+MiniMax-M3.1-Flash was first supported in vLLM Ascend v0.32.0rc. This document is refreshed for MiniMax-M3.1-Flash based on vLLM Ascend v0.35.0rc1. Use the deployment image for your hardware from [Section 4](#4-installation).
 
 The features described below are those enabled by the deployment commands in this guide. Refer to [Supported Features](#2-supported-features) for the model support matrix.
 
@@ -28,7 +28,7 @@ The official release of MiniMax-M3.1-Flash is available on [Hugging Face](https:
 
 | Weight Version | Deployment | Model Path |
 | --- | --- | --- |
-| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
+| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
 | MiniMax-M3.1-Flash-W8A8-MXFP8 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) |
 
 Download the weight variant used by the serving commands to the same model directory on all participating nodes. It is recommended to place the model weight in a shared cache directory.
@@ -46,7 +46,7 @@ On each host, use `ip addr` or `ifconfig` to identify the host communication IP 
 
 ### 3.3 MegaMoE Dependency
 
-For A3 and 950DT configurations that set `enable_fused_mc2=3`, ensure that `cann_ops_transformer` is available inside every container running that configuration. The PD launchers in [Section 5.3](#53-pd-disaggregation-1p1d) and [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool) use this mode on Prefill and both Decode hosts, so all three containers require the package.
+MiniMax-M3.1-Flash configurations that set `enable_fused_mc2` to `2` or `3` require the `cann_ops_transformer` package inside every container running that configuration. Without the package, `enable_fused_mc2` falls back to `1` and the MiniMax M3 startup check aborts the engine. This includes the A2 six-host PD launchers in [Section 5.3](#53-pd-disaggregation-1p1d) (`2` on all six containers: Prefill P1/P2 and Decode D1–D4) and the A3 and 950DT PD and KV-pool launchers in Sections 5.3 and 5.4 (`3` on every Prefill and Decode container).
 
 ## 4 Installation {: #4-installation }
 
@@ -184,6 +184,7 @@ For descriptions of the standard `vllm serve` arguments used in the deployment e
 | --- | --- |
 | Single-node, A3 or 950DT products | 133000 |
 | PD colocation, A2 | 133000 |
+| PD disaggregation, A2 | 133000 |
 | PD disaggregation, A3 | 133000 |
 | PD disaggregation, 950DT products | 133000 |
 | 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | 1050624 |
@@ -525,7 +526,7 @@ The A3 Decode scripts use the default capture cap of 512 tokens. With seven draf
 
 Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3 hardware.
 
-Start all Prefill and Decode hosts within a few seconds of each other, and start the proxy only after every engine prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
+Start all Prefill and Decode hosts within a few seconds of each other, and start the proxy only after every HTTP-serving instance prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy.
 
@@ -533,7 +534,7 @@ Monitor the role logs while weights load and graph capture completes. Startup du
 
 Use two Prefill hosts and four Decode hosts (1P1D), each with all eight NPUs and the W4A8 weights. This example uses the same W4A8 checkpoint as the two-node PD colocation example in [Section 5.2](#52-multi-node-deployment) and the A2 container in [Section 4.1](#41-docker-image-installation). Mount the checkpoint at `/models/MiniMax-M3.1-Flash-W4A8` in every container.
 
-Prefill uses DP1 × TP4 × PP4 across the two hosts. P1 is node rank 0 and the rendezvous head; P2 is node rank 1. Both hosts run the same `vllm serve` command and expose the API on port 8000, and the proxy registers both Prefill endpoints. Decode uses one global DP8 × TP4 × PP1 group across the four hosts: each host runs two DP ranks, each rank is one TP4 replica on four local NPUs, and D1 is the DP master. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints.
+Prefill uses DP1 × TP4 × PP4 as one engine across the two hosts. P1 is node rank 0, the rendezvous head, and the only host that starts the API server on port 8000; P2 is node rank 1 and adds `--headless`, so it joins the same distributed Prefill engine without opening an HTTP endpoint. The proxy therefore registers the P1 Prefill endpoint only. Both Prefill roles set `enable_fused_mc2=2`, so every Prefill and Decode container requires `cann_ops_transformer` ([Section 3.3](#33-megamooe-dependency)). Decode uses one global DP8 × TP4 × PP1 group across the four hosts: each host runs two DP ranks, each rank is one TP4 replica on four local NPUs, and D1 is the DP master. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints.
 
 The following values match the scripts below and summarize the host-specific settings.
 
@@ -542,7 +543,7 @@ The following values match the scripts below and summarize the host-specific set
 | Hosts | P1, P2 | D1–D4 |
 | DP × TP × PP | 1 × 4 × 4 across two hosts | 8 × 4 × 1 across four hosts |
 | Global DP ranks | 0 | D1: 0–1; D2: 2–3; D3: 4–5; D4: 6–7 |
-| API port | 8000 on both hosts | 8000 and 8001 on every host |
+| API port | 8000 on P1 only (`--headless` on P2) | 8000 and 8001 on every host |
 | DP RPC port | — | 12321, D1 is the DP master |
 | KV port | 24000 | 36200 |
 | PP layer partition | 17,15,15,13 | — |
@@ -561,7 +562,7 @@ The following values match the scripts below and summarize the host-specific set
 | Host | `PREFILL_NODE_RANK` | `PREFILL_HEAD_IP` | API port |
 | --- | --- | --- | --- |
 | P1 | 0 | P1 business IP | 8000 |
-| P2 | 1 | P1 business IP | 8000 |
+| P2 | 1 | P1 business IP | — (`--headless`) |
 
 **Decode host values**
 
@@ -637,7 +638,7 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
 
     **Prefill Nodes (P1 and P2)**
 
-    Save the following as `run_prefill.sh` on both Prefill hosts. Set `PREFILL_NODE_RANK=0` on P1 and `1` on P2; keep `PREFILL_HEAD_IP` set to the P1 business IP on both hosts. Start both hosts within a few seconds of each other.
+    Save the following as `run_prefill.sh` on both Prefill hosts. Set `PREFILL_NODE_RANK=0` on P1 and `1` on P2; keep `PREFILL_HEAD_IP` set to the P1 business IP on both hosts. P2 runs with `--headless`, so only P1 exposes the Prefill API. Start both hosts within a few seconds of each other.
 
     ```bash
     #!/usr/bin/env bash
@@ -672,6 +673,13 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
+    # P1 serves the API; P2 joins the same engine as a headless worker.
+    if [ "$PREFILL_NODE_RANK" -eq 1 ]; then
+        EXTRA_SERVE_ARGS=(--headless)
+    else
+        EXTRA_SERVE_ARGS=()
+    fi
+
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
@@ -689,6 +697,7 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
         --master-port 29501 \
         --master-addr "$PREFILL_HEAD_IP" \
         --node-rank "$PREFILL_NODE_RANK" \
+        "${EXTRA_SERVE_ARGS[@]}" \
         --seed 1024 \
         --max-model-len "$MAX_MODEL_LEN" \
         --max-num-seqs "$MAX_NUM_SEQS" \
@@ -829,17 +838,16 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
 
     **Load-balance Proxy**
 
-    Download [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py) and save it as `/workspace/load_balance_proxy_server_example.py` on a node that can reach all Prefill and Decode API ports. Start the proxy after P1, P2, and all eight Decode ranks print `Application startup complete`.
+    Download [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py) and save it as `/workspace/load_balance_proxy_server_example.py` on a node that can reach the P1 Prefill and all Decode API ports. Save the following block as `proxy_server.sh` on that node, then start it after P1 and all eight Decode ranks print `Application startup complete`:
 
     ```bash
     #!/usr/bin/env bash
     set -e
 
-    export no_proxy="${no_proxy:+${no_proxy},}<P1_IP>,<P2_IP>,<D1_IP>,<D2_IP>,<D3_IP>,<D4_IP>"
+    export no_proxy="${no_proxy:+${no_proxy},}<P1_IP>,<D1_IP>,<D2_IP>,<D3_IP>,<D4_IP>"
     export NO_PROXY="$no_proxy"
 
     PREFILL1_IP="<P1_IP>"
-    PREFILL2_IP="<P2_IP>"
     DECODE1_IP="<D1_IP>"
     DECODE2_IP="<D2_IP>"
     DECODE3_IP="<D3_IP>"
@@ -848,8 +856,8 @@ If observed decode batches exceed 512 tokens per DP engine and need graph covera
     python3 /workspace/load_balance_proxy_server_example.py \
         --host 0.0.0.0 \
         --port 1999 \
-        --prefiller-hosts "$PREFILL1_IP" "$PREFILL2_IP" \
-        --prefiller-ports 8000 8000 \
+        --prefiller-hosts "$PREFILL1_IP" \
+        --prefiller-ports 8000 \
         --decoder-hosts \
             "$DECODE1_IP" "$DECODE1_IP" \
             "$DECODE2_IP" "$DECODE2_IP" \
@@ -3690,7 +3698,7 @@ models = [
 ]
 ```
 
-`host_ip` and `host_port` must point at the endpoint you deployed: `127.0.0.1` and `11223` for the single-node or A2 colocated service, and the proxy host and `19080` for the PD and KV-pool topologies in Sections 5.3 and 5.4.
+`host_ip` and `host_port` must point at the endpoint you deployed: `127.0.0.1` and `11223` for the single-node or A2 two-node colocated service; the proxy host and `1999` for the A2 six-host PD example in Section 5.3; and the proxy host and `19080` for the A3/950DT PD examples in Section 5.3 and the KV-pool and 1M topologies in Sections 5.4 and 5.5.
 
 **Run the performance evaluation using the GSM8K dataset as an example:**
 
@@ -3718,15 +3726,17 @@ Use the commands in [Section 5](#5-online-service-deployment) as starting config
 
 The single-node examples in Section 5.1 and Decode examples in Sections 5.3 and 5.4 use platform-specific DSpark draft execution modes:
 
-| Setting | A3 | 950DT products |
-| --- | --- | --- |
-| Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
-| Draft `--speculative-config` | `"enforce_eager":false` | `"enforce_eager":true` |
-| `ascend_compilation_config` inside `--additional-config` | Keep the existing fusion settings. | Keep the original fusion settings. |
+| Setting | A2 | A3 | 950DT products |
+| --- | --- | --- | --- |
+| Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` (Decode; Prefill uses `--enforce-eager`) | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
+| Draft `--speculative-config` | `"enforce_eager":true` | `"enforce_eager":false` | `"enforce_eager":true` |
+| `ascend_compilation_config` inside `--additional-config` | Not set. | Keep the existing fusion settings. | Keep the original fusion settings. |
 
 For this release, 950DT products keep DSpark drafts eager to avoid the draft graph performance regression.
 
-For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true` on both platforms. Only A3 Decode enables draft graphs; 950DT Decode keeps its draft eager. To run the A3 draft eagerly again, set `"enforce_eager":true` inside `--speculative-config`. Draft execution mode is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 multi-node and 950DT KV cache pool / 1M examples retain their eager draft configuration; the A3 1M profile disables speculative decoding.
+For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true` on every platform. Only A3 Decode enables draft graphs; A2 and 950DT Decode keep their drafts eager. To run the A3 draft eagerly again, set `"enforce_eager":true` inside `--speculative-config`. Draft execution mode is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 six-host PD and A2 multi-node colocation examples, and the 950DT KV cache pool / 1M examples, retain their eager draft configuration; the A3 1M profile disables speculative decoding.
+
+The A2 six-host PD commands in Section 5.3 set `enable_fused_mc2=2` on Prefill and Decode; the A3 and 950DT PD and KV-pool commands in Sections 5.3 and 5.4 set `enable_fused_mc2=3`.
 
 The examples explicitly enable FlashComm1 and seven-token DSpark. On 950DT products, the PD main model uses FP8 KV cache while the DSpark draft uses BF16 KV cache. Preserve that distinction when tuning; the draft cache dtype is configured inside `--speculative-config`.
 
@@ -3768,7 +3778,7 @@ The scripts in Section 5.3 already include this setting. It changes only the dra
 
 **Cause:** Weight loading, initialization, and graph capture depend on storage speed, the hardware, and the selected configuration. Elapsed time alone does not distinguish ongoing initialization from a failure.
 
-**Resolution:** Follow the foreground logs for single-node deployment. For PD deployment, use `tail -f prefill.log` on Prefill; use `tail -f decode-0.log decode-1.log decode-2.log decode-3.log` on A3 D1 and `tail -f decode-4.log decode-5.log decode-6.log decode-7.log` on A3 D2; use `tail -f decode.log` on each 950DT products Decode node. Allow initialization to continue while logs show progress. Send requests or start the PD proxy after every required service prints `Application startup complete`; the single-node health check must return `200`.
+**Resolution:** Follow the foreground logs for single-node deployment. For PD deployment, use `tail -f prefill.log` on each Prefill host; use `tail -f decode-0.log decode-1.log` on each A2 Decode host; use `tail -f decode-0.log decode-1.log decode-2.log decode-3.log` on A3 D1 and `tail -f decode-4.log decode-5.log decode-6.log decode-7.log` on A3 D2; use `tail -f decode.log` on each 950DT products Decode node. Allow initialization to continue while logs show progress. Send requests or start the PD proxy after every HTTP-serving Prefill and Decode instance prints `Application startup complete`; the single-node health check must return `200`.
 
 If logs stop progressing or the process exits, inspect the first error in every affected role log. Check that `MODEL_PATH` points to the matching weight variant mounted in Section 4, confirm the expected devices are visible with `npu-smi info`, and compare the actual startup command with the corresponding platform example. For PD communication failures, also recheck `LOCAL_IP`, `NIC_NAME`, and [inter-node connectivity](#32-verify-multi-node-communication). For memory errors, review the context budget and concurrency described in [Section 5](#5-online-service-deployment) and the [out-of-memory FAQ](../../faqs.md#12-how-to-handle-the-out-of-memory-issue).
 
