@@ -82,6 +82,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | --- | --- |
 | [hy_v4_flash/compact_draft_c8_rows.py](hy_v4_flash/compact_draft_c8_rows.py) | HY4 DFly; [operator contract](docs/hy4_compact_draft_c8_rows.md) |
 | [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
+| [hy_v4_flash/merge_paged_c8_partitions.py](hy_v4_flash/merge_paged_c8_partitions.py) | HY4 DFly; [operator contract](docs/hy4_merge_paged_c8_partitions.md) |
+| [hy_v4_flash/prepare_paged_c8_metadata.py](hy_v4_flash/prepare_paged_c8_metadata.py) | HY4 DFly; [operator contract](docs/hy4_prepare_paged_c8_metadata.md) |
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |

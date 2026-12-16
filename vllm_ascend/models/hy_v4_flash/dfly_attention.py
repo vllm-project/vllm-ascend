@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """HY4 DFly query projection, paged attention and C8 dispatch."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 from weakref import ref
 
@@ -16,12 +17,15 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.triton_utils import HAS_TRITON, triton
 
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
+from vllm_ascend.models.hy_v4_flash.dfly_cache import ATTENTION_BATCH_CHUNK
 from vllm_ascend.models.hy_v4_flash.dfly_mla_prolog import DFlyMlaProlog, PrologInputs
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.hy_v4_flash.compact_draft_c8_rows import compact_draft_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.merge_paged_c8_partitions import merge_paged_c8_partitions
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
     c8_sparse_attention as c8_sparse_attention,
 )
@@ -31,6 +35,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
     head_bmm as head_bmm,
 )
+from vllm_ascend.ops.triton.hy_v4_flash.prepare_paged_c8_metadata import prepare_paged_c8_metadata
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
@@ -40,8 +45,7 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.dfly.target_reuse import DFlyTargetAttention
 
 FP8 = torch.float8_e4m3fn
-# Native QSFA limits each draft attention invocation to eight requests.
-ATTENTION_BATCH_CHUNK = 8
+_QUANT_PER_TILE, _SPARSE_INDICES_ONLY, _MLA_ABSORB, _COMBINED_SCALE = 2, 0, 2, 1
 
 
 def draft_c8_attention(
@@ -80,6 +84,60 @@ def draft_c8_attention(
         block_table=block_table,
     )
     return result[:, 0].masked_fill(~active[:, None, None], 0)
+
+
+def draft_paged_c8_attention(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    scratch_first_page: int,
+    payload: torch.Tensor,
+    rope: torch.Tensor,
+    scales: torch.Tensor,
+    positions: torch.Tensor,
+    selected: torch.Tensor,
+    sink: torch.Tensor,
+    scale: float,
+    *,
+    write_cache: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None],
+) -> torch.Tensor:
+    """Read target pages and temporary draft rows with one partitioned QSFA.
+
+    The target supplies its existing C8 writer; only the reserved scratch pages
+    are writable through write_cache(slots, payload, rope, scales). Historical
+    pages and every other input stay read-only. Query is [B*Q, H, 576], the
+    cache has byte rows [capacity, 656], and the return is [B*Q, H, 512].
+    """
+    # Geometry/dtypes come from the DFly constructor, quantizer and compact
+    # mirror allocator. Retain the dynamic scratch bound before any writes.
+    batch = selected.shape[0]
+    end_row = (scratch_first_page + batch) * block_size
+    if scratch_first_page < 0 or end_row > cache.shape[0]:
+        raise ValueError("HY4 DFly C8 scratch pages exceed the cache allocation")
+    indices, tables, lengths, partition_live, slots = prepare_paged_c8_metadata(
+        selected, positions, block_table, block_size, scratch_first_page, index_alignment=SFA_QSFA_TILE_SIZE
+    )
+    write_cache(slots, payload, rope, scales)
+    packed = cache[:end_row].view(-1, block_size, 1, cache.shape[-1]).view(payload.dtype)
+    context, maximum, sums = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+        query=torch.cat((query, query))[:, None],
+        key=packed,
+        value=packed,
+        sparse_indices=indices,
+        scale_value=scale,
+        key_quant_mode=_QUANT_PER_TILE,
+        value_quant_mode=_QUANT_PER_TILE,
+        sparse_mode=_SPARSE_INDICES_ONLY,
+        attention_mode=_MLA_ABSORB,
+        quant_scale_repo_mode=_COMBINED_SCALE,
+        return_softmax_lse=True,
+        layout_query="BSND",
+        layout_kv="PA_BSND",
+        block_table=tables,
+        actual_seq_lengths_kv=lengths,
+    )
+    return merge_paged_c8_partitions(context, maximum, sums, partition_live, sink)
 
 
 def mla_attention_probs(
@@ -271,6 +329,32 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
             assert wv is not None
         else:
             query, wv = self._absorb_query(q_nope, q_pe)
+        mirror = getattr(source, "dfly_c8_mirror", None)
+        if mirror is not None and mirror.first_page and 1 < width <= block_size and width < indices.shape[-1]:
+            # Both projection paths supply an absorbed query and unquantized draft KV.
+            payload, scales = self._quantize_c8(kv_c)
+            for first in range(0, batch, ATTENTION_BATCH_CHUNK):
+                last = min(first + ATTENTION_BATCH_CHUNK, batch)
+                requests = slice(first, last)
+                tokens = slice(first * width, last * width)
+                context = draft_paged_c8_attention(
+                    query[tokens],
+                    mirror.cache,
+                    block_table[requests],
+                    block_size,
+                    mirror.first_page,
+                    payload[tokens],
+                    k_pe[tokens],
+                    scales[tokens],
+                    query_positions[requests],
+                    indices[requests],
+                    self.learnable_sink_param,
+                    self.scale,
+                    write_cache=mirror.write,
+                )
+                out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
+            return out
+
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         share_history = (
             is_950()
