@@ -105,6 +105,37 @@ def test_top_k_top_p_warmup_reuses_executors(monkeypatch):
         _assert_matches_cann(logits, k, p)
 
 
+def test_profile_and_warmup_share_top_k_top_p_executors(monkeypatch):
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    registry = JitWarmupRegistry(None)
+    calls = []
+    original = TopKTopPKernel.compile
+
+    def record(self, compile_key):
+        calls.append(compile_key)
+        original(self, compile_key)
+
+    monkeypatch.setattr(TopKTopPKernel, "compile", record)
+    configure_top_k_top_p(device, 64, registry)
+    assert not calls
+    logits = torch.arange(64, dtype=torch.float32, device=device).unsqueeze(0)
+    k = torch.tensor([50], dtype=torch.int32, device=device)
+    p = torch.tensor([0.9], device=device)
+    assert try_apply_top_k_top_p(logits, k, p) is not None
+    assert calls == [(True, True)]
+    registry.warmup()
+    registry.warmup()
+    assert sorted(calls) == [(False, True), (True, False), (True, True)]
+
+    # A different aligned vocabulary must not trigger an unseen specialization.
+    other = torch.empty((1, 128), device=device)
+    assert try_apply_top_k_top_p(other, k, p) is None
+    configure_top_k_top_p(device, 65, registry)
+    assert try_apply_top_k_top_p(logits, k, p) is None
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize("vocab_size", [64, 320])
 def test_top_k_top_p_accuracy(vocab_size):
     """Match the aclnn operator this kernel replaces, across the shape sweep."""

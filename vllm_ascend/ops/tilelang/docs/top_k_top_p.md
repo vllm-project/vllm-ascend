@@ -77,12 +77,14 @@
   stage in UB are rejected before warmup, so the caller falls back instead of
   compiling. Tie counts are packed into UINT16, so a chunk must not exceed
   65535 elements.
-- ACL Graph: run-time compiled specializations must exist before capture.
-  `configure_top_k_top_p` registers the k-only, p-only and both variants in the
-  shared JIT warmup registry, and a cold capture raises instead of compiling.
-- Compile key: `(vocab_size, has_top_k, has_top_p)`. Only these three axes
-  trigger recompilation; batch size, row stride and the per-row `k` / `p`
-  values are dynamic.
+- The runner calls `configure_top_k_top_p` once per worker device and vocabulary.
+  The worker registers one wrapper with the shared JIT registry. Memory profiling
+  may compile the combined mode first. Warmup compiles only the missing modes
+  before ACL Graph capture. An uncached mode during capture raises an error.
+- The wrapper binds the device and vocabulary. Its cache uses
+  `(has_top_p, has_top_k)` for P-only, K-only and combined filtering. Batch size,
+  row stride and per-row sampling values remain dynamic. A different vocabulary
+  takes the existing fallback path.
 - `torch.compile`: the wrapper allocates the FP32 output itself, so the operator
   works under FakeTensor tracing; the kernel body is opaque to Dynamo.
 
