@@ -34,7 +34,7 @@ def test_ergo_checkpoint_and_staged_expert_forward():
         patch.object(w8a8_mxfp8, "require_mx_weight_format"),
         patch.object(w8a8_mxfp8, "get_dynamic_mx_quant_scale_alg", return_value=DynamicMXQuantScaleAlg.CEIL),
     ):
-        scheme = w8a8_mxfp8.AscendW8A8MXFP8DynamicFusedMoEMethod(is_act_and_mul=False)
+        scheme = w8a8_mxfp8.AscendW8A8MXFP8DynamicFusedMoEMethod(w13_num_shards=1)
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "model.layers.1.feed_forward.experts"
