@@ -559,7 +559,7 @@ presets:
         label: DP16/PCP1 Prefill
         description: Benchmark long prompts with sixteen Prefill endpoints as in §9.2.3.
         roles:
-          prefill: {pcp: 1, args: [--prefill-context-parallel-size, '1']}
+          prefill: {dp: 16, pcp: 1, args: [--prefill-context-parallel-size, '1']}
     roles:
       prefill:
         nodes: 1
@@ -568,6 +568,7 @@ presets:
         tp: 1
         pp: 1
         pcp: 4
+        dp: 4
         args:
           - '--max-num-batched-tokens'
           - '8192'
