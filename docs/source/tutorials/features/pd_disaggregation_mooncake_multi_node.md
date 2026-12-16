@@ -2,19 +2,9 @@
 
 ## 1. Introduction
 
-This guide deploys [DeepSeek-V4-Pro-0813-w4a8](../models/DeepSeek-V4-Pro.md#dsv4pro-5-2-a3)
-on four Atlas 800I A3 servers with 16 logical devices each. Two servers run
-one Prefill instance using pipeline parallelism (PP). The other two form
-one Decode group with 16 data parallel (DP) ranks.
+vLLM-Ascend now supports prefill-decode (PD) disaggregation with EP (Expert Parallelism) options. This guide takes one-by-one steps to verify these features with constrained resources.
 
-| Node | Example IP | Role | HTTP ports |
-| --- | --- | --- | --- |
-| P0 | `192.0.0.1` | Prefill master, PP stage 0 | `8000` and proxy `1999` |
-| P1 | `192.0.0.2` | Prefill worker, PP stage 1 | None (headless) |
-| D0 | `192.0.0.3` | Decode DP ranks 0–7 | `8000–8007` |
-| D1 | `192.0.0.4` | Decode DP ranks 8–15 | `8000–8007` |
-
-Replace the example IPs with the service IPs of your nodes throughout this guide.
+Take the DeepSeek-r1-w8a8 model as an example, use 4 Atlas 800T A3 servers to deploy the "2P1D" architecture. Assume the IP of the prefiller server is 192.0.0.1 (prefill 1) and 192.0.0.2 (prefill 2), and the decoder servers are 192.0.0.3 (decoder 1) and 192.0.0.4 (decoder 2). On each server, use 8 NPUs and 16 chips to deploy one service instance.
 
 ## 2. Network Preparation and Verification
 
@@ -241,14 +231,11 @@ To find the host RoCE IP for each physical NPU:
 
 ### 3.1 Base Container
 
-Start a container on each A3 node with [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime).
-The example exposes all 16 logical devices and mounts `/mnt/sfs_turbo/.cache`
-at `/root/.cache`. Adjust the host path to point to the directory containing
-`DeepSeek-V4-Pro-0813-w4a8`.
+Start a Docker container on each node. The commands need [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host: it selects the NPUs, so the A3 example below asks for the 16 devices of the deployment above with `ASCEND_VISIBLE_DEVICES=0-15`.
 
 ```bash
 # Update the vllm-ascend image
-export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+export IMAGE=m.daocloud.io/quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 export NAME=vllm-ascend
 
 # Run the container using the defined variables
@@ -256,7 +243,7 @@ export NAME=vllm-ascend
 docker run --rm \
 --name $NAME \
 --net=host \
---shm-size=512g \
+--shm-size=1g \
 -e ASCEND_VISIBLE_DEVICES=0-15 \
 -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
 -v /etc/hccn.conf:/etc/hccn.conf \
@@ -360,16 +347,25 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
 ## 5. Deployment Configuration Reference
 
-### 5.1 Port Planning
+Read this section before starting any service. It collects the topology, port, connector and timeout decisions that the launch commands in Section 6 depend on.
 
-The A3 scripts use `MooncakeConnectorV2` on both sides. In `--kv-transfer-config`,
-set `kv_role` to `kv_producer` on P and `kv_consumer` on D. V2 discovers the peer
-topology automatically. The model scripts retain the optional `prefill` and `decode` entries.
+### 5.1 Port Planning and KV Transfer Settings {: #kv-transfer-settings}
 
-Starting at `kv_port`, reserve one port per worker and one control port per
-DP rank. For Prefill (PP2, PCP8, TP2), reserve `30000–30032` across P0 and
-P1. For Decode (DP16, TP2), reserve `30100–30147` across D0 and D1.
-Keep port `12321` free on P0 for the Prefill master and on D0 for DP RPC.
+Pass `--kv-transfer-config` as a JSON object to each `vllm serve` command.
+
+| Field | How to set it |
+| --- | --- |
+| `kv_connector` | Use the same connector on P and D. The [A3 examples](#a3-transfer-mode) show two alternatives. |
+| `kv_role` | Use `kv_producer` on P and `kv_consumer` on D. |
+| `kv_port` | Base port for connector communication. Reserve the range described below separately from the HTTP and DP RPC ports. |
+| `kv_connector_extra_config` | In the A3 templates, describe both `prefill` and `decode` on each side. Set `dp_size` to the total ranks in that DP group and `tp_size` to the TP width of each rank. |
+
+`MooncakeConnectorV2` discovers the peer layout through the handshake. Omit
+the manual `prefill` and `decode` topology entries for V2. Keep the connector,
+role and port settings. For V2 Push, set `use_layerwise` to `true` in
+`kv_connector_extra_config` on both sides and use the layerwise proxy.
+
+Please note that each P/D node will occupy ports ranging from `kv_port` to `kv_port + num_chips` to initialize socket listeners. To avoid any issues, port conflicts should be prevented.
 
 #### Choosing kv_port
 
@@ -386,19 +382,34 @@ On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which
 
 ### 5.2 Timeouts and KV Leases
 
-#### 5.2.1 Pull (default) {: #mooncakeconnectorv2-kv-leases}
+#### 5.2.1 MooncakeConnectorV1 timeout
 
-In Pull mode, `MooncakeConnectorV2` retains producer KV
-blocks with an initial 120-second lease. While a request is waiting on D or its
-KV transfer is in progress, a dedicated connector thread on D
-sends batched heartbeats every 20 seconds. Each
-heartbeat extends the deadline to the later of the existing deadline and
-80 seconds after receipt on P. Heartbeats do not depend on scheduler steps or
-model forward completion. P releases the blocks after aggregated transfer
-completion, or when the lease expires without renewal.
+In the non-layerwise A3 example, P waits up to 480 seconds for D to report
+completion before releasing the KV blocks. For long queues, you can increase
+this limit on P before launch. A longer timeout also keeps blocks in HBM
+longer if D fails.
 
-Registration starts when the scheduler calls `on_new_request()`, before KV
-allocation. Once registered, requests keep renewing while waiting for scheduling
+```shell
+export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
+```
+
+#### 5.2.2 MooncakeConnectorV2 KV Leases {: #mooncakeconnectorv2-kv-leases}
+
+**Pull (default).** P initially retains KV blocks for 120 seconds. While a
+request is waiting on D or its KV transfer is in progress, a dedicated connector
+thread on D sends batched heartbeats every 20 seconds. Each heartbeat extends
+the deadline to the later of the existing deadline and 80 seconds after receipt
+on P. Heartbeats run independently of scheduler steps and model execution.
+P releases the blocks after aggregated transfer completion or when the lease
+expires without renewal.
+
+**Layerwise Push (`use_layerwise=true`).** P checks the send timeout and D
+checks for missing completion notifications using
+`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds).
+Changing `kv_lease_duration` does not extend these Push timeouts.
+
+For Pull, heartbeat registration starts when the scheduler calls
+`on_new_request()`, before KV allocation. Once registered, requests keep renewing while waiting for scheduling
 or model execution. Requests still waiting in EngineCore's input queue before
 scheduler admission are not tracked and remain subject to the initial P lease.
 
@@ -434,24 +445,14 @@ to each side's existing `--kv-transfer-config`:
 }
 ```
 
-Pull always uses heartbeats. `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` has no
-effect on Pull leases.
+Pull heartbeats are always enabled. `kv_lease_duration` replaces
+`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` for Pull KV retention.
+There is no fallback to the V1 timeout.
 
 An aborted request with an in-flight read keeps its lease until worker
 completion is reported. If the entire D process stops running or the control
 network is disconnected, heartbeats stop and the lease expires. Heartbeats
 do not replace transport completion or cancellation synchronization.
-
-#### 5.2.2 Layerwise Push
-
-`VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` (default 480 seconds) limits how long
-P waits for sends and D waits for completion notifications. Push does not
-use `kv_lease_duration`.
-
-!!! note "Existing V1 deployments"
-
-    `MooncakeConnectorV1` uses `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` on P
-    to release KV blocks if D does not report completion.
 
 #### 5.2.3 Mooncake V2 Transfer Configuration
 
@@ -461,7 +462,7 @@ transfer pool; Push uses the prefiller's sending pool.
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
-| `transfer_max_workers` | Pull: `32`, Push: `64` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
+| `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
 | `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
 
 ```json
@@ -477,7 +478,8 @@ can increase READ call overhead; compare both modes under the same workload.
 ### 5.3 QoS Configuration {: #qos-configuration}
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.
-Accepted values are integers in **[0, 7]**
+This option is supported by `MooncakeConnectorV1`, `MooncakeConnectorV2`, `MooncakeHybridConnector`,
+and `MooncakeLayerwiseConnector`. Accepted values are integers in **[0, 7]**
 (booleans are excluded). Values **5-7** emit a warning to verify that the
 transfer backend and switch are configured for that priority.
 
@@ -495,16 +497,22 @@ uses P's QoS. Configuring only the passive endpoint does not override the
 initiator's channel QoS. Both endpoints support the option, but the effective
 value for a connection comes from its initiator.
 
-For example, set QoS on D for the A3 Pull deployment.
+For example, add `"qos_priority": 1` alongside your existing parallelism settings:
 
 ```json
 {
-  "kv_connector": "MooncakeConnectorV2",
+  "kv_connector": "MooncakeConnectorV1",
   "kv_role": "kv_consumer",
-  "kv_port": 30100,
-  "kv_connector_extra_config": {"qos_priority": 1}
+  "kv_connector_extra_config": {
+    "qos_priority": 1,
+    "prefill": {"dp_size": 1, "tp_size": 2},
+    "decode": {"dp_size": 1, "tp_size": 2}
+  }
 }
 ```
+
+Use `kv_producer` for the prefiller and retain the other deployment-specific
+fields in your `--kv-transfer-config`.
 
 No manual QoS environment export is required. Before initializing the transfer
 engine, the connector merges an explicitly configured QoS into the literal top-level JSON key
@@ -526,34 +534,36 @@ With `MultiConnector`, set `qos_priority` in the Mooncake P/D child connector's
 it does not configure or validate pooling backends or modify their `store`
 settings. Restart the serving processes after changing P/D QoS.
 
-### 5.4 Launcher Options
+### 5.4 Launcher Options {: #54-launcher-options}
 
-Only D0 and D1 use the external DP launcher. On each Decode node, put
+#### Prepare the A3 external DP launcher
+
+On each of the four A3 nodes, copy
 [launch_online_dp.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
 and [run_dp_template.sh](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/run_dp_template.sh)
-in the same directory. Replace the generic template with the [Decode script](#a3-decode)
-before starting the launcher. P0 and P1 run `run_p_node0.sh` and `run_p_node1.sh`, respectively.
+from the same vLLM-Ascend revision into a working directory in the container.
+The launcher uses Python 3 and Bash and looks for `./run_dp_template.sh` in
+the current directory by default. Use `--template PATH` to select another file.
 
-The launcher starts one Bash process per local DP rank. It passes nine
-positional arguments to `./run_dp_template.sh` by default. Use `--template PATH` to select
-a different script.
+`launch_online_dp.py` starts `dp-size-local` vLLM instances and passes nine positional arguments to `run_dp_template.sh`. The examples below correspond to [Start the service](#start-the-service).
 
-| Launcher option | Template argument | A3 Decode value |
-| --- | --- | --- |
-| Computed device IDs | `$1` | `0,1` through `14,15` on each node |
-| `--vllm-start-port` | `$2` | `8000` plus the local rank |
-| `--dp-size` | `$3` | `16` across both nodes |
-| `--dp-rank-start` | `$4` | Start at `0` on D0 and `8` on D1, then add the local rank |
-| `--dp-address` | `$5` | D0's IP on both nodes |
-| `--dp-rpc-port` | `$6` | `12321` on both nodes |
-| `--tp-size` | `$7` | `2` devices per rank |
-| `--pcp-size` | `$8` | `1` |
-| `--pp-size` | `$9` | `1` (default, unused by this template) |
-| `--dp-size-local` | Number of template invocations | `8` on each node |
+| Launcher option | Template value | Meaning | Example value | Constraints |
+| --- | --- | --- | --- | --- |
+| `--dp-size` | `$3` / `--data-parallel-size` | Total DP ranks in the group. | P: `2`; D: `32` | Positive integer; identical within the same group. Total ranks must cover `[0, dp-size)` without overlap. |
+| `--tp-size` | `$7` / `--tensor-parallel-size` | NPUs used by each instance. | P: `8`; D: `1` | Positive integer; `dp-size-local * tp-size` must not exceed available NPUs on the node.|
+| `--dp-size-local` | Number of template invocations | DP instances on this node. | P: `2`; D: `16` | If set to `-1`, it defaults to `dp-size`. Otherwise, `1 <= dp-size-local <= dp-size`.|
+| `--dp-rank-start` | `$4` / `--data-parallel-rank` = `dp-rank-start + i` | First DP rank on this node. | P: `0`; D: `0` or `16` | Non-negative integer; the assigned rank range must be within `dp-size` and not overlap. |
+| `--dp-address` | `$5` / `--data-parallel-address` | DP master address. | P: `192.0.0.1` or `192.0.0.2`; D: `192.0.0.3` | The IP address must be reachable and identical within the same DP group. |
+| `--dp-rpc-port` | `$6` / `--data-parallel-rpc-port` | DP master RPC port. | `12321` | Free, reachable port; identical within a DP group. |
+| `--vllm-start-port` | `$2` / `--port` = `vllm-start-port + i` | First local API port. | `7100`, then `7101`, ... | Consecutive free ports; must match the proxy configuration. |
+| Computed by the launcher | `$1` / `ASCEND_RT_VISIBLE_DEVICES` | NPU IDs assigned to each instance. | P: `0,...,7`, `8,...,15`; D: `0` through `15` | IDs must exist and not overlap; non-contiguous IDs require adapting the launcher. |
 
-The launcher checks parallel sizes, the local rank range and the template path.
-Check that devices and ports are available and that the two nodes cover all
-16 ranks without overlap.
+!!! note
+
+    - The launcher checks the parallel sizes, the local rank range and the template path. Check device availability, port conflicts and rank overlap across nodes separately.
+    - If speculative decoding is enabled, `num_speculative_tokens` should be subject to one of the following conditions:
+        1. Hybrid Mamba models (e.g., Qwen-Next and Qwen3.5 series): `num_speculative_tokens` should be equal on P nodes and D nodes.
+        2. Other models: `num_speculative_tokens` on P nodes should be 1, and `num_speculative_tokens` on D nodes should be greater or equal to 1.
 
 #### Manual launch of external DP ranks
 
@@ -577,196 +587,455 @@ Check that devices and ports are available and that the two nodes cover all
 
 ## 6. Start Prefiller and Decoder
 
-### 6.1 A3 (DeepSeek-V4-Pro, 1P1D)
+### 6.1 A3 (2P1D) {: #a3-transfer-mode}
 
-Use the same `DeepSeek-V4-Pro-0813-w4a8` checkpoint on all four nodes.
-It includes the DSpark draft weights. Both scripts use Model Runner V2 and
-five DSpark speculative tokens. Replace the model path, IP addresses, and network interface names below with your environment's values.
+Choose one mode for all four nodes and the [proxy](#7-example-proxy-for-deployment).
 
-- **Non-layerwise (Pull, default)**. Use the scripts below as written. D reads KV after P finishes prefill.
-- **Layerwise (Push, experimental)**. For long prompts, Push can overlap KV transfer with prefill. On supported configurations, set `"use_layerwise": true` in the existing `kv_connector_extra_config` on both sides and use the Layerwise [proxy](#7-example-proxy-for-deployment).
+| Mode | When to use it | Request flow |
+| --- | --- | --- |
+| Layerwise (`MooncakeLayerwiseConnector`) | Try this for long prompts when KV transfer adds to first-token latency. P can send each layer's KV while computing later layers. | The proxy contacts D first so D can reserve destination blocks before P sends KV. |
+| Non-layerwise (`MooncakeConnectorV1`) | Start here for a simpler setup or a baseline for measuring the benefit of overlap. | The proxy contacts P first, then forwards the transfer metadata to D. D pulls KV after prefill. |
 
-#### 6.1.1 Prefill on P0 and P1
+1. [Prepare the launcher and template](#54-launcher-options) on every node.
+2. For the chosen mode, copy the script from the tab for this node into
+   `run_dp_template.sh`, replacing the sample contents. Update `nic_name`,
+   `local_ip` and the model path. Leave `$1` through `$7` in place for the launcher.
+3. From the directory containing the scripts, run the [launch command](#start-the-service)
+   for this node once. The launcher starts one process per local DP rank.
 
-1. `run_p_node0.sh` on the master node:
+#### 6.1.1 Layerwise
 
-    ```bash
-    #!/usr/bin/env bash
-    # nic_name is the network interface that owns local_ip on the current node.
-    nic_name="xxx"
-    local_ip="xxx"
+=== "Prefiller node 1"
 
-    # node0_ip must be the local_ip of the master node of this instance.
-    node0_ip="xxxx"
-
-    export HCCL_IF_IP="$local_ip"
-    export GLOO_SOCKET_IFNAME="$nic_name"
-    export TP_SOCKET_IFNAME="$nic_name"
-    export HCCL_SOCKET_IFNAME="$nic_name"
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE="AIV"
-    export HCCL_BUFFSIZE=1024
-    export HCCL_CONNECT_TIMEOUT=1200
-    export HCCL_EXEC_TIMEOUT=3600
-    export VLLM_RPC_TIMEOUT=3600000
-    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.1"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_PP_LAYER_PARTITION="32,29"
-
-    vllm serve /path/to/DeepSeek-V4-Pro-0813-w4a8 \
-        --tensor-parallel-size 2 \
-        --prefill-context-parallel-size 8 \
-        --host 0.0.0.0 \
-        --port $1 \
-        --nnodes 2 \
-        --node-rank 0 \
-        --master-addr $node0_ip \
-        --master-port 12321 \
-        --data-parallel-size 1 \
-        --pipeline-parallel-size 2 \
-        --decode-context-parallel-size 1 \
-        --served-model-name dsv4 \
-        --enable-expert-parallel \
-        --max-model-len 150000 \
-        --max-num-batched-tokens 4096 \
-        --max-num-seqs 16 \
-        --block-size 32 \
-        --gpu-memory-utilization 0.92 \
-        --enable-chunked-prefill \
-        --no-disable-hybrid-kv-cache-manager \
-        --enable-prefix-caching \
-        --enforce-eager \
-        --quantization ascend \
-        --tokenizer-mode deepseek_v4 \
-        --attention_config.indexer_kv_dtype int8 \
-        --tool-call-parser deepseek_v4 \
-        --enable-auto-tool-choice \
-        --reasoning-parser deepseek_v4 \
-        --trust-remote-code \
-        --seed 1024 \
-        --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
-        --additional-config '{"enable_cpu_binding":true,"enable_flashcomm1":true,"enable_fused_mc2":1}' \
-        --kv-transfer-config \
-        '{
-          "kv_connector": "MooncakeConnectorV2",
-          "kv_role": "kv_producer",
-          "kv_port": 30000,
-          "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 2, "pcp_size": 8},
-            "decode": {"dp_size": 16, "tp_size": 2, "pp_size": 1, "pcp_size": 1}
+    export HCCL_BUFFSIZE=256
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 16384 \
+      --max-num-seqs 8 \
+      --enforce-eager \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.9  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"enable_shared_expert_dp": true}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeLayerwiseConnector",
+      "kv_role": "kv_producer",
+      "kv_port": "36000",
+      "kv_connector_extra_config": {
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
           }
-        }'
+      }'
     ```
 
-2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
+=== "Prefiller node 2"
 
-#### 6.1.2 Decode on D0 and D1 {: #a3-decode}
-
-Prepare `run_dp_template.sh` on both Decode nodes, in the same directory as [launch_online_dp.py](#54-launcher-options).
-
-Set `local_ip` and `nic_name` separately on each node. The launcher supplies the visible devices, service port, and parallel parameters.
-
-```shell
-local_ip="xx.xx.xx.x"
-nic_name="xxxx" # NIC that owns local_ip
-
-export HCCL_IF_IP="$local_ip"
-export GLOO_SOCKET_IFNAME="$nic_name"
-export TP_SOCKET_IFNAME="$nic_name"
-export HCCL_SOCKET_IFNAME="$nic_name"
-export ASCEND_RT_VISIBLE_DEVICES="$1"
-export SERVICE_PORT="$2"
-export DP_SIZE="$3"
-export DP_RANK="$4"
-export DP_MASTER_IP="$5"
-export DP_RPC_PORT="$6"
-export TP_SIZE="$7"
-export PCP_SIZE="$8"
-export VLLM_USE_V2_MODEL_RUNNER=1
-export HCCL_OP_EXPANSION_MODE="AIV"
-export HCCL_BUFFSIZE=1800
-export HCCL_CONNECT_TIMEOUT=1200
-export HCCL_EXEC_TIMEOUT=3600
-export VLLM_RPC_TIMEOUT=3600000
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-
-vllm serve /path/to/DeepSeek-V4-Pro-0813-w4a8 \
-    --host 0.0.0.0 \
-    --port "$SERVICE_PORT" \
-    --data-parallel-address "$DP_MASTER_IP" \
-    --data-parallel-rpc-port "$DP_RPC_PORT" \
-    --data-parallel-size "$DP_SIZE" \
-    --data-parallel-rank "$DP_RANK" \
-    --tensor-parallel-size "$TP_SIZE" \
-    --prefill-context-parallel-size "$PCP_SIZE" \
-    --decode-context-parallel-size 1 \
-    --served-model-name dsv4 \
-    --enable-expert-parallel \
-    --max-model-len 150000 \
-    --max-num-batched-tokens 180 \
-    --max-num-seqs 30 \
-    --block-size 32 \
-    --gpu-memory-utilization 0.95 \
-    --enable-chunked-prefill \
-    --no-disable-hybrid-kv-cache-manager \
-    --no-enable-prefix-caching \
-    --async-scheduling \
-    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-    --quantization ascend \
-    --tokenizer-mode deepseek_v4 \
-    --attention_config.indexer_kv_dtype int8 \
-    --tool-call-parser deepseek_v4 \
-    --enable-auto-tool-choice \
-    --reasoning-parser deepseek_v4 \
-    --trust-remote-code \
-    --seed 1024 \
-    --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-    --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
-    --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}' \
-    --kv-transfer-config \
-    '{
-      "kv_connector": "MooncakeConnectorV2",
-      "kv_role": "kv_consumer",
-      "kv_port": 30100,
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.2"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=256
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 16384 \
+      --max-num-seqs 8 \
+      --enforce-eager \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.9  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"enable_shared_expert_dp": true}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeLayerwiseConnector",
+      "kv_role": "kv_producer",
+      "kv_port": "36100",
       "kv_connector_extra_config": {
-        "prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 2, "pcp_size": 8},
-        "decode": {"dp_size": 16, "tp_size": 2, "pp_size": 1, "pcp_size": 1}
-      }
-    }'
-```
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
+          }
+      }'
+    ```
+
+=== "Decoder node 1"
+
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.3"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=600
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 256 \
+      --max-num-seqs 40 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.94  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeLayerwiseConnector",
+      "kv_role": "kv_consumer",
+      "kv_port": "36200",
+      "kv_connector_extra_config": {
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
+          }
+      }'
+    ```
+
+=== "Decoder node 2"
+
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.4"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=600
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 256 \
+      --max-num-seqs 40 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.94  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeLayerwiseConnector",
+      "kv_role": "kv_consumer",
+      "kv_port": "36200",
+      "kv_connector_extra_config": {
+
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
+          }
+      }'
+    ```
+
+#### 6.1.2 Non-layerwise
+
+=== "Prefiller node 1"
+
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.1"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=256
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 16384 \
+      --max-num-seqs 8 \
+      --enforce-eager \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.9  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"enable_shared_expert_dp": true}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeConnectorV1",
+      "kv_role": "kv_producer",
+      "kv_port": "36000",
+      "kv_connector_extra_config": {
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
+          }
+      }'
+    ```
+
+=== "Prefiller node 2"
+
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.2"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=256
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 16384 \
+      --max-num-seqs 8 \
+      --enforce-eager \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.9  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"enable_shared_expert_dp": true}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeConnectorV1",
+      "kv_role": "kv_producer",
+      "kv_port": "36100",
+      "kv_connector_extra_config": {
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
+          }
+      }'
+    ```
+
+=== "Decoder node 1"
+
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.3"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=600
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 256 \
+      --max-num-seqs 40 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.94  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeConnectorV1",
+      "kv_role": "kv_consumer",
+      "kv_port": "36200",
+      "kv_connector_extra_config": {
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
+          }
+      }'
+    ```
+
+=== "Decoder node 2"
+
+    ```shell
+    nic_name="eth0"  # network card name
+    local_ip="192.0.0.4"
+    export HCCL_IF_IP=$local_ip
+    export GLOO_SOCKET_IFNAME=$nic_name
+    export TP_SOCKET_IFNAME=$nic_name
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=600
+    export TASK_QUEUE_ENABLE=1
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export VLLM_USE_V1=1
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+    vllm serve /path_to_weight/DeepSeek-r1_w8a8_mtp \
+      --host 0.0.0.0 \
+      --port $2 \
+      --data-parallel-size $3 \
+      --data-parallel-rank $4 \
+      --data-parallel-address $5 \
+      --data-parallel-rpc-port $6 \
+      --tensor-parallel-size $7 \
+      --enable-expert-parallel \
+      --seed 1024 \
+      --served-model-name ds_r1 \
+      --max-model-len 40000 \
+      --max-num-batched-tokens 256 \
+      --max-num-seqs 40 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.94  \
+      --quantization ascend \
+      --no-enable-prefix-caching \
+      --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
+      --additional-config '{"recompute_scheduler_enable":true,"multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":16}}' \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --kv-transfer-config \
+      '{"kv_connector": "MooncakeConnectorV1",
+      "kv_role": "kv_consumer",
+      "kv_port": "36200",
+      "kv_connector_extra_config": {
+                "prefill": {
+                        "dp_size": 2,
+                        "tp_size": 8
+                 },
+                 "decode": {
+                        "dp_size": 32,
+                        "tp_size": 1
+                 }
+          }
+      }'
+    ```
 
 #### 6.1.3 Start the service {: #start-the-service}
 
-Start the service in separate terminals on the corresponding machines. Start the Prefill master node before its worker node. Replace `xx.xx.xx.3` with D0's service IP in both Decode commands.
-
-1. Prefill master node
-
-    ```shell
-    bash run_p_node0.sh 8000
-    ```
-
-2. Prefill worker node: headless
-
-    ```shell
-    bash run_p_node1.sh 8000
-    ```
-
-3. Decode node 0
-
-    ```shell
-    python launch_online_dp.py --dp-size 16 --tp-size 2 --pcp-size 1 --dp-size-local 8 --dp-rank-start 0 --dp-address xx.xx.xx.3 --dp-rpc-port 12321 --vllm-start-port 8000
-    ```
-
-4. Decode node 1
-
-    ```shell
-    python launch_online_dp.py --dp-size 16 --tp-size 2 --pcp-size 1 --dp-size-local 8 --dp-rank-start 8 --dp-address xx.xx.xx.3 --dp-rpc-port 12321 --vllm-start-port 8000
-    ```
-
-Wait for `GET /v1/models` to return `dsv4` on P0 port `8000` and on ports
-`8000–8007` of both D0 and D1. Then [start the proxy](#7-example-proxy-for-deployment).
+```bash
+# on 192.0.0.1
+python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 192.0.0.1 --dp-rpc-port 12321 --vllm-start-port 7100
+# on 192.0.0.2
+python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 192.0.0.2 --dp-rpc-port 12321 --vllm-start-port 7100
+# on 192.0.0.3
+python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank-start 0 --dp-address 192.0.0.3 --dp-rpc-port 12321 --vllm-start-port 7100
+# on 192.0.0.4
+python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank-start 16 --dp-address 192.0.0.3 --dp-rpc-port 12321 --vllm-start-port 7100
+```
 
 ### 6.2 D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE) {: #d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe}
 
@@ -1025,13 +1294,13 @@ this example. Keep these unauthenticated example endpoints on a trusted network.
 
 ## 7. Example Proxy for Deployment {: #7-example-proxy-for-deployment}
 
-For the four-node A3 deployment, run the proxy on P0 in a separate terminal.
-Register P0 once and all 16 Decode endpoints. P1 runs headless.
-Copy the script for your transfer mode to P0 and install `fastapi`, `httpx`,
-`regex` and `uvicorn`.
+For `MooncakeConnectorV2` with `use_layerwise=true` on both P and D, use
+`load_balance_proxy_layerwise_server_example.py`. With pull mode, use
+`load_balance_proxy_server_example.py`.
 
-- **Non-layerwise (Pull)**. [load_balance_proxy_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py) sends the request to P first, then forwards the KV transfer metadata to D.
-- **Layerwise (Push)**. [load_balance_proxy_layerwise_server_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py) contacts D first so it can reserve blocks before P sends KV.
+The layerwise proxy runs independently of vLLM. Copy
+`load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
+`regex`, and `uvicorn` on the proxy host.
 
 In layerwise multi-worker mode, clients use `--port`, while D nodes send callbacks
 directly to the owning worker on ports `--port + 1` through `--port + --workers`.
@@ -1040,6 +1309,14 @@ For example, `--port 1999 --workers 4` requires port `1999` for clients and port
 host, including when P/D services run on the same host. The highest callback port
 must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
 ports are needed. The proxy supplies the callback URL to D automatically.
+
+Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
+
+We provide two different proxy implementations with distinct request routing behaviors:
+
+- **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy is designed for use with the MooncakeLayerwiseConnector. [load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
+
+- **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector. [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 
 !!! warning "Proxy API compatibility"
 
@@ -1055,36 +1332,106 @@ ports are needed. The proxy supplies the callback URL to D automatically.
     The `messages` field in a Chat Completions request is distinct from the
     unsupported `/v1/messages` endpoint.
 
-=== "Non-layerwise"
-
-    ```shell
-    P0_IP=192.0.0.1
-    D0_IP=192.0.0.3
-    D1_IP=192.0.0.4
-
-    python3 load_balance_proxy_server_example.py \
-        --host "$P0_IP" --port 1999 --workers 4 \
-        --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
-        --decoder-hosts \
-            "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
-            "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
-        --decoder-ports {8000..8007} {8000..8007}
-    ```
-
 === "Layerwise"
 
     ```shell
-    P0_IP=192.0.0.1
-    D0_IP=192.0.0.3
-    D1_IP=192.0.0.4
+    python load_balance_proxy_layerwise_server_example.py \
+      --port 1999 \
+      --host 192.0.0.1 \
+      --prefiller-hosts \
+        192.0.0.1 \
+        192.0.0.1 \
+        192.0.0.2 \
+        192.0.0.2 \
+      --prefiller-ports  \
+        7100 7101 7100 7101 \
+      --decoder-hosts \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+      --decoder-ports  \
+        7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115\
+        7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115
+    ```
 
-    python3 load_balance_proxy_layerwise_server_example.py \
-        --host "$P0_IP" --port 1999 --workers 4 \
-        --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
-        --decoder-hosts \
-            "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
-            "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
-        --decoder-ports {8000..8007} {8000..8007}
+=== "Non-layerwise"
+
+    ```shell
+    python load_balance_proxy_server_example.py \
+      --port 1999 \
+      --host 192.0.0.1 \
+      --prefiller-hosts \
+        192.0.0.1 \
+        192.0.0.1 \
+        192.0.0.2 \
+        192.0.0.2 \
+      --prefiller-ports  \
+        7100 7101 7100 7101 \
+      --decoder-hosts \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.3  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+        192.0.0.4  \
+      --decoder-ports  \
+        7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115\
+        7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115
     ```
 
 Both proxies share the following backend options.
@@ -1094,14 +1441,16 @@ Both proxies share the following backend options.
 | `--port` | Both | `9000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`. |
 | `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
 | `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
-| `--prefiller-hosts` | Both | `localhost` | `192.0.0.1` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
-| `--prefiller-ports` | Both | `8001` | `8000` | P-instance ports. Each host-port pair must be unique and reachable. |
-| `--decoder-hosts` | Both | `localhost` | Eight `192.0.0.3`, then eight `192.0.0.4` | D-instance hosts. Count must equal the number of `--decoder-ports`. |
-| `--decoder-ports` | Both | `8002` | `8000`-`8007` for each D host | D-instance ports. Each host-port pair must be unique and reachable. |
+| `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
+| `--prefiller-ports` | Both | `8001` | `7100 7101 7100 7101` | P-instance ports. Each host-port pair must be unique and reachable. |
+| `--decoder-hosts` | Both | `localhost` | Sixteen `192.0.0.3`, then sixteen `192.0.0.4` | D-instance hosts. Count must equal the number of `--decoder-ports`. |
+| `--decoder-ports` | Both | `8002` | `7100`-`7115` for each D host | D-instance ports. Each host-port pair must be unique and reachable. |
 
 !!! note
 
     The proxy scripts validate that each host list has the same length as its corresponding port list.
+
+You can get the proxy program in the repository's examples, [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
 ## 8. Performance Testing
 
@@ -1130,8 +1479,8 @@ models = [
         attr="service",
         type=VLLMCustomAPIChatStream,
         abbr='vllm-api-stream-chat',
-        path="/root/.cache/DeepSeek-V4-Pro-0813-w4a8",
-        model="dsv4",
+        path="/root/.cache/ds_r1",
+        model="ds_r1",
         request_rate = 14,
         retry = 2,
         host_ip = "192.0.0.1", # Proxy service host IP
@@ -1158,13 +1507,14 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
 
 ## 9. Verify the Deployment
 
-Send a request to the A3 proxy on P0. For the D2RH example, use the proxy host and port `9000`.
+Send a request to the A3 proxy from Section 7. For the D2RH example, use
+the proxy host with port `9000` and the served model name `dsv4`.
 
 ```shell
 curl -i http://192.0.0.1:1999/v1/completions \
     -H "Content-Type: application/json" \
     -d '{
-        "model": "dsv4",
+        "model": "ds_r1",
         "prompt": "Who are you?",
         "max_tokens": 100,
         "temperature": 0
@@ -1172,8 +1522,12 @@ curl -i http://192.0.0.1:1999/v1/completions \
 ```
 
 Expect HTTP `200` and a JSON response with nonempty `choices[0].text`.
-For A3 Pull, check the D log for `KV cache transfer for requests` with the
-request ID, byte count and `remote_session_id`.
+To verify the KV transfer for the A3 examples, check the logs during this request.
+
+- **Non-layerwise** – On D, look for `KV cache transfer for request` with
+  the elapsed time and `remote_session_id`.
+- **Layerwise** – With `VLLM_LOGGING_LEVEL=DEBUG` set before starting P,
+  look for `KV cache transfer task` with the layer number and remote session ID.
 
 ## 10. FAQ
 
