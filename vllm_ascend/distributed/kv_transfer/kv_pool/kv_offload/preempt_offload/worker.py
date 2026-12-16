@@ -128,10 +128,10 @@ class _ExactPinnedHostBuffer:
         self._addr = int(runtime.malloc_host(num_bytes))
         if self._addr == 0:
             raise RuntimeError(f"aclrtMallocHost(size={num_bytes}) returned a NULL pointer")
+        self._finalizer = weakref.finalize(self, _free_exact_pinned_ptr, self._addr, self._free_host)
         self.tensor: torch.Tensor | None = None
         try:
             self._buffer = (ctypes.c_char * num_bytes).from_address(self._addr)
-            self._finalizer = weakref.finalize(self, _free_exact_pinned_ptr, self._addr, self._free_host)
             tensor = torch.frombuffer(self._buffer, dtype=dtype).view(shape)
             # Keep the backing buffer alive as long as the tensor is alive.
             tensor._backing_buffer = self  # type: ignore[attr-defined]
@@ -139,13 +139,31 @@ class _ExactPinnedHostBuffer:
             tensor.zero_()
             self.tensor = tensor
         except Exception:
-            self.release()
+            try:
+                self.release()
+            except Exception:
+                logger.warning(
+                    "Failed to release an exact pinned host buffer during construction rollback; "
+                    "ownership preserved for finalizer retry.",
+                    exc_info=True,
+                )
             raise
 
     def release(self) -> bool:
-        """Free the ACL host buffer once; repeated calls are no-ops."""
+        """Free the ACL host buffer once, raising if aclrtFreeHost fails.
+
+        Repeated calls after a successful release are no-ops. On failure the
+        allocation address and ownership references are kept intact so the
+        caller can retry instead of dropping a live pinned allocation.
+        """
         if self._released:
             return False
+        try:
+            rc = int(self._free_host(self._addr))
+        except Exception as exc:
+            raise RuntimeError(f"aclrtFreeHost(0x{self._addr:x}) raised during release") from exc
+        if rc != 0:
+            raise RuntimeError(f"aclrtFreeHost(0x{self._addr:x}) failed with error code {rc}")
         self._released = True
         finalizer = self._finalizer
         if finalizer is not None and finalizer.alive:
@@ -153,7 +171,6 @@ class _ExactPinnedHostBuffer:
         self._finalizer = None
         self.tensor = None
         self._buffer = None
-        _free_exact_pinned_ptr(self._addr, self._free_host)
         self._addr = 0
         return True
 
@@ -329,12 +346,19 @@ class PreemptOffloadWorker:
                 scheduler_num_cpu_blocks,
             )
 
-        self.gpu_kv_caches = unique_gpu_caches
         old_buffers = getattr(self, "_host_buffers", None) or []
-        if old_buffers:
-            for buffer in reversed(old_buffers):
-                buffer.release()
         self._host_buffers = []
+        self.cpu_kv_caches = None
+        self.gpu_kv_caches = None
+        if old_buffers:
+            _, _, failed_buffers = self._release_host_buffers(old_buffers)
+            if failed_buffers:
+                self._host_buffers = failed_buffers
+                raise RuntimeError(
+                    f"Failed to release {len(failed_buffers)}/{len(old_buffers)} previous PreemptOffload "
+                    "exact pinned host buffers; keeping ownership and aborting re-registration."
+                )
+        self.gpu_kv_caches = unique_gpu_caches
         self.cpu_kv_caches = self._allocate_cpu_kv_caches(unique_gpu_caches)
 
         self.load_stream = torch.npu.Stream()
@@ -383,10 +407,16 @@ class PreemptOffloadWorker:
                     len(host_buffers),
                     exc_info=True,
                 )
-                for buffer in reversed(host_buffers):
-                    buffer.release()
+                _, _, failed_buffers = self._release_host_buffers(host_buffers)
                 host_buffers.clear()
                 cpu_kv_caches.clear()
+                if failed_buffers:
+                    self._host_buffers = failed_buffers
+                    logger.warning(
+                        "Retained %d partial exact pinned host buffer(s) after aclrtFreeHost failure; "
+                        "ownership preserved for retry.",
+                        len(failed_buffers),
+                    )
         else:
             logger.warning(
                 "aclrtMallocHost/aclrtFreeHost unavailable; "
@@ -670,66 +700,89 @@ class PreemptOffloadWorker:
         self._completed_store_events = {}
         return meta
 
+    @staticmethod
+    def _release_host_buffers(
+        host_buffers: list[_ExactPinnedHostBuffer],
+    ) -> tuple[int, int, list[_ExactPinnedHostBuffer]]:
+        """Release buffers, returning success counts and buffers still owned."""
+        released = 0
+        released_bytes = 0
+        failed: list[_ExactPinnedHostBuffer] = []
+        for buffer in reversed(host_buffers):
+            try:
+                if buffer.release():
+                    released += 1
+                    released_bytes += buffer.nbytes
+            except Exception:
+                logger.warning(
+                    "Failed to release an exact pinned host buffer; preserving ownership for retry.",
+                    exc_info=True,
+                )
+                failed.append(buffer)
+        return released, released_bytes, list(reversed(failed))
+
     def shutdown(self) -> None:
         """Wait for in-flight transfers and release pinned CPU KV buffers.
 
-        Safe to call repeatedly or after partial initialization.
+        Safe to call repeatedly or after partial initialization. Buffers whose
+        aclrtFreeHost call fails are retained for a later retry or finalizer.
         """
-        if getattr(self, "_shutdown", False):
-            return
-        self._shutdown = True
+        if not getattr(self, "_shutdown", False):
+            self._shutdown = True
 
-        for _event_idx, event in list(getattr(self, "_load_events", None) or ()):
-            try:
-                event.synchronize()
-            except Exception:
-                logger.warning("Failed to synchronize PreemptOffload load event during shutdown.", exc_info=True)
-        load_stream = getattr(self, "load_stream", None)
-        store_stream = getattr(self, "store_stream", None)
-        cpu_kv_caches = getattr(self, "cpu_kv_caches", None)
-        if load_stream is not None or store_stream is not None or cpu_kv_caches:
-            npu = getattr(torch, "npu", None)
-            if npu is not None:
+            for _event_idx, event in list(getattr(self, "_load_events", None) or ()):
                 try:
-                    npu.synchronize()
+                    event.synchronize()
                 except Exception:
-                    logger.warning("torch.npu.synchronize() failed during PreemptOffload shutdown.", exc_info=True)
+                    logger.warning("Failed to synchronize PreemptOffload load event during shutdown.", exc_info=True)
+            load_stream = getattr(self, "load_stream", None)
+            store_stream = getattr(self, "store_stream", None)
+            cpu_kv_caches = getattr(self, "cpu_kv_caches", None)
+            if load_stream is not None or store_stream is not None or cpu_kv_caches:
+                npu = getattr(torch, "npu", None)
+                if npu is not None:
+                    try:
+                        npu.synchronize()
+                    except Exception:
+                        logger.warning("torch.npu.synchronize() failed during PreemptOffload shutdown.", exc_info=True)
 
-        for attr in (
-            "_load_events",
-            "_pending_load_event_indices",
-            "_submitted_load_event_indices",
-            "_submitted_store_event_indices",
-            "_completed_store_events",
-        ):
-            value = getattr(self, attr, None)
-            if value is not None:
-                value.clear()
-        self._load_hwm = -1
-        self._connector_metadata = None
-        self._load_stream_waited = False
-        self.load_stream = None
-        self.store_stream = None
-        self.cpu_kv_caches = None
-        self.gpu_kv_caches = None
-        bindings = getattr(self, "mamba_conv_cache_bindings", None)
-        if bindings is not None:
-            bindings.clear()
+            for attr in (
+                "_load_events",
+                "_pending_load_event_indices",
+                "_submitted_load_event_indices",
+                "_submitted_store_event_indices",
+                "_completed_store_events",
+            ):
+                value = getattr(self, attr, None)
+                if value is not None:
+                    value.clear()
+            self._load_hwm = -1
+            self._connector_metadata = None
+            self._load_stream_waited = False
+            self.load_stream = None
+            self.store_stream = None
+            self.cpu_kv_caches = None
+            self.gpu_kv_caches = None
+            bindings = getattr(self, "mamba_conv_cache_bindings", None)
+            if bindings is not None:
+                bindings.clear()
 
         host_buffers = getattr(self, "_host_buffers", None) or []
+        if not host_buffers:
+            return
         self._host_buffers = []
-        released = 0
-        released_bytes = 0
-        for buffer in reversed(host_buffers):
-            if buffer.release():
-                released += 1
-                released_bytes += buffer.nbytes
-        if host_buffers:
-            logger.info(
-                "PreemptOffloadWorker shutdown released %d/%d exact pinned host buffers (%.2f GB).",
-                released,
+        released, released_bytes, failed_buffers = self._release_host_buffers(host_buffers)
+        if failed_buffers:
+            self._host_buffers = failed_buffers
+        logger.info(
+            "PreemptOffloadWorker shutdown released %d/%d exact pinned host buffers (%.2f GB).",
+            released,
+            len(host_buffers),
+            released_bytes / (1024**3),
+        )
+        if failed_buffers:
+            logger.warning(
+                "PreemptOffloadWorker shutdown retained %d/%d exact pinned host buffers after aclrtFreeHost failure.",
+                len(failed_buffers),
                 len(host_buffers),
-                released_bytes / (1024**3),
             )
-        else:
-            logger.info("PreemptOffloadWorker shutdown complete (no exact pinned host buffers to release).")
