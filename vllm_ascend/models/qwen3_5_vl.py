@@ -38,8 +38,6 @@ preprocesses only the selected items, so resize/patchify/normalize run exactly
 once per item no matter how many sub-batches or capture paths consume it.
 """
 
-from dataclasses import replace
-
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -191,24 +189,12 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
-    def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
-        updates = super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
-        if self.info.ctx.get_mm_config().get_video_pruning_spec() is None:
-            return updates
-
-        # Pruning emits per-frame vision markers. Replace the whole placeholder
-        # once, whether upstream offers just the bare token or both targets.
-        config = self.info.get_hf_config()
-        wrapper = [config.vision_start_token_id, config.video_token_id, config.vision_end_token_id]
-        result = []
-        video_added = False
-        for update in updates:
-            if update.modality != "video":
-                result.append(update)
-            elif not video_added:
-                result.append(replace(update, target=wrapper))
-                video_added = True
-        return result
+    def __init__(self, info, dummy_inputs):
+        super().__init__(info, dummy_inputs)
+        # Pruned frames carry their own markers. Opt into upstream's wrapper-first
+        # matching (with bare-token fallback) on Transformers < 5.25 only.
+        if getattr(self, "_expands_only_video_token", False) and info.ctx.get_mm_config().get_video_pruning_spec():
+            self._expands_only_video_token = False
 
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
@@ -230,8 +216,6 @@ class _AscendVLPreprocessMixin:
 
     def __init__(self, *, vllm_config, prefix="model"):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        pruning_spec = self.multimodal_config.get_video_pruning_spec()
-        self.video_pruning_method = pruning_spec[0] if pruning_spec is not None else None
         self.input_norm = build_mm_input_norm(self.model_config)
         # Ascend normalizes before the ViT, including encoder graph selection.
         # Upstream also installs a normalizer inside the ViT as of v0.32;
