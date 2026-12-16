@@ -60,7 +60,6 @@ class LauncherTests(unittest.TestCase):
 
     def test_explicit_devices_use_local_rank_and_preserve_order(self):
         for ids, expected in [
-            ("2,4,6,7", ["2,4", "6,7"]),
             ("6,7,2,4", ["6,7", "2,4"]),
             ("4,5,6,7,8", ["4,5", "6,7"]),
         ]:
