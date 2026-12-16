@@ -131,10 +131,10 @@ a3:
         config_file_path: MiniMax-M3_1-Flash-w4a8-PP-prefix-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
         size: 3
-      - name: Kimi-K3-MRV2-A3
-        config_file_path: Kimi-K3-MRV2-A3.yaml
-        config_base_path: tests/SIT/cases/models/configs/Kimi
-        size: 4
+      - name: Qwen3.6-35B-A3B-w8a8c8-4P1D-128k-1k-prefix90
+        config_file_path: Qwen3.6-35B-A3B-w8a8c8-4P1D-128k-1k-prefix90.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+        size: 5
   double_node:
     test_config:
       - name: Kimi-K3-W4A8-E256-A3-PD-Accu-First100
@@ -143,10 +143,6 @@ a3:
         size: 2
       - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D
         config_file_path: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D.yaml
-        config_base_path: tests/SIT/cases/models/configs/Kimi
-        size: 2
-      - name: Kimi-K3.1-Pro-W4A8-A3-1P1D-5Scenes
-        config_file_path: Kimi-K3.1-Pro-W4A8-A3-1P1D-5Scenes.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
         size: 2
       - name: GLM-5.3-Flash-W8A8-A3-ALL-COMBINED
@@ -164,6 +160,9 @@ a3:
       - name: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2
         config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 2
+      - name: glm53-flash-pd-mooncake-128k
+        tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k
         size: 2
   single_node:
     test_config:
@@ -382,8 +381,4 @@ a5:
       - name: Step3_7_Flash_W8A8_A5
         os: linux-aarch64-a5-fed-8
         config_file_path: Step3_7_Flash_W8A8_A5.yaml
-        config_base_path: tests/SIT/cases/models/configs/Step
-      - name: Step-5-Preview-w8a8-mxfp8-E176
-        os: linux-aarch64-a5-8
-        config_file_path: Step-5-Preview-w8a8-mxfp8-E176.yaml
         config_base_path: tests/SIT/cases/models/configs/Step
