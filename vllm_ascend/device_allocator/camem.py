@@ -18,13 +18,19 @@
 #
 import atexit
 import gc
+import mmap
 import os
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
 
 import torch
 from acl.rt import memcpy  # type: ignore # noqa: F401
-from vllm.device_allocator import DEFERRABLE_TAGS, AllocationData, HandleType  # noqa: F401
+from vllm.device_allocator import (  # noqa: F401
+    DEFERRABLE_TAGS,
+    AllocationData,
+    HandleType,
+    discardable_allocations,
+)
 from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import logger
 from vllm.utils.system_utils import find_loaded_library
@@ -55,17 +61,8 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
     python_unmap_and_release(*allocation_handle)
 
 
-# TODO: Use the upstream implementation once torch_npu provides the
-# required memory-pool snapshot support.
-def discardable_allocations(tensors: Collection[int]) -> set[int]:
-    """Map parameter storages to allocation addresses, like upstream."""
-    if not tensors:
-        return set()
-    return {
-        allocation["address"]
-        for allocation in torch.npu.memory_snapshot()
-        if all(block["state"] == "inactive" or block["address"] in tensors for block in allocation["blocks"])
-    }
+# Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
+_PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
 
 def get_pluggable_allocator(
@@ -150,13 +147,27 @@ class CaMemAllocator(CuMemAllocator):
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        backup = torch.frombuffer(mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8)
+        try:
+            torch.ops._C_ascend.register_pinned_host_mmap(backup)
+        except Exception as exc:
+            logger.warning_once(
+                "aclrtHostRegisterV2 failed for a CaMem CPU backup; sleep mode host "
+                "backups fall back to pageable memory: %s",
+                str(exc),
+            )
+        else:
+            setattr(backup, _PINNED_HOST_BACKUP_ATTR, True)
+        return backup
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
-        # Pin-memory backups are owned by PyTorch's host allocator. Dropping
-        # the tensor releases the block; no ACL/CUDA unregister is needed.
-        return None
+        if getattr(backup, _PINNED_HOST_BACKUP_ATTR, False):
+            setattr(backup, _PINNED_HOST_BACKUP_ATTR, False)
+            try:
+                torch.ops._C_ascend.unregister_pinned_host_mmap(backup)
+            except Exception as exc:
+                logger.warning_once("aclrtHostUnregister failed for a CaMem CPU backup: %s", str(exc))
 
     def _python_free_callback(self, ptr: int) -> HandleType:
         """Internal method to look up the allocation data
@@ -164,6 +175,7 @@ class CaMemAllocator(CuMemAllocator):
         """
         data = self.pointer_to_data.pop(ptr)
         if data.cpu_backup_tensor is not None:
+            self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
         # Drain pending kernels before the C extension's aclrtUnmapMem.
         # The pluggable allocator path doesn't defer reclaim like the
@@ -208,12 +220,7 @@ class CaMemAllocator(CuMemAllocator):
         total_bytes = 0
         backup_bytes = 0
         has_policy_conflict = False
-        # Keep only live weights allocations; the snapshot covers every pool.
-        discarded = {
-            ptr
-            for ptr in discardable_allocations(discardable)
-            if ptr in self.pointer_to_data and self.pointer_to_data[ptr].tag == "weights"
-        }
+        discarded = discardable_allocations(self.allocator_and_pools, discardable)
 
         for ptr, data in self.pointer_to_data.items():
             offload = data.tag in offload_tags and ptr not in discarded
@@ -300,6 +307,10 @@ class CaMemAllocator(CuMemAllocator):
         old_tag = self.current_tag
         self.current_tag = tag
         try:
+            if tag != old_tag:
+                # Older pools of this tag are never reused, so trim them.
+                for pool, _ in self.allocator_and_pools.get(tag, []):
+                    self._trim(pool)
             with use_memory_pool_with_allocator(self.python_malloc_callback, self.python_free_callback) as data:
                 # start to hit another PyTorch bug in PyTorch 2.6,
                 # possibly because of gc-related issue w.r.t. the allocator and
@@ -308,6 +319,9 @@ class CaMemAllocator(CuMemAllocator):
                 # see https://github.com/pytorch/pytorch/issues/146431 .
                 self.allocator_and_pools.setdefault(tag, []).append(data)
                 yield
+                # Pluggable allocators do not release free blocks on
+                # empty_cache(); trim the pool explicitly.
+                self._trim(data[0])
         finally:
             # PyTorch's bug, calling torch.cuda.empty_cache() will error
             # when using pluggable allocator, see
@@ -322,7 +336,10 @@ class CaMemAllocator(CuMemAllocator):
             self.current_tag = old_tag
 
     def _trim(self, pool) -> None:
-        raise NotImplementedError("CaMemAllocator._trim is not supported on Ascend.")
+        for allocation in pool.snapshot():
+            data = self.pointer_to_data.get(allocation["address"])
+            if allocation["allocated_size"] == 0 and data and not data.is_asleep:
+                unmap_and_release(self._python_free_callback(allocation["address"]))
 
     def cudagraph_pool(self):
         raise NotImplementedError("CaMemAllocator.cudagraph_pool is not supported on Ascend.")

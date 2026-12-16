@@ -12,7 +12,11 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup, SparseMLAIndexGroupBuilder
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
@@ -31,6 +35,7 @@ from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
+from vllm_ascend.utils import vllm_version_is
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
@@ -109,14 +114,17 @@ def build_hisparse_prefill_staging_plan(
     seq_lens: torch.Tensor,
     block_size: int,
     staging_block_capacity: int,
+    first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity)
+    request_offset = {} if vllm_version_is("0.35.0") else {"first_request": first_request}
+    plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity, **request_offset)
     return AscendHiSparsePrefillStagingPlan(
         block_table=plan.block_table,
         row_ids=plan.row_ids,
         dst_rows=plan.dst_rows,
         miss_mask=plan.miss_mask,
         block_size=plan.block_size,
+        **request_offset,
     )
 
 
@@ -204,6 +212,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                     metadata.seq_lens[metadata.num_decodes :],
                     metadata.block_size,
                     capacity,
+                    metadata.num_decodes,
                 )
             )
         return metadata
@@ -230,7 +239,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if builder is None:
             if self.topk_indices_buffer is None:
                 raise ValueError("Ascend HiSparse requires a model sparse-index group")
-            builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
+            builder = SparseMLAIndexGroupBuilder(
+                self.topk_indices_buffer,
+                max_decode_rows=get_sparse_mla_index_group_max_rows(self.vllm_config),
+            )
         if self.enable_sparse_sfa_c8:
             row_width = C8_ROW_BYTES
         else:
@@ -673,8 +685,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
+        all_context_pages_on_device = (
+            cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
+        )
         if (
-            not cache.all_context_pages_resident
+            not all_context_pages_on_device
             or cache.dummy_batch
             or cache.draft_layer
             or view is None
@@ -742,13 +757,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
-            assert cache.source_block_table is not None
+            if vllm_version_is("0.35.0"):
+                resolve_residency = cache.swap_in
+                host_block_table = cache.source_block_table
+            else:
+                resolve_residency = cache.resolve_residency
+                host_block_table = cache.host_block_table
+            assert host_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
+            physical = resolve_residency(
                 metadata.req_id_per_token[:num_decode],
-                block_table=cache.source_block_table,
+                block_table=host_block_table,
                 logical_topk_indices=logical[:num_decode],
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],

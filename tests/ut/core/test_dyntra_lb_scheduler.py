@@ -16,7 +16,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
 
 import vllm_ascend.core.dyntra_lb_scheduler as dyntra_lb_scheduler_module
-from tests.ut.kv_offload.utils import (
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
@@ -35,7 +35,6 @@ from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
 )
-from vllm_ascend.utils import vllm_version_is
 
 SchedulerT = TypeVar("SchedulerT", bound=Scheduler)
 
@@ -110,7 +109,7 @@ def create_dyntra_lb_scheduler(
     scheduler = scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        **{"log_stats" if vllm_version_is("0.34.0") else "collect_stats": True},
+        collect_stats=True,
         block_size=block_size,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
@@ -256,7 +255,8 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     assert request in scheduler.kv_holding_waiting
     assert request not in scheduler.waiting
     assert request not in candidates
-    assert request in scheduler._inflight_prefills
+    assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
+    assert request not in scheduler._inflight_prefills
 
 
 def test_dyntra_lb_priority_drains_kv_holders_before_waiting():
@@ -444,7 +444,7 @@ def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch)
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
         "get_computed_blocks_for_connector",
-        lambda request: (empty_blocks, 5, 0, False),
+        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0, False),
         raising=False,
     )
 
@@ -615,7 +615,7 @@ def test_dyntra_lb_v026_uses_release_connector_lookup(monkeypatch):
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
         "get_computed_blocks",
-        lambda request: (empty_blocks, 5, 0),
+        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0),
     )
 
     def get_num_new_matched_tokens(request, num_local_tokens):
@@ -1178,17 +1178,17 @@ def test_dyntra_lb_paused_request_keeps_watermark_enabled(monkeypatch):
 
 def test_dyntra_lb_pause_emits_diagnostics(monkeypatch):
     messages = []
-    monkeypatch.setattr(
-        dyntra_lb_scheduler_module.logger,
-        "info",
-        lambda message, *args: messages.append(message % args if args else message),
-    )
     scheduler = _create_scheduler_with_diagnostics(True)
     request = create_request(request_id=1)
     scheduler.add_request(request)
     scheduler.schedule()
     scheduler.running.remove(request)
 
+    monkeypatch.setattr(
+        dyntra_lb_scheduler_module.logger,
+        "info",
+        lambda message, *args: messages.append(message % args if args else message),
+    )
     scheduler._lb_pause_request(request, 0.0)
 
     assert f"DYNTRA_LB_PAUSE request_id={request.request_id}" in messages
@@ -1867,6 +1867,9 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
             return SimpleNamespace(preempted_req_ids=scheduler_output.preempted_req_ids)
 
         def take_unavailable_requests(self):
+            return ()
+
+        def take_events(self):
             return ()
 
         def update_connector_output(self, connector_output):

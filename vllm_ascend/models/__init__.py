@@ -2,6 +2,16 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
+    # String registrations keep model imports lazy in non-worker processes.
+    ModelRegistry.register_model(
+        "HYV4FlashForCausalLM",
+        "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "HYV4FlashVLForConditionalGeneration",
+        "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
+    )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
@@ -12,6 +22,10 @@ def register_model():
     )
     ModelRegistry.register_model(
         "Qwen4ExpForConditionalGeneration",
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Qwen4MoeForConditionalGeneration",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
     )
     ModelRegistry.register_model(
@@ -91,6 +105,10 @@ def register_model():
     ModelRegistry.register_model(
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "DSpineDraftModel",
+        "vllm_ascend.models.qwen3_dspine:AscendDSpineQwen3ForCausalLM",
     )
     ModelRegistry.register_model("DeepSeekMTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")
     ModelRegistry.register_model("DeepseekV32MTPModel", "vllm_ascend.models.deepseek_mtp:AscendDeepSeekMTP")

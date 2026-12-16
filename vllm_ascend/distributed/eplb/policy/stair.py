@@ -13,20 +13,15 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from heapq import heapify, heappop, heappush
 from multiprocessing.connection import Connection
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from vllm.distributed import get_eplb_group
-from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
-from vllm_ascend.utils import vllm_version_is
-
-if TYPE_CHECKING or not vllm_version_is("0.34.0"):
-    from vllm.distributed.eplb.policy import EplbStats
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
 _PLANNER_THREAD_ENV = {
@@ -225,7 +220,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Plan from upstream EPLB stats or Ascend's prepared load samples."""
-        if not vllm_version_is("0.34.0") and isinstance(stats, EplbStats):
+        if isinstance(stats, EplbStats):
             if old_global_expert_indices is None:
                 assert num_replicas is None or isinstance(num_replicas, torch.Tensor)
                 old_global_expert_indices = num_replicas

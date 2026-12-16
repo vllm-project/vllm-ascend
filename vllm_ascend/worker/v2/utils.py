@@ -1,6 +1,6 @@
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -10,16 +10,8 @@ from vllm.logger import logger
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.compilation.acl_graph import (
-    get_draft_graph_params,
-    get_graph_params,
-    weak_ref_workspaces,
-)
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
-from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
 class AscendV2KVBlockZeroer(KVBlockZeroer):
@@ -39,7 +31,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         static_forward_context: dict[str, Any],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
-        cache_dtype: str | None = None,
         excluded_cache_components: set[tuple[str, int]] | None = None,
     ) -> None:
         # The upstream constructor changed between v0.28 and main. Set the two
@@ -48,19 +39,18 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         self.device = device
         self._meta = None
         runner_only_attn_layers = runner_only_attn_layers or set()
-        excluded_cache_components = excluded_cache_components or set()
+        excluded_cache_components = set(excluded_cache_components or ())
         groups = list(attn_groups_iter)
-        # The 4th component of an mxfp8 tuple is the static checkpoint V
-        # scale: clearing a recycled block must preserve it.
         layer_caches: dict[str, Any] = {}
         for group in groups:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                kv_cache = static_forward_context[layer_name].kv_cache
-                if cache_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
-                    kv_cache = kv_cache[:3]
-                layer_caches[layer_name] = kv_cache
+                layer_obj = static_forward_context[layer_name]
+                layer_caches[layer_name] = layer_obj.kv_cache
+                excluded_cache_components.update(
+                    (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
+                )
         component_count = 1
         for kv_cache in layer_caches.values():
             if isinstance(kv_cache, (tuple, list)):
@@ -75,7 +65,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 for layer_name in group.layer_names:
                     if layer_name in runner_only_attn_layers:
                         continue
-                    # Offload TopK views are query-row scratch, not paged KV.
+                    # Preserve static layer data and offload scratch views at their original indices.
                     if (layer_name, component_id) in excluded_cache_components:
                         continue
                     kv_cache = layer_caches[layer_name]
@@ -113,6 +103,22 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
             zeroer.warmup(num_kv_blocks)
 
 
+# TODO(vllm-project/vllm-ascend#24634): Remove this entry and the surrounding
+# C8 V-scale refill/zeroer workarounds once quant_flash_attn supports passing
+# static per-channel layer.v_cache_scale directly instead of reading it from
+# paged 6-D kv_cache[3] blocks.
+@dataclass(slots=True)
+class C8VScaleCacheEntry:
+    """Per-layer C8_MXFP static V-scale source, paged cache view, and host copy."""
+
+    value_scale: torch.Tensor
+    value_scale_cache: torch.Tensor
+    kernel_blocks_per_page: int
+    value_scale_cpu: torch.Tensor
+    refresh_scale: Callable[[bool], None] | None = None
+    refill_on_reuse: bool = True
+
+
 class C8KVBlockZeroer:
     """Zero recycled blocks via a delegate, then restore static C8 V scales.
 
@@ -123,7 +129,7 @@ class C8KVBlockZeroer:
     unwrapped on shutdown) and optional (restore-only when no zeroer exists).
     """
 
-    def __init__(self, delegate: Any, entries: list[tuple[Any, Any, int]], fill: Callable) -> None:
+    def __init__(self, delegate: Any, entries: list[C8VScaleCacheEntry], fill: Callable) -> None:
         self.delegate = delegate
         self.entries = entries
         self.fill = fill
@@ -140,18 +146,39 @@ class C8KVBlockZeroer:
     def zero_block_ids(self, block_ids: list[int]) -> None:
         if not block_ids:
             return
-        # Validate the whole batch before any device write.
-        for _, cache, ratio in self.entries:
-            num_blocks = cache.shape[0] // ratio
-            for block_id in block_ids:
-                if block_id < 0 or block_id >= num_blocks:
-                    raise IndexError(f"C8 physical block ID out of range: {block_id}")
+        # Validate the whole batch before any device write: one range check replaces the
+        # per-block Python loop, but the error still names the offending id and the limit.
+        lo, hi = min(block_ids), max(block_ids)
+        for entry in self.entries:
+            num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
+            if lo < 0 or hi >= num_blocks:
+                bad = lo if lo < 0 else hi
+                raise IndexError(f"C8 physical block ID out of range: {bad} (num_blocks={num_blocks})")
         if self.delegate is not None:
             self.delegate.zero_block_ids(block_ids)
-        for value_scale, value_scale_cache, ratio in self.entries:
-            for block_id in block_ids:
-                start = block_id * ratio
-                self.fill(value_scale, value_scale_cache[start : start + ratio])
+        # Restore every page of the batch with one indexed copy per cache entry (the same
+        # broadcast-assignment form kv_connector._restore uses) instead of a Python fill()
+        # per block, where each call costs a slice + view construction + copy_ launch.
+        ids = None
+        ids_device = None
+        for entry in self.entries:
+            ratio = entry.kernel_blocks_per_page
+            if ids is None or ids_device != entry.value_scale_cache.device:
+                ids = torch.tensor(block_ids, dtype=torch.long, device=entry.value_scale_cache.device)
+                ids_device = entry.value_scale_cache.device
+            if ratio == 1:
+                page_indices = ids
+            else:
+                # [b0*ratio .. b0*ratio+ratio-1, b1*ratio ..] : one flat, duplicate-free page list
+                page_indices = (
+                    (ids * ratio).unsqueeze(1) + torch.arange(ratio, device=ids.device).view(1, -1)
+                ).flatten()
+            value_scale = entry.value_scale
+            value_scale_cache = entry.value_scale_cache
+            source = value_scale.view(
+                1, value_scale_cache.shape[1], value_scale_cache.shape[2], 1, value_scale_cache.shape[4], 1
+            )
+            value_scale_cache[page_indices] = source.expand(page_indices.numel(), *value_scale_cache.shape[1:])
 
 
 if TYPE_CHECKING:
@@ -202,24 +229,14 @@ def communicator_switch():
 
 @contextmanager
 def torch_npu_graph_wrapper(*args, **kwargs):
-    # MRV2-specific cleanup hook: intentionally reuse the graph context
-    # manager's exit to weak-ref graph workspaces after each capture,
-    # without adding another upstream monkey patch.
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
-    try:
-        with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
-            yield
-        if enable_super_kernel and graph is not None:
-            graph.super_kernel_optimize(
-                optimize_options={
-                    "dcci_after_kernel_end": [".*"],
-                },
-            )
-            logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
-    finally:
-        weak_ref_workspaces(get_graph_params())
-        weak_ref_workspaces(get_draft_graph_params())
+
+    with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
+        yield
+    if enable_super_kernel and graph is not None:
+        graph.super_kernel_optimize()
+        logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
 
 
 def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
@@ -237,24 +254,3 @@ def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
                 if isinstance(builder, AscendDSAV41PCPMetadataBuilder):
                     pcp_builders.append(builder)
     AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers(pcp_builders)
-
-
-def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
-    """Assign live ring pages to dummy requests for V4.1 graph runs."""
-    if ring_state_update_skipped():
-        return
-    for gid, group in enumerate(runner.kv_cache_config.kv_cache_groups):
-        if not is_circular_kv_cache_spec(get_group_layout(group)):
-            continue
-        if num_reqs >= runner.kv_cache_config.num_blocks:
-            raise ValueError("Insufficient ring pages for dummy graph requests")
-        forward_context = runner.compilation_config.static_forward_context
-        block_table = runner.block_tables.input_block_tables[gid]
-        block_table[:num_reqs, 0] = torch.arange(
-            1,
-            num_reqs + 1,
-            dtype=block_table.dtype,
-            device=block_table.device,
-        )
-        for name in group.layer_names:
-            forward_context[name].kv_cache[0][1 : num_reqs + 1].zero_()
