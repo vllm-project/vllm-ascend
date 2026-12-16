@@ -26,8 +26,12 @@ def inputs(rows):
     return x, k, p
 
 
-@pytest.mark.parametrize("rows", [1, 8, 96])
-@pytest.mark.parametrize("case", ["combined", "k_only", "p_only", "mixed", "equal", "large_k"])
+@pytest.mark.parametrize(
+    ("case", "rows"),
+    [(case, rows) for case in ("combined", "k_only", "equal", "large_k") for rows in (1, 8, 96)]
+    # Top-P alone bypasses Moon. A mixed batch needs at least two rows.
+    + [("p_only", 1), ("mixed", 8), ("mixed", 96)],
+)
 def test_filter_and_retry(moon, rows, case):
     x, k, p = inputs(rows)
     if case == "mixed":
