@@ -26,7 +26,9 @@ compiled into the vllm-ascend wheel together with their vendored custom-op tree
 ``resident / hot_block_table`` and derive from them what the old interface took
 as arguments: the hot budget is the number of leading non-null
 ``hot_block_table`` entries times ``kv_block_size``, an offloaded block is a null
-``resident_block_table`` entry, and both tables share Core's null marker. LIM
+``resident_block_table`` entry, and both tables share Core's null marker. The
+plan shows LIM at most min(offloaded pages, 255) hot columns per request, the
+budget range the kernel takes (see plan_for_batch). LIM
 works on source token ids, so it never needs the source table. The kernels own
 the hot bookkeeping: ``cache_slots_pool`` (source token -> hot slot,
 ``CACHE_SLOT_NULL`` = not resident) is this module's buffer, written by LIM, not
@@ -40,23 +42,22 @@ Host refill: Copy-SFA reads the host pool itself. LIM's request-level miss
 plan (``miss_src_ids`` source token ids, ``miss_dst_slots`` hot slots,
 ``miss_counts``) is handed to the kernel as its ``copy_*`` lists together
 with the host pool as a device-address view of its pinned registration: one
-launch refills the hot slots from it and computes the attention. The kernels are
-bound at engine init (create_fused_ops), never lazily mid-graph, and their
-vendor directory must lead ``ASCEND_CUSTOM_OPP_PATH`` before process start
-(CANN scans tiling tables during device init).
+launch refills the hot slots from it and computes the attention. The kernels
+are resolved once from the installed vllm-ascend extension (``_native_namespace``
+publishes the vendored op package path before importing it) and bound at engine
+init (create_fused_ops), never lazily mid-graph.
 """
 
 from __future__ import annotations
 
 import importlib
+import logging
 import os
-import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.distributed import get_dp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
@@ -96,12 +97,13 @@ _NATIVE_LIM = "hisparse_fused_quant_lightning_indexer_manage"
 _NATIVE_COPY_SFA = "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
 _NATIVE_HOST_VIEW = "hisparse_c8_host_view"
 
-# Opening the host mapping is where the ranks of one instance race: they reach
-# their first Copy-SFA together and touch the same named IPC object (see
-# AscendHiSparseFusedOps._host_view).
-_HOST_VIEW_STAGGER_SECONDS = 0.05
-_HOST_VIEW_RETRIES = 5
-_HOST_VIEW_BACKOFF_SECONDS = 1.0
+# Dequant scale dtype the LIM kernel takes for each index-key dtype: the INT8
+# C8 indexer (A3) stores FP16 scales, the FP8 E4M3FN one (A5) stores FP32.
+_LIM_SCALE_DTYPES = {torch.int8: torch.float16, torch.float8_e4m3fn: torch.float32}
+# Query heads the LIM kernel accepts.
+_LIM_QUERY_HEADS = (32, 64)
+# LIM reads at most this many hot pages per request (255 x 128 = 32,640 rows).
+_LIM_MAX_HOT_PAGES = 32640 // LIM_CACHE_BLOCK_SIZE
 
 
 def fused_ops_enabled() -> bool:
@@ -122,17 +124,6 @@ def host_block_table(cache: HiSparseCacheHandle) -> torch.Tensor | None:
     if vllm_version_is("0.35.0"):
         return cache.source_block_table
     return cache.host_block_table
-
-
-def _stagger_step() -> int:
-    """This process's position among the ranks that open the host mapping together.
-
-    A decode instance runs DP16 x TP1: the tensor-parallel rank is 0 on every
-    process and would stagger nobody. The ranks of one step are the
-    data-parallel replicas, each followed by its tensor-parallel peers.
-    """
-    tp = get_tp_group()
-    return get_dp_group().rank_in_group * tp.world_size + tp.rank_in_group
 
 
 def _missing_native_ops(namespace: Any) -> list[str]:
@@ -258,13 +249,12 @@ class AscendHiSparseFusedOps:
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
         self._request_rows = torch.arange(reqs, dtype=torch.int32, device=device)
-        # The host pool views Copy-SFA has opened, keyed by device address,
-        # and whether this process has opened one yet (see _host_view): each
-        # layer reaches the pool through its own runtime's registration, and
-        # the kernels bind a stable tensor per address across graph capture
-        # and replay.
-        self._host_views: dict[int, torch.Tensor] = {}
-        self._host_view_opened = False
+        # The host pool views Copy-SFA has opened, keyed by the registration,
+        # the device address and the pool size: each layer reaches the pool
+        # through its own runtime's registration, and the kernels bind a stable
+        # tensor per address across graph capture and replay. A new binding
+        # starts with different keys and retires the old entries (on_rebind).
+        self._host_views: dict[tuple[Any, int, int], torch.Tensor] = {}
         # The plan of the forward in progress: built by the group leader,
         # reused by its followers (see plan_for_forward).
         self._plan_context: Any = None
@@ -319,7 +309,7 @@ class AscendHiSparseFusedOps:
 
     def _page_ids_for(self, pages: int) -> torch.Tensor:
         """``[0, pages)``: the page counter the plan compares sequence lengths against."""
-        if self._page_ids is None:
+        if self._page_ids is None or self._page_ids.numel() < pages:
             self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
         return self._page_ids
 
@@ -563,15 +553,22 @@ class AscendHiSparseFusedOps:
         seq_lens = attn_metadata.seq_lens[:num_decodes].to(torch.int32)
         # Core unpins a page only once the request holds a hot region
         # (HiSparseCoordinator._unpin_page), so an offloaded page within the
-        # sequence means the request has one, and the region is allocated whole:
-        # its hot table row is this step's gather and every entry is valid. The
-        # row of a request without a region is never rewritten by the gather
-        # (it writes [0, num_blocks)), so it is masked to the null marker
-        # everywhere: no hot budget.
+        # sequence means the request has one. A request without a region never
+        # has its hot table row rewritten by the gather (it writes
+        # [0, num_blocks)), so the row is masked to the null marker everywhere.
         pages = (seq_lens + block - 1) // block
         valid_page = self._page_ids_for(resident_pages)[None, :resident_pages] < pages[:, None]
-        has_hot = active_valid & ((resident[:, :resident_pages] == self.resident_null_block) & valid_page).any(dim=1)
-        hot.masked_fill_(~has_hot[:, None], self.resident_null_block)
+        offloaded_pages = ((resident[:, :resident_pages] == self.resident_null_block) & valid_page).sum(dim=1)
+        has_hot = active_valid & (offloaded_pages > 0)
+        # LIM takes the hot budget from the request's leading valid hot
+        # columns and requires it to be min(offloaded length, 32,640 rows): at
+        # most 255 pages, and never more than the request has offloaded. The
+        # hot cache is a cache, so the pages beyond the budget are still
+        # reached through the miss list; a budget outside that range makes the
+        # request's attention come out as zeros.
+        hot_limit = offloaded_pages.clamp_max(_LIM_MAX_HOT_PAGES)
+        hot_columns = self._page_ids_for(hot.shape[1])[None, : hot.shape[1]]
+        hot.masked_fill_(~has_hot[:, None] | (hot_columns >= hot_limit[:, None]), self.resident_null_block)
         no_residency = ~active_valid[:, None]
         resident.masked_fill_(no_residency, self.resident_null_block)
         source.masked_fill_(no_residency, self.resident_null_block)
@@ -696,6 +693,22 @@ class AscendHiSparseFusedOps:
             self._native_decode_seen = True
             runtime.reset_hot_state()
 
+    def on_rebind(self) -> None:
+        """Start the kernel history over for a new binding of the leader's cache.
+
+        The buffers were allocated before memory profiling and outlive a cache
+        rebind, but the new HBM allocation starts empty. With the same page
+        ids and a sequence that did not rewind, a carried-over history would
+        pass the plan's readiness checks and report a steady state over that
+        empty cache. The host pool views go with it: an eager forward of the
+        new binding must not be served a view that still belongs to the old
+        pool's registration and geometry.
+        """
+        self._seen_state.fill_(-1)
+        if self._last_hot_pages is not None:
+            self._last_hot_pages.fill_(self.resident_null_block)
+        self._host_views.clear()
+
     # ------------------------------------------------------------------- LIM
     def lim_select(
         self,
@@ -767,24 +780,48 @@ class AscendHiSparseFusedOps:
         query_scale: torch.Tensor | None,
     ) -> torch.Tensor:
         """Run the fused LIM on the decode prefix."""
-        # The delivered LIM is the INT8 C8 variant: int8 query and keys, bf16
-        # weights, fp16 dequant scales.
         if not indexer.enable_sparse_li_c8:
-            raise ValueError("Ascend HiSparse fused LIM requires the INT8 C8 Lightning Indexer")
-        assert query_scale is not None, "C8 LIM requires query_dequant_scale from the indexer"
+            raise ValueError("Ascend HiSparse fused LIM requires the C8 Lightning Indexer")
+        if query_scale is None:
+            raise ValueError("Ascend HiSparse fused LIM requires the indexer's query dequant scale")
+        n_head = indexer.n_head
+        if n_head not in _LIM_QUERY_HEADS:
+            raise ValueError(f"Ascend HiSparse fused LIM requires 32 or 64 index heads, got {n_head}")
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
         requests = slice(None, plan.num_decodes)
-        n_head = indexer.n_head
         index_cache = indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT].view(-1, LIM_CACHE_BLOCK_SIZE, 1, 128)
+        # The kernel takes BF16 weights and, per index-key dtype, one scale
+        # dtype: FP16 scales for the INT8 C8 indexer (A3), FP32 for the FP8
+        # E4M3FN one (A5). The query shares the key dtype.
+        scale_dtype = _LIM_SCALE_DTYPES.get(index_cache.dtype)
+        if scale_dtype is None:
+            raise ValueError(
+                f"Ascend HiSparse fused LIM requires INT8 or FP8 E4M3FN index keys, got {index_cache.dtype}"
+            )
+        if query.dtype != index_cache.dtype:
+            raise ValueError(
+                f"Ascend HiSparse fused LIM requires a {index_cache.dtype} query for {index_cache.dtype} "
+                f"index keys, got {query.dtype}"
+            )
         key_scale = indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
         if key_scale.dim() == 4:
             key_scale = key_scale.squeeze(2)
-        key_scale = key_scale.reshape(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1).contiguous()
-        if key_scale.dtype != torch.float16:
-            raise ValueError(f"Ascend HiSparse native fused LIM requires FP16 index key scales, got {key_scale.dtype}")
-        # The indexer may still hold the query scale in FP32 (deferred cast).
-        query_scale = query_scale.view(-1, n_head)[:tokens].to(torch.float16).contiguous()
+        if tuple(key_scale.shape) != tuple(index_cache.shape[:3]):
+            raise ValueError(
+                f"Ascend HiSparse fused LIM requires index key scales of shape {tuple(index_cache.shape[:3])}, "
+                f"got {tuple(key_scale.shape)}"
+            )
+        if key_scale.dtype != scale_dtype:
+            raise ValueError(
+                f"Ascend HiSparse fused LIM requires {scale_dtype} index key scales for "
+                f"{index_cache.dtype} index keys, got {key_scale.dtype}"
+            )
+        # The scale view is dense inside a page and strided between pages; the
+        # kernel reads that page stride itself, so it is passed as it is and
+        # a contiguous() here would copy the whole pool on every call.
+        # The indexer may still hold the query scale in another dtype (deferred cast).
+        query_scale = query_scale.view(-1, n_head)[:tokens].to(scale_dtype).contiguous()
         index_table = indexer_metadata.block_table[: plan.num_decodes].contiguous()
         lim_args = dict(
             index_weights=weights[:tokens].contiguous(),
@@ -817,23 +854,24 @@ class AscendHiSparseFusedOps:
         # shape dump lets us diff inputs against the upstream call site. The
         # LIM kernel reads stride(0) on the index cache tensors, so their
         # block-padded strides are expected and not reported.
-        if not self._noncontig_logged:
+        # Both inspections walk the argument dictionary, so they only run at
+        # debug level and each marks itself complete after its first pass.
+        if not self._noncontig_logged and logger.isEnabledFor(logging.DEBUG):
             stride_tolerated = {"index_key_cache", "index_key_dequant_scale"}
             hits = [
                 (name, tuple(value.shape), tuple(value.stride()))
                 for name, value in lim_args.items()
                 if isinstance(value, torch.Tensor) and not value.is_contiguous() and name not in stride_tolerated
             ]
-            if hits:
-                for name, shape, stride in hits:
-                    logger.debug(
-                        "[hisparse] LIM non-contiguous arg %s shape=%s stride=%s",
-                        name,
-                        shape,
-                        stride,
-                    )
-                self._noncontig_logged = True
-        if not self._first_call_logged:
+            for name, shape, stride in hits:
+                logger.debug(
+                    "[hisparse] LIM non-contiguous arg %s shape=%s stride=%s",
+                    name,
+                    shape,
+                    stride,
+                )
+            self._noncontig_logged = True
+        if not self._first_call_logged and logger.isEnabledFor(logging.DEBUG):
             shapes = {
                 name: (tuple(value.shape), str(value.dtype).replace("torch.", ""))
                 for name, value in lim_args.items()
@@ -861,50 +899,33 @@ class AscendHiSparseFusedOps:
         """The host pool as the kernel's device-address view.
 
         Each layer reaches the pool through its own runtime's registration,
-        so views are cached per device address and the kernels bind a stable
-        tensor per address across capture and replay. Opening a mapping is
-        where the ranks of one instance race -- they all reach their first
-        open together and touch the same named IPC object -- so this
-        process's first open is staggered behind its rank and an open that
-        raises is retried with backoff. A failure the driver only reports in
-        its own log is not visible from here. An eager forward whose
-        registration moved opens the new address; a captured forward raises
-        instead, because the graph already holds the previous device address
-        and replaying it against a stale mapping would read freed memory.
+        so a view is cached under (registration, address, size) and the kernels
+        bind a stable tensor per address across capture and replay. The key
+        carries the pool size, because a later pool can land on an address an
+        old view still holds with a different geometry; on_rebind retires the
+        entries of a finished binding. An eager forward whose registration
+        moved opens the new address; a captured forward raises instead,
+        because the graph already holds the previous device address and
+        replaying it against a stale mapping would read freed memory.
         """
         host = cache.runtime.host_cache
+        mapping = cache.runtime.cache_ops.host_mapping
         dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
-        address = cache.runtime.cache_ops.host_mapping.address_of(dram)
-        view = self._host_views.get(address)
+        address = mapping.address_of(dram)
+        key = (mapping, address, dram.numel() * dram.element_size())
+        view = self._host_views.get(key)
         if view is not None:
             return view
         if _stream_capturing():
-            opened = ", ".join(hex(entry) for entry in self._host_views) or "none"
+            opened = ", ".join(hex(entry[1]) for entry in self._host_views) or "none"
             raise RuntimeError(
                 f"HiSparse Copy-SFA host pool device address {address:#x} was not opened "
                 "before graph capture; the graph would replay a stale mapping "
                 f"(already opened: {opened})"
             )
-        if not self._host_view_opened:
-            self._host_view_opened = True
-            time.sleep(_HOST_VIEW_STAGGER_SECONDS * _stagger_step())
-        native = self._load_native()
-        for attempt in range(_HOST_VIEW_RETRIES + 1):
-            try:
-                view = native.hisparse_c8_host_view(dram, address, self.device)
-                self._host_views[address] = view
-                return view
-            except (RuntimeError, ImportError) as error:
-                if attempt == _HOST_VIEW_RETRIES:
-                    raise
-                logger.warning(
-                    "[hisparse] opening the host pool for Copy-SFA failed (%s); retry %d of %d",
-                    error,
-                    attempt + 1,
-                    _HOST_VIEW_RETRIES,
-                )
-                time.sleep(_HOST_VIEW_BACKOFF_SECONDS)
-        raise AssertionError("unreachable")
+        view = self._load_native().hisparse_c8_host_view(dram, address, self.device)
+        self._host_views[key] = view
+        return view
 
     def copy_sfa(
         self,
@@ -922,7 +943,8 @@ class AscendHiSparseFusedOps:
         payload = self._ensure_payload(query.dtype)
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
-        assert query_rope is not None, "Copy-SFA requires RoPE queries"
+        if query_rope is None:
+            raise ValueError("Ascend HiSparse Copy-SFA requires the RoPE part of the query")
         hot = cache.runtime.hot
         host = cache.runtime.host_cache
         # Both caches hold packed C8 rows. Resident and hot block ids address the

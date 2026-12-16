@@ -18,10 +18,12 @@ the host pool as a device-address view and LIM's miss plan as the copy lists.
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
 
+from vllm_ascend.attention.indexer import INDEXER_SCALE_CACHE_SLOT
 from vllm_ascend.hisparse import fused_ops
 from vllm_ascend.hisparse.fused_ops import LIM_UNION_ROWS, AscendHiSparseFusedOps
 
@@ -37,10 +39,11 @@ def _make_ops(max_num_reqs=8, max_rows=64):
     )
 
 
-class _HashableNamespace(SimpleNamespace):
-    """A namespace usable as a dict key, like the real runtime objects."""
+class _HashableNamespace:
+    """Attribute bag usable as a dict key, like the real runtime objects."""
 
-    __hash__ = object.__hash__
+    def __init__(self, **attributes):
+        self.__dict__.update(attributes)
 
 
 class _Handle(SimpleNamespace):
@@ -89,6 +92,16 @@ def _make_handles(max_num_reqs=8, resident_pages=8, hot_width=6, page_stride=1):
 def _offload_page(cache, request_row, page):
     """Core unpins one resident page of a request: its entry becomes null."""
     cache.block_table[request_row, page] = RESIDENT_NULL_BLOCK
+
+
+def _offload_pages(cache, request_row, count):
+    """Core unpins the request's oldest ``count`` pages.
+
+    It unpins every clean page at once when the request gets a hot region,
+    so the count is what tells a valid request (16 pages, 2,048 tokens) from
+    a short one that LIM cannot take.
+    """
+    cache.block_table[request_row, :count] = RESIDENT_NULL_BLOCK
 
 
 def _make_metadata(query_lens, seq_lens, block_size=BLOCK, num_padded_tokens=0):
@@ -169,36 +182,67 @@ def test_sequence_rewind_fills_from_scratch():
 
 def test_first_offload_exposes_hot_region_then_settles():
     ops = _make_ops()
-    cache, leader = _make_handles()
+    # 40 resident pages, so the request can offload the 16 pages LIM needs.
+    cache, leader = _make_handles(resident_pages=40)
     cache.runtime.request_state_indices[0] = 0
-    ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
-    # Core unpins page 0: the request now holds a hot region, gathered whole.
-    _offload_page(cache, 0, 0)
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [258]))
+    seq = 20 * BLOCK
+    ops.plan_for_batch(cache, leader, _make_metadata([1], [seq]))
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 1])).is_first_fill[0] == 0
+    # Core unpins 16 pages: the request now holds a hot region, gathered whole.
+    _offload_pages(cache, 0, 16)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 2]))
     assert plan.is_first_fill[0] == 1
     hot_width = cache.runtime.hot_block_table.shape[1]
     assert torch.equal(plan.hot_table[0, :hot_width], cache.runtime.hot_block_table[0])
     assert plan.hot_table.shape[1] == plan.resident_table.shape[1] == plan.source_table.shape[1]
     assert torch.all(plan.hot_table[0, hot_width:] == RESIDENT_NULL_BLOCK)
-    assert plan.resident_table[0, 0] == RESIDENT_NULL_BLOCK
+    assert plan.resident_table[0, :16].tolist() == [RESIDENT_NULL_BLOCK] * 16
     # The next steps see the same region: incremental again.
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [259])).is_first_fill[0] == 0
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 3])).is_first_fill[0] == 0
+
+
+def test_hot_budget_follows_the_offloaded_length():
+    # LIM rejects a hot budget above the offloaded length and above 32,640
+    # rows. The plan shows the kernel only min(offloaded, 255) hot pages.
+    ops = _make_ops()
+    cache, leader = _make_handles(resident_pages=300, hot_width=300)
+    cache.runtime.request_state_indices[0] = 0
+    seq = 300 * BLOCK
+    hot_width = cache.runtime.hot_block_table.shape[1]
+
+    _offload_pages(cache, 0, 20)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq]))
+    exposed = plan.hot_table[0, :hot_width]
+    assert exposed[:20].tolist() == cache.runtime.hot_block_table[0, :20].tolist()
+    assert torch.all(exposed[20:] == RESIDENT_NULL_BLOCK)
+
+    # 255 offloaded pages is the largest budget LIM takes.
+    _offload_pages(cache, 0, 255)
+    exposed = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq])).hot_table[0, :hot_width]
+    assert torch.all(exposed[:255] != RESIDENT_NULL_BLOCK)
+    assert torch.all(exposed[255:] == RESIDENT_NULL_BLOCK)
+
+    # 256 offloaded pages: the budget stays at 255 pages.
+    _offload_pages(cache, 0, 256)
+    exposed = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq])).hot_table[0, :hot_width]
+    assert torch.all(exposed[:255] != RESIDENT_NULL_BLOCK)
+    assert torch.all(exposed[255:] == RESIDENT_NULL_BLOCK)
 
 
 def test_hot_region_reallocation_fills_again():
     ops = _make_ops()
-    cache, leader = _make_handles()
+    cache, leader = _make_handles(resident_pages=40)
     cache.runtime.request_state_indices[0] = 0
-    _offload_page(cache, 0, 0)
-    ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
+    _offload_pages(cache, 0, 16)
+    seq = 20 * BLOCK
+    ops.plan_for_batch(cache, leader, _make_metadata([1], [seq]))
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 1])).is_first_fill[0] == 0
     # Core hands the request a different hot region (or frees and re-admits
     # it): the kernel's page set is stale. The first two pages keep their sum
     # (100 + 101 == 106 + 95), so only a column-by-column comparison sees the
     # new region.
     cache.runtime.hot_block_table[0, :2] = torch.tensor([106, 95], dtype=torch.int32)
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [258]))
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 2]))
     assert plan.is_first_fill[0] == 1
     assert plan.hot_table[0, :2].tolist() == [106, 95]
 
@@ -296,7 +340,7 @@ def test_native_decode_drops_both_hot_bookkeepings(monkeypatch):
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
-    resets = []
+    resets: list[None] = []
     cache.runtime.reset_hot_state = lambda: resets.append(None)
     context = object()
     monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
@@ -322,7 +366,7 @@ def test_native_decode_skips_warmup_and_capture_forwards(monkeypatch):
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
-    resets = []
+    resets: list[None] = []
     cache.runtime.reset_hot_state = lambda: resets.append(None)
     context = object()
     monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
@@ -338,6 +382,25 @@ def test_native_decode_skips_warmup_and_capture_forwards(monkeypatch):
     ops.on_native_decode(cache.runtime)
     assert resets == [None]
     assert ops.plan_for_forward(cache, leader, _make_metadata([1], [259])).is_first_fill.tolist() == [1]
+
+
+def test_rebind_restarts_the_history_with_identical_page_ids():
+    # The preallocated state outlives a cache rebind. The new HBM allocation
+    # starts empty, so a history carried over from the old one would pass the
+    # readiness checks and report a steady state over that empty cache.
+    ops = _make_ops()
+    cache, leader = _make_handles(resident_pages=40)
+    cache.runtime.request_state_indices[0] = 0
+    seq = 20 * BLOCK
+    _offload_pages(cache, 0, 16)
+    ops.plan_for_batch(cache, leader, _make_metadata([1], [seq]))
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 1])).is_first_fill[0] == 0
+    ops.on_rebind()
+    # Same hot page ids, sequence that did not rewind: still a first fill.
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 2]))
+    assert plan.is_first_fill[0] == 1
+    assert torch.equal(plan.hot_table[0, :6], cache.runtime.hot_block_table[0])
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [seq + 3])).is_first_fill[0] == 0
 
 
 def test_capture_forwards_derive_rows_from_the_live_state_buffer(monkeypatch):
@@ -384,62 +447,79 @@ class _KernelStub:
     """Stands in for ``torch.ops._C_ascend`` and records what the glue passes."""
 
     def __init__(self):
-        self.lim = None
-        self.copy_sfa = None
-        self.host_views = []
+        # The keyword call of the operator that ran, empty until one did.
+        self.lim: dict[str, Any] = {}
+        self.copy_sfa: dict[str, Any] = {}
+        self.host_views: list[tuple[torch.Tensor, int, torch.device]] = []
         self.host_tensor = torch.empty(0, dtype=torch.int8)
-        # How many host-view opens raise before one succeeds.
-        self.host_view_failures = 0
 
     def hisparse_fused_quant_lightning_indexer_manage(self, **kwargs):
         self.lim = kwargs
 
     def hisparse_c8_host_view(self, host, address, device):
         self.host_views.append((host, address, device))
-        if self.host_view_failures > 0:
-            self.host_view_failures -= 1
-            raise RuntimeError("simulated failure opening the host mapping")
         return self.host_tensor
 
     def hisparse_fused_scatter_copy_quant_sparse_flash_attention(self, **kwargs):
         self.copy_sfa = kwargs
 
 
-def _make_c8_indexer(heads, scale_dtype=torch.float16):
-    """An INT8 C8 Lightning Indexer over two 128-token index blocks."""
+def _make_c8_indexer(heads=32, key_dtype=torch.int8, scale_dtype=None, scale_page_padding=0, scale_pages=None):
+    """A C8 Lightning Indexer over two 128-token blocks.
+
+    ``key_dtype`` picks the pair the kernel takes: INT8 keys with FP16 scales
+    (A3), or FP8 E4M3FN keys with FP32 scales (A5). ``scale_dtype`` overrides
+    the scale half of that pair. The scale cache is the 4-D view
+    ``_quantized_indexer_views`` hands out, ``[blocks, 128, 1, 1]``, optionally
+    with ``scale_page_padding`` unused elements between two pages.
+    ``scale_pages`` gives the scale cache a different number of pages than
+    the keys.
+    """
+    if scale_dtype is None:
+        scale_dtype = torch.float16 if key_dtype == torch.int8 else torch.float32
+    pages = 2
+    if scale_page_padding:
+        scale = torch.zeros(pages, BLOCK + scale_page_padding, 1, 1, dtype=scale_dtype)[:, :BLOCK]
+    else:
+        scale = torch.zeros(scale_pages or pages, BLOCK, 1, 1, dtype=scale_dtype)
     return SimpleNamespace(
         n_head=heads,
         enable_sparse_li_c8=True,
         k_cache=SimpleNamespace(
             kv_cache=[
-                torch.zeros(2 * BLOCK, 1, 128, dtype=torch.int8),
-                torch.zeros(2 * BLOCK, 1, dtype=scale_dtype),
+                torch.zeros(pages * BLOCK, 1, 128, dtype=key_dtype),
+                scale,
             ]
         ),
     )
+
+
+def _call_lim(ops, cache, leader, **indexer_args):
+    """Run LIM once for one request that owns two query rows."""
+    heads = indexer_args.pop("heads", 32)
+    key_dtype = indexer_args.get("key_dtype", torch.int8)
+    query_dtype = indexer_args.pop("query_dtype", key_dtype)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
+    indexer = _make_c8_indexer(heads=heads, **indexer_args)
+    ops._lim_decode(
+        plan,
+        cache,
+        torch.zeros(2, heads, 128, dtype=query_dtype),
+        torch.zeros(2, heads, dtype=torch.bfloat16),
+        indexer,
+        # Wider than every KV-side table: the pool must follow this width.
+        SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32)),
+        # The indexer may hand over the query scale in another dtype.
+        torch.zeros(2, heads),
+    )
+    return plan, indexer
 
 
 def _use_c8_caches(cache):
     """C8 hot/host caches and a host mapping that reports real addresses."""
     cache.runtime.hot.attention_cache = torch.zeros(4, BLOCK, 656, dtype=torch.int8)
     cache.runtime.host_cache = torch.zeros(2 * BLOCK, 656, dtype=torch.int8)
-    cache.runtime.cache_ops = SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda view: view.data_ptr()))
-
-
-def _call_lim(ops, cache, leader, scale_dtype=torch.float16):
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
-    ops._lim_decode(
-        plan,
-        cache,
-        torch.zeros(2, 4, 128, dtype=torch.int8),
-        torch.zeros(2, 4, dtype=torch.bfloat16),
-        _make_c8_indexer(4, scale_dtype),
-        # Wider than every KV-side table: the pool must follow this width.
-        SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32)),
-        # The indexer may hand over an FP32 query scale.
-        torch.zeros(2, 4, dtype=torch.float32),
-    )
-    return plan
+    cache.runtime.cache_ops = SimpleNamespace(host_mapping=_HashableNamespace(address_of=lambda view: view.data_ptr()))
 
 
 def test_long_decode_request_falls_back():
@@ -510,6 +590,10 @@ def test_lim_call_passes_the_kernel_contract():
     call = stub.lim
     assert call["resident_hot_block_null_value"] == RESIDENT_NULL_BLOCK
     assert call["kv_block_size"] == BLOCK
+    # 32 index heads, INT8 keys: FP16 scales on both sides.
+    assert call["query"].shape == (2, 32, 128)
+    assert call["query"].dtype == torch.int8
+    assert call["index_weights"].shape == (2, 32)
     assert call["query_dequant_scale"].dtype == torch.float16
     assert call["index_key_dequant_scale"].dtype == torch.float16
     assert call["index_key_dequant_scale"].shape == (2, BLOCK, 1)
@@ -524,17 +608,71 @@ def test_lim_call_passes_the_kernel_contract():
     assert int(ops.cache_slots[0, 0]) == -(2**31)
 
 
-def test_lim_rejects_non_fp16_key_scales():
+def test_lim_scale_dtype_follows_the_index_key_dtype():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    stub = ops._native = _KernelStub()
+    # The FP8 E4M3FN indexer (A5) stores FP32 scales; the query scale is cast
+    # to match instead of being forced to FP16.
+    _call_lim(ops, cache, leader, key_dtype=torch.float8_e4m3fn)
+    call = stub.lim
+    assert call["query"].dtype == torch.float8_e4m3fn
+    assert call["index_key_dequant_scale"].dtype == torch.float32
+    assert call["query_dequant_scale"].dtype == torch.float32
+    # A dtype that does not go with the keys is rejected before the launch.
+    with pytest.raises(ValueError, match="float16 index key scales for torch.int8 index keys"):
+        _call_lim(ops, cache, leader, scale_dtype=torch.float32)
+    with pytest.raises(ValueError, match="torch.float8_e4m3fn query for torch.float8_e4m3fn"):
+        _call_lim(ops, cache, leader, key_dtype=torch.float8_e4m3fn, query_dtype=torch.int8)
+
+
+def test_lim_passes_the_index_key_scale_view_without_copying():
+    # The scale cache is dense inside a page and padded between pages. The
+    # kernel reads that page stride itself, so the view goes in as it is; a
+    # contiguous() here would copy the whole pool on every call.
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    stub = ops._native = _KernelStub()
+    _, indexer = _call_lim(ops, cache, leader, scale_page_padding=64)
+    scale = indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT].squeeze(2)
+    passed = stub.lim["index_key_dequant_scale"]
+    assert not scale.is_contiguous()
+    assert passed.data_ptr() == scale.data_ptr()
+    assert passed.stride() == scale.stride()
+
+
+def test_lim_rejects_inputs_the_kernel_cannot_take():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     ops._native = _KernelStub()
-    with pytest.raises(ValueError, match="FP16 index key scales"):
-        _call_lim(ops, cache, leader, scale_dtype=torch.float32)
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
+    # Wider than every KV-side table: the pool must follow this width.
+    metadata = SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32))
+    query = torch.zeros(1, 32, 128, dtype=torch.int8)
+    weights = torch.zeros(1, 32, dtype=torch.bfloat16)
+    # assert statements disappear under python -O; the wrapper raises instead.
+    with pytest.raises(ValueError, match="query dequant scale"):
+        ops._lim_decode(plan, cache, query, weights, _make_c8_indexer(), metadata, None)
+    with pytest.raises(ValueError, match="32 or 64 index heads"):
+        ops._lim_decode(
+            plan,
+            cache,
+            torch.zeros(1, 4, 128, dtype=torch.int8),
+            torch.zeros(1, 4, dtype=torch.bfloat16),
+            _make_c8_indexer(heads=4),
+            metadata,
+            torch.zeros(1, 4),
+        )
+    # The scale cache goes in as a view, so only this check keeps it aligned
+    # with the key cache.
+    with pytest.raises(ValueError, match="index key scales of shape"):
+        ops._lim_decode(plan, cache, query, weights, _make_c8_indexer(scale_pages=1), metadata, torch.zeros(1, 32))
 
 
-def _ready_for_copy_sfa(monkeypatch, rank=0):
-    monkeypatch.setattr(fused_ops, "_stagger_step", lambda: rank)
+def _ready_for_copy_sfa():
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
@@ -547,8 +685,8 @@ def _ready_for_copy_sfa(monkeypatch, rank=0):
     return ops, cache, stub, plan, query, query_rope
 
 
-def test_copy_sfa_call_passes_the_kernel_contract(monkeypatch):
-    ops, cache, stub, plan, query, query_rope = _ready_for_copy_sfa(monkeypatch)
+def test_copy_sfa_call_passes_the_kernel_contract():
+    ops, cache, stub, plan, query, query_rope = _ready_for_copy_sfa()
     # LIM reports three misses for the request.
     ops.miss_counts[0] = 3
     out = ops.copy_sfa(plan, cache, query, query_rope, 0.125)
@@ -578,69 +716,73 @@ def test_copy_sfa_call_passes_the_kernel_contract(monkeypatch):
     assert call["resident_block_null_value"] == RESIDENT_NULL_BLOCK
 
 
-def test_stagger_follows_the_data_parallel_replicas(monkeypatch):
-    # A decode instance is 16 DP replicas of TP size 1: the TP rank is 0 on
-    # every process, so only the DP rank tells the processes apart.
-    tp = SimpleNamespace(world_size=1, rank_in_group=0)
-    monkeypatch.setattr(fused_ops, "get_tp_group", lambda: tp)
-    monkeypatch.setattr(fused_ops, "get_dp_group", lambda: SimpleNamespace(rank_in_group=7))
-    assert fused_ops._stagger_step() == 7
-    # The TP peers of a replica get a step of their own.
-    monkeypatch.setattr(
-        fused_ops,
-        "get_tp_group",
-        lambda: SimpleNamespace(world_size=2, rank_in_group=1),
-    )
-    monkeypatch.setattr(fused_ops, "get_dp_group", lambda: SimpleNamespace(rank_in_group=3))
-    assert fused_ops._stagger_step() == 7
+def test_copy_sfa_requires_the_query_rope():
+    ops, cache, stub, plan, query, query_rope = _ready_for_copy_sfa()
+    # assert statements disappear under python -O; the wrapper raises instead.
+    with pytest.raises(ValueError, match="RoPE part of the query"):
+        ops.copy_sfa(plan, cache, query, None, 0.125)
+    assert stub.copy_sfa == {}
 
 
-def test_first_host_view_open_is_staggered_and_retried(monkeypatch):
-    sleeps = []
-    monkeypatch.setattr(fused_ops.time, "sleep", lambda seconds: sleeps.append(seconds))
-    ops, cache, stub, plan, query, query_rope = _ready_for_copy_sfa(monkeypatch, rank=3)
-    stub.host_view_failures = 2
+def test_host_view_is_cached_per_registration_address_and_size(monkeypatch):
+    ops, cache, stub, plan, query, query_rope = _ready_for_copy_sfa()
+    mapping = cache.runtime.cache_ops.host_mapping
     ops.copy_sfa(plan, cache, query, query_rope, 0.125)
-    # Rank 3 waits three stagger steps before the first open; two failed opens
-    # back off by a second each; the third succeeds.
-    assert sleeps == pytest.approx([0.15, 1.0, 1.0])
-    assert len(stub.host_views) == 3
+    address = cache.runtime.host_cache.data_ptr()
+    assert [entry[1] for entry in stub.host_views] == [address]
+    # The same pool serves every later call without another open, so the
+    # kernels bind one tensor per address across capture and replay.
     ops.copy_sfa(plan, cache, query, query_rope, 0.125)
-    # The mapping is open: later calls serve the cached tensor and neither
-    # stagger nor re-open, so the kernels always bind the same view.
-    assert len(stub.host_views) == 3
-    assert sleeps == pytest.approx([0.15, 1.0, 1.0])
-    # prepare_host_view is the pre-capture open: idempotent once the view
-    # exists, so the cache-binding path can call it on every bind.
     ops.prepare_host_view(cache)
-    assert len(stub.host_views) == 3
+    assert len(stub.host_views) == 1
 
-    # An eager forward whose mapping address moved re-opens the view: the
+    # A registration that moved to another address opens a new view: the
     # kernels must never read through a stale device address.
-    cache.runtime.cache_ops.host_mapping = SimpleNamespace(address_of=lambda view: view.data_ptr() + 1)
+    cache.runtime.cache_ops.host_mapping = _HashableNamespace(address_of=lambda view: view.data_ptr() + 1)
     ops.copy_sfa(plan, cache, query, query_rope, 0.125)
-    assert len(stub.host_views) == 4
-    assert sleeps == pytest.approx([0.15, 1.0, 1.0])
+    assert [entry[1] for entry in stub.host_views] == [address, address + 1]
 
-    # A captured forward raises instead: the graph already holds the previous
-    # address, and replaying it against a moved mapping would read freed
-    # memory.
+    # A pool of another size on a reused address is a different view: the old
+    # one carries the old geometry.
+    backing = torch.zeros(4 * BLOCK, 656, dtype=torch.int8)
+    cache.runtime.cache_ops.host_mapping = mapping
+    cache.runtime.host_cache = backing[: 2 * BLOCK]
+    ops.copy_sfa(plan, cache, query, query_rope, 0.125)
+    cache.runtime.host_cache = backing
+    ops.copy_sfa(plan, cache, query, query_rope, 0.125)
+    assert [entry[1] for entry in stub.host_views][-2:] == [backing.data_ptr(), backing.data_ptr()]
+
+    # A captured forward raises instead of opening: the graph already holds
+    # the previous address, and replaying it against a moved mapping would
+    # read freed memory.
     monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: True)
-    cache.runtime.cache_ops.host_mapping = SimpleNamespace(address_of=lambda view: view.data_ptr() + 2)
+    cache.runtime.cache_ops.host_mapping = _HashableNamespace(address_of=lambda view: view.data_ptr() + 2)
     with pytest.raises(RuntimeError, match="was not opened before graph capture"):
         ops.copy_sfa(plan, cache, query, query_rope, 0.125)
-
-    # An open that keeps failing is an error, never a silent fallback. Back to
-    # eager: a first open under capture must not reach the retry loop at all.
     monkeypatch.setattr(fused_ops, "_stream_capturing", lambda: False)
-    sleeps.clear()
-    ops, cache, stub, plan, query, query_rope = _ready_for_copy_sfa(monkeypatch)
-    stub.host_view_failures = fused_ops._HOST_VIEW_RETRIES + 1
+
+    # An open that raises is an error, never a silent fallback.
+    cache.runtime.cache_ops.host_mapping = _HashableNamespace(address_of=lambda view: view.data_ptr() + 3)
+    opened = len(stub.host_views)
+    record = stub.hisparse_c8_host_view
+    monkeypatch.setattr(stub, "hisparse_c8_host_view", _failing_open)
     with pytest.raises(RuntimeError, match="simulated failure"):
         ops.copy_sfa(plan, cache, query, query_rope, 0.125)
-    assert len(stub.host_views) == fused_ops._HOST_VIEW_RETRIES + 1
-    # A new object staggers first (rank 0: no wait), then backs off before each retry.
-    assert sleeps == [0.0] + [fused_ops._HOST_VIEW_BACKOFF_SECONDS] * fused_ops._HOST_VIEW_RETRIES
+    assert len(stub.host_views) == opened
+
+    # A new binding retires the old views together with the history.
+    monkeypatch.setattr(stub, "hisparse_c8_host_view", record)
+    cache.runtime.cache_ops.host_mapping = mapping
+    cache.runtime.host_cache = backing[: 2 * BLOCK]
+    ops.on_rebind()
+    assert ops._host_views == {}
+    assert int(ops._seen_state[0]) == -1
+    ops.copy_sfa(plan, cache, query, query_rope, 0.125)
+    assert len(stub.host_views) == opened + 1
+
+
+def _failing_open(host, address, device):
+    raise RuntimeError("simulated failure opening the host mapping")
 
 
 def test_kernel_package_is_imported_once(monkeypatch):
