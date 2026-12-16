@@ -991,7 +991,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
 - A2 Prefill uses TP4 × PP2 × DP1 (EP4), and A3 Prefill uses TP2 × PP4 × DP1 (EP2). Both run in eager mode with `enable_prefill_mc2=true` and fused MC2 disabled. Check MC2 token limits before increasing the batch budget.
 - A2 and A3 Decode use TP2 × DP4 (EP8), `FULL_DECODE_ONLY`, NPU graph extension, static kernels, and recompute scheduling; super kernels are disabled.
-- Both roles use three MTP draft tokens, with `enforce_eager=true` on P and `false` on D. Batch tokens are 8192; P/D HCCL buffers are 8192/512.
+- Both roles use three MTP draft tokens, with `enforce_eager=true` on P and `false` on D. The batch budget is 8192 tokens. For basic PD, Prefill uses `HCCL_BUFFSIZE=8192` on A2 and A3. Decode uses `HCCL_BUFFSIZE=512` on A2 and `HCCL_BUFFSIZE=1024` on A3. The A3 long-context and pooling examples use `HCCL_BUFFSIZE=512` for Decode.
 - Engram CPU offload requires supported n-gram layers and sufficient host memory. P uses `dp_shared_memory=false`; D uses `true`. Shared-memory DP replicas must share a host and shared-memory namespace.
 - Both roles set prefix caching, Mamba cache mode `align`, and Mamba state dtype `bfloat16`. Keep Mooncake TP/PP/DP declarations consistent with the model commands; clear `VLLM_PP_LAYER_PARTITION` to use the default partition.
 - Prefill sets `enable_fused_mc2=0` while enabling shared expert overlap.
@@ -1976,6 +1976,8 @@ export MEMCACHE_TEMPLATE_DIR="<IMAGE_MEMCACHE_CONFIG_DIR>"
 ls "${MEMCACHE_TEMPLATE_DIR}"
 ```
 
+Set `MEMCACHE_EVICT_HIGH` and `MEMCACHE_EVICT_LOW` to integer percentages of the MemCache DRAM pool capacity, with `1 <= MEMCACHE_EVICT_LOW < MEMCACHE_EVICT_HIGH <= 99`. For example, with a high watermark of 70 and a low watermark of 60, eviction to SSD starts when DRAM usage exceeds 70% and stops when it falls to 60%. Choose both values based on the available DRAM and SSD capacity.
+
 Use the templates shipped inside the selected image: `/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/config/` is an example, and the actual path varies with the Python version and installation location. Set `MEMCACHE_TEMPLATE_DIR` to that directory and copy its files into your personal mounted `MEMCACHE_CONFIG_DIR`. Edit only the keys listed below in those copies, preserving the other template entries; `cp -n` leaves existing personal files unchanged. In the INI examples, replace `<MEMCACHE_...>` with the actual value selected in the matching hardware tab; configuration files do not expand shell variables.
 
 **Choose a new or existing pool before editing configuration:**
@@ -2417,16 +2419,16 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
 
     **Prepare a new pool:**
 
-    For a new pool, use the following values from the supplied 102-server configuration. Its MetaService and ConfigStore use `172.27.24.102`, and its dedicated 500 GiB SSD-backed device is `/dev/loop0`. Replace the address and device for the target deployment, keeping the device consistent with Section 4.3. For an existing pool, skip this preparation block and continue at **Set the service environment** with the existing configuration files.
+    For a new pool, replace `<LOCAL_SERVICE_IP>` with the host address for MetaService, ConfigStore, and metrics. Replace `<SSD_DEVICE_PATH>` with the dedicated SSD device path mapped into the container in Section 4.3. For an existing pool, skip this preparation block and continue at **Set the service environment** with the existing configuration files.
 
     ```bash
-    local_ip="172.27.24.102"
+    local_ip="<LOCAL_SERVICE_IP>"
     export MEMCACHE_META_URL="tcp://${local_ip}:25250"
     export MEMCACHE_CONFIG_STORE_URL="tcp://${local_ip}:25251"
     export MEMCACHE_METRICS_URL="http://${local_ip}:25252"
     export MEMCACHE_EVICT_HIGH=70
     export MEMCACHE_EVICT_LOW=60
-    export MEMCACHE_SSD_PATHS="/dev/loop0"
+    export MEMCACHE_SSD_PATHS="<SSD_DEVICE_PATH>"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-p.conf"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-d.conf"
