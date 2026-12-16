@@ -56,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.models.deepseek_v41.encoder_only_prefill import is_dsv41_encoder_only_p_enabled
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -382,7 +383,16 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
     ) -> MooncakeBaseConnector:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
-        return cls._get_connector_cls(transfer)(vllm_config, role, kv_cache_config)
+        connector_cls = cls._get_connector_cls(transfer)
+        if is_dsv41_encoder_only_p_enabled(vllm_config):
+            if connector_cls is not MooncakePullConnector or _uses_memfabric(transfer):
+                raise ValueError("DeepSeek V4.1 encoder-only handoff requires Direct Mooncake Pull.")
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.dsv41_encoder_only_prefill import (
+                DeepseekV41EncoderOnlyPrefillPullConnector,
+            )
+
+            connector_cls = DeepseekV41EncoderOnlyPrefillPullConnector
+        return connector_cls(vllm_config, role, kv_cache_config)
 
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:

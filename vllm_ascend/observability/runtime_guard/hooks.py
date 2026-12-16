@@ -60,9 +60,8 @@ def runtime_guard_step(execute_model_fn):
 
     - before the step body: ``begin_wave`` (config bus, wave arm, reap;
       no-op on non-last PP)
-    - ``finally``: ``end_of_wave(has_scheduled_tokens=False)`` on no-sample paths
-      (early return / exception / dummy wave) so last-PP lockstep collectives
-      can never be skipped.
+    - ``finally``: drain early returns, exceptions and dummy waves that did
+      not already produce a sampling or prefill output.
 
     Must be listed BELOW ``@torch.inference_mode()``.
     Production runners always ``bind``; UT shells built with ``__new__`` may
@@ -80,11 +79,18 @@ def runtime_guard_step(execute_model_fn):
         dummy_run = kwargs.get("dummy_run", args[1] if len(args) > 1 else False)
         has_scheduled_tokens = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) > 0
         guard.begin_wave(scheduler_output=scheduler_output, has_scheduled_tokens=has_scheduled_tokens)
+        prefill_output_completed = False
         try:
-            return execute_model_fn(self, scheduler_output, *args, **kwargs)
+            output = execute_model_fn(self, scheduler_output, *args, **kwargs)
+            # A direct prefill result has already closed the wave in its
+            # completion hook. A no-forward result is a plain ModelRunnerOutput.
+            prefill_output_completed = getattr(self, "_return_prefill_output_from_execute_model", False) and isinstance(
+                output, AsyncModelRunnerOutput
+            )
+            return output
         finally:
             # Collectives must stay lockstep — do not soft-fail this gate.
-            if dummy_run or self.execute_model_state is None:
+            if not prefill_output_completed and (dummy_run or self.execute_model_state is None):
                 guard.end_of_wave(has_scheduled_tokens=False)
 
     return wrapper

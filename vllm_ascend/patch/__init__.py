@@ -165,6 +165,12 @@
 #       engine-core-level customization, or when the feature modules no longer
 #       need an entry-point hook.
 #
+# ** File: platform/patch_dsv41_cache_only.py **
+# Wrap EngineCore.step_with_batch_queue to consume execute_model results directly
+# on dedicated DeepSeek V4.1 cache-only producers.
+# Remove this patch when EngineCore supports direct execute_model results in the
+# generation batch queue.
+#
 # ** 5b. File: platform/patch_metrics_level.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCore.set_metrics_level`

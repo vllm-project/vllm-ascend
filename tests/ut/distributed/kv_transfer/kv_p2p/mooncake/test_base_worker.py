@@ -19,6 +19,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.dsv41_encoder_only_prefill import (
+    DeepseekV41EncoderOnlyPrefillPullWorker,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
@@ -172,6 +175,42 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
     assert metadata.group_indices == ([0, 0] if shared_group else [0, 1])
     assert metadata.block_lens == [[128 * 8 * 2] * 2, [128 * 128 * 2]]
     assert metadata.kv_caches_base_addr == [[cache.data_ptr() for cache in views] for views in caches.values()]
+
+
+@pytest.mark.parametrize("encoder_only", [False, True])
+def test_handshake_publishes_selected_groups_for_encoder_only(monkeypatch, encoder_only) -> None:
+    from tests.ut.kvpp_utils import make_kvpp_config
+
+    caches = {name: torch.zeros((2, 16, 1, 8), dtype=torch.float16) for name in ("main", "indexer", "swa")}
+    worker_cls = DeepseekV41EncoderOnlyPrefillPullWorker if encoder_only else MooncakeBaseConnectorWorker
+    worker = worker_cls.__new__(worker_cls)
+    worker.vllm_config = make_kvpp_config(tp=1, pcp=1)
+    worker.kv_transfer_config = SimpleNamespace(is_kv_consumer=False)
+    worker.vllm_config.parallel_config.cp_kv_cache_interleave_size = 16
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank = worker.tp_rank = 0
+    worker.pcp_size = worker.tp_size = worker.dcp_size = 1
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=cache.nbytes, layers=[name], layer_stride=cache.nbytes, block_stride=cache.nbytes // 2
+            )
+            for name, cache in caches.items()
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["main", "indexer"], make_full_spec()),
+            KVCacheGroupSpec(["swa"], make_sliding_spec(), enable_kv_transfer=False),
+        ],
+    )
+    worker.engine_id, worker.te_rpc_port = "producer", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+
+    worker.register_kv_caches(caches)
+
+    assert worker.xfer_handshake_metadata.layer_names == (["main", "indexer"] if encoder_only else list(caches))
+    assert worker.xfer_handshake_metadata.group_indices == ([0, 0] if encoder_only else [0, 0, 1])
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
