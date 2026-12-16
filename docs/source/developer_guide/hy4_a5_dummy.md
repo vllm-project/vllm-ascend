@@ -34,7 +34,8 @@ compressed-tensors 的 `weight_scale` 名称接入主线 native block FP8 路径
 | 纯文本 dummy、eager、BF16/FP16 KV | 组合验证使用 BF16 KV |
 | TP8×DP1+EP8 | 组合验证目标，显存及通信仍待实测 |
 | PP、PCP、DCP | 当前要求均为 1 |
-| ACLGraph、动态 EPLB | 当前入口拒绝，待后续扩展 |
+| ACLGraph | TP8 DP1 HiSparse 支持选择主模型 FULL_DECODE_ONLY，DFly 保持 eager，设备验证待完成 |
+| 动态 EPLB | 当前入口拒绝 |
 | MTP / DFly | 镜像 DFly 已迁移到 MRV2；TP8、BF16 KV、eager；CPU 检查，上卡待验证 |
 | flashcomm1 | 首轮关闭；未验证 |
 | HiSparse | 已接入物理 decode 与 paged prefill 的 learned sink；组合 DFly 的 KV sharing，上卡待验证 |
@@ -81,7 +82,7 @@ vllm serve /models/Hy4-FP8 \
   --quantization compressed-tensors \
   --load-format dummy \
   --dtype bfloat16 \
-  --enforce-eager \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}' \
   --tensor-parallel-size 8 \
   --data-parallel-size 1 \
   --enable-expert-parallel \
@@ -96,7 +97,7 @@ vllm serve /models/Hy4-FP8 \
   --no-enable-prefix-caching \
   --seed 1024 \
   --offload-backend prefetch \
-  --offload-group-size 5 --offload-num-in-group 1 --offload-prefetch-step 1 \
+  --offload-group-size 4 --offload-num-in-group 1 --offload-prefetch-step 1 \
   --offload-params mlp.experts \
   --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true,"device_buffer_size":16384}}' \
   --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":1,"transfer_backend":"native"}}' \
@@ -118,6 +119,10 @@ curl --fail http://127.0.0.1:8000/v1/completions \
 确认组合启动时日志显示 `hy4_dfly`，请求完成且生成 8 个 token。
 再用超过 512 个 token 的输入检查分块 prefill 到 decode 的切换，输入与输出之和需在 4096 以内。
 记录投机步数、草稿 token 数和接受数。随机权重的接受率不能用来判断模型效果。
+
+主模型仅捕获固定形状的 decode，示例设置一个请求，三个投机 token 加一个 anchor。
+prefill 和 DFly 均走 eager。保留 `weight_nz_mode=0` 避免预取时在图内进行 ND 到 NZ 的转换。
+如需对照全 eager 路径，将 `--compilation-config` 一行换为 `--enforce-eager`。
 
 ## 无卡检查
 
@@ -145,8 +150,8 @@ HiSparse 回归覆盖分块 sink、空行清零和已有混合 prefill/decode �
 
 ## 专家权重预取
 
-示例中的 `--offload-group-size 5` 每组卸载一层 `mlp.experts`。按 78 层计算，
-15 层原始 FP8 专家权重约占全机 135 GiB 主机内存。还需预留 scale、锁页、初始化峰值、
+示例中的 `--offload-group-size 4` 每组卸载一层 `mlp.experts`。按 78 层计算，
+19 层原始 FP8 专家权重约占全机 171 GiB 主机内存。还需预留 scale、锁页、初始化峰值、
 HiSparse host pool 和各 worker 开销。每个 rank 的单层预取缓冲约为 1.125 GiB。
 预取会在每次前向时搬运专家权重，须与 HiSparse 的历史 KV 调入分开测量。
 
@@ -172,8 +177,8 @@ DFly 量化配置单独暴露 128×128 权重块尺寸。复制的 Q-A 与 KV-A 
 三个 speculative tokens 加一个 anchor：`2048 + 4` 对齐到 128 后为 2176。
 HiSparse buffer 需要至少 `4 * 2176 = 8704`；示例使用 16384，保证 target/reader 几何一致。
 组合路径要求显式 `device_buffer_size`，不能沿用旧脚本的 8192。
-不启用 adaptive verification、LoRA 或图捕获；BF16 主 KV/indexer 是当前目标。
-INT8 主 KV/indexer、图模式和跨卡实际通信仍待验证。
+不启用 adaptive verification、LoRA 或草稿图捕获；BF16 主 KV/indexer 是当前目标。
+INT8 主 KV/indexer、ACLGraph 回放和跨卡实际通信仍待验证。
 
 ## 单条 63k 输入 + 3072 输出的容量预算
 
@@ -184,13 +189,14 @@ HiSparse 的 16384 行 Hot payload 约 1.371 GiB/rank，另有 Resident、resolv
 这些均是静态计数，不能替代实际 allocator 峰值。
 
 当前 native host pool 是各 rank 私有，TP8 的完整历史 MLA 约需 44.2 GiB 主机内存。
-每 rank 分配 6 GiB 共预留 48 GiB，加上示例的专家权重约为 183 GiB，尚未包含其他开销。
+每 rank 分配 6 GiB 共预留 48 GiB，加上示例的专家权重约为 219 GiB，尚未包含其他开销。
 4k 示例的 1 GiB host pool 不适用于这个长度。请重新核算 DFly、KV、工作区和初始化峰值。
 长上下文容量尚未实测。
 
 ## 可选的原生 swap-count 采集
 
-仅适用于上文的 eager、MRV2、TP8/DP1、无 microbatching 配置。启动时增加：
+采集依赖 eager 下的 Python 回调。先将上文的 `--compilation-config` 一行换为 `--enforce-eager`，
+保留 MRV2、TP8/DP1 和无 microbatching 配置，再增加以下参数。
 
 ```bash
 export VLLM_SERVER_DEV_MODE=1

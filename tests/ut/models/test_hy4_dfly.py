@@ -279,10 +279,24 @@ class TestHY4DFly(TestCase):
                 attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(device_buffer_size=16384)),
             )
             validate_bringup_config(config)
+            target.enforce_eager = False
+            config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+            validate_bringup_config(config)
+            self.assertTrue(spec.enforce_eager)
+            for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE):
+                with (
+                    self.subTest(mode=mode),
+                    patch.object(config.compilation_config, "cudagraph_mode", mode),
+                    self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"),
+                ):
+                    validate_bringup_config(config)
+            with patch.object(spec, "enforce_eager", False), self.assertRaisesRegex(ValueError, "speculative"):
+                validate_bringup_config(config)
             for capacity in (None, 8192):
                 config.attention_config.hisparse_config.device_buffer_size = capacity
                 with self.assertRaisesRegex(ValueError, "device_buffer_size"):
                     validate_bringup_config(config)
+            config.attention_config.hisparse_config.device_buffer_size = 16384
             with patch("vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils.lmhead_tp_enable", return_value=False):
                 drafter = init_speculator(config, torch.device("cpu"))
             self.assertIsInstance(drafter, AscendHY4DFlySpeculator)

@@ -19,7 +19,7 @@ class AscendHY4DFlySpeculator(AscendDFlashSpeculator):
     MRV2 owns input preparation, request state, rejection-adjusted positions,
     attention metadata, KV allocation and draft-logit caching. DFly supplies
     slot-zero fusion, target top-k snapshots and the sequential candidate head.
-    The initial port is restricted to TP8/DP1/PP1, eager and text-only inputs.
+    The initial port is restricted to TP8/DP1/PP1, eager draft and text-only inputs.
     """
 
     _dfly_num_sampled: torch.Tensor | None = None

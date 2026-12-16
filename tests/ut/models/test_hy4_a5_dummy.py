@@ -198,6 +198,7 @@ class TestFormalHy4Config(TestCase):
                 enable_eplb=False,
             ),
             model_config=SimpleNamespace(enforce_eager=True, quantization="compressed-tensors"),
+            compilation_config=SimpleNamespace(cudagraph_mode=None),
             load_config=SimpleNamespace(load_format="dummy"),
             cache_config=SimpleNamespace(cache_dtype="auto"),
             attention_config=SimpleNamespace(hisparse_config=None),

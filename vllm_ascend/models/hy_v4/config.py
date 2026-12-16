@@ -8,6 +8,7 @@ import torch
 from transformers import AutoConfig, PreTrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from vllm.config import ModelConfig, VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 
@@ -111,7 +112,15 @@ def validate_bringup_config(config: VllmConfig) -> None:
         if parallel.tensor_parallel_size != 8 or parallel.data_parallel_size != 1:
             raise ValueError("HY4 HiSparse/DFly dummy bring-up currently requires TP8 and DP1")
     if not config.model_config.enforce_eager:
-        raise ValueError("Formal HY4 A5 dummy bring-up currently requires --enforce-eager")
+        # Capture only uniform target decode. The existing MRV2 DFlash
+        # manager uses spec.enforce_eager to keep DFly outside this graph.
+        if (
+            config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or parallel.tensor_parallel_size != 8
+            or parallel.data_parallel_size != 1
+            or config.attention_config.hisparse_config is None
+        ):
+            raise ValueError("HY4 requires --enforce-eager or FULL_DECODE_ONLY with TP8 DP1 HiSparse")
     if config.model_config.quantization != "compressed-tensors":
         raise ValueError("Preserve the official HY4-FP8 compressed-tensors recipe")
     if config.cache_config.cache_dtype not in ("auto", "bfloat16", "float16"):
