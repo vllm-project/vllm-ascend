@@ -469,8 +469,7 @@ def _shutdown_state():
     state._hixl_session = None
     state._close_error = None
     state._suspended = False
-    state._stop_async = threading.Event()
-    state._close_error = None
+    state._stop_async = state.async_worker_stop = threading.Event()
     state.is_async = True
     state.async_worker = None
     state.model_states = {}
@@ -492,6 +491,48 @@ def test_close_wakes_idle_worker_without_fake_device_event(entry):
     recorded.set()
     assert not state.wait_for_rearrangement(None)
     event_wait.assert_not_called()
+
+
+def test_stop_async_loop_after_ft_scale_down_join(monkeypatch):
+    monkeypatch.setattr(upstream_eplb_state, "CpuGpuEvent", MagicMock)
+    state = AscendEplbState(MagicMock(), torch.device("cpu"), policy=MagicMock())
+    state.is_async = True
+    state.policy_process = MagicMock()
+    model = SimpleNamespace(rebalanced=True, pending_result=object())
+    state.model_states = {"main": model}
+    worker = state.async_worker = threading.Thread(target=state.async_worker_stop.wait)
+    worker.start()
+
+    # WorkerSentinel signals and joins the worker before submitting device cleanup.
+    state.async_worker_stop.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    state.stop_async_loop()
+
+    assert state.async_worker is None
+    assert state.policy_process is None
+    assert not model.rebalanced
+    assert model.pending_result is None
+    state.close()
+
+
+@pytest.mark.parametrize("failure", ["worker", "hixl"])
+def test_ft_stop_does_not_mask_failure(failure):
+    state = _shutdown_state()
+    state.async_worker = SimpleNamespace(is_alive=lambda: False)
+    error = RuntimeError("EPLB transfer failed")
+    state.async_worker_error = state.async_worker_fatal_error = error if failure == "worker" else None
+    state.async_worker_stop.set()
+
+    if failure == "hixl":
+        state._hixl_session = MagicMock(spec=_HixlSession)
+        state._hixl_session._error = error
+        with pytest.raises(SystemExit, match="worker must terminate") as fatal:
+            state.stop_async_loop()
+        assert fatal.value.__cause__ is error
+    else:
+        with pytest.raises(RuntimeError, match="background worker terminated"):
+            state.stop_async_loop()
 
 
 def test_close_failure_keeps_communicator_owner():

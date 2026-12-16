@@ -45,6 +45,7 @@ from vllm_ascend.distributed.eplb.tensor_ops import (
     count_allgather_tokens,
     make_allgather_mask,
 )
+from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
@@ -546,6 +547,14 @@ class AscendEplbState(_eplb_state.EplbState):
         worker = self.async_worker
         if worker is None:
             return
+        # FT scale-down signals and joins the worker before calling this hook.
+        # A worker that failed before the stop request must still be reported.
+        if self._stop_async.is_set() and not worker.is_alive():
+            error = self.async_worker_error if vllm_version_is("0.35.0") else self.async_worker_fatal_error
+            if error is None:
+                self.raise_if_close_failed()
+                super().stop_async_loop()
+                return
         _raise_if_async_worker_stopped(self)
         # Acknowledge pending results before stopping a worker waiting for consumption.
         self.drain_async()
