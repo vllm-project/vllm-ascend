@@ -62,8 +62,8 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
 
     if context_only:
         expected = {model.main_proj, model.main_norm, model.context_wkv_proj}
-        for layer in model.layers.values():
-            expected.update((layer.self_attn.kv_norm, layer.self_attn.dsa_attn.dsa_attn))
+        for draft_layer in model.layers.values():
+            expected.update((draft_layer.self_attn.kv_norm, draft_layer.self_attn.dsa_attn.dsa_attn))
         assert set(model.context_kv_modules()) == expected
 
     assert len(draft_impls) == 3
