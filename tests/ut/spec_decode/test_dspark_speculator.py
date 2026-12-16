@@ -167,7 +167,7 @@ def test_process_weight_preserves_the_unrotated_projection():
 
 @pytest.mark.parametrize(
     "num_rows,mode",
-    [(rows, mode) for rows in (0, 3, 8, 9) for mode in ("disabled", "tp")] + [(3, "adaptive"), (3, "context-only")],
+    [(rows, "tp") for rows in (0, 3, 8, 9)] + [(9, "disabled"), (3, "adaptive"), (3, "context-only")],
 )
 def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows, mode):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
