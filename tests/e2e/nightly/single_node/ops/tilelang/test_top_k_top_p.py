@@ -36,29 +36,24 @@ def _assert_matches_cann(logits: torch.Tensor, k: torch.Tensor | None, p: torch.
 
     expected_kept = expected != float("-inf")
     actual_kept = actual != float("-inf")
-    expected_counts = expected_kept.sum(dim=-1)
-    actual_counts = actual_kept.sum(dim=-1)
 
     if p is None:
-        # Top-k only: the retain set is a pure comparison, so it must be exact.
-        assert torch.equal(expected_counts, actual_counts), (
-            f"Top-k mask mismatch: CANN kept {expected_counts.tolist()}, TileLang kept {actual_counts.tolist()}"
-        )
+        assert torch.equal(expected_kept, actual_kept), "Top-k retained different token IDs"
     else:
-        # Top-p sums probabilities, so allow a small difference: either fewer
-        # than four tokens, or under 0.5% of the retained set.
-        max_diff = (expected_counts - actual_counts).abs().max().item()
-        max_kept = expected_counts.max().item()
-        if max_kept > 0 and max_diff > 3:
-            diff_pct = max_diff / max_kept * 100
-            assert diff_pct < 0.5, (
-                f"Top-p mask difference too large: {diff_pct:.2f}% (max diff {max_diff} values out of {max_kept})"
-            )
+        # Rounding may move the cut, but it must not swap IDs across the cut.
+        counts = expected_kept.sum(dim=-1)
+        actual_counts = actual_kept.sum(dim=-1)
+        changed = (expected_kept ^ actual_kept).sum(dim=-1)
+        assert torch.equal(changed, (counts - actual_counts).abs()), "Top-p swapped retained token IDs"
+        assert torch.equal(counts == 0, actual_counts == 0), "Top-p changed an empty retain set"
+        # Apply the tolerance per row so a large nucleus cannot hide another row's errors.
+        assert ((changed <= 3) | (changed * 200 < counts)).all(), (
+            f"Top-p mask mismatch: {changed.tolist()} different IDs, CANN kept {counts.tolist()}"
+        )
 
-    # Retained positions are copied verbatim, so they must be bit-exact
-    # whether or not the two implementations agree on the boundary.
-    both_kept = expected_kept & actual_kept
-    torch.testing.assert_close(actual[both_kept], expected[both_kept], rtol=0, atol=0)
+    # Check every retained logit, including positions only TileLang kept.
+    source = logits.cpu()
+    assert torch.equal(actual[actual_kept].view(torch.int32), source[actual_kept].view(torch.int32))
 
 
 def test_top_k_top_p_rejects_cold_capture(monkeypatch):

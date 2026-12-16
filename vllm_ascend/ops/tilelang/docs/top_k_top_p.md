@@ -115,10 +115,11 @@ The module is guarded by
 compares against the aclnn operator this kernel replaces,
 `torch_npu.npu_top_k_top_p`, for FP32, 64/320 vocabularies, k-only,
 p-only and combined masks, extreme magnitudes, `-inf` rows and boundary ties.
-Top-k retain sets must match exactly; top-p retain sets may differ by fewer
-than four tokens or under 0.5% of the retained set, because the two sides sum
-probabilities in a different order. Retained logits are still compared with
-`rtol=0, atol=0`. A regression case checks the full mask for distinct logits that
+Top-k must retain exactly the same IDs as CANN. For top-p, rounding can
+move the cutoff. Each row may differ by at most three IDs or less than
+0.5% of the IDs retained by CANN. The test rejects ID swaps and changes
+between empty and nonempty sets. It checks every retained TileLang logit
+against the input bit for bit. A regression case checks the full mask for distinct logits that
 round to the same shifted value and for a true tie. The module also asserts warmup reuse (no recompilation at
 run time) and rejects cold ACL Graph capture.
 
