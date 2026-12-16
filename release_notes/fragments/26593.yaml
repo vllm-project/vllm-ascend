@@ -1,0 +1,7 @@
+pr: 26593
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale FA3 attention scheduling data during DSpark graph replay
+      when the draft and target models use different numbers of query
+      tokens per request.
