@@ -145,6 +145,11 @@ def _stream_capturing() -> bool:
     return torch.npu.is_current_stream_capturing()
 
 
+def _capture_forward(attn_metadata: Any) -> bool:
+    """Whether this forward records a decode graph (HiSparse capture batches)."""
+    return getattr(attn_metadata, "hisparse_for_capture", False)
+
+
 def _native_namespace() -> Any:
     """The kernels' torch namespace, importing their package once to register it."""
     namespace = getattr(torch.ops, _NATIVE_NAMESPACE)
@@ -439,6 +444,28 @@ class AscendHiSparseFusedOps:
             or getattr(attn_metadata, "uses_pcp_sharded_layout", False)
             or getattr(attn_metadata, "pcp_has_global_prefill", False)
         ):
+            if _capture_forward(attn_metadata):
+                # A capture fallback bakes the resolver into the replayed graph,
+                # so the fused kernels never run: name the gate that fired.
+                logger.warning_once(
+                    "[hisparse] fused decode fell back during graph capture (batch gates): "
+                    "num_decode=%d num_prefill=%d num_reqs=%s num_decodes=%s num_prefills=%s "
+                    "longest=%s max_rows=%d block=%s tables_none=%s",
+                    num_decode,
+                    num_prefill,
+                    num_reqs,
+                    num_decodes,
+                    num_prefills,
+                    longest,
+                    self.max_rows,
+                    attn_metadata.block_size,
+                    (
+                        cache.block_table is None,
+                        host_table is None,
+                        runtime.hot_block_table is None,
+                        runtime.request_state_indices is None,
+                    ),
+                )
             return None
         # Every layer of the group shares one LIM result, so all of them must
         # land on the same rows: read this layer's runtime swap step without
@@ -448,6 +475,15 @@ class AscendHiSparseFusedOps:
         step = layer_runtime._swap_step
         shared_rows = slice(step * num_decode, (step + 1) * num_decode)
         if shared_rows.stop > layer_runtime.max_swap_rows:
+            if _capture_forward(attn_metadata):
+                logger.warning_once(
+                    "[hisparse] fused decode fell back during graph capture (swap rows): "
+                    "step=%d num_decode=%d stop=%d max_swap_rows=%d",
+                    step,
+                    num_decode,
+                    shared_rows.stop,
+                    layer_runtime.max_swap_rows,
+                )
             return None
         # Resident and hot pages live in one slab. Its dense alias carries the
         # HMA padding pages between blocks, so both device tables are scaled by
@@ -456,6 +492,15 @@ class AscendHiSparseFusedOps:
         page_stride, remainder = divmod(hot_view.attention_block_stride, hot_view.block_size)
         if remainder or not hot_view.attention_cache.is_contiguous():
             # The kernels address the dense alias by page: no alias without whole pages.
+            if _capture_forward(attn_metadata):
+                logger.warning_once(
+                    "[hisparse] fused decode fell back during graph capture (hot view): "
+                    "stride=%d block=%d remainder=%d contiguous=%s",
+                    hot_view.attention_block_stride,
+                    hot_view.block_size,
+                    remainder,
+                    hot_view.attention_cache.is_contiguous(),
+                )
             return None
         block = attn_metadata.block_size
         request_state_indices = runtime.request_state_indices
@@ -609,6 +654,14 @@ class AscendHiSparseFusedOps:
         recorded kernels do no work and no history state moves.
         """
         if attn_metadata is None or cache.dummy_batch or cache.draft_layer or leader.draft_layer:
+            if attn_metadata is not None and _capture_forward(attn_metadata):
+                logger.warning_once(
+                    "[hisparse] fused decode fell back during graph capture (forward gate): "
+                    "dummy_batch=%s draft_layer=%s/%s",
+                    cache.dummy_batch,
+                    cache.draft_layer,
+                    leader.draft_layer,
+                )
             # Warmup runs before the tables are bound; draft layers must not
             # advance LIM history (see plan_for_batch).
             return None
