@@ -86,7 +86,8 @@ def test_union_batches_do_not_include_decode_rows(monkeypatch):
     ]
 
 
-def test_prepare_union_batches_reuses_views_and_gathers_request_gaps():
+@pytest.mark.parametrize("host_lengths", [None, ((5, 32768), None, (6, 65535)), ((5, 32768), None, None)])
+def test_prepare_union_batches_reuses_views_and_gathers_request_gaps(host_lengths):
     plan = attention_dispatch.build_qsa_request_plan(
         torch.tensor([0, 5, 5, 12]),
         12,
@@ -94,13 +95,28 @@ def test_prepare_union_batches_reuses_views_and_gathers_request_gaps():
     )
     seq_lens = torch.tensor([32768, 0, 65536], dtype=torch.int32)
     table = torch.arange(12, dtype=torch.int32).reshape(3, 4)
-    prepared_plan = attention_dispatch.prepare_qsa_union_batches(plan, seq_lens, table, candidate_slots=4)
+    prepared_plan = attention_dispatch.prepare_qsa_union_batches(
+        plan, seq_lens, table, candidate_slots=4, prefill_kv_lengths=host_lengths
+    )
     prepared = prepared_plan.prepared_union_batches[0]
     assert prepared.sparse_counts.tolist() == [[4] * 12]
     assert prepared.cu_q.tolist() == [0, 5, 12]
     assert prepared.seq_lens.tolist() == [32768, 65536]
+    assert prepared.seq_lens_cpu.tolist() == [32768, 65536]
     assert prepared.block_table.tolist() == [table[0].tolist(), table[2].tolist()]
     assert prepared.max_query_length == 7
+
+
+def test_prepare_union_batches_uses_host_lengths_without_device_readback():
+    plan = attention_dispatch.build_qsa_request_plan(torch.tensor([0, 5, 12]), 12, torch.tensor([True, True]))
+    # A meta tensor has no backing storage and cannot be copied to the CPU.
+    seq_lens = torch.empty(2, dtype=torch.int32, device="meta")
+    table = torch.empty((2, 4), dtype=torch.int32, device="meta")
+    (prepared,) = attention_dispatch.prepare_qsa_union_batches(
+        plan, seq_lens, table, candidate_slots=4, prefill_kv_lengths=((5, 32768), (7, 65536))
+    ).prepared_union_batches
+    assert prepared.seq_lens_cpu.tolist() == [32768, 65536]
+    assert prepared.fixed_kv_length is None
 
 
 def test_mixed_batch_runs_prefill_first_then_contiguous_decode_spans(monkeypatch):
