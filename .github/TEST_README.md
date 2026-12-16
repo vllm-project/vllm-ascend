@@ -171,9 +171,12 @@ branch's pinned `.github/vllm-main-verified.commit` for the static checks
 | `pinned_routes` | Files moved to dedicated partitions after selection |
 | `partition` | Logical partition → runner label + load-balanced group count |
 
-`estimated_times.yaml` holds per-test estimated seconds for load-balanced
-partitioning. It is a separate file so timing-only PRs do not trigger the
-full suite; changes to `test_config.yaml` still do.
+`estimated_times.yaml` holds per-file estimated seconds for load-balanced
+partitioning. The selector uses that estimate first, including for selected
+pytest node IDs, and falls back to 45 seconds for operator files under
+`two_card/ops/` without an estimate. New PR E2E files still need an entry.
+The timing file is separate so timing-only PRs do not trigger the full suite;
+changes to `test_config.yaml` still do.
 
 ## Runner Routing
 
@@ -188,6 +191,7 @@ All E2E tests run on NPU. E2E routing is determined by the `runner_mapping` patt
 | Pattern | Runner |
 |---------|--------|
 | `tests/e2e/pull_request/one_card/` | A2 NPU x1 |
+| `tests/e2e/pull_request/two_card/ops/` | Generic A3 NPU x2 (`a3-2-ops`, one group) |
 | `tests/e2e/pull_request/two_card/` | A3 NPU x2 |
 | `tests/e2e/pull_request/four_card/` | A3 NPU x4 |
 | `tests/e2e/pull_request/one_card/_310p/` | 310P NPU x1 |
