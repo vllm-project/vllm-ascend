@@ -86,6 +86,55 @@ def test_mxfp8_operator_attributes(gbsa_ops, heads, hnd):
         assert op.call_args.kwargs["mask_mode"] == 1
 
 
+@pytest.mark.parametrize("hnd", [False, True])
+def test_mxfp8_accepts_non_contiguous_aligned_scales_and_rejects_unaligned(gbsa_ops, hnd):
+    query = torch.empty(1, 12, 256, dtype=torch.float8_e4m3fn)
+    axes = (1, 128) if hnd else (128, 1)
+    groups = (1, 2) if hnd else (2, 1)
+    scale = torch.float8_e8m0fnu
+    stride_ok = 67584  # 132 * 512 bytes (MXFP8 block-packed kernel page stride)
+    backing = torch.empty(2 * stride_ok, dtype=torch.uint8)
+    keys = backing.view(torch.float8_e4m3fn).as_strided((2, *axes, 256), (stride_ok, 256, 256, 1))
+    k_scale = backing.view(scale).as_strided((2, *axes, 4, 2), (stride_ok, 8, 8, 2, 1), storage_offset=65536)
+    v_scale = backing.view(scale).as_strided((2, *groups, 256, 2), (stride_ok, 512, 512, 2, 1), storage_offset=66560)
+    assert not k_scale.is_contiguous() and not v_scale.is_contiguous()
+    gbsa.qsa_gbsa_attention(
+        query,
+        keys,
+        keys,
+        torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+        torch.tensor([[0, 1]], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        torch.empty_like(query, dtype=torch.bfloat16),
+        q_scale=torch.empty(1, 12, 4, 2, dtype=scale),
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    gbsa_ops[0].assert_called_once()
+
+    # CANN GBSA requires vDequantScale stride(0) aligned to 512 bytes (EZ0028).
+    stride_bad = 65792  # +256B unaligned
+    bad_backing = torch.empty(2 * stride_bad, dtype=torch.uint8)
+    bad_v_scale = bad_backing.view(scale).as_strided((2, *groups, 256, 2), (stride_bad, 512, 512, 2, 1))
+    with pytest.raises(ValueError, match="512 bytes"):
+        gbsa.qsa_gbsa_attention(
+            query,
+            keys,
+            keys,
+            torch.tensor([[0, -1, -1, -1]], dtype=torch.int32),
+            torch.tensor([[0, 1]], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([3], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            torch.empty_like(query, dtype=torch.bfloat16),
+            q_scale=torch.empty(1, 12, 4, 2, dtype=scale),
+            k_scale=k_scale,
+            v_scale=bad_v_scale,
+        )
+
+
 @pytest.mark.parametrize("group_ids", [(0, 1), (31, 32), (95, 96)])
 @pytest.mark.parametrize("storage_page_size", [128, 384, 768])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

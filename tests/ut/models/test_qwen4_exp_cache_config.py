@@ -21,7 +21,6 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXSpec
 from vllm_ascend.models.qwen4_exp.cache_config import (
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
@@ -849,8 +848,7 @@ def _qsa_page_test_layers(specs, runtime_config, compressed_cache_cls=None):
                 vllm_config=runtime_config,
             )
         else:
-            backend = qsa.AscendQSAMXFP8Backend if isinstance(spec, QSAMXSpec) else qsa.AscendQSABackend
-            layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+            layers[name] = SimpleNamespace(get_attn_backend=lambda: qsa.AscendQSABackend)
     return layers
 
 

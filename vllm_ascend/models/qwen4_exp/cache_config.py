@@ -30,7 +30,6 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXSpec
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
@@ -409,11 +408,10 @@ def _get_qwen4_exp_cache_slots(
     for layer_name, spec in role_members[QSA_MAIN]:
         names = [layer_name]
         slots.append((spec.page_size_bytes, names))
-        # QSAMXSpec (MXFP8/MXFP4) uses contiguous planar K/V/scale components
-        # across blocks (CANN GBSA quantType=6 requires contiguous K/V), so its
-        # slot cannot be overlaid with another group's block-strided GDN pages.
-        if not isinstance(spec, QSAMXSpec):
-            shared_slots.append((spec.page_size_bytes, names, {owner_group_ids[layer_name]}))
+        # QSA main pages (BF16, INT8, MXFP8, MXFP4) are block-packed per kernel
+        # page with 512-byte-aligned strides, so disjoint GDN scheduler groups
+        # can overlay their block-strided state pages onto the same slots.
+        shared_slots.append((spec.page_size_bytes, names, {owner_group_ids[layer_name]}))
     shared_slots.sort(key=lambda slot: slot[0])
     max_qsa_main_stride = max((stride for stride, _, _ in shared_slots), default=0)
     private_gdn_pages: list[int] = []

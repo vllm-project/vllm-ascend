@@ -81,10 +81,6 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 Qwen4ExpQSAMetadataBuilder,
                 AscendQSAMetadataBuilder,
             ),
-            ascend_qsa.AscendQSAMXFP8Backend: (
-                Qwen4ExpQSAMetadataBuilder,
-                AscendQSAMetadataBuilder,
-            ),
             ascend_qsa.AscendQSAIndexerBackend: qsa_state_builders,
             ascend_qsa.AscendQSACompressedKeyBackend: qsa_state_builders,
             AscendGDNAttentionBackend: (AscendGDNAttentionMetadataBuilder,),

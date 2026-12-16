@@ -234,7 +234,7 @@ def _allocate_unified_qsa_kv_cache(
             elif isinstance(layer_spec, (CircularBufferSpec, MLAAttentionSpec)):
                 backend = qsa.AscendQSAIndexerBackend
             else:
-                backend = qsa.AscendQSAMXFP8Backend if isinstance(layer_spec, QSAMXSpec) else qsa.AscendQSABackend
+                backend = qsa.AscendQSABackend
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend, num_heads=1)
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
@@ -243,22 +243,36 @@ def _allocate_unified_qsa_kv_cache(
     return attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), layout, block_sizes)
 
 
-@pytest.mark.parametrize("cache_dtype,dtype,width", [("mxfp8", torch.float8_e4m3fn, 256), ("mxfp4", torch.uint8, 128)])
-def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtype, width):
+@pytest.mark.parametrize(
+    "cache_dtype,dtype,width,page_stride,gdn_ssm_rows",
+    [
+        ("mxfp8", torch.float8_e4m3fn, 256, 67584, 384),
+        ("mxfp4", torch.uint8, 128, 34816, 256),
+    ],
+)
+def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtype, width, page_stride, gdn_ssm_rows):
     groups = _groups()
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
     groups[0].kv_cache_spec = layer.get_kv_cache_spec(config)
-    groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
+    groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (gdn_ssm_rows, 128)))
     config = _three_block_config(groups)
+    tensors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
+    # GDN state layers must overlay onto the QSA MXFP8/MXFP4 main slots rather than
+    # allocating private slots in the shared backing.
+    qsa_offsets = [tensors[name].offset for name in groups[0].layer_names]
+    gdn_offsets = [tensors[name].offset for name in groups[3].layer_names]
+    assert gdn_offsets == qsa_offsets[: len(gdn_offsets)]
     caches = _allocate_unified_qsa_kv_cache(config, monkeypatch)
     for name in groups[0].layer_names:
         k, v, ks, vs = caches[name]
         assert k.dtype == v.dtype == dtype
         assert k.shape == v.shape == (6, 128, 1, width)
-        assert k.is_contiguous() and v.is_contiguous()
         assert ks.shape == (6, 128, 1, 8)
         assert vs.shape == (6, 2, 1, 512)
-        assert ks.is_contiguous() and vs.is_contiguous()
+        for comp in (k, v, ks, vs):
+            assert comp[:1].is_contiguous()
+            assert comp.stride(0) * comp.element_size() == page_stride
+        assert (vs.stride(0) * vs.element_size()) % 512 == 0
     name = groups[0].layer_names[0]
     receiver = _allocate_unified_qsa_kv_cache(config, monkeypatch)
     # A transfer to QSA pages 4/5 must leave the GDN state in block 0 intact.
@@ -409,7 +423,16 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     assert owner.static_kv_cache_components == alias.static_kv_cache_components == (3,)
     assert not hasattr(alias, "mxfp_v_scale")
     assert torch.equal(cache, expected)
-    assert not owner.mxfp_v_scale.shared_pages
+    assert owner.mxfp_v_scale.shared_pages
+    # Simulating Mamba/GDN overwriting recycled block 1 (kernel pages 2 and 3)
+    # must restore the static V scales via MXFPVScaleBlockZeroer.
+    from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+    from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
+
+    zeroer = MXFPVScaleBlockZeroer(Mock(), MXFPScalePages(context.values(), 3))
+    cache[2:4].fill_(0x5A)
+    zeroer.zero_block_ids([1])
+    assert torch.equal(cache, expected)
     reciprocal = owner.v_cache_scale_reciprocal
     before = reciprocal.clone()
     scale.add_(1)
@@ -545,9 +568,12 @@ def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
 
     heads, dim = 2, 192
     shape = (heads, 128, dim // 2) if hnd else (128, heads, dim // 2)
-    # K and V are views into differently padded pools.
+    # K, V, and scales are views into differently padded pools.
     k = torch.empty(2, 2, *shape, dtype=torch.uint8)[:, 0]
     v = torch.empty(2, 3, *shape, dtype=torch.uint8)[:, 0]
+    scale_shape = (heads, 128, dim // 32) if hnd else (128, heads, dim // 32)
+    ks = torch.empty(2, 4, *scale_shape, dtype=torch.uint8)[:, 0]
+    vs = torch.empty(2, 5, *scale_shape, dtype=torch.uint8)[:, 0]
     restore = union_cache.union_restore
     registry = make_registry()
     layers = [SimpleNamespace(index=i, head_dim=dim) for i in range(2)]
@@ -556,7 +582,7 @@ def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
             restore.register_warmup(layer, torch.bfloat16)
     # Cache binding follows construction. Equal layouts should compile only once.
     for layer in layers:
-        layer.kv_cache = (k, v)
+        layer.kv_cache = (k, v, ks, vs)
     kernel = Mock()
     monkeypatch.setattr(restore, "kernel", kernel)
     monkeypatch.setattr(union_cache, "_union_grid", lambda tasks: (tasks,))
@@ -567,6 +593,7 @@ def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
     assert (args[0].dtype, args[1].dtype) == (torch.int64, torch.int32)
     assert (meta["HEADS"], meta["HND"], meta["DIM"]) == (heads, hnd, dim)
     assert (meta["K_PAGE_STRIDE"], meta["V_PAGE_STRIDE"]) == (k.stride(0), v.stride(0))
+    assert (meta["KS_PAGE_STRIDE"], meta["VS_PAGE_STRIDE"]) == (ks.stride(0), vs.stride(0))
 
 
 def test_mxfp4_writers_reject_missing_rows_before_launch():

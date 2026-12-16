@@ -1897,10 +1897,6 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         )
 
 
-class AscendQSAMXFP8Backend(AscendQSABackend):
-    uses_contiguous_cache_components = True
-
-
 class AscendQSAIndexerBackend(QSAIndexerBackend):
     """Describe key-only raw rings and compressed pages for Ascend QSA."""
 
@@ -2291,7 +2287,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if use_mxfp4 and kv_role == "kv_producer":
                 union_restore.register_warmup(self, self._qsa_model_dtype)
             self.binds_materialized_kv_cache = True
-            self.attn_backend = AscendQSAMXFP8Backend
             self.kv_cache_dtype = effective_cache_dtype
             self.kv_cache_torch_dtype = torch.uint8 if use_mxfp4 else torch.float8_e4m3fn
             self.impl.kv_cache_dtype = effective_cache_dtype
