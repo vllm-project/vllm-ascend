@@ -71,23 +71,12 @@ def run_chunk_kda(
     *,
     lower_bound: float | None,
     chunk_size: int = KDA_CHUNK_SIZE,
-    use_qk_l2norm_in_kernel: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return output and the final VK state. Pass raw beta for in-kernel sigmoid."""
-    if use_qk_l2norm_in_kernel:
-        q = q.contiguous()
-        k = k.contiguous()
-    else:
-        # Defer FLA capability queries until the worker has selected its device.
-        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-
-        q = l2norm_fwd(q.contiguous())
-        k = l2norm_fwd(k.contiguous())
-
     output, final_state, *_ = chunk_kda_fwd(
-        q,
-        k,
+        q.contiguous(),
+        k.contiguous(),
         v.contiguous(),
         raw_gate.contiguous(),
         beta.contiguous(),
@@ -100,7 +89,7 @@ def run_chunk_kda(
         chunk_indices=chunk_indices,
         safe_gate=lower_bound is not None,
         lower_bound=lower_bound if lower_bound is not None else -5.0,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_qk_l2norm_in_kernel=True,
         use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
         use_gate_in_kernel=True,
         A_log=a_log.reshape(-1).contiguous(),

@@ -965,7 +965,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.dt_bias,
             lower_bound=self.gate_lower_bound,
             chunk_size=32 if use_chunk32 else 64,
-            use_qk_l2norm_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
         )
         state_copy.scatter(recurrent_state, final_state, state_indices)
