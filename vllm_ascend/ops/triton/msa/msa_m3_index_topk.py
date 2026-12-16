@@ -421,6 +421,87 @@ def _index_topk_postprocess_kernel(
 
 
 @triton.jit
+def _merge_index_pages_kernel(
+    pairs_ptr,
+    seq_lens_ptr,
+    indices_ptr,
+    counts_ptr,
+    tokens,
+    first_head,
+    query_len,
+    HEADS: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    INIT: tl.constexpr,
+    LOCAL: tl.constexpr,
+    SENTINEL: tl.constexpr,
+):
+    # Read this rank's heads directly from [peer, head, token, candidate, pair].
+    row = tl.program_id(0)
+    token = row % tokens
+    col = tl.arange(0, N)
+    offset = ((col // K * HEADS + first_head) * tokens + row) * (2 * K) + col % K * 2
+    ids = tl.load(pairs_ptr + offset).to(tl.float32)
+    scores = tl.load(pairs_ptr + offset + 1).to(tl.float32, bitcast=True)
+
+    length = tl.load(seq_lens_ptr + token // query_len)
+    visible = tl.maximum(length - query_len + token % query_len + 1, 0)
+    pages = (visible + PAGE_SIZE - 1) // PAGE_SIZE
+    recent = tl.maximum(pages - LOCAL, 0)
+    initial = tl.minimum(tl.minimum(recent, INIT), K)
+    forced = initial + tl.minimum(pages - recent, K - initial)
+    needed = tl.minimum(pages, K) - forced
+
+    # Select by score, resolving only the cutoff tie by ascending global page ID.
+    # Each better score consumes one slot before the tied pages in the second sort.
+    ordered = tl.extra.cann.extension.sort(scores, dim=0, descending=True)
+    boundary = tl.max(tl.where(col == needed - 1, ordered, -float("inf")), axis=0)
+    priority = tl.where(scores > boundary, -1.0, tl.where(scores == boundary, ids, SENTINEL))
+    ties = tl.extra.cann.extension.sort(priority, dim=0, descending=False)
+    last = tl.max(tl.where(col == needed - 1, ties, -1.0), axis=0)
+    chosen = (scores > boundary) | ((scores == boundary) & (ids <= last))
+    valid = chosen & (ids >= 0) & (ids < pages) & (needed > 0)
+
+    # Forced pages have been excluded during packing. Sort once into GBSA order.
+    must = tl.where(col < initial, col, recent + col - initial)
+    pair = tl.join(tl.where(valid, ids, SENTINEL), tl.where(col < forced, must.to(tl.float32), SENTINEL))
+    keys = tl.reshape(pair, (2 * N,))
+    result = tl.extra.cann.extension.sort(keys, dim=0, descending=False)
+    dst = tl.arange(0, 2 * N)
+    keep = (dst < K) & (result < SENTINEL)
+    tl.store(counts_ptr + row, tl.sum(keep.to(tl.int32), axis=0))
+    tl.store(indices_ptr + row * K + dst, tl.where(keep, result, -1.0).to(tl.int32), dst < K)
+
+
+def merge_index_pages(gathered, seq_lens, tokens, query_len, rank, world_size, init_blocks, local_blocks):
+    """Merge contiguous TP2/4 Top16 INT32 pairs and return new ascending page IDs and valid counts."""
+    heads = gathered.shape[0] // (world_size * tokens)
+    local_heads = heads // world_size
+    topk = gathered.shape[1]
+    indices = gathered.new_empty((local_heads, tokens, topk))
+    counts = gathered.new_empty((local_heads, tokens))
+    _merge_index_pages_kernel[(counts.numel(),)](
+        gathered,
+        seq_lens.contiguous(),
+        indices,
+        counts,
+        tokens,
+        rank * local_heads,
+        query_len,
+        HEADS=heads,
+        K=topk,
+        N=world_size * topk,
+        PAGE_SIZE=SPARSE_BLOCK_SIZE,
+        INIT=init_blocks,
+        LOCAL=local_blocks,
+        SENTINEL=float(FP32_INDEX_SENTINEL),
+        multibuffer=False,
+    )
+    return indices, counts
+
+
+@triton.jit
 def _index_topk_sorted_postprocess_kernel(
     ti_in_ptr,
     ti_out_ptr,

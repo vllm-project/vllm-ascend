@@ -43,6 +43,9 @@ def _pack_candidates(
     BLOCK: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
     visible_lengths_ptr,
+    page_limits_ptr=None,
+    tokens=0,
+    INIT_BLOCKS: tl.constexpr = 0,
 ):
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :]
     lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)[None, :]
@@ -56,6 +59,9 @@ def _pack_candidates(
     # Recover the remainder algebraically so mapping needs only one division.
     local_block = local // INTERLEAVE
     global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
+    if page_limits_ptr is not None:
+        limit = tl.load(page_limits_ptr + row % tokens)
+        valid = valid & (local < limit) & (global_id >= INIT_BLOCKS)
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
     pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (ROWS_PER_PROGRAM, 2 * BLOCK))
@@ -526,6 +532,8 @@ def pack_local_candidates(
     sort_candidates=False,
     fuse_sort=False,
     visible_lengths=None,
+    page_limits=None,
+    init_blocks=0,
 ):
     """Pack local candidates as global INT32 IDs and FP32 score-bit pairs.
 
@@ -541,6 +549,8 @@ def pack_local_candidates(
     Zero denotes padding or an empty local prefix. Pack masks those rows
     before reading either candidate buffer. Positive lengths leave candidate
     filtering to the ID and score checks. Candidate inputs are read-only.
+    For unsorted head-major rows, contiguous INT32 page_limits[tokens] excludes
+    the local tail and init_blocks excludes the forced global prefix.
     """
     rows, _, topk = indices.shape
     if visible_lengths is not None and (
@@ -587,8 +597,10 @@ def pack_local_candidates(
         if sort_candidates:
             indices, scores = _sort_local_candidates(indices, scores, visible_lengths)
             visible_lengths = None  # Sort inputs already contain sentinels.
-        block = PACK_COL_BLOCK
-        rows_per_program = PACK_ROWS_PER_PROGRAM
+        # A square Top16 tile avoids the wide, mostly masked Kimi column tile.
+        small = page_limits is not None and topk == BLOCK_FUSED_TOPK
+        block = topk if small else PACK_COL_BLOCK
+        rows_per_program = topk if small else PACK_ROWS_PER_PROGRAM
         _pack_candidates[(triton.cdiv(rows, rows_per_program), triton.cdiv(topk, block))](
             indices,
             scores,
@@ -605,6 +617,9 @@ def pack_local_candidates(
             block,
             rows_per_program,
             visible_lengths,
+            page_limits,
+            page_limits.numel() if page_limits is not None else 0,
+            init_blocks,
         )
     return packed
 
