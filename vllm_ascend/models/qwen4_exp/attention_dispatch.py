@@ -127,6 +127,7 @@ def prepare_qsa_union_batches(
     block_table: torch.Tensor,
     *,
     candidate_slots: int,
+    prefill_kv_lengths: tuple[tuple[int, int] | None, ...] | None = None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
@@ -141,7 +142,18 @@ def prepare_qsa_union_batches(
             selected = _union_metadata_tensor(request_indices, dtype=torch.int64, device=seq_lens.device)
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
-        seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
+        host_lengths: list[int] = []
+        if prefill_kv_lengths is not None:
+            for request, start, end in zip(request_indices, batch.query_starts, batch.query_starts[1:]):
+                entry = prefill_kv_lengths[request] if request < len(prefill_kv_lengths) else None
+                if entry is None or entry[0] != end - start:
+                    break
+                host_lengths.append(entry[1])
+        seq_lens_cpu = (
+            torch.tensor(host_lengths, dtype=torch.int32, device="cpu")
+            if len(host_lengths) == len(request_indices)
+            else selected_lengths.to(device="cpu", dtype=torch.int32)
+        )
         widths = cu_q_cpu.diff()
         if len(request_indices) == 1:
             max_query_length = batch.query_end - batch.query_start
