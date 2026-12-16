@@ -4,11 +4,11 @@ Moon scans 248,320 FP32 logits per row using 32 lanes. Each lane retains 32 scor
 
 ## Calling and retrying
 
-Use `moon_or_stock` with the original NPU filter as the stock callable. The caller must pass the batch-invariant setting. This experimental entry leaves default routing unchanged. The CMake extension targets A2 and A3. The 950PR measurements below use the standalone build.
+On the enabled NPU route, call `moon_or_stock(logits, k, p, apply_top_k_top_p, batch_invariant=batch_invariant)`. Pass the registered `apply_top_k_top_p` from `vllm_ascend.worker.v2.sample.apply_top_k_top_p`. Its private NPU helper does not accept `mask_value`. This experimental entry leaves default routing unchanged. The CMake extension targets A2 and A3. The 950PR measurements below use the standalone build.
 
 The eager entry checks contiguous FP32 scores, int32 K, optional FP32 P, device, alignment and batch 1–128. Inputs must be finite or negative infinity. Compilation, graph capture, custom fills, standalone Top-P, batch-invariant execution, missing extensions and unsupported metadata use stock directly.
 
-Each row needs 9,216 scratch bytes and 32 status bytes. Only the status prefix is copied to the host, once per batch. A zero status indicates an incomplete shortlist or unsupported parameter. A missing or inconsistent success count also invalidates the batch. The wrapper discards the candidate and runs stock on the original logits for every row. The raw output of a declined row is uninitialized. Never sample it.
+Each row needs 9,216 scratch bytes and 32 status bytes. Only the status prefix is copied to the host, once per batch. A zero status indicates an incomplete shortlist or unsupported parameter. Each row must return eight identical counts in the range 1–31. The kernel writes all eight words even on decline. The status allocation is uninitialized, so this check cannot detect a skipped write that leaves a valid-looking block. The wrapper discards the candidate and runs stock on the original logits for every row. The raw output of a declined row is uninitialized. Never sample it.
 
 ## Standalone measurements
 
@@ -31,11 +31,31 @@ CANN 9.2.2, FP32 standard normal, K=20, optional P=.95. Median wall time in micr
 
 A single declined row erases the measured advantage at every tested batch size. Device-side recovery and a serving benchmark are needed before considering default routing.
 
+## Registered operator measurements
+
+The following run used the A2 and A3 devices above with CANN 9.2.2, PyTorch 2.10.0 and torch-npu 2.10.0.post7. A standalone harness loaded the C++ binding with `torch.ops.load_library` and ran the sampler functions from source with the fused NPU route enabled. The Moon column includes dispatch, allocation, the eager status read and any retry. This run did not load a packaged vLLM-Ascend wheel or generate tokens.
+
+Each pair is stock / Moon in microseconds for K=20 and P=0.95. For each CPU generator seed (0, 1, 2), copy standard normal FP32 logits to the NPU, warm up five times and time 20 synchronized calls per implementation. Report the median of the three medians. To force a retry, set every logit in row zero to zero. This also increases stock latency, so compare within each column.
+
+| Device | B | Normal inputs | One all-equal row |
+|---|---:|---:|---:|
+| A2 | 1 | 409.83 / 258.51 | 5685.44 / 5901.28 |
+| A2 | 16 | 1662.79 / 348.00 | 6937.57 / 7237.79 |
+| A2 | 96 | 7831.02 / 895.61 | 13055.64 / 13894.48 |
+| A2 | 128 | 10258.34 / 1115.44 | 15460.98 / 16496.58 |
+| A3 | 1 | 411.35 / 164.16 | 5699.07 / 5855.77 |
+| A3 | 16 | 467.92 / 162.79 | 5731.84 / 5892.57 |
+| A3 | 96 | 1893.45 / 329.47 | 7170.62 / 7601.20 |
+| A3 | 128 | 2724.56 / 428.99 | 7956.21 / 8422.48 |
+
+At B=8, after one warmup, 12 synchronized raw calls with discarded outputs increased live NPU allocations by 96,251,904 bytes with tensor captures in the command handler. Capturing addresses instead reduced that delta to zero on both devices. This measures live allocations, not peak or reserved memory.
+
 ## Validation
 
 Build the extension, then run the one-card test.
 
 ```bash
+pytest -sv tests/ut/worker/test_moon.py
 pytest -sv tests/e2e/pull_request/one_card/model_runner_v2/test_small_k_filter.py
 ```
 
