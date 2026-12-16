@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from transformers import LlamaConfig
 from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config, set_current_vllm_config
+from vllm.config.utils import hash_config
 from vllm.model_executor.model_loader import utils as loader_utils
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
 from vllm.model_executor.models.utils import init_vllm_registered_model
@@ -85,6 +86,17 @@ def test_kimi_dsa_config_preserves_ascend_cache_and_draft_selection(method, targ
     assert config.attention_config.backend is backend
     assert spec.kv_cache_dtype == draft_dtype
     assert spec.attention_backend is backend
+
+
+def test_kimi_k31_pool_identity_precedes_worker_model_changes():
+    factors = {"weights": "initial"}
+    model = SimpleNamespace(hf_config=KimiK31Config(text_config=text_config()), compile_factors=lambda: factors)
+    config = SimpleNamespace(model_config=model, kv_transfer_config=object())
+    initial = hash_config(model)
+    AscendKimiModelConfig.verify_and_update_config(config)
+    factors["weights"] = "materialized"
+    assert model._ascend_kimi_pool_model_hash == initial
+    assert hash_config(model) != initial
 
 
 def test_kimi_dsa_config_retains_native_model_quantization_resolution():

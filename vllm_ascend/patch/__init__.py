@@ -1234,16 +1234,20 @@
 #    Why:
 #       #66037 defaults Kimi DSA and MLA drafts to GPU cache/backend formats.
 #       In DSpark reconstruction its fp8 draft default fails A2/A3 validation.
+#       Kimi K3.1 worker initialization can change the model hash used for
+#       layerwise pool keys, making the scheduler miss published shards.
 #    How:
 #       On main register an Ascend verifier that retains native model-level
 #       quantization resolution and delegates generic config verification to
-#       the base hook; NPUPlatform and Ascend layers own attention selection.
+#       the base hook. Save the K3.1 model hash before worker initialization
+#       when KV transfer is enabled. Ascend selects the attention backend.
 #       Release registration and explicit cache/backend settings are unchanged.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/66037
 #    Future Plan:
 #       Remove the verifier override once native Kimi defaults dispatch through
-#       the platform's attention/cache configuration interface.
+#       the platform's attention/cache configuration interface and the pool
+#       can use a stable model identity supplied by Core.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

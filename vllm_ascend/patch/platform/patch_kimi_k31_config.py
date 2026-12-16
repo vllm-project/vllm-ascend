@@ -5,6 +5,7 @@
 from typing import ClassVar
 
 from vllm.config import VllmConfig
+from vllm.config.utils import hash_config
 from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
     KimiK3ForConditionalGenerationConfig,
@@ -23,6 +24,14 @@ class AscendKimiModelConfig(KimiK3ForConditionalGenerationConfig):
         # Ascend owns backend/cache selection in NPUPlatform and its attention
         # layers. Keep explicit settings and the inherited quantization hook.
         VerifyAndUpdateConfig.verify_and_update_config(vllm_config)
+        model = vllm_config.model_config
+        if (
+            getattr(vllm_config, "kv_transfer_config", None) is not None
+            and getattr(model.hf_config, "model_type", None) == "kimi_k31"
+        ):
+            # Workers can mutate model compile factors when materializing
+            # quantized weights. Share the pre-load identity with the scheduler.
+            model._ascend_kimi_pool_model_hash = hash_config(model)
 
 
 for architecture in ("KimiK3ForConditionalGeneration", "KimiK3MTPModel", "KimiK31ForConditionalGeneration"):

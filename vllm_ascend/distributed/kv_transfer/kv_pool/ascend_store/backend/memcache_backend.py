@@ -328,9 +328,16 @@ class MemcacheBackend(Backend):
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
         groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         raw_block_sizes = infer_group_block_sizes(1, groups)
-        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
-            size * dcp_size for size in raw_block_sizes
-        ]
+        effective_sizes = infer_group_block_sizes(1, groups, dcp_size=dcp_size)
+        corrected_state_spans = groups is not None and effective_sizes != [size * dcp_size for size in raw_block_sizes]
+        dcp_groups = set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None
+        # Kimi's attention writers must not publish a shared GVA while a
+        # sibling DCP rank is still writing it. Only token-sharded groups
+        # expand with DCP. KDA state keeps its TP/PCP head coordinates.
+        model = getattr(vllm_config.model_config, "hf_config", None)
+        if dcp_size > 1 and parallel.tensor_parallel_size > 1 and getattr(model, "model_type", None) == "kimi_k31":
+            dcp_groups = {i for i, size in enumerate(effective_sizes) if size != raw_block_sizes[i]}
+            separate_dcp_shards = bool(dcp_groups)
         namespace = (
             _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
             if separate_dcp_shards or corrected_state_spans
@@ -346,7 +353,7 @@ class MemcacheBackend(Backend):
             pcp_size,
             pcp_sharded_group_ids,
             dcp_size=dcp_size if separate_dcp_shards else 1,
-            dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
+            dcp_sharded_group_ids=dcp_groups,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
         )
