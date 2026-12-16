@@ -402,6 +402,7 @@ def build_attn_metadata(
     copy_sfa_draft_index: int | None = None,
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
+    skip_dcp_cpu_lengths: bool = False,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -426,7 +427,8 @@ def build_attn_metadata(
     # Ascend FIA also needs a CPU list. Partition the existing CPU view here,
     # once per batch, without introducing a device-to-host synchronization.
     dcp_local_seq_lens_cpu = None
-    if dcp_local_seq_lens is not None:
+    # Device-only MLA groups consume the upstream local lengths directly.
+    if dcp_local_seq_lens is not None and not skip_dcp_cpu_lengths:
         if parallel_config is None:
             parallel_config = _get_parallel_config_for_attn_metadata(attn_groups)
         assert parallel_config is not None, "DCP metadata requires an attention builder or vLLM parallel config."
@@ -2170,6 +2172,7 @@ def build_attn_metadata_factory(
     *,
     attn_state=None,
     parallel_config=None,
+    skip_dcp_cpu_lengths: bool = False,
     offload_kwargs=None,
     transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
     | None = None,
@@ -2190,6 +2193,8 @@ def build_attn_metadata_factory(
             kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
         kwargs["parallel_config"] = parallel_config
+        if skip_dcp_cpu_lengths:
+            kwargs["skip_dcp_cpu_lengths"] = True
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
         if offload_kwargs is not None:

@@ -195,12 +195,14 @@ def test_multi_rank_selection_requires_split_dcp_implementation(monkeypatch, mod
     )
     impl.vllm_config.speculative_config = SimpleNamespace(method=method) if method else None
     if model_type == "kimi_k3" and is_draft:
+        assert impl.vllm_config.speculative_config is not None
         impl.vllm_config.speculative_config.draft_model_config = SimpleNamespace(architectures=["K3DSparkModel"])
     kwargs = dict(is_a3=True, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout)
     assert not sink.supports_a3_mla(impl, **kwargs)
     impl.supports_split_query_dcp = True
     assert sink.supports_a3_mla(impl, **kwargs)
     if model_type == "kimi_k3" and is_draft:
+        assert impl.vllm_config.speculative_config is not None
         impl.vllm_config.speculative_config.draft_model_config.architectures = ["OtherDraft"]
         assert not sink.supports_a3_mla(impl, **kwargs)
     if model_type == "kimi_linear":

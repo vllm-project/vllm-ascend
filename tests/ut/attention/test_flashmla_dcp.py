@@ -703,6 +703,36 @@ def test_dcp_one_keeps_original_single_attention_contract(runtime, causal):
     assert not flash.adapter.config.return_softmax_lse
 
 
+@pytest.mark.parametrize("causal", [False, True])
+def test_a3_dcp_reuses_only_noncausal_device_lengths(runtime, monkeypatch, causal):
+    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
+    adapter = a3.A3MLAAdapter(
+        a3.A3MLAConfig(8, 0.125, dtype=torch.float16),
+        None,
+        lambda *args, **kwargs: torch.zeros(32, dtype=torch.uint8),
+    )
+    builder = runtime.builder(size=2, rank=1, interleave=4, a3_adapter=adapter)
+    data = common([4, 6, 13], [2, 2, 2], tokens=8, causal=causal)
+    partition = Mock(wraps=builder.build.__globals__["get_dcp_local_seq_lens"])
+    monkeypatch.setitem(builder.build.__globals__, "get_dcp_local_seq_lens", partition)
+    # Without a local device view the builder must still partition global lengths.
+    ref = builder.build(data, 3, 6, False, retain_for_graph=True)
+    expected = ref.cache_lens.clone()
+    assert partition.call_count == 1
+    data.dcp_local_seq_lens = torch.tensor([0, 2, 5, 0], dtype=torch.int32)
+    data.seq_lens_cpu_upper_bound = torch.full((4,), 999, dtype=torch.int32)
+    result = builder.build(data, 3, 6, False, retain_for_graph=True)
+    torch.testing.assert_close(result.cache_lens, expected)
+    assert partition.call_count == (2 if causal else 1)
+    if not causal:
+        data.seq_lens[1] = 5
+        data.dcp_local_seq_lens[1] = 1
+        replay = builder.build(data, 3, 6, False)
+        assert replay.cache_lens[:3].tolist() == [0, 1, 5]
+        assert partition.call_count == 1
+
+
 def test_noncausal_draft_metadata_ignores_rejected_cpu_upper_bound(runtime):
     builder = runtime.builder(size=1)
     metadata = common([87], [7], causal=False)

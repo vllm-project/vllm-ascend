@@ -120,8 +120,19 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     offsets = common.query_start_loc_cpu[: common.num_reqs + 1]
     if flags is None or flags.device.type != "cpu" or offsets.device.type != "cpu":
         raise RuntimeError("FlashMLA requires CPU is_prefilling and query boundaries from the runner")
-    boundaries = offsets.clamp_max(common.num_actual_tokens).tolist()
+    # Avoid a tensor allocation and a per-request loop for unpadded decode.
+    # Short prompts still require the explicit phase check.
+    boundaries = offsets.tolist()
     stages = flags[: common.num_reqs].tolist()
+    if boundaries[-1] > common.num_actual_tokens:
+        boundaries = [min(end, common.num_actual_tokens) for end in boundaries]
+    elif (
+        common.num_reqs
+        and len(stages) == common.num_reqs
+        and boundaries[-2] < boundaries[-1] == common.num_actual_tokens
+        and not any(stages)
+    ):
+        return common.num_reqs, 0, common.num_actual_tokens, 0
     if len(stages) < common.num_reqs:
         if any(boundaries[i + 1] != boundaries[i] for i in range(len(stages), common.num_reqs)):
             raise RuntimeError("FlashMLA is_prefilling does not cover the active request batch")
@@ -764,7 +775,19 @@ class FlashMLAMetadataBuilder:
                 # Remove the query globally before interleave-aware sharding.
                 # Ordinary decode and noncausal draft see the entire local sequence.
                 lengths = (lengths - flash.used_q[:num_decodes]).clamp_min(0)
-            if self.dcp_size > 1:
+            # DSpark already shards its rejection-corrected device lengths.
+            # A causal target must partition history after removing the current Q.
+            local = getattr(common, "dcp_local_seq_lens", None)
+            if (
+                self.dcp_size > 1
+                and not common.causal
+                and isinstance(flash.adapter, A3MLAAdapter)
+                and local is not None
+                and local.device == lengths.device
+                and local.shape[0] >= num_decodes
+            ):
+                lengths = local[:num_decodes]
+            elif self.dcp_size > 1:
                 lengths = get_dcp_local_seq_lens(
                     lengths,
                     dcp_size=self.dcp_size,
