@@ -585,7 +585,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 - Both services use `--served-model-name qwen3.6` and MTP with three speculative tokens.
 - P and D each use DP=1 and TP=1, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP1` and `decode: DP1/TP1`. P is the `kv_producer`; D is the `kv_consumer`.
 - P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
-- Both set `--max-model-len 262144` and enable `--use-replayssm`. Ensure sufficient KV cache capacity for the required context length.
+- Both set `--max-model-len 262144` and enable `--use-replayssm`.
 - Both use Model Runner V2 and MTP. P uses `PIECEWISE`; D uses `FULL_DECODE_ONLY`.
 
 ### 5.3 Prefill-Decode Disaggregation
