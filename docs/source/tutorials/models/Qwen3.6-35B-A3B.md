@@ -32,6 +32,7 @@ Select an image based on your machine type. For example, use `quay.io/ascend/vll
 Refer to [using docker](../../installation.md#set-up-using-docker) for the complete installation guide.
 
 :::::{tab-set}
+
 ::::{tab-item} Atlas A3 inference products
 :sync: A3
 

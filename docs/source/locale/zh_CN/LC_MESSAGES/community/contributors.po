@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: vllm-ascend\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-07-29 10:14+0000\n"
+"POT-Creation-Date: 2026-08-20 12:53+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: zh_CN <LL@li.org>\n"
@@ -203,8 +203,8 @@ msgid ""
 msgstr "vLLM Ascend 的每个版本都离不开以下贡献者："
 
 #: ../../source/community/contributors.md:28
-msgid "Updated on 2026-07-17:"
-msgstr "更新于 2026-07-17："
+msgid "Updated on 2026-08-16:"
+msgstr "更新于2026-08-16："
 
 #: ../../source/community/contributors.md
 msgid "Number"
@@ -217,6 +217,342 @@ msgstr "贡献者"
 #: ../../source/community/contributors.md
 msgid "Commit ID"
 msgstr "提交 ID"
+
+#: ../../source/community/contributors.md
+msgid "518"
+msgstr "518"
+
+#: ../../source/community/contributors.md
+msgid "[@DavidJiang9](https://github.com/DavidJiang9)"
+msgstr "[@DavidJiang9](https://github.com/DavidJiang9)"
+
+#: ../../source/community/contributors.md
+msgid "2026/08/13"
+msgstr "2026/08/13"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[c10e1c0](https://github.com/vllm-project/vllm-"
+"ascend/commit/c10e1c01d51c533021ae4bc5eeebf784ae36dafc)"
+msgstr ""
+"[c10e1c0](https://github.com/vllm-project/vllm-"
+"ascend/commit/c10e1c01d51c533021ae4bc5eeebf784ae36dafc)"
+
+#: ../../source/community/contributors.md
+msgid "517"
+msgstr "517"
+
+#: ../../source/community/contributors.md
+msgid "[@hw-zhoutianyang](https://github.com/hw-zhoutianyang)"
+msgstr "[@hw-zhoutianyang](https://github.com/hw-zhoutianyang)"
+
+#: ../../source/community/contributors.md
+msgid "2026/08/12"
+msgstr "2026/08/12"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[6c47fb9](https://github.com/vllm-project/vllm-"
+"ascend/commit/6c47fb9e3ac8af04c873fce79318bc2afabf9188)"
+msgstr ""
+"[6c47fb9](https://github.com/vllm-project/vllm-"
+"ascend/commit/6c47fb9e3ac8af04c873fce79318bc2afabf9188)"
+
+#: ../../source/community/contributors.md
+msgid "516"
+msgstr "516"
+
+#: ../../source/community/contributors.md
+msgid "[@lrf-vm](https://github.com/lrf-vm)"
+msgstr "[@lrf-vm](https://github.com/lrf-vm)"
+
+#: ../../source/community/contributors.md
+msgid "2026/08/08"
+msgstr "2026/08/08"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[462154e](https://github.com/vllm-project/vllm-"
+"ascend/commit/462154e6cd99084d81b94fcfdf26b4aed2cac914)"
+msgstr ""
+"[462154e](https://github.com/vllm-project/vllm-"
+"ascend/commit/462154e6cd99084d81b94fcfdf26b4aed2cac914)"
+
+#: ../../source/community/contributors.md
+msgid "515"
+msgstr "515"
+
+#: ../../source/community/contributors.md
+msgid "[@voidvelocity](https://github.com/voidvelocity)"
+msgstr "[@voidvelocity](https://github.com/voidvelocity)"
+
+#: ../../source/community/contributors.md
+msgid "2026/08/07"
+msgstr "2026/08/07"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[60eacbe](https://github.com/vllm-project/vllm-"
+"ascend/commit/60eacbe8bd20ad9dcd7615896184110e556c0584)"
+msgstr ""
+"[60eacbe](https://github.com/vllm-project/vllm-"
+"ascend/commit/60eacbe8bd20ad9dcd7615896184110e556c0584)"
+
+#: ../../source/community/contributors.md
+msgid "514"
+msgstr "514"
+
+#: ../../source/community/contributors.md
+msgid "[@xqchen7](https://github.com/xqchen7)"
+msgstr "[@xqchen7](https://github.com/xqchen7)"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[7c0f6e6](https://github.com/vllm-project/vllm-"
+"ascend/commit/7c0f6e6d8cc3134019ea6ebd71a3dad6733492e5)"
+msgstr ""
+"[7c0f6e6](https://github.com/vllm-project/vllm-"
+"ascend/commit/7c0f6e6d8cc3134019ea6ebd71a3dad6733492e5)"
+
+#: ../../source/community/contributors.md
+msgid "513"
+msgstr "513"
+
+#: ../../source/community/contributors.md
+msgid "[@Karryking3](https://github.com/Karryking3)"
+msgstr "[@Karryking3](https://github.com/Karryking3)"
+
+#: ../../source/community/contributors.md
+msgid "2026/08/06"
+msgstr "2026/08/06"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[bb630a6](https://github.com/vllm-project/vllm-"
+"ascend/commit/bb630a62a210059ba04041bdb952e3fca22f94df)"
+msgstr ""
+"[bb630a6](https://github.com/vllm-project/vllm-"
+"ascend/commit/bb630a62a210059ba04041bdb952e3fca22f94df)"
+
+#: ../../source/community/contributors.md
+msgid "512"
+msgstr "512"
+
+#: ../../source/community/contributors.md
+msgid "[@ella1107](https://github.com/ella1107)"
+msgstr "[@ella1107](https://github.com/ella1107)"
+
+#: ../../source/community/contributors.md
+msgid "2026/07/30"
+msgstr "2026/07/30"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[71d136c](https://github.com/vllm-project/vllm-"
+"ascend/commit/71d136ca26c4692db6b1e5bd07f507b73f09887b)"
+msgstr ""
+"[71d136c](https://github.com/vllm-project/vllm-"
+"ascend/commit/71d136ca26c4692db6b1e5bd07f507b73f09887b)"
+
+#: ../../source/community/contributors.md
+msgid "511"
+msgstr "511"
+
+#: ../../source/community/contributors.md
+msgid "[@axx-ty911](https://github.com/axx-ty911)"
+msgstr "[@axx-ty911](https://github.com/axx-ty911)"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[7890de8](https://github.com/vllm-project/vllm-"
+"ascend/commit/7890de8eb72ff669c4962ff379090a14dc19b21a)"
+msgstr ""
+"[7890de8](https://github.com/vllm-project/vllm-"
+"ascend/commit/7890de8eb72ff669c4962ff379090a14dc19b21a)"
+
+#: ../../source/community/contributors.md
+msgid "510"
+msgstr "510"
+
+#: ../../source/community/contributors.md
+msgid "[@ffggs](https://github.com/ffggs)"
+msgstr "[@ffggs](https://github.com/ffggs)"
+
+#: ../../source/community/contributors.md
+msgid "2026/07/29"
+msgstr "2026/07/29"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[5cf0420](https://github.com/vllm-project/vllm-"
+"ascend/commit/5cf0420ab3a4ca5f8ba2a707e4e5c31eef1cc968)"
+msgstr ""
+"[5cf0420](https://github.com/vllm-project/vllm-"
+"ascend/commit/5cf0420ab3a4ca5f8ba2a707e4e5c31eef1cc968)"
+
+#: ../../source/community/contributors.md
+msgid "509"
+msgstr "509"
+
+#: ../../source/community/contributors.md
+msgid "[@jiaqi-lee](https://github.com/jiaqi-lee)"
+msgstr "[@jiaqi-lee](https://github.com/jiaqi-lee)"
+
+#: ../../source/community/contributors.md
+msgid "2026/07/25"
+msgstr "2026/07/25"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[5225ae2](https://github.com/vllm-project/vllm-"
+"ascend/commit/5225ae20fb09aa41cc3278b294aad23c9dc33f22)"
+msgstr ""
+"[5225ae2](https://github.com/vllm-project/vllm-"
+"ascend/commit/5225ae20fb09aa41cc3278b294aad23c9dc33f22)"
+
+#: ../../source/community/contributors.md
+msgid "508"
+msgstr "508"
+
+#: ../../source/community/contributors.md
+msgid "[@Oranbean258](https://github.com/Oranbean258)"
+msgstr "[@Oranbean258](https://github.com/Oranbean258)"
+
+#: ../../source/community/contributors.md
+msgid "2026/07/23"
+msgstr "2026/07/23"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[e6f3f49](https://github.com/vllm-project/vllm-"
+"ascend/commit/e6f3f4954602a3d2fc41857e0c61806b9c8840ff)"
+msgstr ""
+"[e6f3f49](https://github.com/vllm-project/vllm-"
+"ascend/commit/e6f3f4954602a3d2fc41857e0c61806b9c8840ff)"
+
+#: ../../source/community/contributors.md
+msgid "507"
+msgstr "507"
+
+#: ../../source/community/contributors.md
+msgid "[@lyur01](https://github.com/lyur01)"
+msgstr "[@lyur01](https://github.com/lyur01)"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[f9602a1](https://github.com/vllm-project/vllm-"
+"ascend/commit/f9602a13c52359fe1b56dc8318436d31f03012ba)"
+msgstr ""
+"[f9602a1](https://github.com/vllm-project/vllm-"
+"ascend/commit/f9602a13c52359fe1b56dc8318436d31f03012ba)"
+
+#: ../../source/community/contributors.md
+msgid "506"
+msgstr "506"
+
+#: ../../source/community/contributors.md
+msgid "[@zhangjiale-zjl](https://github.com/zhangjiale-zjl)"
+msgstr "[@zhangjiale-zjl](https://github.com/zhangjiale-zjl)"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[9d03a3a](https://github.com/vllm-project/vllm-"
+"ascend/commit/9d03a3a682d196cb534885a7cbdf86ef0b0694aa)"
+msgstr ""
+"[9d03a3a](https://github.com/vllm-project/vllm-"
+"ascend/commit/9d03a3a682d196cb534885a7cbdf86ef0b0694aa)"
+
+#: ../../source/community/contributors.md
+msgid "505"
+msgstr "505"
+
+#: ../../source/community/contributors.md
+msgid "[@aisong1988](https://github.com/aisong1988)"
+msgstr "[@aisong1988](https://github.com/aisong1988)"
+
+#: ../../source/community/contributors.md
+msgid "2026/07/22"
+msgstr "2026/07/22"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[c926c21](https://github.com/vllm-project/vllm-"
+"ascend/commit/c926c213cbf2ca0c1d13d4bdaea97d39a5748b15)"
+msgstr ""
+"[c926c21](https://github.com/vllm-project/vllm-"
+"ascend/commit/c926c213cbf2ca0c1d13d4bdaea97d39a5748b15)"
+
+#: ../../source/community/contributors.md
+msgid "504"
+msgstr "504"
+
+#: ../../source/community/contributors.md
+msgid "[@q664171689](https://github.com/q664171689)"
+msgstr "[@q664171689](https://github.com/q664171689)"
+
+#: ../../source/community/contributors.md
+msgid "2026/07/18"
+msgstr "2026/07/18"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[ebad45e](https://github.com/vllm-project/vllm-"
+"ascend/commit/ebad45e3666f8453e045ade27d02b47a7fe1669c)"
+msgstr ""
+"[ebad45e](https://github.com/vllm-project/vllm-"
+"ascend/commit/ebad45e3666f8453e045ade27d02b47a7fe1669c)"
+
+#: ../../source/community/contributors.md
+msgid "503"
+msgstr "503"
+
+#: ../../source/community/contributors.md
+msgid "[@qijiajin](https://github.com/qijiajin)"
+msgstr "[@qijiajin](https://github.com/qijiajin)"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[d42948a](https://github.com/vllm-project/vllm-"
+"ascend/commit/d42948ac2c1cba80fe30acd0bd61e4991beb58d2)"
+msgstr ""
+"[d42948a](https://github.com/vllm-project/vllm-"
+"ascend/commit/d42948ac2c1cba80fe30acd0bd61e4991beb58d2)"
+
+#: ../../source/community/contributors.md
+msgid "502"
+msgstr "502"
+
+#: ../../source/community/contributors.md
+msgid "[@Wyz-134](https://github.com/Wyz-134)"
+msgstr "[@Wyz-134](https://github.com/Wyz-134)"
+
+#: ../../source/community/contributors.md
+msgid "2026/07/17"
+msgstr "2026/07/17"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[9b8423e](https://github.com/vllm-project/vllm-"
+"ascend/commit/9b8423e15a836f1b011b61aece5305459f939c32)"
+msgstr ""
+"[9b8423e](https://github.com/vllm-project/vllm-"
+"ascend/commit/9b8423e15a836f1b011b61aece5305459f939c32)"
+
+#: ../../source/community/contributors.md
+msgid "501"
+msgstr "501"
+
+#: ../../source/community/contributors.md
+msgid "[@zh98530](https://github.com/zh98530)"
+msgstr "[@zh98530](https://github.com/zh98530)"
+
+#: ../../source/community/contributors.md
+msgid ""
+"[a272c88](https://github.com/vllm-project/vllm-"
+"ascend/commit/a272c88a5c6560c2ef655b05970a05b895d342e4)"
+msgstr ""
+"[a272c88](https://github.com/vllm-project/vllm-"
+"ascend/commit/a272c88a5c6560c2ef655b05970a05b895d342e4)"
 
 #: ../../source/community/contributors.md
 msgid "500"

@@ -168,6 +168,8 @@ Then you can install `vllm` and `vllm-ascend` from a **pre-built wheel** using o
 ::::{tab-item} Original installation
 :sync: original
 
+Currently, this installation method supports only A2. For A3, Atlas 300I DUO, Atlas 200I Pro, or 950DT, use a pre-built image, uv-wheelnext, or source installation.
+
 ```{code-block} bash
    :substitutions:
 
@@ -176,7 +178,6 @@ pip install vllm==|pip_vllm_version|
 
 # Install vllm-project/vllm-ascend.
 pip install \
---extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/variant \
 --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
 vllm-ascend==|pip_vllm_ascend_version|
 
@@ -204,7 +205,7 @@ pip install vllm==|pip_vllm_version|
 # Install vllm-project/vllm-ascend from wheelnext index.
 uv pip install --system \
 --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/variant \
---extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
+--find-links https://mirrors.huaweicloud.com/ascend/repos/pypi/triton-ascend/ \
 --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
 vllm-ascend==|pip_vllm_ascend_version|
 
@@ -289,8 +290,8 @@ Supported images as following.
 | vllm-ascend:{{ vllm_ascend_version }}-openeuler | Atlas A2 | openEuler |
 | vllm-ascend:{{ vllm_ascend_version }}-a3 | Atlas A3 | Ubuntu |
 | vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler | Atlas A3 | openEuler |
-| vllm-ascend:{{ vllm_ascend_version }}-310p | Atlas inference products | Ubuntu |
-| vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler | Atlas inference products | openEuler |
+| vllm-ascend:{{ vllm_ascend_version }}-310p | Atlas 300I DUO | Ubuntu |
+| vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler | Atlas 300I DUO | openEuler |
 | vllm-ascend:{{ vllm_ascend_version }}-a5 | Atlas 950DT | Ubuntu |
 | vllm-ascend:{{ vllm_ascend_version }}-a5-openeuler | Atlas 950DT | openEuler |
 
@@ -458,6 +459,16 @@ If you encounter a connection error with Hugging Face (e.g., `We couldn't connec
 export VLLM_USE_MODELSCOPE=True
 pip install modelscope
 python example.py
+```
+
+```{note}
+If you encounter custom-op security verification errors while running inference on Atlas 950DT, refer to [Pooling enables UB and UBoE for 950DT and 950PR](https://gitcode.com/Ascend/memcache/wiki/%E6%B1%A0%E5%8C%96%E4%BD%BF%E8%83%BD950DT%E5%92%8C950PR%E7%9A%84UB%E5%92%8CUBoE.md) and run the following commands:
+
+> Each NPU will prompt for confirmation when running the first command. You must manually enter `Y` for all of them.
+
+```bash
+for i in {0..7}; do npu-smi set -t custom-op-secverify-enable -i $i -d 1; done;
+for i in {0..7}; do npu-smi set -t custom-op-secverify-mode -i $i -d 0; done;
 ```
 
 This section shows ascend platform is successfully detected in vllm:

@@ -67,6 +67,22 @@
 #    Future Plan:
 #       Remove this patch when vLLM fix the issue.
 #
+# ** 4. File: platform/patch_shm_broadcast.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.distributed.device_communicators.shm_broadcast.MessageQueue`
+#    Why:
+#       vLLM 0.23.0 local readers can wait indefinitely after a best-effort ZMQ
+#       notification is lost. A caller exception can also leave a read slot
+#       unreleased and block the writer.
+#    How:
+#       Replace timeout_ms and acquire_read with the implementations from the
+#       upstream fix. Idle waits are capped at five seconds, and read-slot cleanup
+#       runs in a finally block.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/45224
+#    Future Plan:
+#       Remove this patch when the supported vLLM release includes PR #45224.
+#
 # ** 5. File: platform/patch_balance_schedule.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core`
@@ -82,6 +98,23 @@
 #       https://github.com/vllm-project/vllm/pull/29721
 #    Future Plan:
 #       Remove this patch when vLLM merge the PR.
+#
+#   2. Disable automatic scheduler preemption on vLLM 0.23.0 PD-disaggregated
+#      prefill nodes.
+#    Why:
+#       Async scheduling can finish the one-token prefill request while memory
+#       pressure preempts it, releasing delayed KV blocks before their block IDs
+#       are sent to the decode node.
+#    How:
+#       When a pure KV producer cannot allocate slots, the default, async, and
+#       profiling-chunk schedulers stop the current step without preempting a
+#       running request; forced prefix-cache reset is rejected until requests
+#       drain.
+#    Related PR (if no, explain why):
+#       No, this is a temporary vLLM 0.23.0 compatibility fix.
+#    Future Plan:
+#       Remove this patch after the upstream scheduler and KV connector handle
+#       async prefill completion and delayed block release atomically.
 #
 # ** 6. File: platform/patch_minimax_m2_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -311,14 +344,22 @@
 #       Upstream vLLM now includes DeepSeek V4 tokenizer/renderer/reasoning
 #       registration, but its streaming tool-call delta parsing does not guarantee
 #       incremental `arguments` emission for long argument payloads.
+#       Strict Chat Completions `required` and named choices generate native DSML,
+#       but the generic required/named parsing expects JSON. Responses required/
+#       named choices still generate JSON, so changing the shared capability flag
+#       would incorrectly route their streaming output through the DSML parser.
 #    How:
 #       Monkey-patch `DeepSeekV4ToolParser` stream parsing to emit tool-call
 #       metadata in the first delta and stream argument fragments incrementally.
+#       Patch `DelegatingParser` dispatch to use native DSML parsing only for
+#       strict DeepSeek V4 Chat Completions required/named requests. Delegate other
+#       requests to the original methods without changing the shared class flag.
 #    Related PR (if no, explain why):
-#       Upstream vLLM main behavior as of current runtime.
+#       No upstream PR yet. Follow up in vLLM core with request-aware dispatch,
+#       then remove this release compatibility patch after backport.
 #    Future Plan:
-#       Remove this patch if upstream streaming behavior is updated to satisfy the
-#       same DeepSeek DSML incrementality contract.
+#       Remove this patch once upstream handles both the DeepSeek DSML
+#       incrementality contract and strict required/named routing.
 #
 # ** 12a. File: platform/patch_minimax_m2_tool_call_parser.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
