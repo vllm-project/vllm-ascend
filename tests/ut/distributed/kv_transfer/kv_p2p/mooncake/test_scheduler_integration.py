@@ -131,6 +131,14 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
             block_hasher=get_request_block_hasher(hash_size, sha256, config.num_hash_lookahead_tokens),
         )
         scheduler.add_request(request)
+        # TEMP-DIAG: what did the factory resolve on this lane?
+        print(
+            f"[DIAG-add] req={req_id} connector={type(scheduler.connector).__name__} "
+            f"scheduler={type(scheduler.connector.connector_scheduler).__name__} "
+            f"need_truncate={scheduler.connector.connector_scheduler.need_truncate} "
+            f"params={request.kv_transfer_params} prompt={request.num_prompt_tokens}",
+            flush=True,
+        )
         starts = []
         for _ in range(12):
             output = scheduler.schedule()
@@ -154,6 +162,10 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
                         f"[DIAG-test] req={req_id} status={request.status} "
                         f"prompt={request.num_prompt_tokens} computed={request.num_computed_tokens} "
                         f"max_tokens={request.max_tokens} in_requests={req_id in scheduler.requests} "
+                        f"connector={type(scheduler.connector).__name__} "
+                        f"scheduler={type(scheduler.connector.connector_scheduler).__name__} "
+                        f"need_truncate={scheduler.connector.connector_scheduler.need_truncate} "
+                        f"params={request.kv_transfer_params} "
                         f"kv_transfer_req_ids={sorted(scheduler._kv_transfer_req_ids)} "
                         f"finished_req_ids={sorted(scheduler.finished_req_ids)}",
                         flush=True,
