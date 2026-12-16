@@ -918,10 +918,12 @@ def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_sk
         assert debugger.stop.call_count == 2
 
 
-def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_gate):
-    debugger = Mock(spec=["start", "step"])
+@pytest.mark.parametrize("graph_dump", [False, True])
+def test_pp_pooling_dump_finalizes_once_per_step(graph_dump, stub_dp_skip_gate):
+    debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
     runner.is_pooling_model = True
+    runner._debugger_started = graph_dump
     scheduler_output = SimpleNamespace(
         disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
@@ -929,13 +931,19 @@ def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_
     )
     intermediate = IntermediateTensors({"hidden": torch.zeros(1, 2)})
 
-    with patch.object(GPUModelRunner, "execute_model", return_value=intermediate):
-        output = runner.execute_model(scheduler_output)
+    with (
+        patch.object(GPUModelRunner, "execute_model", return_value=intermediate),
+        patch.object(GPUModelRunner, "pool", return_value="pooled"),
+    ):
+        for step in range(2):
+            assert runner.execute_model(scheduler_output) is intermediate
+            assert debugger.step.call_count == step
+            assert runner.pool() == "pooled"
+            assert debugger.step.call_count == step + 1
 
-    assert output is intermediate
-    debugger.start.assert_called_once()
-    # Non-last pooling ranks return before the worker calls pool().
-    debugger.step.assert_called_once_with()
+    assert debugger.start.call_count == (0 if graph_dump else 2)
+    if not graph_dump:
+        assert debugger.stop.call_count == 2
 
 
 def test_sample_tokens_closes_dump_cycle_on_last_rank():

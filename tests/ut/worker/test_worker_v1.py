@@ -64,6 +64,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     output = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
                     output.kv_connector_output = None
                     worker.model_runner = MagicMock()
+                    worker.model_runner.is_pooling_model = False
                     worker.model_runner.execute_model.return_value = output
                     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=int(forward_pass))
 
@@ -1155,6 +1156,7 @@ class TestNPUWorker(TestBase):
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.is_pooling_model = False
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"

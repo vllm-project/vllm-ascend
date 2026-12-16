@@ -899,13 +899,8 @@ class NPUModelRunner(GPUModelRunner):
             self.model.compute_logits(self.execute_model_state.hidden_states[dummy_indices])
         self.kvpp.complete_forward()
 
-        if dump_forward:
-            if dummy_run:
-                self._finalize_dump_data(dump=False)
-            elif isinstance(output, IntermediateTensors) and self.is_pooling_model:
-                # Non-last pooling ranks do not reach pool(). Decoding ranks
-                # finalize after sample_tokens(), including non-last PP ranks.
-                self._finalize_dump_data()
+        if dump_forward and dummy_run:
+            self._finalize_dump_data(dump=False)
 
         return output
 
