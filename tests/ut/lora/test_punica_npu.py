@@ -791,3 +791,64 @@ def test_bmm_expand_slice_matches_fused_kernel_on_npu(pattern, y_init):
     assert torch.equal(y_kernel.cpu()[inactive], y_cpu[inactive])
     assert torch.equal(y_fallback.cpu()[inactive], y_cpu[inactive])
     torch.testing.assert_close(y_fallback.cpu(), y_kernel.cpu(), rtol=2e-2, atol=2e-2)
+
+
+# ---------------------------------------------------------------------------
+# Dispatch routing: the semantics matrix above calls the fallback op directly,
+# so these tests pin the wrapper-level guard that routes rank > slice width to
+# it. Without them a broken guard (e.g. an inverted comparison) would leave the
+# matrix green while production crashes on the fused kernel's TORCH_CHECK.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize("add_inputs", [True, False])
+def test_expand_slice_dispatch_routes_rank_gt_slice_to_fallback(is_prefill, add_inputs):
+    from vllm_ascend.lora import punica_npu
+
+    wrapper = _make_wrapper(is_prefill=is_prefill)
+    wrapper._token_lora_indices = torch.tensor([0, -1, 1, 0])
+    torch.manual_seed(3)
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.randn(4, 64, dtype=torch.bfloat16)
+    y_before = y.clone()
+
+    with patch.object(punica_npu, "_lora_bmm_expand_slice_op", wraps=punica_npu._lora_bmm_expand_slice_op) as op:
+        wrapper._apply_expand(y, x, w, 16, 24, add_inputs)
+
+    op.assert_called_once()
+    wrapper.bgmv_expand_slice.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+    # the real op ran: the inactive row is bit-identical on both write modes
+    assert torch.equal(y[1], y_before[1])
+
+
+@pytest.mark.parametrize(("rank", "slice_size"), [(32, 32), (16, 24)])
+def test_expand_slice_dispatch_keeps_fused_path_at_rank_le_slice(rank, slice_size):
+    wrapper = _make_wrapper()
+    x = torch.randn(4, rank, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, slice_size, rank, dtype=torch.bfloat16)
+    y = torch.zeros(4, 64, dtype=torch.bfloat16)
+
+    with patch("vllm_ascend.lora.punica_npu._lora_bmm_expand_slice_op") as op:
+        wrapper._apply_expand(y, x, w, 16, slice_size, True)
+
+    op.assert_not_called()
+    wrapper.bgmv_expand_slice.assert_called_once()
+
+
+def test_expand_slice_dispatch_no_lora_prefill_short_circuits():
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True)
+    torch.manual_seed(4)
+    x = torch.randn(4, 32, dtype=torch.bfloat16)
+    w = torch.randn(2, 1, 24, 32, dtype=torch.bfloat16)
+    y = torch.randn(4, 64, dtype=torch.bfloat16)
+    y_before = y.clone()
+
+    with patch("vllm_ascend.lora.punica_npu._lora_bmm_expand_slice_op") as op:
+        wrapper._apply_expand(y, x, w, 16, 24, False)
+
+    op.assert_not_called()
+    wrapper.sgmv_expand_slice.assert_not_called()
+    assert torch.equal(y, y_before)
