@@ -354,7 +354,7 @@ class AscendPCPManager(PCPManager):
             # Ranks without tokens still need a placeholder row.
             active = owners >= 0
             ranks = owners[active]
-            tokens_by_rank = np.zeros(self.pcp_world_size, dtype=np.int64)
+            tokens_by_rank: npt.NDArray[np.int64] = np.zeros(self.pcp_world_size, dtype=np.int64)
             np.add.at(tokens_by_rank, ranks, counts[active])
             rows_by_rank = np.bincount(ranks, minlength=self.pcp_world_size)
             return int(tokens_by_rank.max()), max(1, int(rows_by_rank.max()))
@@ -468,7 +468,7 @@ class AscendPCPManager(PCPManager):
         with fewer decode rows, breaking ties by their estimated work. Keep
         round-robin if placement fails or the new peak is too high.
         """
-        round_robin = np.full(len(counts), -1, dtype=np.int32)
+        round_robin: npt.NDArray[np.int32] = np.full(len(counts), -1, dtype=np.int32)
         round_robin[decode_indices] = np.arange(len(decode_indices)) % self.pcp_world_size
         if len(decode_indices) <= 1 or self.pcp_world_size == 1:
             return round_robin
@@ -560,7 +560,8 @@ class AscendPCPManager(PCPManager):
             (int(req_idx), 0, int(num_scheduled_tokens[req_idx])) for req_idx in np.flatnonzero(owners == rank)
         )
         if not is_prefilling.any():
-            return decode_chunks
+            yield from decode_chunks
+            return
 
         # Keep upstream offsets even for short prefills with fewer chunks than ranks.
         prefill_chunks = (
@@ -568,7 +569,7 @@ class AscendPCPManager(PCPManager):
             for chunk in super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             if is_prefilling[chunk[0]]
         )
-        return merge(prefill_chunks, decode_chunks, key=itemgetter(0))
+        yield from merge(prefill_chunks, decode_chunks, key=itemgetter(0))
 
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
