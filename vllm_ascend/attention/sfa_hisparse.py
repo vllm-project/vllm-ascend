@@ -893,6 +893,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     resolve_residency = cache.resolve_residency
                     host_block_table = cache.host_block_table
                 assert host_block_table is not None
+                # A draft layer keeps the swap_in path every step and owns hot
+                # rows that only the resolver writes; any other layer reaching
+                # this branch fell back, and the two hot bookkeepings part here.
+                fused = getattr(cache.runtime.cache_ops, "fused", None)
+                if fused is not None and not cache.draft_layer:
+                    fused.on_native_decode(cache.runtime)
                 # Keep mixed prefill/decode batches on the NPU residency resolver.
                 # The generic index-group resident shortcut uses the CUDA sparse
                 # index converter when a batch also contains prefill tokens.
