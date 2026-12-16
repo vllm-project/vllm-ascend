@@ -39,16 +39,16 @@ applies. In addition:
 
 A standalone operator can live directly under `vllm_ascend/ops/tilelang/`. Group related implementations by function or algorithm family.
 
-In this example, one model uses two operators. The prefill and decode kernels for recurrent attention share the helpers in `_state_layout.py`. The independent normalization operator fits in a single module. Both operator documents live under `docs/`.
+This illustrative layout shows two operators used by the same model. RMSNorm fits in a single module, `rms_norm.py`. The prefill and decode kernels for recurrent attention share the helpers in `_state_layout.py`. Both operator documents live under `docs/`.
 
 ```text
 vllm_ascend/ops/tilelang/
 ├── README.md
 ├── __init__.py
 ├── docs/
-│   ├── normalization.md
+│   ├── rms_norm.md
 │   └── recurrent_attention.md
-├── normalization.py
+├── rms_norm.py
 └── recurrent_attention/
     ├── __init__.py
     ├── _state_layout.py
