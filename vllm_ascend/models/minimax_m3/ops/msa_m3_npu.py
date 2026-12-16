@@ -714,10 +714,15 @@ def minimax_m3_index_decode_sharded(
     local_blocks: int,
     local_page_limits: torch.Tensor,
     local_start_loc: torch.Tensor,
+    expand_cache: list[torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exchange local TopK using the builder's zero start buffer, then restore MSA pages."""
     group = get_tp_group()
-    if local_blocks == 0 and decode_query_len > 1:
+    if expand_cache is not None and expand_cache[0] is not None:
+        # Same step, later layer: every expand input (seq_lens, shapes,
+        # tables) is step-constant, so reuse the first layer's result.
+        local_seq_lens, local_table, local_start_loc, cu_seqlens_q = expand_cache
+    elif local_blocks == 0 and decode_query_len > 1:
         # Sharding changes causal offsets. Score each query against its own
         # visible prefix so a partial tail cannot expose later queries' keys.
         offsets = torch.arange(1, decode_query_len + 1, dtype=seq_lens.dtype, device=seq_lens.device)
@@ -728,6 +733,8 @@ def minimax_m3_index_decode_sharded(
         local_table = local_table.repeat_interleave(decode_query_len, dim=0)
         local_start_loc = local_start_loc.repeat_interleave(decode_query_len)
         cu_seqlens_q = torch.arange(idx_q.shape[0] + 1, dtype=cu_seqlens_q.dtype, device=cu_seqlens_q.device)
+        if expand_cache is not None:
+            expand_cache[:] = [local_seq_lens, local_table, local_start_loc, cu_seqlens_q]
     columns, values = _minimax_m3_index_score_topk(
         idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None, topk=topk, return_values=True
     )
