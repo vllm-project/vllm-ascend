@@ -17,8 +17,8 @@ _parser.add_argument(
 _args = _parser.parse_args()
 _errors_file = _args.errors_file
 
-TEST_CONFIG = ".github/workflows/scripts/test_config.yaml"
-ESTIMATED_TIMES = ".github/workflows/scripts/estimated_times.yaml"
+TEST_CONFIG = ".github/workflows/configs/test_config.yaml"
+ESTIMATED_TIMES = ".github/workflows/configs/estimated_times.yaml"
 # The marker report is warning-only and routinely lists hundreds of tests.
 # Printing them all pushes the errors that actually fail the job out of the
 # short output tail GitHub shows next to a failed step.
