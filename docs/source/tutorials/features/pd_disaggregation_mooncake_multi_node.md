@@ -795,6 +795,8 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
 
 #### 6.1.2 Non-layerwise
 
+MooncakeConnectorV1 infers local DP and TP sizes from the vLLM launch arguments and `kv_role`. The prefiller sends its topology with each request, so the decoder can use a different TP size. To enable automatic inference, omit all four `prefill` and `decode` DP and TP values from `kv_connector_extra_config`.
+
 === "Prefiller node 1"
 
     ```shell
@@ -833,17 +835,7 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",
       "kv_role": "kv_producer",
-      "kv_port": "36000",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
+      "kv_port": "36000"
       }'
     ```
 
@@ -885,17 +877,7 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",
       "kv_role": "kv_producer",
-      "kv_port": "36100",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
+      "kv_port": "36100"
       }'
     ```
 
@@ -937,17 +919,7 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",
       "kv_role": "kv_consumer",
-      "kv_port": "36200",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
+      "kv_port": "36200"
       }'
     ```
 
@@ -989,17 +961,7 @@ We can run the following scripts to launch a server on the prefiller/decoder nod
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",
       "kv_role": "kv_consumer",
-      "kv_port": "36200",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 2,
-                        "tp_size": 8
-                 },
-                 "decode": {
-                        "dp_size": 32,
-                        "tp_size": 1
-                 }
-          }
+      "kv_port": "36200"
       }'
     ```
 

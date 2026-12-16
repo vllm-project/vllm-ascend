@@ -65,6 +65,10 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.topology import (
+    resolve_pd_topology,
+    validate_remote_prefill_tp_size,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     MOONCAKE_RECEIVE_MAX_WORKERS,
     global_te,
@@ -146,6 +150,8 @@ class ReqMeta:
     do_virtual: bool = False
     remote_group_page_tokens: list[int] | None = None
     remote_group_first_pages: list[int] | None = None
+    remote_dp_size: int | None = None
+    remote_pp_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1631,6 +1637,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_pcp_size=kv_transfer_params.get("remote_pcp_size", 1),
             remote_dcp_size=kv_transfer_params.get("remote_dcp_size", 1),
             remote_ptp_size=kv_transfer_params.get("remote_ptp_size"),
+            remote_dp_size=kv_transfer_params.get("remote_dp_size"),
+            remote_pp_size=kv_transfer_params.get("remote_pp_size"),
             remote_multi_nodes_meta_mapping=kv_transfer_params.get("remote_multi_nodes_meta_mapping", {}),
             num_prompt_blocks=kv_transfer_params.get("num_prompt_blocks", 0),
             remote_block_size=kv_transfer_params.get("remote_block_size", 0),
@@ -1792,6 +1800,8 @@ class MooncakeConnectorScheduler:
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        self.dp_size = vllm_config.parallel_config.data_parallel_size
+        self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.max_device_id = (
             vllm_config.parallel_config.tensor_parallel_size
             * vllm_config.parallel_config.data_parallel_size
@@ -2123,6 +2133,8 @@ class MooncakeConnectorScheduler:
             remote_pcp_size=self.pcp_size,
             remote_dcp_size=self.dcp_size,
             remote_ptp_size=self.tp_size,
+            remote_dp_size=self.dp_size,
+            remote_pp_size=self.pp_size,
             last_token_id=request.output_token_ids[-1],
             remote_multi_nodes_meta_mapping=self.multi_nodes_meta_mapping,
             num_prompt_blocks=num_prompt_blocks,
@@ -2291,26 +2303,16 @@ class MooncakeConnectorWorker:
         self.remote_port_send_num: dict[str, dict[int, RemotePortInfo]] = {}
 
     def _get_prefill_decode_size(self, vllm_config: VllmConfig):
-        # get prefill tp and dp size from extra config
-        prefill_parallel_config: dict[str, Any] = vllm_config.kv_transfer_config.get_from_extra_config("prefill", {})
-
-        assert "tp_size" in prefill_parallel_config
-        self._prefill_tp_size = prefill_parallel_config["tp_size"]
-
-        assert "dp_size" in prefill_parallel_config
-        self._prefill_dp_size = prefill_parallel_config["dp_size"]
-        # get prefill pp size from extra config
-        self._prefill_pp_size = prefill_parallel_config.get("pp_size", 1)
-        # get decode tp and dp size from extra config
-        decode_parallel_config: dict[str, Any] = vllm_config.kv_transfer_config.get_from_extra_config("decode", {})
-        assert "tp_size" in decode_parallel_config
-        self._decode_tp_size = decode_parallel_config["tp_size"]
-        assert "dp_size" in decode_parallel_config
-        self._decode_dp_size = decode_parallel_config["dp_size"]
-        # get prefill pp size from extra config
-        self._decode_pp_size = decode_parallel_config.get("pp_size", 1)
-        assert self._decode_pp_size == 1, "decode pp size must be 1"
-        self._prefill_pp_layer_partition = prefill_parallel_config.get("pp_layer_partition")
+        topology = resolve_pd_topology(vllm_config)
+        self._prefill_tp_size = topology.prefill_tp_size
+        self._prefill_dp_size = topology.prefill_dp_size
+        self._prefill_pp_size = topology.prefill_pp_size
+        self._decode_tp_size = topology.decode_tp_size
+        self._decode_dp_size = topology.decode_dp_size
+        self._decode_pp_size = topology.decode_pp_size
+        if self._decode_pp_size != 1:
+            raise ValueError("decode pp size must be 1")
+        self._prefill_pp_layer_partition = topology.prefill_pp_layer_partition
 
     @staticmethod
     def _serialize_kv_group_spec(
@@ -3177,8 +3179,9 @@ class MooncakeConnectorWorker:
                 token counts.
 
         Returns:
-            A tuple of three aligned lists. Index ``i`` describes one transfer
-            shard for this local D-side rank:
+            A tuple containing three aligned lists plus per-P-rank done
+            counts. Index ``i`` describes one transfer shard for this local
+            D-side rank:
             * remote_handshake_port_list[i]: remote P worker handshake ports
               to pull from. The inner list length is the number of TP pulls
               needed for that shard.
@@ -3208,6 +3211,7 @@ class MooncakeConnectorWorker:
             meta.remote_block_ids = tuple([] for _ in range(num_groups))
 
         prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
+        prefill_pp_size: int = getattr(meta, "remote_pp_size", None) or self._prefill_pp_size
 
         is_decode_only_dcp = self.dcp_size > 1 and meta.remote_dcp_size == 1
         if is_decode_only_dcp:
@@ -3216,9 +3220,11 @@ class MooncakeConnectorWorker:
             if self._is_hma_required or any(
                 is_dcp_replicated_attention_group(spec) for spec, _ in self.kv_group2layeridx.values()
             ):
-                chosen_rank_list, _ = self._get_hybrid_remote_rank_group_pulls(req_id, prefill_tp_size)
+                chosen_rank_list, _ = self._get_hybrid_remote_rank_group_pulls(
+                    req_id, prefill_tp_size, prefill_pp_size=prefill_pp_size
+                )
             else:
-                chosen_rank_list = self._get_remote_rank(req_id, prefill_tp_size)
+                chosen_rank_list = self._get_remote_rank(req_id, prefill_tp_size, prefill_pp_size)
 
             # Select the same TP rank in the chosen PCP replica.
             # E.g. TP2/PP1, PCP rank 1, TP rank 1: offset = 2, port = base + 3.
@@ -3717,6 +3723,7 @@ class MooncakeConnectorWorker:
         remote_base_port: int,
         remote_pcp_size: int = 1,
         remote_dcp_size: int = 1,
+        prefill_pp_size: int | None = None,
     ) -> list[list[list[GroupPull]]]:
         """Build per-port KV cache group pull descriptors.
 
@@ -3741,6 +3748,8 @@ class MooncakeConnectorWorker:
             this pull is the final pull for the group. The final-pull flag is
             used by the receiver to decide when group reformatting can run.
         """
+        if prefill_pp_size is None:
+            prefill_pp_size = self._prefill_pp_size
         if self._is_hma_required or any(
             is_dcp_replicated_attention_group(spec) for spec, _ in self.kv_group2layeridx.values()
         ):
@@ -3748,7 +3757,9 @@ class MooncakeConnectorWorker:
                 # The table uses TP/PP ranks without PCP replica offsets.
                 # Undo the offset added by _get_kv_split_metadata, keeping the PP stage.
                 # E.g. TP2/PP1, PCP rank 1: port base + 3 maps back to rank 3 - 2 = 1.
-                _, rank_group_pulls = self._get_hybrid_remote_rank_group_pulls(req_id, prefill_tp_size)
+                _, rank_group_pulls = self._get_hybrid_remote_rank_group_pulls(
+                    req_id, prefill_tp_size, prefill_pp_size=prefill_pp_size
+                )
                 pcp_offset = self._get_selected_pcp_rank(req_id, remote_pcp_size) * prefill_tp_size
                 return [
                     [rank_group_pulls[p - remote_base_port - pcp_offset] for p in ports]
@@ -3780,16 +3791,14 @@ class MooncakeConnectorWorker:
             if len(remote_ports) == 1:
                 remote_tp_offsets = [shard_idx % tp_num_need_pulls]
                 prefill_pp_ranks = [
-                    ((remote_ports[0] - remote_base_port) % (prefill_tp_size * self._prefill_pp_size))
-                    // prefill_tp_size
+                    ((remote_ports[0] - remote_base_port) % (prefill_tp_size * prefill_pp_size)) // prefill_tp_size
                 ]
             else:
-                assert len(remote_ports) % tp_num_need_pulls == 0, (
-                    f"tp_num_need_pulls: {tp_num_need_pulls}, remote_ports: {remote_ports}"
-                )
+                if len(remote_ports) % tp_num_need_pulls != 0:
+                    raise ValueError(f"tp_num_need_pulls: {tp_num_need_pulls}, remote_ports: {remote_ports}")
                 remote_tp_offsets = [rank_idx % tp_num_need_pulls for rank_idx in range(len(remote_ports))]
                 prefill_pp_ranks = [
-                    ((remote_port - remote_base_port) % (prefill_tp_size * self._prefill_pp_size)) // prefill_tp_size
+                    ((remote_port - remote_base_port) % (prefill_tp_size * prefill_pp_size)) // prefill_tp_size
                     for remote_port in remote_ports
                 ]
             group_pulls_list.append(
@@ -3805,11 +3814,14 @@ class MooncakeConnectorWorker:
         req_id: str,
         prefill_tp_size: int,
         tp_rank: int | None = None,
+        prefill_pp_size: int | None = None,
     ) -> tuple[list[int], dict[int, list[GroupPull]]]:
         if tp_rank is None:
             tp_rank = self.tp_rank
 
         rank_group_pulls: OrderedDict[int, list[GroupPull]] = OrderedDict()
+        if prefill_pp_size is None:
+            prefill_pp_size = self._prefill_pp_size
         has_mamba_group = any(
             layer_indices and group_spec["kv_cache_spec_type"] == "MambaSpec"
             for group_spec, layer_indices in self.kv_group2layeridx.values()
@@ -3832,7 +3844,7 @@ class MooncakeConnectorWorker:
 
             if group_spec["kv_cache_spec_type"] == "MambaSpec":
                 num_group_pulls = mamba_num_group_pulls
-                for pp_rank in range(self._prefill_pp_size):
+                for pp_rank in range(prefill_pp_size):
                     pp_rank_offset = pp_rank * prefill_tp_size
                     local_tp_offset = tp_rank * num_group_pulls
                     for remote_tp_offset in range(num_group_pulls):
@@ -3863,7 +3875,7 @@ class MooncakeConnectorWorker:
                 replica_offset = random.Random(string_to_int64_hash(req_id)).randrange(mamba_num_group_pulls)
                 chosen_rank_list = [
                     pp_rank * prefill_tp_size + tp_rank * mamba_num_group_pulls + replica_offset
-                    for pp_rank in range(self._prefill_pp_size)
+                    for pp_rank in range(prefill_pp_size)
                 ]
             else:
                 chosen_rank_list = self._get_attention_group_remote_rank(
@@ -3871,11 +3883,13 @@ class MooncakeConnectorWorker:
                     group_spec,
                     prefill_tp_size,
                     tp_rank,
+                    prefill_pp_size,
                 )
-            assert len(chosen_rank_list) == num_group_pulls * self._prefill_pp_size, (
-                f"chosen_rank_list({chosen_rank_list}) does not match num_group_pulls({num_group_pulls}) "
-                f"and prefill pp size({self._prefill_pp_size})."
-            )
+            if len(chosen_rank_list) != num_group_pulls * prefill_pp_size:
+                raise ValueError(
+                    f"chosen_rank_list({chosen_rank_list}) does not match num_group_pulls({num_group_pulls}) "
+                    f"and prefill pp size({prefill_pp_size})."
+                )
             for rank_idx, remote_rank in enumerate(chosen_rank_list):
                 prefill_pp_rank = rank_idx // num_group_pulls
                 add_group_pull(
@@ -3898,7 +3912,8 @@ class MooncakeConnectorWorker:
         prefill_tp_size: int,
     ) -> dict[int, RemotePortInfo]:
         remote_port_send_num: dict[int, RemotePortInfo] = {}
-        num_prefill_workers = prefill_tp_size * self._prefill_pp_size
+        prefill_pp_size = getattr(meta, "remote_pp_size", None) or self._prefill_pp_size
+        num_prefill_workers = prefill_tp_size * prefill_pp_size
         for remote_rank in range(num_prefill_workers):
             remote_port = meta.remote_port + remote_rank
             remote_host, _ = self._get_remote_host_info_by_port(
@@ -3915,6 +3930,7 @@ class MooncakeConnectorWorker:
                 req_id,
                 prefill_tp_size,
                 decode_tp_rank,
+                prefill_pp_size,
             )
             for remote_rank in remote_ranks:
                 port = meta.remote_port + remote_rank
@@ -3985,6 +4001,7 @@ class MooncakeConnectorWorker:
         group_spec: dict[str, Any],
         prefill_tp_size: int,
         tp_rank: int | None = None,
+        prefill_pp_size: int | None = None,
     ) -> list[int]:
         if tp_rank is None:
             tp_rank = self.tp_rank
@@ -3993,6 +4010,7 @@ class MooncakeConnectorWorker:
         return self._get_remote_ranks_for_req(
             req_id,
             prefill_tp_size,
+            prefill_pp_size,
             num_key_value_heads=num_key_value_heads,
             tp_num_need_pulls=num_group_pulls,
             use_mla=self._group_use_mla_rank_routing(group_spec),
@@ -4149,6 +4167,7 @@ class MooncakeConnectorWorker:
                 meta.remote_port,
                 meta.remote_pcp_size,
                 meta.remote_dcp_size,
+                getattr(meta, "remote_pp_size", None),
             )
             if meta.remote_dcp_size > 1:
                 remote_port_send_num = self.remote_port_send_num[meta.remote_engine_id]
@@ -4157,6 +4176,21 @@ class MooncakeConnectorWorker:
                     remote_req_id,
                     meta,
                     prefill_tp_size,
+                )
+            elif (
+                prefill_tp_size != self._prefill_tp_size
+                and self.dcp_size == meta.remote_pcp_size == 1
+                and not self._is_hma_required
+                and not any(is_dcp_replicated_attention_group(spec) for spec, _ in self.kv_group2layeridx.values())
+            ):
+                remote_port_send_num = self._get_remote_port_send_num_for_req(
+                    remote_req_id,
+                    meta.remote_port,
+                    meta.remote_host,
+                    meta.remote_multi_nodes_meta_mapping,
+                    prefill_tp_size,
+                    getattr(meta, "remote_pp_size", None) or self._prefill_pp_size,
+                    meta.remote_pcp_size,
                 )
             else:
                 remote_port_send_num = None
@@ -4230,6 +4264,8 @@ class MooncakeConnectorWorker:
     def _get_tp_num_need_pulls(self, prefill_tp_size: int | None) -> int:
         if prefill_tp_size is None:
             prefill_tp_size = self._prefill_tp_size
+        if self.dcp_size == 1:
+            validate_remote_prefill_tp_size(prefill_tp_size, self._decode_tp_size)
 
         if prefill_tp_size == self._prefill_tp_size:
             return self.tp_num_need_pulls
@@ -4271,6 +4307,28 @@ class MooncakeConnectorWorker:
             return remote_host, remote_engine_id
         return info.get("host", remote_host), info.get("engine_id", remote_engine_id)
 
+    def _get_remote_port_send_num_for_req(
+        self,
+        req_id: str,
+        remote_base_port: int,
+        remote_host: str,
+        remote_multi_nodes_meta_mapping: dict[str, dict[str, Any]],
+        prefill_tp_size: int,
+        prefill_pp_size: int,
+        remote_pcp_size: int,
+    ) -> dict[int, RemotePortInfo]:
+        remote_port_send_num: dict[int, RemotePortInfo] = {}
+        remote_port_count = prefill_tp_size * prefill_pp_size * remote_pcp_size
+        for rank in range(remote_port_count):
+            remote_host_info = remote_multi_nodes_meta_mapping.get(str(rank))
+            host = remote_host if remote_host_info is None else remote_host_info.get("host", remote_host)
+            remote_port_send_num[remote_base_port + rank] = {"num": 0, "host": host}
+
+        chosen_rank_list = sum(self._get_remote_ranks_for_req(req_id, prefill_tp_size, prefill_pp_size), [])
+        for rank in chosen_rank_list:
+            remote_port_send_num[remote_base_port + rank]["num"] += 1
+        return remote_port_send_num
+
     def _prefill_get_remote_rank(self, req_id: str) -> list[int]:
         if self._is_hma_required:
             prefill_ranks: set[int] = set()
@@ -4303,8 +4361,13 @@ class MooncakeConnectorWorker:
         )
         return {rank for remote_ranks in remote_ranks_by_decode_rank for rank in remote_ranks}
 
-    def _get_remote_rank(self, req_id: str, prefill_tp_size: int | None = None) -> list[int]:
-        return self._get_remote_ranks_for_req(req_id, prefill_tp_size)[self.tp_rank]
+    def _get_remote_rank(
+        self,
+        req_id: str,
+        prefill_tp_size: int | None = None,
+        prefill_pp_size: int | None = None,
+    ) -> list[int]:
+        return self._get_remote_ranks_for_req(req_id, prefill_tp_size, prefill_pp_size)[self.tp_rank]
 
     def _get_remote_tp_ranks(
         self,
@@ -4337,12 +4400,16 @@ class MooncakeConnectorWorker:
         self,
         req_id: str,
         prefill_tp_size: int | None = None,
+        prefill_pp_size: int | None = None,
         num_key_value_heads: int | None = None,
         tp_num_need_pulls: int | None = None,
         use_mla: bool | None = None,
     ) -> list[list[int]]:
         if prefill_tp_size is None:
             prefill_tp_size = self._prefill_tp_size
+        if prefill_pp_size is None:
+            prefill_pp_size = self._prefill_pp_size
+        validate_remote_prefill_tp_size(prefill_tp_size, self._decode_tp_size)
         if num_key_value_heads is None:
             if self.vllm_config.model_config.is_deepseek_mla or self.use_sparse:
                 num_key_value_heads = 1
@@ -4358,17 +4425,17 @@ class MooncakeConnectorWorker:
         if prefill_tp_size == self._decode_tp_size:
             sampled_nums = list(
                 map(
-                    lambda tp: [tp + pp * prefill_tp_size for pp in range(self._prefill_pp_size)],
+                    lambda tp: [tp + pp * prefill_tp_size for pp in range(prefill_pp_size)],
                     range(prefill_tp_size),
                 )
             )
             return sampled_nums
         num_kv_head = num_key_value_heads
-        ori_data = np.arange(prefill_tp_size * self._prefill_pp_size)
+        ori_data = np.arange(prefill_tp_size * prefill_pp_size)
         seed = string_to_int64_hash(req_id)
         rand = random.Random(seed)
         # random split prefill tp list
-        ori_data_2d = ori_data.reshape(self._prefill_pp_size, -1)
+        ori_data_2d = ori_data.reshape(prefill_pp_size, -1)
         num_groups = max(
             1, len(ori_data_2d[0]) // num_kv_head
         )  # The number of redundant copies for each KV head within the PP stage
@@ -4385,11 +4452,11 @@ class MooncakeConnectorWorker:
                 tp_num_need_pulls,
                 use_mla,
             )
-            for pp_index in range(self._prefill_pp_size)
+            for pp_index in range(prefill_pp_size)
         ]
         for group_index in range(len(all_results[0])):
             group = []
-            for pp_index in range(self._prefill_pp_size):
+            for pp_index in range(prefill_pp_size):
                 group.extend(all_results[pp_index][group_index])
             sampled_nums.append(group)
         return sampled_nums

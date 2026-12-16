@@ -1,5 +1,7 @@
 # Prefill-Decode Disaggregation (Qwen2.5-VL)
 
+MooncakeConnectorV1 infers local DP and TP sizes from the vLLM launch arguments and `kv_role`. The prefiller sends its topology with each request, so the decoder can use a different TP size. To enable automatic inference, omit all four `prefill` and `decode` DP and TP values from `kv_connector_extra_config`.
+
 ## 1. Introduction
 
 vLLM-Ascend now supports prefill-decode (PD) disaggregation. This guide provides step-by-step instructions to verify this feature in resource-constrained environments.
@@ -175,17 +177,7 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",
       "kv_role": "kv_producer",
-      "kv_port": "30000",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 },
-                 "decode": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 }
-          }
+      "kv_port": "30000"
       }'
     ```
 
@@ -211,17 +203,7 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV1",
       "kv_role": "kv_consumer",
-      "kv_port": "30100",
-      "kv_connector_extra_config": {
-                "prefill": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 },
-                 "decode": {
-                        "dp_size": 1,
-                        "tp_size": 1
-                 }
-          }
+      "kv_port": "30100"
       }'
     ```
 

@@ -1,5 +1,7 @@
 # Mooncake connector deployment Guide
 
+MooncakeConnectorV1 infers local DP and TP sizes from the vLLM launch arguments and `kv_role`. The prefiller sends its topology with each request, so the decoder can use a different TP size. To enable automatic inference, omit all four `prefill` and `decode` DP and TP values from `kv_connector_extra_config`.
+
 The vllm version must be the same as the main branch of vllm-ascend, for example, 2025/07/30. The version is
 
 * vllm: v0.10.1
@@ -44,17 +46,7 @@ vllm serve "/xxxxx/DeepSeek-V2-Lite-Chat" \
   "kv_role": "kv_producer",
   "kv_parallel_size": 1,
   "kv_port": "20001",
-  "kv_rank": 0,
-  "kv_connector_extra_config": {
-            "prefill": {
-                    "dp_size": 2,
-                    "tp_size": 2
-             },
-             "decode": {
-                    "dp_size": 2,
-                    "tp_size": 2
-             }
-      }
+  "kv_rank": 0
   }'
 ```
 
@@ -110,17 +102,7 @@ vllm serve "/xxxxx/DeepSeek-V2-Lite-Chat" \
   "kv_role": "kv_consumer",
   "kv_parallel_size": 1,
   "kv_port": "20002",
-  "kv_rank": 1,
-  "kv_connector_extra_config": {
-            "prefill": {
-                    "dp_size": 2,
-                    "tp_size": 2
-             },
-             "decode": {
-                    "dp_size": 2,
-                    "tp_size": 2
-             }
-      }
+  "kv_rank": 1
   }'
 ```
 

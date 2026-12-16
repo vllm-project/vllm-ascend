@@ -2519,6 +2519,8 @@ class TestMooncakeConnectorMetadata(unittest.TestCase):
                 "remote_pcp_size": 1,
                 "remote_dcp_size": 1,
                 "remote_ptp_size": 2,
+                "remote_dp_size": 3,
+                "remote_pp_size": 1,
             },
         )
 
@@ -2532,6 +2534,8 @@ class TestMooncakeConnectorMetadata(unittest.TestCase):
         self.assertEqual(req_meta.remote_host, "localhost")
         self.assertEqual(req_meta.remote_port, 5000)
         self.assertEqual(req_meta.remote_ptp_size, 2)
+        self.assertEqual(req_meta.remote_dp_size, 3)
+        self.assertEqual(req_meta.remote_pp_size, 1)
 
 
 class TestMooncakeConnectorSchedulerMatchedTokens(unittest.TestCase):
@@ -2913,6 +2917,25 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
         metadata = self.scheduler.build_connector_meta(MockSchedulerOutput())
         self.assertEqual(metadata.requests["req1"].local_block_ids, ([],))
         self.assertEqual(metadata.requests["req1"].num_external_tokens, 0)
+
+    def test_request_finished_returns_remote_topology_metadata(self):
+        self.scheduler.group_transfer_info = [
+            GroupTransferInfo(tokens_per_block=16, blocks_per_window=0, is_state_group=False)
+        ]
+        request = MockRequest(
+            "req1",
+            prompt_token_ids=list(range(32)),
+            kv_transfer_params={"do_remote_decode": True},
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+
+        delay_free, params = self.scheduler.request_finished(request, ([10, 11],))
+
+        self.assertTrue(delay_free)
+        self.assertIsNotNone(params)
+        self.assertEqual(params["remote_ptp_size"], self.config.parallel_config.tensor_parallel_size)
+        self.assertEqual(params["remote_dp_size"], self.config.parallel_config.data_parallel_size)
+        self.assertEqual(params["remote_pp_size"], self.config.parallel_config.pipeline_parallel_size)
 
     def test_get_transfer_block_ids_trims_attention_mtp_blocks(self):
         self.scheduler.group_transfer_info = [
@@ -3413,7 +3436,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = parallel.get
                 with (
                     patch.object(module.global_te, "get_transfer_engine") as backend,
-                    self.assertRaises(AssertionError),
+                    self.assertRaisesRegex(ValueError, rf"Missing: {role}\.{field}"),
                 ):
                     MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
                 backend.assert_not_called()
@@ -3423,7 +3446,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         # Existing V1 constraints, not new compatibility rules invented by UT.
         cases = (
             (2, 4, 1, 1, 1, ValueError, "prefill_tp_size"),
-            (2, 2, 2, 1, 1, AssertionError, "decode pp size must be 1"),
+            (2, 2, 2, 1, 1, ValueError, "decode pp size must be 1"),
             (2, 2, 1, 2, 2, AssertionError, "pp and pcp cannot open in same time"),
         )
         for prefill_tp, decode_tp, decode_pp, local_pp, local_pcp, error, message in cases:
@@ -3480,6 +3503,102 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         worker.register_kv_caches(self.kv_caches)
         self.assertIsNone(worker.kv_send_thread)
         self.assertIsNotNone(worker.kv_recv_thread)
+
+    def test_infer_pd_topology_without_legacy_config_for_producer(self):
+        self.vllm_config.kv_transfer_config.kv_role = "kv_producer"
+        self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = lambda _k, d: d
+        self.vllm_config.parallel_config.data_parallel_size = 4
+        self.vllm_config.parallel_config.data_parallel_size_local = 2
+
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+
+        self.assertEqual(worker._prefill_tp_size, self.vllm_config.parallel_config.tensor_parallel_size)
+        self.assertEqual(worker._prefill_dp_size, self.vllm_config.parallel_config.data_parallel_size)
+        self.assertEqual(worker._decode_tp_size, self.vllm_config.parallel_config.tensor_parallel_size)
+        self.assertEqual(worker._decode_dp_size, self.vllm_config.parallel_config.data_parallel_size)
+
+    def test_infer_pd_topology_without_legacy_config_for_consumer(self):
+        self.vllm_config.kv_transfer_config.kv_role = "kv_consumer"
+        self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = lambda _k, d: d
+        self.vllm_config.parallel_config.data_parallel_size = 8
+        self.vllm_config.parallel_config.data_parallel_size_local = 4
+
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+
+        self.assertEqual(worker._decode_tp_size, self.vllm_config.parallel_config.tensor_parallel_size)
+        self.assertEqual(worker._decode_dp_size, self.vllm_config.parallel_config.data_parallel_size)
+        self.assertEqual(worker._prefill_tp_size, self.vllm_config.parallel_config.tensor_parallel_size)
+        self.assertEqual(worker._prefill_dp_size, self.vllm_config.parallel_config.data_parallel_size)
+
+    def test_incomplete_legacy_pd_topology_raises_clear_error(self):
+        self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = lambda k, d: {
+            "prefill": {"tp_size": 2},
+            "decode": {"tp_size": 2, "dp_size": 1},
+        }.get(k, d)
+
+        with self.assertRaisesRegex(ValueError, "Incomplete legacy kv_connector_extra_config PD topology"):
+            MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+
+    def test_remote_prefill_tp_from_request_metadata_without_legacy_config(self):
+        self.vllm_config.kv_transfer_config.kv_role = "kv_consumer"
+        self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = lambda _k, d: d
+        self.vllm_config.parallel_config.tensor_parallel_size = 4
+        self.vllm_config.model_config.hf_text_config.num_key_value_heads = 4
+        self.vllm_config.model_config.is_deepseek_mla = False
+
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+        worker.tp_num_need_pulls = 1
+        worker.use_sparse = False
+
+        remote_ranks = worker._get_remote_ranks_for_req("test", prefill_tp_size=8)
+
+        self.assertEqual(len(remote_ranks), 4)
+        self.assertTrue(all(len(ranks) == 1 for ranks in remote_ranks))
+        self.assertTrue(all(0 <= ranks[0] < 8 for ranks in remote_ranks))
+        self.assertEqual(len({ranks[0] for ranks in remote_ranks}), 4)
+
+    def test_remote_prefill_tp_smaller_than_decode_tp_raises(self):
+        self.vllm_config.kv_transfer_config.kv_role = "kv_consumer"
+        self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = lambda _k, d: d
+        self.vllm_config.parallel_config.tensor_parallel_size = 4
+
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+        worker.use_sparse = False
+
+        with self.assertRaisesRegex(ValueError, "prefill_tp_size: 2 must be greater than or equal"):
+            worker._get_remote_ranks_for_req("test", prefill_tp_size=2)
+
+    def test_decode_tp_zero_raises_clear_error(self):
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+        worker._decode_tp_size = 0
+
+        with self.assertRaisesRegex(ValueError, "decode_tp_size: 0 must be greater than 0"):
+            worker._get_tp_num_need_pulls(prefill_tp_size=4)
+
+    def test_remote_port_send_num_covers_unpulled_prefill_ranks_for_unequal_tp(self):
+        self.vllm_config.kv_transfer_config.kv_role = "kv_consumer"
+        self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = lambda _k, d: d
+        self.vllm_config.parallel_config.tensor_parallel_size = 4
+        self.vllm_config.model_config.hf_text_config.num_key_value_heads = 4
+        self.vllm_config.model_config.is_deepseek_mla = False
+
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+        worker.use_sparse = False
+
+        remote_port_send_num = worker._get_remote_port_send_num_for_req(
+            "test",
+            remote_base_port=30000,
+            remote_host="localhost",
+            remote_multi_nodes_meta_mapping={},
+            prefill_tp_size=8,
+            prefill_pp_size=1,
+            remote_pcp_size=1,
+        )
+
+        self.assertEqual(set(remote_port_send_num), set(range(30000, 30008)))
+        send_counts = [info["num"] for info in remote_port_send_num.values()]
+        self.assertEqual(send_counts.count(1), 4)
+        self.assertEqual(send_counts.count(0), 4)
 
     def test_register_kv_caches_mla_case(self):
         self.vllm_config.model_config.is_deepseek_mla = True
@@ -4179,6 +4298,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             GroupTransferInfo(8, 2, False),
         ]
         producer.dcp_size = producer.pcp_size = producer.tp_size = 1
+        producer.dp_size = producer.pp_size = 1
         producer.engine_id = "producer"
         producer.side_channel_host = "127.0.0.1"
         producer.side_channel_port = 9000
@@ -4547,6 +4667,52 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     expected_group_ids={0, 1},
                     expected_finishes={0: worker._prefill_pp_size, 1: worker._prefill_pp_size},
                 )
+
+    def test_start_load_kv_counts_inferred_prefill_sources(self):
+        # Each decoder knows only its local TP until it receives the request.
+        case = dict(
+            use_mla=True,
+            num_key_value_heads=1,
+            prefill_tp_size=4,
+            decode_tp_size=4,
+            prefill_pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+        )
+        metadata = MooncakeConnectorMetadata()
+        metadata.add_new_req(
+            request_id="decode",
+            local_block_ids=([20, 21], [40, 41]),
+            num_external_tokens=32,
+            kv_transfer_params=dict(
+                remote_request_id="prefill",
+                remote_engine_id="producer",
+                remote_host="prefill-host",
+                remote_port=31000,
+                remote_pcp_size=1,
+                remote_dcp_size=1,
+                remote_ptp_size=8,
+                remote_block_ids=([10, 11], [30, 31]),
+                remote_block_size=16,
+                num_prompt_blocks=2,
+            ),
+        )
+        metadata.reqs_in_batch = {"decode"}
+        pulls = []
+        for rank in range(4):
+            decoder = self._build_worker_for_pd_case(case, rank)
+            decoder.enable_sfa_dcp_replicated_indexer = False
+            decoder.kv_recv_thread = MagicMock()
+            decoder.start_load_kv(metadata)
+            decoder.kv_recv_thread.add_request.assert_called_once()
+            pulls.append(decoder.kv_recv_thread.add_request.call_args.kwargs)
+        sources = {pull["remote_handshake_port"] for pull in pulls}
+        self.assertEqual(len(sources), 4)
+        for pull in pulls:
+            counts = pull["remote_port_send_num"]
+            self.assertEqual(set(counts), set(range(31000, 31008)))
+            self.assertEqual({port for port, info in counts.items() if info["num"] == 1}, sources)
+            self.assertEqual(sum(info["num"] for info in counts.values()), 4)
 
     def test_start_load_kv_replica_routing_and_completion(self):
         """D pulls and P completion tracking must agree across layouts and batches."""
@@ -4960,7 +5126,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             3: [6, 7],
         }
         worker._get_hybrid_remote_rank_group_pulls = MagicMock(
-            side_effect=lambda _req_id, _prefill_tp_size, decode_tp_rank: (
+            side_effect=lambda _req_id, _prefill_tp_size, decode_tp_rank, _prefill_pp_size: (
                 ranks_by_decode_tp[decode_tp_rank],
                 {},
             )
