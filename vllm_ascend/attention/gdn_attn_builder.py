@@ -1125,7 +1125,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         non_spec_conv1d_cache_indices: torch.Tensor | None = None
         if spec_sequence_masks is not None:
             assert spec_sequence_masks_cpu is not None
-            spec_sequence_masks.copy_(spec_sequence_masks_cpu, non_blocking=True)
+            if num_spec_decodes == spec_sequence_masks_cpu.numel():
+                spec_sequence_masks.fill_(True)
+            else:
+                # The next build can rewrite the CPU scratch before this stream reads it.
+                # Keep the graph destination stable and let the pinned allocator track the transfer.
+                mask = torch.empty_like(spec_sequence_masks_cpu, pin_memory=spec_sequence_masks.device.type != "cpu")
+                mask.copy_(spec_sequence_masks_cpu)
+                spec_sequence_masks.copy_(mask, non_blocking=True)
 
         if spec_sequence_masks is None:
             spec_token_indx = None

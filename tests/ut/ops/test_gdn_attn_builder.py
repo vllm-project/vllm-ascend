@@ -564,6 +564,34 @@ def test_zero_draft_static_decode_keeps_previous_accepted_state(builder_cls, ful
     assert metadata.spec_state_indices_tensor[1, 1] == 105
 
 
+def test_mixed_spec_mask_sources_survive_the_next_build(monkeypatch):
+    """Model a delayed H2D read by retaining the source of each nonblocking mask copy."""
+    device = torch.device("cpu")
+    builder = _make_builder(device=device, num_heads=32, num_speculative_tokens=1, num_speculative_blocks=1)
+    accepted = torch.ones(4, dtype=torch.int32)
+    pending = []
+    copy = torch.Tensor.copy_
+
+    def observe_copy(dst, src, non_blocking=False):
+        if non_blocking and dst.data_ptr() == builder.spec_sequence_masks.data_ptr():
+            pending.append((src, src.clone()))
+        return copy(dst, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", observe_copy)
+    for counts in ([1, -1, 1, -1], [-1, 1, -1, 1], [1, 1, 1, 1]):
+        drafts = torch.tensor(counts, dtype=torch.int32)
+        common = create_common_attn_metadata(BatchSpec([10] * 4, [2] * 4), 16, device)
+        common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(4, 2)
+        common.is_prefilling = drafts < 0
+        metadata = builder.build(0, common, accepted, drafts, num_actual_reqs=4)
+        torch.testing.assert_close(metadata.spec_sequence_masks, drafts >= 0)
+        assert metadata.spec_sequence_masks.data_ptr() == builder.spec_sequence_masks.data_ptr()
+
+    assert pending
+    for source, expected in pending:
+        torch.testing.assert_close(source, expected)
+
+
 def test_mixed_prefill_sentinels_do_not_cancel_live_drafts():
     config = _make_vllm_config(num_speculative_tokens=3)
     spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
