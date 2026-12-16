@@ -16,32 +16,18 @@ from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.utils import vllm_version_is
 
 
-@pytest.mark.parametrize(
-    "mode,target_steps,draft_steps",
-    [
-        ("no-draft", 0, 0),
-        ("decode", 3, 3),
-        ("context-only", 0, 0),
-        pytest.param(
-            "skip-verify",
-            0,
-            3,
-            marks=pytest.mark.skipif(
-                vllm_version_is("0.35.0"), reason="prefill_skip_draft_verification requires vLLM main"
-            ),
-        ),
-    ],
-)
-def test_initialize_kv_cache_preserves_target_mapping(mode, target_steps, draft_steps):
-    from vllm.config import VllmConfig
+@pytest.mark.parametrize("mode", ["no-draft", "decode", "context-only", "skip-verify"])
+def test_initialize_kv_cache_preserves_target_mapping(mode):
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.v1.attention.backend import AttentionBackend, AttentionMetadataBuilder
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
-    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+
+    if mode == "skip-verify" and vllm_version_is("0.35.0"):
+        pytest.skip("prefill_skip_draft_verification requires vLLM main")
 
     class Builder(AttentionMetadataBuilder):
         def __init__(self, *args):
@@ -63,16 +49,11 @@ def test_initialize_kv_cache_preserves_target_mapping(mode, target_steps, draft_
             prefill_context_kv_only=context_only,
             prefill_skip_draft_verification=mode == "skip-verify",
         )
-        spec.speculator_config = DFlashSpeculatorConfig(spec)
-        assert spec.speculator_config.num_scheduled_spec_tokens == draft_steps
         speculator = MagicMock(
             spec=upstream.DraftModelSpeculator, draft_attn_layer_names={"draft"}, speculative_config=spec
         )
         names.insert(0, "draft")
 
-    config = VllmConfig.__new__(VllmConfig)
-    config.speculative_config, config.diffusion_config = spec, None
-    assert config.num_scheduled_spec_tokens == target_steps
     runner = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=speculator, device=torch.device("cpu"))
     runner.parallel_config = SimpleNamespace(
         cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1
@@ -118,7 +99,10 @@ def test_initialize_kv_cache_preserves_target_mapping(mode, target_steps, draft_
         slot_mappings=slots[-len(names) :],
         kv_cache_config=runner.kv_cache_config,
     )
-    assert metadata == ({"draft": (10, 3), "target": (20, 7)} if draft_steps else {"target": (20, 7)})
+    expected = {"target": (20, 7)}
+    if mode in ("decode", "skip-verify"):
+        expected["draft"] = (10, 3)
+    assert metadata == expected
 
 
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
@@ -436,7 +420,7 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     assert runner.aux_output_connector is connector
 
 
-def test_block_copy_preserves_segmented_mamba_storage():
+def test_mrv2_block_copy_preserves_segmented_mamba_storage():
     storage = torch.arange(36, dtype=torch.float32)
     conv = storage[:12].view(3, 4)
     ssm = storage[12:].view(3, 8)

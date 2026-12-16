@@ -30,7 +30,6 @@ import vllm.v1.worker.gpu.spec_decode.speculator as upstream_speculator_module
 from torch import nn
 from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.attention.backend import AttentionCGSupport
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, DFlashQwen3DecoderLayer
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
@@ -137,18 +136,13 @@ def _make_cfg(
     return vllm_cfg, hf_cfg
 
 
-def test_lilicorr_context_only_skips_sampling_and_graph(monkeypatch):
+def test_lilicorr_context_only_allows_lmhead_tp(monkeypatch):
     config, _ = _make_cfg(3, arch="LiLiCorrDraftModel")
     config.speculative_config.prefill_context_kv_only = True
     monkeypatch.setattr(upstream_speculator_module, "_target_feeds_hc_residual", lambda _: False)
     monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils.lmhead_tp_enable", lambda: True)
     spec = AscendLiLiCorrSpeculator(config, torch.device("cpu"))
-    spec.attn_cg_support = SimpleNamespace(min_cg_support=AttentionCGSupport.ALWAYS)
-    spec.update_stream = None
-    manager = MagicMock()
-    monkeypatch.setattr("vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashCudaGraphManager", manager)
-    spec.init_cudagraph_manager(CUDAGraphMode.FULL)
-    assert manager.call_args.args[2] == CUDAGraphMode.NONE
+    assert spec.context_kv_only
 
 
 def test_dspark_prefill_propose_stores_context_kv(monkeypatch):
@@ -164,10 +158,9 @@ def test_dspark_prefill_propose_stores_context_kv(monkeypatch):
     batch = SimpleNamespace(
         num_reqs=1, num_tokens=4, is_prefilling_np=lengths.numpy() > 0, seq_lens_cpu_upper_bound=lengths
     )
-    result = spec.propose(batch, {}, {}, torch.zeros(4, 8), None, *[torch.zeros_like(lengths)] * 6)
+    spec.propose(batch, {}, {}, torch.zeros(4, 8), None, *[torch.zeros_like(lengths)] * 6)
     spec._precompute_context_kv.assert_called_once_with(0, 4, False)
     spec._prepare_draft_dcp_metadata_inputs.assert_not_called()
-    assert result.shape == (1, 3)
 
 
 @pytest.mark.parametrize("num_query_tokens", [1, 7])

@@ -18,6 +18,7 @@
 #
 """Unit tests for the DFlash2 speculator."""
 
+import sys
 from contextlib import nullcontext
 from dataclasses import make_dataclass
 from types import SimpleNamespace
@@ -87,7 +88,7 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
     ],
 )
 @pytest.mark.parametrize("causal", [False, True])
-def test_loader_selects_flash_attn_and_restores_target_context(
+def test_v2_loader_selects_flash_attn_and_restores_target_context(
     monkeypatch, causal, target_model_type, device, fa3_installed, expected_backend
 ):
     from vllm.compilation import backends
@@ -161,7 +162,7 @@ def test_loader_selects_flash_attn_and_restores_target_context(
         selector = target_selector._replace(
             use_mla=False, use_sparse=False, kv_cache_dtype="auto", use_non_causal=not causal
         )
-        with set_current_vllm_config(vllm_config):
+        with set_current_vllm_config(vllm_config), patch.dict(sys.modules, {"flash_attn_npu_3": MagicMock()}):
             assert select(None, selector) == f"vllm_ascend.attention.{expected_backend}"
         return draft_model
 
@@ -240,9 +241,7 @@ if not vllm_version_is("0.35.0"):
 
 
 @pytest.mark.parametrize("causal", [False, True])
-def test_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
-    import sys
-
+def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
@@ -576,23 +575,19 @@ def test_lilicorr_rejects_lmhead_tp_before_candidate_sampling(monkeypatch):
         speculator._lmhead_tp_validate_draft_sampling()
 
 
-def test_lilicorr_requires_enforce_eager(monkeypatch):
-    calls: list[CUDAGraphMode] = []
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator.init_cudagraph_manager",
-        lambda self, mode: calls.append(mode),
-    )
+@pytest.mark.parametrize("context_only,enforce_eager", [(False, True), (True, False), (False, False)])
+def test_lilicorr_requires_enforce_eager(context_only, enforce_eager):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
-
-    speculator.context_kv_only = False
-    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
-    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-    assert calls == [CUDAGraphMode.NONE]
-
-    speculator.speculative_config = SimpleNamespace(enforce_eager=False)
-    with pytest.raises(NotImplementedError, match="graph mode"):
-        speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-    assert calls == [CUDAGraphMode.NONE]
+    speculator.context_kv_only = context_only
+    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
+    with patch.object(AscendDFlashSpeculator, "init_cudagraph_manager") as init:
+        if context_only or enforce_eager:
+            speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+            init.assert_called_once_with(CUDAGraphMode.NONE)
+        else:
+            with pytest.raises(NotImplementedError, match="graph mode"):
+                speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+            init.assert_not_called()
 
 
 def test_selector_scores_without_forward_context():
