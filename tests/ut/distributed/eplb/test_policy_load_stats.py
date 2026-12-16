@@ -144,7 +144,8 @@ def test_initialize_load_stats_adds_empty_commit_anchors():
     )
 
 
-def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch, with_draft):
     cpu_group = object()
     device_group = object()
     monkeypatch.setattr(
@@ -162,6 +163,14 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
     state = AscendEplbState.__new__(AscendEplbState)
     state.policy = _custom_policy()
     state.model_states = {"model": model_state}
+    if with_draft:
+        # DSpark can have a different layer count and expert width from the target.
+        draft_load = torch.arange(3 * 3 * 128).reshape(3, 3, 128)
+        state.model_states["draft"] = _model_state(
+            model=SimpleNamespace(num_logical_experts=128),
+            physical_to_logical_map=torch.arange(128).expand(3, -1),
+            expert_load_window=draft_load,
+        )
     state.expert_load_window_size = 3
     state._local_load_collection_mask = torch.tensor([1, 0, 1])
     state._physical_load_sample_slots = torch.tensor([0, -1, 2])
@@ -175,6 +184,8 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
         result["model"].values,
         torch.tensor([[[3, 7]], [[19, 40]]]),
     )
+    if with_draft:
+        torch.testing.assert_close(result["draft"].values, draft_load[[0, 2]])
     assert [call.kwargs["group"] for call in all_reduce.call_args_list] == [
         cpu_group,
         device_group,

@@ -822,11 +822,11 @@ class AscendEplbState(_eplb_state.EplbState):
             physical_stats = prepare_load_stats(physical_samples)
             local_stats[model_key] = self._map_physical_stats_to_logical(model_state, physical_stats)
 
-        flat_values = [stats.values.reshape(-1, stats.values.shape[-1]) for stats in local_stats.values()]
-        row_counts = [values.shape[0] for values in flat_values]
-        reduced = torch.cat(flat_values)
+        # Target and draft models can have different expert counts. Pack both into one collective.
+        sizes = [stats.values.numel() for stats in local_stats.values()]
+        reduced = torch.cat([stats.values.flatten() for stats in local_stats.values()])
         all_reduce(reduced, group=group.device_group)
-        split_values = reduced.split(row_counts)
+        split_values = reduced.split(sizes)
         return {
             model_key: PreparedLoadStats(
                 split_values[index].reshape(stats.values.shape),
