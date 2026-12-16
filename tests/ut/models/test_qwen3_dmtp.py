@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from torch import nn
+from vllm import ModelRegistry
 from vllm.config import set_current_vllm_config
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -18,10 +19,17 @@ if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None:
 
 from vllm.model_executor.models.qwen3_dmtp import MTPT1Residual  # noqa: E402
 
+from vllm_ascend.models import register_model  # noqa: E402
 from vllm_ascend.models.qwen3_dmtp import Qwen3DMTPForCausalLM, Qwen3DMTPModel  # noqa: E402
 
 
-def _tiny_model() -> Qwen3DMTPForCausalLM:
+@pytest.mark.parametrize("architecture", ["DFlash2T1ResidualDraftModel", "DFlash2T1LowRankResidualDraftModel"])
+def test_registered_checkpoint_uses_the_ascend_dmtp_model(architecture):
+    register_model()
+    assert ModelRegistry.models[architecture].load_model_cls() is Qwen3DMTPForCausalLM
+
+
+def _tiny_model(activation="silu") -> Qwen3DMTPForCausalLM:
     # Exercise the real loader and embedding entry point without creating TP
     # groups or allocating a target model.
     wrapper = Qwen3DMTPForCausalLM.__new__(Qwen3DMTPForCausalLM)
@@ -33,16 +41,18 @@ def _tiny_model() -> Qwen3DMTPForCausalLM:
     model._context_kv_proj = None
     model.embed_tokens = nn.Embedding(32, 4, dtype=torch.bfloat16)
     model.input_embedding_scale = 1.0
+    model.mask_embedding = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16), requires_grad=False)
     model.has_separate_mask_embedding = False
-    model.mtp_prefix_conditioner = MTPT1Residual(4, 2, 1e-6, torch.bfloat16)
+    model.mtp_prefix_conditioner = MTPT1Residual(4, 2, 1e-6, torch.bfloat16, activation=activation)
     wrapper.model = model
     return wrapper
 
 
 @pytest.mark.parametrize("separate_mask", [False, True])
-def test_t1_embedding_matches_checkpoint_reference_for_each_request(separate_mask):
+@pytest.mark.parametrize("activation", ["silu", "none"])
+def test_t1_embedding_matches_checkpoint_reference_for_each_request(separate_mask, activation):
     torch.manual_seed(47)
-    wrapper = _tiny_model()
+    wrapper = _tiny_model(activation)
     model = wrapper.model
     model.input_embedding_scale = 0.5
     model.has_separate_mask_embedding = separate_mask
@@ -60,7 +70,10 @@ def test_t1_embedding_matches_checkpoint_reference_for_each_request(separate_mas
         reference[:, 2:] = model.mask_embedding * model.input_embedding_scale
     for row, state in enumerate(predictor):
         normalized = torch.nn.functional.rms_norm(state.float(), (4,), eps=1e-6).bfloat16()
-        reference[row, 1] += up @ torch.nn.functional.silu(down @ normalized)
+        projected = down @ normalized
+        if activation == "silu":
+            projected = torch.nn.functional.silu(projected)
+        reference[row, 1] += up @ projected
     torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 

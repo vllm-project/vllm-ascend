@@ -359,12 +359,6 @@
 #       upstream vLLM, then remove this override once supported versions use
 #       the FX-based fallback for compilers without Mega AOT serialization.
 #
-# worker/patch_model_runner.py: defer DMTP construction until NPUModelRunner
-# replaces the parent request state. Upstream #71185 imports CUDA-only native
-# MTP code while constructing the otherwise discarded GPU speculator. Remove
-# this exception when upstream exposes a platform speculator factory or makes
-# its DMTP module importable without CUDA extensions.
-#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`

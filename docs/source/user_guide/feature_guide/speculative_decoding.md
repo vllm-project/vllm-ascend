@@ -996,61 +996,39 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 ## DMTP (experimental)
 
 Requires vLLM [PR #71185](https://github.com/vllm-project/vllm/pull/71185).
-Apply that PR to the vLLM checkout before enabling DMTP. Ascend uses its upstream
-method registration, checkpoint configuration and DMTP draft model, including
-T1 conditioning and DFlash2 candidate scoring. Ascend supplies the NPU draft
-attention, vocabulary-parallel TopK and native MTP execution.
-
-Ascend configuration validation permits asynchronous scheduling, prefix caching,
-multimodal targets and TP sizes other than two for experiments. Target and draft
-TP sizes must still match; PP/DP/PCP/DCP must remain one. Greedy drafting,
-standard verification, BF16 and model/checkpoint compatibility checks remain.
-
-The fixed seven-token configuration check lives in the upstream vLLM dependency.
-To experiment with other requested lengths, also apply companion vLLM commit
-[`428387a55c`](https://github.com/SkychenLee/vllm/commit/428387a55c7536efab14c5043fbf49bc1ff2335c),
-available on `SkychenLee/vllm:dmtp_adn`. Updating only vLLM-Ascend does not remove
-that upstream check. The validated core baseline is `65ada0c40e` plus the DMTP
-implementation at `2a4ef1f770` and this companion commit; later revisions of
-PR #71185 require a separate compatibility check.
-
-Removing configuration checks does not complete runtime support. In earlier A3
-TP2 probes, asynchronous text requests matched the synchronous baseline, and
-image requests completed. Eager prefix-cache reuse failed because the private
-native MTP KV was not restored. A requested draft length of three failed during
-profiling because the residual path still assumes eight query rows. Other TP
-sizes have configuration-test coverage only. These observations came from the
-experimental branch; they are not new inference results for this PR.
+Use the [DMTP revision](https://github.com/vllm-project/vllm/commit/b5398a98fadb5b6f92fe870ab247e219361be8e6)
+with the [vLLM revision verified by Ascend](https://github.com/vllm-project/vllm/commit/ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71).
+The two revisions are combined on the
+[companion branch](https://github.com/SkychenLee/vllm/tree/dmtp_adn).
+Update vLLM and vLLM-Ascend together. Older revisions of the PR used a different
+native MTP cache interface.
 
 The BF16 [Qwen3.6-27B DMTP draft](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP)
 uses the target's native MTP layer to predict the first candidate. DFlash2 receives
 the last emitted token, the MTP candidate and six masks. It scores six more
-candidates and the target verifies all seven together.
+candidates and the target verifies all seven together. Drafting is greedy.
+For requests with a positive temperature, the standard verifier uses the
+target distribution to accept or resample tokens.
 
-The tested baseline uses Ascend A3 with TP2 and text generation. Use
-standard tensor parallelism, synchronous scheduling, disabled
-prefix caching and a context within the draft model's limit (3,072 tokens for
-the tested Qwen3.6-27B DMTP checkpoint). Draft proposals are greedy. For
-requests with a positive temperature, the standard verifier accepts or
-resamples tokens using the target distribution. Each rank holds a copy of the
-native predictor and its private KV cache. Its KV storage is allocated for the configured request
-slots and context length, so bound `max-num-seqs` when sizing the engine.
+Use BF16 text generation on Ascend A3 with TP2 and a context within the draft
+model's limit (3,072 tokens for this checkpoint). The runtime requires seven
+draft tokens even though the companion branch permits other values during
+configuration parsing. Target and draft TP sizes must match. PP, DP, PCP and
+DCP must each be one. Other TP sizes, multimodal inputs and low-rank residual
+checkpoints require separate validation.
 
-On supported A3 hardware, installing `flash_attn_npu_3` enables FA3 automatically
-for the target's full-attention layers and all five draft layers. This path uses
-device-side sequence lengths for speculative attention. Without `--enforce-eager`,
-FA3 is also required for the batched native MTP predictor. Its accepted-prefix
-lengths and KV write locations stay on device. Target verification, native MTP
-and DFlash2 use ACLGraph for supported decode batch sizes. Long prefill and
-mixed batches that do not fit a native decode graph use batched FA3 without graph
-replay. FA3 tiling runs before replay and reads device lengths.
+vLLM batches native MTP rows and manages their KV blocks alongside the target
+cache. The native layer at position i consumes the token at i + 1. Prefix
+cache reuse therefore requires the token following a cached block to match.
+The NPU plugin uses the upstream selector and residual projection, Ascend
+DFlash2 attention and vocabulary-parallel TopK.
 
-Set
-`--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` to restrict graph
-execution to decode. `--enforce-eager` remains available for the original
-per-request native MTP path, including deployments without FA3. The relaxed
-configuration checks do not guarantee correct prefix-cache reuse or arbitrary
-draft lengths.
+Non-eager execution requires a compatible `flash_attn_npu_3` installation.
+On supported A3 hardware, FA3 runs the target's full-attention layers, native
+MTP and all five DFlash2 layers. With `FULL_DECODE_ONLY`, uniform decode batches
+can replay all three ACL graphs. Native MTP reuses the target's FA3 metadata
+for matching buckets. Prefill, mixed batches and unmatched buckets use batched
+native MTP outside the graph. Use `--enforce-eager` to disable graph execution.
 
 The target verifies each proposed token. On A3 with BF16, the target can rank
 near-tied tokens differently when it processes the same prefix incrementally or

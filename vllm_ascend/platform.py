@@ -922,11 +922,10 @@ class NPUPlatform(Platform):
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
-        if getattr(vllm_config.speculative_config, "custom_method", None) == "dmtp" or (
-            vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.draft_model_config is not None
-            and "DFlash2T1ResidualDraftModel" in (vllm_config.speculative_config.draft_model_config.architectures or ())
-        ):
+        from vllm_ascend.models import is_dmtp_draft
+
+        spec = vllm_config.speculative_config
+        if getattr(spec, "custom_method", None) == "dmtp" or is_dmtp_draft(spec):
             from vllm_ascend.worker.v2.spec_decode.dmtp.config import validate_dmtp_engine_config
 
             validate_dmtp_engine_config(vllm_config)
@@ -2378,14 +2377,16 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         return True
     if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
-    # DFlash keeps the target model config while loading the draft.
+    # Both DMTP components are loaded under the target model config.
     spec = config.speculative_config
-    return backends.model_tag in ("backbone", "dflash_head") and (
-        (spec.method == "dflash" and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ()))
-        or (
-            getattr(spec, "custom_method", None) == "dmtp"
-            and "DFlash2T1ResidualDraftModel" in (spec.draft_model_config.architectures or ())
-        )
+    if getattr(spec, "custom_method", None) == "dmtp":
+        from vllm_ascend.models import is_dmtp_draft
+
+        return backends.model_tag in ("backbone", "dflash_head", "dmtp_native_mtp") and is_dmtp_draft(spec)
+    return (
+        backends.model_tag in ("backbone", "dflash_head")
+        and spec.method == "dflash"
+        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
     )
 
 

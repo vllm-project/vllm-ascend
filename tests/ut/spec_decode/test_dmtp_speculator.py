@@ -2,106 +2,89 @@
 from contextlib import nullcontext
 from importlib.util import find_spec
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 
 if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None:
     pytest.skip("Requires upstream DMTP support from vLLM #71185", allow_module_level=True)
 
+from vllm.v1.worker.gpu.spec_decode.dmtp import speculator as upstream  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.dmtp.native_mtp import NativeMTP  # noqa: E402
+
 from vllm_ascend.worker.v2.spec_decode.dmtp import speculator as dmtp  # noqa: E402
 
 
-class NativeRecorder:
-    def __init__(self):
-        self.calls = []
-
-    def empty_cache(self, slot):
-        return SimpleNamespace(length=0, slot=slot)
-
-    def append(self, cache, ids, hidden, positions):
-        self.calls.append((cache.slot, ids.tolist(), hidden[:, 0].tolist(), positions.tolist()))
-        return SimpleNamespace(length=cache.length + len(ids), slot=cache.slot), hidden.clone()
-
-
-def _batch(slots, inputs, positions):
-    offsets = np.cumsum([0, *map(len, inputs)], dtype=np.int32)
-    return SimpleNamespace(
-        num_reqs=len(slots),
-        idx_mapping=torch.tensor(slots),
-        idx_mapping_np=np.array(slots),
-        input_ids=torch.tensor(sum(inputs, [])),
-        positions=torch.tensor(sum(positions, [])),
+def _spec_and_batch():
+    spec = dmtp.AscendDMTPSpeculator.__new__(dmtp.AscendDMTPSpeculator)
+    spec.num_query_per_req = 8
+    model = torch.nn.Linear(1, 1, bias=False)
+    model.config = SimpleNamespace(hidden_size=1)
+    spec.native_mtp = NativeMTP(model, {"native.attn"}, 4, 32)
+    spec.native_cudagraph_manager = Mock()
+    spec.native_cudagraph_manager.dispatch.return_value = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, num_reqs=2, num_tokens=16
+    )
+    offsets = np.array([0, 8], dtype=np.int32)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=2,
+        num_tokens=8,
+        num_tokens_after_padding=16,
+        idx_mapping=torch.tensor([1]),
+        input_ids=torch.arange(40, 48),
+        positions=torch.arange(3, 11),
         query_start_loc_np=offsets,
         query_start_loc=torch.from_numpy(offsets),
     )
-
-
-def test_native_advances_only_the_verified_prefix_and_splices_prompt_successors():
-    spec = dmtp.AscendDMTPSpeculator.__new__(dmtp.AscendDMTPSpeculator)
-    spec._native_caches = {}
-    spec.native_mtp = NativeRecorder()
-    spec.model = SimpleNamespace(
-        lm_head=None, logits_processor=SimpleNamespace(get_top_tokens=lambda _, x: x[:, 0].long())
-    )
-    spec._t1 = torch.zeros(4, dtype=torch.long)
-    spec._t1_hidden = torch.zeros((4, 1))
-    prompt = _batch([1, 0], [[10, 11], [20]], [[0, 1], [0]])
-    spec._advance_native(
-        prompt,
-        torch.tensor([[0.0], [1.0], [2.0]]),
-        torch.tensor([0, 1]),
-        torch.tensor([0, 0]),
-        torch.tensor([[21], [99]]),
-        torch.tensor([[99, 12]]),
-    )
-    assert spec.native_mtp.calls == [(1, [11, 12], [0, 1], [1, 2]), (0, [21], [2], [1])]
-    # Slot 0 rejects two suffix rows. Slot 1 completes its chunked prefill.
-    # Order changes across batches; the next anchor comes from last_sampled.
-    mixed = _batch([0, 1], [[21, 22, 23, 24], [12, 13]], [[1, 2, 3, 4], [2, 3]])
-    spec._advance_native(
-        mixed,
-        torch.arange(6).float()[:, None],
-        torch.tensor([2, 1]),
-        torch.tensor([2, 0]),
-        torch.tensor([[25], [14]]),
-        torch.tensor([[99, 99]]),
-    )
-    assert spec.native_mtp.calls[2:] == [(0, [22, 25], [0, 1], [2, 3]), (1, [13, 14], [4, 5], [3, 4])]
-    assert spec._t1[:2].tolist() == [1, 5]
-    spec.add_request(0, SimpleNamespace(req_id="next-request"))
-    assert 0 not in spec._native_caches
-    with pytest.raises(ValueError, match="prefix length"):
-        spec._advance_native(
-            mixed, torch.zeros((6, 1)), torch.ones(2), torch.zeros(2), torch.ones(2, 1), torch.zeros(1, 2)
-        )
+    return spec, batch
 
 
 @pytest.mark.parametrize("rejected", range(8))
-def test_native_commits_exactly_the_accepted_prefix(rejected):
-    spec = dmtp.AscendDMTPSpeculator.__new__(dmtp.AscendDMTPSpeculator)
-    spec._native_caches = {0: SimpleNamespace(length=3, slot=0)}
-    spec.native_mtp = NativeRecorder()
-    spec.model = SimpleNamespace(
-        lm_head=None, logits_processor=SimpleNamespace(get_top_tokens=lambda _, x: x[:, 0].long())
-    )
-    spec._t1 = torch.zeros(1, dtype=torch.long)
-    spec._t1_hidden = torch.zeros((1, 1))
+def test_native_replay_selects_verified_rows_and_clears_padding(rejected):
+    spec, batch = _spec_and_batch()
+    native = spec.native_mtp
+    # Simulate a request slot retained from a larger graph bucket.
+    native.last_indices[1] = 31
     width = 8 - rejected
-    batch = _batch([0], [list(range(40, 48))], [list(range(3, 11))])
     spec._advance_native(
         batch,
         torch.arange(8)[:, None].float(),
         torch.tensor([width]),
         torch.tensor([rejected]),
-        torch.tensor([[77]]),
-        torch.tensor([[0]]),
+        torch.tensor([[22], [77]]),
+        torch.tensor([[0, 0]]),
     )
-    assert spec.native_mtp.calls == [
-        (0, list(range(41, 40 + width)) + [77], list(range(width)), list(range(4, 4 + width)))
-    ]
-    assert spec._native_caches[0].length == 3 + width
+    manager = spec.native_cudagraph_manager
+    manager.dispatch.assert_called_once_with(1, 8, uniform_token_count=8, num_active_loras=0)
+    manager.run_fullgraph.assert_called_once_with(manager.dispatch.return_value)
+    assert native.input_ids[:width].tolist() == list(range(41, 40 + width)) + [77]
+    assert native.positions[:width].tolist() == list(range(4, 4 + width))
+    assert native.last_indices[:2].tolist() == [width - 1, 0]
+
+
+@pytest.mark.parametrize(
+    "mode, padded_reqs, padded_tokens",
+    [
+        (CUDAGraphMode.NONE, 2, 16),
+        (CUDAGraphMode.FULL, 1, 16),
+        (CUDAGraphMode.FULL, 2, 8),
+    ],
+)
+def test_native_uses_managed_eager_path_for_unmatched_layout(monkeypatch, mode, padded_reqs, padded_tokens):
+    spec, batch = _spec_and_batch()
+    batch.num_reqs_after_padding = padded_reqs
+    batch.num_tokens_after_padding = padded_tokens
+    spec.native_cudagraph_manager.dispatch.return_value.cg_mode = mode
+    eager = Mock()
+    monkeypatch.setattr(upstream.DMTPSpeculator, "_advance_native", eager)
+    args = (batch, torch.zeros(8, 1), torch.ones(1), torch.zeros(1), torch.ones(2, 1), torch.zeros(1, 2))
+    spec._advance_native(*args)
+    eager.assert_called_once_with(*args)
+    spec.native_cudagraph_manager.run_fullgraph.assert_not_called()
 
 
 def test_generation_conditions_second_row_and_follows_only_six_edges(monkeypatch):
@@ -118,7 +101,7 @@ def test_generation_conditions_second_row_and_follows_only_six_edges(monkeypatch
     )
     spec.draft_tokens = torch.empty(2, 7, dtype=torch.long)
     spec.vllm_config = None
-    monkeypatch.setattr(dmtp, "set_forward_context", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(upstream, "set_forward_context", lambda *args, **kwargs: nullcontext())
 
     class Draft:
         def embed_dmtp_inputs(self, ids, mtp_hidden):

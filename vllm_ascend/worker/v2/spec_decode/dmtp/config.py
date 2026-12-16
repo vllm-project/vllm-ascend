@@ -3,10 +3,10 @@ from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.v1.worker.gpu.spec_decode.dmtp.config import DMTP_ARCHITECTURE
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_current_hardware_profile
+from vllm_ascend.models import is_dmtp_draft
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
@@ -53,15 +53,15 @@ def _validate_dmtp_model_pair(spec: "SpeculativeConfig", max_model_len: int) -> 
         raise ValueError("DMTP target capture layers must be in range, unique and increasing.")
     if max_model_len > draft.max_model_len:
         raise ValueError(f"DMTP requires --max-model-len <= the draft context limit ({draft.max_model_len}).")
-    # The DFlash backend does not apply the export's per-layer context windows.
-    # A window covering the entire served context is equivalent to full attention.
+    # The upstream DFlash decoder applies shorter windows per layer and
+    # treats null or full-context windows as unrestricted attention.
     windows = layout.get("draft_layer_context_windows")
     if windows is not None and (
         not isinstance(windows, (list, tuple))
         or len(windows) != hf.num_hidden_layers
-        or any(type(w) is not int or w < max_model_len for w in windows)
+        or any(w is not None and (type(w) is not int or w <= 0) for w in windows)
     ):
-        raise ValueError("DMTP draft_layer_context_windows must cover --max-model-len for every draft layer.")
+        raise ValueError("DMTP draft_layer_context_windows needs one positive integer or null per draft layer.")
     if target.dtype != torch.bfloat16 or draft.dtype != torch.bfloat16:
         raise ValueError("DMTP currently requires BF16 target and draft weights.")
 
@@ -69,11 +69,7 @@ def _validate_dmtp_model_pair(spec: "SpeculativeConfig", max_model_len: int) -> 
 def validate_dmtp_engine_config(config: "VllmConfig") -> None:
     spec = config.speculative_config
     if getattr(spec, "custom_method", None) != "dmtp":
-        if (
-            spec is not None
-            and spec.draft_model_config is not None
-            and DMTP_ARCHITECTURE in spec.draft_model_config.architectures
-        ):
+        if is_dmtp_draft(spec):
             raise ValueError("Use method='dmtp' with a DMTP draft checkpoint.")
         return
     # The upstream DMTP config validates the proposal layout, shared target

@@ -11,7 +11,7 @@ from vllm.sampling_params import SamplingParams
 if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None:
     pytest.skip("Requires upstream DMTP support from vLLM #71185", allow_module_level=True)
 
-from vllm.v1.worker.gpu.spec_decode.dmtp.config import DMTPSpeculatorConfig  # noqa: E402
+from vllm.v1.worker.gpu.spec_decode.dmtp.config import DMTP_ARCHITECTURES, DMTPSpeculatorConfig  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.speculator_config import get_custom_speculator_config_class  # noqa: E402
 
 from vllm_ascend import register_model  # noqa: E402
@@ -22,6 +22,7 @@ def test_custom_method_registration_and_request_validation():
     register_model()
     register_model()  # Plugin re-entry must not replace or duplicate upstream registration.
     assert get_custom_speculator_config_class("dmtp") is DMTPSpeculatorConfig
+    assert DMTPSpeculatorConfig.draft_kv_depends_on_lookahead
     spec = SimpleNamespace(
         custom_method="dmtp", num_speculative_tokens=7, prefill_context_kv_only=False, draft_model_config=None
     )
@@ -34,8 +35,9 @@ def test_custom_method_registration_and_request_validation():
         SamplingParams(temperature=0, logprobs=6).verify(model, spec, None, None)
 
 
-def test_dmtp_checkpoint_cannot_fall_through_to_vanilla_dflash():
-    draft = SimpleNamespace(architectures=["DFlash2T1ResidualDraftModel"])
+@pytest.mark.parametrize("architecture", DMTP_ARCHITECTURES)
+def test_dmtp_checkpoint_cannot_fall_through_to_vanilla_dflash(architecture):
+    draft = SimpleNamespace(architectures=[architecture])
     spec = SimpleNamespace(custom_method=None, draft_model_config=draft)
     with pytest.raises(ValueError, match="method='dmtp'"):
         validate_dmtp_engine_config(SimpleNamespace(speculative_config=spec))
@@ -115,6 +117,44 @@ def test_accepts_compatible_dmtp_checkpoint(dmtp_config):
     validate_dmtp_engine_config(dmtp_config)
 
 
+def test_low_rank_export_uses_the_checkpoint_window_for_each_layer(dmtp_config):
+    from vllm.model_executor.models.qwen3_dflash import _resolve_layer_attention
+
+    spec = dmtp_config.speculative_config
+    spec.draft_model_config.architectures = ["DFlash2T1LowRankResidualDraftModel"]
+    hf = spec.draft_model_config.hf_config
+    hf.max_position_embeddings = 3072
+    hf.layer_types = ["full_attention"] * 3
+    del hf.dflash_config["block_attention"]
+    hf.dflash_config.update(mtp_prefix_activation="none", draft_layer_context_windows=[1024, None, 3072])
+    DMTPSpeculatorConfig.apply_options(spec)
+    validate_dmtp_engine_config(dmtp_config)
+    assert [_resolve_layer_attention(hf, i) for i in range(3)] == [(1024, False), (None, False), (None, False)]
+
+
+@pytest.mark.parametrize("architecture", DMTP_ARCHITECTURES)
+def test_qwen_fa3_applies_to_both_dmtp_components_only(dmtp_config, architecture, monkeypatch):
+    from vllm.compilation import backends
+
+    from vllm_ascend import platform
+
+    profile = SimpleNamespace(flash_attn_npu_3_models={platform.FlashAttentionNpu3Model.QWEN})
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
+    dmtp_config.model_config.hf_config = SimpleNamespace(architectures=["Qwen3_5ForConditionalGeneration"])
+    spec = dmtp_config.speculative_config
+    spec.method = "dflash"
+    spec.draft_model_config.architectures = [architecture]
+    for tag in ("backbone", "dflash_head", "dmtp_native_mtp"):
+        monkeypatch.setattr(backends, "model_tag", tag)
+        assert platform._uses_qwen_fa3(dmtp_config)
+    monkeypatch.setattr(backends, "model_tag", "unrelated_head")
+    assert not platform._uses_qwen_fa3(dmtp_config)
+    monkeypatch.setattr(backends, "model_tag", "dmtp_native_mtp")
+    spec.custom_method = None
+    spec.draft_model_config.architectures = ["DFlash2DraftModel"]
+    assert not platform._uses_qwen_fa3(dmtp_config)
+
+
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
 def test_experimental_engine_options_are_not_rejected(dmtp_config, tp_size):
     config = dmtp_config
@@ -127,11 +167,13 @@ def test_experimental_engine_options_are_not_rejected(dmtp_config, tp_size):
 
 
 @pytest.mark.parametrize("count", [1, 3, 7, 15])
-def test_experimental_proposal_count_with_paired_vllm(dmtp_config, count):
-    # Requires the companion vLLM guard-removal commit documented in the guide.
+def test_ascend_preserves_the_proposal_count_validated_by_core(dmtp_config, count):
+    # Upstream validates seven. Experimental forks can admit other counts
+    # during parsing, but the native runtime still needs the eight-row block.
     spec = dmtp_config.speculative_config
     spec.num_speculative_tokens = count
-    DMTPSpeculatorConfig.apply_options(spec)
+    if count == 7:
+        DMTPSpeculatorConfig.apply_options(spec)
     validate_dmtp_engine_config(dmtp_config)
     assert DMTPSpeculatorConfig(spec).num_query_tokens == count + 1
     assert spec.num_speculative_tokens == count
@@ -196,7 +238,9 @@ def test_rejects_incompatible_target_dimensions(dmtp_config, name, value):
         ("target_layer_ids", [12, 0]),
         ("target_layer_ids", [0, 0]),
         ("draft_layer_context_windows", [4096, 4096]),
-        ("draft_layer_context_windows", [4096, 3071, 4096]),
+        ("draft_layer_context_windows", [4096, 0, 4096]),
+        ("draft_layer_context_windows", [4096, -1, 4096]),
+        ("draft_layer_context_windows", [4096, True, 4096]),
     ],
 )
 def test_rejects_incompatible_draft_layout(dmtp_config, name, value):
@@ -267,12 +311,9 @@ def test_non_eager_requires_fa3_and_bf16_kv_cache(dmtp_config, monkeypatch):
     validate_dmtp_engine_config(config)
 
 
-def test_parent_defers_gpu_dmtp_until_ascend_request_state_is_ready(monkeypatch):
-    from vllm_ascend.patch.worker import patch_model_runner
+def test_mrv2_dispatches_dmtp_to_the_ascend_speculator(monkeypatch):
     from vllm_ascend.worker.v2 import spec_decode
 
-    upstream = MagicMock()
-    monkeypatch.setattr(patch_model_runner, "_init_speculator", upstream)
     spec = SimpleNamespace(
         custom_method="dmtp",
         enforce_eager=False,
@@ -280,12 +321,8 @@ def test_parent_defers_gpu_dmtp_until_ascend_request_state_is_ready(monkeypatch)
     )
     config = SimpleNamespace(speculative_config=spec)
     device = torch.device("cpu")
-    assert patch_model_runner.upstream.init_speculator(config, device, "old-state") is None
-    upstream.assert_not_called()
-    ascend = MagicMock()
-    monkeypatch.setattr(spec_decode, "resolve_obj_by_qualname", lambda name: ascend)
-    assert spec_decode.init_speculator(config, device, "new-state") is ascend.return_value
-    ascend.assert_called_once_with(config, device)
-    spec.custom_method = None
-    assert patch_model_runner.upstream.init_speculator(config, device, "state") is upstream.return_value
-    upstream.assert_called_once_with(config, device, "state")
+    resolve = MagicMock()
+    monkeypatch.setattr(spec_decode, "resolve_obj_by_qualname", resolve)
+    assert spec_decode.init_speculator(config, device) is resolve.return_value.return_value
+    resolve.assert_called_once_with("vllm_ascend.worker.v2.spec_decode.dmtp.speculator.AscendDMTPSpeculator")
+    resolve.return_value.assert_called_once_with(config, device)
