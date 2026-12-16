@@ -307,7 +307,7 @@ def test_pcp_prefix_hit_keeps_global_window_with_local_padding(state, monkeypatc
     # Rank 0 owns the first and last chunks of each of the 16 queries.
     num_reqs, query_len, chunk_len = 16, 256, 32
     prefix_len = 16384 - query_len
-    request_ids = np.arange(num_reqs, dtype=np.int32)
+    request_ids: np.ndarray = np.arange(num_reqs, dtype=np.int32)
     local_width = num_reqs * 2 * chunk_len
     state.config.parallel_config.prefill_context_parallel_size = 4
     state.config.scheduler_config.max_num_seqs = num_reqs

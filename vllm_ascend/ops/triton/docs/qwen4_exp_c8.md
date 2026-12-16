@@ -16,7 +16,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 
 ## Parameters
 
-### `quantize_qsa_query(query)`
+### quantize_qsa_query(query)
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 | `codes` | Output | INT8 `[N, H, D]` | Symmetric per-token/head quantized query |
 | `scales` | Output | FP32 `[N, H]` | `max(abs(x)) / 127` clamped to `eps` |
 
-### `prepare_qli_query(query)` and `prepare_qli_metadata_inputs(...)`
+### prepare_qli_query(query) and prepare_qli_metadata_inputs(...)
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 materializes `cu_query`, `visible_groups` and row-major `row_table` for the
 per-token TND QLI fallback.
 
-### `store_qsa_c8_kv_rows(...)` and `store_qsa_c8_rows(...)`
+### store_qsa_c8_kv_rows(...) and store_qsa_c8_rows(...)
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
