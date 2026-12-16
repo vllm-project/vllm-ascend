@@ -74,6 +74,20 @@ def test_optional_head_projection(monkeypatch, has_hook, tp_size, has_bias, acce
         fallback.assert_called_once_with(head, hidden, bias)
 
 
+def test_draft_projection_uses_local_shard_without_changing_target():
+    config = MagicMock()
+    config.model_config.head_dtype = torch.float32
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(16)
+    head = SimpleNamespace(tp_size=4, projection_hook=MagicMock())
+    hidden = torch.empty((4, 8), device="meta")
+    project = MagicMock()
+    processor.projection_hook = project
+    assert processor._apply_head(head, hidden, None) is project.return_value
+    project.assert_called_once_with(head, hidden, processor.head_dtype)
+    head.projection_hook.assert_not_called()
+
+
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 128
 
 
