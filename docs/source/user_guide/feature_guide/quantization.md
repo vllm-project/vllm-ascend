@@ -2,12 +2,12 @@
 
 Model quantization is a technique that reduces model size and computational overhead by lowering the numerical precision of weights and activations, thereby saving memory and improving inference speed.
 
-`vLLM Ascend` supports multiple quantization methods. This guide provides instructions for using different quantization tools and running quantized models on vLLM Ascend.
+vLLM Ascend supports multiple quantization methods. This guide provides instructions for using different quantization tools and running quantized models on vLLM Ascend.
 
 > **Note**
 >
 > You can choose to convert the model yourself or use the quantized model we uploaded.
-> See <https://www.modelscope.cn/models/vllm-ascend/Kimi-K2-Instruct-W8A8>.
+> See [Kimi-K2-Instruct-W8A8](https://www.modelscope.cn/models/vllm-ascend/Kimi-K2-Instruct-W8A8).
 > Before you quantize a model, ensure sufficient RAM is available.
 
 ## Quantization Tools
@@ -16,11 +16,11 @@ vLLM Ascend supports models quantized by two main tools: `ModelSlim` and `LLM-Co
 
 ### 1. ModelSlim (Recommended)
 
-[ModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/README.md) is an Ascend-friendly compression tool focused on acceleration, using compression techniques, and built for Ascend hardware. It includes a series of inference optimization technologies such as quantization and compression, aiming to accelerate large language dense models, MoE models, multimodal understanding models, multimodal generation models, etc.
+[ModelSlim](https://gitcode.com/Ascend/msmodelslim) is an Ascend-friendly compression tool focused on acceleration, using compression techniques, and built for Ascend hardware. It includes a series of inference optimization technologies such as quantization and compression, aiming to accelerate large language dense models, MoE models, multimodal understanding models, multimodal generation models, etc.
 
 #### Installation
 
-To use ModelSlim for model quantization, install it from its [Git repository](https://gitcode.com/Ascend/msmodelslim):
+To use ModelSlim for model quantization, install it from its [official repository](https://gitcode.com/Ascend/msmodelslim):
 
 ```bash
 # Install 26.0.0 version, this is currently the latest stable branch
@@ -33,7 +33,7 @@ bash install.sh
 
 #### Model Quantization
 
-The following example shows how to generate W8A8 quantized weights for the [Qwen3-MoE model](https://gitcode.com/Ascend/msmodelslim/blob/master/example/Qwen3-MOE/README.md).
+The following example shows how to generate W8A8 quantized weights for the [Qwen3-MoE model](https://gitcode.com/Ascend/msmodelslim/blob/master/example/Qwen3-MOE/README.md):
 
 **Quantization Script:**
 
@@ -59,68 +59,6 @@ python3 quant_qwen_moe_w8a8.py --model_path $MODEL_PATH \
 After quantization completes, the output directory will contain the quantized model files.
 
 For more examples, refer to the [official examples](https://gitcode.com/Ascend/msmodelslim/tree/master/example).
-
-#### Qwen3.8 Flash Next PLE n-gram table INT8
-
-Qwen3.8 Flash Next stores its large PLE n-gram embedding as checkpoint row shards named
-`...ple.ple_embedding.ngram_embedding.shard_N.weight`. These are hashed n-gram vector rows,
-not readable tokenizer vocabulary entries. The PLE table format is independent of the
-W8A8 or MXFP8 recipe used for linear layers and MTP.
-
-The [Qwen4Exp ModelSlim adapter](https://gitcode.com/code_mingming/msmodelslim/tree/master-qwen38-1022)
-supports symmetric INT8 PLE tables. Add the following to the model recipe's `spec` section;
-for MTP linear-layer selection, start from the
-[MTP recipe](https://gitcode.com/code_mingming/msmodelslim/blob/master-qwen38-1022/lab_practice/qwen4_exp_flash_next/qwen4_w8a8_mtp.yaml)
-and change its PLE setting from `bf16`:
-
-```yaml
-spec:
-  model_adapter:
-    ple_quant_type: int8_sym
-    ple_quant_group_size: 32
-```
-
-The linked MTP recipe is a configuration reference; it does not establish that MTP
-weights in an existing export were quantized. Check `quant_model_description.json`
-in the exported model. If all `mtp.*` entries are marked `FLOAT`, its MTP weights
-remain unquantized.
-
-Run ModelSlim against the original BF16 checkpoint with the completed recipe:
-
-```bash
-python -m msmodelslim.cli quant \
-  --model_path /path/to/Qwen3.8-Flash-Next \
-  --save_path /path/to/new-quantized-model \
-  --device npu --model_type Qwen3.8-Flash-Next \
-  --config /path/to/qwen4_w8a8_mtp_ple.yaml \
-  --trust_remote_code true
-```
-
-For each table row, ModelSlim groups 32 adjacent columns. For a group `x`, it computes
-`scale = max(max(abs(x)) / 127, 1e-12)` and
-`q = clamp(round(x / scale), -127, 127)`. The output holds `shard_N.weight` as signed
-INT8 with the original `[rows, width]` shape, and `shard_N.scale` as FP32 with shape
-`[rows, width / 32]`. Its `quant_model_description.json` records
-`shard_N.quant_type: INT8_SYM`; `quant_model_weights.safetensors.index.json` maps both
-tensors to their shard files. The smaller PLE projections, norms, convolution weights,
-and integer hash-layout buffers retain their source dtypes.
-
-At inference time, a selected row is reconstructed as
-`weight[row, column].float() * scale[row, column // 32]` before the PLE projections.
-This is lossy: use the original BF16 checkpoint when exact source values are needed.
-Check every table has a matching scale with the expected shape, then compare sampled
-reconstructed rows and model outputs against the BF16 PLE baseline. A small table
-reconstruction error alone does not establish generation accuracy.
-
-If the starting point is an existing ModelSlim W8A8/MXFP8 export whose PLE tables are
-still BF16, convert only its PLE table shards into a **new** model directory. Preserve
-other weight shards, add the scale keys to the index, set the `INT8_SYM` description
-markers, and recompute the index's `metadata.total_size` from the actual tensor
-payloads. Do not run the full-model quantizer on an already quantized checkpoint.
-
-The current Ascend PLE INT8 runtime path keeps the table on device and dequantizes
-only looked-up rows. Pinned-host PLE offload is not supported for this format and
-fails explicitly during model initialization.
 
 ### 2. LLM-Compressor
 
@@ -162,21 +100,35 @@ python3 w8a8_int8_dynamic_moe.py
 
 For more content, refer to the [official examples](https://github.com/vllm-project/llm-compressor/tree/main/examples).
 
-The quantization types currently supported by LLM-Compressor can be viewed in the `vllm_ascend/quantization/compressed_tensors_config.py` file.
+The quantization types currently supported by LLM-Compressor can be viewed in the [`compressed_tensors_config`](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/quantization/configs/compressed_tensors_config.py) file.
 
 ### 3. Native FP8 checkpoints (no quantization step needed)
 
-Many models are now published directly in FP8, for example [Qwen/Qwen3.8-27B-FP8](https://modelscope.cn/models/Qwen/Qwen3.8-27B-FP8) and [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash). Their `config.json` carries `"quant_method": "fp8"` together with a `weight_block_size`, meaning every quantized weight is stored as `float8_e4m3fn` plus one `float32` scale per weight block. vLLM Ascend detects and serves these checkpoints as published, so no offline re-quantization is required:
+Many models are now published directly in FP8, for example [Qwen/Qwen3.8-27B-FP8](https://modelscope.cn/models/Qwen/Qwen3.8-27B-FP8) and [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash). Their `config.json` carries `"quant_method": "fp8"` together with a `weight_block_size`, meaning every quantized weight is stored as `float8_e4m3fn` plus one `float32` scale per weight block. vLLM Ascend detects these checkpoints and, on hardware with an FP8 matmul, serves them as published, so no offline re-quantization is required:
 
 ```bash
 vllm serve /path/to/Qwen3.8-27B-FP8 --trust-remote-code
 vllm serve /path/to/GLM-5.3-Flash --tensor-parallel-size 8 --trust-remote-code
 ```
 
-How the weights are executed depends on the hardware:
+How the weights are executed is selected by `fp8_mode` in `--additional-config`:
 
-- **950PR&950DT Products**: the block scales are re-grouped into MXFP8 at load time, so weights stay at one byte per element and the native FP8 matmul is used.
-- **Other Ascend generations**: the block scales are resolved into the model dtype at load time and served by the BF16 matmul. Numerically equivalent to the checkpoint, but plan for roughly twice the weight memory.
+| `fp8_mode` | Weight layout kept on device | Matmul used on 950PR&950DT |
+| --- | --- | --- |
+| `mxfp8` (default) | re-quantized to MXFP8, one E8M0 scale per 32 elements | MXFP8 matmul / grouped matmul |
+| `native` | checkpoint values kept, one `float32` scale per 128x128 tile | block-wise FP8 (G-B) matmul / grouped matmul |
+
+```bash
+# Keep the checkpoint layout: no re-quantization of the weights at load time.
+vllm serve /path/to/Qwen3.8-27B-FP8 --trust-remote-code \
+    --additional-config '{"fp8_mode": "native"}'
+```
+
+`mxfp8` stays the default because it is currently the faster of the two; `native` keeps the checkpoint layout but its performance is still being optimized. Once that gap closes, `native` is expected to become the only path, and both `fp8_mode` and the MXFP8 implementation will be deprecated and removed, so no mode selection will be needed.
+
+`native` needs `weight_block_size` `[128, 128]` and an 950PR&950DT device. A block scale cannot describe a shard smaller than one 128x128 tile, so every per-rank (and every replicated) dimension must span whole 128-wide tiles: checkpoints with narrow fused layers, such as a shared-expert `gate_up_proj`, must use a smaller `--tensor-parallel-size`. A fused projection may still end in a partial tile, which is how a DeepSeek/GLM-style `fused_qkv_a_proj` keeps its 576-wide `kv_a` half loadable, as long as every sub-matrix boundary inside it falls on a 128-wide tile boundary. Dynamic EPLB and the fused MC2 / MegaMoe path have no block-wise FP8 support. Since `native` is an explicit opt-in, any of these conditions fails at startup with an explanatory error instead of silently changing the numbers.
+
+Either mode needs an FP8 matmul, so A2/A3 and Atlas 300I Duo reject such a checkpoint at startup. Dequantizing it into the model dtype there would double the weight footprint to run an unquantized GEMM, which is not what the checkpoint promises: serve the BF16 release of the model on those devices, or re-quantize it with ModelSlim or LLM-Compressor.
 
 Layers the checkpoint left unquantized, such as `visual.merger.*` on multimodal models, are listed in `ignored_layers` or `modules_to_not_convert` and are served unquantized.
 
@@ -206,10 +158,6 @@ llm = LLM(model="/path/to/your/quantized_model",
           # Set appropriate TP and DP values
           tensor_parallel_size=2,
           data_parallel_size=1,
-          # Set an unused port
-          port=8000,
-          # Set serving model name
-          served_model_name="quantized_model",
           # Specify `quantization="ascend"` to enable quantization for models quantized by ModelSlim
           quantization="ascend")
 
@@ -231,7 +179,8 @@ python -m vllm.entrypoints.api_server \
     --tensor-parallel-size 2 \
     --data-parallel-size 1 \
     --served-model-name quantized_model \
-    --trust-remote-code 
+    --quantization ascend \
+    --trust-remote-code
 ```
 
 ## References

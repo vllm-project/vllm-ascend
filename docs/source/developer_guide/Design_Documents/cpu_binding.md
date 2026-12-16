@@ -1,5 +1,7 @@
 # CPU Binding
 
+This document introduces CPU binding, an Ascend-native host-side optimization that controls CPU placement for vLLM workers on ARM servers, covering strategy selection, CPU pool construction, role split and conditional host tuning, and applies to operators deploying inference services on multi-socket ARM servers.
+
 ## Overview
 
 CPU binding is an **Ascend-native host-side optimization** for vLLM workers on
@@ -183,7 +185,7 @@ Computation:
 
 Global slice view:
 
-```text
+```output
 CPU range: 0                                                             639
            |-- worker0/NPU0 --|-- worker1/NPU1 --| ... |-- worker15/NPU15 --|
            |      0-39        |      40-79       | ... |      600-639       |
@@ -191,7 +193,7 @@ CPU range: 0                                                             639
 
 Role split inside each worker slice:
 
-```text
+```output
 40-CPU worker slice
 | IRQ CPUs | main worker process and subthreads | ACL thread | release thread |
 |  c0-c1   |              c2-c37                |    c38     |      c39       |
@@ -236,7 +238,7 @@ This avoids overlapping CPU pools even when the two workers are launched as inde
 
 The allocator logs the selected mode and allocation plan:
 
-```text
+```output
 [cpu_bind_mode] mode=topo_affinity rank=0 visible_npus=[0]
 The CPU allocation plan is as follows:
 NPU0: main=[...] acl=[...] release=[...]
@@ -246,7 +248,7 @@ NPU0: main=[...] acl=[...] release=[...]
 release fields. UVB polling thread binding is reported separately when matching
 threads are found:
 
-```text
+```output
 [cpu_bind_mode] mode=topo_affinity rank=0 visible_npus=[0]
 The CPU allocation plan is as follows:
 Ascend 950 NPU0: worker=[...]
@@ -262,7 +264,7 @@ Ascend 950 NPU0: worker=[...]
   cpuset is NUMA-aligned, but it cannot guarantee NUMA-local pools when CPU
   numbering or cpuset layout crosses NUMA boundaries.
 - `topo_affinity` depends on usable output from `npu-smi info -t topo`.
-- IRQ binding requires writable `/proc/irq` and resolvable PCI/IRQ information.
+- IRQ binding requires writable `/proc/irq` and resolvable PCIe/IRQ information.
   950PR&950DT Products skips IRQ binding even when `/proc/irq` is writable.
 - 950PR&950DT Products UVB polling thread binding requires visibility into the host PID
   namespace. Docker containers must be created with `--pid=host`; otherwise

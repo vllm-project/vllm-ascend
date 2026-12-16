@@ -11,8 +11,7 @@ from unittest.mock import patch
 import tests.ut.distributed.cann_ascend_store._mock_deps  # noqa: F401
 
 # isort: split
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
-
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.backend import memcache_backend, mooncake_layerwise
 
 

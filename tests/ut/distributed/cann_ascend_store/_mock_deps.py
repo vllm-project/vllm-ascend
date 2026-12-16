@@ -463,12 +463,6 @@ sys.modules["vllm_ascend.attention.cache_layout"] = _cache_layout
 
 _distributed_utils = types.ModuleType("vllm_ascend.distributed.utils")
 _distributed_utils.all_gather_async = MagicMock()  # type: ignore[attr-defined]
-_distributed_utils.get_decode_context_model_parallel_rank = MagicMock(  # type: ignore[attr-defined]
-    return_value=0
-)
-_distributed_utils.get_decode_context_model_parallel_world_size = MagicMock(  # type: ignore[attr-defined]
-    return_value=1
-)
 sys.modules["vllm_ascend.distributed.utils"] = _distributed_utils
 
 _kv_transfer_init = _make_pkg("vllm_ascend.distributed.kv_transfer")

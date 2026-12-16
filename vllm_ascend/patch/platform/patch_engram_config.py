@@ -14,35 +14,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Allow Engram on Ascend and keep Qwen4Exp PLE host offload opt-in."""
+"""Allow Engram host table sharing across PCP replicas."""
 
 import importlib.util
+from dataclasses import replace
+from functools import wraps
 
 # Older vLLM builds have no Engram config to patch.
 if importlib.util.find_spec("vllm.config.engram") is not None:
-    from vllm.config.engram import EngramConfig, model_has_engram_layers
+    from vllm.config.engram import EngramConfig
 
-    _QWEN4EXP_ARCHITECTURES = frozenset({"Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"})
+    # TODO: Remove the saved verifier, wrapper and assignment below once the
+    # verified vLLM revision includes https://github.com/vllm-project/vllm/pull/70177.
+    # Track this separately from the PCP/config adapters: https://github.com/vllm-project/vllm-ascend/issues/25860.
+    _verify_model_config = EngramConfig.verify_model_config
 
-    def _is_qwen4exp(model_config) -> bool:
-        return model_config is not None and getattr(model_config, "architecture", None) in _QWEN4EXP_ARCHITECTURES
+    def verify_model_config(self, model_config):
+        # Older verified vLLM revisions reject HY4 shared host tables.
+        # Validate a copy to bypass only Flash's unsupported-sharing check:
+        # the actual config keeps sharing enabled and every other check still runs.
+        if (
+            getattr(model_config, "architecture", None)
+            in {"HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"}
+            and self.cpu_offload
+            and self.dp_shared_memory
+        ):
+            return _verify_model_config(replace(self, dp_shared_memory=False), model_config)
+        # Other architectures and private/device tables use upstream unchanged.
+        return _verify_model_config(self, model_config)
 
-    def _effective_model_config(self):
-        """Mirror upstream's draft-to-target switch so the Qwen4Exp check sees
-        the target architecture, not the draft's."""
-        model_config = self.model_config
-        speculative_config = getattr(self, "speculative_config", None)
-        if speculative_config is not None and model_config is speculative_config.draft_model_config:
-            model_config = speculative_config.target_model_config
-        return model_config
+    EngramConfig.verify_model_config = verify_model_config
 
-    # Keep upstream's model/layer checks; only its CUDA requirement is lifted.
-    def verify_model_config(self, model_config) -> None:
-        if not model_has_engram_layers(model_config):
-            raise ValueError("EngramConfig requires a supported model with non-empty n-gram layer ids.")
-
-    # Accept PCP>1 as a substitute for DP>1 so shared tables work in PCP-only
-    # topologies (Ascend MRV2).
+    # TODO: Remove this override once all supported vLLM versions natively
+    # support Engram PCP, including DP x PCP groups and parallel validation.
     def verify_parallel_config(self, parallel_config) -> None:
         """Reject unsupported embedding parallel topologies."""
         if self.dp_shared_memory:
@@ -55,23 +59,30 @@ if importlib.util.find_spec("vllm.config.engram") is not None:
         if self.embedding_across_dp and parallel_config.data_parallel_size > 1 and parallel_config.enable_elastic_ep:
             raise ValueError("Engram embedding_across_dp is not supported with elastic EP yet.")
 
-    EngramConfig.verify_model_config = verify_model_config
     EngramConfig.verify_parallel_config = verify_parallel_config
 
-    # Upstream's _NGRAM_LAYER_FIELDS includes Qwen4Exp, so
-    # _resolve_and_verify_engram_config auto-creates EngramConfig(cpu_offload=True)
-    # for Qwen4Exp even when the user did not pass --engram-config.  PLE host
-    # offload must remain opt-in on Ascend, so skip the auto-creation for
-    # Qwen4Exp and let _validate_engram_config in platform.py handle it.
     from vllm.config import VllmConfig
 
-    _upstream_resolve = VllmConfig._resolve_and_verify_engram_config
+    from vllm_ascend.ascend_config import has_deepseek_v41_engram, normalize_engram_config
 
-    def _resolve_and_verify_engram_config(self) -> None:
-        if self.engram_config is None and _is_qwen4exp(_effective_model_config(self)):
-            # Defer to _validate_engram_config in platform.py, which only
-            # enables offload when the user explicitly passes --engram-config.
-            return
-        _upstream_resolve(self)
+    _resolve_engram_config = VllmConfig._resolve_and_verify_engram_config
 
-    VllmConfig._resolve_and_verify_engram_config = _resolve_and_verify_engram_config
+    @wraps(_resolve_engram_config)
+    def resolve_engram_config(self):
+        normalize_engram_config(self)
+        # Upstream only counts DP peers when it resolves an omitted sharing option.
+        parallel = self.parallel_config
+        if (
+            parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size > 1
+            and has_deepseek_v41_engram(self)
+        ):
+            engram = self.engram_config
+            if engram is None:
+                self.engram_config = EngramConfig(dp_shared_memory=True)
+            elif engram.cpu_offload and engram.dp_shared_memory is None:
+                self.engram_config = replace(engram, dp_shared_memory=True)
+        return _resolve_engram_config(self)
+
+    # Remove this adapter once upstream handles unified input and PCP sharing defaults.
+    VllmConfig._resolve_and_verify_engram_config = resolve_engram_config

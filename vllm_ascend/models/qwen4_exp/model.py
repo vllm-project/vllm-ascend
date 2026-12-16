@@ -14,25 +14,32 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
+from collections.abc import Callable, Iterable
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
-from torch import nn
+from typing_extensions import Self
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
-from vllm.model_executor.models.utils import extract_layer_index, maybe_prefix
-from vllm.models.qwen4_exp.amd import (
-    hyperconnection as upstream_hc,
-)
+from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
+from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
-    sp_padding_mask,
     sp_reduce_scatter,
     sp_shard,
+)
+from vllm_ascend.models.qwen3_5_vl import (
+    AscendQwen3_5VLProcessor,
+    _AscendProcessorMixin,
+    _AscendVLPreprocessMixin,
 )
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
@@ -42,7 +49,14 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     hc_silu,
 )
 
-from .ple import patch_upstream_ple_short_conv
+from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
+from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
+from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
+from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
+from .topk_buffer import share_target_topk_buffers
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 # Keep the upstream model and weight loader authoritative. HyperConnection's
 # CUDA glue functions are module globals, so replace them before importing the
@@ -52,6 +66,7 @@ upstream_hc.hc_combine = hc_combine
 upstream_hc.hc_combine_norm = hc_combine_norm
 upstream_hc.hc_gate_mix = hc_gate_mix
 upstream_hc.hc_silu = hc_silu
+upstream_hc.GatedResidual = AscendTextGatedResidual
 
 # PLE's depthwise F.conv1d otherwise lowers to ACLop Conv2D when torch-npu
 # internal formats are enabled. Scope the graph-safe option override to the
@@ -60,260 +75,112 @@ patch_upstream_ple_short_conv()
 
 from vllm.models.qwen4_exp.amd import model as upstream_model  # noqa: E402
 from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple  # noqa: E402
+from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer  # noqa: E402
 
 from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 
+# vLLM owns Qwen4Exp PP, HC and SP control flow. Bind only the device-specific
+# collectives and operators used by that upstream implementation.
+upstream_model.sp_all_gather = sp_all_gather
+
+
+def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
+    """On A3, skip the decoder TP scatter when GDN already reduced TP x PCP."""
+    if get_ascend_device_type() == AscendDeviceType.A3 and get_pcp_group().world_size > 1:
+        metadata = get_forward_context().attn_metadata or {}
+        local_rows = next(
+            (
+                value.pcp_local_idx.shape[0]
+                for value in metadata.values()
+                if getattr(value, "pcp_local_idx", None) is not None
+            ),
+            None,
+        )
+        if local_rows is not None and x.shape[0] * get_tp_group().world_size == local_rows:
+            return x
+    return sp_reduce_scatter(x)
+
+
+upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter
+upstream_model.sp_shard = sp_shard
+upstream_ple.sp_all_gather = sp_all_gather
+upstream_ple.sp_reduce_scatter = sp_reduce_scatter
+upstream_ple.sp_shard = sp_shard
 upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
+upstream_model.GatedResidual = AscendTextGatedResidual
 
 
-class AscendQwen4ExpPLELayer(upstream_model.Qwen4ExpPLELayer):
-    """Keep token-local PLE work sharded around the full-token short convolution."""
-
-    def __init__(
-        self,
-        *args,
-        use_sequence_parallel: bool = False,
-        **kwargs,
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        self.use_sequence_parallel = use_sequence_parallel
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        ngram_context: torch.Tensor,
-    ) -> torch.Tensor:
-        if not self.use_sequence_parallel:
-            return super().forward(
-                hidden_states,
-                input_ids,
-                query_start_loc,
-                ngram_context,
-            )
-
-        input_ids = input_ids.reshape(-1)
-        # PLE weights are vocabulary-sharded. Every vocabulary owner must
-        # look up the same token rows before those rows are sequence-sharded.
-        embeddings = self.ple_embedding(
-            input_ids,
-            query_start_loc,
-            ngram_context,
-        )
-        embeddings = sp_shard(embeddings)
-        embeddings = self.ple_embedding.ngram_embedding.dequantize(embeddings, hidden_states.dtype)
-        kv, _ = self.kv_proj(embeddings)
-        key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
-        gated_output, conv_input = upstream_ple.ple_gate(
-            key,
-            value,
-            hidden_states,
-            self.norm_key.weight,
-            self.norm_query.weight,
-            self.norm_conv.weight,
-            self.norm_key.eps,
-        )
-
-        # PLE short-conv and the immediately following attention both need a
-        # full-token view. Gather the token-local residual branch and conv
-        # input together so the decoder can reuse the same full-token result
-        # instead of launching a second all-gather before attention.
-        gated_output.add_(hidden_states)
-        gated_output_size = gated_output.shape[-1]
-        gathered_ple = sp_all_gather(torch.cat((gated_output, conv_input), dim=-1))[: input_ids.shape[0]]
-        gated_output, conv_input = gathered_ple.split((gated_output_size, conv_input.shape[-1]), dim=-1)
-        # split() leaves a packed row stride, but short-conv kernels read dense rows.
-        conv_input = conv_input.contiguous()
-        conv_output = torch.zeros_like(conv_input)
-        torch.ops.vllm.qwen4_exp_ple_short_conv(
-            conv_input,
-            conv_output,
-            torch.zeros_like(conv_input),
-            self.prefix,
-        )
-        gated_output.add_(conv_output)
-        return gated_output
+def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
+    # Choose the backend before PLE allocates its host table and registers
+    # the layer in the static forward context.
+    if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
+    if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+        return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
+    return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
 
 
-class AscendQwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
-    """Qwen4Exp MoE with Ascend sequence parallel support."""
-
-    def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        config = vllm_config.model_config.hf_text_config
-        self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+# The upstream decoder resolves this module global when it creates each PLE.
+upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
 
 
-class AscendQwen4ExpDecoderLayer(upstream_model.Qwen4ExpDecoderLayer):
-    """Qwen4Exp decoder layer whose MoE owns the local SP region."""
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        layer_type: str,
-        prefix: str = "",
-    ) -> None:
-        nn.Module.__init__(self)
-        config = vllm_config.model_config.hf_text_config
-        quant_config = vllm_config.quant_config
-
-        self.config = config
-        self.layer_type = layer_type
-        self.layer_idx = extract_layer_index(prefix)
-        self.use_sequence_parallel = vllm_config.parallel_config.use_sequence_parallel_moe
-        self.ple = None
-        ple_layer_ids = config.ple_layer_ids
-        if (self.layer_idx + 1) in ple_layer_ids:
-            ple_layer_ids_sorted = sorted(set(ple_layer_ids))
-            ple_dense_layer_id_map = {abs_id: idx for idx, abs_id in enumerate(ple_layer_ids_sorted)}
-            ple_dense_layer_id = ple_dense_layer_id_map[self.layer_idx + 1]
-            self.ple = AscendQwen4ExpPLELayer(
-                config,
-                vllm_config=vllm_config,
-                layer_idx=self.layer_idx,
-                ple_dense_layer_id=ple_dense_layer_id,
-                prefix=f"{prefix}.ple",
-                use_sequence_parallel=self.use_sequence_parallel,
-            )
-
-        if layer_type == "linear_attention":
-            self.linear_attn = upstream_model.QwenGatedDeltaNetAttention(
-                config,
-                vllm_config=vllm_config,
-                prefix=f"{prefix}.linear_attn",
-                gqa_interleaved_layout=False,
-                reduce_results=not self.use_sequence_parallel,
-            )
-        elif layer_type in upstream_model._QSA_LAYER_TYPES:
-            use_qsa = getattr(config, "indexer_n_heads", None) is not None
-            if not use_qsa:
-                self.self_attn = upstream_model.Qwen3NextAttention(
-                    config,
-                    model_config=vllm_config.model_config,
-                    cache_config=vllm_config.cache_config,
-                    quant_config=quant_config,
-                    reduce_results=not self.use_sequence_parallel,
-                    prefix=f"{prefix}.self_attn",
-                )
-            else:
-                self.self_attn = upstream_model.Qwen4ExpQSAAttention(
-                    vllm_config=vllm_config,
-                    config=config,
-                    layer_id=self.layer_idx,
-                    quant_config=quant_config,
-                    reduce_results=not self.use_sequence_parallel,
-                    prefix=f"{prefix}.self_attn",
-                )
-        else:
-            raise ValueError(f"Invalid layer_type {layer_type}")
-
-        self.mlp = AscendQwen4ExpSparseMoeBlock(vllm_config=vllm_config, prefix=f"{prefix}.mlp")
-
-        hc_config = upstream_model.HyperConnectionConfig(
-            hc_count=config.hc_count,
-            hidden_size=config.hidden_size,
-            params_dtype=torch.bfloat16,
-            hc_lowrank=config.hc_lowrank,
-            rms_norm_eps=config.rms_norm_eps,
-            hc_per_branch_norm=True,
-        )
-        self.attn_hyper_connection = upstream_model.GatedResidual(
-            hc_config,
-            prefix=maybe_prefix(prefix, "attn_hyper_connection"),
-        )
-        self.mlp_hyper_connection = upstream_model.GatedResidual(
-            hc_config,
-            prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
-        )
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        prev_block_output: torch.Tensor | None,
-        prev_injection: torch.Tensor | None,
-        positions: torch.Tensor,
-        *,
-        input_ids: torch.Tensor | None,
-        query_start_loc: torch.Tensor | None,
-        ngram_context: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        attn_hc = self.attn_hyper_connection
-        ple_output_is_full_tokens = False
-        if self.ple is not None:
-            if prev_block_output is not None and prev_injection is not None:
-                hidden_states = attn_hc.combine(hidden_states, prev_block_output, prev_injection)
-                prev_block_output = prev_injection = None
-
-            if input_ids is None or query_start_loc is None or ngram_context is None:
-                raise RuntimeError("PLE inputs were not prepared")
-            hidden_states = self.ple(
-                hidden_states,
-                input_ids,
-                query_start_loc,
-                ngram_context,
-            )
-            ple_output_is_full_tokens = self.use_sequence_parallel
-        if prev_block_output is not None and prev_injection is not None:
-            hidden_states, block_input, injection = attn_hc.combine_and_mix(
-                hidden_states, prev_block_output, prev_injection
-            )
-        else:
-            hidden_states, block_input, injection = attn_hc.mix(hidden_states)
-
-        if self.use_sequence_parallel:
-            if ple_output_is_full_tokens:
-                # HC mixing is token-local. Keep its attention input full and
-                # restore only the delayed residual state to the local shard.
-                hidden_states = sp_shard(hidden_states)
-                injection = sp_shard(injection)
-            else:
-                block_input = sp_all_gather(block_input)[: positions.shape[-1]]
-
-        if self.layer_type == "linear_attention":
-            attn_out = self.linear_attn(hidden_states=block_input)
-        elif self.layer_type in upstream_model._QSA_LAYER_TYPES:
-            attn_out = self.self_attn(
-                hidden_states=block_input,
-                positions=positions,
-            )
-        else:
-            raise ValueError("Invalid layer_type")
-
-        if self.use_sequence_parallel:
-            attn_out = sp_reduce_scatter(attn_out)
-
-        mlp_hc = self.mlp_hyper_connection
-        hidden_states, block_input, injection = mlp_hc.combine_and_mix(hidden_states, attn_out, injection)
-        mlp_out = self.mlp(
-            block_input,
-            already_sequence_parallel=self.use_sequence_parallel,
-        )
-        if self.use_sequence_parallel and is_forward_context_available():
-            is_padding = get_forward_context().is_padding
-            if is_padding is not None and is_padding.shape[0] == mlp_out.shape[0]:
-                mlp_out = torch.where(
-                    is_padding.unsqueeze(-1),
-                    torch.zeros((), dtype=mlp_out.dtype, device=mlp_out.device),
-                    mlp_out,
-                )
-        return hidden_states, mlp_out, injection
+def filter_skipped_qsa_scales(
+    layers: torch.nn.ModuleList, weights: Iterable[tuple[str, torch.Tensor]]
+) -> Iterable[tuple[str, torch.Tensor]]:
+    # AutoWeightsLoader has applied the ModelSlim mapper before entering the
+    # backbone. Its paths use local layer IDs even for MTP, whose runtime layer
+    # IDs start after the target. The constructed owner knows the effective dtype.
+    skipped = {
+        f"layers.{index}.self_attn.attn.v_cache_scale"
+        for index, layer in enumerate(layers)
+        if getattr(getattr(layer, "self_attn", None), "skip_qsa_mxfp4_scale", False)
+    }
+    if not skipped:
+        return weights
+    return ((name, weight) for name, weight in weights if name not in skipped)
 
 
-# Keep the overrides local to Ascend model registration.
-# HC and token-local PLE state remain sequence-parallel across decoder
-# layers; Attention temporarily gathers full-token input and restores
-# the local shard with ReduceScatter, while MoE consumes the existing shard.
-upstream_model.Qwen4ExpSparseMoeBlock = AscendQwen4ExpSparseMoeBlock
-upstream_model.Qwen4ExpDecoderLayer = AscendQwen4ExpDecoderLayer
-
-
-class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
-    """Qwen4Exp backbone with Ascend-safe graph shape annotations."""
+class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
+    """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.use_sequence_parallel = vllm_config.parallel_config.use_sequence_parallel_moe
+        parallel = vllm_config.parallel_config
+        use_pcp = parallel.prefill_context_parallel_size > 1
+        head_parallel_group = None
+        if use_pcp:
+            from vllm_ascend.ops.head_parallel import create_head_parallel_group, get_head_parallel_size
+
+            text_config = vllm_config.model_config.hf_text_config
+            head_shards = get_head_parallel_size(parallel)
+            if text_config.linear_num_key_heads % head_shards or text_config.linear_num_value_heads % head_shards:
+                raise ValueError("Qwen4Exp GDN key and value heads must be divisible by TP * PCP")
+            # Every PP stage uses the full layer list and creates groups before
+            # constructing its own layers, including stages with no GDN.
+            if (
+                get_ascend_device_type() == AscendDeviceType.A3
+                and upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
+                and "linear_attention" in text_config.layer_types
+            ):
+                head_parallel_group = create_head_parallel_group()
+        # PCP has separate cache and graph paths. Keep its scratch buffers private.
+        self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
+        with share_target_topk_buffers(self._share_qsa_topk_buffers):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._head_parallel_group = head_parallel_group
+        model_layers = self.layers[self.start_layer : self.end_layer]
+        # The host metadata builder can prepare the first block-table column
+        # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
+        # instead of slicing/copying it again in every CausalConv1d call.
+        for layer in model_layers:
+            if hasattr(layer, "linear_attn"):
+                layer.linear_attn.use_contiguous_conv_indices = True
+                layer.linear_attn.use_packed_gdn = True
+        if use_pcp:
+            from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
+
+            for layer in model_layers:
+                if hasattr(layer, "linear_attn"):
+                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel, head_parallel_group=self._head_parallel_group)
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.
@@ -323,7 +190,85 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
+
+    def process_weights_after_loading(self) -> None:
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if parent_hook is not None:
+            parent_hook()
+        prepare_model_textgr_weights(self)
+
+    def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:
+        if not recurse or not self._share_qsa_topk_buffers:
+            return super()._apply(fn, recurse=recurse)
+
+        # Module._apply normally converts each registered buffer independently.
+        # Reuse conversions of the exact Top-K tensors within this backbone.
+        topk_buffers = {}
+        for module in self.modules():
+            if isinstance(module, AscendQwen4ExpQSAAttention):
+                buffer = module.topk_indices_buffer
+                # Keep input tensors alive so their IDs cannot be reused during conversion.
+                topk_buffers[id(buffer)] = buffer
+        if not topk_buffers:
+            return super()._apply(fn, recurse=recurse)
+
+        converted: dict[int, Tensor] = {}
+
+        def convert(tensor: "Tensor") -> "Tensor":
+            key = id(tensor)
+            if key not in topk_buffers:
+                return fn(tensor)
+            if key not in converted:
+                converted[key] = fn(tensor)
+            return converted[key]
+
+        return super()._apply(convert, recurse=recurse)
+
     def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        """Reuse the upstream forward except for DFlash2 auxiliary capture."""
+        pp_group = get_pp_group()
+        if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
+            hidden_states = intermediate_tensors["hidden_states"]
+            if hidden_states.shape[0] == positions.shape[-1]:
+                intermediate_tensors = IntermediateTensors(
+                    {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
+                )
+
+        if self.aux_hidden_state_layers:
+            # Upstream does not expose completed decoder-layer HC states. Only
+            # DFlash2 uses the local loop that captures and returns them.
+            output = self._forward_with_dflash2_aux(
+                input_ids,
+                positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+        else:
+            output = super().forward(
+                input_ids,
+                positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+
+        if not pp_group.is_last_rank and self.use_hc_sequence_parallel:
+            assert isinstance(output, IntermediateTensors)
+            hidden_states = sp_all_gather(output["hidden_states"])
+            output = IntermediateTensors({**output.tensors, "hidden_states": hidden_states[: positions.shape[-1]]})
+        return output
+
+    def _forward_with_dflash2_aux(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -332,47 +277,27 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
-        pp_group = get_pp_group()
-        if pp_group.is_first_rank:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
+            if self.use_hc_sequence_parallel:
+                hidden_states = upstream_model.sp_shard(hidden_states)
+            hidden_states = hidden_states.repeat(1, self.config.hc_count)
         else:
             if intermediate_tensors is None:
                 raise ValueError("pipeline stage requires intermediate tensors")
             hidden_states = intermediate_tensors["hidden_states"]
 
-        if self.use_sequence_parallel and hidden_states.shape[0] == positions.shape[-1]:
-            if is_forward_context_available():
-                forward_context = get_forward_context()
-                forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding,
-                    hidden_states,
-                )
-            hidden_states = sp_shard(hidden_states)
-        elif self.use_sequence_parallel and is_forward_context_available():
-            # A non-first PP stage receives an already sharded intermediate,
-            # while its ForwardContext still carries the full-token padding
-            # mask prepared by the runner. Shard that mask to the same TP row
-            # range so MoE never processes SP padding as real tokens.
-            forward_context = get_forward_context()
-            is_padding = forward_context.is_padding
-            if is_padding is not None and is_padding.shape[0] != hidden_states.shape[0]:
-                mask_input = hidden_states.new_empty((is_padding.shape[0], 1), dtype=hidden_states.dtype)
-                forward_context.is_padding = sp_padding_mask(
-                    is_padding,
-                    mask_input,
-                )
-        if pp_group.is_first_rank:
-            hidden_states = hidden_states.repeat(1, self.config.hc_count)
-
+        full_num_tokens = positions.shape[-1]
         block_output = None
         injection = None
         last_layer = None
+        aux_hidden_states: list[torch.Tensor] = []
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
             last_layer = layer
             hidden_states, block_output, injection = layer(
@@ -384,8 +309,19 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
             )
+            if layer_idx + 1 in self.aux_hidden_state_layers:
+                # This DFlash2 checkpoint consumes the mean of the completed
+                # layer's HC streams. Reuse the materialized BF16 state in the
+                # backbone instead of combining the same pending output again.
+                combined = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
+                aux_hidden_states.append(combined.view(-1, self.config.hc_count, self.config.hidden_size).mean(dim=-2))
+                hidden_states = combined
+                block_output = None
+                injection = None
             if deepstack_input_embeds is not None and layer_idx < len(deepstack_input_embeds):
                 deepstack_embed = deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
+                if self.use_hc_sequence_parallel:
+                    deepstack_embed = upstream_model.sp_shard(deepstack_embed)
                 deepstack_embed = (
                     deepstack_embed.unsqueeze(-2)
                     .expand(
@@ -395,33 +331,53 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
                     )
                     .flatten(-2)
                 )
-                hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
-                block_output = None
-                injection = None
-                if self.use_sequence_parallel:
-                    deepstack_embed = sp_shard(deepstack_embed)
+                if block_output is not None:
+                    hidden_states = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
+                    block_output = None
+                    injection = None
                 hidden_states = hidden_states + deepstack_embed
 
-        if not pp_group.is_last_rank:
+        if not get_pp_group().is_last_rank:
             if last_layer is not None and block_output is not None:
                 hidden_states = last_layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
-            if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states)[: positions.shape[-1]]
             return IntermediateTensors({"hidden_states": hidden_states})
 
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
-        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(hidden_states, block_output, injection)
-        if self.use_sequence_parallel:
-            full_num_tokens = positions.shape[-1]
-            multi_hidden_size = multi_hidden.shape[-1]
-            gathered_hidden = sp_all_gather(torch.cat((multi_hidden, sample_hidden_states), dim=-1))[:full_num_tokens]
-            multi_hidden, sample_hidden_states = gathered_hidden.split(
-                (multi_hidden_size, self.config.hidden_size), dim=-1
-            )
+        # An aux tap can complete the final layer, leaving no pending HC output.
+        # Then mix() consumes the completed state directly instead of combining None.
+        if block_output is None:
+            multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
+        else:
+            multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(hidden_states, block_output, injection)
+        if self.use_hc_sequence_parallel:
+            # All sequence-parallel outputs are still token-sharded here. Pack
+            # the sample head, the MTP buffer state and the DFlash2 aux taps so
+            # one all-gather serves every consumer across the SP boundary.
+            parts = [sample_hidden_states]
+            split_sizes = [self.config.hidden_size]
+            if self._mtp_hidden_buffer is not None:
+                parts.append(multi_hidden)
+                split_sizes.append(self.config.hc_count * self.config.hidden_size)
+            parts.extend(aux_hidden_states)
+            split_sizes.extend([self.config.hidden_size] * len(aux_hidden_states))
+            if len(parts) > 1:
+                packed = upstream_model.sp_all_gather(torch.cat(parts, dim=-1))[:full_num_tokens]
+                gathered = packed.split(split_sizes, dim=-1)
+                sample_hidden_states = gathered[0]
+                offset = 1
+                if self._mtp_hidden_buffer is not None:
+                    multi_hidden = gathered[1]
+                    offset = 2
+                aux_hidden_states = list(gathered[offset:])
+            else:
+                sample_hidden_states = upstream_model.sp_all_gather(sample_hidden_states)[:full_num_tokens]
+            sample_hidden_states = sample_hidden_states.contiguous()
         if self._mtp_hidden_buffer is not None:
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
 
@@ -429,18 +385,50 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel):
 upstream_model.Qwen4ExpModel = AscendQwen4ExpModel
 
 
-class AscendQwen4ExpForCausalLM(upstream_model.Qwen4ExpForCausalLM):
+class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4ExpForCausalLM, SupportsEagle3):
     """Qwen3.8-Flash-Next text model using Ascend platform operators."""
 
-    # Decoder stages gather their SP shard before crossing a PP boundary.
-    # The runner must therefore transport full-token intermediate tensors.
     pp_intermediate_tensors_are_full_tokens = True
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        shared_ple_config(vllm_config)
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def process_weights_after_loading(self) -> None:
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if parent_hook is not None:
+            parent_hook()
+        prepare_model_textgr_weights(self)
+
+    @classmethod
+    def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        from vllm_ascend.models.qwen_gdn_recoverssm import (
+            _uses_gdn_recoverssm,
+            gdn_mamba_state_shape_from_config,
+        )
+
+        if _uses_gdn_recoverssm(vllm_config):
+            return gdn_mamba_state_shape_from_config(vllm_config)
+        upstream_shape = super().get_gdn_mamba_state_shape_from_config
+        if vllm_config.parallel_config.prefill_context_parallel_size == 1:
+            return upstream_shape(vllm_config)
+        from vllm_ascend.ops.head_parallel import get_head_sharded_state_shape
+
+        return get_head_sharded_state_shape(vllm_config, upstream_shape)
+
+    @classmethod
+    def get_gdn_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
+        from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm, gdn_mamba_state_dtype_from_config
+
+        if _uses_gdn_recoverssm(vllm_config):
+            return gdn_mamba_state_dtype_from_config(vllm_config)
+        return super().get_gdn_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):
         # vLLM uses these specs to align attention pages. PLE has a private
         # dense bank; only GDN's complete conv+SSM state shares QSA pages.
-        return tuple(spec for spec in super().get_mamba_specs_from_config(vllm_config) if len(spec.shapes) == 2)
+        return tuple(spec for spec in super().get_mamba_specs_from_config(vllm_config) if len(spec.shapes) in (2, 3))
 
     @staticmethod
     def get_model_state_cls():
@@ -449,10 +437,41 @@ class AscendQwen4ExpForCausalLM(upstream_model.Qwen4ExpForCausalLM):
         return AscendQwen4ExpModelState
 
 
-class AscendQwen4ExpForConditionalGeneration(upstream_model.Qwen4ExpForConditionalGeneration):
+class AscendQwen4ExpProcessingInfo(_AscendProcessorMixin, upstream_model.Qwen4ExpProcessingInfo):
+    """Preserve Qwen4Exp config handling while emitting raw image payloads."""
+
+    pass
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    AscendQwen3_5VLProcessor,
+    info=AscendQwen4ExpProcessingInfo,
+    dummy_inputs=Qwen3VLDummyInputsBuilder,
+)
+class AscendQwen4ExpForConditionalGeneration(
+    ExternalPLEWeightsMixin, _AscendVLPreprocessMixin, upstream_model.Qwen4ExpForConditionalGeneration
+):
     """Qwen3.8-Flash-Next multimodal model using Ascend operators."""
 
     pp_intermediate_tensors_are_full_tokens = True
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
+        shared_ple_config(vllm_config)
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def process_weights_after_loading(self) -> None:
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if parent_hook is not None:
+            parent_hook()
+        prepare_model_textgr_weights(self)
+
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        return AscendQwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
+        return AscendQwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):
@@ -468,8 +487,5 @@ class AscendQwen4ExpForConditionalGeneration(upstream_model.Qwen4ExpForCondition
 __all__ = [
     "AscendQwen4ExpForCausalLM",
     "AscendQwen4ExpForConditionalGeneration",
-    "AscendQwen4ExpDecoderLayer",
     "AscendQwen4ExpModel",
-    "AscendQwen4ExpPLELayer",
-    "AscendQwen4ExpSparseMoeBlock",
 ]

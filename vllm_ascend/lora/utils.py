@@ -4,6 +4,7 @@ from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import LoRAConfig
 from vllm.lora.layers import (
+    BaseLayerWithLoRA,
     ColumnParallelLinearWithLoRA,
     MergedColumnParallelLinearWithLoRA,
     MergedQKVParallelLinearWithLoRA,
@@ -23,7 +24,6 @@ from vllm_ascend.lora.fused_moe import (
     AscendFusedMoE3DWithLoRA,
     AscendFusedMoEWithLoRA,
 )
-from vllm_ascend.ops.linear import AscendQKVParallelLinear
 
 
 def _apply_packed_lora(layer, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
@@ -129,6 +129,8 @@ class AscendMergedQKVParallelLinearWithLoRA(_PackedLoRAAWeightsMixin, MergedQKVP
         packed_modules_list: list,
         model_config: PretrainedConfig | None,
     ) -> bool:
+        from vllm_ascend.ops.linear import AscendQKVParallelLinear
+
         return (
             lora_config.max_loras == 1
             and type(source_layer) is AscendQKVParallelLinear
@@ -200,7 +202,7 @@ class AscendColumnParallelLinearWithLoRA(_SingleLinearLoRAWrapper, ColumnParalle
 
 
 def refresh_all_lora_classes():
-    ascend_classes = (
+    register_lora_wrappers(
         AscendRowParallelLinearWithLoRA,
         AscendColumnParallelLinearWithLoRA,
         AscendMergedColumnParallelLinearWithLoRA,
@@ -208,8 +210,9 @@ def refresh_all_lora_classes():
         AscendFusedMoEWithLoRA,
         AscendFusedMoE3DWithLoRA,
     )
-    existing_classes = tuple(cls for cls in vllm.lora.utils._all_lora_classes if cls not in ascend_classes)
-    vllm.lora.utils._all_lora_classes = (
-        *ascend_classes,
-        *existing_classes,
-    )
+
+
+def register_lora_wrappers(*wrappers: type[BaseLayerWithLoRA]) -> None:
+    """Prepend wrappers to vLLM's ordered dispatch during model or Punica setup."""
+    existing = vllm.lora.utils._all_lora_classes
+    vllm.lora.utils._all_lora_classes = (*wrappers, *(cls for cls in existing if cls not in wrappers))

@@ -769,13 +769,6 @@ msgstr ""
 "combine。请勿与共享专家多流重叠同时使用。 |"
 
 msgid ""
-"| DSA CP | A3 Prefill | `\"enable_dsa_cp\": true` | Distributes long-context"
-" attention work; use the layout specified in each scenario. |"
-msgstr ""
-"| DSA CP | A3 Prefill | `\"enable_dsa_cp\": true` | "
-"分散长上下文注意力计算工作；请使用各场景指定的布局。 |"
-
-msgid ""
 "| DCP | 1M PD (A3) | `--decode-context-parallel-size 16` on Prefill, `8` on "
 "Decode | Shards KV cache across the TP group. Keep PCP at 1 and KV "
 "interleave at 128 on both roles. |"

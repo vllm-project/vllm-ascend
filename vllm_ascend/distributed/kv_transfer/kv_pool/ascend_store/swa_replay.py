@@ -7,7 +7,10 @@ from typing import Any
 def has_swa_replay(vllm_config: Any, kv_cache_config: Any) -> bool:
     if not getattr(vllm_config.cache_config, "swa_bounded_replay", False) or kv_cache_config is None:
         return False
-    windows = [getattr(group.kv_cache_spec, "prefix_replay_tokens", 0) for group in kv_cache_config.kv_cache_groups]
+    windows = [
+        getattr(getattr(group, "kv_cache_spec", group), "prefix_replay_tokens", 0)
+        for group in kv_cache_config.kv_cache_groups
+    ]
     return any(isinstance(window, int) and window > 0 for window in windows)
 
 

@@ -2,12 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FP32 C2 ring compressor, ratio-1 path, and fused RMS normalization."""
 
+from typing import cast
+
 import torch
 import torch_npu
 from torch import nn
-from vllm.v1.kv_cache_interface import CircularBufferSpec
 
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+)
 from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
 from vllm_ascend.ops.cann_packaged_attention import has_ds41_ops
@@ -56,6 +60,8 @@ class DeepseekV41RMSNorm(nn.Module):
 
 
 class DeepseekV41Compressor(nn.Module):
+    c2_projection_weight: torch.Tensor | None
+
     def __init__(self, config, ratio, vllm_config=None, prefix="compressor"):
         super().__init__()
         self.ratio = ratio
@@ -64,6 +70,7 @@ class DeepseekV41Compressor(nn.Module):
         self._fused = uses_a5_packed_cache() and has_ds41_ops()
         self._ring_num_cores = None
         self.width = config.head_dim
+        self.register_buffer("c2_projection_weight", None, persistent=False)
         dim = config.hidden_size
         self.wkv = nn.Linear(dim, self.width, bias=False, dtype=torch.float32 if ratio == 2 else torch.bfloat16)
         self.norm = DeepseekV41RMSNorm(self.width, config.rms_norm_eps)
@@ -141,7 +148,7 @@ class DeepseekV41Compressor(nn.Module):
             hidden_states,
             self.wkv.weight,
             self.wgate.weight,
-            self.state_cache.kv_cache[0].squeeze(-2),
+            self.state_cache.kv_cache.squeeze(-2),
             state_block_table=ring_meta[4],  # ring page id per request
             cu_seqlens=metadata.query_start_loc.int(),
             seqused=ring_meta[1],  # per-request valid tokens in this chunk
@@ -157,21 +164,41 @@ class DeepseekV41Compressor(nn.Module):
         out = self.norm(pooled)
         return out
 
-    def pool_projected(self, kv, scores, metadata):
-        """Eager Triton path (non-A5): pool pre-projected KV/scores over the ring state."""
+    def refresh_c2_projection_weight(self):
+        with torch.no_grad():
+            weight = self.c2_projection_weight
+            if weight is None:
+                weight = self.wkv.weight.new_empty((2 * self.width, self.wkv.in_features), dtype=torch.bfloat16)
+                self.c2_projection_weight = weight
+            weight[: self.width].copy_(self.wgate.weight)
+            weight[self.width :].copy_(self.wkv.weight)
+
+    def project_c2(self, hidden_states):
+        from vllm_ascend.models.deepseek_v41.input_projections import c2_project
+
+        weight = self.c2_projection_weight
+        assert weight is not None
+        score, kv = c2_project(hidden_states, weight).split(self.width, dim=-1)
+        return kv, score
+
+    def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices, normalize=True):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
 
+        ring_state = cast(torch.Tensor, self.state_cache.kv_cache)
         pooled = compressor_from_projected(
             kv,
             scores,
-            self.state_cache.kv_cache[0].squeeze(-2),
+            ring_state.squeeze(-2),
             metadata.c2_ring_metadata,
             self._ring_pooled[: kv.shape[0]],
-            max_query_len=metadata.max_query_len,
+            # Metadata keeps the graph descriptor bound. A C2 launch cannot
+            # consume more rows than its physical projection carrier.
+            max_query_len=min(metadata.max_query_len, kv.shape[0]),
             num_cores=self._ring_num_cores,
+            prev_rows=prev_rows,
+            prev_row_indices=prev_row_indices,
         )
-        out = self.norm(pooled)
-        return out
+        return self.norm(pooled) if normalize else pooled
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""

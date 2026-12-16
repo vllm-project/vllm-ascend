@@ -62,7 +62,9 @@ setup_coverage() {
   local covdata_dir="${project_root}/tests/outputs/${test_basename}/covdata"
   mkdir -p "${covdata_dir}"
   export COVERAGE_FILE="${covdata_dir}/coverage"
+  export COVERAGE_CORE=sysmon
   echo -e "  \033[33mCOVERAGE_FILE:\033[0m ${COVERAGE_FILE}"
+  echo -e "  \033[33mCOVERAGE_CORE:\033[0m ${COVERAGE_CORE}"
 }
 
 setup_vllm_cache_root() {
@@ -188,7 +190,12 @@ run_pytest_target() {
     run_logged_command "${log_file}" python -m coverage run --rcfile="${project_root}/tests/coveragerc" -m pytest -sv --color=yes "${target}"
   else
     set +e
-    run_logged_command "${log_file}" pytest -sv --color=yes "${target}"
+    if [ "${npu_type}" = "cpu" ]; then
+      # -rs: quiet mode otherwise hides which tests were skipped and why.
+      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -q -rs --color=yes "${target}"
+    else
+      run_logged_command "${log_file}" pytest -sv --color=yes "${target}"
+    fi
   fi
   local status=$?
   set -e
@@ -206,6 +213,9 @@ run_pytest_target() {
   echo "::endgroup::"
   if [ "${status}" -eq 0 ]; then
     test_results+=("${target}|PASSED|${log_file}")
+  elif [ "${status}" -eq 5 ] && grep -Eq 'collected 0 items / [1-9][0-9]* skipped[[:space:]]*$' "${log_file}"; then
+    # A collection skip can yield exit 5 even when the target is valid.
+    test_results+=("${target}|SKIPPED|${log_file}")
   else
     test_results+=("${target}|FAILED|${log_file}")
     failed_logs+=("${target}|${log_file}")
@@ -226,7 +236,6 @@ run_pytest_batch() {
   test_index=$((test_index + 1))
   local log_file="${pytest_log_dir}/${test_index}-cpu-ut.log"
 
-  echo "::group::${target}"
   echo -e "\033[1;34m=== Running target: ${target} ===\033[0m"
   local start_time=0
   if [ "${record_timing}" = true ]; then
@@ -239,7 +248,12 @@ run_pytest_batch() {
     run_logged_command "${log_file}" python -m coverage run --rcfile="${project_root}/tests/coveragerc" -m pytest -sv --color=yes "${batch_targets[@]}"
   else
     set +e
-    run_logged_command "${log_file}" pytest -sv --color=yes "${batch_targets[@]}"
+    if [ "${npu_type}" = "cpu" ]; then
+      # -rs: quiet mode otherwise hides which tests were skipped and why.
+      run_logged_command "${log_file}" python -m slipcover --source="${project_root}/vllm_ascend" --omit="*/tests/*,*/ops/triton/*" --json --out "${project_root}/tests/coverage.json" -m pytest -n 8 -q -rs --color=yes "${batch_targets[@]}"
+    else
+      run_logged_command "${log_file}" pytest -sv --color=yes "${batch_targets[@]}"
+    fi
   fi
   local status=$?
   set -e
@@ -251,7 +265,6 @@ run_pytest_batch() {
     local elapsed=$(( elapsed_ns / 1000000000 )).$(( (elapsed_ns % 1000000000) / 100000000 ))
     timing_entries+=("{\"name\":\"${target}\",\"passed\":$([ ${status} -eq 0 ] && echo true || echo false),\"elapsed\":${elapsed}}")
   fi
-  echo "::endgroup::"
   if [ "${status}" -eq 0 ]; then
     test_results+=("${target}|PASSED|${log_file}")
   else

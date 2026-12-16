@@ -33,7 +33,7 @@ def state(monkeypatch):
     dynamic = type("AscendW8A8DynamicLinearMethod", (), {})
     mx = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
     profile = SimpleNamespace(supports=lambda capability: True)
-    types = SimpleNamespace(NATIVE="native", PROLOG_V3="prolog_v3", MLAPO="mlapo")
+    types = SimpleNamespace(NATIVE="native", PROLOG_V3="prolog_v3")
     op = Mock()
     monkeypatch.setattr(
         torch.ops._C_ascend,
@@ -51,20 +51,23 @@ def state(monkeypatch):
         "HardwareCapability": SimpleNamespace(SFA_NOPE_PROLOG_V3=object()),
         "AscendW8A8DynamicLinearMethod": dynamic,
         "AscendW8A8MXFP8DynamicLinearMethod": mx,
-        "AscendW8A8LinearMethod": type("AscendW8A8LinearMethod", (), {}),
+        "OProjRowParallelOp": type("OProjRowParallelOp", (), {}),
         "logger": Mock(),
         "get_current_hardware_profile": lambda: profile,
     }
     page_view = _load("vllm_ascend/attention/sfa_v1.py", "_view_cache_as_operator_pages", {"torch": torch})
     scope["_view_cache_as_operator_pages"] = page_view
+    _load("vllm_ascend/attention/sfa_v1.py", "_int64_kv_slots", scope)
     impl = SimpleNamespace(
         qk_rope_head_dim=0,
+        use_rope=True,
         qk_nope_head_dim=256,
         q_lora_rank=1536,
         kv_lora_rank=512,
         local_num_heads=2,
         fused_qkv_a_proj=SimpleNamespace(quant_method=SimpleNamespace(quant_method=dynamic())),
         q_proj=SimpleNamespace(_chunk_size=0),
+        o_proj=Mock(custom_op=None),
         enable_sparse_sfa_c8=True,
         enable_sparse_sfa_turboquant=False,
         c8_cache_dtype=torch.int8,
@@ -76,21 +79,24 @@ def state(monkeypatch):
         q_a_layernorm=SimpleNamespace(weight=torch.ones(1536), variance_epsilon=1e-5),
         kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-6),
         is_kv_consumer=False,
-        enable_mlapo=False,
         sfa_qsfa_tile_size=128,
         sfa_qsfa_k_nope_clip_alpha=torch.ones(1),
         sfa_qsfa_kr_cache_dummy=torch.empty(0, dtype=torch.bfloat16),
+        _parallel_o_proj=None,
+        _prolog_v3_op=op,
         _process_weights_for_fused_prolog_v3=Mock(),
         _fused_preprocess_type=Mock(return_value=None),
     )
     for name in (
         "_resolve_preprocess_type",
-        "_get_fused_type_unsupported_reasons",
+        "_get_prolog_v3_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",
         "_sfa_preprocess_prolog_v3",
         "_fused_preprocess_type",
-        "_try_enable_type",
+        "_try_enable_prolog_v3",
         "forward",
+        "_forward_impl",
+        "_forward_dummy",
     ):
         fn = _load("vllm_ascend/attention/sfa_v1.py", name, scope, "AscendSFAImpl")
         setattr(impl, name, fn.__get__(impl))
@@ -148,6 +154,7 @@ def test_nope_unpacks_projection_before_splitting_and_preserves_indexer_weight(s
     impl._nope_native_indexer_query = True
     impl.is_kv_consumer = is_kv_consumer
     impl.rl_weight_update_enabled = False
+    del impl._prolog_v3_op
     dispose = Mock()
 
     def format_cast(weight, fmt):
@@ -167,6 +174,7 @@ def test_nope_unpacks_projection_before_splitting_and_preserves_indexer_weight(s
     )
     prepare(impl)
 
+    assert impl._prolog_v3_op is state.op
     torch.testing.assert_close(impl.weight_dq, original[:, :3])
     torch.testing.assert_close(impl.weight_dkv_kr, original[:, 3:])
     torch.testing.assert_close(impl.weight_uq_qr, up)
@@ -222,11 +230,12 @@ def test_nope_unsupported_contracts_fall_back_before_weight_changes(state, unsup
 
 
 @pytest.mark.parametrize("storage_block_size", [128, 640, 2304])
-@pytest.mark.parametrize("rope_dim", [0, 64])
-def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_block_size, rope_dim):
+@pytest.mark.parametrize(("rope_dim", "use_rope"), [(0, True), (64, True), (64, False)])
+def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_block_size, rope_dim, use_rope):
     impl = state.impl
     impl._quant_type = state.scope["AscendW8A8DynamicLinearMethod"]
     impl.qk_rope_head_dim = rope_dim
+    impl.use_rope = use_rope
     backing = torch.full((4, storage_block_size, 1, 528 + rope_dim * 2), -9, dtype=torch.int8)
     cache = backing[1:3]
     before = backing.clone()
@@ -249,15 +258,18 @@ def test_prolog_preserves_cache_storage_slots_and_indexer_scales(state, storage_
         assert kwargs["tile_size"] == 128
         if rope_dim == 0:
             assert kwargs["rope_sin"] is kwargs["rope_cos"]
-            assert kwargs["rope_sin"].shape == (hidden.shape[0], 0)
-            assert kwargs["rope_sin"].dtype == hidden.dtype
-            assert kwargs["rope_sin"].device == hidden.device
+            assert kwargs["rope_cos"].shape == (hidden.shape[0], 0)
             for row, slot in enumerate(kwargs["cache_index"].tolist()):
                 if slot >= 0:
                     written_cache.view(-1, written_cache.shape[-1])[slot].fill_(row)
+        elif use_rope:
+            torch.testing.assert_close(kwargs["rope_cos"], torch.ones(4, 64))
+            torch.testing.assert_close(kwargs["rope_sin"], torch.zeros(4, 64))
+        else:
+            assert kwargs["rope_sin"] is kwargs["rope_cos"] is None
         return q, qr, torch.empty(0), qc, scale
 
-    op = state.scope["torch_npu"].npu_mla_prolog_v3
+    op = state.op
     op.side_effect = prolog
     result = impl._sfa_preprocess_prolog_v3(
         hidden,
@@ -320,3 +332,4 @@ def test_nope_empty_eager_batch_does_not_call_prolog(state):
     assert result is output
     assert output.count_nonzero() == 0
     state.op.assert_not_called()
+    state.impl.o_proj.assert_not_called()

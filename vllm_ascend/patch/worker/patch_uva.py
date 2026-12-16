@@ -19,11 +19,15 @@
 import os
 from collections.abc import Callable, Sequence
 from importlib.metadata import version
+from typing import cast
 
 import numpy as np
 import torch
 import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def check_triton_ascend_version_valid() -> bool:
@@ -240,5 +244,48 @@ class UvaBufferWrapper:
         self._sync_dirty_rows()
         return self._uva if n is None else self._uva[:n]
 
+    def copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:
+        """Concatenate staged chunks into the CPU mirror and mark them dirty.
+
+        vLLM main (#63633) stages values by reference and copies them with
+        ``np.concatenate(out=...)``, which bypasses ``MonitoredNumPyArray``'s
+        ``__setitem__``, so mark the written rows explicitly.
+        """
+        np.concatenate(chunks, out=self._np[:n], casting="unsafe")
+        self._mark_prefix_modified(n)
+        return self.uva(n)
+
 
 vllm.v1.worker.gpu.buffer_utils.UvaBuffer = UvaBufferWrapper
+
+
+def _prompt_embeds_device_readable(self, tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if self.use_uva and is_uva_available():
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+        if not (tensor.is_pinned() and tensor.dtype == dtype and tensor.is_contiguous()):
+            tensor = torch.empty(tensor.shape, dtype=dtype, device="cpu", pin_memory=True).copy_(tensor)
+        # PromptEmbedsState stores data_ptr() in the kernel's pointer table.
+        # Only the mapped view provides a device address for pinned host data.
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(tensor)
+        if view is not None:
+            return view
+    return async_tensor_h2d(tensor, device=self.device, dtype=dtype).contiguous()
+
+
+if not vllm_version_is("0.35.0"):
+    from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
+
+    PromptEmbedsState._device_readable = _prompt_embeds_device_readable
+
+
+def _copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:
+    buf = self._next_buf(n)
+    if isinstance(buf, UvaBufferWrapper):
+        return cast(UvaBufferWrapper, buf).copy_chunks_to_uva(chunks, n)
+    # NonUvaBuffer keeps its own CPU mirror and copy on uva().
+    np.concatenate(chunks, out=buf.np[:n], casting="unsafe")
+    return buf.uva(n)
+
+
+vllm.v1.worker.gpu.buffer_utils.UvaBufferPool.copy_chunks_to_uva = _copy_chunks_to_uva  # type: ignore

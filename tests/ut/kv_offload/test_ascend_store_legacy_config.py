@@ -11,9 +11,14 @@ import pytest
 import torch
 from vllm.config import CacheConfig
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann import pool_scheduler, pool_worker
 
 
@@ -74,8 +79,9 @@ def test_store_worker_and_scheduler_use_matching_hash_units(schema, prefix_match
         stack.enter_context(
             patch.object(pool_worker, "get_pcp_group", return_value=SimpleNamespace(world_size=1, rank_in_group=0))
         )
-        stack.enter_context(patch.object(pool_worker, "get_decode_context_model_parallel_world_size", return_value=1))
-        stack.enter_context(patch.object(pool_worker, "get_decode_context_model_parallel_rank", return_value=0))
+        stack.enter_context(
+            patch.object(pool_worker, "get_dcp_group", return_value=SimpleNamespace(world_size=1, rank_in_group=0))
+        )
         backend_module = SimpleNamespace(MooncakeBackend=MagicMock())
         stack.enter_context(patch.object(pool_worker.importlib, "import_module", return_value=backend_module))
         scheduler = pool_scheduler.KVPoolScheduler(config, use_layerwise=False, kv_cache_config=plan)

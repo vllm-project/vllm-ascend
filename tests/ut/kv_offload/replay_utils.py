@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real vLLM 0.32 scheduler fixtures for Store replay regression tests."""
+"""Real vLLM V2 scheduler fixtures for Store replay regression tests."""
 
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -11,10 +11,11 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, register_ascend_kv_cache_specs
 
 BLOCK_SIZE = 16
@@ -23,19 +24,18 @@ WINDOW = 32
 
 def _initialize_replay_window(scheduler):
     groups = scheduler.kv_cache_manager.kv_cache_config.kv_cache_groups
-    scheduler.prefix_replay_group_ids = tuple(i for i, g in enumerate(groups) if g.kv_cache_spec.prefix_replay_tokens)
-    windows = {groups[i].kv_cache_spec.prefix_replay_tokens for i in scheduler.prefix_replay_group_ids}
+    scheduler.prefix_replay_group_ids = tuple(i for i, g in enumerate(groups) if g.prefix_replay_tokens)
+    windows = {groups[i].prefix_replay_tokens for i in scheduler.prefix_replay_group_ids}
     assert len(windows) <= 1
     scheduler.prefix_replay_tokens = windows.pop() if windows else 0
 
 
-@pytest.fixture(params=[(False, False), (True, False), (True, True)], ids=["v1", "v2", "v2-async"])
+@pytest.fixture(params=[False, True], ids=["v2", "v2-async"])
 def replay_scheduler(request):
-    use_v2_model_runner, async_scheduling = request.param
+    async_scheduling = request.param
     with (
         patch.object(ModelConfig, "__post_init__", lambda self, *args, **kwargs: None),
         patch.object(VllmConfig, "__post_init__", lambda self, *args, **kwargs: None),
-        patch.object(VllmConfig, "use_v2_model_runner", new_callable=PropertyMock, return_value=use_v2_model_runner),
         patch.object(ModelConfig, "is_encoder_decoder", new_callable=PropertyMock, return_value=False),
         patch.object(ModelConfig, "uses_mrope", new_callable=PropertyMock, return_value=False),
         patch.object(ModelConfig, "is_diffusion", new_callable=PropertyMock, return_value=False),
@@ -83,6 +83,7 @@ def replay_scheduler(request):
                 KVCacheGroupSpec(["swa"], swa),
             ],
         )
+        kv = make_resolved_cache_config(config, kv)
         scheduler_cls = AsyncScheduler if async_scheduling else Scheduler
         yield scheduler_cls(config, kv, MagicMock(), BLOCK_SIZE)
 

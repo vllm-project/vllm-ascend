@@ -24,11 +24,9 @@ import ipaddress
 import uuid
 from contextlib import asynccontextmanager
 
+import load_balance_proxy_layerwise_server_example as base_proxy
 from fastapi import Request
 from fastapi.responses import JSONResponse
-
-import load_balance_proxy_layerwise_server_example as base_proxy
-
 
 logger = base_proxy.logger
 app = base_proxy.app
@@ -50,9 +48,7 @@ def _http_authority(host: str, port: int) -> str:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Layerwise offload proxy with an isolated startup warmup"
-    )
+    parser = argparse.ArgumentParser(description="Layerwise offload proxy with an isolated startup warmup")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=["localhost"])
@@ -119,9 +115,7 @@ def parse_args() -> argparse.Namespace:
     if len(args.decoder_hosts) != len(args.decoder_ports):
         raise ValueError("Number of decoder hosts must match number of decoder ports")
     if not args.prefiller_hosts or not args.decoder_hosts:
-        raise ValueError(
-            "Warmup requires at least one prefiller and one decoder instance"
-        )
+        raise ValueError("Warmup requires at least one prefiller and one decoder instance")
     if args.warmup_retries < 1:
         raise ValueError("--warmup-retries must be at least 1")
     if args.warmup_retry_delay < 0:
@@ -184,10 +178,7 @@ async def _run_startup_warmup() -> None:
             "kv_transfer_params": {
                 "do_remote_decode": False,
                 "do_remote_prefill": True,
-                "metaserver": (
-                    f"http://{proxy_authority}{_WARMUP_METASERVER_PATH}/"
-                    f"{pair_index}"
-                ),
+                "metaserver": (f"http://{proxy_authority}{_WARMUP_METASERVER_PATH}/{pair_index}"),
             },
         }
         if args.warmup_api == "chat":
@@ -206,24 +197,26 @@ async def _run_startup_warmup() -> None:
                     # This is the paired A+C / B+D warmup: dispatch to the
                     # selected Decode, while its metaserver callback below
                     # dispatches to this exact Prefill instance.
-                    payload["cache_salt"] = (
-                        f"offload-proxy-warmup-{pair_index}-{uuid.uuid4().hex}"
-                    )
+                    payload["cache_salt"] = f"offload-proxy-warmup-{pair_index}-{uuid.uuid4().hex}"
                     request_id = await base_proxy.proxy_state.next_req_id()
                     request_id_api = base_proxy.get_api_request_id(warmup_api, request_id)
                     base_proxy.proxy_state.req_data_dict[request_id_api] = (
-                        copy.deepcopy(payload), request_length, warmup_api
+                        copy.deepcopy(payload),
+                        request_length,
+                        warmup_api,
                     )
                     # Keep both forms because connector versions differ in
                     # whether the callback carries the API id or raw id.
                     base_proxy.proxy_state.req_data_dict[request_id] = (
-                        copy.deepcopy(payload), request_length, warmup_api
+                        copy.deepcopy(payload),
+                        request_length,
+                        warmup_api,
                     )
                     prefill_done = asyncio.Event()
                     app.state.warmup_prefill_done[request_id_api] = prefill_done
                     app.state.warmup_prefill_done[request_id] = prefill_done
 
-                    async def execute_pair_attempt():
+                    async def execute_pair_attempt(request_id=request_id, prefill_done=prefill_done):
                         response = await decoder.client.post(
                             warmup_api,
                             json=payload,
@@ -269,9 +262,7 @@ async def _run_startup_warmup() -> None:
                     base_proxy.proxy_state.req_data_dict.pop(request_id, None)
                     app.state.warmup_prefill_done.pop(request_id_api, None)
                     app.state.warmup_prefill_done.pop(request_id, None)
-            raise RuntimeError(
-                f"Warmup pair {pair_index} failed after {args.warmup_retries} attempts"
-            )
+            raise RuntimeError(f"Warmup pair {pair_index} failed after {args.warmup_retries} attempts")
         finally:
             pass
 
@@ -307,8 +298,7 @@ async def _run_startup_warmup() -> None:
         return
     app.state.warmup_error = None
     logger.info(
-        "Offload proxy startup warmup completed: %d pairs, all %d prefiller(s) "
-        "and %d decoder(s) covered",
+        "Offload proxy startup warmup completed: %d pairs, all %d prefiller(s) and %d decoder(s) covered",
         warmup_count,
         prefiller_count,
         decoder_count,
@@ -367,9 +357,7 @@ async def warmup_metaserver(pair_index: int, request: Request):
             timeout=base_proxy.global_args.warmup_timeout,
         )
         if prefill_done is None:
-            raise RuntimeError(
-                f"missing Prefill completion event for {callback_request_id}"
-            )
+            raise RuntimeError(f"missing Prefill completion event for {callback_request_id}")
         prefill_done.set()
         logger.info(
             "Prefill warmup completed for pair %d on %s",
@@ -399,9 +387,7 @@ async def lifespan(app_instance):
             finally:
                 app_instance.state.warmup_done.set()
 
-        warmup_task = asyncio.create_task(
-            warmup_and_release_gate(), name="offload-proxy-startup-warmup"
-        )
+        warmup_task = asyncio.create_task(warmup_and_release_gate(), name="offload-proxy-startup-warmup")
         try:
             yield
         finally:
@@ -436,8 +422,7 @@ async def wait_for_startup_warmup(request: Request, call_next):
 if __name__ == "__main__":
     base_proxy.global_args = parse_args()
     logger.info(
-        "Decoder hosts must be able to access the layerwise metaserver at "
-        "http://%s:%s/v1/metaserver",
+        "Decoder hosts must be able to access the layerwise metaserver at http://%s:%s/v1/metaserver",
         base_proxy.global_args.host,
         base_proxy.global_args.port,
     )

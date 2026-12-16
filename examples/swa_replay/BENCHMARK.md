@@ -1,13 +1,13 @@
 # 单机 SWA replay OFF/ON 性能对照
 
-`bench.py` 封装本分支配套 vLLM **v0.30.0** 的 `vllm bench serve`。
+`bench.py` 封装了 `vllm bench serve`。
 使用流式 `/v1/completions`，由 vLLM 原生基准统计 TTFT、TPOT、ITL、E2E 延迟与吞吐。
 脚本本身只依赖 Python 3 标准库；运行它的环境需要已安装可用的 `vllm` 命令和对应 tokenizer。
-默认适配当前 A3 单机 DP4/TP4、MRV1 服务：`http://127.0.0.1:8989`，模型别名 `dsv41`。
+以下示例使用 A3 单机 DP4/TP4 和 Model Runner V2，服务地址为 `http://127.0.0.1:8989`，模型别名为 `dsv41`。
 
 ## 1 服务端：只改变 replay 开关
 
-两次实验固定模型、V1、DP4/TP4、DSA-CP、图模式、Engram、batch token budget、
+两次实验固定模型、DP4/TP4、图模式、Engram、batch token budget、
 最大序列数、显存比例和输出设置。客户端脚本不会停止或重新拉起服务。
 
 首轮测 decoder prefill 裁剪，两组都显式关闭 prefix caching，避免重复预热和多轮测试命中
@@ -21,10 +21,10 @@
 --no-enable-prefix-caching --swa-bounded-replay
 ```
 
-继续保持：
+当前版本只支持 Model Runner V2。启动服务前清除外部环境中遗留的 Runner 设置。
 
 ```shell
-export VLLM_USE_V2_MODEL_RUNNER=0
+unset VLLM_USE_V2_MODEL_RUNNER
 ```
 
 两组均可保留 `FULL_DECODE_ONLY`；prefill 在 eager 路径执行。
@@ -72,13 +72,13 @@ python examples/swa_replay/bench.py run --mode on \
 在 vLLM 0.30 中 `/server_info` 属于开发接口，普通服务默认不挂载，因此返回404是正常情况，
 不会中止压测，也无需为此重启服务。可以加 `--skip-server-info` 跳过这次可选查询。
 真正的压测请求使用 `/v1/completions`，不是 `/server_info`。
-ON 服务日志应在真实长 prefill 后出现：
+ON 服务初始化时可检查以下日志前缀。
 
 ```text
-SWA decoder bounded replay active (MRV1): ...
+Ascend MRV2 decoder bounded replay: layers
 ```
 
-每个 worker 只打印首次激活；初始化的层范围日志和一次 HTTP 成功不能证明裁剪已经执行。
+该日志只说明启用了哪些层。确认长 prefill 实际发生裁剪，还需要检查运行时的 token 数。
 
 原生 benchmark 的启动、tokenizer 初始化、连通性请求、预热和正式测试输出会实时显示在终端，
 同时写入每个 case 的 `.log` 文件。如果暂时停在某个阶段，另开终端读取脚本打印的实际日志路径：

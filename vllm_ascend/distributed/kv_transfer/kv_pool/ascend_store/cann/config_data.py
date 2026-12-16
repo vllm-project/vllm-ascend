@@ -11,7 +11,9 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
+from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cann.swa_replay import store_replay_enabled  # noqa: F401
 
@@ -28,7 +30,11 @@ def get_store_cache_group_ids(kv_cache_groups: Any) -> tuple[int, ...]:
     """Store persists prefix-cacheable groups, preserving their original IDs."""
     if kv_cache_groups is None:
         return (0,)
-    return tuple(i for i, group in enumerate(kv_cache_groups) if is_prefix_cacheable(group.kv_cache_spec))
+    return tuple(
+        i
+        for i, group in enumerate(kv_cache_groups)
+        if (group.prefix_cacheable if isinstance(group, KVCacheGroup) else is_prefix_cacheable(get_group_layout(group)))
+    )
 
 
 @dataclass(frozen=True)
