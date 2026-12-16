@@ -463,6 +463,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self.decode_cudagraph_max_bs,
         )
 
+        self._mask_uploads: list[tuple[torch.Tensor, torch.Event]] = []
+        self._mask_upload_count = 0
         self.spec_sequence_masks: torch.Tensor = torch.empty(
             (sequence_index_capacity,), dtype=torch.bool, device=device
         )
@@ -550,6 +552,32 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     register_packed_gdn_prepare_warmup(descriptor)
                 else:
                     register_gdn_prepare_warmup(descriptor)
+
+    def _copy_spec_mask(self, dst: torch.Tensor, src: torch.Tensor) -> None:
+        backend = torch.get_device_module(dst.device)
+        if dst.device.type != "cpu" and backend.is_current_stream_capturing():
+            # A captured copy may replay later. Keep it out of the reusable pool.
+            snapshot = torch.empty_like(src, pin_memory=True)
+            snapshot.copy_(src)
+            dst.copy_(snapshot, non_blocking=True)
+            return
+
+        if not self._mask_uploads:
+            # Later batches may be larger than the first mixed batch.
+            self._mask_uploads = [
+                (torch.empty_like(self.spec_sequence_masks_cpu, pin_memory=dst.device.type != "cpu"), backend.Event())
+                for _ in range(4)
+            ]
+        size = len(self._mask_uploads)
+        buffer, done = self._mask_uploads[self._mask_upload_count % size]
+        # Ring depth alone cannot guarantee that the previous DMA has finished.
+        if self._mask_upload_count >= size and not done.query():
+            done.synchronize()
+        mask = buffer[: src.numel()]
+        mask.copy_(src)
+        dst.copy_(mask, non_blocking=True)
+        done.record(backend.current_stream(dst.device))
+        self._mask_upload_count += 1
 
     def _init_reorder_batch_threshold(
         self,
@@ -1128,11 +1156,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             if num_spec_decodes == spec_sequence_masks_cpu.numel():
                 spec_sequence_masks.fill_(True)
             else:
-                # The next build can rewrite the CPU scratch before this stream reads it.
-                # Keep the graph destination stable and let the pinned allocator track the transfer.
-                mask = torch.empty_like(spec_sequence_masks_cpu, pin_memory=spec_sequence_masks.device.type != "cpu")
-                mask.copy_(spec_sequence_masks_cpu)
-                spec_sequence_masks.copy_(mask, non_blocking=True)
+                self._copy_spec_mask(spec_sequence_masks, spec_sequence_masks_cpu)
 
         if spec_sequence_masks is None:
             spec_token_indx = None
