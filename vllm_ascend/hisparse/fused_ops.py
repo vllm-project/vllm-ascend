@@ -273,18 +273,24 @@ class AscendHiSparseFusedOps:
         if dtype is not None:
             self._ensure_payload(dtype)
 
-    def _ensure_payload(self, dtype: torch.dtype) -> None:
-        """Allocate the Copy-SFA output in the query dtype.
+    def _ensure_payload(self, dtype: torch.dtype) -> torch.Tensor:
+        """The Copy-SFA output in ``dtype``, allocated on first use.
 
         ``configure_payload`` primes it with the KV dtype so the memory is
         profiled; a model whose activations differ re-typifies it on its first
         eager Copy-SFA call, before graph capture.
         """
-        if self.copy_out is not None:
-            if self.copy_out.dtype == dtype:
-                return
+        if self.copy_out is not None and self.copy_out.dtype == dtype:
+            return self.copy_out
         assert self.num_heads is not None and self.kv_lora_rank is not None
         self.copy_out = torch.empty((self.max_rows, self.num_heads, self.kv_lora_rank), dtype=dtype, device=self.device)
+        return self.copy_out
+
+    def _page_ids_for(self, pages: int) -> torch.Tensor:
+        """``[0, pages)``: the page counter the plan compares sequence lengths against."""
+        if self._page_ids is None:
+            self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
+        return self._page_ids
 
     def bind_block_tables(self, pages: int, source_pages: int, hot_pages: int) -> None:
         """Fix the table geometry before graph capture.
@@ -292,8 +298,7 @@ class AscendHiSparseFusedOps:
         ``pages`` and ``source_pages`` are the resident and source tables' widths
         (blocks per request); ``hot_pages`` is the hot region's width.
         """
-        if self._block_tables is None:
-            self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
+        self._page_ids_for(pages)
         self._block_table_buffer(pages, source_pages, hot_pages)
 
     def _pool(self, index_blocks: int) -> torch.Tensor:
@@ -317,8 +322,6 @@ class AscendHiSparseFusedOps:
         if self._block_tables is None:
             # First (warm-up) forward: fixed geometry from then on.
             self._block_tables = torch.zeros((3, self.max_num_reqs, width), dtype=torch.int32, device=self.device)
-            if self._page_ids is None:
-                self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
         elif self._block_tables.shape[2] != width:
             raise RuntimeError("HiSparse fused ops block table width changed after binding")
         return self._block_tables
@@ -447,7 +450,7 @@ class AscendHiSparseFusedOps:
         # (it writes [0, num_blocks)), so it is masked to the null marker
         # everywhere: no hot budget.
         pages = (seq_lens + block - 1) // block
-        valid_page = self._page_ids[None, :resident_pages] < pages[:, None]
+        valid_page = self._page_ids_for(resident_pages)[None, :resident_pages] < pages[:, None]
         has_hot = active_valid & ((resident[:, :resident_pages] == self.resident_null_block) & valid_page).any(dim=1)
         hot.masked_fill_(~has_hot[:, None], self.resident_null_block)
         no_residency = ~active_valid[:, None]
@@ -621,15 +624,15 @@ class AscendHiSparseFusedOps:
             hits = [
                 (name, tuple(value.shape), tuple(value.stride()))
                 for name, value in lim_args.items()
-                if isinstance(value, torch.Tensor)
-                and not value.is_contiguous()
-                and name not in stride_tolerated
+                if isinstance(value, torch.Tensor) and not value.is_contiguous() and name not in stride_tolerated
             ]
             if hits:
                 for name, shape, stride in hits:
                     logger.debug(
                         "[hisparse] LIM non-contiguous arg %s shape=%s stride=%s",
-                        name, shape, stride,
+                        name,
+                        shape,
+                        stride,
                     )
                 self._noncontig_logged = True
         if not self._first_call_logged:
@@ -727,7 +730,7 @@ class AscendHiSparseFusedOps:
         slots the refill has just filled: it receives zero miss and copy counts
         and ``dram_stub`` in place of the host pool. ``[T,N,512]``.
         """
-        self._ensure_payload(query.dtype)
+        payload = self._ensure_payload(query.dtype)
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
         assert query_rope is not None, "Copy-SFA requires RoPE queries"
@@ -737,7 +740,7 @@ class AscendHiSparseFusedOps:
         if hbm_bytes.shape[-1] != C8_ROW_BYTES:
             raise ValueError("HiSparse Copy-SFA requires packed 656-byte C8 rows in the hot cache")
         self._refill_hot(plan, cache)
-        out = self.copy_out[rows][:tokens]
+        out = payload[rows][:tokens]
         copy_sfa_args = dict(
             query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
             hbm_kv_bytes=hbm_bytes,
@@ -779,9 +782,7 @@ class AscendHiSparseFusedOps:
         """
         if self._copysfa_v2 is None:
             preset = {
-                os.path.realpath(part)
-                for part in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":")
-                if part
+                os.path.realpath(part) for part in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":") if part
             }
             module = importlib.import_module(_COPYSFA_V2_PACKAGE)
             if os.path.realpath(module.vendor) not in preset:
