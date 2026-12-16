@@ -280,7 +280,6 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             and not self.mamba_prefix_caching
             and getattr(self, "recoverssm", None) is None
         )
-        batch.can_defer_ple_history = single_step
         replay_tables = None
         # Single-query native FULL replay reads the captured long QSA buffers.
         # Keep normal indexer metadata for capture, eager, and mixed batches.
@@ -490,45 +489,55 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
     def flush_sampled_history(self, states):
         self._flush_host_sample(states)
 
-    def defer_sampled_history(self, batch, sampled_ids, can_sample, states):
+    def defer_sampled_history(self, batch, sampled_ids, num_sampled, states):
+        """Stage sampler output with one host-known valid length per request."""
+        if not self.uses_ngram_embedding or getattr(batch, "is_dummy", False):
+            return False
+
+        counts = np.asarray(num_sampled, dtype=np.int64)
         if (
-            not getattr(self, "_graph_ple_layers", None)
-            or not batch.can_defer_ple_history
-            or not can_sample.all()
-            or sampled_ids.shape != (batch.num_reqs, 1)
+            sampled_ids.ndim != 2
+            or sampled_ids.shape[0] != batch.num_reqs
+            or counts.shape != (batch.num_reqs,)
+            or np.any(counts < 0)
+            or np.any(counts > sampled_ids.shape[1])
         ):
+            return False
+        valid_rows = np.flatnonzero(counts)
+        if not valid_rows.size:
+            return False
+        slots = batch.idx_mapping_np[valid_rows]
+        if np.any(slots < 0):
             return False
 
         self.flush_sampled_history(states)
         ids = sampled_ids.detach()
         staging = getattr(self, "_host_sample_staging", None)
-        if staging is None or staging.dtype != ids.dtype:
+        width = ids.shape[1]
+        if staging is None or staging.dtype != ids.dtype or staging.shape[1] < width:
             capacity = self.vllm_config.scheduler_config.max_num_seqs
-            staging = torch.empty((capacity, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
+            staging = torch.empty((capacity, width), dtype=ids.dtype, device="cpu", pin_memory=True)
             self._host_sample_staging = staging
-        host = staging[: ids.shape[0]]
+        host = staging[: ids.shape[0], :width]
         host.copy_(ids, non_blocking=True)
         ready = torch.npu.Event()
         ready.record()
-        slots = batch.idx_mapping_np[: batch.num_reqs].copy()
         ends = states.total_len.np[slots].copy()
-        self._pending_host_sample = (ready, host, slots, ends, tuple(batch.req_ids))
-        # Publish lengths immediately. The next decode gathers IDs on device.
-        for slot in slots:
-            states.total_len.stage_write_elem(int(slot), int(states.total_len.np[slot]) + 1)
+        valid_counts = counts[valid_rows]
+        self._pending_host_sample = (ready, host, valid_rows, slots, ends, valid_counts)
+        # The next device step reads the last sampled IDs from device state.
+        for slot, end, count in zip(slots, ends, valid_counts, strict=True):
+            states.total_len.stage_write_elem(int(slot), int(end + count))
         return True
 
     def finish_sampled_history(self, scheduler_output, states):
         pending = getattr(self, "_pending_host_sample", None)
         if pending is None:
             return
-        scheduled = scheduler_output.num_scheduled_tokens
         if (
             scheduler_output.finished_req_ids
             or scheduler_output.scheduled_new_reqs
             or scheduler_output.preempted_req_ids
-            or set(scheduled) != set(pending[-1])
-            or any(count != 1 for count in scheduled.values())
         ):
             self.flush_sampled_history(states)
 
@@ -536,11 +545,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         pending = getattr(self, "_pending_host_sample", None)
         if pending is None:
             return
-        ready, host, slots, ends, _ = pending
+        ready, host, rows, slots, ends, counts = pending
         ready.synchronize()
-        values = host.numpy()[:, 0]
-        states.all_token_ids.cpu.numpy()[slots, ends] = values
-        states.last_sampled_tokens_cpu.numpy()[slots, 0] = values
+        values = host.numpy()
+        history = states.all_token_ids.cpu.numpy()
+        if host.shape[1] == 1:
+            history[slots, ends] = values[rows, 0]
+        else:
+            for row, slot, end, count in zip(rows, slots, ends, counts, strict=True):
+                history[slot, end : end + count] = values[row, :count]
+        states.last_sampled_tokens_cpu.numpy()[slots, 0] = values[rows, counts - 1]
         self._pending_host_sample = None
 
     def prefetch_decode_ple(self, batch, states):
@@ -556,10 +570,12 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             return
         idx = batch.idx_mapping_np[: batch.num_reqs]
         ends = batch.num_computed_tokens_np[: batch.num_reqs]
-        if np.any(ends < self.ngram_context_len):
-            return
-        # Copy IDs before the runner advances its reusable batch buffers.
-        history = states.all_token_ids.cpu[idx[:, None], ends[:, None] + np.arange(-self.ngram_context_len, 0)]
+        # Match the synchronous history path, including requests shorter
+        # than the hash window. Advanced indexing snapshots reusable buffers.
+        indices = ends[:, None] + np.arange(-self.ngram_context_len, 0)
+        history = states.all_token_ids.cpu[idx[:, None], np.maximum(indices, 0)]
+        if np.any(indices < 0):
+            history.masked_fill_(torch.from_numpy(indices < 0), self.ngram_eos_token_id)
         tokens = states.last_sampled_tokens_cpu[idx, 0]
         if not hasattr(self, "_decode_ple_pool"):
             from concurrent.futures import ThreadPoolExecutor

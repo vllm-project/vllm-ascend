@@ -1512,8 +1512,6 @@ class NPUModelRunner310V2(NPUModelRunner):
                 and self.speculator is None
                 and self.pp_handler is None
                 and self.pcp_manager is None
-                and self.rejection_sampler is None
-                and grammar_output is None
                 and self.vllm_config.scheduler_config.async_scheduling
                 and not self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)
                 and defer_history(state, input_batch, sampler_output.sampled_token_ids, can_sample_np, self.req_states)

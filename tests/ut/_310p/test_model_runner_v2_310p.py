@@ -1062,7 +1062,6 @@ def test_decode_input_reuse_refreshes_rows_and_rejects_stale_layout(n):
         positions=torch.zeros(n, dtype=torch.long),
         seq_lens=torch.zeros_like(lengths),
         block_tables_np=None,
-        can_defer_ple_history=False,
     )
     states = SimpleNamespace(
         req_id_to_index=dict(zip(req_ids, slots, strict=True)),
@@ -1079,14 +1078,12 @@ def test_decode_input_reuse_refreshes_rows_and_rejects_stale_layout(n):
     )
     cache = model_runner_module.DecodeInputCache.from_batch(batch)
     batch.block_tables_np = (np.ones((n, 1)),)
-    batch.can_defer_ple_history = True
     for _ in range(3):
         positions += 1
         lengths.numpy()[:] = positions[slots] + 1
         states.last_sampled_tokens += 100
         current = cache.advance(req_ids, states)
         assert current is not batch and current.block_tables_np is None
-        assert not current.can_defer_ple_history
         NPUModelRunner310V2._refresh_decode_inputs(runner, current)
         assert current.positions.tolist() == positions[slots].tolist()
         assert torch.equal(current.seq_lens, lengths)

@@ -330,14 +330,12 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
         assert step(11) == 5
         state._align_mode = state.prefix_caching = True
         assert step(12) == 6
-        assert not batch.can_defer_ple_history
         assert state._native_decode_cache is None
         state._align_mode = state.prefix_caching = False
         assert step(5) == 7
         batch.is_dummy = True
         batch.is_exact_full_decode = False
         assert step(6) == 8
-        assert not batch.can_defer_ple_history
         assert state._native_decode_cache is None
     assert state._native_replay_layout(groups[:-2]) is None
     assert state._native_replay_layout(groups + [groups[0]]) is None
@@ -462,7 +460,7 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
                 main.slot_mapping[i] = main.block_table[i, p // 4] * 4 + p % 4
             state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
             inputs = main.qsa_310_decode_inputs
-            assert state._native_decode_cache is None and batch.can_defer_ple_history
+            assert state._native_decode_cache is None
             assert state._graph_qsa is None
             assert inputs.use_native == native and not inputs.schedules
             assert len(inputs.rows) == n
@@ -477,12 +475,12 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
                 assert torch.equal(groups, comp.block_table[i, col // 2] * 2 + col % 2)
         batch.is_exact_full_decode = False
         state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
-        assert not batch.can_defer_ple_history
 
 
 def test_prefetch_decode_ple_snapshots_reordered_requests():
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.ngram_context_len = 2
+    state.ngram_eos_token_id = 99
     state._graph_ple_layers = [1]
     state._ple_hash_constants_cpu = {1: ()}
     state._decode_ple_pool = Mock()
@@ -502,16 +500,14 @@ def test_prefetch_decode_ple_snapshots_reordered_requests():
     state._ple_hash_constants_cpu.clear()
     state.prefetch_decode_ple(batch, states)
     state._ple_hash_constants_cpu[1] = ()
-    batch.num_computed_tokens_np[0] = 1
-    state.prefetch_decode_ple(batch, states)
     state._decode_ple_pool.submit.assert_not_called()
-    batch.num_computed_tokens_np[0] = 2
+    batch.num_computed_tokens_np[0] = 1
     state.prefetch_decode_ple(batch, states)
     states.last_sampled_tokens_cpu.zero_()
     states.all_token_ids.cpu.zero_()
     _, tokens, history = state._decode_ple_pool.submit.call_args.args
     assert tokens.tolist() == [13, 10, 12]
-    assert history.tolist() == [[15, 16], [1, 2], [12, 13]]
+    assert history.tolist() == [[99, 15], [1, 2], [12, 13]]
     batch.is_exact_full_decode = False
     state.prefetch_decode_ple(batch, states)
     assert state._decode_ple_pool.submit.call_count == 1
@@ -536,12 +532,10 @@ def test_long_qsa_refreshes_only_current_capture_size():
 @pytest.mark.parametrize("n", [1, 32, 33, 64])
 def test_deferred_ple_without_qsa_cache(n):
     state = object.__new__(AscendQwen4Exp310ModelState)
-    state._graph_ple_layers = [Mock()]
+    state.uses_ngram_embedding = True
     state.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=64))
     slots = np.arange(n)[::-1].copy()
-    batch = SimpleNamespace(
-        num_reqs=n, idx_mapping_np=slots.copy(), req_ids=list(map(str, slots)), can_defer_ple_history=True
-    )
+    batch = SimpleNamespace(num_reqs=n, idx_mapping_np=slots.copy(), req_ids=list(map(str, slots)))
     lengths = np.arange(n) % 4
     ends = lengths.copy()
     states = SimpleNamespace(
@@ -552,17 +546,19 @@ def test_deferred_ple_without_qsa_cache(n):
     ids = torch.arange(101, 101 + n, dtype=torch.int32).view(n, 1)
     valid = np.ones(n, dtype=bool)
     assert not state.defer_sampled_history(batch, ids, ~valid, states)
-    assert not state.defer_sampled_history(batch, ids.expand(n, 2), valid, states)
+    if n > 1:
+        valid[1] = False
+    assert not state.defer_sampled_history(batch, ids, np.full(n, 2), states)
     staging = torch.empty((64, 1), dtype=ids.dtype)
     with patch.object(torch, "empty", return_value=staging) as alloc, patch.object(torch.npu, "Event") as event:
         assert state.defer_sampled_history(batch, ids, valid, states)
         alloc.assert_called_once_with((64, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
     event.return_value.record.assert_called_once()
-    assert np.array_equal(lengths, ends + 1)
+    assert np.array_equal(lengths[slots], ends[slots] + valid)
     assert (states.all_token_ids.cpu == -1).all()
     batch.idx_mapping_np.fill(0)
     scheduler = SimpleNamespace(
-        num_scheduled_tokens=dict.fromkeys(batch.req_ids, 1),
+        num_scheduled_tokens={"other": 8},
         finished_req_ids=set(),
         scheduled_new_reqs=[],
         preempted_req_ids=set(),
@@ -572,9 +568,39 @@ def test_deferred_ple_without_qsa_cache(n):
     scheduler.finished_req_ids.add(batch.req_ids[0])
     state.finish_sampled_history(scheduler, states)
     event.return_value.synchronize.assert_called_once()
-    assert torch.equal(states.all_token_ids.cpu[slots, ends[slots]], ids[:, 0])
-    assert torch.equal(states.last_sampled_tokens_cpu[slots], ids)
+    assert torch.equal(states.all_token_ids.cpu[slots[valid], ends[slots[valid]]], ids[valid, 0])
+    assert torch.equal(states.last_sampled_tokens_cpu[slots[valid]], ids[valid])
+    assert (states.all_token_ids.cpu[slots[~valid]] == -1).all()
     assert state._pending_host_sample is None
+
+
+def test_deferred_ple_commits_only_valid_token_prefixes():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.uses_ngram_embedding = True
+    state.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=3))
+    lengths = np.array([1, 2, 3])
+    batch = SimpleNamespace(num_reqs=3, idx_mapping_np=np.array([2, 0, 1]))
+    states = SimpleNamespace(
+        total_len=SimpleNamespace(np=lengths, stage_write_elem=lengths.__setitem__),
+        all_token_ids=SimpleNamespace(cpu=torch.full((3, 6), -1, dtype=torch.int32)),
+        last_sampled_tokens_cpu=torch.zeros(3, 1, dtype=torch.int64),
+    )
+    ids = torch.tensor([[101, 102], [999, 999], [201, 999]], dtype=torch.int32)
+    staging = torch.empty_like(ids)
+    counts = np.array([2, 0, 1])
+    with patch.object(torch, "empty", return_value=staging), patch.object(torch.npu, "Event") as event:
+        assert state.defer_sampled_history(batch, ids, counts, states)
+        assert lengths.tolist() == [1, 3, 5]
+        assert (states.all_token_ids.cpu == -1).all()
+        counts.fill(0)
+        state.flush_sampled_history(states)
+    event.return_value.synchronize.assert_called_once()
+    assert states.all_token_ids.cpu.tolist() == [
+        [-1, -1, -1, -1, -1, -1],
+        [-1, -1, 201, -1, -1, -1],
+        [-1, -1, -1, 101, 102, -1],
+    ]
+    assert states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 201, 102]
 
 
 def test_deferred_ple_waits_before_publishing_reordered_history():
@@ -586,7 +612,14 @@ def test_deferred_ple_waits_before_publishing_reordered_history():
     host = torch.zeros((2, 1), dtype=torch.int32)
     event = Mock()
     event.synchronize.side_effect = lambda: host.copy_(torch.tensor([[101], [202]]))
-    state._pending_host_sample = (event, host, np.array([3, 1]), np.array([4, 6]), ("a", "b"))
+    state._pending_host_sample = (
+        event,
+        host,
+        np.arange(2),
+        np.array([3, 1]),
+        np.array([4, 6]),
+        np.ones(2, dtype=np.int64),
+    )
     state.prefetch_decode_ple(None, states)
     event.synchronize.assert_not_called()
     state._flush_host_sample(states)
@@ -655,7 +688,7 @@ def test_compact_group_tables_match_expanded_slots_with_remaps(width):
     assert state._host_columns.size == 0
 
 
-def test_enforced_eager_preserves_prefill_flags_and_skips_graph_history():
+def test_enforced_eager_preserves_prefill_flags():
     from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
     config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True), num_speculative_tokens=0)
@@ -664,7 +697,6 @@ def test_enforced_eager_preserves_prefill_flags_and_skips_graph_history():
     state.vllm_config = config
     state.qsa_prepared_input_adapter = SimpleNamespace(_layers=(SimpleNamespace(layer_name="main"),))
     assert not state.requires_exact_qsa_graph
-    assert not state.defer_sampled_history(None, None, None, None)
     batch = SimpleNamespace(is_prefilling_np=np.array([False, True]))
     with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace()}):
         metadata = state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)

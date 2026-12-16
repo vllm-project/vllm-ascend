@@ -19,7 +19,6 @@ class Ascend310PInputBatch(AscendInputBatch):
     logits_indices_np: np.ndarray | None = None
     # Only live, unpadded FULL batches with one decode token per request.
     is_exact_full_decode: bool = False
-    can_defer_ple_history: bool = False
 
 
 @dataclass
