@@ -338,7 +338,7 @@ Start a 950DT container that can access devices 0 and 1, using the container set
 -v /path/to/vllm-ascend:/workspace/vllm-ascend \
 ```
 
-Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model; their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
+Run P and D in separate terminals inside the container. Both services use the same service NIC, service IP, and `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` model. If using the C8 quantized weights `Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8` instead, replace the model ID in both launch commands and add `--kv-cache-dtype mxfp8`. Their HTTP and Mooncake ports differ, and their NPU assignments must not overlap. Set `nic_name` and `local_ip` to values for the host. The scripts load the model from ModelScope and use Model Runner V2.
 
 #### 5.2.1 Prefill Service
 
@@ -353,6 +353,7 @@ local_ip="<LOCAL_SERVICE_IP>"
 
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -390,21 +391,27 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --tensor-parallel-size 1 \
   --data-parallel-size 1 \
   --data-parallel-size-local 1 \
-  --max-model-len 135168 \
+  --max-model-len 262144 \
   --max-num-seqs 128 \
   --max-num-batched-tokens 65535 \
   --gpu-memory-utilization 0.90 \
   --seed 1024 \
+  --use-replayssm \
   --enable-prefix-caching \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+  --compilation-config '{"mode":3,"cudagraph_mode":"PIECEWISE"}' \
   --additional-config '{
     "enable_cpu_binding": true,
     "ascend_compilation_config": {
-      "enable_npugraph_ex": false,
+      "enable_npugraph_ex": true,
       "enable_static_kernel": false,
       "enable_super_kernel": false
-    }
+    },
+    "enable_fused_mc2": 2,
+    "mega_moe_max_tokens": 65535,
+    "enable_prefill_mc2": false,
+    "enable_shared_expert_dp": true,
+    "multistream_overlap_shared_expert": false
   }' \
   --kv-transfer-config '{
     "kv_connector": "MooncakeConnectorV2",
@@ -449,6 +456,7 @@ local_ip="<LOCAL_SERVICE_IP>"
 
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=1
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -486,11 +494,12 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --tensor-parallel-size 1 \
   --data-parallel-size 1 \
   --data-parallel-size-local 1 \
-  --max-model-len 135168 \
+  --max-model-len 262144 \
   --max-num-seqs 128 \
   --max-num-batched-tokens 300 \
   --gpu-memory-utilization 0.90 \
   --seed 1024 \
+  --use-replayssm \
   --enable-prefix-caching \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -500,7 +509,13 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       "enable_npugraph_ex": true,
       "enable_static_kernel": false,
       "enable_super_kernel": false
-    }
+    },
+    "enable_fused_mc2": 2,
+    "mega_moe_max_tokens": 65535,
+    "enable_prefill_mc2": false,
+    "enable_shared_expert_dp": true,
+    "multistream_overlap_shared_expert": false,
+    "scheduler_config": {"recompute_scheduler_enable": true}
   }' \
   --kv-transfer-config '{
     "kv_connector": "MooncakeConnectorV2",
@@ -570,7 +585,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 - Both services use `--served-model-name qwen3.6` and MTP with three speculative tokens.
 - P and D each use DP=1 and TP=1, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP1` and `decode: DP1/TP1`. P is the `kv_producer`; D is the `kv_consumer`.
 - P sets `--max-num-batched-tokens 65535` and D sets `300`. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
-- Both use Model Runner V2 and MTP. P uses `PIECEWISE` with `npugraph_ex` disabled; D uses `FULL_DECODE_ONLY` with `npugraph_ex` enabled.
+- Both set `--max-model-len 262144` and enable `--use-replayssm`. Ensure sufficient KV cache capacity for the required context length.
+- Both use Model Runner V2 and MTP. P uses `PIECEWISE`; D uses `FULL_DECODE_ONLY`.
 
 ### 5.3 Prefill-Decode Disaggregation
 
