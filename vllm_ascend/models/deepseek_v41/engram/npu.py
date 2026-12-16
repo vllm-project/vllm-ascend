@@ -9,6 +9,7 @@ address the NPU gather kernel reads, so an offloaded table needs neither an H2D
 copy nor a host-side gather.
 """
 
+import contextlib
 import ctypes
 import logging
 import mmap
@@ -212,7 +213,8 @@ def _clear_owner_ptrs(buffer) -> None:
         return
     buffers = getattr(owner, "_buffers", None)
     if isinstance(buffers, dict) and ptrs_name in buffers and buffers[ptrs_name] is getattr(buffer, "ptrs", None):
-        delattr(owner, ptrs_name)
+        with contextlib.suppress(AttributeError):
+            delattr(owner, ptrs_name)
 
 
 class HostUvaBufferCleanupError(RuntimeError):

@@ -842,7 +842,7 @@ class NPUModelRunner(GPUModelRunner):
         if released is None:
             released = set()
             self._host_offload_released = released
-        owners = [owner for owner in self._collect_host_offload_owners() if id(owner) not in released]
+        owners = self._collect_host_offload_owners()
         # Retain every still-live owner before running any close so a failure
         # (or the parent deleting ``model``) leaves cleanup retryable.
         self._shared_engram_shutdown_pending = owners
