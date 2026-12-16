@@ -79,7 +79,6 @@ def _qwen_leg(use_pool: bool, case_name: str):
             gpu_memory_utilization=0.9,
             quantization="ascend",
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
             disable_log_stats=False,
             enable_chunked_prefill=True,
             async_scheduling=True,

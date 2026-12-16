@@ -8,11 +8,9 @@ import torch
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
 
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM 0.34.0 lacks DSpine")
 @pytest.mark.parametrize(
     "adaptive,draft_tp,target_tp,fp64",
     [

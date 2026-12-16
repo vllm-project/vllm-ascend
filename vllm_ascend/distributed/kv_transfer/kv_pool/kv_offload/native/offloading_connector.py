@@ -392,6 +392,24 @@ class AscendOffloadingConnector(OffloadingConnector):
 
     connector_worker: OffloadingConnectorWorker | None
 
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        """MultiConnector broadcasts the PD peer map. CPU offload is local to each PP worker."""
+        pass
+
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        # Upstream OffloadingConnector requests LBHNC (HND) for CUDA kernels,
+        # which would force non-HiSparse Ascend GQA models onto 4D BNSD even
+        # when legacy combined [K|V] pages are non-contiguous (unsupported by
+        # arch22 FIA for shapes like head_dim=128). AscendOffloadingConnectorWorker
+        # transfers raw block bytes and is layout-agnostic across NHD and HND,
+        # so only require BLHNC for HiSparse and let default/env layout apply.
+        if vllm_config.attention_config.hisparse_config is not None:
+            return "BLHNC"
+        return None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -406,10 +424,3 @@ class AscendOffloadingConnector(OffloadingConnector):
                 vllm_config,
                 kv_cache_config,
             )
-
-    def set_xfer_handshake_metadata_pp_aware(
-        self,
-        metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata],
-    ) -> None:
-        """Ignore P/D handshake metadata because CPU offloading is worker-local."""
-        pass

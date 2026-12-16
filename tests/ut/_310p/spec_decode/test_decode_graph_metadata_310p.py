@@ -17,14 +17,7 @@ from vllm_ascend._310p.worker.v2.spec_decode import aclgraph as aclgraph_module
 from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import AutoRegressiveAclGraphManager310
 
 
-@pytest.mark.parametrize(
-    ("is_vllm_034", "warmup_kwargs", "capture_kwargs", "capture_mode"),
-    [
-        pytest.param(False, {}, {}, CUDAGraphMode.FULL, id="main"),
-        pytest.param(True, {"warmup": True}, {"warmup": False}, CUDAGraphMode.NONE, id="v0.34.0"),
-    ],
-)
-def test_decode_capture_retains_only_recorded_metadata(is_vllm_034, warmup_kwargs, capture_kwargs, capture_mode):
+def test_decode_capture_retains_only_recorded_metadata():
     manager = object.__new__(AutoRegressiveAclGraphManager310)
     manager.max_num_reqs = 2
     manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
@@ -60,12 +53,11 @@ def test_decode_capture_retains_only_recorded_metadata(is_vllm_034, warmup_kwarg
 
     def capture(self, create_forward_fn, **kwargs):
         del self, kwargs
-        create_forward_fn(desc, **warmup_kwargs)(CUDAGraphMode.NONE)
+        create_forward_fn(desc)(CUDAGraphMode.NONE)
         assert not manager._decode_capture_attn_metadata
-        create_forward_fn(desc, **capture_kwargs)(capture_mode)
+        create_forward_fn(desc)(CUDAGraphMode.FULL)
 
     with (
-        patch.object(aclgraph_module, "vllm_version_is", return_value=is_vllm_034),
         patch.object(aclgraph_module, "communicator_switch", return_value=nullcontext()),
         patch.object(aclgraph_module, "model_capture_wrapper", return_value=nullcontext()),
         patch.object(aclgraph_module, "prepare_inputs_to_capture"),

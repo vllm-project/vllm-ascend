@@ -12,7 +12,9 @@ from typing import Any
 
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
@@ -23,7 +25,20 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
     cache = copy(vllm_config.cache_config)
     # Core can rewrite CacheConfig.block_size after workers are spawned.
     # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, groups))
+    # Kimi's worker expands mamba_block_size to the hybrid page span,
+    # while the scheduler can retain the initial kernel size (e.g. 128).
+    # Hash the resolved recurrent span so writes and lookups share a key.
+    state_sizes = set()
+    for group in groups or ():
+        spec = get_group_layout(group)
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            spec = next(iter(spec.kv_cache_specs.values()))
+        if isinstance(spec, MambaSpec):
+            state_sizes.add(spec.block_size)
+    if len(state_sizes) == 1:
+        cache.mamba_block_size = next(iter(state_sizes))
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)
@@ -59,6 +74,8 @@ class LayerwiseKeyBuilder:
     dcp_size: int = 1
     dcp_sharded_group_ids: set[int] | None = None
     namespace: str = ""
+    # PP stage owners per group. Groups absent here fall back to every stage.
+    owner_stages: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
     def make_full_key(
         self,
@@ -91,9 +108,10 @@ class LayerwiseKeyBuilder:
         """Require every distinct shard on every PP stage."""
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
         dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
+        stages = self.owner_stages.get(group_id, range(self.pp_size))
         return [
             self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
-            for stage in range(self.pp_size)
+            for stage in stages
             for pcp_rank in range(pcp_size)
             for dcp_rank in range(dcp_size)
             for rank in range(num_ranks)

@@ -15,11 +15,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
     _MemFabricPushWorker,
+    _unpack_raw_mamba_cache,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .mooncake.helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
@@ -684,6 +685,24 @@ def test_hisparse_pd_worker_unpacks_raw_mamba_pages_and_keeps_kda_on_all_tp_rank
     assert len(worker.xfer_handshake_metadata.kv_caches_base_addr[kda_idx]) == 2
     assert worker.xfer_handshake_metadata.block_strides[kda_idx] == [64, 64]
     assert worker.xfer_handshake_metadata.block_lens[kda_idx] == [16, 32]
+
+
+@pytest.mark.parametrize("has_layer", [True, False])
+def test_kda_uses_actual_page_offset_and_aligned_states(has_layer):
+    spec = NS(shapes=((3,), (2,)), dtypes=(torch.float16, torch.float32), component_alignment=8)
+    slab = torch.zeros((3, 48), dtype=torch.uint8)
+    other = (slab[:, :6].view(torch.float16), slab[:, 8:16].view(torch.float32))
+    layer = NS(kv_cache=other, state_alignment=8) if has_layer else None
+    raw = slab[:, 16:32].view(3, 1, 1, 16)
+    conv, ssm = _unpack_raw_mamba_cache(raw, spec, layer)
+    assert conv.data_ptr() == raw.data_ptr()
+    assert ssm.data_ptr() == raw.data_ptr() + 8
+    assert conv.stride(0) == 24 and ssm.stride(0) == 12
+    ssm.fill_(1)
+    assert torch.all(slab[:, 24:32].view(torch.float32) == 1)
+    assert not slab[:, :24].any() and not slab[:, 32:].any()
+    with pytest.raises(ValueError, match="exceeds"):
+        _unpack_raw_mamba_cache(raw[..., :12], spec, layer)
 
 
 def test_layerwise_push_allows_prefill_dcp_to_hisparse_decode(monkeypatch):

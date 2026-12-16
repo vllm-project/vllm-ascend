@@ -70,22 +70,22 @@ def _is_mamba_transfer_group(group: Any) -> bool:
 
 def _unpack_raw_mamba_cache(raw: torch.Tensor, spec: MambaSpec, layer: Any | None) -> list[torch.Tensor]:
     """Unpack a HiSparse raw ``[B, 1, 1, C]`` Mamba/KDA page view into per-state views."""
-    bound = getattr(layer, "kv_cache", None) if layer is not None else None
-    if (
-        isinstance(bound, (list, tuple))
-        and len(bound) == len(spec.dtypes)
-        and all(isinstance(t, torch.Tensor) for t in bound)
-        and bound[0].untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
-    ):
-        return list(bound)
+    # Multiple KDA layers can share storage at different byte offsets. Build
+    # zero-copy views from this layer's page, never just the storage pointer.
     pages = raw.squeeze(dim=(1, 2)) if raw.ndim == 4 else raw
-    state_alignment = getattr(layer, "state_alignment", 1) if layer is not None else 1
+    if pages.ndim != 2 or pages.element_size() != 1 or pages.stride(1) != 1:
+        raise ValueError("HiSparse KDA requires byte-addressable pages with contiguous payloads")
+    state_alignment = getattr(layer, "state_alignment", None) or getattr(
+        spec, "component_alignment", getattr(spec, "state_alignment", 1)
+    )
     states: list[torch.Tensor] = []
     offset = 0
     for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True):
         nbytes = math.prod(shape) * dtype.itemsize
+        if offset + nbytes > pages.shape[1]:
+            raise ValueError("HiSparse KDA state exceeds its physical page")
         state = pages[:, offset : offset + nbytes].view(dtype)
-        states.append(state.view(-1, *shape))
+        states.append(state.view(pages.shape[0], *shape))
         offset += round_up(nbytes, state_alignment)
     return states
 

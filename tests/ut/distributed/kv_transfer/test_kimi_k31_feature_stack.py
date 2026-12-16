@@ -4,15 +4,15 @@
 
 from dataclasses import dataclass
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole, SupportsHMA
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import OffloadingConnector
-from vllm.v1.hisparse.types import SparseKVResidencyUpdate
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer import ascend_multi_connector as amc
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -25,7 +25,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_co
 )
 from vllm_ascend.models.kimi_k3.cache_reuse import KIMI_K31_CACHE_REUSE_POLICY
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
-from vllm_ascend.patch.worker.patch_hisparse_runtime import update_hisparse_residency
 from vllm_ascend.worker.v2 import utils as v2_utils
 
 
@@ -63,7 +62,7 @@ def test_kimi_k31_cache_reuse_policy_and_planner():
         head_size=128,
         dtype=torch.bfloat16,
     )
-    mamba_spec = MambaSpec(
+    mamba_spec = LegacyMambaSpec(
         shapes=((4, 128), (128, 128)),
         dtypes=(torch.bfloat16, torch.bfloat16),
         block_size=128,
@@ -114,6 +113,17 @@ def test_native_offload_coalesces_adjacent_packed_dcp_indexer():
     assert view.data_ptr() == raw.data_ptr()
 
 
+def test_pp_handshake_reaches_pd_connector_with_local_offload():
+    multi = amc.AscendMultiConnector.__new__(amc.AscendMultiConnector)
+    offload = AscendOffloadingConnector.__new__(AscendOffloadingConnector)
+    pd = Mock()
+    multi._connectors = [offload, pd]
+    metadata = {(stage, tp): object() for stage in range(2) for tp in range(2)}
+    expected = metadata.copy()
+    multi.set_xfer_handshake_metadata_pp_aware(metadata)
+    pd.set_xfer_handshake_metadata_pp_aware.assert_called_once_with(expected)
+
+
 def test_multi_connector_rejects_shared_buffer_reuse_with_offloading_connector(monkeypatch):
     class FakeOffloading(OffloadingConnector):
         def __init__(self):
@@ -162,7 +172,9 @@ def test_multi_connector_rejects_shared_buffer_reuse_with_offloading_connector(m
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[KVCacheTensor(64, ["l0"], 64, 16)],
-        kv_cache_groups=[KVCacheGroupSpec(["l0"], MambaSpec(((2,),), (torch.float16,), 16))],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["l0"], LegacyMambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float16,)))
+        ],
     )
 
     with pytest.raises(ValueError, match="layerwise_num_shared_buffers.*OffloadingConnector"):
@@ -200,27 +212,3 @@ def test_ascend_v2_kv_block_zeroer_slices_hisparse_strided_indexer(monkeypatch):
     assert len(captured) == 1
     assert captured[0][0].shape[0] == num_blocks
     assert captured[0][0].stride(0) == dense_indexer.stride(0) * stride
-
-
-def test_patch_hisparse_residency_updates_contiguously():
-    residency = torch.zeros((2, 4, 6), dtype=torch.int32)
-    request_state_indices = torch.tensor([3, 1], dtype=torch.int32)
-    updates = {
-        "req-a": SparseKVResidencyUpdate(pages=(0, 2), block_ids=((11, 12), (21, 22))),
-        "req-b": SparseKVResidencyUpdate(pages=(4,), block_ids=((13,), (23,))),
-    }
-
-    update_hisparse_residency(residency, updates, ["req-a", "req-b"], request_state_indices)
-
-    assert residency[0, 3, 0].item() == 11
-    assert residency[0, 3, 2].item() == 12
-    assert residency[1, 3, 0].item() == 21
-    assert residency[1, 3, 2].item() == 22
-    assert residency[0, 1, 4].item() == 13
-    assert residency[1, 1, 4].item() == 23
-    assert residency.sum().item() == 11 + 12 + 21 + 22 + 13 + 23
-
-
-def test_ascend_offloading_connector_ignores_pp_handshake_metadata():
-    connector = AscendOffloadingConnector.__new__(AscendOffloadingConnector)
-    connector.set_xfer_handshake_metadata_pp_aware({(0, 0): NS(), (1, 0): NS()})
