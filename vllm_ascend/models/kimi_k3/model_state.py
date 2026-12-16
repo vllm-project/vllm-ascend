@@ -20,7 +20,6 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         spec = runner.speculative_config
         if (
             spec is None
-            or runner.model_config.architecture != "KimiK31ForConditionalGeneration"
             or runner.parallel_config.pipeline_parallel_size != 1
             or runner.parallel_config.prefill_context_parallel_size != 1
             or runner.ascend_config.sparse_kv_offload_config.enabled
@@ -29,12 +28,21 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             return
 
         uses_device_lengths = False
-        if spec.method == "dflash":
-            uses_device_lengths = self._dflash2_uses_device_lengths(runner)
-        elif spec.method == "dspark":
-            uses_device_lengths = self._gqa_dspark_uses_device_lengths(runner) or self._a3_dspark_uses_device_lengths(
-                runner
-            )
+        architecture = runner.model_config.architecture
+        if architecture == "KimiK31ForConditionalGeneration":
+            if spec.method == "dflash":
+                uses_device_lengths = self._dflash2_uses_device_lengths(runner)
+            elif spec.method == "dspark":
+                uses_device_lengths = self._gqa_dspark_uses_device_lengths(
+                    runner
+                ) or self._a3_dspark_uses_device_lengths(runner)
+        elif (
+            architecture in ("KimiK3ForConditionalGeneration", "KimiK3ForCausalLM")
+            and spec.method == "dspark"
+            and runner.parallel_config.decode_context_parallel_size > 1
+            and runner.vllm_config.kv_transfer_config is None
+        ):
+            uses_device_lengths = self._a3_dspark_uses_device_lengths(runner)
         if uses_device_lengths:
             # Drain a previous profiling copy before the runner stops waiting on its event.
             runner.num_computed_tokens_stream.synchronize()
@@ -136,7 +144,38 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         if self.recoverssm is not None and type(self.recoverssm) is not RecoverSSMState:
             return False
         # Native RecoverSSM also commits using device state indices after rejection.
-        return self._target_uses_device_lengths(runner, draft.draft_attn_layer_names, require_matching_sfa=False)
+        if runner.model_config.architecture == "KimiK31ForConditionalGeneration":
+            return self._target_uses_device_lengths(runner, draft.draft_attn_layer_names, require_matching_sfa=False)
+        return self._k3_dcp_uses_device_lengths(runner, draft.draft_attn_layer_names)
+
+    @staticmethod
+    def _k3_dcp_uses_device_lengths(runner: "NPUModelRunner", draft_layer_names: set[str]) -> bool:
+        from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
+        from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
+        from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
+
+        # FIA and the A3 sink share a builder class. Check the actual selection
+        # for every target group before dropping rejection-corrected host counts.
+        found_mla = False
+        for groups in runner.attn_groups:
+            for group in groups:
+                if not group.layer_names:
+                    return False
+                if all(name in draft_layer_names for name in group.layer_names):
+                    continue
+                if not group.metadata_builders:
+                    return False
+                for builder in group.metadata_builders:
+                    if type(builder) in (KimiKDAHostMetadataBuilder, AscendKimiKDARecoverSSMMetadataBuilder):
+                        continue
+                    if type(builder) is not AscendMlaDCPMetadataBuilder:
+                        return False
+                    if not getattr(builder, "use_a3_mla_sink", False):
+                        return False
+                    if getattr(builder, "flashmla_state", None) is None:
+                        return False
+                    found_mla = True
+        return found_mla
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         return self._skip_spec_cpu_length_sync
