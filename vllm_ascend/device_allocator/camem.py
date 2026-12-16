@@ -152,6 +152,9 @@ class CaMemAllocator(CuMemAllocator):
         )
         super().__init__()
         self.current_tag: str = CaMemAllocator.default_tag
+        self._pool_base_tag: str = self.current_tag
+        self._active_pool_contexts: list[tuple[object, str]] = []
+        self._empty_cache_originals: dict[tuple[int, str], tuple[object, str, object]] = {}
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
@@ -330,44 +333,40 @@ class CaMemAllocator(CuMemAllocator):
             self._exit_pool_context(token)
 
     def _enter_pool_context(self, tag: str) -> tuple[str, object]:
-        """Register an open pool context and return (previous tag, token).
+        """Open a pool context and return (previous tag, token).
 
-        Pool contexts are tracked as a stack: ``current_tag`` always points at
-        the most recently entered context that is still open, even when exits
-        are not LIFO, and empty_cache() stays a no-op until the last one exits.
-        The lock keeps these invariants for concurrent callers.
+        Pool contexts must not overlap. There is one ``current_tag`` and one set
+        of empty_cache hooks for the whole process, and the allocation callback
+        reads the shared tag, so a second concurrent pool would label another
+        context's allocations incorrectly. Serial load -> sleep -> wake is the
+        supported pattern.
         """
         with _POOL_CONTEXT_LOCK:
+            if self._active_pool_contexts:
+                open_tag = self._active_pool_contexts[-1][1]
+                raise RuntimeError(
+                    "CaMemAllocator.use_memory_pool() cannot overlap another pool context "
+                    f"(open tag: {open_tag!r}, requested tag: {tag!r})."
+                )
             previous_tag = self.current_tag
-            active = getattr(self, "_active_pool_contexts", None)
-            if active is None:
-                active = self._active_pool_contexts = []
-            if not active:
-                self._pool_base_tag = previous_tag
-                self._empty_cache_originals = {
-                    (id(module), name): (module, name, getattr(module, name))
-                    for module, name in self._empty_cache_targets()
-                }
-                for module, name in self._empty_cache_targets():
-                    setattr(module, name, _noop_empty_cache)
+            self._pool_base_tag = previous_tag
+            self._empty_cache_originals = {
+                (id(module), name): (module, name, getattr(module, name))
+                for module, name in self._empty_cache_targets()
+            }
+            for module, name in self._empty_cache_targets():
+                setattr(module, name, _noop_empty_cache)
             token = object()
-            active.append((token, tag))
+            self._active_pool_contexts.append((token, tag))
             self.current_tag = tag
             return previous_tag, token
 
     def _exit_pool_context(self, token: object) -> None:
         with _POOL_CONTEXT_LOCK:
-            active = getattr(self, "_active_pool_contexts", [])
-            for index, (entry_token, _tag) in enumerate(active):
-                if entry_token is token:
-                    active.pop(index)
-                    break
-            else:
+            if not self._active_pool_contexts or self._active_pool_contexts[-1][0] is not token:
                 return
-            if active:
-                self.current_tag = active[-1][1]
-                return
-            self.current_tag = getattr(self, "_pool_base_tag", self.current_tag)
+            self._active_pool_contexts.pop()
+            self.current_tag = self._pool_base_tag
             for module, name, original in self._empty_cache_originals.values():
                 setattr(module, name, original)
             self._empty_cache_originals = {}
