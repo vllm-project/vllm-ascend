@@ -100,15 +100,16 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         if self.enable_lookup and self.use_layerwise_transfer:
             if concurrency > 1:
                 self._init_lookup_pool()
-            logger.info("MemCache GVA lookup mode=%s clients=%d", "sync" if concurrency == 1 else "async", concurrency)
+            logger.info(
+                "MemCache GVA lookup mode=%s concurrency=%d", "sync" if concurrency == 1 else "async", concurrency
+            )
 
     def _init_lookup_pool(self) -> None:
         assert self.layerwise_backend is not None
-        # The connector owns the first client created by the base scheduler.
+        # Reserve the base client for scheduler-side lease operations.
         clients: SimpleQueue[Any] = SimpleQueue()
-        clients.put(self._store_scheduler)
         try:
-            for _ in range(self._lookup_concurrency - 1):
+            for _ in range(self._lookup_concurrency):
                 client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
                 self._extra_lookup_clients.append(client)
                 clients.put(client)
