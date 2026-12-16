@@ -165,6 +165,20 @@ def test_one_dimensional_positions_keep_fixed_address(monkeypatch):
     assert layer._qsa_prepared_cos_sin.data_ptr() == pointer
 
 
+@pytest.mark.parametrize("full_graph", [False, True])
+def test_empty_pcp_shard_clears_stale_gbsa_metadata(monkeypatch, full_graph):
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls(_Model(layer))
+    main = SimpleNamespace(num_actual_tokens=0, qsa_gbsa_metadata=object())
+    raw = SimpleNamespace(token_to_req=torch.empty(0, dtype=torch.int32))
+
+    adapter._prepare_gbsa(layer, main, raw, full_graph=full_graph, prepared_this_step={})
+
+    assert main.qsa_gbsa_metadata is None
+    assert calls["gbsa"] == 0
+
+
 def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch):
     adapter_cls, calls = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
