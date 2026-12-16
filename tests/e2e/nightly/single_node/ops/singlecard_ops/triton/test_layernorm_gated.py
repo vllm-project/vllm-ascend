@@ -10,7 +10,7 @@ from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes, get_vectorcore_num, init_device_properties_triton
 
 DEVICE = "npu"
-pytestmark = pytest.mark.skipif(
+A2_A3_ONLY = pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 
@@ -52,8 +52,8 @@ def test_packed_qkvz_gate_strides(norm_before_gate):
 
 @pytest.fixture(scope="module", autouse=True)
 def init_triton_device_properties():
-    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
-        pytest.skip("Requires Ascend A2/A3")
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Requires Ascend NPU")
     init_device_properties_triton()
 
 
@@ -107,6 +107,10 @@ def layer_norm_gated_ref(
     return output.reshape_as(x).to(input_dtype), mean, rstd
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
+)
 @pytest.mark.parametrize(
     (
         "shape",
@@ -134,16 +138,56 @@ def layer_norm_gated_ref(
             (5, 256), 128, True, True, False, True, torch.bfloat16, False, "sigmoid", id="sigmoid-group-rms-pre-gate"
         ),
         pytest.param(
-            (65, 192), None, True, True, True, True, torch.float32, False, "swish", id="swish-single-group-base16"
+            (65, 192),
+            None,
+            True,
+            True,
+            True,
+            True,
+            torch.float32,
+            False,
+            "swish",
+            marks=A2_A3_ONLY,
+            id="swish-single-group-base16",
         ),
         pytest.param(
-            (65, 192), None, True, True, True, True, torch.float32, False, "sigmoid", id="sigmoid-single-group-base16"
+            (65, 192),
+            None,
+            True,
+            True,
+            True,
+            True,
+            torch.float32,
+            False,
+            "sigmoid",
+            marks=A2_A3_ONLY,
+            id="sigmoid-single-group-base16",
         ),
         pytest.param(
-            (65, 512), None, False, True, False, True, torch.float16, False, "swish", id="swish-base16-width-limit"
+            (65, 512),
+            None,
+            False,
+            True,
+            False,
+            True,
+            torch.float16,
+            False,
+            "swish",
+            marks=A2_A3_ONLY,
+            id="swish-base16-width-limit",
         ),
         pytest.param(
-            (65, 512), None, False, True, False, True, torch.float16, False, "sigmoid", id="sigmoid-base16-width-limit"
+            (65, 512),
+            None,
+            False,
+            True,
+            False,
+            True,
+            torch.float16,
+            False,
+            "sigmoid",
+            marks=A2_A3_ONLY,
+            id="sigmoid-base16-width-limit",
         ),
         pytest.param(
             (7, 180), 60, True, True, False, False, torch.float16, False, "swish", id="swish-group-layer-norm-pre-gate"
@@ -239,6 +283,7 @@ class _KernelLaunchRecorder:
         return record_launch
 
 
+@A2_A3_ONLY
 @pytest.mark.parametrize(
     ("rows_kind", "dtype", "is_rms_norm", "has_bias", "has_gate", "norm_before_gate"),
     [
@@ -360,6 +405,7 @@ def test_layer_norm_fwd_npu_hoist_routes(
         assert_reference_accuracy(actual_mean, expected_mean)
 
 
+@A2_A3_ONLY
 @pytest.mark.parametrize(
     ("rows", "width", "dtype", "post_gate", "base_bm", "hoist_bm"),
     [
@@ -416,6 +462,7 @@ def test_layer_norm_fwd_npu_adaptive_wide_routes(rows, width, dtype, post_gate, 
     assert_reference_accuracy(rstd, expected_rstd)
 
 
+@A2_A3_ONLY
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_strided_hoist_caller_out(monkeypatch):
     vector_cores = get_vectorcore_num()
@@ -449,6 +496,7 @@ def test_layer_norm_fwd_npu_strided_hoist_caller_out(monkeypatch):
     assert torch.all(out_storage[:, width:] == 123.0)
 
 
+@A2_A3_ONLY
 @pytest.mark.parametrize(
     (
         "rows",
@@ -784,6 +832,10 @@ def test_layer_norm_fwd_npu_mixed_parameter_precision(
         assert torch.all(out_storage[:, width:] == 123.0)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
+)
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_rejects_invalid_group_size():
     x = torch.empty((2, 10), dtype=torch.float16, device=DEVICE)
@@ -793,6 +845,7 @@ def test_layer_norm_fwd_npu_rejects_invalid_group_size():
         layer_norm_fwd_npu(x, weight, None, 1e-5, group_size=6)
 
 
+@A2_A3_ONLY
 @pytest.mark.parametrize("is_rms_norm,norm_before_gate", [(True, False), (True, True), (False, False), (False, True)])
 @torch.inference_mode()
 def test_grouped_adaptive_base_distinct_parameters(is_rms_norm, norm_before_gate, monkeypatch):
