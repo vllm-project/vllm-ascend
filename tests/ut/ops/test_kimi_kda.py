@@ -402,7 +402,7 @@ def test_fused_qkv_keeps_non_mxfp_quantization_in_linear_apply():
 
 @pytest.mark.parametrize(
     "device,chunk_size",
-    [(AscendDeviceType.A2, 64), (AscendDeviceType.A3, 64), (AscendDeviceType.A5, 64)],
+    [(AscendDeviceType.A2, 64), (AscendDeviceType.A3, 64), (AscendDeviceType.A5, 32)],
 )
 def test_prefill_fuses_raw_gate_and_updates_v_first_state(device, chunk_size):
     """Select the generation's prebuilt descriptors and pass raw projections to FLA."""
@@ -457,7 +457,7 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(device, chunk_size):
     args, kwargs = chunk_kda_fwd.call_args
     assert args[6] == chunk_size
     assert kwargs["cu_seqlens"] == (0, 33)
-    assert kwargs["chunk_indices"] == (0, 0)
+    assert kwargs["chunk_indices"] == ((0, 0, 0, 1) if chunk_size == 32 else (0, 0))
     for actual_input, raw in zip(args[:5], (q, k, v, raw_gate, beta)):
         assert actual_input.is_contiguous()
         torch.testing.assert_close(actual_input, raw)

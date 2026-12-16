@@ -948,6 +948,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             raise RuntimeError("KDA state copy requires worker cache initialization before prefill")
         initial_state_vk = state_copy.gather(recurrent_state, state_indices, has_initial_state)
 
+        # Match the A5 chunk descriptors prepared by the shared GDN metadata builder.
+        use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
         output, final_state = run_chunk_kda(
             q,
             k,
@@ -956,10 +958,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta,
             initial_state_vk,
             cu_seqlens,
-            prebuilt_metadata.chunk_indices_chunk64_host,
+            prebuilt_metadata.chunk_indices_chunk32_host
+            if use_chunk32
+            else prebuilt_metadata.chunk_indices_chunk64_host,
             self.A_log,
             self.dt_bias,
             lower_bound=self.gate_lower_bound,
+            chunk_size=32 if use_chunk32 else 64,
             use_qk_l2norm_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
         )

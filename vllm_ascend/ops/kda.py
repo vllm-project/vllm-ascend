@@ -70,6 +70,7 @@ def run_chunk_kda(
     dt_bias: torch.Tensor,
     *,
     lower_bound: float | None,
+    chunk_size: int = KDA_CHUNK_SIZE,
     use_qk_l2norm_in_kernel: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -91,7 +92,7 @@ def run_chunk_kda(
         raw_gate.contiguous(),
         beta.contiguous(),
         q.shape[-1] ** -0.5,
-        KDA_CHUNK_SIZE,
+        chunk_size,
         layout="BSND",
         initial_state=initial_state,
         output_final_state=True,
