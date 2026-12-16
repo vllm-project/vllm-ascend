@@ -178,6 +178,27 @@ def test_unresized_image_requires_complete_merge_blocks(height, width, merge_siz
         processor(images=[image], **kwargs)
 
 
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_video_prompt_uses_supplied_timestamps(processor, metadata_only):
+    info = processor.info
+    info.get_hf_config().vision_config = SimpleNamespace(spatial_merge_size=2)
+    mm_config = SimpleNamespace(enable_mm_embeds=True, allow_missing_mm_embeddings=metadata_only)
+    info.ctx.model_config = SimpleNamespace(
+        multimodal_config=mm_config, get_multimodal_config=lambda: mm_config, get_inputs_embeds_size=lambda: 8
+    )
+    data = {"video_grid_thw": torch.tensor([[2, 2, 2]]), "timestamps": torch.tensor([[0, 3]])}
+    if not metadata_only:
+        data["video_embeds"] = torch.zeros(2, 8)
+    items = info.get_data_parser().parse_mm_data({"video": data})
+    output = {key: SimpleNamespace(data=value[0]) for key, value in data.items() if key != "video_embeds"}
+    updates = processor._get_prompt_updates(items, {}, {"video": [output]})
+    replacement = next(update for update in updates if update.modality == "video").replacement(0)
+
+    expected = processor.info._placeholder_from_timestamps([0, 3], data["video_grid_thw"][0])
+    assert replacement.full == expected
+    assert int(replacement.is_embed(replacement.full).sum()) == 2
+
+
 def test_image_prompt_update_is_unchanged(processor):
     grid = torch.tensor([1, 4, 4])
     updates = processor._get_prompt_updates({}, {}, {"image": [{"image_grid_thw": SimpleNamespace(data=grid)}]})
