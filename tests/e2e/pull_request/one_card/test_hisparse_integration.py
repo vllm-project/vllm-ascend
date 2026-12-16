@@ -650,6 +650,8 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     host_rows = host_blocks * block
     max_num_reqs = sum(count for _, count in spans)
     worker_config = SimpleNamespace(
+        # Exercise pinned Host mirror DMA independently of optional follower prefetch.
+        attention_config=SimpleNamespace(hisparse_config=None),
         kv_transfer_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         num_lookahead_tokens=1,
