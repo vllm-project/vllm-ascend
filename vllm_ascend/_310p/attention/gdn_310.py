@@ -203,10 +203,10 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 run_mode=1,
             )
 
-        # Keep ordinary decode on the same kernels when its batch also contains prefill.
+        # Share the variable-length convolution, then split recurrent and chunk attention.
         # The metadata builder places non-spec decode requests before the prefill requests.
         decode_conv = None
-        if num_decodes > 0:
+        if num_decodes > 0 and num_prefills == 0:
             assert mixed_qkv_non_spec is not None
             assert non_spec_state_indices_tensor is not None
             decode_conv = torch.ops._C_ascend.npu_causal_conv1d_310(
@@ -234,19 +234,23 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             prefill_has_initial_state = has_initial_state[num_decodes:]
             if num_decodes > 0:
                 prefill_start_loc = non_spec_query_start_loc[num_decodes:] - num_decode_tokens
-            prefill_conv = torch.ops._C_ascend.npu_causal_conv1d_310(
-                mixed_qkv_non_spec[num_decode_tokens:],
+            non_spec_conv = torch.ops._C_ascend.npu_causal_conv1d_310(
+                mixed_qkv_non_spec,
                 conv_weights,
                 bias=self.conv1d.bias,
                 conv_states=conv_state,
-                query_start_loc=prefill_start_loc,
-                cache_indices=prefill_state_indices,
-                initial_state_mode=prefill_has_initial_state,
+                query_start_loc=non_spec_query_start_loc,
+                cache_indices=non_spec_state_indices_tensor,
+                initial_state_mode=has_initial_state,
                 num_accepted_tokens=None,
                 activation_mode=activation_num,
                 pad_slot_id=PAD_SLOT_ID,
                 run_mode=0,
             )
+            prefill_conv = non_spec_conv
+            if num_decodes > 0:
+                decode_conv = non_spec_conv[:num_decode_tokens]
+                prefill_conv = non_spec_conv[num_decode_tokens:]
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
         query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(decode_conv)
         query_prefill, key_prefill, value_prefill = self.rearrange_mixed_qkv(prefill_conv)

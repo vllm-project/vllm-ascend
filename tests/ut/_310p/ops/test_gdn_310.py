@@ -55,7 +55,7 @@ def test_310p_gdn_requires_sequence_first_conv_state(monkeypatch, dim_first):
 
 
 @pytest.mark.parametrize("with_spec", [False, True])
-def test_mixed_prefill_does_not_change_decode_kernel_or_state(monkeypatch, with_spec):
+def test_mixed_gdn_shares_convolution_and_keeps_decode_recurrent(monkeypatch, with_spec):
     tensor = torch.tensor
     slots = tensor([2, 4])
     start_loc = tensor([0, 1, 3])
@@ -115,12 +115,12 @@ def test_mixed_prefill_does_not_change_decode_kernel_or_state(monkeypatch, with_
     def conv(values, weights, *, conv_states, query_start_loc, cache_indices, run_mode, **kwargs):
         conv_states[cache_indices] = 1 + run_mode
         if run_mode == 1:
-            if kwargs["num_accepted_tokens"] is not None:
-                assert query_start_loc.tolist() == [0, 2]
-                return values + 30
-            assert query_start_loc is None
-            return values + 10
-        assert query_start_loc.tolist() == [0, 2]
+            assert kwargs["num_accepted_tokens"] is not None
+            assert query_start_loc.tolist() == [0, 2]
+            return values + 30
+        assert query_start_loc.tolist() == [0, 1, 3]
+        assert cache_indices.tolist() == [2, 4]
+        assert kwargs["initial_state_mode"].tolist() == [True, False]
         return values + 20
 
     def recurrent(*, q, state, cu_seqlens, ssm_state_indices, **kwargs):
@@ -151,12 +151,12 @@ def test_mixed_prefill_does_not_change_decode_kernel_or_state(monkeypatch, with_
     qkv = tensor([[4.0], [5.0], [2.0], [3.0], [1.0]]) if with_spec else tensor([[1.0], [2.0], [3.0]])
     AscendGatedDeltaNetAttention310._forward_core(layer, qkv, b, a, output)
     expected = (
-        tensor([[334.0], [335.0], [222.0], [223.0], [111.0]]) if with_spec else tensor([[111.0], [222.0], [223.0]])
+        tensor([[334.0], [335.0], [222.0], [223.0], [121.0]]) if with_spec else tensor([[121.0], [222.0], [223.0]])
     )
     torch.testing.assert_close(output, expected)
     spec_conv_state = 2 if with_spec else 0
     spec_ssm_state = 5 if with_spec else 3
-    assert conv_state.flatten().tolist() == [0, spec_conv_state, 2, spec_conv_state, 1, 0]
+    assert conv_state.flatten().tolist() == [0, spec_conv_state, 1, spec_conv_state, 1, 0]
     assert ssm_state.flatten().tolist() == [3, spec_ssm_state, 4, spec_ssm_state, 8, 3]
 
 
