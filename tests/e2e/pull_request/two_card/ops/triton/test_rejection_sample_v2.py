@@ -489,7 +489,7 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Independent draft temperature was added after v0.34.0")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
 @pytest.mark.parametrize("use_block_verification", [False, True])
 @torch.inference_mode()
 def test_independent_draft_temperature(use_block_verification):

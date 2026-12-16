@@ -13,7 +13,6 @@ from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_ple_offsets_buffer_registration():
@@ -48,12 +47,7 @@ def _make_textgr_down_projection(use_combine):
         return torch.nn.Linear(16, 4, bias=False, dtype=torch.bfloat16)
     with patch("vllm.distributed.parallel_state._TP", SimpleNamespace(rank_in_group=0, world_size=1)):
         return MergedColumnParallelLinear(
-            16,
-            [4, 2, 10] if vllm_version_is("0.34.0") else [4, 2],
-            bias=False,
-            params_dtype=torch.bfloat16,
-            disable_tp=True,
-            **({} if vllm_version_is("0.34.0") else {"padding_size": 10}),
+            16, [4, 2], bias=False, params_dtype=torch.bfloat16, disable_tp=True, padding_size=10
         )
 
 

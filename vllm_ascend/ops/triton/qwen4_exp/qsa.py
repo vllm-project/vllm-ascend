@@ -15,7 +15,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
-    MXFP8_GROUP_SIZE,
+    MX_GROUP_SIZE,
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
@@ -29,7 +29,7 @@ _FUSED_COMPRESS_RATIO = 4
 _COMPRESS_BLOCK_M = 16
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
 _E4M3_MAX = 448.0
-_MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MXFP8_GROUP_SIZE
+_MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MX_GROUP_SIZE
 
 # Each index head contributes one independent row. Small tiles limit padding
 # on short decode batches, while larger tiles reduce program count on prefill.
@@ -439,6 +439,8 @@ def pack_qsa_group_indices_npu(
         raise ValueError("QSA fused K/V stores require key, value, both caches and slot_mapping together")
     if not block_indices.shape[0] and not fused_kv:
         return out
+    query_positions = query_positions.contiguous()
+    token_to_req = token_to_req.contiguous()
     if fused_kv:
         assert key is not None and value is not None
         assert key_cache is not None and value_cache is not None and slot_mapping is not None
@@ -792,9 +794,9 @@ def qsa_compress_groups_with_ratio(
         compressor_state_cache,
         rope_cache,
         compressor_state_block_table,
-        token_to_req,
-        query_start_loc,
-        logical_positions,
+        token_to_req.contiguous(),
+        query_start_loc.contiguous(),
+        logical_positions.contiguous(),
         compressed_slots,
         source_row_map_arg,
         pooled,
@@ -896,6 +898,7 @@ def _pack_qsa_group_indices_and_store_kv_kernel(
 ) -> None:
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK_SIZE)
+    # A fused launch spans both worklists. Mask selection rows independently of cache writes.
     selection_row = row < rows
     query_position = tl.load(query_positions_ptr + row, mask=selection_row, other=0)
     request = tl.load(token_to_req_ptr + row, mask=selection_row, other=-1)
