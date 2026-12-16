@@ -250,6 +250,56 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                 grouped_block_size=[16],
             )
 
+    def test_v41_stacked_cp_pool_groups(self):
+        from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+        from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
+            infer_cacheable_group_ids,
+            infer_group_block_sizes,
+        )
+        from vllm_ascend.models.deepseek_v41 import cache_config as v41
+
+        config = self.make_config()
+        config.model_config.use_mla = True
+        parallel = config.parallel_config
+        parallel.tensor_parallel_size = 1
+        parallel.prefill_context_parallel_size = parallel.decode_context_parallel_size = 2
+        parallel.cp_kv_cache_interleave_size = 128
+        with patch.object(v41, "uses_a5_packed_cache", return_value=True):
+            long_kv = v41.make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=4)
+            ring = CircularBufferSpec(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
+            for bounded in (False, True):
+                swa = v41.make_swa_cache_spec(
+                    block_size=128,
+                    window_size=128,
+                    head_size=512,
+                    dtype=torch.bfloat16,
+                    cache_dtype="auto",
+                    bounded_replay=bounded,
+                )
+                config.compilation_config = SimpleNamespace(static_forward_context={})
+                groups = [
+                    KVCacheGroupSpec([name], DeepseekV41CacheLayer(config, name, spec).spec)
+                    for name, spec in (("kv", long_kv), ("ring", ring), ("swa", swa))
+                ]
+                ids = infer_cacheable_group_ids(groups)
+                sizes = infer_group_block_sizes(128, groups, dcp_size=2)
+                self.assertEqual(ids, [0] if bounded else [0, 2])
+                self.assertEqual(sizes, [256, 32, 128])
+                for backend in (MemcacheBackend, MooncakeBackend):
+                    with self.subTest(backend=backend.__name__, bounded=bounded):
+                        keys = backend.bind_layerwise_keys(
+                            vllm_config=config,
+                            kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+                            model_name="v41",
+                            use_hybrid=True,
+                            grouped_block_size=sizes,
+                        )
+                        for group_id in ids:
+                            writers = [keys.make_full_key(group_id, "hash", 0, 0, r, r) for r in range(2)]
+                            self.assertNotEqual(*writers)
+                            self.assertEqual(keys.make_hit_check_keys(group_id, "hash", 1), writers)
+
     def test_dcp_rejects_sliding_window_groups(self):
         config = self.make_config()
         config.parallel_config.decode_context_parallel_size = 2
@@ -267,6 +317,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                 )
             ]
         )
+        with self.assertRaisesRegex(ValueError, "sliding-window"):
+            mooncake_layerwise.validate_dcp_groups(cache, stacked_cp=True)
         with self.assertRaisesRegex(ValueError, "sliding-window"):
             MooncakeBackend.bind_layerwise_keys(
                 vllm_config=config,

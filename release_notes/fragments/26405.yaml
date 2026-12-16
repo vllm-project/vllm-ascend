@@ -1,0 +1,8 @@
+pr: 26405
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 Flash prefill producers can use Mooncake Store for
+      layerwise KV pooling with PCP and DCP enabled together. With bounded
+      replay disabled, the store keeps a separate sliding-window cache
+      replica per rank.
