@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 Flash text execution with upstream model/loading logic."""
 
+from collections.abc import Container
 from contextlib import contextmanager
 from dataclasses import replace
+from typing import Any
 
 import torch
 from torch import nn
@@ -23,15 +25,77 @@ from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM, HYV4Flash
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedMoEMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
 from .attention import AscendHYV4FlashAttention
 from .attention_backend import FlashAttentionBackend
 from .config import group_hy4_packed_cache
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
+
+
+def _validate_a2_w8a8(config: Any) -> None:
+    """Validate the per-output-channel INT8 weight and per-token dynamic activation contract."""
+    weight_args = {"type": "int", "num_bits": 8, "strategy": "channel", "symmetric": True, "dynamic": False}
+    input_args = {"type": "int", "num_bits": 8, "strategy": "token", "symmetric": True, "dynamic": True}
+    if not isinstance(config, dict):
+        raise ValueError("HY4 Flash W8A8 requires a compressed-tensors quantization config dictionary.")
+    groups = config.get("config_groups")
+    if not isinstance(groups, dict) or not groups or config.get("kv_cache_scheme") or config.get("transform_config"):
+        raise ValueError("HY4 Flash W8A8 requires linear quantization groups without KV quantization or transforms.")
+    for group in groups.values():
+        if not isinstance(group, dict):
+            raise ValueError("Invalid HY4 Flash W8A8 quantization group.")
+        weights, inputs = group.get("weights"), group.get("input_activations")
+        if (
+            not isinstance(weights, dict)
+            or not isinstance(inputs, dict)
+            or not all(weights.get(k) == v for k, v in weight_args.items())
+            or not all(inputs.get(k) == v for k, v in input_args.items())
+            or (group.get("format") or config.get("format")) != "int-quantized"
+            or group.get("output_activations") is not None
+        ):
+            raise ValueError("HY4 Flash W8A8 requires symmetric channel weights and dynamic token activations.")
+
+
+def _validate_compute_and_quantization(config) -> None:
+    model = config.model_config
+    cache_dtype = config.cache_config.cache_dtype
+    profile = get_current_hardware_profile()
+    fp16 = model.dtype == torch.float16 and profile.supports(HardwareCapability.HY4_FLASH_FP16)
+    if fp16:
+        if model.quantization is not None:
+            raise ValueError("HY4 Flash FP16 on A2 requires unquantized weights")
+        if cache_dtype not in ("auto", "float16"):
+            raise ValueError("HY4 Flash FP16 on A2 requires an FP16 KV cache")
+        if not model.enforce_eager:
+            raise ValueError("HY4 Flash target ACLGraph requires FP8 KV cache")
+        return
+
+    w8a8 = model.quantization == "compressed-tensors" and profile.supports(HardwareCapability.HY4_FLASH_W8A8)
+    if model.dtype != torch.bfloat16 or (model.quantization not in (None, "fp8", "ascend") and not w8a8):
+        raise ValueError("HY4 Flash requires BF16 compute with BF16, block-FP8 or ModelSlim MXFP4 weights")
+    if w8a8:
+        arch_config = getattr(model, "model_arch_config", None)
+        checkpoint = getattr(arch_config, "quantization_config", None)
+        _validate_a2_w8a8(checkpoint)
+    elif model.quantization == "fp8" and tuple(config.quant_config.weight_block_size or ()) != (128, 128):
+        raise ValueError("HY4 Flash requires 128x128 block-FP8 checkpoint scales")
+    elif model.quantization == "ascend":
+        description = config.quant_config.quant_description
+        if (
+            description.get("model_quant_type") not in ("W4A8_MXFP", "W4A4_MXFP4")
+            or description.get("group_size", 32) != 32
+        ):
+            raise ValueError("HY4 Flash ModelSlim requires W4A8_MXFP or W4A4_MXFP4 with group size 32")
+    if cache_dtype == "float16" or not FlashAttentionBackend.supports_kv_cache_dtype(cache_dtype):
+        raise ValueError("HY4 Flash requires BF16 or FP8 KV cache")
+    if not model.enforce_eager and cache_dtype != "fp8":
+        raise ValueError("HY4 Flash target ACLGraph requires FP8 KV cache")
 
 
 def validate_runtime(config):
@@ -56,21 +120,7 @@ def validate_runtime(config):
         raise ValueError("HY4 Flash minimal serving requires PP=PCP=DCP=1")
     if parallel.use_sequence_parallel_moe or parallel.enable_eplb or parallel.enable_dbo:
         raise ValueError("HY4 Flash minimal serving does not enable sequence parallelism, EPLB or DBO")
-    if model.dtype != torch.bfloat16 or model.quantization not in (None, "fp8", "ascend"):
-        raise ValueError("HY4 Flash requires BF16 compute with BF16, block-FP8 or ModelSlim MXFP4 weights")
-    if model.quantization == "fp8" and tuple(config.quant_config.weight_block_size or ()) != (128, 128):
-        raise ValueError("HY4 Flash requires 128x128 block-FP8 checkpoint scales")
-    if model.quantization == "ascend":
-        description = config.quant_config.quant_description
-        if (
-            description.get("model_quant_type") not in ("W4A8_MXFP", "W4A4_MXFP4")
-            or description.get("group_size", 32) != 32
-        ):
-            raise ValueError("HY4 Flash ModelSlim requires W4A8_MXFP or W4A4_MXFP4 with group size 32")
-    if not FlashAttentionBackend.supports_kv_cache_dtype(config.cache_config.cache_dtype):
-        raise ValueError("HY4 Flash requires BF16 or FP8 KV cache")
-    if not model.enforce_eager and config.cache_config.cache_dtype != "fp8":
-        raise ValueError("HY4 Flash target ACLGraph requires FP8 KV cache")
+    _validate_compute_and_quantization(config)
     storage = config.engram_config
     if storage.disk_offload or storage.embedding_across_dp:
         raise ValueError("HY4 Flash Engram does not support disk offload or DP head sharding")
@@ -98,6 +148,11 @@ class _ClampedW4A4MoE(AscendW4A4MXFP4DynamicFusedMoEMethod):
     fused_activations: frozenset[str] = frozenset()
 
 
+class _ClampedW8A8MoE(AscendW8A8DynamicFusedMoEMethod):
+    # grouped_matmul_swiglu_quant_weight_nz ignores swiglu_limit on A2.
+    fused_activations: frozenset[str] = frozenset()
+
+
 def preserve_expert_clamp(mlp):
     method = mlp.experts.routed_experts.quant_method
     scheme = getattr(method, "quant_method", None)
@@ -107,6 +162,30 @@ def preserve_expert_clamp(mlp):
         method.quant_method = _ClampedW4A8MoE()
     elif isinstance(scheme, AscendW4A4MXFP4DynamicFusedMoEMethod):
         method.quant_method = _ClampedW4A4MoE()
+    elif isinstance(scheme, AscendW8A8DynamicFusedMoEMethod):
+        method.quant_method = _ClampedW8A8MoE()
+
+
+def _verify_w8a8_loaded_parts(module: nn.Module, loaded_parts: Container[str]) -> None:
+    # A missing per-channel scale would leave the corresponding INT8 matrix unusable.
+    for name, weight in module.named_parameters():
+        if weight.dtype == torch.int8 and name.endswith((".weight", ".w13_weight", ".w2_weight")):
+            if name + "_scale" not in loaded_parts:
+                raise ValueError(f"Missing HY4 Flash W8A8 checkpoint scales: {name}_scale")
+
+
+def _zero_omitted_w8a8_offsets(module: nn.Module, loaded: set[str]) -> set[str]:
+    # Symmetric W8A8 checkpoints omit zero points. Ascend registers these
+    # as parameters and the vLLM loader audits their initialization.
+    offsets = set()
+    for name in loaded:
+        if name.endswith((".weight_scale", ".w13_weight_scale", ".w2_weight_scale")):
+            offset = name.removesuffix("_scale") + "_offset"
+            if offset not in loaded:
+                module.get_parameter(offset).zero_()
+                offsets.add(offset)
+    loaded.update(offsets)
+    return loaded
 
 
 class AscendFlashDecoderLayer(HYV4DecoderLayer):
@@ -144,6 +223,7 @@ class AscendFlashModel(HYV4FlashModel):
     def __init__(self, *, vllm_config, prefix=""):
         # The native attention layer owns registration and packed-cache geometry.
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        self.w8a8 = getattr(vllm_config.quant_config, "quant_format", None) == "int-quantized"
         self.init_engram(vllm_config, prefix)
         self.engram_hash_indices = {layer_id - 1: index for index, layer_id in enumerate(self.local_engram_layer_ids)}
 
@@ -198,6 +278,17 @@ class AscendFlashModel(HYV4FlashModel):
     def embed_input_ids(self, input_ids):
         # Async verification can put -1 in discarded speculative query slots.
         return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
+
+    def verify_loaded_parts(self) -> None:
+        super().verify_loaded_parts()
+        if self.w8a8:
+            _verify_w8a8_loaded_parts(self, self.loaded_parts)
+
+    def load_weights(self, weights):
+        loaded = super().load_weights(weights)
+        if self.w8a8:
+            _zero_omitted_w8a8_offsets(self, loaded)
+        return loaded
 
 
 class _FlashModelHooks:

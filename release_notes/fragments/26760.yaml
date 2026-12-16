@@ -1,0 +1,11 @@
+pr: 26760
+entries:
+  - category: feature
+    text: >-
+      Enable HY4 Flash text execution on Atlas A2 (Ascend 910B) for unquantized
+      BF16, unquantized FP16 (with FP16 paged KV cache), and compressed-tensors
+      symmetric dynamic W8A8 INT8 checkpoints (per-channel INT8 weights and
+      per-token dynamic INT8 activations), including W8A8 kv_b_proj absorption
+      and FP32 IndexPool Hadamard/E4M3FN rounding.
+    model: hy4-flash
+    hardware: [A2]

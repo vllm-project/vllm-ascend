@@ -69,6 +69,9 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+        HardwareCapability.HY4_FLASH_FP16,
+        HardwareCapability.HY4_FLASH_W8A8,
+        HardwareCapability.HY4_FLASH_FP32_INDEXPOOL,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {

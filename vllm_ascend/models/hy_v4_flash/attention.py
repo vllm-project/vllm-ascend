@@ -99,6 +99,22 @@ def _indexpool_hadamard_basis(device, stream_handle):
     return basis.to(device)
 
 
+def _a2_indexpool_fp8(vectors: torch.Tensor) -> torch.Tensor:
+    """Apply the IndexPool Hadamard transform and E4M3FN rounding in FP32."""
+    if not vectors.numel():
+        return vectors.float()
+    x = vectors.reshape(-1, INDEX_DIM).bfloat16().float()
+    for stride in (1, 2, 4, 8, 16, 32, 64):
+        left, right = x.reshape(-1, 2, stride).unbind(1)
+        x = torch.stack((left + right, left - right), dim=1).reshape(-1, INDEX_DIM)
+    x = x * INDEX_DIM**-0.5
+    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
+    normalized = (x / scale).clamp(-448.0, 448.0)
+    # E4M3 has three fraction bits and a minimum normal exponent of -6.
+    step = torch.exp2(torch.floor(torch.log2(normalized.abs().clamp_min(2**-6))) - 3)
+    return (torch.round(normalized / step) * step * scale).reshape_as(vectors)
+
+
 def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
     stream = torch.npu.current_stream(vectors.device)
     basis = _indexpool_hadamard_basis(vectors.device, stream.npu_stream)
@@ -321,6 +337,10 @@ class FlashIndexPool(nn.Module):
             and 0 < vectors.numel() <= MAX_FUSED_INDEXPOOL_ROWS * INDEX_DIM
         ):
             return self.fp8_encoder(vectors)
+        if vectors.device.type == "npu" and get_current_hardware_profile().supports(
+            HardwareCapability.HY4_FLASH_FP32_INDEXPOOL
+        ):
+            return _a2_indexpool_fp8(vectors).to(output_dtype)
         return encode_indexpool_fp8_ops.indexpool_fp8(vectors)
 
     def project_queries(self, hidden, q_c):
@@ -1033,11 +1053,20 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
     def get_kv_cache_config(self, vllm_config):
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
+        if self.use_fp8_cache:
+            cache_dtype = torch.uint8
+        elif (
+            getattr(vllm_config.cache_config, "cache_dtype", None) == "float16"
+            or getattr(vllm_config.model_config, "dtype", None) == torch.float16
+        ):
+            cache_dtype = torch.float16
+        else:
+            cache_dtype = torch.bfloat16
         geometry = dict(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.cache_width,
-            dtype=torch.uint8 if self.use_fp8_cache else torch.bfloat16,
+            dtype=cache_dtype,
         )
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
             return FullAttentionManager.layer_config(HiddenStateCacheSpec(**geometry))
@@ -1427,7 +1456,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
     def _read_index_rows(self, cache, block_table, block_size, logical, position_ndim):
         index_columns = slice(self.kv_storage_width, self.token_storage_width)
         rows = self._gather(cache, block_table, block_size, logical, index_columns).flatten(0, -2)
-        if self.use_fp8_cache:
+        if rows.dtype != torch.bfloat16:
             rows = rows.view(torch.bfloat16)
         coords = rows[:, INDEX_DIM:].contiguous().view(torch.int64)
         return rows[:, :INDEX_DIM], coords[:, 0] if position_ndim == 1 else coords.T
