@@ -197,8 +197,14 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert all(raw[name] is raw[owner] for name, owner in pairs.items())
     assert len({id(t) for t in raw.values()}) == len(specs) - len(pairs)
 
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_cache = generate_scheduler_kv_cache_config([config])
+    else:
+        scheduler_cache = replace(config, kv_cache_tensors=[])
     coordinator = get_kv_cache_coordinator(
-        generate_scheduler_kv_cache_config([config]),
+        scheduler_cache,
         max_model_len=8192,
         max_in_flight_tokens=512,
         enable_caching=True,
