@@ -151,6 +151,7 @@ class TestNPUWorkerV2(TestBase):
         worker.model_runner = MagicMock()
         worker.vllm_config = MagicMock()
         worker.vllm_config.model_config.enable_sleep_mode = False
+        worker.vllm_config.load_config.release_weight_page_cache = False
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
         worker.elastic_ep_executor = MagicMock()
@@ -222,7 +223,7 @@ class TestNPUWorkerV2(TestBase):
         connector = mock_get_ec_transfer.return_value
         connector.start_worker_services.side_effect = lambda: events.append("ec")
         worker = self._make_worker_for_lifecycle_test()
-        worker.model_runner.load_model.side_effect = lambda: events.append("model")
+        worker.model_runner.load_model.side_effect = lambda **_kwargs: events.append("model")
 
         worker.load_model()
 

@@ -1,0 +1,7 @@
+pr: 26557
+entries:
+  - category: feature
+    text: >-
+      Added Ascend support for the opt-in `--release-weight-page-cache` option
+      (off by default). With it enabled, the worker drops checkpoint files from
+      the host page cache after model loading and after weight reloads.
