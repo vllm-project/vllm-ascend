@@ -39,6 +39,7 @@ from vllm_ascend.platform import (
     _validate_parallel_config,
     _validate_target_dcp_config,
     adjust_dcp_kv_cache_interleave_size,
+    validate_dcp_kv_interleave,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -752,7 +753,7 @@ def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
     )
     with (
         patch("vllm_ascend.platform.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
-        patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True) as enable_sfa,
+        patch("vllm_ascend.platform.enable_sfa_dcp", return_value=True) as enable_sfa,
     ):
         if model_role == "draft":
             _validate_parallel_config(config)
@@ -777,7 +778,7 @@ def test_sfa_dcp_c8_hardware_validation(device_type, enable_sfa_c8):
     )
     with (
         patch("vllm_ascend.platform.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
-        patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True),
+        patch("vllm_ascend.platform.enable_sfa_dcp", return_value=True),
         patch("vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
     ):
         _validate_parallel_config(config)
@@ -1079,7 +1080,7 @@ class TestNPUPlatform(TestBase):
         draft_parallel.tensor_parallel_size = 4
         _validate_draft_decode_context_parallel_config(config)
 
-    @patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True)
+    @patch("vllm_ascend.platform.enable_sfa_dcp", return_value=True)
     @patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True)
     def test_sfa_dcp_replicated_indexer_aligns_interleave_to_block_size(
         self,
@@ -1104,6 +1105,21 @@ class TestNPUPlatform(TestBase):
             "Override cp_kv_cache_interleave_size to 128",
             mock_warning.call_args.args[0],
         )
+
+    def test_glm_kpool_dcp_aligns_interleave_to_cache_page(self):
+        config = SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=2176),
+            model_config=SimpleNamespace(
+                architecture="Glm5NextForConditionalGeneration",
+                hf_text_config=SimpleNamespace(index_kpool=4, index_topk=2048),
+            ),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
+            kv_transfer_config=None,
+        )
+
+        validate_dcp_kv_interleave(config, config.cache_config.block_size)
+
+        assert config.parallel_config.cp_kv_cache_interleave_size == 2176
 
     def test_validate_eplb_config_rejects_weight_offload(self):
         for cpu_gb, group_size in ((1, 0), (0, 2)):
