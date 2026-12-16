@@ -9,8 +9,6 @@ from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
-from vllm_ascend.utils import vllm_version_is
-
 
 def _get_sparse_index_kpool(model_config) -> int | None:
     """Return the active sparse index-kpool ratio, if configured."""
@@ -41,12 +39,13 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
     return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
 
 
-_PATCH_SIZED_CACHE_DTYPES = frozenset({"auto", "bfloat16", "float16", "fp8", "int8"})
+def _using_sparse_sfa_fp4(vllm_config, model_config) -> bool:
+    """Mirror AscendConfig.enable_sparse_sfa_fp4 gating at config time."""
+    if vllm_config.cache_config.cache_dtype != "fp4":
+        return False
+    from vllm_ascend.utils import model_uses_kpool_indexer
 
-
-def _patch_sizes_this_cache_dtype(vllm_config) -> bool:
-    """Whether the row-width formula in this patch matches the actual layout."""
-    return getattr(vllm_config.cache_config, "cache_dtype", None) in _PATCH_SIZED_CACHE_DTYPES
+    return model_uses_kpool_indexer(model_config)
 
 
 def _using_kv_store(vllm_config) -> bool:
@@ -87,11 +86,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
     index_kpool = _get_sparse_index_kpool(model_config)
-    # Derive the geometry only for the layouts this patch has a row width for.
-    # The rest are sized by the backend and aligned upstream from that value, and
-    # everything after this block (mamba block size, cache mode) is unrelated to
-    # page sizing, so it still applies to them.
-    if index_kpool is not None and _patch_sizes_this_cache_dtype(vllm_config):
+    if index_kpool is not None:
         parallel_config = vllm_config.parallel_config
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype
@@ -119,6 +114,14 @@ def verify_and_update_config(cls, vllm_config) -> None:
         else:
             attn_head_size = model_config.get_head_size()
             attn_token_page_size = 2 * attn_head_size * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
+
+        sfa_fp4_packed = model_config.use_mla and _using_sparse_sfa_fp4(vllm_config, model_config)
+        if sfa_fp4_packed:
+            from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
+
+            attn_token_page_size = get_sfa_fp4_packed_head_dim(
+                model_config.hf_text_config.kv_lora_rank,
+            )
 
         sfa_c8_packed = model_config.use_mla and _using_sparse_sfa_c8(vllm_config, model_config)
         if sfa_c8_packed:
@@ -150,6 +153,9 @@ def verify_and_update_config(cls, vllm_config) -> None:
             # coarsen scheduling granularity without adding coverage.
             c8_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
             attn_block_size = min(attn_block_size, c8_block_size)
+        if sfa_fp4_packed:
+            fp4_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
+            attn_block_size = min(attn_block_size, fp4_block_size)
         if cache_config.block_size != attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(
