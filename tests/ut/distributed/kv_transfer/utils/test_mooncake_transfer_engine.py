@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 import importlib.util
+import os
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -445,3 +446,460 @@ class TestGlobalTE(unittest.TestCase):
                 fn(engine, "p:1", np.array([1, 2], dtype=np.int64), direct, direct)
             with self.assertRaisesRegex(ValueError, "equal lengths"):
                 fn(engine, "p:1", direct, direct[:1], direct)
+
+
+# -----------------------------------------------------------------------
+# Helpers shared by transport-config / RDMA tests
+# -----------------------------------------------------------------------
+
+_MOONCAKE_ENV_KEYS = (
+    "VLLM_ASCEND_MOONCAKE_PROTOCOL",
+    "VLLM_ASCEND_MOONCAKE_RDMA_DEVICES",
+    "MC_TE_FILTERS",
+    "MLX_BONDS",
+)
+
+
+class _MooncakeEnvTestCase(unittest.TestCase):
+    """Base class: mock mooncake modules, load the real source, isolate env vars.
+
+    Mirrors the setUp pattern in ``TestGlobalTE``: a mock ``mooncake.engine``
+    is installed into ``sys.modules`` for the duration of each test so that
+    the lazily-imported ``TransferEngine`` inside ``get_transfer_engine``
+    resolves to the mock.  The real source file is loaded privately via
+    ``importlib`` so ascend_store's mocked module is not disturbed.
+    """
+
+    _module_name = "_test_mooncake_base"
+
+    def setUp(self):  # noqa: D401
+        super().setUp()
+
+        # --- env var isolation ------------------------------------------
+        self._saved_env = {k: os.environ.get(k) for k in _MOONCAKE_ENV_KEYS}
+        for k in _MOONCAKE_ENV_KEYS:
+            os.environ.pop(k, None)
+        self.addCleanup(self._restore_env)
+
+        # --- mock mooncake modules (same as TestGlobalTE.setUp) ---------
+        mooncake = ModuleType("mooncake")
+        engine_module = ModuleType("mooncake.engine")
+        engine_module.__dict__["TransferEngine"] = MagicMock()
+        mooncake.__dict__["engine"] = engine_module
+        modules = patch.dict("sys.modules", {"mooncake": mooncake, "mooncake.engine": engine_module})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+        # --- load the real source privately -----------------------------
+        source = Path(__file__).parents[5] / "vllm_ascend/distributed/kv_transfer/utils/mooncake_transfer_engine.py"
+        spec = importlib.util.spec_from_file_location(self._module_name, source)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.mte = module
+        self.global_te_cls = module.GlobalTE
+
+    def _restore_env(self):
+        for k, v in self._saved_env.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+
+
+# -----------------------------------------------------------------------
+# _get_transport_config
+# -----------------------------------------------------------------------
+
+class TestGetTransportConfig(_MooncakeEnvTestCase):
+    """Unit tests for ``_get_transport_config``.
+
+    Verifies protocol selection (ascend / rdma), NIC-name resolution,
+    dedup, whitespace handling, the MC_TE_FILTERS → MLX_BONDS fallback
+    chain, and all error paths.
+    """
+
+    _module_name = "_test_transport_config"
+
+    def _call(self, device_name):
+        return self.mte._get_transport_config(device_name)
+
+    # ---- ascend (default) ---------------------------------------------
+
+    def test_ascend_default_protocol(self):
+        """Unset VLLM_ASCEND_MOONCAKE_PROTOCOL defaults to 'ascend'."""
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "ascend")
+        self.assertEqual(transport_device, "0")
+
+    def test_ascend_explicit_protocol(self):
+        """Explicit 'ascend' protocol passes device_name through."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "ascend"
+        protocol, transport_device = self._call("1")
+        self.assertEqual(protocol, "ascend")
+        self.assertEqual(transport_device, "1")
+
+    def test_ascend_none_device_name(self):
+        """Ascend with None device_name yields empty-string transport."""
+        protocol, transport_device = self._call(None)
+        self.assertEqual(protocol, "ascend")
+        self.assertEqual(transport_device, "")
+
+    def test_ascend_ignores_rdma_env_vars(self):
+        """Ascend protocol ignores RDMA device env vars entirely."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "ascend"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0"
+        os.environ["MC_TE_FILTERS"] = "roce0"
+        protocol, transport_device = self._call("3")
+        self.assertEqual(protocol, "ascend")
+        self.assertEqual(transport_device, "3")
+
+    # ---- rdma – happy paths -------------------------------------------
+
+    def test_rdma_single_nic(self):
+        """RDMA with a single NIC name."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "eth0")
+
+    def test_rdma_multiple_nics(self):
+        """RDMA with comma-separated NIC names."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0,eth1,eth2"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "eth0,eth1,eth2")
+
+    def test_rdma_dedup_preserves_order(self):
+        """Duplicate NIC names removed while preserving first-seen order."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0,eth1,eth0,eth2,eth1"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "eth0,eth1,eth2")
+
+    def test_rdma_strips_whitespace(self):
+        """Whitespace around NIC names is stripped."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "  eth0 ,  eth1  "
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "eth0,eth1")
+
+    def test_rdma_empty_entries_filtered(self):
+        """Empty entries between commas are filtered out."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0,,eth1,"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "eth0,eth1")
+
+    # ---- rdma – fallback chain ----------------------------------------
+
+    def test_rdma_fallback_to_mc_te_filters(self):
+        """Falls back to MC_TE_FILTERS when VLLM_ASCEND_MOONCAKE_RDMA_DEVICES is unset."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["MC_TE_FILTERS"] = "roce0,roce1"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "roce0,roce1")
+
+    def test_rdma_fallback_to_mlx_bonds(self):
+        """Falls back to MLX_BONDS when both RDMA_DEVICES and MC_TE_FILTERS are unset."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["MLX_BONDS"] = "mlx5_0"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "mlx5_0")
+
+    def test_rdma_fallback_priority(self):
+        """VLLM_ASCEND_MOONCAKE_RDMA_DEVICES > MC_TE_FILTERS > MLX_BONDS."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "primary"
+        os.environ["MC_TE_FILTERS"] = "secondary"
+        os.environ["MLX_BONDS"] = "tertiary"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "primary")
+
+    def test_rdma_mc_te_filters_over_mlx_bonds(self):
+        """MC_TE_FILTERS takes priority over MLX_BONDS."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["MC_TE_FILTERS"] = "from_mc"
+        os.environ["MLX_BONDS"] = "from_mlx"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "from_mc")
+
+    def test_rdma_empty_direct_falls_through(self):
+        """Empty VLLM_ASCEND_MOONCAKE_RDMA_DEVICES ('') falls through to MC_TE_FILTERS."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = ""
+        os.environ["MC_TE_FILTERS"] = "fallback"
+        protocol, transport_device = self._call("0")
+        self.assertEqual(protocol, "rdma")
+        self.assertEqual(transport_device, "fallback")
+
+    # ---- error paths --------------------------------------------------
+
+    def test_unsupported_protocol_raises(self):
+        """An unsupported protocol value raises ValueError."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "tcp"
+        with self.assertRaises(ValueError) as ctx:
+            self._call("0")
+        self.assertIn("tcp", str(ctx.exception))
+        self.assertIn("'ascend' or 'rdma'", str(ctx.exception))
+
+    def test_rdma_no_devices_raises(self):
+        """RDMA with no NIC names configured raises ValueError."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        with self.assertRaises(ValueError) as ctx:
+            self._call("0")
+        self.assertIn("NIC names", str(ctx.exception))
+
+    def test_rdma_numeric_devices_raises(self):
+        """RDMA with numeric (NPU index) device names raises ValueError."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "0,1"
+        with self.assertRaises(ValueError) as ctx:
+            self._call("0")
+        self.assertIn("NIC names", str(ctx.exception))
+
+    def test_rdma_single_numeric_device_raises(self):
+        """A single numeric device name is rejected (looks like an NPU index)."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "0"
+        with self.assertRaises(ValueError):
+            self._call("0")
+
+    def test_rdma_mixed_numeric_and_named_raises(self):
+        """Mixing numeric and named devices raises ValueError."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0,1,eth2"
+        with self.assertRaises(ValueError) as ctx:
+            self._call("0")
+        self.assertIn("NIC names", str(ctx.exception))
+
+    def test_rdma_only_whitespace_raises(self):
+        """RDMA with only whitespace/commas resolves to no devices."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = " , , "
+        with self.assertRaises(ValueError):
+            self._call("0")
+
+    def test_rdma_empty_fallbacks_raise(self):
+        """RDMA with empty MC_TE_FILTERS and MLX_BONDS raises."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["MC_TE_FILTERS"] = ""
+        os.environ["MLX_BONDS"] = ""
+        with self.assertRaises(ValueError):
+            self._call("0")
+
+
+# -----------------------------------------------------------------------
+# get_transfer_engine – RDMA protocol integration
+# -----------------------------------------------------------------------
+
+class TestRDMAProtocol(_MooncakeEnvTestCase):
+    """Integration tests: verify protocol / device reach engine.initialize().
+
+    Complements ``TestGlobalTE`` which only exercises the default ascend
+    path.  Here we set ``VLLM_ASCEND_MOONCAKE_PROTOCOL=rdma`` and verify
+    that ``initialize`` receives the correct protocol string and NIC names,
+    and that ``MC_TE_FILTERS`` is set for Mooncake's discovery layer.
+    """
+
+    _module_name = "_test_rdma_protocol"
+
+    # ---- ascend (negative control) ------------------------------------
+
+    def test_ascend_does_not_set_mc_te_filters(self):
+        """Ascend protocol must not touch MC_TE_FILTERS."""
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        engine.initialize.return_value = 0
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            global_te.get_transfer_engine("localhost", "0")
+        self.assertNotIn("MC_TE_FILTERS", os.environ)
+        engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "ascend", "0")
+
+    # ---- rdma – initialize arguments ----------------------------------
+
+    def test_rdma_initialize_args(self):
+        """RDMA: engine.initialize gets ('rdma', 'eth0,eth1')."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0,eth1"
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        engine.initialize.return_value = 0
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            global_te.get_transfer_engine("localhost", "0")
+
+        engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "rdma", "eth0,eth1")
+
+    def test_rdma_sets_mc_te_filters(self):
+        """RDMA sets MC_TE_FILTERS = transport_device for discovery."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0,eth1"
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        engine.initialize.return_value = 0
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            global_te.get_transfer_engine("localhost", "0")
+
+        self.assertEqual(os.environ.get("MC_TE_FILTERS"), "eth0,eth1")
+
+    def test_rdma_npu_index_ignored_for_transport(self):
+        """RDMA mode: the NPU index in device_name is NOT used as transport device."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0"
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        engine.initialize.return_value = 0
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            # PP workers pass NPU index "7", but RDMA should use "eth0" instead
+            global_te.get_transfer_engine("localhost", "7")
+
+        engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "rdma", "eth0")
+
+    def test_rdma_uses_mlx_bonds_fallback_in_initialize(self):
+        """RDMA with MLX_BONDS fallback: NIC names from MLX_BONDS reach initialize."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["MLX_BONDS"] = "mlx5_0"
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        engine.initialize.return_value = 0
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            global_te.get_transfer_engine("localhost", "0")
+
+        engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "rdma", "mlx5_0")
+
+    def test_rdma_single_nic_initialize(self):
+        """RDMA with a single NIC: initialize gets that NIC name."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "roce0"
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        engine.initialize.return_value = 0
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            global_te.get_transfer_engine("localhost", "0")
+
+        engine.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "rdma", "roce0")
+
+    # ---- rdma – error paths -------------------------------------------
+
+    def test_rdma_invalid_config_raises_before_initialize(self):
+        """RDMA with no devices: ValueError raised before engine.initialize is called."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        # No device env vars set
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            with self.assertRaises(ValueError):
+                global_te.get_transfer_engine("localhost", "0")
+
+        # engine.initialize must never have been reached
+        engine.initialize.assert_not_called()
+
+    def test_rdma_numeric_devices_raises_before_initialize(self):
+        """RDMA with numeric devices: ValueError before initialize."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "0,1"
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            with self.assertRaises(ValueError):
+                global_te.get_transfer_engine("localhost", "0")
+
+        engine.initialize.assert_not_called()
+
+    # ---- rdma – lifecycle ---------------------------------------------
+
+    def test_rdma_failed_init_marks_attempted(self):
+        """RDMA failed initialize: subsequent call raises 'Restart the process'."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0"
+
+        global_te = self.global_te_cls()
+        failed = MagicMock()
+        failed.initialize.return_value = -1
+        with patch("mooncake.engine.TransferEngine", return_value=failed):
+            with self.assertRaises(RuntimeError):
+                global_te.get_transfer_engine("localhost", "0")
+            # Retry must not reach initialize again
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "Restart the process"):
+                    global_te.get_transfer_engine("localhost", "0")
+
+        failed.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "rdma", "eth0")
+
+    def test_rdma_engine_cached_after_success(self):
+        """RDMA: successful init caches the engine; subsequent calls return same instance."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0"
+
+        global_te = self.global_te_cls()
+        engine = MagicMock()
+        engine.initialize.return_value = 0
+        with patch("mooncake.engine.TransferEngine", return_value=engine):
+            first = global_te.get_transfer_engine("localhost", "0")
+            second = global_te.get_transfer_engine("localhost", "0")
+
+        self.assertIs(first, second)
+        engine.initialize.assert_called_once()
+
+    def test_rdma_release_then_reinit_uses_rdma_protocol(self):
+        """RDMA: after release_engine_and_registrations, re-init still uses rdma protocol."""
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0"
+
+        global_te = self.global_te_cls()
+        old, new = MagicMock(), MagicMock()
+        for eng in (old, new):
+            eng.initialize.return_value = 0
+            eng.register_memory.return_value = 0
+
+        with patch("mooncake.engine.TransferEngine", side_effect=[old, new]):
+            self.assertIs(global_te.get_transfer_engine("localhost", "0"), old)
+            global_te.register_buffer([4096], [512])
+            old.unregister_memory.return_value = 0
+            global_te.unregister_buffer()
+            global_te.release_engine_and_registrations()
+            self.assertIs(global_te.get_transfer_engine("localhost", "0"), new)
+
+        old.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "rdma", "eth0")
+        new.initialize.assert_called_once_with("localhost", "P2PHANDSHAKE", "rdma", "eth0")
+
+    def test_rdma_mc_te_filters_set_before_engine_construction(self):
+        """MC_TE_FILTERS is set before TransferEngine() is constructed.
+
+        The source sets ``os.environ["MC_TE_FILTERS"]`` right after
+        ``_get_transport_config`` and before the ``from mooncake.engine
+        import TransferEngine`` line, so by the time the constructor
+        runs the env var must already be populated.
+        """
+        os.environ["VLLM_ASCEND_MOONCAKE_PROTOCOL"] = "rdma"
+        os.environ["VLLM_ASCEND_MOONCAKE_RDMA_DEVICES"] = "eth0,eth1"
+
+        global_te = self.global_te_cls()
+        captured = {}
+
+        def capture_and_return_engine(*args, **kwargs):
+            captured["MC_TE_FILTERS"] = os.environ.get("MC_TE_FILTERS")
+            engine = MagicMock()
+            engine.initialize.return_value = 0
+            return engine
+
+        with patch("mooncake.engine.TransferEngine", side_effect=capture_and_return_engine):
+            global_te.get_transfer_engine("localhost", "0")
+
+        self.assertEqual(captured.get("MC_TE_FILTERS"), "eth0,eth1")
