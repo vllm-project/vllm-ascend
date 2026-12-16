@@ -20,11 +20,13 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel import sfa_cp
+from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMetadata
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadata, AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode import pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import aclgraph as dflash_graph
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
@@ -51,43 +53,19 @@ def _dcp_local_cpu(common):
     return getattr(common, "dcp_local_seq_lens_cpu_upper_bound", None)
 
 
-class FakeDecodeMetadata:
-    """Minimal stand-in mirroring ``AscendMLADCPDecodeMetadata``."""
-
-    def __init__(self, actual_seq_lengths_q, seq_lens, block_table):
-        self.actual_seq_lengths_q = actual_seq_lengths_q
-        self.seq_lens = seq_lens.clone()
-        self.seq_lens_list = self.seq_lens.tolist()
-        self.block_table = block_table.clone()
-
-    def update_dcp_seq_lens_cpu(
-        self,
-        seq_lens_cpu,
-        dcp_local_seq_lens_cpu,
-        query_lens_cpu,
-        *,
-        dcp_size,
-        dcp_rank,
-        cp_kv_cache_interleave_size,
-    ):
-        self.cp_seq_len = dcp_local_seq_lens_cpu.tolist()
-
-
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(max_model_len=128),
+        model_config=SimpleNamespace(max_model_len=128, dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8 if use_dcp else 1,
             cp_kv_cache_interleave_size=4,
         ),
     )
-    manager = object.__new__(DCPManager)
-    manager.dcp_world_size = config.parallel_config.decode_context_parallel_size
-    manager.dcp_world_rank = 1 if use_dcp else 0
-    manager.vllm_config = config
+    manager = DCPManager(config.parallel_config.decode_context_parallel_size, int(use_dcp), config)
     cls = {"dspark": AscendDSparkSpeculator, "dflash": AscendDFlashSpeculator, "mtp": AscendMTPSpeculator}[kind]
     spec = object.__new__(cls)
+    spec.dtype = config.model_config.dtype
     spec.replicated_pcp = False
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
@@ -115,8 +93,9 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     spec.draft_attn_layer_names = {"draft.layer"}
     # Rank 1 owns token 37, so draft length 37 and upper bound 38 differ locally.
     target = torch.tensor([35, 127, 99, 99], dtype=torch.int32)
-    spec.target_input_buffers = SimpleNamespace(seq_lens_cpu=target)
-    spec._get_seq_lens_cpu = lambda n: target[:n]
+    spec.target_input_buffers = AscendInputBuffers(4, 4 * width, torch.device("cpu"))
+    spec.target_input_buffers.seq_lens_cpu[:4].copy_(target)
+    target = spec.target_input_buffers.seq_lens_cpu[:4]
     spec.input_batch = SimpleNamespace(
         num_reqs=2,
         is_prefilling_np=np.array([True, False]),
@@ -160,8 +139,13 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
                 seq_lens_cpu = common.seq_lens
             # Populate the same per-request fields as the real MLA/GQA
             # builders: FULL-graph post-processing aligns all of them.
-            decode = FakeDecodeMetadata(
-                common.query_start_loc_cpu[1:].tolist(), seq_lens_cpu, common.block_table_tensor
+            decode = AscendMLADCPDecodeMetadata(
+                input_positions=spec.input_buffers.positions,
+                actual_seq_lengths_q=common.query_start_loc_cpu[1:].tolist(),
+                seq_lens=seq_lens_cpu.clone(),
+                seq_lens_list=seq_lens_cpu.tolist(),
+                max_seq_lens=128,
+                block_table=common.block_table_tensor.clone(),
             )
             return SimpleNamespace(
                 common=common,
@@ -506,6 +490,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))
     monkeypatch.setattr(spec, "_prepare_graph_replay", Mock())
     monkeypatch.setattr(spec, "_prepare_eplb_forward", Mock())
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
     monkeypatch.setattr(manager, "_updatable_graph_replay", replay)
     monkeypatch.setattr(dflash_graph.DFlashCudaGraphManager, "run_fullgraph", direct_replay)
 

@@ -23,7 +23,7 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 ## Triggers and labels
 
-The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/run`. A push does not start it. An intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
+The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
 
 Which tests run is decided by the labels and by the changed paths.
 
@@ -40,8 +40,10 @@ A pull request that changes source code cannot merge until a run with `ready-pre
 
 - `vllm_ascend/`, `setup.py`, `csrc/`, `cmake/`, `CMakeLists.txt`
 - `requirements.txt`, `requirements-dev.txt`, `pyproject.toml`, `packages.txt`
-- `tests/ut/` and `tests/e2e/pull_request/`
+- `tests/e2e/pull_request/`
 - `tools/` and `.github/workflows/scripts/test_selector.py`
+
+A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the CI gate passes once pre-commit and the CPU unit tests (the changed test files are selected automatically) have passed.
 
 Markdown files are excluded, and so are two files that cannot change runtime behavior: the comment catalog in `vllm_ascend/patch/__init__.py` and `tools/collect_contributors.py`.
 
@@ -112,7 +114,7 @@ python3 .github/workflows/scripts/select_tests.py \
 - Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/rerun` to run only the failed jobs again.
 - When several pull requests fail in the same shared test, first suspect a recent change on the main branch that the test was rebased on.
 
-**The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`. Ask for it in a comment if nobody has.
+**The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`. Ask for it in a comment if nobody has. This only happens when the PR changes non-UT source code; a PR that only changes `tests/ut/` merges without a label.
 
 **The gate reports missing owner approvals.** See [CODEOWNERS approval gate](./pull_requests.md#codeowners-approval-gate).
 
@@ -131,7 +133,7 @@ Workflows with a native cron trigger:
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
-| `schedule_lint_image_build.yaml` | `workflow_dispatch`, `push` |
+| `schedule_lint_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_stale_manage.yaml` | `issue_comment` |
 
 Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
@@ -157,6 +159,20 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | `schedule_weekly_test_a3_560t.yaml` | - |
 
 `pr_main2main_command.yml` also patrols the open main2main pull requests every two hours. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
+
+### Lightweight CI images
+
+CI helper jobs use
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`
+for test planning, workflow orchestration, PR automation, artifact processing
+and report uploads. The image supports AMD64 and ARM64.
+
+Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
+to `lite-tools`. Wait for the image to sync to SWR before merging changes that
+require new tools. PRs validate both architectures without publishing.
+
+See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
+for pre-commit images and registry credentials.
 
 ### Authoring a workflow
 

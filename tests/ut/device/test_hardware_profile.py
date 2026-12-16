@@ -60,6 +60,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
@@ -75,6 +76,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+        HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
@@ -137,6 +139,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.GRAPH_MULS_ADD_FUSION,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+            HardwareCapability.KIMI_DECODE_FUSED_OPS,
             HardwareCapability.LOCAL_KV_COMM_RESOURCE,
             HardwareCapability.LORA_CUSTOM_OPS,
             HardwareCapability.MC2_HIERARCHY_COMM,
@@ -155,8 +158,16 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
             HardwareCapability.SWIGLU_OAI_MX_QUANT,
+            HardwareCapability.SUPPORT_TILELANG,
             HardwareCapability.TRITON_BATCH_MEMCPY,
             HardwareCapability.UNRESTRICTED_MLAPO,
+        }
+    ),
+    AscendDeviceType.A6: frozenset(
+        {
+            HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
+            HardwareCapability.STANDARD_MAMBA_PATCH,
+            HardwareCapability.STANDARD_WORKER_PATCHES,
         }
     ),
 }
@@ -175,6 +186,7 @@ _EXPECTED_WEIGHT_FORMATS = {
     AscendDeviceType.A3: _INT4_WEIGHT_FORMATS,
     AscendDeviceType._310P: _STANDARD_WEIGHT_FORMATS,
     AscendDeviceType.A5: _FP8_WEIGHT_FORMATS,
+    AscendDeviceType.A6: _FP8_WEIGHT_FORMATS,
 }
 
 
@@ -240,6 +252,18 @@ _EXPECTED_WEIGHT_FORMATS = {
             QuantizationBackendFamily.STANDARD,
             _FP8_WEIGHT_FORMATS,
         ),
+        (
+            AscendDeviceType.A6,
+            AttentionBackendFamily.STANDARD,
+            CPUBindingMode.TOPO_AFFINITY,
+            "vllm_ascend.worker.worker.NPUWorker",
+            DeviceAdaptorFamily.STANDARD,
+            DeviceAddressingMode.DIRECT,
+            WeightLayoutPolicy.CONFIGURABLE,
+            MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
+            QuantizationBackendFamily.STANDARD,
+            _FP8_WEIGHT_FORMATS,
+        ),
     ],
 )
 def test_hardware_profile_implementation_matrix(
@@ -289,6 +313,7 @@ def test_hardware_profile_capability_matrix(device_type: AscendDeviceType) -> No
         (AscendDeviceType.A2, None),
         (AscendDeviceType.A3, None),
         (AscendDeviceType.A5, None),
+        (AscendDeviceType.A6, None),
         (AscendDeviceType._310P, None),
     ],
 )
@@ -316,6 +341,7 @@ def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows
         (AscendDeviceType.A2, 0),
         (AscendDeviceType.A3, 0),
         (AscendDeviceType.A5, 1),
+        (AscendDeviceType.A6, 0),
         (AscendDeviceType._310P, 0),
     ],
 )
@@ -368,6 +394,7 @@ def test_every_device_type_has_a_profile() -> None:
             frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
         ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
+        (AscendDeviceType.A6, frozenset()),
         (AscendDeviceType._310P, frozenset()),
     ],
 )

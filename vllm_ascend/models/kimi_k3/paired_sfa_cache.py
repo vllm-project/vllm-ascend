@@ -7,7 +7,7 @@ IDs from the same pool and may alias main-page physical slots. Token ownership
 never depends on the relative byte sizes of the two attention components.
 Full-attention DSpark shares block IDs when its sharding matches the target.
 Sliding-window drafts retain separate ownership and unpadded dense pages.
-Spec-owned GQA drafts may enlarge manager blocks within the target page.
+PP prefill can trade larger draft pages for fewer shared block IDs.
 """
 
 from dataclasses import replace
@@ -15,8 +15,11 @@ from math import gcd
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -27,16 +30,11 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    legacy_manager_config,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
-from vllm_ascend.utils import uses_mooncake_connector, vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.kv_cache_planning import can_share_block_table
-    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
-
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+from vllm_ascend.utils import uses_mooncake_connector
 
 
 def _draft_layer_specs(groups):
@@ -70,8 +68,6 @@ def _draft_specs_share_block_table(specs, *, layer_configs=None):
     """Check allocation policies as well as physical block geometry."""
     if UniformTypeKVCacheSpecs.from_specs(specs) is None:
         return False
-    if vllm_version_is("0.34.0"):
-        return True
     return can_share_block_table(
         {
             name: KVCacheLayerConfig(manager_config=legacy_manager_config(spec), spec=spec)
@@ -89,8 +85,8 @@ def _paired_sfa_sliding_draft_groups(target_groups, draft, *, layer_configs=None
     block must divide every target block so prefix/scheduler alignment does
     not grow. Draft layers retain their own dense backing, without padding
     their K/V planes to the target's packed MLA geometry.
-    Mooncake peers must keep the native block quantum: their local target
-    pages can differ with PCP/DCP, but SWA transfer requires equal blocks.
+    Mooncake transfers the native kernel blocks, so peers can retain different
+    manager blocks when PCP/DCP changes their target page geometry.
     With native layer configs, group by the original manager policies and
     preserve the backend-selected block size.
     """
@@ -154,13 +150,16 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
         else:
             shared_draft[name] = spec
     if windowed:
+        # A fixed pool cannot trade fewer block IDs for larger Mooncake draft pages.
+        fixed_mooncake_pool = config.cache_config.num_gpu_blocks_override is not None and uses_mooncake_connector(
+            getattr(config, "kv_transfer_config", None)
+        )
         groups.extend(
             _paired_sfa_sliding_draft_groups(
                 groups,
                 windowed,
                 layer_configs=layer_configs,
-                resize_manager_blocks=layer_configs is None
-                and not uses_mooncake_connector(getattr(config, "kv_transfer_config", None)),
+                resize_manager_blocks=layer_configs is None and not fixed_mooncake_pool,
             )
         )
     if separate:
