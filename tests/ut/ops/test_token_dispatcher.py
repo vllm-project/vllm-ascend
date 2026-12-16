@@ -28,8 +28,6 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
-    MoEAllGatherCombineMetadata,
-    MoEAllToAllCombineMetadata,
     MoEMC2CombineMetadata,
     MoETokenDispatchInput,
 )
@@ -395,120 +393,53 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertIs(kwargs["expert_scales"], topk_weights)
         self.assertEqual(kwargs["expert_scales"].dtype, torch.float32)
 
-    def test_get_combine_mc_kwargs_combine_quant_mode_forces_quant_mode(self):
-        # When additional_config.combine_quant_mode is non-zero (here 4), the
-        # combine comm quant_mode is forced to that value even for a non-MXFP
-        # (NONE) quant_type, which would otherwise default to 0.
-        hidden_states = torch.randn(10, 128)
-        topk_ids = torch.randint(0, 8, (10, 1))
-        topk_weights = torch.randn(10, 1)
-        expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        assist_info_for_combine = torch.arange(10)
+    def test_get_combine_mc_kwargs_combine_quant_mode(self):
+        # combine_quant_mode is a force switch over the combine comm quant_mode:
+        # non-zero (4) forces that value for a non-MXFP quant_type even when a
+        # per-layer comm_quant_mode is set explicitly, while disabled (0) keeps
+        # the default 0.
+        cases = [
+            # (combine_quant_mode, explicit comm_quant_mode, expected)
+            (4, None, 4),
+            (0, None, 0),
+            (4, 2, 4),
+        ]
+        for combine_quant_mode, comm_quant_mode, expected in cases:
+            with self.subTest(combine_quant_mode=combine_quant_mode, comm_quant_mode=comm_quant_mode):
+                hidden_states = torch.randn(10, 128)
+                topk_ids = torch.randint(0, 8, (10, 1))
+                topk_weights = torch.randn(10, 1)
+                expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
+                ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
+                tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
+                assist_info_for_combine = torch.arange(10)
 
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            # default QuantType.NONE and comm_quant_mode=None
-        )
+                token_dispatch_input = build_token_dispatch_input_fixture(
+                    hidden_states=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    expert_map=expert_map,
+                    comm_quant_mode=comm_quant_mode,
+                )
 
-        combine_metadata = MoEMC2CombineMetadata(
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            expert_map=expert_map,
-            ep_recv_counts=ep_recv_counts,
-            tp_recv_counts=tp_recv_counts,
-            assist_info_for_combine=assist_info_for_combine,
-            expand_scales=None,
-            quant=token_dispatch_input.quant,
-        )
+                combine_metadata = MoEMC2CombineMetadata(
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    expert_map=expert_map,
+                    ep_recv_counts=ep_recv_counts,
+                    tp_recv_counts=tp_recv_counts,
+                    assist_info_for_combine=assist_info_for_combine,
+                    expand_scales=None,
+                    quant=token_dispatch_input.quant,
+                )
 
-        self.dispatcher.moe_expert_num = len(expert_map)
-        # The setUp mock_ascend_config is a MagicMock; set the real int value.
-        self.mock_ascend_config.combine_quant_mode = 4
+                self.dispatcher.moe_expert_num = len(expert_map)
+                # The setUp mock_ascend_config is a MagicMock; set the real int value.
+                self.mock_ascend_config.combine_quant_mode = combine_quant_mode
 
-        kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
+                kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
 
-        self.assertEqual(kwargs["comm_quant_mode"], 4)
-
-    def test_get_combine_mc_kwargs_combine_quant_mode_zero_defaults_to_0(self):
-        # With combine_quant_mode disabled (0) and a non-MXFP quant_type, the
-        # combine comm quant_mode must keep its default 0 (no regression).
-        hidden_states = torch.randn(10, 128)
-        topk_ids = torch.randint(0, 8, (10, 1))
-        topk_weights = torch.randn(10, 1)
-        expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        assist_info_for_combine = torch.arange(10)
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-        )
-
-        combine_metadata = MoEMC2CombineMetadata(
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            expert_map=expert_map,
-            ep_recv_counts=ep_recv_counts,
-            tp_recv_counts=tp_recv_counts,
-            assist_info_for_combine=assist_info_for_combine,
-            expand_scales=None,
-            quant=token_dispatch_input.quant,
-        )
-
-        self.dispatcher.moe_expert_num = len(expert_map)
-        self.mock_ascend_config.combine_quant_mode = 0
-
-        kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
-
-        self.assertEqual(kwargs["comm_quant_mode"], 0)
-
-    def test_get_combine_mc_kwargs_combine_quant_mode_wins_over_explicit_comm_quant_mode(self):
-        # combine_quant_mode is documented as a force switch: when non-zero it
-        # overrides even an explicit per-layer comm_quant_mode (the opposite of
-        # the older test name, which assumed comm_quant_mode took precedence).
-        hidden_states = torch.randn(10, 128)
-        topk_ids = torch.randint(0, 8, (10, 1))
-        topk_weights = torch.randn(10, 1)
-        expert_map = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        ep_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        tp_recv_counts = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7])
-        assist_info_for_combine = torch.arange(10)
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            comm_quant_mode=2,
-        )
-
-        combine_metadata = MoEMC2CombineMetadata(
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            expert_map=expert_map,
-            ep_recv_counts=ep_recv_counts,
-            tp_recv_counts=tp_recv_counts,
-            assist_info_for_combine=assist_info_for_combine,
-            expand_scales=None,
-            quant=token_dispatch_input.quant,
-        )
-
-        self.dispatcher.moe_expert_num = len(expert_map)
-        self.mock_ascend_config.combine_quant_mode = 4
-
-        kwargs = self.dispatcher.get_combine_mc_kwargs(hidden_states, combine_metadata)
-
-        # combine_quant_mode (4) is non-zero and takes precedence over the
-        # explicit comm_quant_mode (2) in the current implementation.
-        self.assertEqual(kwargs["comm_quant_mode"], 4)
+                self.assertEqual(kwargs["comm_quant_mode"], expected)
 
     def test_get_dispatch_mc2_kwargs_with_mxfp8_quant(self):
         hidden_states = torch.randn(10, 128)
@@ -818,169 +749,6 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
     assert output.dynamic_scale is None
 
 
-class TestTokenDispatcherWithAllGather(TestBase):
-    def setUp(self):
-        # Mock dependencies
-        kwargs = {
-            "apply_router_weight_on_input": False,
-            "top_k": 2,
-            "max_num_tokens": 100,
-            "ep_size": 2,
-            "num_experts": 128,
-            "with_quant": False,
-        }
-        self.dispatcher = TokenDispatcherWithAllGather(**kwargs)
-
-        # Mock NPU functions
-        self.patcher_npu_moe_init_routing_v2 = patch("torch_npu.npu_moe_init_routing_v2", create=True)
-        self.mock_npu_moe_init_routing_v2 = self.patcher_npu_moe_init_routing_v2.start()
-        self.mock_npu_moe_init_routing_v2.return_value = (
-            torch.randn(6, 128),  # sorted_hidden_states
-            torch.tensor([0, 1, 2, 3, 4, 5]),  # expanded_row_idx
-            torch.tensor([0, 1, 0, 1, 0, 1]),  # expanded_expert_idx
-            torch.tensor([0, 1, 0, 1, 0, 1]),
-        )
-        self.patcher_npu_moe_token_unpermute = patch("torch_npu.npu_moe_token_unpermute", create=True)
-        self.mock_npu_moe_token_unpermute = self.patcher_npu_moe_token_unpermute.start()
-        self.mock_npu_moe_token_unpermute.return_value = torch.randn(6, 128)
-
-    def tearDown(self):
-        self.patcher_npu_moe_init_routing_v2.stop()
-        self.patcher_npu_moe_token_unpermute.stop()
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_without_expert_map(self):
-        hidden_states = torch.randn(3, 128)
-        topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
-        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-        )
-        results = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        # Verify npu_moe_init_routing is called
-        self.mock_npu_moe_init_routing_v2.assert_called_once()
-        args, kwargs = self.mock_npu_moe_init_routing_v2.call_args
-
-        self.assertEqual(results.group_list_type, 1)
-        self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_with_expert_map(self):
-        self.dispatcher.expert_map = torch.tensor([0, 1, 2, 3])
-        hidden_states = torch.randn(3, 128)
-        topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
-        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-        )
-        results = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        # Verify npu_moe_init_routing is called
-        self.mock_npu_moe_init_routing_v2.assert_called_once()
-        args, kwargs = self.mock_npu_moe_init_routing_v2.call_args
-
-        self.assertEqual(results.group_list_type, 1)
-        self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_without_quant(self):
-        kwargs = {
-            "apply_router_weight_on_input": False,
-            "top_k": 2,
-            "max_num_tokens": 100,
-            "ep_size": 2,
-            "num_experts": 128,
-        }
-        self.dispatcher_quant = TokenDispatcherWithAllGather(**kwargs)
-
-        hidden_states = torch.randn(3, 128)
-        topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
-        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-        )
-        results = self.dispatcher_quant.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        self.assertEqual(results.group_list_type, 1)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_with_quant(self):
-        kwargs = {
-            "apply_router_weight_on_input": False,
-            "top_k": 2,
-            "max_num_tokens": 100,
-            "ep_size": 2,
-            "num_experts": 128,
-        }
-        self.dispatcher_quant = TokenDispatcherWithAllGather(**kwargs)
-
-        hidden_states = torch.randn(3, 128)
-        topk_weights = torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]])
-        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            quant_type=QuantType.W8A8,
-        )
-        results = self.dispatcher_quant.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        self.assertIsNotNone(results.hidden_states)
-        self.assertIsNotNone(results.group_list)
-        self.assertIsNotNone(results.dynamic_scale)
-        self.assertEqual(results.group_list_type, 1)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_combine_with_expert_map(self):
-        hidden_states = torch.randn(6, 128)
-        combine_metadata = MoEAllGatherCombineMetadata(
-            expanded_row_idx=torch.tensor([0, 1, 1, 1, 1, 1]),
-            topk_weights=torch.tensor([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]),
-            restore_shape=torch.Size([6, 128]),
-        )
-        final_hidden_states = self.dispatcher.token_combine(hidden_states, combine_metadata)
-        self.assertEqual(final_hidden_states.shape, (6, 128))
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_combine_without_expert_map(self):
-        hidden_states = torch.randn(6, 128)
-        combine_metadata = MoEAllGatherCombineMetadata(
-            expanded_row_idx=torch.tensor([0, 1, 1, 1, 1, 1]),
-            topk_weights=torch.tensor([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]),
-            restore_shape=torch.Size([6, 128]),
-        )
-        final_hidden_states = self.dispatcher.token_combine(hidden_states, combine_metadata)
-        self.mock_npu_moe_token_unpermute.assert_called_once()
-        self.assertEqual(final_hidden_states.shape, (6, 128))
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_with_router_weight(self):
-        hidden_states = torch.randn(3, 128)
-        topk_weights = torch.tensor([[0.7], [0.6], [0.5]])  # topk=1
-        topk_ids = torch.tensor([[0], [1], [2]])
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            apply_router_weight_on_input=True,
-        )
-        results = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-        self.assertEqual(results.hidden_states.shape, (6, 128))
-        self.assertIsInstance(results.combine_metadata, MoEAllGatherCombineMetadata)
-
-
 class TestTokenDispatcherWithAll2AllV(TestBase):
     def setUp(self):
         # Patch properties
@@ -1074,29 +842,6 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.addCleanup(patcher13.stop)
 
         self.dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=4, num_local_experts=2, with_quant=False)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch(self):
-        hidden_states = torch.randn(8, 16)
-        topk_weights = torch.rand(8, 4)
-        topk_ids = torch.randint(0, 4, (8, 2)).long()
-        expert_map = torch.tensor([0, 1, 2, 3])
-
-        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
-        self.dispatcher.local_expert_indices = [0, 1]
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-        )
-        result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        self.assertIsNotNone(result.hidden_states)
-        self.assertIsNotNone(result.group_list)
-        self.assertEqual(result.group_list_type, 1)
-        self.assertIsInstance(result.combine_metadata, MoEAllToAllCombineMetadata)
 
     def test_w8a8_lora_dispatch_preserves_float_activations(self):
         hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
@@ -1280,77 +1025,3 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         np.testing.assert_array_equal(input_splits, [4])
         np.testing.assert_array_equal(output_splits, [4])
         self.mock_repeat_interleave.assert_not_called()
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_combine(self):
-        hidden_states = torch.randn(16, 16)
-        combine_metadata = MoEAllToAllCombineMetadata(
-            input_splits=np.array([4, 4]),
-            output_splits=np.array([4, 4]),
-            topk_weights=torch.rand(8, 4),
-            reversed_local_input_permutation_mapping=torch.arange(8),
-            reversed_global_input_permutation_mapping=torch.arange(16),
-            hidden_shape=torch.Size([8, 16]),
-            hidden_shape_before_permute=torch.Size([8, 16]),
-        )
-        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
-        self.dispatcher.local_expert_indices = [0, 1]
-
-        output = self.dispatcher.token_combine(hidden_states, combine_metadata)
-        self.assertIsNotNone(output)
-        self.assertEqual(output.shape, (8, 16))
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_with_quant(self):
-        self.dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=4, num_local_experts=2)
-
-        hidden_states = torch.randn(8, 16)
-        topk_weights = torch.rand(8, 4)
-        topk_ids = torch.randint(0, 4, (8, 2)).long()
-        expert_map = torch.tensor([0, 1, 2, 3])
-
-        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
-        self.dispatcher.local_expert_indices = [0, 1]
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            quant_type=QuantType.W8A8,
-        )
-        result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        self.assertIsNotNone(result.hidden_states)
-        self.assertIsNotNone(result.group_list)
-        self.assertIsNotNone(result.dynamic_scale)
-        self.assertEqual(result.group_list_type, 1)
-        self.assertIsInstance(result.combine_metadata, MoEAllToAllCombineMetadata)
-
-    @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-    def test_token_dispatch_with_quant_no_active_tokens(self):
-        self.dispatcher = TokenDispatcherWithAll2AllV(top_k=2, num_experts=4, num_local_experts=2)
-
-        self.mock_repeat_interleave.return_value = torch.tensor([], dtype=torch.long)
-
-        hidden_states = torch.randn(8, 16)
-        topk_weights = torch.rand(8, 4)
-        topk_ids = torch.randint(0, 4, (8, 2)).long()
-        expert_map = torch.tensor([0, 1, 2, 3])
-
-        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
-        self.dispatcher.local_expert_indices = [0, 1]
-
-        token_dispatch_input = build_token_dispatch_input_fixture(
-            hidden_states=hidden_states,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            expert_map=expert_map,
-            quant_type=QuantType.W8A8,
-        )
-        result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
-
-        self.assertIsNotNone(result.hidden_states)
-        self.assertIsNotNone(result.group_list)
-        self.assertIsNotNone(result.dynamic_scale)
-        self.assertEqual(result.group_list_type, 1)

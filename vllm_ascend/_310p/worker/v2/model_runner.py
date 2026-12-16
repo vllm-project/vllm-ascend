@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
-from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.attn_utils import (
     get_shared_kv_cache_layers,
     init_attn_backend,
@@ -60,7 +59,6 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import (
@@ -251,7 +249,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                     f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
                 )
             if (
-                not vllm_version_is("0.34.0")
+                not vllm_version_is("0.35.0")
                 and spec.draft_temperature_scale is not None
                 and spec.draft_temperature_scale > 0
             ):
@@ -838,9 +836,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         for kv_cache_group in kv_cache_config.kv_cache_groups:
             spec = get_group_layout(kv_cache_group)
             block_sizes.append(spec.block_size)
-            slot_mapping_enabled.append(
-                not is_circular_kv_cache_spec(spec) if vllm_version_is("0.34.0") else kv_cache_group.uses_slot_mapping
-            )
+            slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
             max_num_blocks = cdiv(self.max_model_len, spec.block_size)
             if spec.block_size <= 128:
                 alignment = 128 // spec.block_size
@@ -848,11 +844,9 @@ class NPUModelRunner310V2(NPUModelRunner):
             if isinstance(spec, MambaSpec):
                 # Without prefix caching, hybrid recurrent state uses one page
                 # per request plus speculative slots (same as 820_new).
-                max_num_blocks = (max_num_blocks if self.cache_config.enable_prefix_caching else 1) + (
-                    spec.num_speculative_blocks
-                    if vllm_version_is("0.34.0")
-                    else kv_cache_group.manager_config.params.num_speculative_blocks
-                )
+                max_num_blocks = (
+                    max_num_blocks if self.cache_config.enable_prefix_caching else 1
+                ) + kv_cache_group.manager_config.params.num_speculative_blocks
             max_num_blocks_per_group.append(max_num_blocks)
 
         self.attn_groups, attn_cg_support, self.kernel_block_sizes = init_attn_backend(
@@ -890,30 +884,14 @@ class NPUModelRunner310V2(NPUModelRunner):
         check_attention_cp_compatibility(self.vllm_config)
         metadata_groups = list(self.attn_groups)
         if isinstance(self.speculator, DraftModelSpeculator):
-            legacy_draft_init = vllm_version_is("0.34.0")
-            original_prepare = attn_utils.prepare_kernel_block_sizes
-
-            def prepare_draft_kernel_block_sizes(config, groups):
-                if config is kv_cache_config:
-                    return self.kernel_block_sizes
-                return original_prepare(config, groups)
-
-            # v0.34.0 selects sizes from draft layers alone. Reuse the runner's
-            # allocation sizes before the first draft metadata builders are built.
-            if legacy_draft_init:
-                attn_utils.prepare_kernel_block_sizes = prepare_draft_kernel_block_sizes
-            try:
-                self.speculator.set_attn(
-                    self.model_state,
-                    kv_cache_config,
-                    self.block_tables,
-                    self.input_buffers,
-                    self.attn_groups,
-                    **({} if legacy_draft_init else {"kernel_block_sizes": self.kernel_block_sizes}),
-                )
-            finally:
-                if legacy_draft_init:
-                    attn_utils.prepare_kernel_block_sizes = original_prepare
+            self.speculator.set_attn(
+                self.model_state,
+                self.kv_cache_config,
+                self.block_tables,
+                self.input_buffers,
+                self.attn_groups,
+                kernel_block_sizes=self.kernel_block_sizes,
+            )
             metadata_groups.extend(self.speculator.attn_groups)
 
         _initialize_310p_kernel_block_table_buffers(
@@ -938,7 +916,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
-        self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        if vllm_version_is("0.35.0"):
+            self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        else:
+            self.kv_connector = get_kv_connector(
+                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+            )
         self._install_pc_eager_cudagraph_dispatch()
 
     def _needs_kv_cache_zeroing_310p(self, kv_cache_config: KVCacheConfig) -> bool:
@@ -946,11 +929,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         spec_config = self.speculative_config
         if spec_config is None:
             return False
-        uses_eagle_speculator = (
-            spec_config.use_eagle_block_drop()
-            if vllm_version_is("0.34.0")
-            else spec_config.uses_target_hidden_states and spec_config.method not in ("dflash", "dspark")
-        )
+        uses_eagle_speculator = spec_config.uses_target_hidden_states and spec_config.method not in ("dflash", "dspark")
         return bool(
             kv_cache_config.has_mamba_layers and uses_eagle_speculator and spec_config.num_speculative_tokens > 1
         )
@@ -1007,10 +986,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                     group = layer_groups[layer_name]
                     backend = group.backend
                     group_id = layer_group_ids[layer_name]
-                    group_kernel_block_size = getattr(group, "kernel_block_size", None)
                     selected_kernel_block_size = (
-                        group_kernel_block_size
-                        if group_kernel_block_size is not None
+                        group.kernel_block_size
+                        if group.kernel_block_size is not None
                         else self.kernel_block_sizes[group_id]
                     )
                     kernel_block_size = (
@@ -1403,7 +1381,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         # TODO: Refactor 310P sampling to use Triton Dispatcher after vLLM RFC
         # #45133 lands.
         logits = self.model.compute_logits(hidden_states[input_batch.logits_indices])
-        if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
+        if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
         if grammar_output is not None:
             apply_grammar_bitmask(logits, input_batch, grammar_output)

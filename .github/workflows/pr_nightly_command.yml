@@ -36,7 +36,7 @@ jobs:
     name: Check user authorization
     runs-on: linux-amd64-cpu-4-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       test_cases: ${{ steps.resolve.outputs.test_cases }}
       branch: ${{ steps.resolve.outputs.branch }}
@@ -56,20 +56,13 @@ jobs:
       source_ref: ${{ steps.resolve.outputs.source_ref }}
       publish: ${{ steps.resolve.outputs.publish }}
       publish_authorized: ${{ steps.publish_check.outputs.publish_authorized }}
+      os_filter: ${{ steps.resolve.outputs.os_filter }}
+      module: ${{ steps.resolve.outputs.module }}
       download_path: ${{ steps.resolve.outputs.download_path }}
       blocked: ${{ steps.block_window.outputs.blocked }}
       vllm_ref: ${{ steps.resolve.outputs.vllm_ref }}
       dispatch_matrix: ${{ steps.dispatch_targets.outputs.matrix }}
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -87,6 +80,7 @@ jobs:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
           ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          PUBLISH_ALLOWED_USERS: ${{ vars.PRESMOKE_PUBLISH_ALLOWED_USERS }}
         run: |
           ROLE_NAME=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq '.role_name')
           case "$ROLE_NAME" in
@@ -101,14 +95,38 @@ jobs:
           esac
 
           # --publish writes the presmoke build into the standard nightly
-          # repositories, so it requires a stronger role than triage+.
+          # repositories, so it requires more than the triage+ needed to
+          # trigger the command. write is included because a write member can
+          # already merge code; publishing the image is not a higher risk.
+          # PRESMOKE_PUBLISH_ALLOWED_USERS is a comma- or space-separated
+          # allowlist of GitHub logins that may use --publish regardless of
+          # role (for example a triage member). Matching is exact and
+          # case-insensitive; invalid entries are ignored. The variable is
+          # unset by default, which keeps the role-based behavior.
           PUBLISH_ROLE_OK="false"
           case "$ROLE_NAME" in
-            maintain|admin)
+            write|maintain|admin)
               PUBLISH_ROLE_OK="true"
+              ;;
+            *)
+              PUBLISH_ACTOR="$(echo "$ACTOR" | tr '[:upper:]' '[:lower:]')"
+              for ALLOWED_USER in $(echo "$PUBLISH_ALLOWED_USERS" | tr ',' ' '); do
+                case "$ALLOWED_USER" in
+                  *[!A-Za-z0-9-]*)
+                    echo "::warning::Ignoring invalid entry in PRESMOKE_PUBLISH_ALLOWED_USERS: $ALLOWED_USER"
+                    continue
+                    ;;
+                esac
+                if [ "$(echo "$ALLOWED_USER" | tr '[:upper:]' '[:lower:]')" = "$PUBLISH_ACTOR" ]; then
+                  echo "User $ACTOR is listed in PRESMOKE_PUBLISH_ALLOWED_USERS; --publish authorized."
+                  PUBLISH_ROLE_OK="true"
+                  break
+                fi
+              done
               ;;
           esac
           echo "publish_role_ok=$PUBLISH_ROLE_OK" >> "$GITHUB_OUTPUT"
+          echo "role_name=$ROLE_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.is_authorized == 'false'
@@ -195,6 +213,16 @@ jobs:
               fi
             fi
           fi
+          # Maintainers/admins can run /nightly and /presmoke during the
+          # maintenance window; the window protects shared CI capacity from
+          # routine triggers, not incident handling. /weekly keeps the gate.
+          ROLE_NAME='${{ steps.auth.outputs.role_name }}'
+          COMMAND_NAME="${COMMAND%-command}"
+          if { [ "$ROLE_NAME" = "maintain" ] || [ "$ROLE_NAME" = "admin" ]; } &&
+            { [ "$COMMAND_NAME" = "nightly" ] || [ "$COMMAND_NAME" = "presmoke" ]; }; then
+            echo "Maintainer/admin ($ROLE_NAME) bypasses the maintenance window for /$COMMAND_NAME."
+            BLOCKED="false"
+          fi
           {
             echo "blocked=$BLOCKED"
             echo "window=$WINDOW"
@@ -214,10 +242,6 @@ jobs:
             [Bot]: `/${{ steps.block_window.outputs.command }}` is temporarily disabled during the maintenance window (Beijing time `${{ steps.block_window.outputs.window }}`). Please retry after the window ends.
           reactions: confused
 
-      - name: Install Python dependencies
-        if: steps.auth.outputs.is_authorized == 'true' && steps.block_window.outputs.blocked != 'true'
-        run: pip3 install pyyaml -q
-
       - name: Resolve test cases and branch
         id: resolve
         if: steps.auth.outputs.is_authorized == 'true' && steps.block_window.outputs.blocked != 'true'
@@ -226,6 +250,8 @@ jobs:
           ALL_ARGS: ${{ github.event.client_payload.slash_command.args.all }}
           PR_URL: ${{ github.event.client_payload.github.payload.issue.pull_request.url }}
           COMMAND: ${{ github.event.action }}
+          REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          ISSUE_NUMBER: ${{ github.event.client_payload.github.payload.issue.number }}
         run: |
           # Derive command type from repository_dispatch action (e.g. nightly-command -> nightly)
           COMMAND="${COMMAND%-command}"
@@ -233,7 +259,7 @@ jobs:
 
           ALL_ARGS=$(echo "$ALL_ARGS" | xargs)
           if [ -z "$ALL_ARGS" ]; then
-            gh api "repos/${{ github.event.client_payload.github.payload.repository.full_name }}/issues/${{ github.event.client_payload.github.payload.issue.number }}/comments" \
+            gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
               -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
               --silent
             exit 1
@@ -247,6 +273,11 @@ jobs:
           IS_A3_560T="false"
           IS_PRESMOKE_IMAGE="false"
           PUBLISH="false"
+          OS_FILTER="all"
+          OS_FILTER_SET=0
+          NEXT_IS_OS=0
+          MODULE=""
+          NEXT_IS_MODULE=0
           NEXT_IS_BRANCH=0
           NEXT_IS_DOWNLOAD=0
           DOWNLOAD_PATH=""
@@ -290,6 +321,15 @@ jobs:
             elif [ "$NEXT_IS_DOWNLOAD" = "1" ]; then
               DOWNLOAD_PATH="$WORD"
               NEXT_IS_DOWNLOAD=0
+            elif [ "$NEXT_IS_MODULE" = "1" ]; then
+              MODULE="$WORD"
+              NEXT_IS_MODULE=0
+              PENDING_OPTION=""
+            elif [ "$NEXT_IS_OS" = "1" ]; then
+              OS_FILTER="$WORD"
+              OS_FILTER_SET=1
+              NEXT_IS_OS=0
+              PENDING_OPTION=""
             elif [ "$PENDING_OPTION" = "--profile-start-after" ]; then
               PROFILE_OPTIONS_JSON=$(jq -c --arg value "$WORD" '.start_after = $value' <<< "$PROFILE_OPTIONS_JSON")
               PENDING_OPTION=""
@@ -346,6 +386,12 @@ jobs:
               IS_A3_560T="true"
             elif [ "$WORD" = "--presmoke" ]; then
               IS_PRESMOKE_IMAGE="true"
+            elif [ "$WORD" = "--os" ]; then
+              NEXT_IS_OS=1
+              PENDING_OPTION="$WORD"
+            elif [ "$WORD" = "--module" ]; then
+              NEXT_IS_MODULE=1
+              PENDING_OPTION="$WORD"
             elif [ "$WORD" = "--profile" ]; then
               PROFILE_OPTIONS_JSON=$(jq -c '.enabled = true' <<< "$PROFILE_OPTIONS_JSON")
             elif [ "$WORD" = "--profile-with-stack" ]; then
@@ -410,6 +456,34 @@ jobs:
             echo "ERROR: --publish is supported only by /presmoke"
             exit 1
           fi
+          case "$OS_FILTER" in
+            all|ubuntu|openeuler) ;;
+            *)
+              echo "ERROR: --os must be one of: ubuntu, openeuler, all"
+              exit 1
+              ;;
+          esac
+          if [ "$OS_FILTER_SET" = "1" ] && [ "$COMMAND" != "presmoke" ]; then
+            echo "ERROR: --os is supported only by the /presmoke command"
+            exit 1
+          fi
+          if [ -n "$MODULE" ] && [ "$COMMAND" != "presmoke" ] && [ "$IS_PRESMOKE_IMAGE" != "true" ]; then
+            echo "ERROR: --module is supported only by /presmoke and /nightly --presmoke"
+            exit 1
+          fi
+          if [ -n "$MODULE" ] && ! [[ "$MODULE" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "ERROR: --module must be a lowercase tag fragment (letters, digits, hyphens)"
+            exit 1
+          fi
+          # The openEuler OS mark occupies the same tag position as --module, so
+          # 'openeuler' and any 'openeuler-*' name would publish an image whose
+          # tag collides with an openEuler variant (e.g. ubuntu + module
+          # 'openeuler-cann' and openeuler + module 'cann' both produce
+          # nightly-ci-<branch>-<target>-openeuler-cann) and silently overwrite it.
+          if [ "$MODULE" = "openeuler" ] || [[ "$MODULE" == openeuler-* ]]; then
+            echo "ERROR: --module names 'openeuler' and 'openeuler-*' are reserved for the openEuler image variant"
+            exit 1
+          fi
 
           if [ -n "$BISECT_GOOD_COMMIT" ] &&
              ! [[ "$BISECT_GOOD_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
@@ -442,7 +516,7 @@ jobs:
           fi
 
           if [ -z "$TEST_CASES" ]; then
-            gh api "repos/${{ github.event.client_payload.github.payload.repository.full_name }}/issues/${{ github.event.client_payload.github.payload.issue.number }}/comments" \
+            gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
               -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
               --silent
             exit 1
@@ -467,6 +541,8 @@ jobs:
             echo "profile_options_json=$PROFILE_OPTIONS_JSON"
             echo "presmoke_image=$IS_PRESMOKE_IMAGE"
             echo "publish=$PUBLISH"
+            echo "os_filter=$OS_FILTER"
+            echo "module=$MODULE"
             echo "vllm_ref=$VLLM_REF"
             echo "bisect_good_commit=$BISECT_GOOD_COMMIT"
             echo "bisect_bad_commit=$BISECT_BAD_COMMIT"
@@ -508,7 +584,7 @@ jobs:
                     CHIP_LIST="$CHIP_LIST $CHIP"
                     ;;
                   *)
-                    gh api "repos/${{ github.event.client_payload.github.payload.repository.full_name }}/issues/${{ github.event.client_payload.github.payload.issue.number }}/comments" \
+                    gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
                       -f body="[Bot]: \`/presmoke\` accepts chip names only: a2, a3, 310p, a5 (or \`all\`). Got: \`$CHIP\`." \
                       --silent
                     exit 1
@@ -542,7 +618,6 @@ jobs:
           # which is accessible through the base repo without fork access permission.
           # Nightly and presmoke read nightly_config.yaml; weekly reads
           # weekly_config.yaml. resolve_nightly_tests.py picks the non-empty one.
-          REPO='${{ github.event.client_payload.github.payload.repository.full_name }}'
           case "$COMMAND" in
             nightly|presmoke)
               NIGHTLY_MATRIX=$(gh api "repos/$REPO/contents/.github/workflows/configs/nightly_config.yaml?ref=pull/$PR_NUMBER/head" --jq '.content' 2>/dev/null || echo "")
@@ -643,7 +718,7 @@ jobs:
     if: needs.authorize.outputs.is_authorized == 'true' && needs.authorize.outputs.blocked != 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -653,25 +728,19 @@ jobs:
         include: ${{ fromJSON(needs.authorize.outputs.dispatch_matrix) }}
     env:
       GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+      REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
       BISECT_ARGS_JSON: ${{ needs.authorize.outputs.bisect_args_json }}
       DOWNLOAD_PATH: ${{ needs.authorize.outputs.download_path }}
       PROFILE_OPTIONS_JSON: ${{ needs.authorize.outputs.profile_options_json }}
       VLLM_REF: ${{ needs.authorize.outputs.vllm_ref }}
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Dispatch target workflow
         run: |
-          REPO='${{ github.event.client_payload.github.payload.repository.full_name }}'
           TARGET='${{ matrix.target }}'
           WORKFLOW='${{ matrix.workflow }}'
+          # Module name from --module: /presmoke appends it to the published
+          # tag, /nightly --presmoke uses it to pull that module-suffixed image.
+          MODULE='${{ needs.authorize.outputs.module }}'
           if [ "$TARGET" = "none" ]; then
             echo "No dispatch target selected for this command; nothing to do."
             exit 0
@@ -706,12 +775,16 @@ jobs:
               # Only forward source_ref when set: gh would turn an empty -f value
               # into 'true', which is not a valid ref.
               SOURCE_REF='${{ needs.authorize.outputs.source_ref }}'
-              ARGS=(-f vllm_ascend_branch='${{ needs.authorize.outputs.branch }}' -f chips="$CHIPS" -f isolated_build='true')
+              ARGS=(-f vllm_ascend_branch='${{ needs.authorize.outputs.branch }}' -f chips="$CHIPS" -f isolated_build='true' -f os='${{ needs.authorize.outputs.os_filter }}')
               if [ -n "$SOURCE_REF" ]; then
                 ARGS+=(-f "source_ref=$SOURCE_REF")
               fi
               if [ '${{ needs.authorize.outputs.publish }}' = 'true' ]; then
                 ARGS+=(-f publish=true)
+              fi
+              # Only forward module when set: an empty -f value becomes 'true'.
+              if [ -n "$MODULE" ]; then
+                ARGS+=(-f "module=$MODULE")
               fi
               ;;
             a2|a3|a3-560t|a5)
@@ -728,6 +801,11 @@ jobs:
                 -f vllm_ref="$VLLM_REF"
                 -f bisect_args_json="$BISECT_ARGS_JSON"
               )
+              # Only forward the module tag suffix when set: an empty -f value
+              # becomes 'true', which is not a valid tag fragment.
+              if [ -n "$MODULE" ]; then
+                ARGS+=(-f "image_tag_suffix=-$MODULE")
+              fi
               ;;
             310p)
               ARGS=(
@@ -742,6 +820,10 @@ jobs:
                 -f profile_options_json="$PROFILE_OPTIONS_JSON"
                 -f vllm_ref="$VLLM_REF"
               )
+              # Same tag-suffix forwarding as the other test targets.
+              if [ -n "$MODULE" ]; then
+                ARGS+=(-f "image_tag_suffix=-$MODULE")
+              fi
               ;;
             weekly-a2)
               ARGS=(

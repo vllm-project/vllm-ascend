@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -229,6 +230,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                     all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
                     all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
                     continue
+                save_mask = worker._layerwise_save_mask(
+                    chain(candidate_keys, (partial_key,) if partial_key is not None else ()), group_id
+                )
+                if save_mask is not None:
+                    if partial_key is not None and not save_mask[-1]:
+                        partial_key = None
+                    candidate_blocks = [block for index, block in enumerate(candidate_blocks) if save_mask[index]]
+                    candidate_keys = [key for index, key in enumerate(candidate_keys) if save_mask[index]]
                 # Skip blocks already committed in the pool. The exists check
                 # is medium-agnostic on purpose: a committed block (DRAM or
                 # SSD) does not need re-saving, and the load path rewarms
@@ -246,8 +255,13 @@ class GvaDataPlane(LayerwiseDataPlane):
                 block_gvas: list[int] = []
                 if transfer_blocks:
                     transfer_keys = [key for key in candidate_keys if key in missing_keys]
+                    # Session-affinity placement: batch_alloc honors per-key
+                    # session ids, so this request's blocks land on one node.
                     transfer_gvas = worker.m_store.batch_alloc(
-                        transfer_keys, [alloc_size] * len(transfer_keys), LAYERWISE_READ_LEASE_TTL_MS
+                        transfer_keys,
+                        [alloc_size] * len(transfer_keys),
+                        LAYERWISE_READ_LEASE_TTL_MS,
+                        [request.affinity_session_id] * len(transfer_keys),
                     )
                     if transfer_gvas is None or len(transfer_gvas) != len(transfer_keys):
                         return False
@@ -278,6 +292,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                         [partial_key],
                         [alloc_size],
                         LAYERWISE_READ_LEASE_TTL_MS,
+                        [request.affinity_session_id],
                     )
                     if not allocated or len(allocated) != 1:
                         return False

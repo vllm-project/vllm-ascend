@@ -57,13 +57,22 @@ on:
         required: false
         default: '["a2","a3","310p","a5"]'
         type: string
+      os:
+        description: "OS variant to build: 'all' builds both ubuntu and openEuler, 'ubuntu' or 'openeuler' builds only that variant (/presmoke --os)."
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - ubuntu
+          - openeuler
       skip_base:
         description: 'If true, skip the base image build and only build the nightly image (base image must already exist).'
         required: false
         default: false
         type: boolean
       isolated_build:
-        description: "If true, publish an isolated build (/presmoke) instead of the standard nightly artifacts. Everything isolation-related is derived from this single flag: both layers are built full-scale (amd64+arm64 for ubuntu and openEuler), the tags are unchanged and only the '-presmoke' CI repositories differ (ascend/vllm-ascend-presmoke, base_image/ascend-ci/vllm-ascend-presmoke), images are never pushed to atlas_inference and never synced to quay.io or swr.cn-north-4. Default false keeps the standard nightly behaviour untouched."
+        description: "If true, publish an isolated build (/presmoke) instead of the standard nightly artifacts. Everything isolation-related is derived from this single flag: both layers are built full-scale (amd64+arm64 for ubuntu and openEuler), the tags are unchanged and only the '-presmoke' CI repositories differ (ascend/vllm-ascend-presmoke, base_image/ascend-ci/vllm-ascend-presmoke), images are not pushed to atlas_inference and not synced to quay.io or swr.cn-north-4, except that publish=true adds the unique -cann...-r<run> tag to atlas_inference (a later sync-tools mirror run may copy that tag to swr.cn-north-4). Default false keeps the standard nightly behaviour untouched."
         required: false
         default: false
         type: boolean
@@ -73,10 +82,15 @@ on:
         default: ''
         type: string
       publish:
-        description: "Only meaningful with isolated_build=true (presmoke). When true, publish the presmoke build as a standard nightly: use the normal repositories and tags, push to atlas_inference, trigger quay/cn-north-4 sync and collect build-info. Default false keeps the isolated -presmoke behaviour."
+        description: "Only meaningful with isolated_build=true (presmoke). When true, additionally tag the built image in atlas_inference with the unique (-cann...-r<run>) tag so it can be used for green-zone testing. The stable nightly tag is not modified, no sync is dispatched, and build-info is not collected. Note: sync-tools mirrors tags under atlas_inference/vllm-ascend to swr.cn-north-4, so this unique tag may later be copied there."
         required: false
         default: false
         type: boolean
+      module:
+        description: "Optional module name appended to the published image tag (/presmoke --module), e.g. 'cann' publishes nightly-ci-<branch>-<target><os>-cann. Empty keeps the default tag."
+        required: false
+        default: ''
+        type: string
 
 permissions:
   actions: read
@@ -94,6 +108,7 @@ jobs:
         id: matrix
         run: |
           CHIPS='${{ inputs.chips || '["a2","a3","310p","a5"]' }}'
+          OS='${{ inputs.os || 'all' }}'
           ALL=$(jq -nc '[
             {target:"a2",   os:"ubuntu",    soc:"910b", dockerfile:"Dockerfile",               suffix:""},
             {target:"a3",   os:"ubuntu",    soc:"a3",   dockerfile:"Dockerfile.a3",             suffix:"a3"},
@@ -104,8 +119,8 @@ jobs:
             {target:"310p", os:"openeuler", soc:"310p", dockerfile:"Dockerfile.310p.openEuler", suffix:"310p-openeuler"},
             {target:"a5",   os:"openeuler", soc:"950",  dockerfile:"Dockerfile.a5.openEuler",   suffix:"a5-openeuler"}
           ]')
-          FILTERED=$(echo "$ALL" | jq -c --argjson chips "$CHIPS" \
-            '[.[] | select(.target as $t | $chips | index($t))]')
+          FILTERED=$(echo "$ALL" | jq -c --argjson chips "$CHIPS" --arg os "$OS" \
+            '[.[] | select((.target as $t | $chips | index($t)) and ($os == "all" or .os == $os))]')
           echo "matrix={\"include\":$FILTERED}" >> "$GITHUB_OUTPUT"
           if [ "$FILTERED" = "[]" ]; then
             echo "has_matrix=false" >> "$GITHUB_OUTPUT"
@@ -130,11 +145,13 @@ jobs:
       vllm_ascend_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
       base_image_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
       source_ref: ${{ inputs.source_ref }}
+      module: ${{ inputs.module }}
       # The standard nightly pipeline builds both architectures for every OS,
       # keeping the fixed runner mapping (and therefore the build cache).
-      # publish is an explicit opt-out of the presmoke isolation: it reuses the
-      # standard repositories and the existing sync/build-info paths.
-      isolated_build: ${{ !inputs.publish && inputs.isolated_build }}
+      # publish only adds a patch tag to atlas_inference; it never changes the
+      # presmoke isolation, the stable nightly tags, sync or build-info.
+      isolated_build: ${{ inputs.isolated_build }}
+      publish: ${{ inputs.publish }}
       should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       skip_base: ${{ inputs.skip_base || false }}
       swr_registry: 'swr.cn-north-12.myhuaweicloud.com'
@@ -152,7 +169,7 @@ jobs:
     # missing nightly reports still make the collector fail.
     # Isolated builds (published to the '-presmoke' repositories) are not part of
     # the standard nightly artifacts and must not be collected.
-    if: ${{ always() && needs.setup-matrix.result == 'success' && needs.setup-matrix.outputs.has_matrix == 'true' && github.repository == 'vllm-project/vllm-ascend' && (!inputs.isolated_build || inputs.publish) }}
+    if: ${{ always() && needs.setup-matrix.result == 'success' && needs.setup-matrix.outputs.has_matrix == 'true' && github.repository == 'vllm-project/vllm-ascend' && !inputs.isolated_build }}
     uses: ./.github/workflows/_collect_build_info.yaml
     with:
       branch: ${{ inputs.vllm_ascend_branch }}

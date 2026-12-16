@@ -84,10 +84,17 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
     monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
-    monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
+    connector_factory = Mock()
+    monkeypatch.setattr(model_runner_module, "get_kv_connector", connector_factory)
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
 
+    if model_runner_module.vllm_version_is("0.35.0"):
+        connector_factory.assert_called_once_with(runner.vllm_config, caches)
+    else:
+        connector_factory.assert_called_once_with(
+            runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
+        )
     assert runner.kv_caches == [attn_cache, mamba_cache]
     assert runner.kv_caches[0] is attn_cache
     assert runner.kv_caches[1] is mamba_cache
@@ -605,18 +612,17 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
 
 
-@pytest.mark.parametrize("is_release", [False, True], ids=["main", "v0.34.0"])
+@pytest.mark.parametrize("mask_token_ids", [True, False], ids=["masked", "unmasked"])
 @pytest.mark.parametrize("num_draft_tokens", [0, 1], ids=["normal", "mtp"])
-def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, num_draft_tokens: int) -> None:
+def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool, num_draft_tokens: int) -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
-    if not is_release:
-        runner.masked_token_ids = torch.tensor([1])
+    runner.masked_token_ids = torch.tensor([1]) if mask_token_ids else None
 
     num_rows = 1 + num_draft_tokens
     scores = torch.tensor([[0.0, 10.0, 1.0]]).repeat(num_rows, 1)
     expected = scores.clone()
-    if not is_release:
+    if mask_token_ids:
         expected[:, 1] = -torch.inf
     num_sampled = torch.tensor([num_rows], dtype=torch.int32)
     num_rejected = torch.zeros(1, dtype=torch.int32)
@@ -648,16 +654,13 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, nu
         seq_lens_np=np.array([2]),
         prefill_len_np=np.array([2]),
     )
-    with (
-        patch.object(model_runner_module, "vllm_version_is", return_value=is_release),
-        patch.object(model_runner_module, "apply_grammar_bitmask", side_effect=check_logits) as grammar_mask,
-    ):
+    with patch.object(model_runner_module, "apply_grammar_bitmask", side_effect=check_logits) as grammar_mask:
         output, _, _ = runner.sample(scores, batch, grammar_output=object())
 
     grammar_mask.assert_called_once()
     assert runner.sampler.call_count == 1 - num_draft_tokens
     assert runner.rejection_sampler.call_count == num_draft_tokens
-    assert output.sampled_token_ids.tolist() == [1 if is_release else 2] * num_rows
+    assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])
@@ -694,12 +697,12 @@ def test_config_rejects_non_tp_parallelism(setting: str) -> None:
 @pytest.mark.parametrize("scale", [None, 0.0])
 def test_config_accepts_greedy_mtp(scale):
     spec = SimpleNamespace(method="mtp")
-    if not model_runner_module.vllm_version_is("0.34.0"):
+    if not model_runner_module.vllm_version_is("0.35.0"):
         spec.draft_temperature_scale = scale
     NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
 
 
-@pytest.mark.skipif(model_runner_module.vllm_version_is("0.34.0"), reason="release has no draft_temperature_scale")
+@pytest.mark.skipif(model_runner_module.vllm_version_is("0.35.0"), reason="release has no draft_temperature_scale")
 @pytest.mark.parametrize("scale", [0.5, 1.0])
 def test_runner_rejects_positive_mtp_draft_temperature_scale(scale):
     spec = SimpleNamespace(method="mtp", draft_temperature_scale=scale, draft_sample_method="probabilistic")
@@ -767,10 +770,7 @@ def test_310p_kernel_block_table_is_contiguous_when_manager_width_is_odd() -> No
     assert mapped.tolist() == [[6, 7, 8, 9, 10, 11, 18, 19, 20], [15, 16, 17, 24, 25, 26, 30, 31, 32]]
 
 
-@pytest.mark.parametrize(("is_release", "draft_init_fails"), [(False, False), (True, False), (True, True)])
-def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(
-    monkeypatch, is_release: bool, draft_init_fails: bool
-) -> None:
+def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(monkeypatch) -> None:
     target_group = SimpleNamespace(
         kv_cache_spec=SimpleNamespace(block_size=128),
         kv_cache_group_id=0,
@@ -794,34 +794,13 @@ def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(
         needs_kv_cache_zeroing=False,
     )
     mock_block_tables = SimpleNamespace(input_block_tables=[torch.zeros((4, 6), dtype=torch.int32)])
-    original_prepare = Mock(return_value=[128])
-    monkeypatch.setattr(model_runner_module.attn_utils, "prepare_kernel_block_sizes", original_prepare)
-
-    def set_draft_attn(model_state, config, block_tables, input_buffers, attn_groups, **kwargs):
-        assert block_tables is runner.block_tables
-        assert attn_groups is target_groups
-        assert kwargs == ({} if is_release else {"kernel_block_sizes": [64]})
-        prepare = model_runner_module.attn_utils.prepare_kernel_block_sizes
-        if is_release:
-            assert prepare(config, [[draft_group]]) == [64]
-            original_prepare.assert_not_called()
-            other_config = object()
-            assert prepare(other_config, [[draft_group]]) == [128]
-            original_prepare.assert_called_once_with(other_config, [[draft_group]])
-        else:
-            assert prepare is original_prepare
-        if draft_init_fails:
-            raise RuntimeError("draft initialization failed")
-        runner.speculator.attn_groups = [[draft_group]]
+    runner.speculator.attn_groups = [[draft_group]]
 
     def init_draft_graph(cudagraph_mode):
-        assert model_runner_module.attn_utils.prepare_kernel_block_sizes is original_prepare
         assert target_group.kernel_block_table.shape == (1, 4, 12)
         assert draft_group.kernel_block_table.shape == (1, 4, 12)
 
-    runner.speculator.set_attn.side_effect = set_draft_attn
     runner.speculator.init_cudagraph_manager.side_effect = init_draft_graph
-    monkeypatch.setattr(model_runner_module, "vllm_version_is", lambda version: version == "0.34.0" and is_release)
     monkeypatch.setattr(model_runner_module, "init_attn_backend", Mock(return_value=(target_groups, MagicMock(), [64])))
     monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock(return_value=mock_block_tables))
     monkeypatch.setattr(model_runner_module, "initialize_mamba_ssu_backend", Mock())
@@ -831,14 +810,16 @@ def test_initialize_kv_cache_initializes_310p_kernel_block_table_buffers(
     monkeypatch.setattr(model_runner_module, "bind_kv_cache_to_layers", Mock())
     monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
 
-    if draft_init_fails:
-        with pytest.raises(RuntimeError, match="draft initialization failed"):
-            NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
-        runner.speculator.init_cudagraph_manager.assert_not_called()
-    else:
-        NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
-        runner.speculator.init_cudagraph_manager.assert_called_once()
-    assert model_runner_module.attn_utils.prepare_kernel_block_sizes is original_prepare
+    NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
+    runner.speculator.set_attn.assert_called_once_with(
+        runner.model_state,
+        runner.kv_cache_config,
+        runner.block_tables,
+        runner.input_buffers,
+        target_groups,
+        kernel_block_sizes=[64],
+    )
+    runner.speculator.init_cudagraph_manager.assert_called_once()
 
 
 def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
@@ -872,8 +853,10 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
-    runner.kernel_block_sizes = [64]
-    runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, layer_names=["model.layers.0.self_attn"])]]
+    runner.kernel_block_sizes = [128]
+    runner.attn_groups = [
+        [SimpleNamespace(backend=FakeBackend, kernel_block_size=64, layer_names=["model.layers.0.self_attn"])]
+    ]
 
     allocations = []
 
@@ -889,6 +872,7 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
         caches = runner._allocate_kv_cache_tensors(kv_cache_config, {})
 
     k_cache, v_cache = caches["model.layers.0.self_attn"]
+    assert k_cache.shape == v_cache.shape == (4, 16, 64, 16)
     assert k_cache.data_ptr() != v_cache.data_ptr()
     assert len(allocations) == 2
     assert all(allocation[3] == model_runner_module.ACL_FORMAT_FRACTAL_NZ for allocation in allocations)
@@ -946,7 +930,7 @@ def test_main_attention_descriptor_allocates_private_kv_per_layer() -> None:
     runner.device = torch.device("cpu")
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
     runner.kernel_block_sizes = [64]
-    runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, layer_names=layer_names)]]
+    runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, kernel_block_size=None, layer_names=layer_names)]]
     allocations = []
 
     def empty_with_format(*, size, dtype, device, acl_format):
