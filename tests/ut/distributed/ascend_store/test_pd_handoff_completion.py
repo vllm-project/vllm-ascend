@@ -41,7 +41,7 @@ def test_each_consumer_releases_its_logical_share_including_local_hits(consumer_
         common = SimpleNamespace(
             io=SimpleNamespace(backend=backend),
             request_state_layouts=lambda: (),
-            prefix_layouts=lambda: [(0, layout, False)],
+            prefix_layouts=lambda store_tp=None: [(0, layout, False)],
         )
         result = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_size=tp))
         result.handoff_store_tp = 8

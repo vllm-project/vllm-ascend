@@ -91,7 +91,6 @@ sysctl kernel.sched_migration_cost_ns=50000
       --shm-size=64g \
       --ulimit memlock=-1 \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
       -v /etc/hixlep/:/etc/hixlep/ \
       -v /root/.cache:/root/.cache \
       -v /usr/local/sbin:/usr/local/sbin \

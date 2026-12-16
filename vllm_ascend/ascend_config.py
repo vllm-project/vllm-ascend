@@ -67,13 +67,29 @@ class EngramOffloadConfig:
         return self
 
 
-def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
     kernel_config = getattr(vllm_config, "kernel_config", None)
-    return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
+    return getattr(kernel_config, "moe_backend", None)
+
+
+def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    if moe_backend != "deep_gemm_mega_moe_opt":
+        return False
+    from vllm.platforms import current_platform
+
+    get_moe_backends = getattr(current_platform, "get_moe_backends", None)
+    return callable(get_moe_backends) and moe_backend in get_moe_backends()
+
+
+def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    return _get_requested_moe_backend(vllm_config) == "deep_gemm_mega_moe" or is_optimized_deepgemm_mega_moe_requested(
+        vllm_config
+    )
 
 
 def is_mega_moe_supported() -> bool:
@@ -773,7 +789,8 @@ class AscendConfig:
                     "bubble_threshold": 5.0,
                     "long_req_block_threshold": 700,
                     "dynamic_max_step": 256
-                }
+                },
+                "decoder_append_prefill_enable": false
             },
             "sparse_kv_offload_config": {
                 "enabled": false,
@@ -2041,6 +2058,7 @@ class SchedulerConfig:
 
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
+    decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)

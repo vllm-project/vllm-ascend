@@ -369,7 +369,9 @@ class MooncakeBackend(Backend):
                     )
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
-        mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel)
+        # Stamped by the planning patch from every worker's projected groups.
+        owner_stages = getattr(kv_cache_config, "pp_group_owner_stages", None)
+        mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel, owner_stages)
         if stacked_cp:
             namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         else:
@@ -378,7 +380,7 @@ class MooncakeBackend(Backend):
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
             logger.info(
-                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s group_block_sizes=%s",
+                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s group_block_sizes=%s owners=%s",
                 namespace,
                 parallel.rank,
                 pp_size,
@@ -386,6 +388,7 @@ class MooncakeBackend(Backend):
                 [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups]
                 if kv_cache_config is not None
                 else [],
+                owner_stages,
             )
         if use_hybrid:
             layout = mooncake_layerwise.hybrid_layout_id(
@@ -404,12 +407,16 @@ class MooncakeBackend(Backend):
                     pp_rank=stage if pp_size > 1 else None,
                 )
 
-            return LayerwiseKeyBuilder(make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size)
+            return LayerwiseKeyBuilder(
+                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages or {}
+            )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return mooncake_layerwise.make_block_key(model_name, block_hash, head, namespace=namespace, pp_rank=stage)
 
-        return LayerwiseKeyBuilder(make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size)
+        return LayerwiseKeyBuilder(
+            make_single_group_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages or {}
+        )
 
     @classmethod
     def send_fence_backlog(cls) -> int:

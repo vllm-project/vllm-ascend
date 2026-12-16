@@ -360,6 +360,7 @@ def test_mxfp8_context_kv_uses_native_quantized_projection(adapter_model_module,
     model.layers = [SimpleNamespace(self_attn=attn)]
     monkeypatch.setattr(module.F, "linear", Mock(side_effect=AssertionError("Must not dequantize/fuse MXFP8 KV")))
     model._build_fused_kv_buffers()
+    assert model.context_kv_modules() == [model]
     model.precompute_and_store_context_kv(context, torch.arange(2), torch.arange(2))
     attn.qkv_proj.assert_called_once_with(context)
     torch.testing.assert_close(update.call_args.args[1], (projected[:, 4:6] + 11).reshape(2, 1, 2))

@@ -359,9 +359,11 @@ def test_run_model_scopes_draft_routing_before_upstream_forward():
     assert get_mrv2_draft_routing_config() is None
 
 
-def test_decode_updates_attn_metadata():
+@pytest.mark.parametrize("supports_update", [False, True])
+def test_decode_updates_attn_metadata(supports_update):
     """Test updating attention metadata during draft decoding."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.supports_decode_metadata_update = supports_update
     attn_metadata = {"layer.0": MagicMock()}
     speculator._update_decode_attn_metadata = MagicMock()
     with patch.object(TargetDependentARSpeculator, "_decode") as parent_generate:
@@ -372,7 +374,10 @@ def test_decode_updates_attn_metadata():
     # vLLM #60335 added `num_speculative_steps` on main.
     expected_args = (*expected_args, 3)
     parent_generate.assert_called_once_with(*expected_args)
-    speculator._update_decode_attn_metadata.assert_called_once_with(attn_metadata, 1, 2)
+    if supports_update:
+        speculator._update_decode_attn_metadata.assert_not_called()
+    else:
+        speculator._update_decode_attn_metadata.assert_called_once_with(attn_metadata, 1, 2)
 
 
 def test_decode_skips_update_without_attn_metadata():
@@ -544,6 +549,7 @@ def test_prefill_forwards_skip_sample_on_main(skip_sample):
 def _make_decode_speculator() -> AscendTargetDependentARSpeculator:
     """Bare speculator pre-wired for decode-only metadata build tests."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.supports_decode_metadata_update = False
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
     speculator.model_state = object()
     speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
@@ -594,6 +600,7 @@ def test_build_uniform_attn_metadata_sets_decode_only():
 def test_build_attn_metadata_sets_decode_only():
     """Test attention metadata is marked decode-only."""
     speculator = _make_decode_speculator()
+    speculator.supports_decode_metadata_update = True
     metadata = SimpleNamespace(attn_state=None)
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start_loc_np = np.array([0, 1, 2], dtype=np.int32)
@@ -622,11 +629,7 @@ def test_build_attn_metadata_sets_decode_only():
     assert metadata.attn_state == AscendAttentionState.DecodeOnly
     parent_build.assert_called_once()
     speculator._sparse_kv_offload_metadata.build_kwargs.assert_called_once()
-    speculator._update_decode_attn_metadata.assert_called_once_with(
-        {"draft": metadata},
-        1,
-        2,
-    )
+    speculator._update_decode_attn_metadata.assert_not_called()
 
 
 def test_build_attn_metadata_delegates_offload_kwargs_once():
@@ -642,6 +645,7 @@ def test_build_attn_metadata_delegates_offload_kwargs_once():
     def factory(*args, **kwargs):
         calls.append("factory")
         assert kwargs["offload_kwargs"] is offload_kwargs
+        assert kwargs["draft_index"] == 1
         return nullcontext()
 
     def parent(*args, **kwargs):
@@ -841,6 +845,8 @@ def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
 def test_set_attn_detects_architecture():
     """Test detection of the attention architecture."""
 
+    from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+
     class FA3Backend:
         @staticmethod
         def full_cls_name():
@@ -852,6 +858,7 @@ def test_set_attn_detects_architecture():
         (AscendSFABackend, "SFA"),
         (AscendAttentionBackend, "GQA"),
         (FA3Backend, "FA3"),
+        (AscendFlashAttentionBackend, "CANN_FLASH_ATTN"),
     ]
     for backend, expected in cases:
         speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
@@ -906,10 +913,12 @@ def test_capture_single_step_only_captures_prefill():
     speculator.decode_cudagraph_manager.capture.assert_not_called()
 
 
-@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.34.0") else [3, 0])
-def test_capture_multi_step_respects_target_verification(verification_width):
+@pytest.mark.parametrize("verification_width", [3] if vllm_version_is("0.35.0") else [3, 0])
+@pytest.mark.parametrize("supports_update", [False, True])
+def test_capture_multi_step_respects_target_verification(verification_width, supports_update):
     """A prefill producer can keep a multi-step drafter but verify no drafts."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.supports_decode_metadata_update = supports_update
     speculator.last_token_indices = MagicMock()
     speculator.idx_mapping = torch.ones(2, dtype=torch.int32)
     speculator.max_num_reqs = 2
@@ -933,11 +942,16 @@ def test_capture_multi_step_respects_target_verification(verification_width):
     ):
         speculator.capture()
     assert speculator._eplb_source_is_padding.all()
+    assert speculator.idx_mapping.tolist() == [-1, -1]
     speculator.prefill_cudagraph_manager.capture.assert_called_once()
     if verification_width == 0:
         speculator.decode_cudagraph_manager.capture.assert_not_called()
     else:
         speculator.decode_cudagraph_manager.capture.assert_called_once()
+        decode = speculator.decode_cudagraph_manager.capture.call_args
+        assert decode.args[0] == (
+            speculator._fused_multi_step_decode if supports_update else speculator._multi_step_decode
+        )
 
 
 @pytest.mark.parametrize(

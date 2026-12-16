@@ -26,7 +26,9 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -67,13 +69,8 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
-    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton.indexer_quant_cache_int8 import (
@@ -275,11 +272,9 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         # mypy --follow-imports skip cannot see the upstream dataclass fields.
         return replace(self.cache_spec, block_size=vllm_config.cache_config.block_size)  # type: ignore[call-arg]
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
-            spec = self.get_kv_cache_spec(vllm_config)
-            return None if spec is None else FullAttentionManager.layer_config(spec)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        spec = self.get_kv_cache_spec(vllm_config)
+        return None if spec is None else FullAttentionManager.layer_config(spec)
 
     def get_attn_backend(self):
         return self.backend_cls
@@ -319,28 +314,26 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     # A3/A5 indexer ops and all symmetric/asymmetric PD connectors share one layout.
     uses_contiguous_cache_components: ClassVar[bool] = True
 
+    # Keep AttentionBackend.supported_kv_cache_layouts() as None because
+    # AscendHiSparseIndexerBackend inherits from this class for HiSparse (BLHNC)
+    # and SFA indexers coexist with heterogeneous DCP and KpoolTail (BLHNC).
     @staticmethod
-    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-        return tuple(components)
-
-    @staticmethod
-    def get_runtime_shapes(
+    def get_runtime_shapes_and_dtypes(
         spec: AscendSFAIndexerCacheSpec,
         num_blocks: int,
-        layout: Any,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Describe the SFA indexer cache as [kernel_blocks, heads, tokens, *inner, bytes]."""
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe typed SFA indexer components in physical [B, N, H, ...] order."""
+        del layout
         tokens = kernel_block_size or spec.block_size
         blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (spec.block_size // tokens)
-        prefix = (blocks, spec.num_kv_heads, tokens)
-        key_shape: RuntimeComponentShape = (*prefix, spec.head_size * get_dtype_size(spec.dtype))
+        prefix = (blocks, tokens, spec.num_kv_heads)
+        key_shape: RuntimeComponentShape = (*prefix, spec.head_size)
         if not spec.scale_dim:
-            return (key_shape,)
-        scale_elem_bytes = get_dtype_size(spec.scale_dtype)
-        if spec.cache_sparse_li_c4:
-            return (key_shape, (*prefix, spec.scale_dim // 2, 2 * scale_elem_bytes))
-        return (key_shape, (*prefix, spec.scale_dim * scale_elem_bytes))
+            return (key_shape,), (spec.dtype,)
+        scale_shape = (*prefix, spec.scale_dim // 2, 2) if spec.cache_sparse_li_c4 else (*prefix, spec.scale_dim)
+        return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
@@ -468,12 +461,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
         vllm_config = get_current_vllm_config()
-        if vllm_version_is("0.34.0"):
-            source = self.k_cache.get_kv_cache_spec(vllm_config)
-        else:
-            config = self.k_cache.get_kv_cache_config(vllm_config)
-            assert config is not None
-            source = config.spec
+        config = self.k_cache.get_kv_cache_config(vllm_config)
+        assert config is not None
+        source = config.spec
         spec = self._build_cache_spec(source, vllm_config)
         # TODO: Make upstream DeepseekV32IndexerCache a PluggableLayer so the
         # Ascend cache layer can be selected directly and create its backend,

@@ -81,7 +81,7 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
-# Block, head, token and page-internal content dimensions, with the last in bytes.
+# Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
 RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
@@ -313,28 +313,6 @@ class PagedAttentionGraphParam:
         return iter(self.params)
 
 
-def cache_graph_workspace(
-    graph_params,
-    num_tokens: int,
-    candidate_workspace: torch.Tensor,
-    *,
-    use_max_workspace: bool,
-) -> torch.Tensor:
-    # Most models keep the original first-workspace cache behavior. Models with
-    # mixed attention layer shapes may need the largest workspace for a graph
-    # size because layers can require different FIA workspace sizes.
-    current_workspace = graph_params.workspaces.get(num_tokens)
-    if use_max_workspace:
-        if current_workspace is None or (
-            candidate_workspace.numel() * candidate_workspace.element_size()
-            > current_workspace.numel() * current_workspace.element_size()
-        ):
-            graph_params.workspaces[num_tokens] = candidate_workspace
-    elif current_workspace is None:
-        graph_params.workspaces[num_tokens] = candidate_workspace
-    return graph_params.workspaces[num_tokens]
-
-
 @lru_cache(maxsize=1)
 def needs_layer_aware_fia_graph_replay() -> bool:
     vllm_config = get_current_vllm_config()
@@ -492,6 +470,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
 
+    # Target verification and the initial draft pass both use index zero.
+    draft_index: int = 0
+
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
         # This only use to eagle now. It will be use to enforce_eager in future.
@@ -508,6 +489,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_reqs=num_actual_reqs,
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
+            draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise
             # there will be error about shape mismatch during reshape and cache.

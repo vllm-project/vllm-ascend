@@ -74,7 +74,6 @@ Select an image based on your machine type and start the Docker image on your no
         --net=host \
         --shm-size=512g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /root/.cache:/root/.cache \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
@@ -457,6 +456,7 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
       --data-parallel-address $node0_ip  \
       --data-parallel-size 4 \
       --data-parallel-size-local 1 \
+      --data-parallel-rpc-port 6987 \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --served-model-name dsv4 \
@@ -498,10 +498,22 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
 
     **Node1-Node3**
 
+    The three headless nodes run the same script. Set `start_rank` to the
+    node's global DP rank:
+
+    | Node | `start_rank` |
+    |------|--------------|
+    | Node1 | 1 |
+    | Node2 | 2 |
+    | Node3 | 3 |
+
     ```bash
     # nic_name is the network interface that owns local_ip on the current node.
     nic_name="xxx"
     local_ip="xxx"
+
+    # Node1: 1, Node2: 2, Node3: 3.
+    start_rank=1
 
     # node0_ip must be the local_ip of Node0 on every node.
     node0_ip="xxxx"
@@ -534,7 +546,8 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
       --data-parallel-address $node0_ip  \
       --data-parallel-size 4 \
       --data-parallel-size-local 1 \
-      --data-parallel-start-rank 1 \
+      --data-parallel-start-rank $start_rank \
+      --data-parallel-rpc-port 6987 \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --served-model-name dsv4 \
@@ -577,9 +590,9 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
 Key Parameter Descriptions:
 
 - `--data-parallel-size` sets the global number of data parallel ranks, and `--data-parallel-size-local` sets the number of DP ranks on the current node.
-- `--data-parallel-start-rank` specifies the starting data parallel rank of the current node. Set a unique value on each headless node (e.g., Node1 = 1). On Node0, omit `--data-parallel-start-rank` even when the start rank is 0, to avoid enabling hybrid load balancing with headless remote engines.
+- `--data-parallel-start-rank` specifies the starting data parallel rank of the current node. On the three headless nodes, set it to 1, 2, and 3 respectively (the example uses the `start_rank` variable). On Node0, omit `--data-parallel-start-rank` even when the start rank is 0, to avoid enabling hybrid load balancing with headless remote engines.
 - `--data-parallel-address` specifies the IP address of the data parallel master node (Node0). It must be consistent across all nodes.
-- `--data-parallel-rpc-port` is the DP RPC port. Use the same value on all nodes and ensure the port is available.
+- `--data-parallel-rpc-port` is the DP RPC port. Use the same value on all nodes and ensure the port is available; the examples use `6987`.
 - `--tensor-parallel-size` sets the tensor parallel size within each DP rank. Configure it together with the DP sizes according to the deployment topology and available NPUs.
 - `--prefill-context-parallel-size` configures prefill context parallelism (PCP), which spreads a long prompt across multiple NPUs during prefill. Besides speeding up prefill, enabling PCP also shards the o_proj weights across the PCP group, providing partial tensor parallelism even when `--tensor-parallel-size` is `1`. The 950DT DP mixed-deployment uses `DP2/TP1` with PCP `8`, and the o_proj weight sharding also relieves its memory pressure.
 - `--enable-expert-parallel` enables expert parallelism for MoE layers. Do not mix MoE tensor parallelism and expert parallelism in the same MoE layer.
@@ -951,7 +964,7 @@ Select the tab that matches the deployment hardware.
                 }'
             ```
 
-        2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server, and assign a unique `kv_port`, for example `"kv_port":"30200"`.
+        2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
 
     3. Prepare `run_dp_template.sh` on both Decode nodes, in the same directory as `launch_online_dp.py`.
 
@@ -2027,7 +2040,7 @@ Select the tab that matches the deployment hardware.
             }'
         ```
 
-    2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server, and assign a unique `kv_port`, for example `"kv_port":"30200"`.
+    2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
 
     After the Decode engines are ready, start the Prefill master node before its
     worker node in separate terminals on the corresponding machines. The first
