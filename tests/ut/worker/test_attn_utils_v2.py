@@ -849,7 +849,8 @@ def test_v2_zeroer_constructs_component_zeroers(monkeypatch):
         }
 
 
-def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
+@pytest.mark.parametrize("speculator", [None, SimpleNamespace(), SimpleNamespace(attn_groups=None)])
+def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch, speculator):
     class RecordingZeroer:
         def __init__(self, *args, **kwargs):
             self.args = args
@@ -871,6 +872,7 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.device = torch.device("cpu")
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
+    runner.speculator = speculator
     runner.attn_groups = [[group]]
     runner.kernel_block_sizes = [4]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -932,6 +934,72 @@ def test_v2_zeroer_covers_each_mla_component_view():
     assert all(zeroer._meta[-1] == 3 for zeroer in zeroer._zeroers)
 
 
+def _mock_zero_kernel(monkeypatch, raw):
+    # Replay the real segment table on CPU, replacing only the Triton launch.
+    def launch(seg_addrs, seg_block_strides, seg_page_sizes, block_ids, BLOCK_SIZE):
+        buf = raw.view(torch.int32).reshape(-1)
+        for addr, stride, page in zip(
+            seg_addrs.tolist(), seg_block_strides.tolist(), seg_page_sizes.tolist(), strict=True
+        ):
+            offset = (addr - raw.data_ptr()) // buf.element_size()
+            for block_id in block_ids.tolist():
+                start = offset + block_id * stride
+                assert 0 <= start < start + page <= buf.numel()
+                buf[start : start + page].zero_()
+
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = launch
+    monkeypatch.setattr("vllm.v1.worker.utils._zero_kv_blocks_kernel", kernel)
+    # vLLM #60766 resolves pin memory lazily. Avoid NPU-pinned allocations on CPU.
+    monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
+
+
+@pytest.mark.parametrize("pages", [1, 9])
+@pytest.mark.parametrize("shared", [False, True])
+def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
+    # Interleave draft K/V, dynamic K scale, static V scale and target K/V.
+    backing = torch.ones(3 * pages, 6, 4, 1, 4, dtype=torch.bfloat16)
+    key, value, k_scale, v_scale, target_k, target_v = backing.unbind(dim=1)
+    target = (key, value) if shared else (target_k, target_v)
+    context = {
+        "target": SimpleNamespace(kv_cache=target),
+        "draft": SimpleNamespace(kv_cache=(key, value, k_scale, v_scale), kv_cache_dtype="mxfp8"),
+    }
+    kwargs = dict(block_size=4 * pages, num_kv_heads=1, head_size=4, dtype=backing.dtype)
+    full = FullAttentionSpec(**kwargs)
+    swa = SlidingWindowSpec(sliding_window=16, **kwargs)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.kernel_block_sizes = [4]
+    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
+    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.compilation_config = SimpleNamespace(static_forward_context=context)
+    runner.attn_groups = [[AttentionGroup(AscendAttentionBackend, ["target"], full, 0)]]
+    runner.speculator = SimpleNamespace(attn_groups=[[AttentionGroup(AscendAttentionBackend, ["draft"], swa, 0)]])
+    _mock_zero_kernel(monkeypatch, backing)
+    runner._init_kv_zero_meta()
+    zeroer = runner.kv_block_zeroer
+
+    # Compare every byte, including static scales and NaN/Inf in the live block.
+    backing[:pages, :2].fill_(float("nan"))
+    key[2 * pages].fill_(float("nan"))
+    value[2 * pages].fill_(float("inf"))
+    expected = backing.clone()
+    expected[:pages, :3].zero_()
+    if not shared:
+        expected[:pages, 4:].zero_()
+    runner._zero_null_block()
+    assert runner.kv_block_zeroer is zeroer
+    assert torch.equal(backing.view(torch.uint8), expected.view(torch.uint8))
+
+    # Recycle block 1 without clearing block 0 again.
+    expected[pages : 2 * pages].copy_(expected[:pages])
+    backing[:pages].fill_(2)
+    expected[:pages].fill_(2)
+    zeroer.zero_block_ids([1])
+    assert torch.equal(backing.view(torch.uint8), expected.view(torch.uint8))
+
+
 def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 
@@ -966,29 +1034,7 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     # Only K, V and the dynamic K scale participate in block reuse.
     assert len(zeroer._zeroers) == 3
 
-    # CPU runners cannot launch the Triton kernel; replay its segment-table
-    # zeroing in plain torch.
-    class _CpuZeroKernel:
-        def __getitem__(self, grid):
-            def launch(seg_addrs, seg_block_strides, seg_page_sizes, block_ids, BLOCK_SIZE):
-                buf = raw.view(torch.int32)
-                base = raw.data_ptr()
-                for seg in range(seg_addrs.numel()):
-                    start = (int(seg_addrs[seg]) - base) // 4
-                    stride = int(seg_block_strides[seg])
-                    page = int(seg_page_sizes[seg])
-                    for block_id in block_ids.tolist():
-                        buf[start + block_id * stride : start + block_id * stride + page] = 0
-
-            return launch
-
-    monkeypatch.setattr("vllm.v1.worker.utils._zero_kv_blocks_kernel", _CpuZeroKernel())
-    # vLLM #60766 made async_tensor_h2d resolve pin memory lazily through
-    # is_pin_memory_available(). The NPU platform advertises pinned-memory
-    # support, so this CPU runner would allocate a PrivateUse1-pinned tensor
-    # and fail. The release lane captures PIN_MEMORY at import (False here),
-    # so only the main lane needs the resolver disabled.
-    monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
+    _mock_zero_kernel(monkeypatch, raw)
     zeroer.zero_block_ids([0])
 
     # Block 0 payload: k, k_scale and v are cleared, v_scale is preserved.
