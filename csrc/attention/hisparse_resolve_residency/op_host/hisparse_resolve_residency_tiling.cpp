@@ -8,6 +8,7 @@
 
 namespace optiling {
 namespace {
+constexpr size_t kStatsOutput = 11;
 // Input positions follow the registered def order.
 constexpr size_t kLogicalInput = 0;
 constexpr size_t kHotTableInput = 1;
@@ -233,7 +234,16 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetBlockDim(static_cast<uint32_t>(rows));
+    // SyncAll for arch22 statistics requires one resident wave of blocks.
+    uint32_t blocks = static_cast<uint32_t>(rows);
+    const bool reduceStats = arch22 && context->GetOutputShape(kStatsOutput) != nullptr;
+    if (reduceStats) {
+        blocks = std::min(blocks, static_cast<uint32_t>(ascendcPlatform.GetCoreNumAiv()));
+        OP_CHECK_IF(blocks == 0 || context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,
+                    OP_LOGE(context->GetNodeName(), "Cannot schedule resolver statistics."),
+                    return ge::GRAPH_FAILED);
+    }
+    context->SetBlockDim(blocks);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }

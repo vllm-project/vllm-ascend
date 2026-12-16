@@ -841,9 +841,8 @@ public:
     // block index as the row. Programs past the last group either publish a
     // padded row (valid_rows < rows) or exit, which keeps every owner inside
     // the first wave even when rows exceeds the vector core count.
-    __aicore__ inline bool SelectGroup(int32_t validRows)
+    __aicore__ inline bool SelectGroup(int32_t validRows, int32_t block)
     {
-        const int32_t block = GetBlockIdx();
         if (block >= validRows) {
             first = block;
             end = block + 1;
@@ -1105,7 +1104,64 @@ public:
         hotBlkCached = false;
     }
 
+    __aicore__ inline void AccumulateStats()
+    {
+        if (!d.pointers[16]) return;
+        // A3 DMA atomics cannot carry across the two words of an INT64 counter.
+        // All blocks (including padding) finish publishing rows before block 0 reads them.
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        if (GetBlockIdx() != 0) return;
+
+        GlobalTensor<int32_t> errors;
+        errors.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[17]));
+        int64_t hits = 0, cold = 0;
+        constexpr int32_t batch = 2 * kTile / 8;
+        for (int32_t base = 0; base < rows; base += batch) {
+            const int32_t n = rows - base < batch ? rows - base : batch;
+            DataCopy(io, errors[int64_t(base) * 8], n * 8);
+            Sync<HardEvent::MTE2_S>();
+            for (int32_t i = 0; i < n; ++i) {
+                hits += io.GetValue(i * 8 + 1);
+                cold += io.GetValue(i * 8 + 2);
+            }
+            Sync<HardEvent::S_MTE2>();
+        }
+        GlobalTensor<int64_t> stats;
+        stats.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(d.pointers[16]));
+        auto total = io.ReinterpretCast<int64_t>();
+        DataCopyPad(total, stats, DataCopyExtParams{1, 16, 0, 0, 0}, DataCopyPadExtParams<int64_t>{});
+        Sync<HardEvent::MTE2_S>();
+        total.SetValue(0, total.GetValue(0) + hits);
+        total.SetValue(1, total.GetValue(1) + cold);
+        Store(d.pointers[16], 0, total, 2);
+    }
+
+    __aicore__ inline void ResetGroupState()
+    {
+        references = 0;
+        uniqueCold = 0;
+        misses = 0;
+        error = 0;
+        hotBlkCached = false;
+        reqCol = -1;
+        reqPage = 0;
+        stCol = -1;
+        stPage = 0;
+        blkCol = -1;
+        blkPage = 0;
+    }
+
     __aicore__ inline void Process()
+    {
+        for (int32_t block = GetBlockIdx(); block < rows; block += GetBlockNum()) {
+            ResetGroupState();
+            ProcessBlock(block);
+        }
+        AccumulateStats();
+    }
+
+    __aicore__ inline void ProcessBlock(int32_t block)
     {
         int32_t validRows = rows;
         if (d.pointers[18]) {
@@ -1117,7 +1173,7 @@ public:
         // row-per-program mapping stays as the fallback for tables that do not
         // fit.
         const bool grouped = d.pointers[1] && rows <= 2 * kTile;
-        first = GetBlockIdx();
+        first = block;
         end = first + 1;
         bool valid = BindRow(first, validRows);
         if (!grouped) {
@@ -1133,7 +1189,7 @@ public:
             // the resident proof: a block whose own row belongs to an earlier
             // request would otherwise publish that row and return while the
             // group it owns still needs the swap-in path.
-            if (!SelectGroup(validRows)) return;
+            if (!SelectGroup(validRows, block)) return;
             valid = BindRow(first, validRows);
             if (valid && PublishResident()) return;
         }

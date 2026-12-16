@@ -687,6 +687,8 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     [
         (False, 4, (1 << 53) + 1),
         (True, 4, (1 << 53) + 1),
+        (False, 257, (1 << 32) - 1),
+        (True, 257, (1 << 32) - 1),
     ],
 )
 def test_hisparse_resolve_residency_int64_stats_carry(capture, request_count, initial):

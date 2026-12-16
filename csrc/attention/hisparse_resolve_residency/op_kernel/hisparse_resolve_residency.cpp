@@ -3,11 +3,7 @@
 
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
 
-// arch22 (A2/A3) entry: the Resolver consumes the legacy pointer/geometry ABI
-// directly, keeping the classic AscendC UB path used on these SoCs. One block
-// per logical row, exactly like the former csrc/hisparse launcher. Stats
-// accumulate in the adapter, so this entry only serves the resolve launch
-// (invalidation runs as the shared Triton kernel on every SoC).
+// arch22 reduces statistics after all request groups publish their row counts.
 #include "arch22/hisparse_resolver_kernel.h"
 
 extern "C" __global__ __aicore__ void hisparse_resolve_residency(
