@@ -14,63 +14,533 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+# 基于空白麒麟 V10 SP3（glibc 2.28）自建 vLLM v0.23.0 + vllm-ascend 0.23.0 环境。
+#
+# 交付形态：完全离线镜像。构建期允许联网（麒麟 dnf 源 / PyPI / CANN 下载），
+# 运行期所需依赖全部固化进镜像，不依赖外网。
+#
+# 构建上下文要求：无（CANN/etcd 在镜像内下载，motor wheel 走 build secret）
+#
+#   MindIE-Motor（PD 分离）官方 wheel 通过 build secret 提供：
+#     docker buildx build --secret id=motor_wheel,src=<motor>.whl --build-arg MOTOR_REQUIRED=1 ...
+#   未传 secret 且 MOTOR_REQUIRED=0（默认）时仅告警并跳过，便于 CI 构建基础镜像。
+#
+# mooncake 与客户环境一致：不做 pip 安装，从源码编译 0.3.11.post1
+# memfabric / memcache 由 requirements.txt 引入（0.23 行未固定版本，取 Ascend 源上的最新版）。
+# etcd 由官方 release 下载后内置，供 MindIE-Motor 做服务发现。
+#
+# 可选参数：
+#   --build-arg KYLIN_REPO_URL=<麒麟 dnf 源 .repo 地址>   基础镜像已内置源，缺省即用镜像内配置
+#   --build-arg CANN_BASE_URL=<内网 CANN 包地址>          外网不可达时改为内网镜像
+#   --build-arg CANN_PKG_ARCH=aarch64|x86_64             缺省按构建架构自动选择
+#   --build-arg ETCD_VERSION=v3.5.21                     内置 etcd 版本
+#   --build-arg GCC_VERSION=12.3.0                       软件源无 C++20 工具链时源码编译的 GCC 版本
+#   --build-arg GCC_TARBALL_URL=<内网 gcc 源码 tar 地址>   可选，优先于公网地址
+#   --build-arg MAX_JOBS=32
+#
+# 本仓库源码必须是 releases/v0.23.0 分支（main 为 vLLM 0.33 世代，无法在此环境运行）。
 
-FROM quay.io/ascend/cann:9.1.0-a3-openeuler24.03-py3.12
+ARG OS_IMAGE=cr.kylinos.cn/kylin/kylin-server-init:v10sp3-2403
 
-ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+# 下面这个 stage 不会被构建，只用于让 CI 的版本提取逻辑读到 CANN 版本号：
+# .github/workflows/_nightly_image_build.yaml 的 read_cann_version 从
+# `FROM .../cann:<版本>-...` 这行文本里解析版本并拼进镜像 tag。本镜像的 CANN 是
+# 直接装在麒麟系统内的（没有 cann 基镜像），因此用这一行承载 9.1.0_20260731131545。
+# 注意：它必须在真正的 FROM 之前、且不被任何 stage 引用，BuildKit 才不会去拉取它。
+FROM quay.io/ascend/cann:9.1.0_20260731131545-a3-openeuler24.03-py3.12 AS cann_version_meta
 
-WORKDIR /workspace
+FROM ${OS_IMAGE}
 
-SHELL ["/bin/bash", "-c"]
-
-# Install clang (for triton-ascend) and Mooncake
-ARG MOONCAKE_TAG=0.3.11.post1
-RUN yum update -y && \
-    yum install -y git vim wget net-tools gcc gcc-c++ make cmake numactl numactl-devel libibverbs-devel jemalloc hiredis-devel clang patch && \
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    python3 -m pip install mooncake-transfer-engine-npu==${MOONCAKE_TAG} --extra-index-url https://mirrors.aliyun.com/pypi/web/simple && \
-    rm -rf /var/cache/yum/*
-
-# Install modelscope (for fast download) and ray (for multinode)
-RUN pip config set global.index-url ${PIP_INDEX_URL} && \
-    python3 -m pip install modelscope 'ray>=2.47.1,<=2.48.0' 'protobuf>3.20.0' && \
-    python3 -m pip cache purge
-
-# Install vLLM
+ARG PYTHON_VERSION=3.12.4
+ARG KYLIN_REPO_URL=""
 ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
 ARG VLLM_TAG=v0.23.0
 ARG VLLM_COMMIT=""
+ARG PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cpu/
+# Ascend 源同时使用 pypi 与 nightly 两个索引（nightly 必须带 /pypi 前缀，否则 404）
+ARG ASCEND_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+ARG SOC_VERSION=ascend910_9382
+# 0.23 行的 torch 三件套由 releases/v0.23.0 的 requirements.txt 固定，这里显式 pin 住，
+# 避免 VLLM_TARGET_DEVICE=empty 时 pip 解析到最新的 torch（曾装成 2.15.0，与 torch-npu 2.10.0.post4 不匹配）
+ARG TORCH_VERSION=2.10.0
+ARG TORCHVISION_VERSION=0.25.0
+ARG TORCHAUDIO_VERSION=2.10.0
+ARG MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
+ARG MOONCAKE_VERSION="0.3.11.post1"
+ARG MOONCAKE_TAG=v${MOONCAKE_VERSION}
+ARG MAX_JOBS
+ARG CARGO_BUILD_JOBS
+
+# CANN 9.1.0 官方包（内网可整体替换 CANN_BASE_URL）
+# 包名中的架构段默认按构建架构自动选择（aarch64 / x86_64），
+# CI 的 a3 矩阵同时跑 amd64 与 arm64 runner，写死会在另一架构上装不上。
+ARG CANN_BASE_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.1.0
+ARG CANN_VERSION=9.1.0
+ARG CANN_PKG_ARCH=""
+
+WORKDIR /workspace
+SHELL ["/bin/bash", "-c"]
+
+# 1) 系统依赖：基础镜像已内置 kylin_aarch64.repo（V10SP3-2403 base/updates），
+#    这里只校验 dnf 可用；KYLIN_REPO_URL 非空时用外部 .repo 覆盖。
+RUN set -e; \
+    PM="$(command -v dnf || command -v yum || true)"; \
+    if [ -z "$PM" ]; then \
+        echo "ERROR: 基础镜像无 dnf/yum，需换带包管理器的麒麟基础镜像"; \
+        exit 1; \
+    fi; \
+    if [ -n "${KYLIN_REPO_URL}" ]; then \
+        curl -fsSL "${KYLIN_REPO_URL}" -o /etc/yum.repos.d/kylin.repo; \
+    fi; \
+    $PM makecache || { echo "ERROR: dnf 无可用软件源，请配置 .repo 或传 KYLIN_REPO_URL"; exit 1; }; \
+    $PM install -y git vim wget curl make patch tar gzip gawk sed grep findutils gcc gcc-c++ m4 \
+        openssl-devel bzip2-devel libffi-devel zlib-devel xz xz-devel \
+        sqlite-devel readline-devel ncurses-devel \
+        numactl numactl-devel libibverbs-devel hiredis-devel libcurl-devel \
+        yaml-cpp-devel gflags-devel boost-devel \
+        zstd libzstd-devel \
+        jemalloc clang && \
+    for p in libaio-devel libunwind-devel jsoncpp-devel liburing-devel xxhash xxhash-devel msgpack-devel \
+             protobuf protobuf-compiler protobuf-devel; do \
+        $PM install -y "$p" || echo "WARN: 可选依赖 $p 不可用，稍后由源码编译环节兜底"; \
+    done; \
+    if ! command -v mpicc >/dev/null 2>&1; then \
+        $PM install -y mpich mpich-devel >/dev/null 2>&1 || \
+        $PM install -y openmpi openmpi-devel >/dev/null 2>&1 || \
+        echo "WARN: 软件源无 MPI 开发包，mooncake 的 USE_ASCEND 传输层将无法编译"; \
+    fi; \
+    rm -rf /var/cache/yum/* /var/cache/dnf/*
+
+# 1b) C++20 工具链：vllm-ascend 的依赖 arctic-inference 用 nanobind 构建，要求 C++20，
+#     麒麟自带 GCC 7.3 不支持。优先安装软件源里的新版工具链（gcc-toolset-*/gcc-NN），
+#     源里没有则源码编译 GCC 到 /usr/local。最终统一软链到 /usr/local/bin，供后续所有编译使用。
+ARG GCC_VERSION=12.3.0
+ARG GCC_TARBALL_URL=""
+RUN set -e; \
+    PM="$(command -v dnf || command -v yum)"; \
+    probe() { \
+        printf 'int main(){return 0;}\n' > /tmp/probe.cpp; \
+        "$1" -std=c++20 /tmp/probe.cpp -o /tmp/probe.out >/dev/null 2>&1; \
+    }; \
+    CXX_BIN=""; \
+    if probe /usr/bin/g++; then \
+        echo "INFO: 系统 g++ 已支持 C++20，无需升级"; \
+        CXX_BIN=/usr/bin/g++; \
+    else \
+        for pkgset in "gcc-toolset-12-gcc gcc-toolset-12-gcc-c++" \
+                      "gcc-toolset-11-gcc gcc-toolset-11-gcc-c++" \
+                      "gcc-toolset-10-gcc gcc-toolset-10-gcc-c++" \
+                      "gcc-10 gcc-c++-10" \
+                      "gcc10 gcc10-c++"; do \
+            echo "INFO: 尝试从软件源安装 ${pkgset}"; \
+            $PM install -y ${pkgset} >/dev/null 2>&1 || continue; \
+            for c in /opt/rh/gcc-toolset-12/root/usr/bin/g++ \
+                     /opt/rh/gcc-toolset-11/root/usr/bin/g++ \
+                     /opt/rh/gcc-toolset-10/root/usr/bin/g++ \
+                     /usr/bin/g++-10 /usr/bin/g++10; do \
+                if [ -x "$c" ] && probe "$c"; then CXX_BIN="$c"; break; fi; \
+            done; \
+            [ -n "$CXX_BIN" ] && break; \
+        done; \
+    fi; \
+    if [ -z "$CXX_BIN" ]; then \
+        echo "INFO: 软件源无可用 C++20 编译器，源码编译 GCC ${GCC_VERSION}"; \
+        GCC_TAR=/tmp/gcc.tar; rm -f "$GCC_TAR"; \
+        URLS="https://mirrors.huaweicloud.com/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz \
+https://mirrors.huaweicloud.com/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.gz \
+https://repo.huaweicloud.com/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.gz \
+https://mirrors.aliyun.com/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz \
+https://mirrors.tuna.tsinghua.edu.cn/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz \
+https://ftp.gnu.org/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz"; \
+        if [ -n "${GCC_TARBALL_URL}" ]; then URLS="${GCC_TARBALL_URL} ${URLS}"; fi; \
+        for url in $URLS; do \
+            echo "INFO: 下载 GCC 源码 ${url}"; \
+            if curl -fL --retry 3 --retry-delay 3 --connect-timeout 20 \
+                    --speed-limit 102400 --speed-time 30 --max-time 900 \
+                    -o "$GCC_TAR" "$url" && tar -tf "$GCC_TAR" >/dev/null 2>&1; then \
+                break; \
+            fi; \
+            echo "INFO: 该地址失败或过慢，换下一个"; \
+            rm -f "$GCC_TAR"; \
+        done; \
+        if ! tar -tf "$GCC_TAR" >/dev/null 2>&1; then \
+            echo "ERROR: GCC 源码下载失败（网络不稳可直接用 --build-arg GCC_TARBALL_URL 指内网地址）"; \
+            exit 1; \
+        fi; \
+        mkdir -p /tmp/gccsrc && tar -xf "$GCC_TAR" -C /tmp/gccsrc --strip-components=1; \
+        dep_fetch() { \
+            local target="$1"; shift; \
+            for url in "$@"; do \
+                echo "INFO: 下载 GCC 依赖 ${url}"; \
+                if curl -fL --retry 3 --retry-delay 3 --connect-timeout 20 \
+                        --speed-limit 51200 --speed-time 30 --max-time 600 \
+                        -o /tmp/dep.tar "$url" && tar -tf /tmp/dep.tar >/dev/null 2>&1; then \
+                    mkdir -p "/tmp/gccsrc/${target}" && \
+                    tar -xf /tmp/dep.tar -C "/tmp/gccsrc/${target}" --strip-components=1 && \
+                    rm -f /tmp/dep.tar && return 0; \
+                fi; \
+                rm -f /tmp/dep.tar; \
+            done; \
+            return 1; \
+        }; \
+        dep_fetch gmp gmp-6.2.1 \
+            https://mirrors.huaweicloud.com/gnu/gmp/gmp-6.2.1.tar.xz \
+            https://mirrors.aliyun.com/gnu/gmp/gmp-6.2.1.tar.xz \
+            https://mirrors.tuna.tsinghua.edu.cn/gnu/gmp/gmp-6.2.1.tar.xz \
+            https://gcc.gnu.org/pub/gcc/infrastructure/gmp-6.2.1.tar.bz2 \
+            || { echo "ERROR: GMP 源码下载失败"; exit 1; }; \
+        dep_fetch mpfr mpfr-4.1.0 \
+            https://mirrors.huaweicloud.com/gnu/mpfr/mpfr-4.1.0.tar.xz \
+            https://mirrors.aliyun.com/gnu/mpfr/mpfr-4.1.0.tar.xz \
+            https://mirrors.tuna.tsinghua.edu.cn/gnu/mpfr/mpfr-4.1.0.tar.xz \
+            https://gcc.gnu.org/pub/gcc/infrastructure/mpfr-4.1.0.tar.bz2 \
+            || { echo "ERROR: MPFR 源码下载失败"; exit 1; }; \
+        dep_fetch mpc mpc-1.2.1 \
+            https://mirrors.huaweicloud.com/gnu/mpc/mpc-1.2.1.tar.gz \
+            https://mirrors.aliyun.com/gnu/mpc/mpc-1.2.1.tar.gz \
+            https://mirrors.tuna.tsinghua.edu.cn/gnu/mpc/mpc-1.2.1.tar.gz \
+            https://gcc.gnu.org/pub/gcc/infrastructure/mpc-1.2.1.tar.gz \
+            || { echo "ERROR: MPC 源码下载失败"; exit 1; }; \
+        if ! dep_fetch isl isl-0.24 \
+                https://gcc.gnu.org/pub/gcc/infrastructure/isl-0.24.tar.bz2 \
+                https://libisl.sourceforge.io/isl-0.24.tar.bz2; then \
+            echo "WARN: ISL 下载失败，构建时自动跳过 graphite（不影响 C/C++ 编译）"; \
+        fi; \
+        mkdir -p /tmp/gccbuild && cd /tmp/gccbuild && \
+        /tmp/gccsrc/configure --prefix=/usr/local --enable-languages=c,c++ \
+            --disable-bootstrap --disable-multilib --with-system-zlib && \
+        make -j"${MAX_JOBS:-$(nproc)}" && make install-strip; \
+        cd / && rm -rf /tmp/gccsrc /tmp/gccbuild "$GCC_TAR"; \
+        CXX_BIN=/usr/local/bin/g++; \
+    fi; \
+    probe "$CXX_BIN" || { echo "ERROR: $CXX_BIN 仍不支持 C++20"; exit 1; }; \
+    CC_BIN="${CXX_BIN%g++}gcc"; \
+    echo "INFO: 选用编译器 $CXX_BIN (版本 $("$CXX_BIN" -dumpversion))"; \
+    mkdir -p /usr/local/bin /usr/local/lib64; \
+    link_tool() { \
+        src="$1"; dst="/usr/local/bin/$2"; \
+        if [ "$(readlink -f "$src")" = "$(readlink -f "$dst")" ]; then return 0; fi; \
+        ln -sf "$src" "$dst"; \
+    }; \
+    link_tool "$CXX_BIN" g++; \
+    link_tool "$CC_BIN" gcc; \
+    link_tool "$CXX_BIN" c++; \
+    link_tool "$CC_BIN" cc; \
+    STDCPP="$("$CXX_BIN" -print-file-name=libstdc++.so)"; \
+    if [ -f "$STDCPP" ]; then \
+        CXX_LIBDIR="$(dirname "$(readlink -f "$STDCPP")")"; \
+        if [ "$CXX_LIBDIR" != "/usr/local/lib64" ]; then \
+            for f in "$CXX_LIBDIR"/libstdc++.so.6*; do \
+                [ -e "$f" ] || continue; \
+                ln -sf "$f" /usr/local/lib64/; \
+            done; \
+        fi; \
+    fi; \
+    ldconfig; \
+    /usr/local/bin/g++ --version | head -1
+
+ENV CC=/usr/local/bin/gcc \
+    CXX=/usr/local/bin/g++
+
+# 2) 源码编译 Python 3.12（麒麟 V10 自带 3.7，不满足 torch 2.10 / vLLM 0.23 要求）
+#    python.org 直连偶发长连接中断（curl 18），按镜像源逐个重试并校验压缩包完整性
+RUN PYTHON_OK=0; \
+    for base in \
+        "https://mirrors.huaweicloud.com/python" \
+        "https://registry.npmmirror.com/-/binary/python" \
+        "https://mirrors.tuna.tsinghua.edu.cn/python" \
+        "https://www.python.org/ftp/python"; do \
+        url="${base}/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tgz"; \
+        echo "INFO: downloading Python from ${url}"; \
+        rm -f /tmp/Python.tgz; \
+        if curl -fL --retry 3 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+                --max-time 600 -o /tmp/Python.tgz "${url}" && \
+           tar -tzf /tmp/Python.tgz >/dev/null 2>&1; then \
+            PYTHON_OK=1; break; \
+        fi; \
+    done; \
+    [ "${PYTHON_OK}" = "1" ] || { echo "ERROR: Python 源码包下载失败或压缩包不完整"; exit 1; } && \
+    mkdir -p /tmp/pybuild && tar -xzf /tmp/Python.tgz -C /tmp/pybuild --strip-components=1 && \
+    cd /tmp/pybuild && \
+    ./configure --prefix=/usr/local --enable-shared --with-ensurepip=install && \
+    make -j"${MAX_JOBS:-$(nproc)}" && make install && \
+    mkdir -p /etc/ld.so.conf.d && printf '/usr/local/lib\n/usr/local/lib64\n' > /etc/ld.so.conf.d/usr-local.conf && ldconfig && \
+    cd /tmp && rm -rf /tmp/pybuild /tmp/Python.tgz && \
+    LD_LIBRARY_PATH=/usr/local/lib python3 -V && \
+    LD_LIBRARY_PATH=/usr/local/lib python3 -m pip install -U pip setuptools wheel
+
+ENV PATH=/usr/local/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib
+
+# 2b) Rust 工具链：vLLM 的 rust 前端（vllm-rs）需要 cargo，麒麟源内没有 rust。
+#     优先国内镜像，失败再回退官方源；是否真的构建由下面 vLLM 步骤按版本判断。
+ARG RUSTUP_HOME=/usr/local/rustup
+ARG CARGO_HOME=/usr/local/cargo
+RUN curl -fsSL --retry 3 --retry-delay 5 https://sh.rustup.rs -o /tmp/rustup.sh && \
+    ( RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup \
+        sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable || \
+      sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable ) && \
+    rm -f /tmp/rustup.sh && /usr/local/cargo/bin/cargo --version
+
+ENV PATH=/usr/local/cargo/bin:$PATH
+
+# 2c) CANN 安装前需要的基础 Python 库（CANN 9.1 官方安装依赖清单；
+#     pathlib2 已不兼容 py3.12，故不安装）
+RUN python3 -m pip install attrs cython numpy decorator sympy cffi pyyaml \
+        psutil protobuf scipy requests absl-py && \
+    python3 -m pip cache purge
+
+# 3) 下载并安装 CANN 9.1.0（toolkit 必装；nnal、A3-ops 存在则装；驱动由宿主机提供）
+#    注意：NNAL 要求"已安装同版本 Toolkit 并配置环境变量"，否则安装器直接退出（rc=4），
+#    所以 toolkit 装完后先 source set_env.sh 再装 nnal / A3-ops。
+RUN set -e; cd /tmp; \
+    if [ -z "${CANN_PKG_ARCH}" ]; then \
+        case "$(uname -m)" in \
+            aarch64) CANN_PKG_ARCH=aarch64 ;; \
+            x86_64)  CANN_PKG_ARCH=x86_64 ;; \
+            *) echo "ERROR: 不支持的架构 $(uname -m)"; exit 1 ;; \
+        esac; \
+    fi; \
+    TOOLKIT_PKG="Ascend-cann-toolkit_${CANN_VERSION}_linux-${CANN_PKG_ARCH}.run"; \
+    NNAL_PKG="Ascend-cann-nnal_${CANN_VERSION}_linux-${CANN_PKG_ARCH}.run"; \
+    OPS_PKG="Ascend-cann-A3-ops_${CANN_VERSION}_linux-${CANN_PKG_ARCH}.run"; \
+    echo "INFO: CANN 包架构 ${CANN_PKG_ARCH}"; \
+    fetch() { \
+        echo "INFO: downloading $1"; \
+        curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 \
+            -H "Referer: https://www.hiascend.com/" \
+            -o "$(basename "$1")" "$1"; \
+    }; \
+    fetch "${CANN_BASE_URL}/${TOOLKIT_PKG}"; \
+    fetch "${CANN_BASE_URL}/${NNAL_PKG}"; \
+    fetch "${CANN_BASE_URL}/${OPS_PKG}" || echo "WARN: ops 包下载失败，跳过"; \
+    df -h /tmp; \
+    for t in awk sed grep tar gzip md5sum; do \
+        command -v "$t" >/dev/null || echo "WARN: 缺少命令 $t"; \
+    done; \
+    ls -lh /tmp/*.run; \
+    chmod +x /tmp/*.run; \
+    report() { \
+        rc=$1; name=$2; log=$3; \
+        echo "===== CANN ${name} 安装失败 rc=${rc} ====="; \
+        df -h /tmp /usr/local || true; \
+        echo "----- ${log} 末尾 15 行 -----"; \
+        tail -n 15 "$log" || true; \
+        echo "----- ${log} 错误行 -----"; \
+        grep -i -E "\[ERROR\]|ERR_NO|failed|No space|Permission denied" "$log" | tail -n 10 || true; \
+        if [ -f /var/log/ascend_seclog/ascend_install.log ]; then \
+            echo "----- ascend_install.log 错误行 -----"; \
+            grep -i -E "\[ERROR\]|ERR_NO|failed" /var/log/ascend_seclog/ascend_install.log | tail -n 10 || true; \
+        fi; \
+        ls -l /var/log/ascend_seclog/ 2>/dev/null || true; \
+        echo "CANN_FAIL ${name} rc=${rc} log=${log}"; \
+        exit $rc; \
+    }; \
+    /tmp/${TOOLKIT_PKG} --install --quiet > /tmp/cann_toolkit.log 2>&1 || report $? toolkit /tmp/cann_toolkit.log; \
+    for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done; \
+    /tmp/${NNAL_PKG} --install --quiet > /tmp/cann_nnal.log 2>&1 || report $? nnal /tmp/cann_nnal.log; \
+    if [ -f "/tmp/${OPS_PKG}" ]; then \
+        /tmp/${OPS_PKG} --install --quiet > /tmp/cann_ops.log 2>&1 || report $? a3-ops /tmp/cann_ops.log; \
+    fi; \
+    rm -f /tmp/*.run
+
+# 4) modelscope / ray（多机） / protobuf；cmake>=3.26 与 ninja 由 pip 提供
+#    （麒麟源里的 cmake 版本低于 vllm-ascend 要求，且镜像初始无 cmake）
+#    限定 cmake < 4：CMake 4 移除了对 cmake_minimum_required<3.5 的兼容，
+#    glog 0.6.0 / mooncake 这类旧工程会直接配置失败
+RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.20.0' \
+        'cmake>=3.26,<4' ninja && \
+    python3 -m pip cache purge
+
+# 4b) glog：麒麟 V10 SP3 源里没有 glog/glog-devel，mooncake 依赖 libglog，源码编译
+ARG GLOG_TAG=v0.6.0
+RUN git clone --depth 1 -b ${GLOG_TAG} https://github.com/google/glog.git /tmp/glog && \
+    cmake -S /tmp/glog -B /tmp/glog/build \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DCMAKE_INSTALL_PREFIX=/usr/local && \
+    cmake --build /tmp/glog/build -j"${MAX_JOBS:-$(nproc)}" && \
+    cmake --install /tmp/glog/build && ldconfig && \
+    rm -rf /tmp/glog
+
+# 5) 安装 vLLM v0.23.0（源码方式，TARGET_DEVICE=empty）
+#    rust 前端随 vLLM 版本变化：存在 requirements/build/rust.txt 与 tools/build_rust.sh 时才构建
 RUN if [ -n "$VLLM_COMMIT" ]; then \
       git init /vllm-workspace/vllm && \
       git -C /vllm-workspace/vllm fetch --depth 1 $VLLM_REPO "$VLLM_COMMIT" && \
       git -C /vllm-workspace/vllm checkout FETCH_HEAD; \
     else \
       git clone --depth 1 -b $VLLM_TAG $VLLM_REPO /vllm-workspace/vllm; \
-    fi
-# In x86, triton will be installed by vllm. But in Ascend, triton doesn't work correctly. we need to uninstall it.
-RUN VLLM_TARGET_DEVICE="empty" python3 -m pip install -e /vllm-workspace/vllm/[audio] --extra-index https://download.pytorch.org/whl/cpu/ && \
+    fi && \
+    python3 -m pip install \
+        "torch==${TORCH_VERSION}+cpu" \
+        "torchvision==${TORCHVISION_VERSION}+cpu" \
+        "torchaudio==${TORCHAUDIO_VERSION}+cpu" \
+        --extra-index-url ${PYTORCH_INDEX_URL} && \
+    VLLM_TARGET_DEVICE="empty" python3 -m pip install -e /vllm-workspace/vllm/[audio] \
+        --extra-index-url ${PYTORCH_INDEX_URL} && \
     python3 -m pip uninstall -y triton && \
+    if [ -f /vllm-workspace/vllm/requirements/build/rust.txt ] && \
+       [ -f /vllm-workspace/vllm/tools/build_rust.sh ]; then \
+        cd /vllm-workspace/vllm && \
+        export PROTOC_INCLUDE=/usr/include && \
+        python3 -m pip install -r requirements/build/rust.txt && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" bash tools/build_rust.sh; \
+    else \
+        echo "INFO: vLLM ${VLLM_TAG} 无 rust 前端，跳过构建"; \
+    fi && \
     python3 -m pip cache purge
 
-# Install vllm-ascend
-ARG SOC_VERSION="ascend910_9391"
-ARG COMPILE_CUSTOM_KERNELS=1
+# 6) 编译安装 vllm-ascend（源码必须是 releases/v0.23.0）
 ENV SOC_VERSION=$SOC_VERSION \
     TASK_QUEUE_ENABLE=1 \
     OMP_NUM_THREADS=1
 COPY . /vllm-workspace/vllm-ascend/
-
-RUN export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi" && \
+RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     export VLLM_BATCH_INVARIANT=1 && \
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    python3 -m pip install -e /vllm-workspace/vllm-ascend/ --extra-index https://download.pytorch.org/whl/cpu/ && \
-    python3 -m pip uninstall -y triton triton-ascend && \
-    python3 -m pip install triton-ascend==3.2.2 --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi && \
-    python3 -m pip install concurrent-log-handler && \
+    python3 -m pip install -e /vllm-workspace/vllm-ascend/ \
+        --extra-index-url ${PYTORCH_INDEX_URL} && \
     python3 -m pip cache purge
 
-RUN echo "export LD_PRELOAD=/usr/lib64/libjemalloc.so.2:$LD_PRELOAD" >> ~/.bashrc
-RUN echo "export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib" >> ~/.bashrc
+# 7) 从源码编译 mooncake 0.3.11.post1（与客户环境一致，不走 pip 二进制）
+#    mooncake 的 cmake 通过 find_package(yalantinglibs) 找 coro_rpc 依赖，该库以子模块
+#    extern/yalantinglibs 形式提供，必须 --recurse-submodules 一起拉下来并先装好，
+#    否则 configure 直接报 "Could not find a package configuration file provided by yalantinglibs"。
+RUN printf '%s\n' \
+    '#!/bin/bash' \
+    'set -u' \
+    'for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done' \
+    'LOG=/tmp/mooncake_build.log' \
+    ': > "$LOG"' \
+    'if {' \
+    '  git clone -b ${MOONCAKE_TAG} --recurse-submodules ${MOONCAKE_REPO} /tmp/Mooncake &&' \
+    '  cmake -S /tmp/Mooncake/extern/yalantinglibs -B /tmp/ylt-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARK=OFF -DBUILD_UNIT_TESTS=OFF &&' \
+    '  cmake --build /tmp/ylt-build -j"${MAX_JOBS:-$(nproc)}" &&' \
+    '  cmake --install /tmp/ylt-build &&' \
+    '  rm -rf /tmp/ylt-build && ldconfig &&' \
+    '  if [ ! -e /usr/include/xxhash.h ] && [ ! -e /usr/local/include/xxhash.h ]; then' \
+    '    echo "INFO: 系统无 xxhash 开发头文件，源码编译 xxHash v0.8.3"' \
+    '    git clone --depth 1 -b v0.8.3 https://github.com/Cyan4973/xxHash.git /tmp/xxHash &&' \
+    '    cmake -S /tmp/xxHash/cmake_unofficial -B /tmp/xxHash/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DXXHASH_BUILD_XXHSUM=OFF &&' \
+    '    cmake --build /tmp/xxHash/build -j"${MAX_JOBS:-$(nproc)}" &&' \
+    '    cmake --install /tmp/xxHash/build &&' \
+    '    rm -rf /tmp/xxHash && ldconfig' \
+    '  fi &&' \
+    '  if [ ! -e /usr/include/msgpack.hpp ] && [ ! -e /usr/local/include/msgpack.hpp ]; then' \
+    '    echo "INFO: 无 msgpack-cxx 头文件，安装官方 header-only 包"' \
+    '    curl -fsSL --retry 3 -o /tmp/msgpack.tar.gz https://github.com/msgpack/msgpack-c/releases/download/cpp-6.1.0/msgpack-cxx-6.1.0.tar.gz &&' \
+    '    mkdir -p /tmp/msgpack && tar -xzf /tmp/msgpack.tar.gz -C /tmp/msgpack --strip-components=1 &&' \
+    '    cp -r /tmp/msgpack/include/. /usr/local/include/ &&' \
+    '    rm -rf /tmp/msgpack /tmp/msgpack.tar.gz' \
+    '  fi &&' \
+    '  echo "INFO: 源码编译 PIC 共享版 yaml-cpp 0.8.0（麒麟只提供非 PIC 的 libyaml-cpp.a，链入共享库会报 relocation 错误）"' \
+    '  git clone --depth 1 -b 0.8.0 https://github.com/jbeder/yaml-cpp.git /tmp/yaml-cpp &&' \
+    '  cmake -S /tmp/yaml-cpp -B /tmp/yaml-cpp/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_SHARED_LIBS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DYAML_CPP_BUILD_TESTS=OFF -DYAML_CPP_BUILD_TOOLS=OFF -DYAML_CPP_BUILD_CONTRIB=OFF &&' \
+    '  cmake --build /tmp/yaml-cpp/build -j"${MAX_JOBS:-$(nproc)}" &&' \
+    '  cmake --install /tmp/yaml-cpp/build &&' \
+    '  rm -f /usr/lib64/libyaml-cpp.a /usr/lib/libyaml-cpp.a &&' \
+    '  rm -rf /usr/lib64/cmake/yaml-cpp /usr/lib64/yaml-cpp /usr/lib/cmake/yaml-cpp /usr/lib/yaml-cpp &&' \
+    '  rm -rf /tmp/yaml-cpp && ldconfig &&' \
+    '  cd /tmp/Mooncake && mkdir -p build && cd build &&' \
+    '  MPI_ARGS="" &&' \
+    '  for d in /usr/lib64/mpich /usr/lib64/openmpi /usr/lib/x86_64-linux-gnu/openmpi /usr/lib/aarch64-linux-gnu/openmpi; do' \
+    '    if [ -x "$d/bin/mpicc" ]; then' \
+    '      MPI_ARGS="-DMPI_C_COMPILER=$d/bin/mpicc -DMPI_CXX_COMPILER=$d/bin/mpicxx"' \
+    '      export LD_LIBRARY_PATH="$d/lib:$d/lib64:$LD_LIBRARY_PATH"' \
+    '      break' \
+    '    fi' \
+    '  done &&' \
+    '  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local -DCMAKE_CXX_FLAGS="-Wno-maybe-uninitialized -Wno-stringop-overflow" -DWITH_TE=ON -DUSE_CUDA=OFF -DUSE_ASCEND_DIRECT=ON ${MPI_ARGS} &&' \
+    '  make -j"${MAX_JOBS:-$(nproc)}" && make install && ldconfig' \
+    '} > "$LOG" 2>&1; then' \
+    '  echo MOONCAKE_BUILD_OK' \
+    'else' \
+    '  echo MOONCAKE_BUILD_FAILED' \
+    '  echo "----- yaml-cpp 相关日志 -----"' \
+    '  grep -n -i "yaml" "$LOG" | tail -n 8 | cut -c1-300 || true' \
+    '  c=$(grep -n "collect2" "$LOG" | head -1 | cut -d: -f1);' \
+    '  if [ -n "${c:-}" ]; then' \
+    '    sed -n "$(( c>10 ? c-10 : 1 )),$((c))p" "$LOG" | cut -c1-300;' \
+    '  else' \
+    '    tail -n 12 "$LOG" | cut -c1-300;' \
+    '  fi' \
+    '  exit 1' \
+    'fi' \
+    > /opt/build_mooncake.sh && chmod +x /opt/build_mooncake.sh && \
+    printf '%s\n' \
+    '#!/bin/bash' \
+    'set -u' \
+    'for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done' \
+    'LOG=/tmp/mooncake_py.log' \
+    ': > "$LOG"' \
+    'if {' \
+    '  cd /tmp/Mooncake/mooncake-wheel &&' \
+    '  cp -f ../README.md README.md &&' \
+    '  cnt=0;' \
+    '  for so in $(find /tmp/Mooncake/build -name "*.so*" -type f); do cp -f "$so" mooncake/ && cnt=$((cnt+1)); done;' \
+    '  echo "INFO: 已复制 $cnt 个编译产物到 mooncake-wheel/mooncake/";' \
+    '  ls -l mooncake/ &&' \
+    '  python3 -m pip install . &&' \
+    '  python3 -c "import mooncake.engine, mooncake.store" && echo MOONCAKE_PY_IMPORT_OK &&' \
+    '  cd / && rm -rf /tmp/Mooncake && python3 -m pip cache purge' \
+    '} > "$LOG" 2>&1; then' \
+    '  echo MOONCAKE_PY_OK' \
+    'else' \
+    '  echo MOONCAKE_PY_FAILED' \
+    '  grep -m3 -nE "error|ERROR|Error|No such file|No module named|not found" "$LOG" | cut -c1-400 || tail -n 6 "$LOG" | cut -c1-400' \
+    '  exit 1' \
+    'fi' \
+    > /opt/install_mooncake_py.sh && chmod +x /opt/install_mooncake_py.sh
+
+#    失败时只打印 2 行，且本步骤命令串很短，GitHub 的错误注解能完整显示这两行
+RUN bash /opt/build_mooncake.sh
+
+# 8) mooncake python 绑定
+#    仓库根目录没有 setup.py/pyproject.toml，Python 包在 mooncake-wheel/ 子目录；
+#    其 pyproject 的 package-data 只收 mooncake/*.so 与 mooncake_master 等可执行文件，
+#    且 readme = "README.md" 要求先把根 README 复制进该目录（上游 scripts/build_wheel.sh 的做法）。
+RUN bash /opt/install_mooncake_py.sh
+
+RUN echo 'export LD_PRELOAD=/usr/lib64/libjemalloc.so.2:$LD_PRELOAD' >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib:$LD_LIBRARY_PATH' >> ~/.bashrc
+
+# 9) 内置 etcd（MindIE-Motor 服务发现；离线运行不再依赖外部 etcd）
+ARG ETCD_VERSION=v3.5.21
+RUN set -e; \
+    case "$(uname -m)" in \
+        aarch64) ETCD_ARCH=arm64 ;; \
+        x86_64)  ETCD_ARCH=amd64 ;; \
+        *) echo "ERROR: 不支持的架构 $(uname -m)"; exit 1 ;; \
+    esac; \
+    ETCD_PKG="etcd-${ETCD_VERSION}-linux-${ETCD_ARCH}"; \
+    curl -fsSL "https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/${ETCD_PKG}.tar.gz" \
+        -o /tmp/etcd.tgz; \
+    tar -xzf /tmp/etcd.tgz -C /tmp; \
+    install -m 0755 "/tmp/${ETCD_PKG}/etcd" /usr/local/bin/; \
+    install -m 0755 "/tmp/${ETCD_PKG}/etcdctl" /usr/local/bin/; \
+    rm -rf /tmp/etcd.tgz "/tmp/${ETCD_PKG}"; \
+    etcd --version; etcdctl version
+
+# 10) MindIE-Motor（PD 分离服务）：官方 wheel 打进镜像，运行期离线可用
+#     wheel 通过 build secret 传入，不依赖构建上下文里存在 offline/ 目录：
+#       docker buildx build --secret id=motor_wheel,src=<motor>.whl ...
+#     未传 secret 时按 MOTOR_REQUIRED 决定告警跳过还是失败。
+ARG MOTOR_REQUIRED=0
+RUN --mount=type=secret,id=motor_wheel \
+    set -e; \
+    if [ -f /run/secrets/motor_wheel ]; then \
+        install -m 0644 /run/secrets/motor_wheel /tmp/motor.whl; \
+        python3 -m pip install /tmp/motor.whl; \
+        rm -f /tmp/motor.whl; \
+        python3 -m pip cache purge; \
+    elif [ "${MOTOR_REQUIRED}" = "1" ]; then \
+        echo "ERROR: 未提供 MindIE-Motor wheel，请用 --secret id=motor_wheel,src=<wheel>"; \
+        exit 1; \
+    else \
+        echo "WARN: 未提供 MindIE-Motor wheel，跳过 PD 分离组件安装"; \
+    fi
 
 CMD ["/bin/bash"]
