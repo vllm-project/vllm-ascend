@@ -300,14 +300,20 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
     builder = make_builder(0, builder_cls=builder_cls)
     context = SimpleNamespace(
         local_num_tokens=2,
-        global_batch=SimpleNamespace(num_tokens=3),
+        global_batch=SimpleNamespace(num_tokens=3, num_reqs=1),
         hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
         local_token_indices=None if for_capture else torch.tensor([0, 2]),
     )
     common = SimpleNamespace(pcp_context=context)
 
     def build_base(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
-        return SimpleNamespace(pcp_context=common_attn_metadata.pcp_context)
+        return SimpleNamespace(
+            pcp_context=common_attn_metadata.pcp_context,
+            num_actual_tokens=3,
+            num_prefills=1,
+            num_decodes=0,
+            num_spec_decodes=0,
+        )
 
     def capture_base(self, common_attn_metadata):
         return self.build(0, common_attn_metadata)
@@ -323,6 +329,8 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
     assert result.pcp_restore_idx.tolist() == [0, 2, 1, 0]
     assert result.pcp_restore_mask.tolist() == [True, True, True, False]
     assert result.pcp_local_idx.tolist() == ([0, 1] if for_capture else [0, 2])
+    if builder_cls is AscendGDNPCPMetadataBuilder:
+        assert not result.pcp_ordered_gather
 
 
 def test_pcp_fake_ops_keep_shapes_traceable():

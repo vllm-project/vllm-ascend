@@ -39,20 +39,28 @@ def _normalize_backend(backend: str | Backend) -> str:
 
 def _resolve_reuse_domain(group_name: str) -> str:
     group_base_name = group_name.split(":")[0]
-    if "eplb" in group_base_name or group_base_name == "mc2":
+    if "eplb" in group_base_name or group_base_name in ("mc2", "gdn_input"):
         return group_base_name
     return "shared"
+
+
+def _rank_order_options(reuse_domain: str) -> dict[str, bool]:
+    # GroupCoordinator indexes the supplied list. Preserve that same order in
+    # both process groups for GDN, including after a sleep/wake cycle.
+    return {"sort_ranks": False} if reuse_domain == "gdn_input" else {}
 
 
 def _create_device_group(
     ranks: list[int],
     backend: str,
     hccl_pg_options: object,
+    reuse_domain: str,
 ):
     return torch.distributed.new_group(
         ranks,
         backend=backend,
         pg_options=hccl_pg_options,
+        **_rank_order_options(reuse_domain),
     )
 
 
@@ -72,7 +80,7 @@ def _acquire_hccl_group(
         backend=backend,
         pg_options=hccl_pg_options,
         reuse_domain=reuse_domain,
-        create_fn=lambda: _create_device_group(ranks, backend, hccl_pg_options),
+        create_fn=lambda: _create_device_group(ranks, backend, hccl_pg_options, reuse_domain),
     )
     return device_group, hccl_key
 
@@ -178,7 +186,9 @@ class GroupCoordinatorPatch(GroupCoordinator):
             # (--cpu-distributed-timeout-seconds). Without it a long weight load
             # that synchronizes on this Gloo group hits the 30 minute default.
             cpu_group = (
-                torch.distributed.new_group(ranks, backend="gloo", timeout=self.cpu_timeout)
+                torch.distributed.new_group(
+                    ranks, backend="gloo", timeout=self.cpu_timeout, **_rank_order_options(reuse_domain)
+                )
                 if create_cpu_group
                 else None
             )

@@ -39,7 +39,9 @@ def test_head_parallel_group_uses_global_model_config(
             use_sequence_parallel_moe=moe_sp,
             use_ubatching=False,
         ),
+        lora_config=None,
         model_config=SimpleNamespace(
+            enforce_eager=False,
             hf_text_config=SimpleNamespace(
                 layer_types=["linear_attention" if has_gdn else "full_attention", "full_attention"],
                 linear_num_key_heads=16,
@@ -133,3 +135,123 @@ def test_ple_construction_and_registration(monkeypatch, dp, pcp, expected):
     assert calls == expected
     assert registry[prefix] is backbone.layers[0].ple
     assert backbone.layers[1].ple is None
+
+
+@pytest.mark.parametrize("local_gdn", [False, True])
+def test_gdn_ordered_gather_owns_sp_only_for_gdn(monkeypatch, local_gdn):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=1,
+            enable_hc_sp=True,
+            use_sequence_parallel_moe=True,
+            use_ubatching=False,
+        ),
+        model_config=SimpleNamespace(
+            enforce_eager=True,
+            hf_text_config=SimpleNamespace(
+                layer_types=["linear_attention", "indexed_attention"],
+                linear_num_key_heads=16,
+                linear_num_value_heads=24,
+            ),
+        ),
+        lora_config=None,
+    )
+    head = SimpleNamespace(group_ranks=[list(range(4)), list(range(4, 8))])
+    ordered = SimpleNamespace(device_group=object(), ranks=[4, 6, 7, 5])
+    qsa = SimpleNamespace(use_hc_sequence_parallel=True)
+    recurrent = SimpleNamespace(linear_attn=SimpleNamespace(), use_hc_sequence_parallel=True)
+    create = Mock(return_value=ordered)
+
+    def init_layers(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        create.assert_called_once_with([[0, 2, 3, 1], [4, 6, 7, 5]], 0, "hccl", group_name="gdn_input")
+        self.layers = [recurrent, qsa] if local_gdn else [qsa]
+        self.start_layer, self.end_layer = 0, len(self.layers)
+
+    monkeypatch.setattr(model, "get_ascend_device_type", lambda: AscendDeviceType.A3)
+    monkeypatch.setattr(head_parallel, "create_head_parallel_group", lambda: head)
+    monkeypatch.setattr(head_parallel, "get_world_group", lambda: SimpleNamespace(local_rank=0, backend="hccl"))
+    monkeypatch.setattr(head_parallel, "init_model_parallel_group", create)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda pg: ordered.ranks)
+    monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", Mock())
+    monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers)
+    backbone = model.AscendQwen4ExpModel(vllm_config=config)
+    assert backbone._head_parallel_group is head
+    assert backbone._gdn_input_group is ordered
+    assert qsa.use_hc_sequence_parallel
+    if local_gdn:
+        assert not recurrent.use_hc_sequence_parallel
+        assert recurrent.linear_attn.gdn_input_group is ordered
+
+
+def test_gdn_input_rejects_sorted_group(monkeypatch):
+    head = SimpleNamespace(group_ranks=[list(range(4))])
+    ordered = SimpleNamespace(device_group=object(), ranks=[0, 2, 3, 1])
+    monkeypatch.setattr(head_parallel, "get_world_group", lambda: SimpleNamespace(local_rank=0, backend="hccl"))
+    monkeypatch.setattr(head_parallel, "init_model_parallel_group", Mock(return_value=ordered))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda pg: list(range(4)))
+    with pytest.raises(RuntimeError, match="PCP chunk order"):
+        head_parallel.create_gdn_input_group(head)
+
+
+@pytest.mark.parametrize(("ordered", "local_rows"), [(True, 4), (False, 4), (False, 3)])
+def test_gdn_sp_input_preserves_output_shard(monkeypatch, ordered, local_rows):
+    local = torch.tensor([[0.0], [1.0]])
+    full = torch.arange(2 * local_rows, dtype=torch.float32).view(-1, 1)
+    metadata = SimpleNamespace(
+        pcp_local_idx=torch.arange(local_rows),
+        pcp_scatter_idx=torch.tensor([0, 1, 6, 7, 2, 3, 4, 5]),
+        pcp_scatter_mask=torch.ones(8, dtype=torch.bool),
+        pcp_ordered_gather=ordered,
+    )
+    projection = Mock(return_value=(local, None))
+    projection.pcp_group.world_size = projection.tp_group.world_size = 2
+    projection.reduce_results = False
+    projection.can_reduce_scatter_rows.return_value = True
+    gather = Mock(return_value=full)
+    layer = SimpleNamespace(
+        prefix="gdn",
+        out_proj=projection,
+        gdn_input_group=SimpleNamespace(all_gather=gather),
+        num_v_heads=4,
+        tp_size=4,
+        head_v_dim=1,
+        gqa_interleaved_layout=False,
+        use_packed_gdn=True,
+        in_proj_qkvz=Mock(return_value=(full, None)),
+        in_proj_ba=Mock(return_value=(full, None)),
+    )
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"gdn": metadata}))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    tp_rows = torch.tensor([[0.0], [1.0], [6.0], [7.0]])
+    sp_gather = Mock(return_value=tp_rows)
+    pcp_gather = Mock(return_value=full)
+    tp_reduce = Mock(return_value=local)
+    monkeypatch.setattr(gdn, "sp_all_gather", sp_gather)
+    monkeypatch.setattr(gdn, "sp_reduce_scatter", tp_reduce)
+    monkeypatch.setattr(torch.ops.vllm, "pcp_gather_tokens", pcp_gather)
+    monkeypatch.setattr(torch.ops.vllm, "pcp_scatter_tokens", Mock(return_value=tp_rows[:local_rows]))
+    norm_scatter = Mock()
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_scatter_with_output", norm_scatter)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", Mock())
+
+    assert gdn.AscendGatedDeltaNetAttention.forward(layer, local) is local
+    if ordered:
+        gather.assert_called_once_with(local, dim=0)
+        sp_gather.assert_not_called()
+        pcp_gather.assert_not_called()
+    else:
+        gather.assert_not_called()
+        sp_gather.assert_called_once_with(local)
+        torch.testing.assert_close(pcp_gather.call_args.args[0], tp_rows[:local_rows])
+    layer.in_proj_qkvz.assert_called_once_with(full)
+    layer.in_proj_ba.assert_called_once_with(full)
+    if local_rows == 4:
+        assert norm_scatter.call_args.args[4] is metadata.pcp_scatter_idx
+        assert projection.call_args.kwargs == {"input_is_scatter_ordered": True}
+        tp_reduce.assert_not_called()
+    else:
+        norm_scatter.assert_not_called()
+        tp_reduce.assert_called_once()

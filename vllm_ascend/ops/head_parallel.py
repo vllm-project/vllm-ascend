@@ -27,6 +27,18 @@ def create_head_parallel_group() -> GroupCoordinator:
     )
 
 
+def create_gdn_input_group(head_group: GroupCoordinator) -> GroupCoordinator:
+    """Gather one balanced PCP2 x TP2 prefill in request order on each PP stage."""
+    # DualChunkSwap assigns [A, D] and [B, C]. TP sequence parallelism
+    # splits each pair in half. Never change head ownership or the output group.
+    groups = [[a, b, c, d] for a, d, b, c in head_group.group_ranks]
+    world = get_world_group()
+    group = init_model_parallel_group(groups, world.local_rank, world.backend, group_name="gdn_input")
+    if torch.distributed.get_process_group_ranks(group.device_group) != group.ranks:
+        raise RuntimeError("GDN input group did not preserve PCP chunk order")
+    return group
+
+
 def get_head_parallel_size(parallel_config) -> int:
     return parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size
 
