@@ -228,3 +228,26 @@ def test_repeated_timestamp_encodings_are_local_to_each_video(processor, monkeyp
         calls.clear()
         assert info._construct_video_placeholder(video, metadata, torch.tensor([8, 2, 2])) == expected
         assert calls == labels
+
+
+@pytest.mark.parametrize(
+    "options,expected_tokens",
+    [
+        ({"max_pixels": 100352}, 8000),
+        ({"max_image_tokens": 64}, 64),
+        ({"max_image_tokens": 64, "do_resize": False}, 8000),
+        ({"images_kwargs": {"max_image_tokens": 64}}, 64),
+        ({"max_pixels": 100352, "max_image_tokens": 128}, 128),
+    ],
+)
+def test_image_profile_uses_processor_token_limit(processor, options, expected_tokens):
+    info = processor.info
+    info.get_hf_config().vision_config = SimpleNamespace(patch_size=14, spatial_merge_size=2, temporal_patch_size=2)
+    info.ctx.get_merged_mm_kwargs = lambda kwargs: {**options, **kwargs}
+    hf = info.get_hf_processor()
+    image = torch.zeros(3, 224, 448, dtype=torch.uint8)
+    grid = hf(text="<|image|>", images=[image], return_tensors="pt", **options)["image_grid_thw"][0]
+
+    # The image processor accepts max_image_tokens and ignores max_pixels.
+    assert info.get_max_image_tokens() == expected_tokens
+    assert 0 < int(grid.prod()) // hf.image_processor.merge_size**2 <= expected_tokens
