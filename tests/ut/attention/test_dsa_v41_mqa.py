@@ -52,6 +52,17 @@ class TestV41MQAChunks(TestCase):
                     self.assertTrue(torch.all(output == 5))
                     self.assertEqual(gather.called, pad == 32 and offset == 0)
 
+    def test_c2_prefill_caches_loader_oserror(self):
+        paged_mqa_rows._index_gather.cache_clear()
+        self.addCleanup(paged_mqa_rows._index_gather.cache_clear)
+        with (
+            patch.object(paged_mqa_rows, "logger") as logger,
+            patch("builtins.__import__", side_effect=OSError("cannot open shared object file")),
+        ):
+            self.assertIsNone(paged_mqa_rows._index_gather())
+            self.assertIsNone(paged_mqa_rows._index_gather())
+        logger.warning.assert_called_once()
+
     def test_prefill_chunk_limits(self):
         size = indexer._mqa_chunk_size
         self.assertEqual(size(32768, 69632), 4096)

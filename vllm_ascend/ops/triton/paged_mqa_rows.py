@@ -160,7 +160,7 @@ def _index_gather():
     # Resolve the optional FlashMLA assets only once per worker, including failed imports.
     try:
         from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import gather_index
-    except (ImportError, FileNotFoundError) as exc:
+    except (ImportError, OSError) as exc:
         logger.warning("C2 Prefill falling back to paged MQA because the FlashMLA KV loader is unavailable: %s", exc)
         return None
     return gather_index
