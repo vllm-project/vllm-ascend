@@ -387,7 +387,8 @@ def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
 
 
 @pytest.mark.parametrize("position_dims", [1, 2])
-def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims):
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.int8])
+def test_standalone_compression_retains_existing_fused_store(monkeypatch, position_dims, cache_dtype):
     from unittest.mock import Mock
 
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
@@ -395,7 +396,8 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     layer.compress_ratio, layer.index_head_dim = 4, 128
     raw = torch.zeros(1, 8, 1, 128, dtype=torch.bfloat16)
     rope = torch.zeros(1, 8, 1, 3, dtype=torch.int64)
-    compressed = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
+    width = layer.index_head_dim + (qsa.INT8_C8_SCALE_BYTES if cache_dtype == torch.int8 else 0)
+    compressed = torch.zeros(1, 128, 1, width, dtype=cache_dtype)
     layer.raw_key_cache = SimpleNamespace(key_cache=raw, rope_position_cache=rope)
     layer.compressed_key_cache = SimpleNamespace(kv_cache=compressed)
     layer.k_layernorm = SimpleNamespace(weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
