@@ -471,6 +471,34 @@ def test_sync_load_only_reads_pool_suffix_and_tracks_failed_block(hbm_hit_tokens
     assert worker.get_block_ids_with_load_errors() == set()
 
 
+class TestLayerwiseConfigContract(unittest.TestCase):
+    def test_block_key_prefetch_defaults_to_one_and_accepts_overrides(self):
+        for extra_config, expected in (
+            (None, 1),
+            ({"layerwise_prefetch_layers": 3}, 3),
+            ({"layerwise_prefetch_layers": "3"}, 3),
+        ):
+            with self.subTest(extra_config=extra_config):
+                worker = make_worker(self, use_layerwise=True, extra_config=extra_config)
+                self.assertEqual(worker.num_prefetch_layers, expected)
+
+    def test_invalid_prefetch_rejected_before_transfer_threads(self):
+        for invalid in (True, 1.5, 0, -1, "", "abc", "1.5"):
+            with self.subTest(invalid=invalid):
+                with (
+                    patch.object(LayerwiseKVPoolWorker, "_start_kv_transfer_threads") as start_threads,
+                    self.assertRaises((TypeError, ValueError)),
+                ):
+                    make_worker(self, use_layerwise=True, extra_config={"layerwise_prefetch_layers": invalid})
+                start_threads.assert_not_called()
+
+    def test_worker_rejects_unsupported_layerwise_backend(self):
+        for backend in ("yuanrong", "mooncake_memfabric", "unknown_backend"):
+            with self.subTest(backend=backend):
+                with self.assertRaisesRegex(ValueError, "does not support layerwise KV pooling"):
+                    make_worker(self, use_layerwise=True, extra_config={"backend": backend})
+
+
 class TestPCPPoolWorker(unittest.TestCase):
     def test_discard_partial_chunks_false_is_accepted_by_scheduler_and_worker(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler

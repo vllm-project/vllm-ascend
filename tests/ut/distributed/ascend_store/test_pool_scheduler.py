@@ -485,6 +485,18 @@ class TestKVPoolScheduler(unittest.TestCase):
         request.block_hashes = [b"h"] * num_hashes
         return request
 
+    def test_discard_partial_chunks_resolves_default_true(self):
+        for extra_config, expected in (({}, True), ({"discard_partial_chunks": False}, False)):
+            with self.subTest(extra_config=extra_config):
+                config = self._make_config(extra_config=extra_config)
+                config.kv_transfer_config.get_from_extra_config.side_effect = (
+                    lambda key, default=None, _extra=extra_config: _extra.get(key, default)
+                )
+                scheduler = KVPoolScheduler(
+                    config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config)
+                )
+                self.assertIs(scheduler._discard_partial_chunks, expected)
+
     def test_enable_lookup_role_defaults_and_overrides(self):
         cases: tuple[tuple[str, dict[str, bool], bool], ...] = (
             ("kv_producer", {}, True),

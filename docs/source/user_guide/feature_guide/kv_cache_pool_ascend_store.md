@@ -1090,7 +1090,7 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
     echo "vLLM started. Log file: log_${ROLE}.log"
     ```
 
-    `use_layerwise` can be set to `true` to enable per-layer KV access, supported by both the Mooncake and Memcache backends. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
+    `use_layerwise` can be set to `true` to enable per-layer KV access; see the [layerwise support matrix](#layerwise-support-matrix) for the supported backends and combinations. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
 
     To start proxy_server and run inference, refer to the corresponding sub-steps in "PD Disaggregation Scenario" of [Scenario 1: Mooncake Backend](#scenario-1-mooncake-backend).
 
@@ -1642,7 +1642,7 @@ Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 | `remote_h2d_transport_backend` | str | HIXL | No | HIXL / P2P_TRANSFER | vLLM-side transport name, corresponds to Worker `--remote_h2d_link_type` (HCCS ↔ HIXL, ROCE ↔ P2P_TRANSFER). Under `HIXL` the backend pre-registers device memory unless `enable_fabric_mem` is `true`; under `P2P_TRANSFER` it skips pre-registration. |
 | `enable_fabric_mem` | bool | false | No | true / false | Selects HIXL FabricMem mode, where HIXL `OPTION_ENABLE_USE_FABRIC_MEM` handles Fabric shareable handle exchange automatically and the backend skips client-side `pre_register_device_memory`. Only meaningful when `remote_h2d_transport_backend="HIXL"`. FabricMem requires datasystem-side support (HIXL FabricMem build and the corresponding datasystem environment variable); check the datasystem documentation before enabling this flag. |
 | `enable_dev_mem_pregister` | bool | false | No | true / false | Master toggle for client-side device memory pre-registration (`pre_register_device_memory`). To actually pre-register, this flag must be `true` and the automatic conditions must hold: `enable_remote_h2d=true`, `remote_h2d_transport_backend="HIXL"`, and `enable_fabric_mem=false`. Under `P2P_TRANSFER` or FabricMem mode pre-registration is always skipped regardless of this toggle. Set this to `true` for HIXL HCCS Remote H2D deployments that require client-side device memory registration. |
-| `use_layerwise` | bool | false | No | true / false | Must match `kv_connector_extra_config.use_layerwise`. When `false`, the scheduler-side Yuanrong store skips initialization because non-layerwise lookup is delegated to the TP0 worker. When `true`, the scheduler initializes a metadata-only Yuanrong client with Remote H2D disabled, so it does not create a HIXL engine. |
+| `use_layerwise` | bool | false | No | false | Keep `false`. The Yuanrong backend does not support layerwise KV pooling: `kv_connector_extra_config.use_layerwise=true` with `backend="yuanrong"` is rejected during initialization (see the [layerwise support matrix](#layerwise-support-matrix)). This `yuanrong.json` field only controls scheduler-side store initialization and does not enable layerwise transfer. |
 
 </details>
 
@@ -1779,6 +1779,58 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 ## Reference
 
+### Layerwise Support Matrix {: #layerwise-support-matrix }
+
+The tables below are the single authoritative support matrix for layerwise KV pooling (`use_layerwise=true`) on `AscendStoreConnector`. Every combination is either **Supported** or **Unsupported** — there is no partial state. Rows marked "rejected at initialization" raise a `ValueError` (or `NotImplementedError`) naming the conflicting option before any backend client or transfer thread is created. Topic pages describe deployment detail and link back here instead of restating support claims.
+
+**Backend**
+
+| Backend | Layerwise data plane | `use_layerwise=true` |
+| :--- | :--- | :--- |
+| `memcache` | GVA | Supported |
+| `mooncake` | block-key | Supported |
+| `yuanrong` | — | Unsupported — rejected at initialization |
+| `mooncake_memfabric` | — | Unsupported — rejected at initialization |
+
+**KV role** (on both supported backends)
+
+| KV role | Layerwise load | Layerwise save |
+| :--- | :--- | :--- |
+| `kv_producer` | Supported (`enable_lookup` defaults to `true`) | Supported |
+| `kv_consumer` | Supported (`enable_lookup` defaults to `false`) | Supported only with `save_decode_cache=true`; otherwise the consumer is load-only |
+| `kv_both` | Supported | Supported |
+
+**Attention backend**
+
+| Attention backend | Layerwise |
+| :--- | :--- |
+| `mla_v1`, including its context-parallel variants | Supported |
+| `sfa_v1` | Supported |
+| DSA (`dsa_v1`, `dsa_v41`, `dsa_v41_flashmla`) | Supported |
+| GDN / QSA / KDA hybrid-model hooks | Supported for the models listed in [Layerwise and Sparse KV Cache Offloading](layerwise_and_sparse_kv_cache_offloading.md) |
+| `attention_v1`, `attention_int8_gqa` (plain GQA/MHA) | Unsupported — these backends have no layerwise hooks, so layerwise pooling must not be deployed with them |
+
+**Cache layout**
+
+| Cache layout | Layerwise |
+| :--- | :--- |
+| Single KV cache group | Supported |
+| Hybrid / multiple cache groups | Supported — Mooncake block-key hybrid per [Mooncake Layerwise Hybrid Attention](mooncake_hybrid_attention.md); Memcache/GVA shared buffers per model reuse policy |
+| MTP draft caches | Supported — draft caches are addressed as dedicated resident layers and are excluded from buffer reuse |
+| Sparse / non-`AttentionSpec` caches | Supported only where the model reuse policy allows them (for example SFA indexer caches); other specs keep native buffers and are excluded from reuse. HiSparse requires `use_layerwise=false` and is rejected otherwise |
+| Buffer reuse (`layerwise_num_shared_buffers`) | Supported on `kv_producer` with a registered model reuse policy; rejected elsewhere, including on the shared pool (`store_tp_size`) |
+
+**Parallelism**
+
+| Parallel configuration | Layerwise |
+| :--- | :--- |
+| Matching TP between pool peers | Supported |
+| TP mismatch between Prefill and Decode | Unsupported — rejected at initialization on both data planes |
+| PCP / DCP with matching sizes across P/D | Supported — Mooncake block-key additionally validates cache-group shapes and rejects sliding-window and align-state groups under DCP |
+| PCP / DCP mismatch across P/D | Unsupported — rejected at initialization |
+| PP | Supported, including uneven layer partitions; every stage must own layers in each cache group |
+| KVPP | Experimental for non-hybrid MLA/SFA models with `load_async=false` (see [KVPP](kvpp.md)); Mooncake layerwise DCP cannot be combined with `enable_kvpp` |
+
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
@@ -1789,7 +1841,9 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
-| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
+| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load. See the [layerwise support matrix](#layerwise-support-matrix) for supported combinations; unsupported backends (such as `yuanrong`) are rejected during initialization. Decode saving requires `save_decode_cache=true`. |
+| `layerwise_prefetch_layers` | int | `min(layerwise_num_shared_buffers, 8)` on Memcache/GVA (without buffer reuse the stage layer count takes the buffer count's place); `1` on Mooncake block-key | No | Positive integer, or a decimal string that parses losslessly to one | How many layers ahead layerwise loading submits KV fetches. `bool`, floats, empty or non-decimal strings, `0` and negative values are rejected during initialization, before transfer threads are created. |
+| `discard_partial_chunks` | bool | true | No | true / false | Whether trailing tokens shorter than the cache granularity are dropped from pool writes. The default is `true` in both normal and layerwise modes. |
 | `use_scheduler_lookup`{: #use-scheduler-lookup } | bool | false | No | true / false | Scheduler-side KV lookup reduces worker preparation before the forward pass. Requires `backend=memcache`, `use_layerwise=true`, the `mp` executor, and synchronized clocks across hosts. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |

@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_cache_views,
     get_layerwise_reuse_layout,
     get_physical_layer_index,
+    parse_layerwise_prefetch_layers,
 )
 
 
@@ -125,16 +126,37 @@ def test_invalid_layout_config_is_rejected():
         LayerwiseCacheConfig.parse(27, {"layerwise_independent_layers": "1,4"})
 
 
-def test_prefetch_count_can_be_overridden():
-    layout = LayerwiseCacheConfig.parse(
-        27,
-        {
-            "layerwise_num_shared_buffers": 6,
-            "layerwise_prefetch_layers": 3,
-        },
-    )
+@pytest.mark.parametrize(
+    ("extra_config", "expected"),
+    [
+        ({"layerwise_num_shared_buffers": 6, "layerwise_prefetch_layers": 3}, 3),
+        ({"layerwise_prefetch_layers": "3"}, 3),
+        ({"layerwise_prefetch_layers": " 12 "}, 12),
+    ],
+)
+def test_prefetch_count_can_be_overridden(extra_config, expected):
+    layout = LayerwiseCacheConfig.parse(27, extra_config)
 
-    assert layout.num_prefetch_layers == 3
+    assert layout.num_prefetch_layers == expected
+
+
+def test_prefetch_count_defaults_follow_shared_buffer_budget():
+    # Default is min(layerwise_num_shared_buffers, 8); without buffer reuse
+    # the stage layer count takes the buffer count's place.
+    assert LayerwiseCacheConfig.parse(27, {"layerwise_num_shared_buffers": 5}).num_prefetch_layers == 5
+    assert LayerwiseCacheConfig.parse(27, {"layerwise_num_shared_buffers": 12}).num_prefetch_layers == 8
+    assert LayerwiseCacheConfig.parse(27, stage_layers=range(3)).num_prefetch_layers == 3
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [True, False, 0, -1, 1.5, 2.0, float("inf"), float("nan"), "", " ", "abc", "1.5", "-1", "+3", [2]],
+)
+def test_prefetch_count_rejects_non_positive_integers(invalid_value):
+    with pytest.raises((TypeError, ValueError)):
+        LayerwiseCacheConfig.parse(27, {"layerwise_prefetch_layers": invalid_value})
+    with pytest.raises((TypeError, ValueError)):
+        parse_layerwise_prefetch_layers(invalid_value, default=1)
 
 
 def test_reuse_config_is_scoped_to_layerwise_backend_connector():

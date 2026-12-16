@@ -58,6 +58,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_layout,
     has_shared_kv_sources,
+    parse_layerwise_prefetch_layers,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
@@ -117,6 +118,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layerwise_data_plane = (
             self.layerwise_backend.layerwise_data_plane if self.layerwise_backend is not None else None
         )
+        if use_layerwise and self.layerwise_data_plane not in ("block_key", "gva"):
+            raise ValueError(
+                f"Backend {backend_name!r} does not support layerwise KV pooling: "
+                f"unsupported layerwise_data_plane={self.layerwise_data_plane!r}"
+            )
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
@@ -362,17 +368,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             self.num_prefetch_layers = layerwise_settings.num_prefetch_layers
         else:
-            self.num_prefetch_layers = 2
+            # Supported non-GVA key-based layerwise submits one layer ahead by
+            # default; the GVA branch above derives its default from the
+            # shared-buffer budget instead.
+            self.num_prefetch_layers = 1
             if self.use_layerwise:
-                prefetch_layers = self._extra_config.get("layerwise_prefetch_layers", 2)
-                if isinstance(prefetch_layers, bool):
-                    raise ValueError("layerwise_prefetch_layers must be a positive integer")
-                try:
-                    self.num_prefetch_layers = int(prefetch_layers)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("layerwise_prefetch_layers must be a positive integer") from exc
-                if self.num_prefetch_layers <= 0:
-                    raise ValueError("layerwise_prefetch_layers must be a positive integer")
+                self.num_prefetch_layers = parse_layerwise_prefetch_layers(
+                    self._extra_config.get("layerwise_prefetch_layers"),
+                    default=1,
+                )
         self._stagger_gva_reads = (
             self.pcp_size > 1
             and self.pcp_rank > 0
