@@ -144,6 +144,7 @@ def _leg(use_pool: bool, case_name: str):
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "HCCL_BUFFSIZE": "2048",
+        "HCCL_EXEC_TIMEOUT": "300",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)

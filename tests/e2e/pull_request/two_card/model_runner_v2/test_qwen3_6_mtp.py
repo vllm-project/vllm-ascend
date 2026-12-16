@@ -147,6 +147,7 @@ def _run_mtp_case(model_name: str, is_moe: bool, use_replayssm: bool) -> tuple[i
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_BUFFSIZE": "1024",
+        "HCCL_EXEC_TIMEOUT": "300",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",

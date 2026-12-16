@@ -93,6 +93,7 @@ def _check_gdn_verification_logprobs(base_seq, comp_seq, prompt_idx):
         "OMP_NUM_THREADS": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "HCCL_BUFFSIZE": "1024",
+        "HCCL_EXEC_TIMEOUT": "300",
         "TASK_QUEUE_ENABLE": "1",
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "LCCL_DETERMINISTIC": "1",
@@ -200,6 +201,7 @@ def _read_verification_cost_probe(worker):
 @patch.dict(
     os.environ,
     {
+        "HCCL_EXEC_TIMEOUT": "300",
         # collective_rpc transports the test-only cost probe callable across
         # the engine boundary; this fallback is needed only for this test.
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
