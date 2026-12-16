@@ -23,7 +23,7 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 ## Triggers and labels
 
-The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
+The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/ci run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
 
 Which tests run is decided by the labels and by the changed paths.
 
@@ -88,7 +88,7 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
 
-`tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
+`tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
 To see where a test is routed without opening a pull request:
 
@@ -114,7 +114,7 @@ python3 .github/workflows/scripts/select_tests.py \
 
 - Look at the log group of the failed test in the job log. Each test has its own group.
 - A test that fails on the main branch fails on your pull request for the same reason. Check the recent nightly runs before you debug your change.
-- Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/rerun` to run only the failed jobs again.
+- Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/ci rerun` to run only the failed jobs again.
 - When several pull requests fail in the same shared test, first suspect a recent change on the main branch that the test was rebased on.
 
 **The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`. Ask for it in a comment if nobody has. This only happens when the PR changes non-UT source code; a PR that only changes `tests/ut/` merges without a label.
