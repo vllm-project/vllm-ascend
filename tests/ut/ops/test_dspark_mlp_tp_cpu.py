@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -20,12 +21,12 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def load_definitions(path, names, scope, *, class_name=None):
-    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    body = ast.parse((ROOT / path).read_text(encoding="utf-8")).body
     if class_name is not None:
-        tree = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+        body = next(node.body for node in body if isinstance(node, ast.ClassDef) and node.name == class_name)
     nodes = [
         node
-        for node in tree.body
+        for node in body
         if getattr(node, "name", None) in names
         or isinstance(node, ast.AnnAssign)
         and isinstance(node.target, ast.Name)
@@ -203,7 +204,7 @@ def test_ag_sharded_swiglu_rs_matches_dense_for_distinct_and_idle_owners(runtime
 @pytest.mark.parametrize("method", ["dspark", "dflash"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_sync_is_enabled_only_for_the_adapted_draft_architectures(architecture, method, enabled):
-    ns = {"oproj_tp_enable": lambda: enabled}
+    ns: dict[str, Any] = {"oproj_tp_enable": lambda: enabled}
     load_definitions("vllm_ascend/utils.py", {"dspark_mlp_tp_enable"}, ns)
     draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture] if architecture else None))
     config = SimpleNamespace(speculative_config=SimpleNamespace(method=method, draft_model_config=draft))
@@ -291,7 +292,7 @@ def test_mlp_tp_agrees_on_query_pass_for_active_k0_and_idle_owners(enabled, skip
     cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "propose"]
     cls.bases = [ast.Name(id="Parent", ctx=ast.Load())]
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    ns = dict(
+    ns: dict[str, Any] = dict(
         Parent=Parent,
         torch=SimpleNamespace(from_numpy=np.asarray),
         dspark_mlp_tp_enable=lambda _: enabled,
@@ -313,5 +314,5 @@ def test_mlp_tp_agrees_on_query_pass_for_active_k0_and_idle_owners(enabled, skip
         draft.propose(
             batch, {}, {}, None, None, *[None] * 6, dp_sync_state=sync, num_speculative_tokens=local_k, dummy_run=dummy
         )
-    expected = ([0, 0, 0] if skip_drafts else [None, 3, None]) if enabled else [0, 3, None]
+    expected: list[int | None] = ([0, 0, 0] if skip_drafts else [None, 3, None]) if enabled else [0, 3, None]
     assert forwarded == expected
