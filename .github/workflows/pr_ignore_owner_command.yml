@@ -108,6 +108,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci ignore-owner` permission denied
@@ -223,6 +224,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
@@ -239,6 +241,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
@@ -255,6 +258,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
@@ -269,6 +273,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }}
@@ -283,6 +288,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · ${{ steps.cmd.outputs.accepted }} (gate re-run failed)

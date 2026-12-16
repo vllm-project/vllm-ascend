@@ -105,6 +105,13 @@ DOMAIN_ROUTES: dict[str, dict[str, RouteSpec]] = {
             required_any_label=("image-build",),
         ),
     },
+    "review": {
+        "run": RouteSpec("review", "run", "review-command", "pull-request", required_any_label=("ai-review",)),
+        "restart": RouteSpec("review", "restart", "review-command", "pull-request", required_any_label=("ai-review",)),
+        "waive": RouteSpec("review", "waive", "review-command", "pull-request", required_any_label=("ai-review",)),
+        "clean": RouteSpec("review", "clean", "review-command", "pull-request", required_any_label=("ai-review",)),
+        "stop": RouteSpec("review", "stop", "review-command", "pull-request", required_any_label=("ai-review",)),
+    },
     "pr": {
         "cherry-pick": RouteSpec("pr", "cherry-pick", "cherry-pick-command", "pull-request"),
         "revert": RouteSpec("pr", "revert", "revert-command", "pull-request"),
@@ -133,6 +140,10 @@ LEGACY_ALIASES: dict[str, RouteSpec] = {
     "revert": DOMAIN_ROUTES["pr"]["revert"],
     "main2main": DOMAIN_ROUTES["pr"]["main2main"],
     "wait-feedback": DOMAIN_ROUTES["issue"]["wait-feedback"],
+    "ai-review": DOMAIN_ROUTES["review"]["run"],
+    "ai-review-restart": DOMAIN_ROUTES["review"]["restart"],
+    "ai-review-waive": DOMAIN_ROUTES["review"]["waive"],
+    "ai-review-clean": DOMAIN_ROUTES["review"]["clean"],
 }
 
 
@@ -159,11 +170,25 @@ def parse_command(body: str) -> RouteMatch | RouteError | None:
         domain_map = DOMAIN_ROUTES[head]
         valid = ", ".join(f"`/{head} {k}`" for k in domain_map)
         if not tail:
+            if head == "review":
+                return RouteMatch(
+                    spec=domain_map["run"],
+                    args="",
+                    raw_command="/review",
+                    legacy_alias=False,
+                )
             return RouteError(f"Missing subcommand for `/{head}`. Supported commands: {valid}.")
         sub_parts = tail.split(maxsplit=1)
         action = sub_parts[0].lower()
         args = sub_parts[1].strip() if len(sub_parts) > 1 else ""
         if action not in domain_map:
+            if head == "review":
+                return RouteMatch(
+                    spec=domain_map["run"],
+                    args=tail,
+                    raw_command="/review",
+                    legacy_alias=False,
+                )
             return RouteError(f"Unknown subcommand `/{head} {action}`. Supported commands: {valid}.")
         spec = domain_map[action]
         if head == "ci" and action == "ignore-owner" and args.lower() == "clear":
@@ -231,6 +256,8 @@ def build_client_payload(
             "payload": {
                 "comment": {
                     "id": comment.get("id"),
+                    "body": (comment.get("body") or "")[:8000],
+                    "html_url": comment.get("html_url", ""),
                     "user": {"login": comment.get("user", {}).get("login", "")},
                 },
                 "issue": issue_payload,

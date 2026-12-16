@@ -86,6 +86,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` permission denied
@@ -100,6 +101,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` missing target branch
@@ -257,6 +259,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!TIP]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` completed
@@ -271,6 +274,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!TIP]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` branch refreshed
@@ -285,6 +289,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` skipped
@@ -299,6 +304,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` failed
@@ -313,6 +319,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr cherry-pick` failed

@@ -85,6 +85,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci run` permission denied
@@ -137,6 +138,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` skipped
@@ -246,6 +248,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` skipped
@@ -260,6 +263,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` awaiting approval
@@ -274,6 +278,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci run` failed (no E2E run started)
@@ -295,6 +300,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` ignored
@@ -309,6 +315,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/ci run` ignored
@@ -370,6 +377,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!NOTE]
             > **🤖 vLLM Ascend Bot** · `/ci run` accepted
@@ -385,6 +393,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci run` failed to start E2E

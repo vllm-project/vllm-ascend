@@ -103,6 +103,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr revert` permission denied
@@ -117,6 +118,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!WARNING]
             > **🤖 vLLM Ascend Bot** · `/pr revert` skipped
@@ -274,6 +276,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!TIP]
             > **🤖 vLLM Ascend Bot** · `/pr revert` completed
@@ -288,6 +291,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!TIP]
             > **🤖 vLLM Ascend Bot** · `/pr revert` branch refreshed
@@ -302,6 +306,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr revert` failed
@@ -316,6 +321,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr revert` failed
@@ -330,6 +336,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr revert` failed
@@ -344,6 +351,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
+
             ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/pr revert` failed

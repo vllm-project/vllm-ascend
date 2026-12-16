@@ -635,7 +635,7 @@ def test_authorize_labeled_guide_and_quota_reset(env_gh):
     assert guide_body.startswith(ai.GUIDE_MARKER)
     assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in guide_body
     assert "<details open>\n<summary>How to use AI Review</summary>" in guide_body
-    assert "`/ai-review` as a new PR comment" in guide_body
+    assert "`/review` as a new PR comment" in guide_body
     ai.command_feedback("repos/org/repo", req["guide_id"], "CAUTION", "Run failed", "[View run](https://r)")
     assert "[!WARNING]" not in fake.issue_comments[req["guide_id"]]["body"]
 
@@ -827,16 +827,63 @@ def test_authorize_clean_removes_only_ai_comments(env_gh, enabled):
     assert ai.authorize("repos/org/repo", denied) is None
     assert "Permission denied" in fake.issue_comments[denied["comment"]["id"]]["body"]
 
-    # A triager can remove AI comments and the passed label while preserving human comments.
+    # A triager can remove AI comments and the passed label when ai-review is enabled,
+    # and is blocked when the ai-review label is absent.
     clean_ev = fake.command_event("/ai-review-clean", actor="triager")
     assert ai.authorize("repos/org/repo", clean_ev) is None
+    clean_body = fake.issue_comments[clean_ev["comment"]["id"]]["body"]
+    if not enabled:
+        assert "Not enabled" in clean_body
+        assert guide["id"] in fake.issue_comments and summary_id in fake.issue_comments
+        return
     assert guide["id"] not in fake.issue_comments and summary_id not in fake.issue_comments
     assert human_issue["id"] in fake.issue_comments
     assert ai_root["id"] not in fake.pull_comments and ai_reply["id"] not in fake.pull_comments
     assert human_review["id"] in fake.pull_comments
     assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names
-    clean_body = fake.issue_comments[clean_ev["comment"]["id"]]["body"]
     assert "Removed 2 issue comment(s) and 2 review comment(s)." in clean_body
+
+
+def test_authorize_repository_dispatch_review_commands(env_gh):
+    fake, _ = env_gh
+    fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
+
+    def dispatch_event(action, body, *, actor="triager", args=""):
+        comment = fake.add_issue_comment(body, login=actor)
+        return {
+            "client_payload": {
+                "github": {
+                    "payload": {
+                        "comment": {
+                            "id": comment["id"],
+                            "body": body,
+                            "html_url": comment["html_url"],
+                            "user": {"login": actor},
+                        }
+                    }
+                },
+                "pull_request": {"number": fake.pull["number"]},
+                "slash_command": {"domain": "review", "action": action, "args": {"all": args}},
+            }
+        }
+
+    run_ev = dispatch_event("run", "/review check memory", actor="author", args="check memory")
+    req = ai.authorize("repos/org/repo", run_ev)
+    assert req is not None
+    assert req["command"] == "/review run"
+    assert req["argument"] == "check memory"
+
+    stop_denied = dispatch_event("stop", "/review stop", actor="author")
+    denied_id = stop_denied["client_payload"]["github"]["payload"]["comment"]["id"]
+    assert ai.authorize("repos/org/repo", stop_denied) is None
+    assert "Permission denied" in fake.issue_comments[denied_id]["body"]
+
+    stop_ev = dispatch_event("stop", "/review stop", actor="triager")
+    stop_id = stop_ev["client_payload"]["github"]["payload"]["comment"]["id"]
+    assert ai.authorize("repos/org/repo", stop_ev) is None
+    assert ai.AI_REVIEW_LABEL not in fake.label_names
+    assert ai.AI_REVIEW_PASSED_LABEL not in fake.label_names
+    assert "Stopped" in fake.issue_comments[stop_id]["body"]
 
 
 # --- 3. Interactions & git context collection ---
