@@ -763,23 +763,10 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         self.assertIs(out_x_3d, existing_x)
         self.assertIs(out_scale_3d, existing_scale_3d)
 
-    def test_glm5_next_declares_deepgemm_packed_weights(self):
-        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
-
-        cases = [
-            ("glm5_next", 32, 1, DeepGemmPackedWeights(1, "fp4xfp4")),
-            ("glm5_next_text", 32, 0, DeepGemmPackedWeights(0, "fp4xfp4")),
-            ("deepseek_v41", 32, 1, None),
-            ("qwen3_moe", 32, 1, None),
-            ("glm5_next_text", 64, 1, None),
-        ]
-        for model_type, group_size, shared, expected in cases:
-            with self.subTest(model_type=model_type, group_size=group_size):
-                config = create_mock_vllm_config()
-                config.quant_config.quant_description = {"group_size": group_size}
-                config.model_config = SimpleNamespace(
-                    hf_text_config=SimpleNamespace(model_type=model_type, n_shared_experts=shared)
-                )
+    def test_deepgemm_mega_moe_requires_group_size_32(self):
+        for group_size in (16, 32, 64):
+            with self.subTest(group_size=group_size):
+                config = create_mock_vllm_config(quant_description={"group_size": group_size})
                 with (
                     patch(
                         "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config",
@@ -788,7 +775,22 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
                     patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.require_mx_weight_format"),
                 ):
                     scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
-                self.assertEqual(scheme.deepgemm_packed_weights, expected)
+                self.assertFalse(hasattr(scheme, "deepgemm_packed_weights"))
+
+                layer = nn.Module()
+                layer.moe_config = SimpleNamespace(deepgemm_mega_moe=True)
+                if group_size != 32:
+                    with self.assertRaisesRegex(ValueError, "group_size=32"):
+                        scheme.process_weights_after_loading(layer)
+                else:
+                    fake_adapter = object()
+                    with patch(
+                        "vllm_ascend.ops.fused_moe.deepgemm_mega_moe.DeepGemmExperts",
+                        return_value=fake_adapter,
+                    ) as mock_experts:
+                        scheme.process_weights_after_loading(layer)
+                    mock_experts.assert_called_once_with(layer)
+                    self.assertIs(layer._deepgemm_mega_moe, fake_adapter)
 
     def test_process_weights_delegates_to_deepgemm_without_cann_reshape(self):
         layer = nn.Module()

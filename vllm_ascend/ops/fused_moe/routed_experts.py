@@ -44,6 +44,7 @@ from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
@@ -399,6 +400,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self,
         *args,
         n_shared_experts: int = 0,
+        deepgemm_packed_weights: DeepGemmPackedWeights | None = None,
         **kwargs,
     ):
         with expert_offload_weights(self, get_ascend_config()):
@@ -411,6 +413,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
         self.n_shared_experts = n_shared_experts
+        self.deepgemm_packed_weights = deepgemm_packed_weights
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
         self.global_redundant_expert_num: int = 0

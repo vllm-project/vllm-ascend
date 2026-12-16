@@ -29,7 +29,6 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
@@ -58,18 +57,6 @@ def _use_compressed_tensors_mxfp4_weight_names() -> bool:
 
     get_name = getattr(quant_config, "get_name", None)
     return callable(get_name) and get_name() == COMPRESSED_TENSORS_METHOD
-
-
-def _is_glm5_next_model(hf_config: Any) -> bool:
-    """Identify verified GLM-5.3 (glm5_next) configs for native W4A4 DeepGEMM MegaMoE."""
-    model_types = ("glm5_next", "glm5_next_text")
-    if isinstance(hf_config, dict):
-        return hf_config.get("model_type") in model_types or _is_glm5_next_model(hf_config.get("text_config"))
-    return (
-        getattr(type(hf_config), "model_type", None) in model_types
-        or getattr(hf_config, "model_type", None) in model_types
-        or (getattr(hf_config, "text_config", None) is not None and _is_glm5_next_model(hf_config.text_config))
-    )
 
 
 def _rename_packed_weight_parameter(layer: torch.nn.Module, weight_name: str) -> None:
@@ -247,13 +234,6 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         # Stored on scheme because supports_fused_activation(activation) does not receive layer.
         self._swiglu_oai_weight_ready = False
-        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
-        # Gate native W4A4 DeepGEMM MegaMoE on the verified GLM-5.3 checkpoint layout.
-        self.deepgemm_packed_weights = (
-            DeepGemmPackedWeights(num_shared_experts=getattr(text, "n_shared_experts", None) or 0, mma_type="fp4xfp4")
-            if self.group_size == 32 and _is_glm5_next_model(text)
-            else None
-        )
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         return super().supports_fused_activation(activation) or (
@@ -373,6 +353,10 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         _rename_packed_weight_parameter(layer, "w2_weight")
         moe_config = getattr(layer, "moe_config", None)
         if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            if self.group_size != 32:
+                raise ValueError(
+                    f"Native W4A4 DeepGEMM MegaMoE requires MXFP4 group_size=32, got group_size={self.group_size}."
+                )
             from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
 
             # The native packer consumes the original checkpoint weights and scales.

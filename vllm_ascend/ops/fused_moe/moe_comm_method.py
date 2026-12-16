@@ -77,7 +77,11 @@ def get_moe_comm_method(
 def setup_moe_comm_method(
     moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
 ):
-    moe_config.deepgemm_packed_weights = packed_weights
+    expected_mma_type = DEEPGEMM_MEGA_MOE_MMA_TYPES.get(quant_type)
+    matched_packed_weights = (
+        packed_weights if packed_weights is not None and packed_weights.mma_type == expected_mma_type else None
+    )
+    moe_config.deepgemm_packed_weights = matched_packed_weights
     # The weight loader and the model's communication snapshot must agree per layer.
     # POD (`deep_gemm_mega_moe_opt`) targets W4A8 checkpoints via `deep_gemm_pod`
     # and must not accept native W4A4 checkpoints.
@@ -86,7 +90,7 @@ def setup_moe_comm_method(
     )
     moe_config.deepgemm_mega_moe = (
         moe_config.ep_size > 1
-        and packed_weights is not None
+        and matched_packed_weights is not None
         and is_deepgemm_mega_moe_requested()
         and is_supported_quant
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)

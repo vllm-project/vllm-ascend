@@ -1337,3 +1337,17 @@ def test_w4a4_apply_quantizes_fp4_and_optional_shared_fp8_with_rint(context, sha
         assert torch.all(adapter.buffer.shared_l1_acts_sf[:2].view(torch.uint8) == 128)
     assert dependency.fp8_fp4_mega_moe.call_args.kwargs["mma_type"] == "fp4xfp4"
     assert "y_fp4" not in dependency.fp8_fp4_mega_moe.call_args.kwargs
+
+
+@pytest.mark.parametrize("declared_by_adapter", [True, False])
+def test_runner_prefers_model_adapter_packed_weight_declaration(declared_by_adapter):
+    from vllm_ascend.ops.fused_moe import fused_moe
+
+    adapter_layout = DeepGemmPackedWeights(1, mma_type="fp4xfp4")
+    scheme_layout = DeepGemmPackedWeights(2)
+    routed_experts = SimpleNamespace(
+        deepgemm_packed_weights=adapter_layout if declared_by_adapter else None,
+        quant_method=SimpleNamespace(quant_method=SimpleNamespace(deepgemm_packed_weights=scheme_layout)),
+    )
+    resolved = fused_moe._resolve_deepgemm_packed_weights(routed_experts)
+    assert resolved is (adapter_layout if declared_by_adapter else scheme_layout)

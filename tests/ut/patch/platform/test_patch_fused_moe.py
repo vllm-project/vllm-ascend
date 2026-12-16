@@ -132,6 +132,7 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
     router = _Router()
     runner = SimpleNamespace(router=router)
     original_factory = MagicMock(return_value=runner)
+    packed_weights = object()
 
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
@@ -142,6 +143,7 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
             router=router,
             n_shared_experts=2,
             routed_experts_cls=_CustomRoutedExperts,
+            routed_experts_args={"deepgemm_packed_weights": packed_weights},
         )
 
     assert result is runner
@@ -156,6 +158,7 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
     assert adapted_cls.__init__ is AscendRoutedExperts.__init__
     assert adapted_cls.weight_loader is _CustomRoutedExperts.weight_loader
     assert kwargs["routed_experts_args"]["n_shared_experts"] == 2
+    assert kwargs["routed_experts_args"]["deepgemm_packed_weights"] is packed_weights
     assert patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts) is adapted_cls
     assert patch_fused_moe._adapt_routed_experts_cls(AscendRoutedExperts) is AscendRoutedExperts
 
