@@ -251,6 +251,28 @@ def test_rows_are_independent():
     assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
 
 
+def test_plan_is_built_once_per_forward_and_shared_by_followers(monkeypatch):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    follower = _HashableNamespace(
+        dummy_batch=False, draft_layer=False, runtime=_HashableNamespace(is_group_leader=False)
+    )
+    context = object()
+    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
+    # One forward: the leader builds the plan, the follower reuses it, so both
+    # see the same first-fill flags.
+    plan = ops.plan_for_forward(cache, leader, _make_metadata([1], [256]))
+    assert plan.is_first_fill.tolist() == [1]
+    assert ops.plan_for_forward(follower, leader, _make_metadata([1], [256])) is plan
+    # The next forward is a new context: the plan is rebuilt (incremental now).
+    context = object()
+    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [257])).is_first_fill.tolist() == [0]
+    # A forward whose leader did not run must not reuse the previous plan.
+    context = object()
+    assert ops.plan_for_forward(follower, leader, _make_metadata([1], [258])) is None
+
+
 def test_hma_page_stride_scales_device_tables():
     # Two dense pages per block: resident and hot ids address the dense alias,
     # the host source table keeps raw block ids.
