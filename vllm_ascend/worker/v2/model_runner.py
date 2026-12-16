@@ -110,6 +110,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
+from vllm_ascend.models import is_dmtp_draft
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
@@ -629,7 +630,11 @@ class NPUModelRunner(GPUModelRunner):
             max_metadata_reqs = (
                 self.pcp_manager.input_buffers.max_num_reqs if self.pcp_manager is not None else self.max_num_reqs
             ) + 1
-            metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
+            metadata_groups = [
+                *self.attn_groups,
+                *getattr(self.speculator, "attn_groups", []),
+                *getattr(self.speculator, "native_attn_groups", []),
+            ]
             initialize_kernel_block_table_buffers(
                 (group for groups in metadata_groups for group in groups),
                 max_metadata_reqs,
@@ -1612,7 +1617,12 @@ class NPUModelRunner(GPUModelRunner):
         if callable(initialize_cpu_lengths):
             initialize_cpu_lengths(self)
 
-        draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
+        draft_backends = [
+            group.backend
+            for attr in ("attn_groups", "native_attn_groups")
+            for groups in getattr(self.speculator, attr, [])
+            for group in groups
+        ]
         # FA3 consumes corrected device lengths. The full class name distinguishes
         # it from fa_v1 without importing the optional FA3 package.
         self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
@@ -1683,9 +1693,14 @@ class NPUModelRunner(GPUModelRunner):
                 return (
                     architecture == "Qwen3_5ForConditionalGeneration"
                     and spec is not None
-                    and spec.method == "dflash"
                     and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                    and (
+                        (
+                            spec.method == "dflash"
+                            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                        )
+                        or (getattr(spec, "custom_method", None) == "dmtp" and is_dmtp_draft(spec))
+                    )
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )

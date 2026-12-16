@@ -922,6 +922,15 @@ class NPUPlatform(Platform):
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
+        from vllm_ascend.models import is_dmtp_draft
+
+        spec = vllm_config.speculative_config
+        if getattr(spec, "custom_method", None) == "dmtp" or is_dmtp_draft(spec):
+            from vllm_ascend.worker.v2.spec_decode.dmtp.config import validate_dmtp_engine_config
+
+            validate_dmtp_engine_config(vllm_config)
+            if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+                raise ValueError("DMTP requires the standard tensor-parallel LM head.")
 
         # 6.Update compilation / cudagraph modes (ascend_config -> vllm_config).
         _update_compilation_modes(vllm_config, ascend_config)
@@ -2368,8 +2377,12 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         return True
     if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
-    # DFlash keeps the target model config while loading the draft.
+    # Both DMTP components are loaded under the target model config.
     spec = config.speculative_config
+    if getattr(spec, "custom_method", None) == "dmtp":
+        from vllm_ascend.models import is_dmtp_draft
+
+        return backends.model_tag in ("backbone", "dflash_head", "dmtp_native_mtp") and is_dmtp_draft(spec)
     return (
         backends.model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"

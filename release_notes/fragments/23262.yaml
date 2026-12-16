@@ -1,0 +1,13 @@
+pr: 23262
+entries:
+  - category: feature
+    hardware: [A3]
+    text: >-
+      Added experimental Qwen3.6-27B DMTP speculative decoding on Ascend A3
+      with the `Piggy12/Qwen3.6-27B-DMTP` draft model and `method: dmtp`.
+      The native MTP layer proposes one token and DFlash2 proposes six.
+      This requires the shared KV cache implementation in vLLM PR #71185.
+      The BF16 TP2 configuration supports text inputs and standard verification
+      with greedy or random target sampling. The draft length is fixed at seven.
+      Non-eager execution requires a compatible `flash_attn_npu_3` installation.
+      Use `--enforce-eager` to disable ACL graphs.
