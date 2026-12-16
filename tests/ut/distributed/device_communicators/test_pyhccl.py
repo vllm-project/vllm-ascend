@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -97,6 +98,7 @@ class TestPyHcclCommunicator(TestBase):
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 collective()
 
+    @patch("torch.Stream", SimpleNamespace)
     @patch("torch.npu.Stream")
     def test_broadcast_generic_stream(self, npu_stream):
         comm = PyHcclCommunicator.__new__(PyHcclCommunicator)
