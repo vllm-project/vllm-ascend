@@ -11,6 +11,7 @@
 estimated_times:
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
+  tests/e2e/pull_request/one_card/test_glm5next_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py: 600
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py: 30
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py: 30
@@ -135,7 +136,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_deepseek_multistream_moe.py: 160
   tests/e2e/pull_request/two_card/test_disaggregated_encoder.py: 150
   tests/e2e/pull_request/two_card/test_ec_mooncake_encoder_output.py: 250
-  tests/e2e/pull_request/two_card/test_gpt_oss_distributed.py: 160
   tests/e2e/pull_request/two_card/test_hixl_eplb_registration.py: 310
   tests/e2e/pull_request/two_card/test_group_coordinator_destroy_npu.py: 60
   tests/e2e/pull_request/two_card/rlhf/consistency/test_moe_routing_replay.py: 900

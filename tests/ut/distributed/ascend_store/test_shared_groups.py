@@ -107,11 +107,9 @@ def test_worker_ownership_survives_scheduler_projection(draft_first):
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
     scheduler_config = generate_scheduler_kv_cache_config([worker_config])
     assert list(target_group_specs(group)) == ["target"]
-    from vllm_ascend.utils import vllm_version_is
 
-    # Only the release lane compresses each group to one representative.
     projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))
-    assert (projected != ["target"]) == vllm_version_is("0.34.0")
+    assert projected == ["target"]
     assert list(target_group_specs(group)) == ["target"]  # original remains intact
 
 

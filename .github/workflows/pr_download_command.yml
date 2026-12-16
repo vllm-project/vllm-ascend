@@ -64,7 +64,7 @@ jobs:
     name: Download models and datasets
     runs-on: linux-amd64-cpu-1-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     # The wait below is capped at 3h; this only protects against a stuck step.
     timeout-minutes: 210
     steps:

@@ -38,7 +38,6 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend._310p.worker.v2.spec_utils import set_draft_step_host
 from vllm_ascend.compilation.updatable_graph import SharedSource, UpdatableGraph
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
@@ -178,7 +177,7 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
         self._decode_step_hidden_states = torch.empty_like(self.speculator.hidden_states[: self.max_num_reqs])
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
 
-            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool | None = None):
+            def create_forward_fn(desc: BatchExecutionDescriptor):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 num_tokens_across_dp = (
@@ -250,8 +249,7 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                     # Persist sampled drafts and feedback hidden states into staging buffers.
                     self._decode_step_draft_tokens[:num_reqs].copy_(draft_tokens[:num_reqs])
                     self._decode_step_hidden_states[:num_reqs].copy_(hidden_states[:num_reqs])
-                    is_capture = (warmup is False) if vllm_version_is("0.34.0") else cg_mode == CUDAGraphMode.FULL
-                    if is_capture:
+                    if cg_mode == CUDAGraphMode.FULL:
                         self._decode_capture_attn_metadata[desc] = attn_metadata
 
                 return run
