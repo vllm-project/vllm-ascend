@@ -340,6 +340,21 @@ def test_native_decode_skips_warmup_and_capture_forwards(monkeypatch):
     assert ops.plan_for_forward(cache, leader, _make_metadata([1], [259])).is_first_fill.tolist() == [1]
 
 
+def test_capture_forwards_never_build_a_plan(monkeypatch):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    context = object()
+    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
+    metadata = _make_metadata([1], [256])
+    metadata.hisparse_for_capture = True
+    # Warmup/graph-capture forwards must fall back: a plan built from their
+    # dummy rows would freeze host-computed state into the captured graph.
+    assert ops.plan_for_forward(cache, leader, metadata) is None
+    metadata.hisparse_for_capture = False
+    assert ops.plan_for_forward(cache, leader, metadata).is_first_fill.tolist() == [1]
+
+
 def test_hma_page_stride_scales_device_tables():
     # Two dense pages per block: resident and hot ids address the dense alias,
     # the host source table keeps raw block ids.

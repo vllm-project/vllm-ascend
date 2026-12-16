@@ -583,7 +583,16 @@ class AscendHiSparseFusedOps:
         forward without its leader therefore finds no plan and falls back
         instead of reusing the previous forward's.
         """
-        if attn_metadata is None or cache.dummy_batch or cache.draft_layer or leader.draft_layer:
+        if (
+            attn_metadata is None
+            or cache.dummy_batch
+            or cache.draft_layer
+            or leader.draft_layer
+            or getattr(attn_metadata, "hisparse_for_capture", False)
+        ):
+            # Warmup/capture forwards must fall back to the resolver: a plan
+            # built from their dummy rows would freeze host-computed plan
+            # state (source rows, first-fill flags) inside the captured graph.
             return None
         context = get_forward_context()
         if context is not self._plan_context:
