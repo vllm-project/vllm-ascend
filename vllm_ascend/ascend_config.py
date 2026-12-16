@@ -735,7 +735,6 @@ class AscendConfig:
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
-            "enable_sparse_sfa_fp4": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
             "ascend_compilation_config": {
@@ -828,14 +827,8 @@ class AscendConfig:
       options consumed by the factory before schema validation.
     - ``refresh`` forces reconstruction of the cached singleton config.
     - Pure-derived fields computed automatically and not user-settable:
-      ``pd_tp_ratio``, ``pd_head_ratio``, ``num_head_replica``, and the
-      four sparse-cache switches (``enable_sparse_sfa_c8``,
-      ``enable_sparse_sfa_fp4``, ``enable_sparse_li_c8``,
-      ``enable_sparse_li_c4``).
-      The SFA switches follow ``--kv-cache-dtype`` and the LI switches
-      follow ``--indexer-kv-dtype``; a value set here is overwritten
-      during derivation, so set the CLI flag instead. They are listed in
-      the example above only to show their resulting defaults.
+      ``enable_sp_by_pass``, ``pd_tp_ratio``, ``pd_head_ratio``,
+      ``num_head_replica``.
     - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
       ``recompute_scheduler_enable``, ``short_request_first_config``,
       ``batch_job_sched_config``) still resolve,
@@ -1241,10 +1234,6 @@ class AscendConfig:
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
         self.enable_sparse_sfa_fp4 = cache_dtype == "fp4" and use_sparse_sfa
-        if cache_dtype == "fp4" and not use_sparse_sfa:
-            raise ValueError(
-                "--kv-cache-dtype fp4 stores the packed FP4 SFA main cache and requires an SFA/kpool-indexer model."
-            )
         indexer_kv_dtype = vc.attention_config.indexer_kv_dtype
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
@@ -1427,9 +1416,9 @@ class AscendConfig:
     def _validate_sparse_sfa_fp4_cache(self, vllm_config: VllmConfig) -> None:
         if not self.enable_sparse_sfa_fp4:
             return
-        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+        from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 
-        if not get_current_hardware_profile().supports(HardwareCapability.SFA_PACKED_FP4_CACHE):
+        if not get_current_hardware_profile().supports_weight_format(WeightFormat.FP4):
             raise NotImplementedError(
                 "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
                 "the current hardware profile."
@@ -2416,6 +2405,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # and the model's sparse-attention support,not additional config.
         "enable_sparse_li_c4",
         "enable_sparse_sfa_turboquant",
+        "enable_sparse_sfa_fp4",
         "pd_tp_ratio",
         "pd_head_ratio",
         "num_head_replica",

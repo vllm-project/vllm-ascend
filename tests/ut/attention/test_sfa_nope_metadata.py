@@ -778,11 +778,6 @@ def _fp4_plan_metadata(query_num_tokens=2, capacity=4):
     )
 
 
-def _fp4_plan_namespace(plan=None):
-    """Stand-in for the cann_ops_transformer namespace holding the FP4 ops."""
-    return SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
-
-
 def test_sparse_mla_fp4_dispatches_quant_mode_4(monkeypatch):
     # The compute op runs mode 4, while the metadata plan uses mode 1.
     seen = {}
@@ -792,11 +787,7 @@ def test_sparse_mla_fp4_dispatches_quant_mode_4(monkeypatch):
         return (torch.zeros(query.shape[0], query.shape[1], 512, dtype=query.dtype),)
 
     monkeypatch.setattr(sparse_mla, "build_smla_metadata", lambda *args, **kwargs: args[1])
-    monkeypatch.setattr(
-        sparse_mla,
-        "_cann_ops_transformer",
-        lambda: SimpleNamespace(mixed_quant_sparse_flash_mla=op),
-    )
+    monkeypatch.setattr(sfa.DeviceOperator, "mixed_quant_sparse_flash_mla", op)
     cache = torch.zeros(2, 128, 1, get_sfa_fp4_packed_head_dim(512), dtype=torch.uint8)
     indices = torch.tensor([[[7, 6, -1]], [[2, -1, -1]]], dtype=torch.int32)
     metadata = SimpleNamespace(
@@ -843,7 +834,7 @@ def test_fp4_plan_pins_the_cmp_only_operator_arguments(monkeypatch):
         seen["args"], seen["kwargs"] = args, kwargs
         return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
 
-    monkeypatch.setattr(sparse_mla, "_cann_ops_transformer", lambda: _fp4_plan_namespace(plan=plan))
+    monkeypatch.setattr(sfa.DeviceOperator, "mixed_quant_sparse_flash_mla_metadata", plan)
     metadata = _fp4_plan_metadata()
     topk_length = torch.zeros(2, dtype=torch.int32)
 

@@ -365,10 +365,7 @@ class AscendMLAAttention(MLAAttention):
             not use_packed_sfa and not use_fa_quant and bool(getattr(self.impl, "enable_sparse_sfa_hif8", False))
         )
         use_sfa_fp4 = (
-            not use_packed_sfa
-            and not use_fa_quant
-            and not use_sfa_hif8
-            and bool(getattr(self.impl, "enable_sparse_sfa_fp4", False))
+            not use_packed_sfa and not use_fa_quant and bool(getattr(self.impl, "enable_sparse_sfa_fp4", False))
         )
         head_size = spec.head_size
         dtype = spec.dtype

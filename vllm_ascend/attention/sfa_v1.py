@@ -1,7 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from functools import lru_cache
-from importlib import import_module
+from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -122,13 +120,6 @@ FP4_MQSMLA_QUANT_MODE = 4
 FP4_MQSMLA_ROPE_HEAD_DIM = 64
 
 
-@lru_cache(maxsize=1)
-def _cann_ops_transformer():
-    """Return the CANN transformer op namespace, importing it on first use."""
-    import_module("cann_ops_transformer")
-    return torch.ops.cann_ops_transformer
-
-
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
 
 
@@ -183,7 +174,7 @@ def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_l
 
 def generate_fp4_cmp_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length):
     """CMP-only plan for the packed FP4 NoPE operator (no ori_kv)."""
-    return _cann_ops_transformer().mixed_quant_sparse_flash_mla_metadata(
+    return DeviceOperator.mixed_quant_sparse_flash_mla_metadata(
         num_heads_q=num_heads,
         num_heads_kv=1,
         head_dim=head_dim,
@@ -351,7 +342,7 @@ def sparse_mla(
                 raise ValueError(
                     f"The packed FP4 sparse MLA reads the top-k buffer as an int32 operand, got {cmp_indices.dtype}."
                 )
-            fp4_result = _cann_ops_transformer().mixed_quant_sparse_flash_mla(
+            fp4_result = DeviceOperator.mixed_quant_sparse_flash_mla(
                 query.contiguous(),
                 FP4_MQSMLA_QUANT_MODE,
                 cmp_kv=cache,
@@ -465,9 +456,6 @@ class SparseMLAMetadataState:
         if self.use_smla:
             config = get_ascend_config()
             self.use_smla = not (config.enable_sparse_sfa_c8 or config.enable_sparse_sfa_turboquant)
-        self.use_fp4 = bool(getattr(get_ascend_config(), "enable_sparse_sfa_fp4", False))
-        if self.use_fp4:
-            self.use_smla = True
         self.block_size = kernel_block_size
         self.table_stride = 1
         cache_block_size = vllm_config.cache_config.block_size
@@ -678,11 +666,6 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
 
             return customize_hisparse_source_spec(spec)
-        if spec.cache_dtype_str == "fp4":
-            kv_lora_rank = getattr(spec, "kv_lora_rank", None)
-            row_bytes = get_sfa_fp4_packed_head_dim(kv_lora_rank if kv_lora_rank is not None else spec.head_size)
-            if spec.state_content_bytes != row_bytes and spec.head_size != row_bytes:
-                return replace(spec, state_content_bytes=row_bytes)
         return spec
 
     @staticmethod
@@ -1202,7 +1185,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
 
-        self.enable_sparse_sfa_fp4 = bool(getattr(ascend_config, "enable_sparse_sfa_fp4", False))
+        self.enable_sparse_sfa_fp4 = self.kv_cache_dtype == "fp4"
         if self.enable_sparse_sfa_fp4:
             self.sfa_fp4_kv_row_bytes = get_sfa_fp4_packed_head_dim(self.kv_lora_rank, FP4_KV_QUANT_GROUP_SIZE)
 
@@ -1651,7 +1634,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if self.enable_sparse_sfa_fp4:
                 if values.shape[0]:
                     cache_bytes = cache.view(torch.uint8) if cache.dtype is torch.int8 else cache
-                    _cann_ops_transformer().kv_compress_epilog(
+                    DeviceOperator.kv_compress_epilog(
                         cache_bytes.view(-1, self.sfa_fp4_kv_row_bytes),
                         values.to(torch.bfloat16),
                         slots[: values.shape[0]].contiguous(),

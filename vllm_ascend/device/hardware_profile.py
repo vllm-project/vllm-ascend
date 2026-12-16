@@ -105,8 +105,6 @@ class HardwareCapability(Enum):
     DSV4_COMPRESSED_CACHE = auto()
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
     DSV41_PACKED_CACHE = auto()
-    # Store the SFA main KV cache in packed FP4.
-    SFA_PACKED_FP4_CACHE = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
     # Separate inverse-rotation MatMul followed by a chunked fused A3 gate.
@@ -255,7 +253,9 @@ class WeightFormat(Enum):
     which one a device means. The MX members keep their OCP names because they
     name a format *and* a scale scheme: ``MXFP8`` is ``FP8`` with one ``E8M0``
     scale per 32 elements, and ``MXFP4`` is the FP4 E2M1 element format with the
-    same scaling. ``INT4`` covers the integer 4-bit matmul that both ``W4A8``
+    same scaling. ``FP4`` names the E2M1 element format on its own, which the
+    packed FP4 cache uses with a per-group bf16 scale rather than ``E8M0``.
+    ``INT4`` covers the integer 4-bit matmul that both ``W4A8``
     (int4 weights, int8 activations) and ``W4A4`` (int4 weights and activations)
     build on; it is not interchangeable with the block-scaled ``MXFP4``.
 
@@ -273,6 +273,7 @@ class WeightFormat(Enum):
     HIF8 = auto()
     MXFP8 = auto()
     MXFP4 = auto()
+    FP4 = auto()
 
 
 class AttentionBackendFamily(Enum):
@@ -407,10 +408,11 @@ _STANDARD_WEIGHT_FORMATS = frozenset(
 # A2/A3/A5 run int4 weights through the W4A8 quantized matmul; 310P only ships
 # INT8 quantized kernels.
 _INT4_WEIGHT_FORMATS = _STANDARD_WEIGHT_FORMATS | {WeightFormat.INT4}
-# A5 adds the FP8 and block-scaled MX formats on top of the int4 set.
+# A5 adds the FP8/FP4 and block-scaled MX formats on top of the int4 set.
 _FP8_WEIGHT_FORMATS = _INT4_WEIGHT_FORMATS | {
     WeightFormat.FP8,
     WeightFormat.HIF8,
+    WeightFormat.FP4,
     WeightFormat.MXFP8,
     WeightFormat.MXFP4,
 }
@@ -592,7 +594,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DSV41_PACKED_CACHE,
-                    HardwareCapability.SFA_PACKED_FP4_CACHE,
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
                     HardwareCapability.DEEPGEMM_MEGA_MHC,

@@ -230,7 +230,7 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
 @pytest.mark.parametrize("prefix_caching", [False, True])
 def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     """A packed FP4 latent row must keep the runner's block size."""
-    config = _config(prefix_caching=prefix_caching, mamba_cache_mode="align" if prefix_caching else "none")
+    config = _config(prefix_caching=prefix_caching)
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     config.cache_config.cache_dtype = "fp4"
     config.cache_config.user_specified_block_size = False
@@ -260,33 +260,30 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     backend = SimpleNamespace(
         get_preferred_block_size=lambda _default: 128,
         get_supported_kernel_block_sizes=lambda: [128],
-        customize_spec=AscendSFABackend.customize_spec,
     )
     config.compilation_config = SimpleNamespace(static_forward_context={})
 
-    native_verify = None if vllm_version_is("0.34.0") else MambaModelConfig.verify_and_update_config
     with (
-        patch.object(MambaModelConfig, "verify_and_update_config", wraps=native_verify),
+        patch.object(MambaModelConfig, "verify_and_update_config", wraps=MambaModelConfig.verify_and_update_config),
         patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
         patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
     ):
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
-        assert config.cache_config.block_size == 128
-        assert config.cache_config.mamba_page_size_padded is None
-
-        # Derive the page from the model's declared shapes, not a literal.
+        # The patch sizes the packed FP4 page itself, so the geometry is already
+        # settled here rather than being left to the backend.
         mamba_raw_page_size = sum(
             math.prod(shape) * get_dtype_size(dtype)
             for shape, dtype in zip(mamba_shapes, mamba_dtypes, strict=True)
         )
         runner_block_size = 14336
+        assert config.cache_config.block_size == runner_block_size
+        assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
+
         for _ in range(2):
             config.cache_config.block_size = backend.get_preferred_block_size(128)
             NPUPlatform._align_hybrid_block_size(config, backend)
             assert config.cache_config.block_size == runner_block_size
-            # Read it back from the config so this holds whatever alignment picks.
             assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
-            assert config.cache_config.mamba_page_size_padded is None
             assert config.cache_config.block_size // 4 % 16 == 0
             expected_mamba_block_size = runner_block_size if prefix_caching else config.model_config.max_model_len
             assert config.cache_config.mamba_block_size == expected_mamba_block_size

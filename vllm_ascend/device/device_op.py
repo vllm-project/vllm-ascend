@@ -842,6 +842,37 @@ class BaseDeviceAdaptor:
             )
         return torch_npu.npu_kv_quant_sparse_flash_attention(**kwargs)
 
+    # ===== Packed FP4 NoPE sparse MLA (CANN mixed_quant_sparse_flash_mla) =====
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_mixed_quant_sparse_flash_mla_ops():
+        import_module("cann_ops_transformer")
+        namespace = torch.ops.cann_ops_transformer
+        return (
+            namespace.mixed_quant_sparse_flash_mla_metadata,
+            namespace.mixed_quant_sparse_flash_mla,
+            namespace.kv_compress_epilog,
+        )
+
+    @staticmethod
+    def mixed_quant_sparse_flash_mla_metadata(**kwargs) -> torch.Tensor:
+        """Build the CMP-only plan for the packed FP4 NoPE operator."""
+        metadata_op, _, _ = BaseDeviceAdaptor._load_cann_mixed_quant_sparse_flash_mla_ops()
+        return metadata_op(**kwargs)
+
+    @staticmethod
+    def mixed_quant_sparse_flash_mla(q, quant_mode, **kwargs):
+        """Run the packed FP4 NoPE sparse MLA operator."""
+        _, attention_op, _ = BaseDeviceAdaptor._load_cann_mixed_quant_sparse_flash_mla_ops()
+        return attention_op(q, quant_mode, **kwargs)
+
+    @staticmethod
+    def kv_compress_epilog(cache, x, slot_mapping, **kwargs) -> None:
+        """Quantize and scatter KV rows into the packed cache layout."""
+        _, _, epilog_op = BaseDeviceAdaptor._load_cann_mixed_quant_sparse_flash_mla_ops()
+        epilog_op(cache, x, slot_mapping, **kwargs)
+
     # ===== SWA / Compressor KV Scatter =====
 
     @staticmethod

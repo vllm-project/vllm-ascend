@@ -176,6 +176,7 @@ _INT4_WEIGHT_FORMATS = _STANDARD_WEIGHT_FORMATS | {WeightFormat.INT4}
 _FP8_WEIGHT_FORMATS = _INT4_WEIGHT_FORMATS | {
     WeightFormat.FP8,
     WeightFormat.HIF8,
+    WeightFormat.FP4,
     WeightFormat.MXFP8,
     WeightFormat.MXFP4,
 }
