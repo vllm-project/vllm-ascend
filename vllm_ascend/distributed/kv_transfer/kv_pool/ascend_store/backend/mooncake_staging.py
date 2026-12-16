@@ -31,16 +31,18 @@ class _HostStaging:
     def __init__(self) -> None:
         self.buffer = mmap.mmap(-1, _HOST_STAGING_BYTES)
         self.base = ctypes.addressof(ctypes.c_ubyte.from_buffer(self.buffer))
-        self.lock = threading.Lock()
 
 
 class MooncakeHostStaging:
-    """Stage Host transfers in DDR and pass device buffers directly to the Store SDK."""
+    """Stage Host transfers in DDR and manage mixed buffer registrations."""
 
     def __init__(self, store: Any, close_store: Callable[[], None]) -> None:
         self.store = store
         self._close_store = close_store
         self.ready = False
+        # Backend holds the direction lock through the entire Host or Device transfer.
+        self.send_lock = threading.Lock()
+        self.recv_lock = threading.Lock()
         self._host_spans: list[tuple[int, int]] = []
         self._registered: list[int] = []
         self._send = _HostStaging()
@@ -83,63 +85,43 @@ class MooncakeHostStaging:
         addrs: list[list[int]],
         sizes: list[list[int]],
         config: Any,
-        *,
-        memory_location: MemoryLocation | None,
     ) -> list[bool]:
         if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("Mooncake bulk PUT requires one buffer list per key")
-        with self._send.lock:
-            if not self.ready:
-                raise RuntimeError("Mooncake staging is not registered")
-            if memory_location is MemoryLocation.DEVICE:
-                return self._put(keys, addrs, sizes, config)
-            if memory_location is not MemoryLocation.HOST:
-                raise ValueError(f"Unsupported Mooncake PUT memory location: {memory_location!r}")
-            result = []
-            for batch, staged in self._iter_host_staging_batches(addrs, sizes, self._send):
-                lengths = sizes[batch]
-                for dst, src, parts in zip(staged, addrs[batch], lengths, strict=True):
-                    self._copy_key(dst, src, parts)
-                result.extend(self._put(keys[batch], staged, lengths, config))
+        result = []
+        for batch, staged in self._iter_host_staging_batches(addrs, sizes, self._send):
+            lengths = sizes[batch]
+            for dst, src, parts in zip(staged, addrs[batch], lengths, strict=True):
+                self._copy_key(dst, src, parts)
+            codes = self._transfer_batch(
+                "Mooncake bulk PUT", keys[batch], self.store.batch_put_from_multi_buffers, staged, lengths, config
+            )
+            result.extend(rc == 0 for rc in codes)
         return result
-
-    def _put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], config: Any) -> list[bool]:
-        codes = self._transfer_batch(
-            "Mooncake bulk PUT", keys, self.store.batch_put_from_multi_buffers, addrs, sizes, config
-        )
-        return [rc == 0 for rc in codes]
 
     def get(
         self,
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
-        *,
-        memory_location: MemoryLocation | None,
     ) -> list[int]:
         if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("Mooncake bulk GET requires one buffer list per key")
-        with self._recv.lock:
-            if not self.ready:
-                raise RuntimeError("Mooncake staging is not registered")
-            if memory_location is MemoryLocation.DEVICE:
-                return self._get(keys, addrs, sizes)
-            if memory_location is not MemoryLocation.HOST:
-                raise ValueError(f"Unsupported Mooncake GET memory location: {memory_location!r}")
-            results = []
-            for batch, staged in self._iter_host_staging_batches(addrs, sizes, self._recv):
-                lengths = sizes[batch]
-                codes = self._get(keys[batch], staged, lengths)
-                for dst, src, parts, code in zip(addrs[batch], staged, lengths, codes, strict=True):
-                    if code == 0:
-                        self._copy_key(dst, src, parts)
-                results.extend(codes)
+        results = []
+        for batch, staged in self._iter_host_staging_batches(addrs, sizes, self._recv):
+            lengths = sizes[batch]
+            counts = self._transfer_batch(
+                "Mooncake bulk GET", keys[batch], self.store.batch_get_into_multi_buffers, staged, lengths
+            )
+            codes = self.get_statuses(counts, lengths)
+            for dst, src, parts, code in zip(addrs[batch], staged, lengths, codes, strict=True):
+                if code == 0:
+                    self._copy_key(dst, src, parts)
+            results.extend(codes)
         return results
 
-    def _get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> list[int]:
-        codes = self._transfer_batch(
-            "Mooncake bulk GET", keys, self.store.batch_get_into_multi_buffers, addrs, sizes
-        )
+    @staticmethod
+    def get_statuses(codes: list[int], sizes: list[list[int]]) -> list[int]:
         # Unlike MemCache, Mooncake returns a byte count on GET. A short read
         # must fail the import; otherwise the coordinator could publish partial KV.
         return [rc if rc < 0 else (0 if rc == sum(parts) else -1) for rc, parts in zip(codes, sizes, strict=True)]
@@ -198,7 +180,7 @@ class MooncakeHostStaging:
     def shutdown(self) -> None:
         # The pool normally joins both threads first. Also exclude concurrent
         # copies during registration rollback and in-place recovery.
-        with self._recv.lock, self._send.lock:
+        with self.recv_lock, self.send_lock:
             if self._send.buffer.closed:
                 return
             self.ready = False

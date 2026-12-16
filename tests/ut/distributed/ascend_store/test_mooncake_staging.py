@@ -106,15 +106,13 @@ def test_host_put_packs_payload_without_copying_gaps_and_reuses_bounded_buffer(r
         [[host_ptr, host_ptr + 8], [host_ptr + 18]],
         [[4, 6], [10]],
         None,
-        memory_location=MemoryLocation.HOST,
     )
     assert seen == [(["a"], [b"abcdijklmn"]), (["b"], [b"stuvwx0123"])]
 
 
 def test_get_preserves_key_order_and_does_not_publish_short_host_read(registered):
-    bulk, sdk, host, device = registered
+    bulk, sdk, host, _ = registered
     host_ptr = ctypes.addressof(host)
-    device_ptr = ctypes.addressof(device)
 
     def load(keys, addrs, sizes):
         for ptrs, lengths in zip(addrs, sizes):
@@ -127,19 +125,14 @@ def test_get_preserves_key_order_and_does_not_publish_short_host_read(registered
         ["short", "good"],
         [[host_ptr], [host_ptr + 8]],
         [[8], [8]],
-        memory_location=MemoryLocation.HOST,
     ) == [-1, 0]
-    assert bulk.get(["index"], [[device_ptr]], [[8]], memory_location=MemoryLocation.DEVICE) == [0]
     assert host.raw[:16] == b"........kkkkkkkk"
-    assert device.raw == b"kkkkkkkk"
 
 
-@pytest.mark.parametrize("location", [MemoryLocation.HOST, MemoryLocation.DEVICE])
 @pytest.mark.parametrize("operation", ["get", "put"])
 @pytest.mark.parametrize("result", [[-800], [-1], [], [0, 0], None, TimeoutError(), RuntimeError("submit failed")])
-def test_unconfirmed_transfer_exits_before_reuse(registered, monkeypatch, location, operation, result):
-    bulk, sdk, host, device = registered
-    target = host if location is MemoryLocation.HOST else device
+def test_unconfirmed_transfer_exits_before_reuse(registered, monkeypatch, operation, result):
+    bulk, sdk, target, _ = registered
     ptr = ctypes.addressof(target)
     before = target.raw
     method = sdk.batch_get_into_multi_buffers if operation == "get" else sdk.batch_put_from_multi_buffers
@@ -151,9 +144,9 @@ def test_unconfirmed_transfer_exits_before_reuse(registered, monkeypatch, locati
     monkeypatch.setattr(mooncake_staging, "os", SimpleNamespace(_exit=exit_worker))
     with pytest.raises(SystemExit):
         if operation == "get":
-            bulk.get(["key"], [[ptr]], [[8]], memory_location=location)
+            bulk.get(["key"], [[ptr]], [[8]])
         else:
-            bulk.put(["key"], [[ptr]], [[8]], None, memory_location=location)
+            bulk.put(["key"], [[ptr]], [[8]], None)
     exit_worker.assert_called_once_with(1)
     assert target.raw == before
     sdk.close.assert_not_called()
@@ -164,6 +157,9 @@ def test_unconfirmed_transfer_exits_before_reuse(registered, monkeypatch, locati
 @pytest.mark.parametrize("operation", ["get", "put"])
 def test_shutdown_waits_for_transfers_and_blocks_new_calls(registered, location, operation):
     bulk, sdk, host, device = registered
+    backend = make_backend(sdk, bulk)
+    backend._lazy_init = False
+    backend._build_replicate_config = Mock(return_value=None)
     ptr = ctypes.addressof(host if location is MemoryLocation.HOST else device)
     entered, release, closing = threading.Event(), threading.Event(), threading.Event()
 
@@ -174,8 +170,8 @@ def test_shutdown_waits_for_transfers_and_blocks_new_calls(registered, location,
 
     def transfer():
         if operation == "get":
-            return bulk.get(["key"], [[ptr]], [[8]], memory_location=location)
-        return bulk.put(["key"], [[ptr]], [[8]], None, memory_location=location)
+            return backend.get(["key"], [[ptr]], [[8]], memory_location=location)
+        return backend.put(["key"], [[ptr]], [[8]], None, memory_location=location)
 
     def shutdown():
         closing.set()
@@ -197,16 +193,15 @@ def test_shutdown_waits_for_transfers_and_blocks_new_calls(registered, location,
         for task in closing_calls:
             task.result(timeout=5)
     sdk.close.assert_called_once_with()
-    with pytest.raises(RuntimeError, match="not registered"):
-        transfer()
+    assert transfer() is (None if operation == "get" else False)
 
 
 def test_missing_object_does_not_disable_store(registered):
     bulk, sdk, host, _ = registered
     sdk.batch_get_into_multi_buffers.return_value = [-704]
-    assert bulk.get(["missing"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST) == [-704]
+    assert bulk.get(["missing"], [[ctypes.addressof(host)]], [[8]]) == [-704]
     sdk.batch_get_into_multi_buffers.return_value = [8]
-    assert bulk.get(["next"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST) == [0]
+    assert bulk.get(["next"], [[ctypes.addressof(host)]], [[8]]) == [0]
     sdk.close.assert_not_called()
 
 
@@ -214,20 +209,19 @@ def test_confirmed_put_failure_allows_retry(registered):
     bulk, sdk, host, _ = registered
     sdk.batch_put_from_multi_buffers.side_effect = [[-600], [0]]
     for expected in [False, True]:
-        assert bulk.put(["key"], [[ctypes.addressof(host)]], [[8]], None, memory_location=MemoryLocation.HOST) == [
-            expected
-        ]
+        assert bulk.put(["key"], [[ctypes.addressof(host)]], [[8]], None) == [expected]
 
 
 def test_unknown_memory_location_rejected_before_copy_or_sdk(registered, monkeypatch):
     bulk, sdk, host, _ = registered
+    backend = make_backend(sdk, bulk)
     memmove = Mock()
     monkeypatch.setattr(ctypes, "memmove", memmove)
     args = (["bad"], [[ctypes.addressof(host)]], [[8]])
     with pytest.raises(ValueError, match="PUT memory location"):
-        bulk.put(*args, None, memory_location="host")
+        backend.put(*args, memory_location="host")
     with pytest.raises(ValueError, match="GET memory location"):
-        bulk.get(*args, memory_location="host")
+        backend.get(*args, memory_location="host")
     memmove.assert_not_called()
     sdk.batch_put_from_multi_buffers.assert_not_called()
     sdk.batch_get_into_multi_buffers.assert_not_called()
@@ -237,7 +231,7 @@ def test_unknown_memory_location_rejected_before_copy_or_sdk(registered, monkeyp
 def test_invalid_host_geometry_never_reaches_sdk(registered, offset, size, message):
     bulk, sdk, host, _ = registered
     with pytest.raises(ValueError, match=message):
-        bulk.get(["bad"], [[ctypes.addressof(host) + offset]], [[size]], memory_location=MemoryLocation.HOST)
+        bulk.get(["bad"], [[ctypes.addressof(host) + offset]], [[size]])
     sdk.batch_get_into_multi_buffers.assert_not_called()
 
 
@@ -316,6 +310,31 @@ def test_backend_routes_buffers(routing_backend, memory_location):
     assert (get_address != address) is uses_host_staging
 
 
+@pytest.mark.parametrize("routing_backend", [True], indirect=True)
+@pytest.mark.parametrize("result", [[-800], [-1], [], [0, 0], None, TimeoutError(), RuntimeError("submit failed")])
+def test_indexer_reuses_device_failure_handling(routing_backend, result):
+    backend, _, device = routing_backend
+    args = (["index"], [[ctypes.addressof(device)]], [[8]])
+    sdk = backend.store
+    sdk.batch_put_from_multi_buffers.side_effect = [result, [0]]
+    sdk.batch_get_into_multi_buffers.side_effect = [result, [8]]
+    expected = [rc >= 0 for rc in result] if isinstance(result, list) else False
+    assert backend.put(*args, memory_location=MemoryLocation.DEVICE) == expected
+    expected_get = result if isinstance(result, list) and len(result) == 1 else None
+    assert backend.get(*args, memory_location=MemoryLocation.DEVICE) == expected_get
+    assert backend.put(*args, memory_location=MemoryLocation.DEVICE) == [True]
+    assert backend.get(*args, memory_location=MemoryLocation.DEVICE) == [0]
+
+
+@pytest.mark.parametrize("routing_backend", [True, False], indirect=True)
+@pytest.mark.parametrize("count", [0, 4, 8])
+def test_indexer_checks_length_without_changing_ordinary_get(routing_backend, count):
+    backend, host, device = routing_backend
+    backend.store.batch_get_into_multi_buffers.return_value = [count]
+    result = backend.get(["index"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE)
+    assert result == ([-1] if host is not None and count != 8 else [0])
+
+
 @pytest.mark.parametrize(
     ("routing_backend", "memory_location", "error", "message"),
     [
@@ -359,6 +378,8 @@ def test_shutdown_error_keeps_staging_only_if_store_is_live(method, close_status
 
 def test_host_get_completes_while_host_put_waits_in_sdk(registered):
     bulk, sdk, host, _ = registered
+    backend = make_backend(sdk, bulk)
+    backend._build_replicate_config = Mock(return_value=None)
     entered, release = threading.Event(), threading.Event()
     host_ptr = ctypes.addressof(host)
 
@@ -376,11 +397,13 @@ def test_host_get_completes_while_host_put_waits_in_sdk(registered):
     sdk.batch_put_from_multi_buffers.side_effect = put
     sdk.batch_get_into_multi_buffers.side_effect = get
     with ThreadPoolExecutor(2) as executor:
-        sending = executor.submit(bulk.put, ["send"], [[host_ptr]], [[8]], None, memory_location=MemoryLocation.HOST)
+        sending = executor.submit(
+            backend.put, ["send"], [[host_ptr]], [[8]], memory_location=MemoryLocation.HOST
+        )
         try:
             assert entered.wait(5)
             receiving = executor.submit(
-                bulk.get, ["recv"], [[host_ptr + 8]], [[8]], memory_location=MemoryLocation.HOST
+                backend.get, ["recv"], [[host_ptr + 8]], [[8]], memory_location=MemoryLocation.HOST
             )
             assert receiving.result(timeout=3) == [0]
             assert host.raw[:16] == b"........kkkkkkkk"
@@ -401,8 +424,8 @@ def test_host_key_capacity_is_checked_before_sdk(registered, operation, parts):
 
     def transfer():
         if operation == "get":
-            return bulk.get(["boundary"], [addrs], [parts], memory_location=MemoryLocation.HOST)
-        return bulk.put(["boundary"], [addrs], [parts], None, memory_location=MemoryLocation.HOST)
+            return bulk.get(["boundary"], [addrs], [parts])
+        return bulk.put(["boundary"], [addrs], [parts], None)
 
     if sum(parts) <= 16:
         assert transfer() == ([0] if operation == "get" else [True])
@@ -417,7 +440,7 @@ def test_invalid_later_host_key_does_not_issue_earlier_batch(registered):
     bulk, sdk, host, _ = registered
     ptr = ctypes.addressof(host)
     with pytest.raises(ValueError, match="staging capacity"):
-        bulk.get(["first", "bad"], [[ptr], [ptr]], [[8], [17]], memory_location=MemoryLocation.HOST)
+        bulk.get(["first", "bad"], [[ptr], [ptr]], [[8], [17]])
     sdk.batch_get_into_multi_buffers.assert_not_called()
 
 

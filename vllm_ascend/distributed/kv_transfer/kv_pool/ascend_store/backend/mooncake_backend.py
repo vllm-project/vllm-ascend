@@ -857,12 +857,23 @@ class MooncakeBackend(Backend):
         # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; mooncake placement is governed by its own replicate config.
         staging = self._host_staging
-        if staging is not None:
+        if staging is None:
+            if memory_location is MemoryLocation.HOST:
+                raise RuntimeError("Mooncake Host buffers have not been registered")
+            return self._put_device(keys, addrs, sizes)
+
+        with staging.send_lock:
             if not staging.ready:
                 return False
-            return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
-        if memory_location is MemoryLocation.HOST:
-            raise RuntimeError("Mooncake Host buffers have not been registered")
+            if memory_location is MemoryLocation.HOST:
+                return staging.put(keys, addrs, sizes, self._build_replicate_config())
+            if memory_location is MemoryLocation.DEVICE:
+                return self._put_device(keys, addrs, sizes)
+            raise ValueError(f"Unsupported Mooncake PUT memory location: {memory_location!r}")
+
+    def _put_device(
+        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
+    ) -> list[bool] | bool:
         self.ensure_initialized()
         assert self.store is not None
         try:
@@ -905,12 +916,23 @@ class MooncakeBackend(Backend):
         memory_location: MemoryLocation | None = None,
     ):
         staging = self._host_staging
-        if staging is not None:
+        if staging is None:
+            if memory_location is MemoryLocation.HOST:
+                raise RuntimeError("Mooncake Host buffers have not been registered")
+            return self._get_device(keys, addrs, sizes)
+
+        with staging.recv_lock:
             if not staging.ready:
                 return None
-            return staging.get(keys, addrs, sizes, memory_location=memory_location)
-        if memory_location is MemoryLocation.HOST:
-            raise RuntimeError("Mooncake Host buffers have not been registered")
+            if memory_location is MemoryLocation.HOST:
+                return staging.get(keys, addrs, sizes)
+            if memory_location is MemoryLocation.DEVICE:
+                return self._get_device(keys, addrs, sizes)
+            raise ValueError(f"Unsupported Mooncake GET memory location: {memory_location!r}")
+
+    def _get_device(
+        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
+    ) -> list[int] | None:
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
@@ -941,6 +963,9 @@ class MooncakeBackend(Backend):
                     error_codes,
                 )
                 logger.debug("Failed to get key details. keys=%s, result=%s", keys, res_list)
+            if self._host_staging is not None:
+                # Validate Indexer bytes before normalizing successful reads to zero.
+                return self._host_staging.get_statuses(res_list, sizes)
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0
