@@ -664,7 +664,7 @@ that includes that change to get the optimization with the same serving flags.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --no-enable-prefix-caching \
+        --enable-prefix-caching \
         --no-swa-bounded-replay \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
@@ -840,7 +840,7 @@ that includes that change to get the optimization with the same serving flags.
     - On Prefill, enable local prefix caching and `--swa-bounded-replay`.
       After a prefix hit, the engine reuses cached non-SWA blocks and
       recomputes the trailing SWA window.
-    - On Decode, disable local prefix caching and set
+    - On Decode, enable local prefix caching and set
       `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
       scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
     - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
@@ -1770,8 +1770,8 @@ Select the tab for the target hardware.
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
     On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
-    `86`. Keep the recompute scheduler enabled and disable both local prefix
-    caching and SWA bounded replay.
+    `86`. Keep local prefix caching and the recompute scheduler enabled,
+    and disable SWA bounded replay.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
@@ -1923,7 +1923,7 @@ Select the tab for the target hardware.
         --enable-auto-tool-choice \
         --trust-remote-code \
         --renderer-num-workers 4 \
-        --no-enable-prefix-caching \
+        --enable-prefix-caching \
         --no-swa-bounded-replay \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
@@ -2108,7 +2108,7 @@ Select the tab for the target hardware.
     [Section 6.1](#61-text-request). Check the P/D logs for successful KV transfer.
 
     Send a long prompt to populate the pool, then reuse its prefix with a
-    different suffix. Local prefix caching is enabled on Prefill, so an
+    different suffix. Local prefix caching is enabled in this recipe, so an
     HBM cache hit alone does not demonstrate Memcache reuse. For an external-pool
     validation run, start all Prefill ranks with `--no-enable-prefix-caching`,
     populate the pool, and then repeat the prefix. Restore
