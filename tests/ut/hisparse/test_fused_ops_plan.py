@@ -340,25 +340,30 @@ def test_native_decode_skips_warmup_and_capture_forwards(monkeypatch):
     assert ops.plan_for_forward(cache, leader, _make_metadata([1], [259])).is_first_fill.tolist() == [1]
 
 
-def test_capture_forwards_record_a_side_effect_free_plan(monkeypatch):
+def test_capture_forwards_derive_rows_from_the_live_state_buffer(monkeypatch):
     ops = _make_ops()
     cache, leader = _make_handles()
-    cache.runtime.request_state_indices[0] = 0
-    contexts = iter((object(), object(), object()))
+    contexts = iter((object(), object(), object(), object()))
     monkeypatch.setattr(fused_ops, "get_forward_context", lambda: next(contexts))
     metadata = _make_metadata([1], [256])
     metadata.hisparse_for_capture = True
+    # The capture batch is unbound through the live buffer, not a baked mask:
+    # request_state_indices is allocated all -1 and the connector first writes
+    # it on a real step, so the recorded kernels see zero valid rows without
+    # doing work or touching LIM's history.
     plan = ops.plan_for_forward(cache, leader, metadata)
-    # A capture forward records the kernel bindings without doing any work or
-    # touching LIM's history: every row takes the unbound path, so the
-    # recorded kernels see zero valid rows and each replay re-derives the
-    # real rows from the live input buffers.
     assert plan is not None
     assert plan.num_valid_rows.tolist() == [0]
     assert ops.pool_entries[:1].tolist() == [ops.max_num_reqs]
     assert ops._seen_state.tolist() == [-1] * ops._seen_state.numel()
-    metadata.hisparse_for_capture = False
-    assert ops.plan_for_forward(cache, leader, metadata).is_first_fill.tolist() == [1]
+    # A bound row stays valid under the capture flag: an op baked at capture
+    # time (zeros_like) replays forever and would null every real decode.
+    cache.runtime.request_state_indices[0] = 0
+    bound = ops.plan_for_forward(cache, leader, metadata)
+    assert bound.num_valid_rows.tolist() == [1]
+    # First fill for the newly bound row; the next call is incremental.
+    assert bound.is_first_fill.tolist() == [1]
+    assert ops.plan_for_forward(cache, leader, metadata).is_first_fill.tolist() == [0]
 
 
 def test_hma_page_stride_scales_device_tables():

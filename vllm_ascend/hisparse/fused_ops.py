@@ -524,14 +524,15 @@ class AscendHiSparseFusedOps:
         # residency: null every table entry so the kernels find neither
         # resident pages nor a hot budget for them, and send their pool entries
         # to the scratch row instead of state row 0.
+        # A capture forward records kernel bindings only: request_state_indices
+        # is allocated all -1 and the connector first writes it on a real
+        # scheduled step, so the capture batch is naturally unbound (null
+        # tables, zero valid rows, history scatters on the scratch slot) and
+        # every replay re-derives the real rows from this live buffer, as the
+        # resolver's own graph input does. The masking must stay input-derived:
+        # an op baked at capture time (e.g. zeros_like here) replays forever
+        # and would null every real decode.
         active_valid = raw_state_rows >= 0
-        if getattr(attn_metadata, "hisparse_for_capture", False):
-            # A capture forward only records kernel bindings: mask every row
-            # to the unbound path so the history scatters land on the scratch
-            # slot, the tables null out and num_valid_rows is zero. The
-            # recorded kernels do no work, and every replay re-derives the
-            # real rows from the live input buffers this chain reads.
-            active_valid = torch.zeros_like(active_valid)
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
         tables = self._block_table_buffer(
