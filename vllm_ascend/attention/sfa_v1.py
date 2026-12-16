@@ -517,7 +517,7 @@ class AscendSFABackend(AttentionBackend):
                 AscendSFAPCPDCPMetadataBuilder,
             )
 
-            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            if is_pcp_enabled(vllm_config):
                 return AscendSFAPCPDCPMetadataBuilder
             return AscendSFADCPMetadataBuilder
         return AscendSFAMetadataBuilder

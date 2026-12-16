@@ -1185,7 +1185,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.use_mla_rope = kwargs.get("use_mla_rope", True)
         self.vllm_config = get_current_vllm_config()
         self.use_pcp = is_pcp_enabled(self.vllm_config)
-        self.use_dcp = self.vllm_config.parallel_config.decode_context_parallel_size > 1
+        self.use_dcp = is_dcp_enabled(self.vllm_config)
         self.is_pcp_decode_sharded = self.use_pcp and self.vllm_config.parallel_config.pcp_shard_decode_requests
         # NoPE/RoPE staging pages and local slot indices for sharded PCP decode.
         # Layers reuse this scratch in execution order and keep separate history KV caches.

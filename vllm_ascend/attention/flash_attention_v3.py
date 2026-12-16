@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
+    is_pcp_enabled,
     notify_kv_cache_written,
     split_decodes_and_prefills,
 )
@@ -190,7 +191,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        if is_pcp_enabled(vllm_config):
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
         self.max_num_reqs = get_cp_max_num_reqs(vllm_config)

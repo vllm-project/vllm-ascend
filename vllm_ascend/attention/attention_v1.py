@@ -51,6 +51,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
     _select_seq_lens,
+    is_pcp_enabled,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -601,10 +602,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         **kwargs,
     ) -> None:
         self.vllm_config = get_current_vllm_config()
-        if (
-            attn_type == AttentionType.ENCODER_ONLY
-            and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-        ):
+        if attn_type == AttentionType.ENCODER_ONLY and is_pcp_enabled(self.vllm_config):
             raise NotImplementedError(
                 "Bidirectional (ENCODER_ONLY) attention does not support prefill context parallelism (PCP): each "
                 "PCP rank only holds its slice of the prompt and the encoder attention path does not gather the "

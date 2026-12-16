@@ -29,6 +29,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.attention.utils import is_dcp_enabled
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
@@ -227,8 +228,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 or self.sfa_qsfa_tile_size != 128
             ):
                 raise ValueError("HiSparse C8 requires native INT8/E4M3FN NoPE512/RoPE64 with FP32 scales")
-        parallel = self.vllm_config.parallel_config
-        if parallel.decode_context_parallel_size > 1:
+        if is_dcp_enabled(self.vllm_config):
             raise ValueError("Ascend HiSparse does not support DCP")
         builder = kwargs.get("index_group_builder")
         if builder is None:
