@@ -1,4 +1,0 @@
-pr: 26583
-entries:
-  - category: bugfix
-    text: Reduced the risk of virtual address exhaustion on A3 when HiSparse speculative decoding switches from graph replay to eager execution.
