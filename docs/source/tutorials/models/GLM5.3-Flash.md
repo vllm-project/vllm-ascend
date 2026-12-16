@@ -1685,8 +1685,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     linear-attention state, and `AscendStoreConnector`
     requires `mamba_cache_mode=align`; the model configuration selects this mode
     when prefix caching is enabled. Keep the hybrid KV cache manager enabled.
-    For `AscendStoreConnector`, set `use_layerwise=true` on Prefill and
-    `use_layerwise=false` on Decode.
+    Set `use_layerwise=true` for `AscendStoreConnector` on both roles.
+    Prefill reads from and writes to the pool. Decode keeps `enable_lookup=false`
+    and receives KV cache through `MooncakeConnectorV2`.
 
     Replace the final `--kv-transfer-config` argument in `run_p.sh` with the
     following fragment. Keep the pool-specific overrides above and
@@ -1720,9 +1721,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       }'
     ```
 
-    Replace the final `--kv-transfer-config` argument in `run_d.sh` with the
-    following fragment. Keep the pool-specific overrides above, including
-    MTP3 without ReplaySSM, and `FULL_DECODE_ONLY` graph mode.
+    In `run_d.sh`, set `--compilation-config '{"cudagraph_mode": "PIECEWISE"}'`
+    for layerwise `AscendStoreConnector`. Keep MTP3 without ReplaySSM and
+    replace the final `--kv-transfer-config` argument with the following fragment.
 
     ```shell
       --kv-transfer-config \
@@ -1742,7 +1743,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
               "kv_role": "kv_consumer",
               "kv_connector_extra_config": {
                 "backend": "memcache",
-                "use_layerwise": false,
+                "use_layerwise": true,
                 "enable_lookup": false,
                 "lookup_rpc_port": '"$((37100 + $4))"'
               }
