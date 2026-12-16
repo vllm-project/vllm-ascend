@@ -725,8 +725,10 @@ class TestNPUWorker(TestBase):
                     )
                 ),
             ),
-            patch("vllm_ascend.worker.worker.init_workspace_manager"),
-            patch("vllm_ascend.worker.worker.report_usage_stats") as report_usage_stats,
+            patch(
+                "vllm.v1.worker.gpu_worker.Worker._init_workspace_and_model_runner",
+                new=lambda self: setattr(self, "model_runner", self._make_model_runner()),
+            ),
             patch("vllm_ascend.worker.v2.utils.torch_cuda_wrapper", wrapper),
             patch("vllm.v1.worker.mm_encoder_model_runner.MMEncoderModelRunner") as mm_encoder_runner,
         ):
@@ -740,7 +742,6 @@ class TestNPUWorker(TestBase):
         wrapper_context.__enter__.assert_called_once_with()
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, mm_encoder_runner.return_value)
-        report_usage_stats.assert_not_called()
 
     def test_memory_utilization_resolves_default_and_preserves_explicit_budget(self):
         from vllm_ascend.worker.worker import NPUWorker
