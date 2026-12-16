@@ -1,0 +1,7 @@
+pr: 26488
+entries:
+  - category: bugfix
+    text: >-
+      Fixed DeepSeek V4.1 Flash startup and rebalancing failures when using DSpark
+      speculative decoding with dynamic expert load balancing (`--enable-eplb`).
+      Draft experts now load the correct weights when draft replicas are enabled.
