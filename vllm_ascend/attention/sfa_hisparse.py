@@ -774,8 +774,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
             urma_group = getattr(cache.runtime.cache_ops, "urma_group", None)
-            swap_in = urma_group.select_swap_in(cache, metadata) if urma_group is not None else resolve_residency
-            physical = swap_in(
+            if urma_group is not None:
+                resolve_residency = urma_group.select_swap_in(cache, metadata, resolve_residency)
+            physical = resolve_residency(
                 metadata.req_id_per_token[:num_decode],
                 block_table=host_block_table,
                 logical_topk_indices=logical[:num_decode],

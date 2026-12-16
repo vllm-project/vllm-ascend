@@ -202,11 +202,11 @@ class UrmaGroup:
             return None
         return followers
 
-    def select_swap_in(self, cache, metadata):
-        """Wrap leader swap_in so the three follower gathers are batched onto URMA."""
+    def select_swap_in(self, cache, metadata, resolve_residency):
+        """Wrap the selected residency resolver so the three follower gathers are batched onto URMA."""
         followers = self._eligible_followers(cache, metadata)
         if followers is None:
-            return cache.swap_in
+            return resolve_residency
 
         leader = cache.runtime
 
@@ -214,7 +214,7 @@ class UrmaGroup:
             capture = _GroupCapture(leader, followers)
             token = self._capture.set(capture)
             try:
-                result = cache.swap_in(*args, **kwargs)
+                result = resolve_residency(*args, **kwargs)
             finally:
                 self._capture.reset(token)
             if capture.next_follower not in (0, len(followers)):

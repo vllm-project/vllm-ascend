@@ -29,7 +29,7 @@ class _Stream:
         return False
 
 
-def _make_case():
+def _make_case(resolver_name):
     dispatch = urma_group.UrmaGroup()
     device = torch.device("cpu")
     copy_stream = _Stream(device)
@@ -66,8 +66,8 @@ def _make_case():
         runtime=leader,
         prefetch_decode_group=True,
         index_group_caches=members,
-        swap_in=fake_swap_in,
     )
+    setattr(cache, resolver_name, fake_swap_in)
     members[0] = cache
     metadata = SimpleNamespace(
         num_prefills=0,
@@ -80,8 +80,10 @@ def _make_case():
 
 
 @pytest.mark.parametrize("condition", ["eager", "piecewise", "mixed", "draft", "short", "unarmed", "too_many_rows"])
-def test_ineligible_keeps_original(condition):
-    case = _make_case()
+@pytest.mark.parametrize("resolver_name", ["swap_in", "resolve_residency"])
+def test_ineligible_keeps_original(condition, resolver_name):
+    case = _make_case(resolver_name)
+    resolver = getattr(case.cache, resolver_name)
     if condition == "eager":
         case.mode.cudagraph_runtime_mode = CUDAGraphMode.NONE
         case.leader.backend.is_current_stream_capturing = lambda: False
@@ -97,11 +99,13 @@ def test_ineligible_keeps_original(condition):
         case.metadata.num_decode_tokens = case.metadata.num_actual_tokens = 1025
     scope = nullcontext() if condition == "unarmed" else urma_sync.capture_scope(SimpleNamespace())
     with patch.object(urma_group, "get_forward_context", return_value=case.mode), scope:
-        assert case.dispatch.select_swap_in(case.cache, case.metadata) is case.cache.swap_in
+        assert case.dispatch.select_swap_in(case.cache, case.metadata, resolver) is resolver
 
 
-def test_standalone_select_swap_in_and_gather_follower():
-    case = _make_case()
+@pytest.mark.parametrize("resolver_name", ["swap_in", "resolve_residency"])
+def test_standalone_select_swap_in_and_gather_follower(resolver_name):
+    case = _make_case(resolver_name)
+    resolver = getattr(case.cache, resolver_name)
     calls = []
     ticket = urma_sync.LayerWaits(case.group.copy_stream)
     ticket.payload_events = [[SimpleNamespace()], [SimpleNamespace()], [SimpleNamespace()]]
@@ -118,8 +122,8 @@ def test_standalone_select_swap_in_and_gather_follower():
         patch.object(torch, "npu", SimpleNamespace(current_stream=lambda *_: compute), create=True),
         urma_sync.capture_scope(graph),
     ):
-        swap_in = case.dispatch.select_swap_in(case.cache, case.metadata)
-        assert swap_in is not case.cache.swap_in
+        swap_in = case.dispatch.select_swap_in(case.cache, case.metadata, resolver)
+        assert swap_in is not resolver
         assert swap_in() == "physical"
         for follower in case.group.followers:
             urma_sync.wait_for_follower(follower.cache_ops)

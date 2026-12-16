@@ -3,8 +3,8 @@
 """Unit tests for single-stream device-descriptor HiSparse URMA prefetch."""
 
 import contextlib
-from types import SimpleNamespace as NS
 import unittest
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import torch
@@ -84,9 +84,12 @@ class DevicePrefetchTest(unittest.TestCase):
         producer = NS(stream_id=99, device=torch.device("cpu"))
         bank = torch.empty((3, 128), dtype=torch.uint8)
         npu = NS(Event=lambda: NS())
-        with self.assertRaisesRegex(RuntimeError, "Missing follower completion wait"):
-            with patch.object(torch, "npu", npu, create=True), fs.capture_scope(graph):
-                fs.capture_device_waits(producer, bank)
+        with (
+            self.assertRaisesRegex(RuntimeError, "Missing follower completion wait"),
+            patch.object(torch, "npu", npu, create=True),
+            fs.capture_scope(graph),
+        ):
+            fs.capture_device_waits(producer, bank)
 
 
 if __name__ == "__main__":
