@@ -214,7 +214,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "kv_quant_sparse_attn_sharedkv_metadata"
         "hc_post"
         "hc_pre"
-        "swiglu_group_quant"
         "gmm_swiglu_oai_mx_quant"
         "grouped_matmul_situ_quant"
         "indexer_compress_epilog_v2"

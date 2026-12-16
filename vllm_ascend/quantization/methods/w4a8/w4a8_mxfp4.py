@@ -49,6 +49,7 @@ from ..registry import register_scheme
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+SWIGLU_MX_DST_TYPE_E4M3FN = 292
 
 
 @register_scheme("W4A8_MXFP", "linear")
@@ -515,22 +516,21 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             )
             return hidden_states, maybe_normalize_mxfp_scale_layout(swiglu_out_scale)
 
-        # The `group_index` input for the `npu_swiglu_group_quant` operator
-        # currently only supports the `count` type. In the current version, the
-        # `npu_swiglu_group_quant` operator performs a summation calculation on
-        # `group_index`. Therefore, under the cumsum type, the last value is directly taken
-        # and Avoid executing two small operators.
+        from cann_ops_nn import swiglu_group_quant
+
+        # Keep a count of valid rows, including when dispatch pads the input.
         if mlp_compute_input.group_list_type == 0:
             group_index = mlp_compute_input.group_list[-1:]
         else:
             group_index = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1)
-        hidden_states, out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+        limit = mlp_compute_input.swiglu_limit
+        hidden_states, out_scale, _ = swiglu_group_quant(
             hidden_states,
-            topk_weight=None,
             group_index=group_index,
-            dst_type=torch.float8_e4m3fn,
-            quant_mode=2,
-            clamp_value=mlp_compute_input.swiglu_limit,
+            dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
+            quant_mode=1,
+            round_scale=True,
+            clamp_limit=limit if limit > 0 else -1.0,
         )
         return hidden_states, maybe_normalize_mxfp_scale_layout(out_scale)
 

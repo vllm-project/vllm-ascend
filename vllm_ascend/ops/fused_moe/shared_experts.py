@@ -62,10 +62,11 @@ from vllm_ascend.utils import (
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
+SWIGLU_MX_DST_TYPE_E4M3FN = 292
 MXFP8_ACTIVATION_GROUP_SIZE = 32
 # SwiGLU halves the input width; MX scales are stored in pairs of groups.
 SWIGLU_MX_INPUT_ALIGNMENT = 4 * MXFP8_ACTIVATION_GROUP_SIZE
-SWIGLU_MX_QUANT_MODE = 2
+SWIGLU_MX_QUANT_MODE = 1
 # CANN dequant_swiglu_quant DSK tiling (dequant_swiglu_quant_tiling.cpp)
 # requires inDimy % 64 == 0, and DynamicQuant WholeReduceMax
 # (dequant_swiglu_quant.h) reduces a fixed 64 values per row with repeat
@@ -1238,13 +1239,15 @@ class AscendSharedExperts:
                 dst_type=SITU_MX_DST_TYPE_E4M3FN,
             )
         else:
-            quantized_x, swiglu_out_scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            from cann_ops_nn import swiglu_group_quant
+
+            quantized_x, swiglu_out_scale, _ = swiglu_group_quant(
                 submitted_gate_up.gate_up,
-                topk_weight=None,
                 group_index=None,
-                dst_type=torch.float8_e4m3fn,
-                quant_mode=2,
-                clamp_value=self.swiglu_limit,
+                dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
+                quant_mode=SWIGLU_MX_QUANT_MODE,
+                round_scale=True,
+                clamp_limit=self.swiglu_limit if self.swiglu_limit > 0 else -1.0,
             )
         self._wait_for_routed_stage(
             milestones,
@@ -1280,19 +1283,19 @@ class AscendSharedExperts:
             and gate_up.ndim == 2
             and gate_up.shape[-1] > 0
             and gate_up.shape[-1] % SWIGLU_MX_INPUT_ALIGNMENT == 0
-            and hasattr(torch.ops._C_ascend, "npu_swiglu_group_quant")
         )
 
     def _prepare_w8a8_mxfp_down_input(self, gate_up: torch.Tensor) -> LinearInput:
         """Try fused SwiGLU/MX quant, otherwise use the scheme's preparation."""
         if self._can_fuse_w8a8_mxfp_activation(gate_up):
-            quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
+            from cann_ops_nn import swiglu_group_quant
+
+            quantized_x, scale, _ = swiglu_group_quant(
                 gate_up,
-                topk_weight=None,
                 group_index=None,
-                dst_type=torch.float8_e4m3fn,
+                dst_type=SWIGLU_MX_DST_TYPE_E4M3FN,
                 quant_mode=SWIGLU_MX_QUANT_MODE,
-                clamp_value=0.0,
+                round_scale=True,
             )
             return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 

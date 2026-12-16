@@ -44,6 +44,8 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "MXFP8_ACTIVATION_GROUP_SIZE",
             "SWIGLU_MX_INPUT_ALIGNMENT",
             "SWIGLU_MX_QUANT_MODE",
+            "SITU_MX_DST_TYPE_E4M3FN",
+            "SWIGLU_MX_DST_TYPE_E4M3FN",
             "DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT",
             "DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH",
         }
@@ -63,10 +65,14 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.prepared_cls = PreparedLinearInput
         self.quantized = SimpleNamespace(shape=(36, 2048))
         self.fused = Mock(return_value=(self.quantized, "scale", None))
+        cann_module = ModuleType("cann_ops_nn")
+        cann_module.swiglu_group_quant = self.fused
+        patcher = patch.dict("sys.modules", {"cann_ops_nn": cann_module})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.torch = SimpleNamespace(
             bfloat16="bf16",
             float8_e4m3fn="fp8",
-            ops=SimpleNamespace(_C_ascend=SimpleNamespace(npu_swiglu_group_quant=self.fused)),
         )
         self.namespace: dict[str, Any] = {
             "torch": self.torch,
@@ -149,9 +155,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
     def test_fused_input_reaches_down_and_preserves_expert_gate(self):
         self.executor.layer.expert_gate = Mock(return_value=(2, None))
         self.assertEqual(self.run_mlp(), 14)
-        self.fused.assert_called_once_with(
-            self.gate_up, topk_weight=None, group_index=None, dst_type="fp8", quant_mode=2, clamp_value=0.0
-        )
+        self.fused.assert_called_once_with(self.gate_up, group_index=None, dst_type=292, quant_mode=1, round_scale=True)
         self.executor.apply_activation.assert_not_called()
         self.executor._prepare_linear_input_for_overlap.assert_not_called()
         self.executor.layer.down_proj.assert_called_once_with(self.prepared_cls(self.quantized, "scale", "bf16"))
@@ -358,9 +362,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             order.mock_calls,
             [
                 call.wait_stage(self.events, "activation", "shared_activation_overlap_start"),
-                call.fused_activation(
-                    self.gate_up, topk_weight=None, group_index=None, dst_type="fp8", quant_mode=2, clamp_value=0.0
-                ),
+                call.fused_activation(self.gate_up, group_index=None, dst_type=292, quant_mode=1, round_scale=True),
                 call.wait_stage(self.events, "combine", "routed_combine_start"),
                 call.down(self.prepared_cls(self.quantized, "scale", "bf16")),
             ],
@@ -403,11 +405,6 @@ class TestSharedMXFPActivation(unittest.TestCase):
                 call.down("original_activation"),
             ],
         )
-
-    def test_missing_operator_falls_back(self):
-        del self.torch.ops._C_ascend.npu_swiglu_group_quant
-        self.assertEqual(self.run_mlp(), 7)
-        self.executor.apply_activation.assert_called_once_with(self.gate_up)
 
     def test_linear_consumes_fused_input_without_requantizing(self):
         source = self.root / "vllm_ascend/quantization/methods/w8a8/w8a8_mxfp8.py"

@@ -205,13 +205,14 @@ class TestSharedActivationOverlap(unittest.TestCase):
         shared_ops = SimpleNamespace(
             dequant_situ_quant=Mock(return_value=quantized),
             npu_dequant_swiglu_quant=Mock(return_value=quantized),
-            npu_swiglu_group_quant=Mock(return_value=(*quantized, None)),
+            swiglu_group_quant=Mock(return_value=(*quantized, None)),
         )
         self.namespace["torch"].ops = SimpleNamespace(_C_ascend=shared_ops)
         self.cann_situ_mx_quant = Mock(return_value=quantized)
         previous_cann_ops_nn = sys.modules.get("cann_ops_nn")
         sys.modules["cann_ops_nn"] = SimpleNamespace(  # type: ignore[assignment]
-            situ_mx_quant=self.cann_situ_mx_quant
+            situ_mx_quant=self.cann_situ_mx_quant,
+            swiglu_group_quant=shared_ops.swiglu_group_quant,
         )
         self.addCleanup(
             lambda: (
@@ -225,7 +226,8 @@ class TestSharedActivationOverlap(unittest.TestCase):
         )
         self.namespace["torch_npu"] = SimpleNamespace(npu_quant_matmul=Mock(return_value="shared_down_output"))
         self.namespace["SITU_MX_DST_TYPE_E4M3FN"] = 1
-        self.namespace["SWIGLU_MX_QUANT_MODE"] = 2
+        self.namespace["SWIGLU_MX_QUANT_MODE"] = 1
+        self.namespace["SWIGLU_MX_DST_TYPE_E4M3FN"] = 292
         self.namespace["PreparedLinearInput"] = lambda data, scale, dtype: (data, scale, dtype)
         self.namespace["get_current_hardware_profile"] = lambda: SimpleNamespace(supports=lambda _: False)
         self.namespace["HardwareCapability"] = SimpleNamespace(FUSED_SWIGLU_TUNING_ARGS=object())
@@ -289,7 +291,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
                 with self.subTest(backend=backend, situ=situ):
                     shared.situ_activation = SimpleNamespace(beta=1.0, linear_beta=None) if situ else None
                     routed = self.run_routed(backend)
-                    operation = "situ_mx_quant" if situ else "npu_swiglu_group_quant"
+                    operation = "situ_mx_quant" if situ else "swiglu_group_quant"
                     submitted = self.assert_shared_schedule(
                         shared, routed, path, ["wait_event", operation, "wait_event", "down"]
                     )
@@ -311,9 +313,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
                 with self.subTest(backend=backend, path=path, fused_activation=fused_activation):
                     shared._can_fuse_w8a8_mxfp_activation.return_value = fused_activation
                     routed = self.run_routed(backend, activation=self.activation.SILU)
-                    operations = (
-                        ["npu_swiglu_group_quant"] if fused_activation else ["shared_activation", "prepare_down"]
-                    )
+                    operations = ["swiglu_group_quant"] if fused_activation else ["shared_activation", "prepare_down"]
                     submitted = self.assert_shared_schedule(
                         shared, routed, path, ["wait_event", *operations, "wait_event", "down"]
                     )

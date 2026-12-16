@@ -1665,11 +1665,10 @@ def test_mxfp_shared_expert_preserves_output_gate(monkeypatch, has_expert_gate):
         shared_experts.layer.expert_gate = expert_gate
     quantized_x = torch.ones(2, 2)
     scale = torch.ones(2, 1)
-    monkeypatch.setattr(
-        shared_experts_module.torch.ops._C_ascend,
-        "npu_swiglu_group_quant",
-        MagicMock(return_value=(quantized_x, scale, None)),
-        raising=False,
+    monkeypatch.setitem(
+        sys.modules,
+        "cann_ops_nn",
+        SimpleNamespace(swiglu_group_quant=MagicMock(return_value=(quantized_x, scale, None))),
     )
     submitted = SubmittedSharedExpertGateUp(
         hidden_states=hidden_states,
