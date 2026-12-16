@@ -146,15 +146,16 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
 
     def test_request_rings_are_bounded_independent_and_keep_capture_addresses(self):
-        for page, pages in ((64, 10), (128, 6)):
+        for page in (64, 128):
+            pages = 6
             with self.subTest(page=page):
                 raw = torch.zeros(3, 1, page, 1000, dtype=torch.uint8)
                 a, b = self.layer(raw), self.layer(raw.view_as(raw))
                 c = self.layer(torch.zeros(30, 1, page, 1000, dtype=torch.uint8))
                 self.assertIsNot(a.flashmla_cache, b.flashmla_cache)
-                self.assertEqual(a.flashmla_cache.shape, (1 + 3 * pages, page, 1, 576))
+                self.assertEqual(a.flashmla_cache.shape, (1 + 3 * pages, 128, 1, 576))
                 self.assertEqual(a.flashmla_cache.nbytes, c.flashmla_cache.nbytes)
-                self.assertEqual(a.flashmla_cache.nbytes, (1 + 3 * pages) * page * 576 * 2)
+                self.assertEqual(a.flashmla_cache.nbytes, (1 + 3 * pages) * 128 * 576 * 2)
                 old = a.flashmla_cache
                 self.api.initialize_cache(a, 3, page, raw.device)
                 self.assertIs(old, a.flashmla_cache)
@@ -177,7 +178,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         expected = self.numeric.dequantize_c8_rows(packed).bfloat16()
         meta = self.metadata([1406], 6, [2], torch.tensor([[True] * 5 + [False]]))
         self.api.write_cache(layer, meta, payload[:6], rope[:6], scales[:6])
-        slots = (1 + 2 * 10) * 64 + torch.arange(1400, 1405) % 640
+        slots = (1 + 2 * 6) * 128 + torch.arange(1400, 1405) % 768
         torch.testing.assert_close(layer.flashmla_cache.view(-1, 576)[slots], expected[:5], rtol=0, atol=0)
         self.assertEqual(layer.flashmla_cache[0].count_nonzero(), 0)
         before = layer.flashmla_cache.clone()
@@ -199,7 +200,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         positions = self.compact.call_args.args[3]
         self.assertEqual(positions.numel(), 512)
         self.assertEqual((int(positions[0, 0]), int(positions[0, -1])), (138, 649))
-        ring_slots = (1 + 2 * 10) * 64 + positions[0] % 640
+        ring_slots = (1 + 2 * 6) * 128 + positions[0] % 768
         torch.testing.assert_close(
             layer.flashmla_cache.view(-1, 576)[ring_slots],
             self.compact.side_effect(raw, table, 64, positions)[0][0],
@@ -211,7 +212,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         admission.seq_lens = (30,)  # CPU async upper bound exceeds the exact device length.
         admission.flashmla_seq_lens.fill_(20)
         self.api.seed_cache(layer, raw, admission, 64)
-        new_slots = (1 + 2 * 10) * 64 + torch.arange(20)
+        new_slots = (1 + 2 * 6) * 128 + torch.arange(20)
         self.assertEqual(layer.flashmla_cache.view(-1, 576)[new_slots, :512].count_nonzero(), 0)
         new_meta = self.metadata([20], 1, [2])
         q = torch.zeros(1, 64, 576, dtype=torch.bfloat16)
@@ -235,8 +236,8 @@ class TestHY4FlashMLA(unittest.TestCase):
                     token = request * 6 + row
                     end = meta.seq_lens[request] - 6 + row + 1
                     positions = torch.arange(max(0, end - 512), end)
-                    pages = 1 + int(meta.flashmla_request_slots[request]) * 10 + (positions // 64) % 10
-                    kv = layer.flashmla_cache[pages, positions % 64, 0].float()
+                    pages = 1 + int(meta.flashmla_request_slots[request]) * 6 + (positions // 128) % 6
+                    kv = layer.flashmla_cache[pages, positions % 128, 0].float()
                     scores = q[token].float() @ kv.T * layer.scale
                     probabilities = torch.cat((scores, layer.learnable_sink_param[:, None]), -1).softmax(-1)[:, :-1]
                     expected = (probabilities @ kv[:, :512]).bfloat16()
@@ -244,9 +245,9 @@ class TestHY4FlashMLA(unittest.TestCase):
         self.assertEqual(self.public.metadata_op.call_count, 1)
         plan = next(iter(layers[0].flashmla_plans.values()))
         self.assertIs(plan, next(iter(layers[1].flashmla_plans.values())))
-        self.assertEqual(plan.cache_lens.tolist(), [532, 553, 0])
+        self.assertEqual(plan.cache_lens.tolist(), [596, 617, 0])
         self.assertEqual(plan.used_q.tolist(), [6, 3, 0])
-        self.assertEqual(plan.block_table.shape, (3, 10))
+        self.assertEqual(plan.block_table.shape, (3, 6))
         self.assertEqual(plan.block_table[2].count_nonzero(), 0)
         self.forward.additional_kwargs = {}
         meta.decode_seq_lens.add_(1)
@@ -285,11 +286,11 @@ class TestHY4FlashMLA(unittest.TestCase):
             expected, _ = self.compact.side_effect(layer.kv_cache.view(-1, 1000), meta.block_table, 64, positions)
             for row, owner in enumerate((2, 0)):
                 valid = positions[row] >= 0
-                slots = (1 + owner * 10) * 64 + positions[row, valid] % 640
+                slots = (1 + owner * 6) * 128 + positions[row, valid] % 768
                 torch.testing.assert_close(
                     layer.flashmla_cache.view(-1, 576)[slots], expected[row, valid], rtol=0, atol=0
                 )
-            self.assertEqual(layer.flashmla_cache.view(-1, 576)[(1 + 2 * 10) * 64 + 690 % 640, 0], 42)
+            self.assertEqual(layer.flashmla_cache.view(-1, 576)[(1 + 2 * 6) * 128 + 690 % 768, 0], 42)
             self.assertEqual(layer.flashmla_cache[0].count_nonzero(), 0)
         self.assertEqual(len(self.forward.additional_kwargs["hy4_flashmla_seed"]), 1)
 
@@ -321,7 +322,7 @@ class TestHY4FlashMLA(unittest.TestCase):
                 plan = self.api.window_plan(layer, meta, 3, torch.device("cpu"))
                 slots = plan.write_slots.tolist()
                 for row, request in enumerate(mapping):
-                    self.assertEqual(slots[row], (1 + request * 10) * 64 + 899 % 640)
+                    self.assertEqual(slots[row], (1 + request * 6) * 128 + 899 % 768)
                 self.assertEqual(slots[len(mapping) :], [-1] * (3 - len(mapping)))
                 self.assertEqual(plan.used_q.tolist()[len(mapping) :], [0] * (3 - len(mapping)))
 
@@ -329,7 +330,8 @@ class TestHY4FlashMLA(unittest.TestCase):
         for page in (64, 128):
             with self.subTest(page=page):
                 layer = self.layer(torch.zeros(40, 1, page, 1000, dtype=torch.uint8))
-                ring_tokens = layer.flashmla_ring_pages * page
+                ring_page = 128
+                ring_tokens = layer.flashmla_ring_pages * ring_page
                 total = 3 * ring_tokens + 6
                 position = torch.arange(total)
                 payload = ((position % 31) - 15).reshape(-1, 1, 1).expand(-1, 1, 512).to(torch.float8_e4m3fn)
@@ -360,7 +362,7 @@ class TestHY4FlashMLA(unittest.TestCase):
                     # The union of all Q6 windows must survive current-token
                     # writes, including the partial leading/trailing pages.
                     positions = torch.arange(start - 511, start + 6)
-                    slots = (1 + layer.flashmla_ring_pages) * page + positions % ring_tokens
+                    slots = (1 + layer.flashmla_ring_pages) * ring_page + positions % ring_tokens
                     torch.testing.assert_close(
                         layer.flashmla_cache.view(-1, 576)[slots], expected[positions], rtol=0, atol=0
                     )
@@ -420,11 +422,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         self.assertEqual(meta.flashmla_seed_reqs, (True,))
         self.assertEqual(model._pool_refresh.tolist(), [0, 0, 0])
 
-    def test_public_adapter_keeps_default_contract_and_validates_optional_sink(self):
-        api = self.public.api
-        self.assertEqual(api.FlashMLAConfig(64, 0.125).block_size, 128)
-        with self.assertRaisesRegex(ValueError, "BAND"):
-            api.FlashMLAConfig(64, 0.125, block_size=64)
+    def test_model_adapter_validates_sink_and_reuses_public_default_contract(self):
         layer = self.layer(torch.zeros(12, 1, 64, 1000, dtype=torch.uint8))
         q = torch.zeros(1, 64, 576, dtype=torch.bfloat16)
         args = dict(
@@ -437,7 +435,8 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
         for sink in (torch.zeros(32), torch.zeros(64, dtype=torch.bfloat16)):
             with self.subTest(shape=tuple(sink.shape), dtype=sink.dtype), self.assertRaisesRegex(ValueError, "sinks"):
-                layer.flashmla_adapter.attention(q, layer.flashmla_cache, sinks=sink, **args)
+                layer.learnable_sink_param = sink
+                layer.flashmla_adapter.attention(q, layer.flashmla_cache, **args)
         self.public.attention_op.assert_not_called()
 
     def test_decode_dispatch_skips_compact_gathers_and_zeros_padding(self):

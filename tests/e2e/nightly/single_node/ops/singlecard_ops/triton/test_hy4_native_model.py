@@ -148,6 +148,7 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
         learnable_sink_param=torch.linspace(-2, 2, 64, device=device),
     )
     flashmla.initialize_cache(layer, batch, page, device)
+    ring_page = layer.flashmla_cache.shape[1]
     forward = SimpleNamespace(additional_kwargs={})
     monkeypatch.setattr(flashmla, "get_forward_context", lambda: forward)
     base_lengths = [1, 58, 506, 507, 508, 609, 133099, 262100]
@@ -288,5 +289,5 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
             history = torch.arange(max(0, end - 512), end, device=device)
             packed = gather_packed_c8_rows(cache, table[cold_request : cold_request + 1], page, history[None])
             expected_rows = dequantize_c8_rows(packed).bfloat16()[0]
-            dst = first_page * page + history % (layer.flashmla_ring_pages * page)
+            dst = first_page * ring_page + history % (layer.flashmla_ring_pages * ring_page)
             assert torch.equal(layer.flashmla_cache.view(-1, 576)[dst].cpu(), expected_rows.cpu())

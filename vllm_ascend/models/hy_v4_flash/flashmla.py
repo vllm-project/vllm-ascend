@@ -6,13 +6,14 @@ The transferred packed C8 cache remains authoritative. Only active requests'
 recent quantized values are materialized as dense BF16 rows for FlashMLA.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
 import torch
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
-from vllm_ascend.attention.flashmla import FLASHMLA_QK_DIM, FlashMLAConfig, FlashMLAImpl
+from vllm_ascend.attention.flashmla import FLASHMLA_BLOCK_SIZE, FLASHMLA_QK_DIM, FlashMLAConfig, FlashMLAImpl
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
 from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import copy_c8_rows_to_bf16, gather_compact_c8_packed_rows
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows
@@ -31,6 +32,14 @@ class WindowPlan:
     schedule: torch.Tensor | None = None
 
 
+def _attention_with_sink(layer, attention_op, query, cache, **kwargs):
+    """Bind HY4's learned sink through the public adapter's operator callable."""
+    sink = layer.learnable_sink_param
+    if sink.shape != (layer.local_heads,) or sink.dtype != torch.float32 or sink.device != query.device:
+        raise ValueError("HY4 FlashMLA sinks must be per-head FP32 values on the query device")
+    return attention_op(query, cache, sinks=sink, **kwargs)
+
+
 def initialize_cache(layer, max_num_reqs, block_size, device):
     """Reserve bounded rings inside the model weight-loading memory profile.
 
@@ -40,14 +49,19 @@ def initialize_cache(layer, max_num_reqs, block_size, device):
     """
     if getattr(layer, "flashmla_cache", None) is not None:
         return
-    ring_pages = (layer.window + BATCH_VERIFY_MAX_QUERIES - 2) // block_size + 2
+    # The public BF16 adapter uses 128-token pages, independently of the
+    # authoritative C8 pool's 64/128-token pages.
+    page = FLASHMLA_BLOCK_SIZE
+    ring_pages = (layer.window + BATCH_VERIFY_MAX_QUERIES - 2) // page + 2
     layer.flashmla_cache = torch.zeros(
-        (1 + max_num_reqs * ring_pages, block_size, 1, FLASHMLA_QK_DIM), dtype=torch.bfloat16, device=device
+        (1 + max_num_reqs * ring_pages, page, 1, FLASHMLA_QK_DIM), dtype=torch.bfloat16, device=device
     )
     layer.flashmla_ring_pages = ring_pages
-    layer.flashmla_adapter = FlashMLAImpl.load(
-        FlashMLAConfig(layer.local_heads, layer.scale, mask_mode=4, sliding_window=layer.window, block_size=block_size)
+    layer.flashmla_c8_block_size = block_size
+    adapter = FlashMLAImpl.load(
+        FlashMLAConfig(layer.local_heads, layer.scale, mask_mode=4, sliding_window=layer.window)
     )
+    layer.flashmla_adapter = replace(adapter, attention_op=partial(_attention_with_sink, layer, adapter.attention_op))
     layer.flashmla_mask = AttentionMaskBuilder(device).get_splitfuse_attn_mask()
     layer.flashmla_plans = {}
 
@@ -158,7 +172,7 @@ def seed_decode_cache(layer, meta, plan):
         copy_c8_rows_to_bf16(
             layer.kv_cache.view(-1, layer.kv_cache.shape[-1]),
             meta.block_table,
-            layer.flashmla_cache.shape[1],
+            layer.flashmla_c8_block_size,
             plan.seed_positions,
             plan.seed_slots,
             layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM),
@@ -208,8 +222,9 @@ def seed_cache(layer, cache, meta, block_size):
         # their order. Warm eager requests must refresh their current C8 writes
         # too; otherwise their next graph replay would read stale BF16 rows.
         positions = (end[:, None] - count[:, None] + column).masked_fill(column >= count[:, None], -1)
-        base = (1 + owners * layer.flashmla_ring_pages) * block_size
-        slots = (base[:, None] + positions % (layer.flashmla_ring_pages * block_size)).masked_fill(positions < 0, -1)
+        page = layer.flashmla_cache.shape[1]
+        base = (1 + owners * layer.flashmla_ring_pages) * page
+        slots = (base[:, None] + positions % (layer.flashmla_ring_pages * page)).masked_fill(positions < 0, -1)
         plan = shared[key] = (positions, slots.flatten())
     positions, slots = plan
     rows, _ = gather_compact_c8_packed_rows(cache, meta.block_table, block_size, positions, queries_per_request=1)
@@ -231,6 +246,5 @@ def attend_window(layer, meta, query, *, plan=None):
         seqused_q=plan.used_q,
         metadata=plan.schedule,
         attn_mask=layer.flashmla_mask,
-        sinks=layer.learnable_sink_param,
     )
     return output.transpose(0, 1)

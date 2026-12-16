@@ -78,7 +78,10 @@ execution. Backends without the declaration keep their existing paths.
 
 The model-owned [FlashMLA adapter](../../../models/hy_v4_flash/flashmla.py)
 reuses the public [FlashMLA implementation](../../../attention/flashmla.py)
-and `AttentionMaskBuilder`. Its eligibility is A5 PD consumer, FP8 KV,
+and `AttentionMaskBuilder`, without changing the public adapter. A model-owned
+operator callable supplies HY4's learned sink while the public adapter retains
+input validation, metadata generation and attention dispatch.
+Its eligibility is A5 PD consumer, FP8 KV,
 64 local SWA heads, window512, 64/128-token pages and the hybrid cache manager.
 Uniform Q1..Q6 graph Decode uses this path when both packaged FlashMLA operators
 are available. Other modes retain the packed C8 attention path.
@@ -88,16 +91,17 @@ encoding or the token strides introduced by IndexPool/position sidecars.
 HY4 retains the transferable C8 cache and materializes only each active
 request's recent **quantized and dequantized values** in a BF16 ring per SWA
 layer. These rings are independent even when the original C8 pools overlay.
-At 64-token pages each request reserves10 pages (640 rows); 128-token pages
-reserve6 (768 rows). The extra page protects the first Q6 query's window
+The BF16 rings use the public adapter's128-token pages, independently of
+the original C8 pool's64/128-token pages. Each request reserves6 pages
+(768 rows). The extra page protects the first Q6 query's window
 when current tokens wrap around. Page zero is reserved for inactive padding.
 
 Allocation is bounded by `max_num_seqs`, independent of primary KV pool size
 and prefix length. It happens in the attention post-load hook, inside the
 model-loading memory profile, so the fixed reserve is subtracted before KV
 capacity is planned. Weight reloads retain captured ring addresses. Thirty
-SWA layers with16 request slots and64-token pages use about0.33 GiB;128 slots
-reserve about2.64 GiB, including zero pages but excluding masks, graph metadata
+SWA layers with16 request slots use about0.40 GiB;128 slots
+reserve about3.17 GiB, including zero pages but excluding masks, graph metadata
 and workspaces. This reserve still reduces available KV capacity.
 
 The model binds a stable GPU vector of request-state slots from
