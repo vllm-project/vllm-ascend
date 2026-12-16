@@ -16,9 +16,7 @@ hardware_notes:
       Mount the checkpoint at the same absolute path on every node and use
       that path in each serving command. Check the driver and verify
       that `cann_ops_transformer` and `fastokens>=0.3.5` are available in
-      each worker container. For PD, first run
-      `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in every launch
-      shell so Docker can pass the JSON value to each worker unchanged.
+      each worker container.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L148-L184
@@ -676,7 +674,6 @@ presets:
       - '12321'
       - '--enable-prefix-caching'
     env:
-      ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
       VLLM_USE_FASTOKENS: '1'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
@@ -787,8 +784,7 @@ presets:
       href: https://github.com/vllm-project/vllm-ascend/blob/2f3a99760213fbd3661f5d0c134e97453966a378/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L408-L855
       revision: &dsv41_950dt_dp8_revision 2f3a99760213fbd3661f5d0c134e97453966a378
     runbook: >-
-      Export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on every host before
-      starting Docker. By default the supervisor starts eight endpoints per role on
+      By default the supervisor starts eight endpoints per role on
       ports 7100–7107. The separate DP groups each use RPC port 12321.
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
@@ -942,7 +938,6 @@ presets:
       HCCL_IF_IP: $HOST_IP
       VLLM_HOST_IP: $HOST_IP
       HCCL_EXEC_TIMEOUT: '3600'
-      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       GLOO_SOCKET_IFNAME: ${NIC_NAME}
       TP_SOCKET_IFNAME: ${NIC_NAME}
       HCCL_SOCKET_IFNAME: ${NIC_NAME}
@@ -2177,8 +2172,7 @@ guide_sections:
       host or one eight-device 950DT host. Send requests for `dsv41` to
       port 8900 on A3 and 8000 on A2 or 950DT.
     - **Direct PD** uses separate Prefill and Decode servers. Set the node addresses,
-      interface and router host in Cluster env. On 950DT, first run
-      `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on every host.
+      interface and router host in Cluster env.
       For wide EP, set `LOCAL_IP` and `NODE_IP` on each Decode host to its
       own service and communication IPs. The two Decode hosts share the
       first host's DP address and use start ranks 0 and 8.
