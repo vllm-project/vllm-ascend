@@ -4,7 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -518,8 +518,35 @@ def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, re
     assert not gathered.decode_graph_eligible
 
 
+def test_no_zeroer_before_cache_initialization():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
+    runner._zero_null_block()
+
+
+def test_capture_skips_memory_profile_and_cleans_each_recapture():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    events = Mock()
+    runner.kv_block_zeroer = events
+
+    def capture(self, *, profile_only):
+        events.capture(profile_only)
+        return 42
+
+    with (
+        patch.object(GPUModelRunner, "capture_model", capture),
+        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper"),
+        patch("vllm_ascend.worker.v2.model_runner.communicator_switch"),
+    ):
+        assert runner.capture_model(profile_only=True) == 42
+        assert runner.capture_model() == 42
+        assert runner.capture_model() == 42
+    assert events.mock_calls == [call.capture(True)] + [call.capture(False), call.zero_block_ids([0])] * 2
+
+
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = Mock()
     manager = SimpleNamespace(update_stream=None)
     runner.model_state = SimpleNamespace(
         supports_mm_inputs=True,
@@ -537,6 +564,7 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     assert result == 42
     assert manager.update_stream is runner.update_stream
     parent_capture.assert_called_once_with()
+    runner.kv_block_zeroer.zero_block_ids.assert_called_once_with([0])
     cuda_wrapper.assert_called_once_with()
     switch.assert_called_once_with()
 
@@ -1130,22 +1158,29 @@ def test_pool_closes_dump_cycle_for_pooling_models():
 
 @pytest.mark.parametrize("is_profile", [False, True])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp):
+@pytest.mark.parametrize("capturing", [False, True])
+def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, capturing):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     runner._debugger_started = True
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
+    runner.kv_block_zeroer = Mock()
     outputs = (Mock(), Mock())
 
     with (
         patch.object(GPUModelRunner, "_dummy_run", return_value=outputs) as parent_dummy_run,
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=capturing),
         patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=lmhead_tp),
     ):
         result = runner._dummy_run(8, is_profile=is_profile, skip_eplb=True)
 
     assert result[0] is outputs[0]
     assert result[1] is outputs[1]
+    if is_profile or capturing:
+        runner.kv_block_zeroer.zero_block_ids.assert_not_called()
+    else:
+        runner.kv_block_zeroer.zero_block_ids.assert_called_once_with([0])
     parent_dummy_run.assert_called_once_with(
         8,
         skip_attn=False,
@@ -2328,6 +2363,7 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.speculator = None
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=num_blocks, kv_cache_groups=[SimpleNamespace(layer_names=list(layers))]
     )
@@ -2615,6 +2651,11 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
     assert torch.equal(dense[1], expected)
     assert not dense[0].any()
     assert torch.all(dedicated == 37)
+    runner._zero_null_block()
+    cls.return_value.zero_block_ids.assert_called_with([0])
+    assert torch.equal(dense[0], expected)
+    assert torch.equal(dense[1], expected)
+    assert torch.all(dedicated == 37)
 
 
 def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
@@ -2623,6 +2664,7 @@ def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
     runner.device = torch.device("cpu")
+    runner.speculator = None
     runner.attn_groups = []
     runner.kernel_block_sizes = [512]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -2643,6 +2685,7 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
     runner.device = torch.device("cpu")
+    runner.speculator = None
     runner.attn_groups = []
     runner.kernel_block_sizes = [128]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
