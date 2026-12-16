@@ -73,8 +73,7 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-
-            ---
+            ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci rerun` permission denied
             > Only the PR author or users with triage+ permission can trigger `/ci rerun`.
@@ -101,8 +100,7 @@ jobs:
             {
               echo "rerun_count=0"
               echo "comment_body<<CMTEOF"
-              echo ""
-              echo "---"
+              echo "***"
               echo "> [!NOTE]"
               echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` completed"
               echo "> No workflow runs found for this commit."
@@ -186,8 +184,7 @@ jobs:
           # Build comment body
           {
             echo "comment_body<<CMTEOF"
-            echo ""
-            echo "---"
+            echo "***"
             if [ -n "$FAILED" ]; then
               echo "> [!CAUTION]"
               echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` finished with errors"
