@@ -185,28 +185,6 @@ class CaMemAllocator(CuMemAllocator):
             except Exception as exc:
                 logger.warning_once("aclrtHostUnregister failed for a CaMem CPU backup: %s", str(exc))
 
-    def _python_free_callback(self, ptr: int) -> HandleType:
-        """Internal method to look up the allocation data
-        when memory is freed in the memory pool.
-        """
-        data = self.pointer_to_data.pop(ptr)
-        if data.cpu_backup_tensor is not None:
-            self._release_cpu_backup(data.cpu_backup_tensor)
-            data.cpu_backup_tensor = None
-        # Drain pending kernels before the C extension's aclrtUnmapMem.
-        # The pluggable allocator path doesn't defer reclaim like the
-        # regular caching allocator, so without this, in-flight work
-        # (e.g. quant helpers' transient tensors during weight loading)
-        # races the unmap and surfaces as ACL error.
-        torch.npu.synchronize(data.handle[0])
-        logger.debug(
-            "Freed %s bytes for %s with address %s from camem allocator",
-            data.handle[1],
-            data.tag,
-            ptr,
-        )
-        return data.handle
-
     def sleep(
         self,
         offload_tags: tuple[str, ...] | str | None = None,

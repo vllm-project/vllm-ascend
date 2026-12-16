@@ -124,9 +124,8 @@ class TestCaMem(PytestBase):
 
         allocator.release_pools.assert_called_once_with()
 
-    @patch("vllm_ascend.device_allocator.camem.torch.cuda.synchronize")
-    @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
-    def test_python_malloc_and_free_callback(self, mock_npu_sync, mock_cuda_sync):
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.synchronize")
+    def test_python_malloc_and_free_callback(self, mock_accel_sync):
         allocator = CaMemAllocator.get_instance()
 
         # mock allocation_handle
@@ -145,8 +144,7 @@ class TestCaMem(PytestBase):
         data.cpu_backup_tensor = torch.zeros(1)
         result_handle = allocator.python_free_callback(ptr)
         assert result_handle == handle
-        mock_npu_sync.assert_called_once_with(handle[0])
-        mock_cuda_sync.assert_not_called()
+        mock_accel_sync.assert_called_once_with(handle[0])
         assert ptr not in allocator.pointer_to_data
         assert data.cpu_backup_tensor is None
 
@@ -246,7 +244,7 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is None
         assert unregistered == [backup]
 
-    @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
+    @patch("vllm_ascend.device_allocator.camem.torch.accelerator.synchronize")
     def test_python_free_callback_releases_cpu_backup(self, _mock_sync, monkeypatch):
         released: list[torch.Tensor] = []
         monkeypatch.setattr(CaMemAllocator, "_release_cpu_backup", staticmethod(released.append))
