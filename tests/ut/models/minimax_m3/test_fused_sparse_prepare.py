@@ -661,6 +661,7 @@ def test_mxfp4_prefill_dispatch(wire, tokens, actual, fused):
     context = SimpleNamespace(attn_metadata={"main": meta, "index": meta})
     iq = torch.empty(tokens, 64 if fused else 128, dtype=torch.uint8 if fused else torch.bfloat16)
     kernel = Mock(return_value=(torch.empty(1), iq))
+    inserts_at_save = []
     with (
         patch.dict(
             "sys.modules",
@@ -668,8 +669,12 @@ def test_mxfp4_prefill_dispatch(wire, tokens, actual, fused):
         ),
         patch.object(minimax_m3, "get_forward_context", return_value=context),
         patch.object(minimax_m3, "pack_mxfp4_query_and_insert_cache") as native,
+        patch.object(minimax_m3, "attention_transfer_window") as window,
     ):
+        # The last local layer may start saving its index cache on window entry.
+        window.return_value.__enter__.side_effect = lambda: inserts_at_save.append(native.call_count)
         MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(tokens, 1), slots, torch.empty(1))
+    assert inserts_at_save == [0 if fused else 1]
     scales = kernel.call_args.kwargs["mxfp4_scales"]
     if fused:
         native.assert_not_called()

@@ -813,6 +813,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             index_query_out=index_query_out,
             mxfp4_scales=mxfp4_scales,
         )
+        # Window entry can record the last local layer's store event. Enqueue
+        # the index key and scale writes before that event covers this layer.
+        packed_query = None
+        if index_qk_out is not None:
+            packed_query = pack_mxfp4_query_and_insert_cache(
+                index_pair,
+                index_qk_out,
+                self.num_idx_heads,
+                index_meta.slot_mapping[: index_meta.num_actual_tokens],
+            )
         with attention_transfer_window():
             if mxfp4_scales is not None and main_meta.num_prefills == 0:
                 actual = index_meta.num_actual_tokens
@@ -820,13 +830,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 topk_idx = self.indexer(index_query, (packed[:actual], mxfp4_scales[0][:actual]))
             elif mxfp4_scales is not None:
                 topk_idx = self.indexer(index_query, (index_query.view(-1, 1, 64), mxfp4_scales[0]))
-            elif index_qk_out is not None:
-                packed_query = pack_mxfp4_query_and_insert_cache(
-                    index_pair,
-                    index_qk_out,
-                    self.num_idx_heads,
-                    index_meta.slot_mapping[: index_meta.num_actual_tokens],
-                )
+            elif packed_query is not None:
                 topk_idx = self.indexer(index_query, packed_query)
             else:
                 topk_idx = self.indexer(index_query)
