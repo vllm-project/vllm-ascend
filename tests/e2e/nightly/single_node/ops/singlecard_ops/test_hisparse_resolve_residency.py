@@ -569,7 +569,7 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(
     topk, block = 2048, 128
     positions = query_rows * topk
     union = min(positions, hot_size)
-    torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union)
+    torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union, with_age)
     blocks = hot_size // block + 1
     indices = (torch.arange(positions, dtype=torch.int32) % union).view(query_rows, topk).npu()
     requests = torch.zeros(query_rows, dtype=torch.int32, device="npu")
@@ -589,11 +589,10 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(
     stream = torch.Stream(device="npu") if cross_stream else None
     ready = torch.Event() if cross_stream else None
 
-    age_args = ()
     if with_age:
         ages = torch.zeros((1, 16), dtype=torch.int16, device="npu")
         pending = torch.zeros((1, 8), dtype=torch.int32, device="npu")
-        age_args = (ages, 4, pending)
+    age_args = (ages, 4, pending) if with_age else ()
 
     def resolve_once():
         _resolve_op()(

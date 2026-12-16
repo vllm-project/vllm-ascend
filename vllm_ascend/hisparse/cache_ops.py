@@ -286,13 +286,9 @@ class HiSparseNPUOps:
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
-        policy_args = ()
-        if workspace.ages is not None:
-            policy_args = (
-                workspace.ages,
-                workspace.probation_age,
-                workspace.pending_age,
-            )
+        policy_args = (
+            (workspace.ages, workspace.probation_age, workspace.pending_age) if workspace.ages is not None else ()
+        )
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],

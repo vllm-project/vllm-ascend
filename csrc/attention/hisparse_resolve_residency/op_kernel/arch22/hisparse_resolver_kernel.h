@@ -4722,7 +4722,7 @@ public:
             } else if (prefix > 0) {
                 ExcludePrefix(suffixes, evictCnt, prefix);
             } else if (prefix < 0) {
-                PrioritizeEmptySlots(evictFull16, evictCnt, suffixes);
+                PackHoles(evictFull16, occupied16.ReinterpretCast<uint32_t>(), evictCnt, suffixes);
             }
             const int32_t endOlder = evictCnt - LiveSuffix(suffixes, int32_t(d.probationAge) - 1);
             GlobalTensor<int16_t> row;
@@ -4990,44 +4990,6 @@ public:
         int64_t offset = int64_t(state) * vllm_ascend::hisparse::kPendingAgeStride;
         int32_t pending = Read<int32_t>(d.pendingAge, offset);
         if (pending < INT16_MAX) Scalar(d.pendingAge, offset, pending + 1);
-    }
-
-    __aicore__ inline void PrioritizeEmptySlots(LocalTensor<int16_t> victims, int32_t count, AgeSuffixes &suffixes)
-    {
-        if (!count) return;
-        auto tags = order[0];
-        GlobalTensor<int32_t> globalTags;
-        globalTags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[6]));
-        Sync<HardEvent::S_MTE2>();
-        DataCopyPad(tags, globalTags[int64_t(state) * hot],
-                    DataCopyExtParams{1, uint32_t(hot * sizeof(int32_t)), 0, 0, 0},
-                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
-        Sync<HardEvent::MTE2_S>();
-        // A normal refill leaves all empty slots at the front. Only recycled
-        // tags can create a later hole, so that common order needs no writes.
-        int32_t prefix = 0;
-        while (prefix < count && tags.GetValue(victims.GetValue(prefix)) < 0) ++prefix;
-        ExcludePrefix(suffixes, count, prefix);
-        int32_t empty = prefix;
-        for (int32_t i = prefix + 1; i < count; ++i) {
-            const int16_t slot = victims.GetValue(i);
-            if (tags.GetValue(slot) < 0) {
-                ExcludeHole(suffixes, count - i);
-                victims.SetValue(i, int16_t(~slot));
-                ++empty;
-            }
-        }
-        if (empty == prefix) return;
-        // Pack occupied slots backwards without overwriting unread entries.
-        // Reuse the dead tag row to keep later holes in their original order.
-        auto holes = tags.ReinterpretCast<int16_t>();
-        int32_t occupiedOut = count, freeOut = empty;
-        for (int32_t i = count; i > prefix; --i) {
-            const int16_t slot = victims.GetValue(i - 1);
-            if (slot < 0) holes.SetValue(--freeOut, int16_t(~slot));
-            else victims.SetValue(--occupiedOut, slot);
-        }
-        for (int32_t i = prefix; i < empty; ++i) victims.SetValue(i, holes.GetValue(i));
     }
 
     __aicore__ inline void ProcessLegacyEntry()
