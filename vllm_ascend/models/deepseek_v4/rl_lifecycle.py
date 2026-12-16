@@ -44,6 +44,10 @@ def install(runner):
             assert impl.turboquant is None
             impl._vision_rl = True
             impl.get_kv_plan = c4_pages.get_plan_wrapper(impl.get_kv_plan, runner)
+    if runner.vllm_config.use_v2_model_runner:
+        from vllm_ascend.patch.worker.patch_v2.patch_model_runner import install_vision_dp_sync
+
+        install_vision_dp_sync()
     runner._vision_rl = True
 
 

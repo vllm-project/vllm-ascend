@@ -3,12 +3,54 @@
 
 from contextlib import AbstractContextManager
 
+import torch
+import torch.distributed as dist
+from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+
+# vLLM ced6857a packs six rows per DP rank. TP peers share the batch and vote on graph mode.
+_DP_FIELDS = 6
+_GRAPH_MODE = 1
+
+
+class _VisionDPCollectives:
+    """Adapt only the V2 batch descriptor exchange in a Vision RL worker."""
+
+    def __getattr__(self, name):
+        return getattr(dist, name)
+
+    def all_reduce(self, tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
+        dp = get_dp_group()
+        if (
+            group is not dp.cpu_group
+            or async_op
+            or op != dist.ReduceOp.SUM
+            or tensor.dtype != torch.int32
+            or tensor.shape != (_DP_FIELDS, dp.world_size)
+        ):
+            return dist.all_reduce(tensor, op=op, group=group, async_op=async_op)
+
+        tp = get_tp_group()
+        dist.reduce(tensor[_GRAPH_MODE], dst=tp.ranks[0], op=dist.ReduceOp.MIN, group=tp.cpu_group)
+        if tp.rank_in_group == 0:
+            gathered = [torch.empty_like(tensor) for _ in dp.ranks] if dp.rank_in_group == 0 else None
+            dist.gather(tensor, gathered, dst=dp.ranks[0], group=dp.cpu_group)
+            if gathered is not None:
+                # Ascend's batch-invariant sum does not support out=.
+                tensor.copy_(torch.stack(gathered).sum(dim=0, dtype=tensor.dtype))
+            dist.broadcast(tensor, src=dp.ranks[0], group=dp.cpu_group)
+        dist.broadcast(tensor, src=tp.ranks[0], group=tp.cpu_group)
+
+
+def install_vision_dp_sync():
+    # Rebind the local import only. Never modify torch.distributed.all_reduce.
+    dp_utils.dist = _VisionDPCollectives()
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
