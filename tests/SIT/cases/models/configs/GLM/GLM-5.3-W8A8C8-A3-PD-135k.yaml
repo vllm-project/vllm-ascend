@@ -49,7 +49,7 @@ config:
     dp_size: 16
     dp_size_local: 16
     dp_rank_start: 0
-    tp_size: 2
+    tp_size: 1
     dp_address: "${NODE_2_IP}"
 
   - node_index: 3
@@ -58,7 +58,7 @@ config:
     dp_size: 16
     dp_size_local: 16
     dp_rank_start: 16
-    tp_size: 2
+    tp_size: 1
     dp_address: "${NODE_2_IP}"
 
 env_common: &env_common
