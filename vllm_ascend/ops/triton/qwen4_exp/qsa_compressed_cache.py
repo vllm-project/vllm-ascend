@@ -238,8 +238,7 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
         if QUANTIZE_INDEXER:
             lo, hi, tail, scale = _quantize_compressed_segments(lo, hi, tail)
             scale_offset = (
-                slot64 // compressed_page_size * scale_stride_block
-                + slot64 % compressed_page_size * scale_stride_token
+                slot64 // compressed_page_size * scale_stride_block + slot64 % compressed_page_size * scale_stride_token
             )
             tl.store(compressed_scale_ptr + scale_offset, scale)
         half = tl.arange(0, HALF_ROPE)
