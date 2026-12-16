@@ -9,6 +9,8 @@ from vllm.v1.core.sched.output import SchedulerOutput
 class PipelinePrefillAsyncScheduler(AsyncScheduler):
     """Keep short prompts in separate pipeline microbatches on a dedicated prefill worker."""
 
+    max_num_scheduled_tokens: int
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         limit = self.max_num_scheduled_tokens
         longest = max(
