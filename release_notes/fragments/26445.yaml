@@ -1,0 +1,8 @@
+pr: 26445
+entries:
+  - category: performance
+    text: >-
+      Kimi K3 and K3.1 prefill now use the fused 32-token KDA kernel on A5.
+      A2 and A3 use 64-token KDA V2 chunks with in-kernel Q/K normalization and beta sigmoid.
+    model: kimi-k3
+    hardware: [A2, A3, A5]
