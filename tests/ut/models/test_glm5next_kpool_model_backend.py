@@ -369,6 +369,7 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(
     builder._tail_inputs = {}
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = False
+    builder.vllm_config = None
     slot_mapping = torch.full((8,), -1, dtype=torch.int64)
     common = SimpleNamespace(
         num_reqs=2,

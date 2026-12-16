@@ -23,6 +23,15 @@ def put_worker():
     )
 
 
+def test_offload_skips_groups_without_local_layers():
+    worker = NS(cacheable_group_ids=[0, 1], group_num_layers={0: 2, 1: 0})
+    assert list(block_key_offload._local_cache_groups(worker)) == [0]
+
+    worker.group_num_layers = {0: 2}
+    with pytest.raises(RuntimeError, match="missing group_num_layers"):
+        list(block_key_offload._local_cache_groups(worker))
+
+
 def test_private_put_conflict_leaves_key_unowned(put_worker):
     worker = put_worker
     key = "offload_v1:private"
@@ -58,6 +67,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         _block_key_snapshots={},
         _reused_layers_by_group={0: [0]},
         _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
         _make_layerwise_full_key=lambda group, key: key,
         _compute_reachable_load_masks=lambda request, aligned: None,
         _open_layerwise_get_sessions=Mock(),
@@ -68,6 +78,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         hash_block_size=128,
         group_uses_align_state=[False],
         group_block_len=[[128]],
+        group_num_layers={0: 1},
         kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=127))]),
     )
     request = NS(
