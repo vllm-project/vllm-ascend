@@ -29,7 +29,7 @@
 # What's Patched and how it works:
 # --------------------------------
 # * platform/patch_flash_hisparse.py and the Flash HiSparse layer/worker adapters:
-#   Use the compact pool budget and bind layer views into the original arena.
+#   Bind layer views into the shared device pool allocated by Core.
 #   Retain terminal spill pages through all-rank ACK and Host publication.
 #   Core tracking: https://github.com/vllm-project/vllm/pull/69247
 # --------------------------------

@@ -103,6 +103,10 @@ on both endpoints to push each layer from Prefill as it becomes ready, and use t
 
 #### GLM-5.3-Flash on 950DT
 
+Use a PoolKeyIndexer build with the [ops-transformer #9892 fix](https://gitcode.com/cann/ops-transformer/issues/9892).
+KPool uses the same device block pool and stride as the other HiSparse groups.
+Older operators can silently return incorrect TopK indices at byte offsets beyond 4 GiB.
+
 Start from the [950DT single-node deployment](../../tutorials/models/GLM5.3-Flash.md#glm53-flash-5-1-950dt).
 Keep Model Runner V2, FP8 main KV, the hybrid KV cache manager, and one rank
 for each of DP, PP, PCP and DCP. Use single-instance serving with the local

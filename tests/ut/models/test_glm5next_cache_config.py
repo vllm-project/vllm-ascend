@@ -233,32 +233,90 @@ def test_fp8_hisparse_kpool_validates_native_manager_page(
 
     assert planned.layer_names == [name]
     assert planned.role == KVCacheGroupRole.HISPARSE_INDEXER
-    assert get_group_layer_layouts(planned)[name].block_size == 1152
-    assert builder._compact_hisparse_kpool_pages([planned]) == {name: 38016}
+    spec = get_group_layer_layouts(planned)[name]
+    assert spec.block_size == 1152
+    assert spec.real_page_size_bytes == 38016
 
 
-def test_hisparse_kpool_descriptors_pack_blocks_within_indexer_address_range():
-    from vllm_ascend.core.kv_cache_config_builder import _place_compact_hisparse_kpool
+def test_hisparse_kpool_block_sharing(monkeypatch):
+    from vllm_ascend.hisparse import supports_hybrid_hisparse_core
 
-    blocks, page_bytes, shared_bytes = 9822, 38016, 31 * 2**30
-    layers = [f"indexer.{index}" for index in range(12)]
-    config = SimpleNamespace(
-        num_blocks=blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(size=shared_bytes, layers=["resident"], layer_stride=0, block_stride=4096, offset=0),
-            KVCacheTensor(size=shared_bytes, layers=layers, layer_stride=page_bytes, block_stride=page_bytes * 12),
-        ],
+    if not supports_hybrid_hisparse_core():
+        pytest.skip("Pooled HiSparse requires the verified vLLM main pin")
+
+    from vllm.config import KVTransferConfig
+    from vllm.v1.core import kv_cache_planning
+    from vllm.v1.hisparse import runtime
+    from vllm.v1.kv_cache_interface import KVCacheGroupRole, create_kv_cache_views
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+    from vllm_ascend.hisparse.binding import view_hisparse_kpool_cache
+    from vllm_ascend.models.glm5next import kv_cache
+
+    monkeypatch.setattr(runtime, "get_hisparse_backend", AscendHiSparseBackend)
+    config = make_config()
+    config.model_config.hf_text_config = SimpleNamespace(index_kpool=4)
+    config.parallel_config.tensor_parallel_size = 1
+    config.attention_config = SimpleNamespace(hisparse_config=object())
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 1}
     )
-    _place_compact_hisparse_kpool(config, dict.fromkeys(layers, page_bytes))
+    main = MLAAttentionSpec(block_size=1152, num_kv_heads=1, head_size=528, dtype=torch.float8_e4m3fn)
+    config.parallel_config.pipeline_parallel_size = 1
+    config.compilation_config = SimpleNamespace(static_forward_context={})
+    monkeypatch.setattr(kv_cache, "get_current_vllm_config", lambda: config)
+    pooled = (
+        kv_cache.Glm5NextIndexerCache(
+            head_dim=128,
+            dtype=torch.float8_e4m3fn,
+            cache_role="indexer",
+            cache_config=SimpleNamespace(block_size=128),
+            prefix="idx",
+            compress_ratio=4,
+        )
+        .get_kv_cache_spec(config)
+        .copy_with_new_block_size(1152)
+    )
+    groups = [
+        _hisparse_group({"source": main}, host_resident=True),
+        _hisparse_group({"resident": main}),
+        _hisparse_group({"idx0": pooled, "idx1": pooled}, role=KVCacheGroupRole.HISPARSE_INDEXER),
+    ]
+    builder = AscendKVCacheConfigBuilder()
+    # Each indexer layer packs 288 rows of 128 FP8 keys and a float scale.
+    expected = 1152 * 528
+    assert kv_cache_planning._pool_bytes_per_block_from_builder(builder, config, groups) == expected
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
+    source, resident, indexer = plan.kv_cache_tensors
+    assert source.host_resident and source.size == plan.hisparse_host_num_blocks * expected
+    assert indexer.size == resident.size == 3 * expected
+    assert indexer.layer_stride == 288 * (128 + 4)
+    assert indexer.offset == resident.offset == 0
+    assert indexer.block_stride == resident.block_stride == expected
+    # The first block above 4 GiB must not alias a low page. No large allocation.
+    page = (1 << 32) // expected + 1
+    large = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=page + 1)
+    last = large.kv_cache_tensors[-1]
+    raw = torch.empty(last.size, dtype=torch.uint8, device="meta")
+    high = create_kv_cache_views(raw, pooled, page + 1, KVCacheLayout.BLHNC, last)
+    keys, scales = view_hisparse_kpool_cache(high[0], pooled)
+    assert keys[page].storage_offset() == page * expected
+    assert scales[page].storage_offset() * 4 == page * expected + 288 * 128
 
-    resident, first, second = config.kv_cache_tensors
-    assert first.layers == layers[:11] and second.layers == layers[11:]
-    assert first.offset == shared_bytes
-    assert first.layer_stride == second.layer_stride == page_bytes
-    assert first.block_stride == 11 * page_bytes and second.block_stride == page_bytes
-    assert second.offset == shared_bytes + blocks * 11 * page_bytes
-    assert {tensor.size for tensor in (resident, first, second)} == {shared_bytes + blocks * 12 * page_bytes}
-    assert 11 * blocks * page_bytes <= 2**32 < 12 * blocks * page_bytes
+    backing = torch.zeros(indexer.size, dtype=torch.uint8)
+    views = create_kv_cache_views(backing, pooled, 3, KVCacheLayout.BLHNC, indexer)
+    keys, scales = view_hisparse_kpool_cache(views[1], pooled)
+    # Write the second layer in block 1. Blocks 0 and 2 belong to other groups.
+    keys[1, -1].view(torch.uint8).fill_(7)
+    scales[1, -1].fill_(1.5)
+    start = expected + indexer.layer_stride
+    assert backing[start + 287 * 128 : start + 288 * 128].eq(7).all()
+    end = start + indexer.layer_stride
+    assert backing[end - 4 : end].view(torch.float32).item() == 1.5
+    assert not backing[:start].any() and not backing[end:].any()
 
 
 @pytest.fixture(autouse=True)
