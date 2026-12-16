@@ -63,15 +63,15 @@ jobs:
           EVENT_ACTION: ${{ github.event.action }}
         run: |
           if [ "$EVENT_ACTION" = "ignore-owner-clear-command" ]; then
-            WORD=ignore-owner-clear
+            WORD="/ci ignore-owner clear"
             EFFECT="The CODEOWNERS approval gate will require owner approval for all paths again on every CI run of this PR from now on."
           else
-            WORD=ignore-owner
-            EFFECT="The CODEOWNERS approval gate will skip the ignored paths on every CI run of this PR from now on (a bare /ignore-owner ignores the whole PR; /ignore-owner-clear revokes)."
+            WORD="/ci ignore-owner"
+            EFFECT="The CODEOWNERS approval gate will skip the ignored paths on every CI run of this PR from now on (a bare \`/ci ignore-owner\` ignores the whole PR; \`/ci ignore-owner clear\` revokes)."
           fi
           {
             echo "word=${WORD}"
-            echo "accepted=${WORD} command accepted"
+            echo "accepted=\`${WORD}\` accepted"
             echo "effect=${EFFECT}"
           } >> "$GITHUB_OUTPUT"
 
