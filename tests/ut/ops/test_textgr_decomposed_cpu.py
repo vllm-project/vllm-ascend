@@ -15,8 +15,7 @@ import torch.nn.functional as F
 @pytest.mark.parametrize(
     ("rows", "enabled", "expected"), [(79, True, "plain"), (80, True, "segmented"), (112, False, "stock")]
 )
-@pytest.mark.parametrize("use_combine", [False, True])
-def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, expected, use_combine):
+def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, expected):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendTextGatedResidual")
@@ -25,8 +24,8 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
     weights = torch.full((rows, 4), 1.5, dtype=torch.bfloat16)
     normalized = torch.ones_like(residual)
     combined = torch.full_like(residual, 2.5)
-    stock = (combined, block, weights if use_combine else None)
-    projected = (combined, block, weights if use_combine else None)
+    stock = (combined, block, weights)
+    projected = (combined, block, weights)
     selectors = {
         "_hc_combine_final_norm": Mock(return_value=(combined, normalized)),
         "_hc_combine_final_norm_segmented": Mock(return_value=(combined, normalized)),
@@ -46,7 +45,6 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         _can_mix_textgr_nz=Mock(return_value=enabled),
         config=SimpleNamespace(rms_norm_eps=1e-6, hc_lowrank=16),
         hc_count=4,
-        use_combine=use_combine,
         combine=Mock(return_value=combined),
         mix=Mock(return_value=stock),
         mix_textgr_decomposed=Mock(return_value=projected),
@@ -69,8 +67,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
 
 
 @pytest.mark.parametrize("rows,width,channels,rank", [(1, 11, 3, 7), (8, 32, 4, 16), (19, 73, 2, 33)])
-@pytest.mark.parametrize("with_gate", [False, True])
-@pytest.mark.parametrize("fuse_down_activation", [False, True])
+@pytest.mark.parametrize("with_gate,fuse_down_activation", [(False, False), (True, False), (True, True)])
 def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, rank, with_gate, fuse_down_activation):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
     node = next(

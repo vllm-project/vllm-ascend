@@ -60,7 +60,7 @@ General accuracy follows the contribution quality bar: at least 99% of elements 
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_shared_expert_gate_add.py
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/test_shared_gate_add_compile.py tests/ut/ops/test_shared_gate_add_layout.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/test_shared_gate_add_compile.py tests/ut/ops/test_fused_moe.py -k "shared_gate_add or local_shared_expert_dp"
 ```
 
 CPU tests cover registration, FakeTensor/fullgraph and shard metadata; they do not prove NPU numerical correctness. Device tests cover numerical output and observed compilation reuse.

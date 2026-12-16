@@ -221,6 +221,30 @@ def test_segmented_final_norm_passes_wide_offset_flag(monkeypatch):
     assert kernel.launches[0][2]["WIDE_OFFSETS"] is True
 
 
+@pytest.mark.parametrize(
+    "rows,block_rows,enabled,strided,expect_pair",
+    [
+        (15, 15, True, False, False),
+        (16, 15, True, False, False),
+        (16, 16, True, False, True),
+        (17, 17, True, False, True),
+        (16, 16, True, True, True),
+        (16, 16, False, False, False),
+    ],
+)
+def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided, expect_pair):
+    masked, pair = _KernelRecorder(), _KernelRecorder()
+    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: enabled)
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", masked)
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", pair)
+    residual = torch.empty(rows, 10256 if strided else 10240, dtype=torch.bfloat16)[:, :10240]
+    block = torch.empty(block_rows, 2560, dtype=residual.dtype)
+    injection = torch.empty(rows, 4, dtype=residual.dtype)
+    assert hc._hc_combine_final(residual, block, injection, 4).shape == residual.shape
+    assert len(pair.launches) == int(expect_pair)
+    assert len(masked.launches) == int(not expect_pair)
+
+
 def test_empty_final_combine_skips_launch(monkeypatch):
     kernel = _KernelRecorder()
     monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)

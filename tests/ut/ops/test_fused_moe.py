@@ -2269,54 +2269,65 @@ def test_shared_expert_parallel_mode_matches_activation_and_weight_layout(
     assert shared_experts.parallel_mode() is expected_mode
 
 
-@pytest.mark.parametrize("num_tokens", [0, 5])
-def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(monkeypatch, num_tokens):
-    shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
+@pytest.mark.parametrize("num_tokens,routed_rows", [(0, 0), (5, 5), (5, 6)])
+def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(monkeypatch, num_tokens, routed_rows):
+    expert = AscendSharedExperts.__new__(AscendSharedExperts)
     tp_group = MagicMock(world_size=2, rank_in_group=1)
-    shared_experts.moe_config = SimpleNamespace(
-        tp_size=1,
-        tp_rank=0,
-        ep_size=2,
-        tp_group=tp_group,
+    expert.moe_config = SimpleNamespace(tp_group=tp_group, is_sequence_parallel=False)
+    expert.weights_replicated = True
+    expert.multistream_overlap = False
+    hidden = torch.arange(num_tokens * 2, dtype=torch.float32).view(num_tokens, 2)
+    local, metadata = expert._prepare_local_dp_input(hidden)
+    padded = F.pad(hidden, (0, 0, 0, num_tokens % 2))
+    assert metadata == (num_tokens, num_tokens % 2)
+    torch.testing.assert_close(local, padded[padded.shape[0] // 2 :])
+    tp_group.all_gather.return_value = padded
+    gate = local[:, :1]
+    expert.layer = SimpleNamespace(
+        act_fn=nn.Identity(), down_proj=lambda x: (x, None), expert_gate=lambda x: (gate, None)
     )
-    hidden_states = torch.arange(num_tokens * 2, dtype=torch.float32).view(
-        num_tokens,
-        2,
+    combine = MagicMock(return_value=local)
+    monkeypatch.setattr(torch.npu, "current_stream", MagicMock())
+    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", MagicMock())
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add", SimpleNamespace(shared_expert_gate_add=combine)
     )
+    submitted = SubmittedSharedExpertGateUp(
+        hidden_states=local,
+        gate_up=local,
+        gate_up_input_scale=None,
+        local_dp_metadata=metadata,
+        path=SharedExpertMLPPath.LINEAR_WRAPPER,
+    )
+    routed = padded[:routed_rows]
+    result = expert.forward(
+        PreparedSharedExpertInput(hidden),
+        RoutedMoEMilestones(),
+        submitted_gate_up=submitted,
+        routed_output=routed,
+        routed_output_is_reduced=True,
+    )
+    # For five tokens, rank 1 starts at row 3 with or without global padding.
+    combine.assert_called_once_with(local, gate, routed, 3 if num_tokens else 0)
+    tp_group.all_gather.assert_called_once_with(local, dim=0)
+    torch.testing.assert_close(result, hidden)
 
-    local_hidden_states, metadata = shared_experts._prepare_local_dp_input(hidden_states)
-    pad_size = num_tokens % 2
-    padded_hidden_states = F.pad(hidden_states, (0, 0, 0, pad_size))
-    tp_group.all_gather.return_value = padded_hidden_states
-    result = shared_experts._finalize_local_dp_output(
-        local_hidden_states,
-        metadata,
-    )
 
-    assert metadata == (num_tokens, pad_size)
-    assert local_hidden_states.shape[0] == padded_hidden_states.shape[0] // 2
-    torch.testing.assert_close(
-        local_hidden_states,
-        padded_hidden_states[local_hidden_states.shape[0] :],
-    )
-    torch.testing.assert_close(result, hidden_states)
-    tp_group.all_gather.assert_called_once_with(local_hidden_states, dim=0)
-
-    if num_tokens == 5:
-        # Rank 1 owns rows 3 and 4 plus one padding row.
-        shared_experts.weights_replicated = True
-        shared_experts.moe_config.is_sequence_parallel = False
-        gate = torch.ones(3, 1)
-        shared_experts.layer = SimpleNamespace(expert_gate=lambda x: (gate, None))
-        combine = MagicMock(return_value=local_hidden_states)
-        monkeypatch.setattr(torch.npu, "current_stream", MagicMock())
-        monkeypatch.setitem(
-            sys.modules,
-            "vllm_ascend.ops.triton.qwen4_exp.moe_gate_add",
-            SimpleNamespace(shared_expert_gate_add=combine),
-        )
-        shared_experts._apply_output_gate(local_hidden_states, local_hidden_states, (hidden_states, object()))
-        combine.assert_called_once_with(local_hidden_states, gate, hidden_states, 3)
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        (5, 1, 2, 0, 2, 5),  # Wrong local stride: would shift rank 1's rows.
+        (5, 0, 2, 1, 3, 5),  # Padding disagrees with the actual split.
+        (5, 1, 2, 1, 3, 7),  # Dispatcher/global token count mismatch.
+        (5, 1, 2, 1, 3, 4),
+        (5, 1, 2, 2, 3, 5),
+        (5, 1, 0, 0, 3, 5),
+        (-1, 1, 2, 0, 0, 0),
+    ],
+)
+def test_shared_gate_add_rejects_incompatible_split(metadata):
+    with pytest.raises(ValueError):
+        shared_experts_module.validate_shared_gate_add_shard_layout(*metadata)
 
 
 @pytest.mark.parametrize("num_tokens", [4, 5])

@@ -283,64 +283,6 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
 
 
 @pytest.mark.parametrize(
-    ("rows", "enabled", "padded", "expect_rowpair"),
-    [
-        (15, True, False, False),
-        (16, True, False, True),
-        (17, True, False, True),
-        (16, True, True, True),
-        (16, False, False, False),
-    ],
-)
-def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled, padded, expect_rowpair):
-    names = {"_validate_combine_final_inputs", "_hc_combine_final", "_hc_combine_final_rowpair"}
-    kernel_calls = []
-    validation_calls = []
-
-    class KernelLauncher:
-        def __init__(self, name):
-            self.name = name
-
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                kernel_calls.append((self.name, grid))
-
-            return launch
-
-    scope: dict[str, Any] = {
-        "torch": torch,
-        "_textgr_decomposed_nz_supported": lambda: enabled,
-        "triton": SimpleNamespace(
-            cdiv=lambda a, b: (a + b - 1) // b, next_power_of_2=lambda n: 1 << (n - 1).bit_length()
-        ),
-        "_HC_COMBINE_FINAL_BLOCK_SIZE": 1024,
-        "_HC_ROWPAIR_MIN_ROWS": 16,
-        "_HC_ROWPAIR_MAX_CHANNELS": 8,
-        "_HC_ROWPAIR_MAX_GROUP_DIM": 4096,
-        "_hc_combine_final_rowpair_kernel": KernelLauncher("rowpair"),
-        "_hc_combine_final_kernel": KernelLauncher("single"),
-    }
-    _load_hc_functions(names, scope)
-    validator = scope["_validate_combine_final_inputs"]
-
-    def validate(*args):
-        validation_calls.append(args)
-        return validator(*args)
-
-    scope["_validate_combine_final_inputs"] = validate
-    extra = 16 if padded else 0
-    residual = torch.zeros((rows, 10240 + extra), dtype=torch.bfloat16)[:, :10240]
-    block = torch.zeros((rows, 2560), dtype=torch.bfloat16)
-    injection = torch.zeros((rows, 4), dtype=torch.bfloat16)
-    result = scope["_hc_combine_final"](residual, block, injection, 4)
-    assert isinstance(result, torch.Tensor)
-    assert result.shape == residual.shape
-    assert len(validation_calls) == 1
-    assert len(kernel_calls) == 1
-    assert kernel_calls[0][0] == ("rowpair" if expect_rowpair else "single")
-
-
-@pytest.mark.parametrize(
     "rows,strides", [(209718, (10240, 2560, 4, 10240)), (18, (2**28, 2**28 + 1, 2**28 + 2, 2**28 + 3))]
 )
 def test_rowpair_large_offsets_are_widened_before_multiplication(rows, strides):
