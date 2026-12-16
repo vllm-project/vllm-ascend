@@ -1240,7 +1240,11 @@ def test_fla_prefill_supports_host_metadata(monkeypatch):
     assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
 
 
-def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, device_type):
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+    )
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1259,18 +1263,26 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
             lambda *args, _name=helper_name, **kwargs: pytest.fail(f"unexpected {_name} call"),
         )
     original_prepare_indices = ascend_gdn_attn_builder.prepare_chunk_indices
+    chunk_sizes = []
 
-    def prepare_indices_once(cu, chunk_size):
-        assert chunk_size == ascend_gdn_attn_builder._GDN_CHUNK_SIZE
+    def record_prepare_indices(cu, chunk_size):
+        chunk_sizes.append(chunk_size)
         return original_prepare_indices(cu, chunk_size)
 
-    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", prepare_indices_once)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", record_prepare_indices)
     chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
         builder,
         cu_seqlens,
         torch.device("cpu"),
         build_device_metadata=False,
     )
+
+    assert chunk_sizes == ([64, 32] if device_type == AscendDeviceType.A5 else [64])
+    if device_type == AscendDeviceType.A5:
+        expected_chunk32 = original_prepare_indices(cu_seqlens, 32)
+        assert chunk_meta.chunk_indices_chunk32_host == tuple(expected_chunk32.to(torch.int64).flatten().tolist())
+    else:
+        assert chunk_meta.chunk_indices_chunk32_host is None
 
     assert chunk_meta.chunk_indices_chunk64 is None
     assert chunk_meta.chunk_offsets_chunk64 is None
@@ -1349,13 +1361,10 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
     config.cache_config.hash_block_size = 16
     config.cache_config.cache_hit_alignment_tokens = 128
     checkpoint_alignment: dict[str, object]
-    if vllm_version_is("0.34.0"):
-        checkpoint_alignment = {"get_kv_cache_checkpoint_alignment": lambda _: 16}
-    else:
-        checkpoint_alignment = {
-            "get_cache_checkpoint_alignment": lambda: 16,
-            "requires_grid_checkpoint_alignment": False,
-        }
+    checkpoint_alignment = {
+        "get_cache_checkpoint_alignment": lambda: 16,
+        "requires_grid_checkpoint_alignment": False,
+    }
     config.compilation_config.static_forward_context = {
         name: Mock(
             spec=AscendGatedDeltaNetAttention,
@@ -1364,20 +1373,14 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         )
         for name in ("g0", "g1")
     }
-    spec = LegacyMambaSpec(
-        block_size=128,
-        shapes=((1,), (1,)),
-        dtypes=(torch.float32,),
-        num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=16,
-    )
+    spec = MambaSpec(block_size=128, shapes=((1,), (1,)), dtypes=(torch.float32,))
     offsets = []
     for name, page in (("g0", NULL_BLOCK_ID), ("g1", 42)):
         builder = AscendGDNHostMetadataBuilder(spec, [name], config, torch.device("cpu"))
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
-        if not vllm_version_is("0.34.0"):
+        if not vllm_version_is("0.35.0"):
             common.mamba_prefill_checkpoints = {0: (128, page)}
         checkpoint = builder.build(0, common).checkpoint
         assert checkpoint.state_indices.tolist() == [page]
@@ -1819,7 +1822,7 @@ def test_gdn_verification_width_on_prefill_only_node():
     config = _make_vllm_config(num_speculative_tokens=3, enable_adaptive_verification=True)
     config.num_spec_tokens_for_verification = 0
     width = AscendGDNAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(config, None)
-    assert width == (4 if vllm_version_is("0.34.0") else 1)
+    assert width == (4 if vllm_version_is("0.35.0") else 1)
 
 
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
@@ -2951,9 +2954,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_packed_conv_weights", lambda _: torch.empty(4, 384))
     monkeypatch.setattr(ascend_gdn, "causal_conv1d_fn", lambda x, *args, **kwargs: x.clone())
     monkeypatch.setattr(ascend_gdn, "_split_head_first_conv_output", lambda *args: (q, q, q))
-    monkeypatch.setattr(
-        ascend_gdn.DeviceOperator, "fused_gdn_gating", lambda *args: (torch.zeros(1, 4, 1), torch.ones(1, 4, 1))
-    )
+    gating = Mock(return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)))
+    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fused_gdn_gating", gating)
     monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
     scatter = Mock()
     monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
@@ -2966,6 +2968,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
 
     AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
+    gating.assert_called_once()
+    assert gating.call_args.kwargs["output_raw_beta"] is False
     backend.assert_called_once()
     assert backend.call_args.args[6] is metadata.prefill_query_start_loc
     assert backend.call_args.kwargs["checkpoint_state_dtype"] == torch.bfloat16

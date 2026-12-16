@@ -43,17 +43,8 @@ jobs:
     name: PR create action
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Fetch required files
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -137,8 +128,10 @@ jobs:
               '- `/rerun` — re-run the failed CI jobs (e.g. after a flaky failure).\n' +
               '- `/e2e` — run selected E2E tests instead of the full gate.\n' +
               '- `/cancel` — cancel a running CI on this PR.\n' +
+              '- `/ai-review` / `/ai-review-waive` — request another review or waive findings once the `ai-review` label is applied.\n' +
               '- `/cherry-pick` — backport this PR onto a release branch (creates a new PR).\n\n' +
               '**Triage permission or above only:**\n\n' +
+              '- `/ai-review-restart` / `/ai-review-clean` — restart an enabled AI review or delete its comments.\n' +
               '- `/nightly` / `/presmoke` / `/weekly` — run the corresponding large-scale tests (blocked during the nightly maintenance window).\n' +
               '- `/download` — download the models and datasets added by this PR into the CI caches (required before NPU tests can use a new model).\n\n' +
               '**Write permission or above (maintainers) only:**\n\n' +
@@ -150,7 +143,7 @@ jobs:
               '- none of these — only `pre-commit` and `cpu-ut` run.\n' +
               '- `skip_ci` — on [Revert] PRs, waive the repository CI checks; the label must be applied by a user with write permission or above.\n\n' +
               '**Other action labels:**\n\n' +
-              '- `ai-review` — start an AI code review (allowlisted operators).\n' +
+              '- `ai-review` — start the first AI review or reset the quota on an existing review.\n' +
               '- `image-build` / `nightly-image-build` — build-only image verification for this PR.\n\n' +
               'PRs are also auto-labeled by changed paths (`documentation`, `recipe`, `ci/build`, `module:*`) — informational only.\n\n' +
               'See the [Slash Commands](https://docs.vllm.ai/projects/ascend/en/latest/community/slash-commands.html) guide for the full command reference.\n\n' +

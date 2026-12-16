@@ -1060,6 +1060,7 @@ def test_set_worker_metadata_is_ignored_on_consumer() -> None:
 @pytest.fixture
 def prefix_connector():
     result = MooncakePullConnector.__new__(MooncakePullConnector)
+    result._local_decode_benchmark = False
     result.connector_scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
     result.connector_scheduler.need_truncate = True
     result.connector_scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)

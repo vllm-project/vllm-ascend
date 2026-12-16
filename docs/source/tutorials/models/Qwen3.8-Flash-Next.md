@@ -16,7 +16,7 @@ Qwen3.8-Flash-Next (experimental) was first supported in `vllm-ascend:v0.26.0rc`
 
 !!! warning
 
-    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching --mamba-cache-mode align` and revalidate NPU memory capacity for the target context length and concurrency.
+    Automatic prefix caching is experimental. For A2 series and A3 series colocated deployment, enable it with `--enable-prefix-caching` and revalidate NPU memory capacity for the target context length and concurrency.
 
 ## 2 Supported Features
 
@@ -312,6 +312,13 @@ python -c "from cann_ops_nn import union_sparse_gen"
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
+!!! note "PLE host offload on current main"
+    With `--engram-config '{"cpu_offload":true}'`, the Ascend PLE backend registers the BF16 embedding table with CANN and uses a Triton lookup to read it directly from host memory. The table requires sufficient host memory, Model Runner V2, and an embedding tensor parallel size equal to the model tensor parallel size (`ETP=TP`). PLE host offload does not require `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`.
+
+    With `dp_shared_memory=true` (requires `data_parallel_size > 1` or `prefill_context_parallel_size > 1`), eligible ranks on the same host share a table. They need a common IPC namespace and sufficient `/dev/shm` space. Within these valid DP/PCP topologies, ranks without a node-local DP sharing group use private host tables.
+
+    If an older image fails with `get_accelerator_view_from_cpu_tensor` unsupported on NPU, use a build that includes [the Ascend PLE host backend](https://github.com/vllm-project/vllm-ascend/pull/21751) and its matching vLLM revision. To keep the tables on the NPU, set both `cpu_offload` and `dp_shared_memory` to `false` and verify that the tables fit in device memory.
+
 ### 5.1 Single-Node Online Deployment
 
 Prefill and decode run in the same service. Select the hardware tab below.
@@ -326,7 +333,7 @@ Before starting:
 - All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
 - `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Use a checkpoint with supported n-gram layers and sufficient host memory.
 - CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
-- `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
+- `--enable-prefix-caching` enables reuse of aligned GDN and PLE state checkpoints. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
 === "A2 series"
@@ -354,7 +361,6 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.93 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --async-scheduling \
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
@@ -394,7 +400,6 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.93 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --async-scheduling \
         --enable-auto-tool-choice \
         --tool-call-parser qwen3_xml \
@@ -527,7 +532,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -579,7 +583,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -687,7 +690,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -742,7 +744,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -870,7 +871,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --gpu-memory-utilization 0.90 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -940,7 +940,6 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --gpu-memory-utilization 0.90 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -1045,7 +1044,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     ```
 
     **Prefill:**
@@ -1198,7 +1196,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     ```
 
     **Prefill:**
@@ -1340,7 +1337,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export VLLM_PP_LAYER_PARTITION=25,23
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=512
@@ -1376,7 +1372,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     unset VLLM_PP_LAYER_PARTITION
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
@@ -1440,7 +1435,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     - Decode uses TP2 × DP2 behind one API endpoint on port `8248`; the proxy routes to that endpoint rather than separate DP-rank APIs.
     - Both roles enable prefix caching. Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, enables static kernels, and disables super kernels.
     - Both roles enable Engram CPU offload. Decode enables DP shared memory for its two replicas. Both roles use `HCCL_BUFFSIZE=512` and set `VLLM_ENGINE_READY_TIMEOUT_S=4800`. Provide sufficient host memory and container shared memory for the deployment.
-    - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.4 Long-Context PD Separation Deployment
 
@@ -1506,7 +1500,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -1560,7 +1553,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -1656,7 +1648,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -1708,7 +1699,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -1767,7 +1757,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -1786,7 +1775,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -1809,7 +1797,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
@@ -1827,7 +1814,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --async-scheduling \
         --enable-expert-parallel \
@@ -1875,7 +1861,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     - Both roles use Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
     - Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, and enables static kernels and recompute scheduling.
     - Both roles enable Engram CPU offload with `dp_shared_memory=false` and use `HCCL_BUFFSIZE=512`. The supplied configuration sets the engine-ready timeout to 2400 seconds on Prefill and 4800 seconds on Decode; the model-execution timeout is 3000 seconds on both roles.
-    - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.5 PD Separation with MemCache Three-Tier KV Cache Pool
 
@@ -2079,7 +2064,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
@@ -2140,7 +2124,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -2278,7 +2261,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --enforce-eager \
@@ -2338,7 +2320,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
-        --mamba-cache-mode align \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -2476,7 +2457,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \
@@ -2516,7 +2496,6 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
       --max-num-batched-tokens 4096 \
       --gpu-memory-utilization 0.9 \
       --enable-prefix-caching \
-      --mamba-cache-mode align \
       --mamba-ssm-cache-dtype bfloat16 \
       --async-scheduling \
       --enable-expert-parallel \

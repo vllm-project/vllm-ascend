@@ -36,17 +36,8 @@ jobs:
     name: Cherry-pick PR to target branch
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Check user authorization
         id: auth
         env:
@@ -137,6 +128,10 @@ jobs:
           # Get the PAT_TOKEN owner's username
           TOKEN_USER=$(gh api user --jq '.login')
           echo "PAT_TOKEN user: $TOKEN_USER"
+
+          # checkout sets safe.directory only in its temporary Git config.
+          cd "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
           # Configure git for push
           git config user.name "github-actions[bot]"

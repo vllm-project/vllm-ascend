@@ -18,8 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, MutableMapping
-from dataclasses import fields
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -27,6 +26,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import _groups, get_world_group, init_model_parallel_group
 from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 from vllm_ascend.compilation import acl_graph
 from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME
@@ -75,54 +75,25 @@ class AclGraphSleepWakeupManager:
         self.vllm_config = vllm_config
         self._model_runner_getter = model_runner_getter
 
-    @staticmethod
-    def clear_attention_workspaces(params) -> None:
-        if params is None:
-            return
-        for num_tokens in params.workspaces:
-            params.workspaces[num_tokens] = None
-
     @classmethod
-    def clear_all_attention_workspaces(cls) -> None:
-        cls.clear_attention_workspaces(acl_graph._graph_params)
-        cls.clear_attention_workspaces(acl_graph._draft_graph_params)
-        cls.clear_attention_workspaces(acl_graph._draft_graph_prefill_params)
-
-    @staticmethod
-    def reset_graph_params(params) -> None:
-        if params is None:
-            return
-        for graph_field in fields(params):
-            attr_dict = getattr(params, graph_field.name, None)
-            if not isinstance(attr_dict, MutableMapping):
-                continue
-            for num_tokens, value in attr_dict.items():
-                if isinstance(value, list):
-                    attr_dict[num_tokens] = []
-
-    @classmethod
-    def reset_all_graph_params(cls) -> None:
-        cls.reset_graph_params(acl_graph._graph_params)
-        cls.reset_graph_params(acl_graph._draft_graph_params)
-        cls.reset_graph_params(acl_graph._draft_graph_prefill_params)
+    def reset_graph(cls) -> None:
         for wrapper in list(acl_graph._acl_graph_wrappers):
             wrapper.concrete_aclgraph_entries.clear()
             wrapper.first_run_finished = False
 
     @staticmethod
-    def reset_model_runner_graph_manager(model_runner: Any) -> None:
-        manager = getattr(model_runner, "cudagraph_manager", None)
-        if manager is None:
-            return
-        if hasattr(manager, "graphs"):
-            manager.graphs.clear()
-        if hasattr(manager, "_graphs_captured"):
-            manager._graphs_captured = False
+    def reset_graph_manager(model_runner: Any) -> None:
+        if model_runner.cudagraph_manager is not None:
+            model_runner.cudagraph_manager.release_graphs()
+
+        speculator = getattr(model_runner, "speculator", None)
+        for attr in vars(speculator).values() if speculator else ():
+            if isinstance(attr, CudaGraphManager):
+                attr.release_graphs()
 
     def sleep(self) -> None:
-        self.clear_all_attention_workspaces()
-        self.reset_all_graph_params()
-        self.reset_model_runner_graph_manager(self._model_runner_getter())
+        self.reset_graph()
+        self.reset_graph_manager(self._model_runner_getter())
 
     def wakeup(self, tags: list[str] | None = None) -> None:
         if tags is not None and "kv_cache" not in tags:

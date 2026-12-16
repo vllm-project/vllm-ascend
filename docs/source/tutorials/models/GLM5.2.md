@@ -85,7 +85,6 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     --net=host \
     --shm-size=1g \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
     -v /etc/hixlep/:/etc/hixlep/ \
     -v /root/.cache:/root/.cache \
     -v /usr/local/sbin:/usr/local/sbin \
@@ -2954,7 +2953,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     D1_IP="<D1_IP>"
 
     python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
-        --host 0.0.0.0 --port 8000 \
+        --host "<PROXY_IP>" --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
@@ -3579,6 +3578,10 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     3. Wait for P0:8000 and all sixteen Decode APIs to become healthy. Start
        the [A3 PD proxy](#glm53-pd-a3-proxy) on a separate host, using the same
        Prefill endpoint and Decode ports 8000-8007. Its public port is 8000.
+       If `MooncakeConnectorV2` uses `use_layerwise=true`, use
+       `load_balance_proxy_layerwise_server_example.py` with a Decode-reachable
+       `--host`. See the [proxy guide](../features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment)
+       for callback ports based on `--port` and `--workers`.
     4. Send requests to the proxy using the served model name `glm5`:
 
     ```shell

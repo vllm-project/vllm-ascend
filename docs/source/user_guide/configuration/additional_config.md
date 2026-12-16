@@ -167,8 +167,11 @@ No separate owner process is required. The hardware selects A2 AI CPU RDMA,
 A5 AI CPU URMA, or A3 mapped lookup with fused dequantization. The existing
 [independent-owner configuration](../feature_guide/shared_engram.md) remains
 available through `standalone_pool`; do not mix standalone-pool fields with
-worker-pool fields. With neither pool selected, CPU offload continues to use
-HostRegister UVA.
+worker-pool fields. With neither pool selected, DeepSeek V4.1 native MXFP8
+tables on A5 (TP=1, PCP=1, DP>1 without sleep mode) automatically use DeepEP
+shared host storage with NPU-sharded scales when the installed `deep_ep` wheel
+implements `EngramBuffer(use_cpu_rdma_storage=True)`; all other local
+CPU-offload configurations continue to use HostRegister UVA.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

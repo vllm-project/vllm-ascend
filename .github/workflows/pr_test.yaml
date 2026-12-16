@@ -74,6 +74,14 @@ permissions:
   pull-requests: read
 
 jobs:
+  lint-image:
+    # Main and development branches use lint-main without allocating a resolver runner.
+    if: >-
+      startsWith(github.base_ref, 'releases/') && github.event.pull_request.state == 'open' &&
+      (github.event.action != 'labeled' ||
+       contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name))
+    uses: ./.github/workflows/_resolve_lint_image.yaml
+
   check-revert-waiver:
     if: >-
       (github.event.action != 'labeled' ||
@@ -118,18 +126,20 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    needs: check-revert-waiver
+    needs: [check-revert-waiver, lint-image]
     # Every test entry point requires this job to succeed. Unrelated labels
     # skip CI; an ineligible or failed waiver falls back to regular CI.
     if: >-
       ${{ !cancelled() && github.event.pull_request.state == 'open' &&
           (github.event.action != 'labeled' ||
            contains(fromJSON('["ci-run","ready-precise","main2main","ready-a5","skip_ci"]'), github.event.label.name)) &&
+          (!startsWith(github.base_ref, 'releases/') ||
+           (needs.lint-image.result == 'success' && needs.lint-image.outputs.image != '')) &&
           (needs.check-revert-waiver.result != 'success' ||
            needs.check-revert-waiver.outputs.verified_label_event == '') }}
     runs-on: linux-amd64-cpu-8-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ needs.lint-image.outputs.image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main' }}
     outputs:
       # Primary vLLM ref for this branch: main / *-dev use the verified vLLM
       # main commit, releases/v* use the pinned release tag.
@@ -524,6 +534,8 @@ jobs:
       contents: read
       pull-requests: read
     runs-on: linux-amd64-cpu-4-hk
+    container:
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       coverage_paths: ${{ steps.export-paths.outputs.coverage_paths }}
     env:
@@ -598,13 +610,6 @@ jobs:
       - name: Recommend tests for current PR
         run: |
           set -euo pipefail
-          if ! python3 -c "import regex" >/dev/null 2>&1; then
-            echo "regex not found for $(python3 -V); bootstrapping pip and installing regex"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages regex
-          fi
-          python3 -c "import regex; print('regex ok:', regex.__file__)"
           PR_SPEC="${{ github.repository }}#${{ github.event.pull_request.number }}"
           echo "Selecting tests for PR: ${PR_SPEC}"
           python3 .github/workflows/scripts/test_selector.py \
@@ -624,12 +629,6 @@ jobs:
           if [ -z "${EXTRA_OBJECT}" ]; then
             echo "PR target is not main or the supported release coverage branch; skip extra tests"
             exit 0
-          fi
-          if ! python3 -c "import yaml" >/dev/null 2>&1; then
-            echo "yaml not found for $(python3 -V); bootstrapping pip and installing pyyaml"
-            curl -fsSL https://bootstrap.pypa.io/get-pip.py -o get-pip.py
-            python3 get-pip.py --break-system-packages
-            python3 -m pip install --break-system-packages pyyaml
           fi
           OBS_EXTRA_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test/${EXTRA_OBJECT}"
           http_code=$(curl -sSL --retry 3 --retry-delay 5 -o extra_recommended_tests.obs.yaml -w "%{http_code}" "${OBS_EXTRA_URL}" || echo "000")
@@ -700,7 +699,7 @@ jobs:
       }}
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.noop.outputs.has_tests }}
       test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.noop.outputs.test_groups }}
@@ -760,7 +759,6 @@ jobs:
       - name: Validate test coverage config
         id: coverage-config
         run: |
-          pip install pyyaml
           errors_file="${RUNNER_TEMP}/coverage_config_errors.txt"
           # A PR that moves many test files can fail on hundreds of items.
           # The gate copies them into one PR comment, so cap what is passed
@@ -860,7 +858,6 @@ jobs:
           COVERAGE_PATHS: ${{ steps.decide.outputs.coverage_paths }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex pyyaml -q
           LIST_FILE="$RUNNER_TEMP/recommended_from_coverage.txt"
           printf '%s\n' "${COVERAGE_PATHS}" > "$LIST_FILE"
           echo "Recommended paths from coverage:"
@@ -875,7 +872,6 @@ jobs:
         if: steps.decide.outputs.mode == 'all'
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --all-tests \
             --separate-cpu-ut \
@@ -897,17 +893,18 @@ jobs:
       - name: Select A5 tests
         id: scope-a5
         # Temporarily keep A5 allocation opt-in while runner capacity is limited.
-        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && needs.pre-commit.outputs.src == 'true'
+        # CI-pipeline-only PRs (e.g. runner-pool migrations) also need the A5
+        # suite to validate the routing they change.
+        if: contains(github.event.pull_request.labels.*.name, 'ready-a5') && (needs.pre-commit.outputs.src == 'true' || needs.pre-commit.outputs.ci_pipeline_logic == 'true')
         run: |
           git config --global --add safe.directory /__w/vllm-ascend/vllm-ascend
-          pip install regex
           python3 .github/workflows/scripts/select_tests.py \
             --curated a5 \
-            --runner-label-override linux-aarch64-a5-4
+            --runner-label-override linux-aarch64-a5-fed-4
 
-      - name: Set no-tests output for A5 when not requested or source paths unchanged
+      - name: Set no-tests output for A5 when not requested or relevant paths unchanged
         id: noop-a5
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || needs.pre-commit.outputs.src != 'true' }}
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'ready-a5') || (needs.pre-commit.outputs.src != 'true' && needs.pre-commit.outputs.ci_pipeline_logic != 'true') }}
         run: |
           {
             echo "has_tests=false"
@@ -1104,9 +1101,9 @@ jobs:
     # a different check name so they cannot replace the actual gate verdict.
     # Keep the job ID distinct too: skipped job names may remain unexpanded.
     name: >-
-      ${{ needs.pre-commit.result == 'skipped' &&
+      ${{ needs.pre-commit.result == 'skipped' && needs.lint-image.result == 'skipped' &&
           needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
-    needs: [check-revert-waiver, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
+    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
@@ -1125,7 +1122,7 @@ jobs:
     # A verified waiver skips pre-commit but still needs the required gate to
     # confirm its authorization and report the result for this commit.
     if: >-
-      ${{ !cancelled() && (needs.pre-commit.result != 'skipped' ||
+      ${{ !cancelled() && (needs.pre-commit.result != 'skipped' || needs.lint-image.result != 'skipped' ||
           (needs.check-revert-waiver.result == 'success' &&
            needs.check-revert-waiver.outputs.verified_label_event != '')) }}
     runs-on: linux-amd64-cpu-2-hk
@@ -1220,7 +1217,14 @@ jobs:
             ${{ needs.check-revert-waiver.result == 'success' &&
                 needs.check-revert-waiver.outputs.verified_label_event || '' }}
           BASE_CHECKOUT_OUTCOME: ${{ steps.base-checkout.outcome }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The live-label check below passes its verdict through this file so
+          # python's stdout stays free for ::warning:: annotations.
+          NIGHTLY_LABEL_FILE: ${{ runner.temp }}/nightly-failure-label.txt
+          # Set to "true" when the label read failed and the gate failed open,
+          # so the result artifact can carry the bypass to the comment bot.
+          NIGHTLY_LABEL_BYPASS_FILE: ${{ runner.temp }}/nightly-failure-label-bypass.txt
         run: |
           set -euo pipefail
 
@@ -1241,11 +1245,117 @@ jobs:
             echo "::error::${1}"
           }
 
+          # The nightly-failure label is applied/removed AFTER this job first
+          # ran (by the nightly-result bot), and this job is often re-run in
+          # place (refresh_ci_gate.py, /ignore-owner, the nightly-result bot)
+          # with the original event payload. The payload's label snapshot is
+          # therefore stale, so the live labels are queried instead. The read
+          # runs BEFORE the skip_ci waiver exit below - a verified revert
+          # waiver must not bypass a failed /nightly - and everything between
+          # it and the verdict is local string comparison (the API-bound
+          # CODEOWNERS checks are earlier steps of this job; the waiver
+          # branch's revert_waiver.py --confirm is the one API call in
+          # between, and its residual window is reconciled like any other),
+          # so the stale-red window stays the moments between this API call
+          # and the job's completion. That residual window is reconciled by
+          # the comment bot once the run finishes (it re-runs this job when
+          # the nightly block is the only failure left and the label is
+          # gone). Fail open on API errors: a transient outage must not
+          # block every PR, and the next gate run re-reads the label. The
+          # verdict travels through NIGHTLY_LABEL_FILE so python's stdout
+          # stays free for ::warning:: annotations - a bypassed label check
+          # must at least be visible.
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR_NUMBER"]
+          out = os.environ["NIGHTLY_LABEL_FILE"]
+
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/issues/{pr}/labels?per_page=100",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          verdict = "false"
+          bypassed = False
+          for attempt in (1, 2):
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      names = {label["name"] for label in json.load(response)}
+                  verdict = "true" if "nightly-failure" in names else "false"
+                  break
+              except urllib.error.HTTPError as error:
+                  # GitHub reports throttling as 403 or 429. A primary limit
+                  # carries x-ratelimit-remaining: 0 and most secondary
+                  # limits carry Retry-After, but neither header is
+                  # guaranteed on a secondary-limit 403, so every 403/429 is
+                  # retried once: a genuine scope or permission error is
+                  # permanent and fails open after that single extra attempt.
+                  # 5xx are transient. Failing open on a throttle would let a
+                  # set label pass the gate.
+                  if (500 <= error.code < 600 or error.code in (403, 429)) and attempt == 1:
+                      delay = 2
+                      if error.code in (403, 429):
+                          retry_after = (error.headers.get("Retry-After") or "").strip()
+                          # Honor Retry-After when present; a headerless
+                          # 403/429 may be a secondary rate limit, which
+                          # GitHub asks to retry only after at least a
+                          # minute - a 2s poke would burn the one retry.
+                          delay = min(int(retry_after), 60) if retry_after.isdigit() else 60
+                      time.sleep(delay)
+                      continue
+                  print(f"::warning::reading PR labels failed with HTTP {error.code}; assuming no nightly-failure label.")
+                  bypassed = True
+                  break
+              except Exception as error:  # noqa: BLE001 - fail open, keep the gate running
+                  # Timeouts and connection resets are also transient.
+                  if attempt == 1:
+                      time.sleep(2)
+                      continue
+                  print(f"::warning::could not read PR labels ({error}); assuming no nightly-failure label.")
+                  bypassed = True
+                  break
+          with open(out, "w") as handle:
+              handle.write(verdict)
+          # Record the bypass so the comment bot can warn on the PR: the gate
+          # failed open, and only the run log would show it otherwise.
+          with open(os.environ["NIGHTLY_LABEL_BYPASS_FILE"], "w") as handle:
+              handle.write("true" if bypassed else "")
+          PY
+          HAS_NIGHTLY_FAILURE_LABEL="$(cat "${NIGHTLY_LABEL_FILE}")"
+
+          # A triggered /nightly run is a pre-merge validation: once one has
+          # been requested on this PR, a failed (or cancelled / timed out)
+          # non-presmoke run blocks merge until a later one passes. The
+          # nightly-result bot owns the label lifecycle and re-runs this job;
+          # this check only enforces the label that is present right now.
+          # Unconditional: it must fail the gate even when lint or UT already
+          # failed, so the reader sees the nightly block too - and it runs
+          # before the waiver exit, so a skip_ci revert cannot bypass it.
+          if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
+            add "The 'nightly-failure' label is set: a /nightly run triggered on this PR failed (or was cancelled / timed out / failed to start). Fix the failure, then retry with '/nightly <test names>' or '/nightly all' ('/nightly all --a3-560t' for A3-560T; a bare '/nightly' never dispatches). If you pushed a new commit, also comment '/run' (or ask a maintainer to add a CI label): pushing alone does not start E2E, so no ci-gate check exists for the new head. The label is removed automatically, and this gate re-evaluated, once the latest non-presmoke nightly runs succeed; /nightly --presmoke runs neither set nor clear it."
+          fi
+
           if [ -n "$REVERT_VERIFIED_LABEL_EVENT" ]; then
             # A manual re-run uses the original event. Confirm that the
             # waiver still applies before marking this commit as passing.
             if [ "$BASE_CHECKOUT_OUTCOME" = success ] &&
                python3 .github/workflows/scripts/revert_waiver.py --confirm; then
+              # The nightly-failure check above ran before this exit: the
+              # label records a failed /nightly run on this PR, which the
+              # skip_ci waiver does not erase.
+              if [ "${HAS_NIGHTLY_FAILURE_LABEL}" = "true" ]; then
+                printf '%s\n' "${REASONS[@]}" > "$FAILURE_FILE"
+                echo "=== CI Gate: FAILED (${#REASONS[@]} problem(s)) ==="
+                exit 1
+              fi
               echo "::notice::Skipping repository CI for a revert PR with skip_ci."
               exit 0
             fi
@@ -1280,11 +1390,14 @@ jobs:
           echo "has_tests: ${HAS_TESTS}"
           echo "has_tests_a5: ${HAS_TESTS_A5}"
           echo "labels: main2main=${HAS_MAIN2MAIN_LABEL} ready-precise=${HAS_READY_LABEL} ready-a5=${HAS_READY_A5_LABEL}"
+          echo "nightly-failure label: ${HAS_NIGHTLY_FAILURE_LABEL}"
           if [ "${SELECT_TESTS_RESULT}" = "success" ] && [ -n "${MATCHED_MODULES// /}" ]; then
             echo "matched_modules: ${MATCHED_MODULES}"
           fi
 
-          if [ "${PRE_COMMIT_RESULT}" != "success" ]; then
+          if [ "${PRE_COMMIT_RESULT}" = "skipped" ]; then
+            add "The release lint image could not be resolved. See the lint-image job."
+          elif [ "${PRE_COMMIT_RESULT}" != "success" ]; then
             add "pre-commit failed (lint / markdownlint / mypy / gitleaks). Open the failed 'pre-commit' job above, fix the reported issues in your PR, and push again. No test label is needed for this failure."
           fi
 
@@ -1441,11 +1554,21 @@ jobs:
                   reason = f.read().strip()
           except OSError:
               reason = ""
+          # The live-label check may have failed open; carry that fact to the
+          # comment bot so the bypass is visible on the PR, not only in the log.
+          bypass_file = os.path.join(
+              os.environ["RUNNER_TEMP"], "nightly-failure-label-bypass.txt")
+          try:
+              with open(bypass_file) as f:
+                  label_check_failed = f.read().strip() == "true"
+          except OSError:
+              label_check_failed = False
           result = {
               "conclusion": os.environ["CHECK_OUTCOME"],
               "reason": reason,
               "pr": int(os.environ["PR_NUMBER"]),
               "head_sha": os.environ["HEAD_SHA"],
+              "nightly_label_check_failed": label_check_failed,
           }
           with open(os.path.join(result_dir, "ci-gate-result.json"), "w") as f:
               json.dump(result, f)

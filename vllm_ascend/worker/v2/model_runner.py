@@ -141,14 +141,14 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
+    get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
-    skip_ring_state_update,
 )
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
     from vllm.distributed.pp_transport import NcclBroadcast
 
-    from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
+
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -162,7 +162,6 @@ from vllm_ascend.worker.v2.utils import (
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
     communicator_switch,
-    prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -231,7 +230,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.use_pp:
             assert self.pp_handler is not None
             broadcasts: list[NcclBroadcast] = []
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             else:
                 sampled_broadcast = self.pp_handler.broadcasts["sampled"]
@@ -249,7 +248,7 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                if vllm_version_is("0.34.0"):
+                if vllm_version_is("0.35.0"):
                     self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
                 else:
                     for channel in broadcasts:
@@ -358,7 +357,7 @@ class NPUModelRunner(GPUModelRunner):
 
             bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         verification_width = (
-            self.num_speculative_steps if vllm_version_is("0.34.0") else vllm_config.num_spec_tokens_for_verification
+            self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
         self.decode_query_len = verification_width + bonus_tokens
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
@@ -427,7 +426,7 @@ class NPUModelRunner(GPUModelRunner):
             # memory profiling.
             join_nz_warm_thread()
 
-        if self.is_pooling_model and not vllm_version_is("0.34.0"):
+        if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
                 ClassifierWithReshape,
                 SequenceClassificationMixin,
@@ -503,38 +502,30 @@ class NPUModelRunner(GPUModelRunner):
         self._finalize_dump_data()
         return output
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_layer_configs(self):
-            configs = get_kv_cache_layer_configs(self.vllm_config)
-            draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
-            if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
-                for name in configs.keys() & draft_names:
-                    config = configs[name]
-                    configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
-            specs = apply_dspark_resident_kv_specs(
-                {name: config.spec for name, config in configs.items()},
-                self.vllm_config,
-                self.speculator,
-                sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
-                is_last_pp_rank=self.is_last_pp_rank,
-                shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
-            )
-            return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
-
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        if not vllm_version_is("0.34.0"):
-            return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
-        kv_cache_spec = super().get_kv_cache_spec()
-
-        return apply_dspark_resident_kv_specs(
-            kv_cache_spec,
+    def get_kv_cache_layer_configs(self):
+        configs = get_kv_cache_layer_configs(self.vllm_config)
+        draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
+        if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
+            for name in configs.keys() & draft_names:
+                config = configs[name]
+                configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
+        specs = apply_dspark_resident_kv_specs(
+            {name: config.spec for name, config in configs.items()},
             self.vllm_config,
             self.speculator,
             sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
             is_last_pp_rank=self.is_last_pp_rank,
             shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
         )
+        return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
+
+    def _zero_null_block(self) -> None:
+        # Dummy GDN state writes can alias the reserved attention block.
+        if self.kv_block_zeroer is not None:
+            self.kv_block_zeroer.zero_block_ids([0])
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
@@ -542,13 +533,13 @@ class NPUModelRunner(GPUModelRunner):
         excluded_cache_components = (
             offload_manager.get_topk_cache_components() if offload_manager is not None else set()
         )
+        all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         self.kv_block_zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+            attn_groups_iter=(g for groups in all_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
-            cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
         )
         # Only scales stored in shared pages can be overwritten by Mamba.
@@ -918,8 +909,12 @@ class NPUModelRunner(GPUModelRunner):
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
-            return super().capture_model(profile_only=profile_only)
+                size = super().capture_model()
+            else:
+                size = super().capture_model(profile_only=profile_only)
+        if not profile_only:
+            self._zero_null_block()
+        return size
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -967,7 +962,19 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            buffers = getattr(self, "input_buffers", None)
+            dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
+            previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
             try:
+                if dummy_buffers is not None:
+                    # Nested dummy forwards outside this path must not inherit a logical shape.
+                    if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+                        dummy_buffers.dummy_batch_shape = (
+                            len(scheduler_output.num_scheduled_tokens),
+                            scheduler_output.total_num_scheduled_tokens,
+                        )
+                    else:
+                        dummy_buffers.dummy_batch_shape = None
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -980,6 +987,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if dummy_buffers is not None:
+                    dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1127,7 +1136,19 @@ class NPUModelRunner(GPUModelRunner):
                 )
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
+            req_ids = batch_state.req_ids
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+            if (
+                not vllm_version_is("0.35.0")
+                and self.adaptive_verification is not None
+                and batch_state.num_draft_tokens_np is not None
+                and batch_state.req_ids != req_ids
+            ):
+                # Main's adaptive allocator keeps per-request arrays in batch order.
+                manager = self.adaptive_verification
+                _, _, budget = manager._batch_budget
+                drafts = batch_state.num_draft_tokens_np
+                manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
@@ -1149,7 +1170,16 @@ class NPUModelRunner(GPUModelRunner):
         Upstream warmup requests prompt_logprobs=1, which lmhead TP cannot
         serve, and fine-grained TP must dispatch through a captured graph, so a
         plain dummy forward would not exercise the same path.
+
+        LoRA is excluded for the same prompt-logprob reason: computing them runs
+        a second compute_logits over every scheduled token, and the punica
+        wrapper chooses the LoRA path from state cached by the previous step
+        instead of the current batch. With adapters loaded only for the dummy
+        runs, that second pass faults the device (ERR00100 on A2) inside the
+        prompt-logprob chunking and aborts engine startup.
         """
+        if getattr(self, "lora_config", None) is not None:
+            return False
         if lmhead_tp_enable():
             return False
         return not self._finegrained_tp_requires_graph
@@ -1265,13 +1295,12 @@ class NPUModelRunner(GPUModelRunner):
 
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
-            self._log_adaptive_verification_costs(adaptive_verification_manager)
-            (
-                cu_num_logits,
-                query_start_loc,
-                total_num_draft_tokens,
-                num_admitted_draft_tokens,
-            ) = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
+            self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
+            if vllm_version_is("0.35.0"):
+                reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
+            else:
+                reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
+            cu_num_logits, query_start_loc, total_num_draft_tokens, num_admitted_draft_tokens = reallocated
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
                 "Adaptive verification budget: requests=%d, scheduled_drafts=%d, admitted_drafts=%d, "
@@ -1447,23 +1476,6 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
-    def prepare_dummy_attn(
-        self, input_batch: AscendInputBatch, valid_state_slots: bool = False
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        block_tables, slot_mappings = super().prepare_dummy_attn(
-            input_batch,
-            valid_state_slots=valid_state_slots,
-        )
-        prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
-        slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
-        return block_tables, slot_mappings
-
-    def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
-        if input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The parent already filled the entire persistent slot buffer.
-            slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
-        return slot_mappings
-
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
         ``max_num_reqs * decode_query_len``); drift desyncs and hangs."""
@@ -1496,7 +1508,7 @@ class NPUModelRunner(GPUModelRunner):
         )
         logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
-        if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
+        if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
         # A diffusion prefill has no logit rows even when a bitmask row arrived.
@@ -1527,25 +1539,17 @@ class NPUModelRunner(GPUModelRunner):
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     @contextmanager
-    def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):
-        # TODO: Remove this workaround once upstream dummy-batch preparation
-        # preserves logical query lengths separately from graph padding.
-        dummy_query_tokens: int | None = None
-        if (
-            # FULL modes can also pad requests; only change token-only PIECEWISE padding.
-            self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
-            # PCP prepares and partitions its own dummy input layout.
-            and self.pcp_manager is None
-        ):
-            # Match the logical token count in the upstream dummy scheduler.
-            dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
-
-        previous_dummy_tokens = self.input_buffers.dummy_num_tokens
-        self.input_buffers.dummy_num_tokens = dummy_query_tokens
+    def _runtime_idle_dp_context(self, enabled: bool):
+        model_state = getattr(self, "model_state", None)
+        if model_state is None:
+            yield
+            return
+        previous = getattr(model_state, "is_runtime_idle_dp_run", False)
+        model_state.is_runtime_idle_dp_run = enabled
         try:
             yield
         finally:
-            self.input_buffers.dummy_num_tokens = previous_dummy_tokens
+            model_state.is_runtime_idle_dp_run = previous
 
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -1557,17 +1561,16 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_idle_dp: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
-        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
-        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
+        recording_ctx = self.eplb.idle_dummy_recording() if is_idle_dp else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1580,9 +1583,7 @@ class NPUModelRunner(GPUModelRunner):
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
-            # Preserve scheduled query tokens before PIECEWISE graph padding.
-            self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
-            skip_ring_state_update(skip_ring),
+            self._runtime_idle_dp_context(is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):
@@ -1601,6 +1602,8 @@ class NPUModelRunner(GPUModelRunner):
         # step (v1 parity: v1 finalizes with dump=False at the end of
         # _dummy_run).
         self._finalize_dump_data(dump=False)
+        if not is_profile and not torch.npu.is_current_stream_capturing():
+            self._zero_null_block()
         return output
 
     def initialize_spec_cpu_length_sync(self) -> None:
@@ -1912,19 +1915,23 @@ class NPUModelRunner(GPUModelRunner):
         self.debugger.step(**kwargs)
 
     @staticmethod
-    def _log_adaptive_verification_costs(manager: Any) -> None:
+    def _log_adaptive_verification_costs(manager: Any, slots: np.ndarray) -> None:
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
-        req_ids = list(scheduled)
-        slots = [manager.req_states.req_id_to_index[req_id] for req_id in req_ids]
+        if vllm_version_is("0.35.0"):
+            slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
+            capacities = np.array(list(scheduled.values()))
+            base_tokens = sum(non_draft.values())
+        else:
+            capacities = scheduled
+            base_tokens = int(non_draft.sum())
         confidence = manager._stale_confidences[manager._stale_idx].np[slots].astype(np.float64)
-        capacities = np.array(list(scheduled.values()))
+        num_reqs = len(capacities)
         valid = np.arange(manager.num_speculative_steps)[None, :] < capacities[:, None]
         scores = np.sort(np.cumprod(confidence, axis=1)[valid])[::-1]
-        max_budget = min(len(scores), max(0, manager._max_total_logits - len(req_ids) * manager.num_bonus_tokens))
+        max_budget = min(len(scores), max(0, manager._max_total_logits - num_reqs * manager.num_bonus_tokens))
         accepted = np.concatenate(([0.0], np.cumsum(scores[:max_budget])))
-        base_tokens = sum(non_draft.values())
         draft_cost, verify_cost = manager.cost_tables
         confidence_by_step = [
             float(confidence[valid[:, i], i].mean()) for i in range(confidence.shape[1]) if valid[:, i].any()
@@ -1936,7 +1943,7 @@ class NPUModelRunner(GPUModelRunner):
             budget,
             max_budget,
             base_tokens,
-            float(draft_cost[len(req_ids)]),
+            float(draft_cost[num_reqs]),
             [float(verify_cost[base_tokens + n]) for n in (0, budget, max_budget)],
             [float(accepted[n]) for n in (budget, max_budget)],
             confidence_by_step,

@@ -37,14 +37,12 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def aligned_buffer(size):
@@ -79,7 +77,7 @@ class MemoryBackend(Backend):
     def check_address(self, addr, size):
         assert any(start <= addr and addr + size <= start + length for start, length in self.regions)
 
-    def put(self, keys, addrs, sizes, *, memory_location=None):
+    def put(self, keys, addrs, sizes, session_ids=None, *, memory_location=None):
         for key, row, lengths in zip(keys, addrs, sizes, strict=True):
             for addr, size in zip(row, lengths, strict=True):
                 self.check_address(addr, size)
@@ -171,17 +169,12 @@ def cache_layout(request, speculative_method):
 
 
 @pytest.fixture
-def devices_and_store(monkeypatch):
+def devices_and_store(monkeypatch, single_rank_pool_worker):
     # This fixture drives the Ascend scheduler with a fake runner. Host CPU
     # kernel availability must not decide whether speculative steps can run.
     monkeypatch.setattr(current_platform, "uses_standalone_cpu_model_runner", lambda: False, raising=False)
     monkeypatch.setattr(MemoryBackend, "payloads", {})
     monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     # Unix-domain socket paths have a short platform-dependent size limit.
@@ -358,7 +351,7 @@ def test_raw_sequence_lifecycle(
     assert isinstance(pool.kv_recv_thread, KVCacheStoreRecvingThread) == load_async
     assert pool.hash_block_size == hash_size == (prefix_unit or 128)
     assert pool.cache_transfer_granularity == 128
-    assert pool.use_eagle == (vllm_version_is("0.34.0") and speculative_method is not None)
+    assert not pool.use_eagle
     scheduler = Scheduler(
         config,
         plan,
@@ -367,16 +360,12 @@ def test_raw_sequence_lifecycle(
         hash_block_size=hash_size,
     )
     assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens
-    if vllm_version_is("0.34.0"):
-        assert config.num_hash_lookahead_tokens == 0
-        assert scheduler.use_eagle_block_drop == (speculative_method == "mtp")
-    else:
-        expected_lookahead = (
-            0 if speculative_method is None else config.speculative_config.speculator_config.num_hash_lookahead_tokens
-        )
-        assert config.num_hash_lookahead_tokens == expected_lookahead
-        if pool.cache_coordinator is not None:
-            assert pool.cache_coordinator.num_hash_lookahead_tokens == expected_lookahead
+    expected_lookahead = (
+        0 if speculative_method is None else config.speculative_config.speculator_config.num_hash_lookahead_tokens
+    )
+    assert config.num_hash_lookahead_tokens == expected_lookahead
+    if pool.cache_coordinator is not None:
+        assert pool.cache_coordinator.num_hash_lookahead_tokens == expected_lookahead
     producer_tokens = list(range(512))
 
     def run_request(req_id, tokens, expected_hit, expected_local=0):
@@ -501,9 +490,7 @@ def test_raw_sequence_lifecycle(
         # A hash-dependent page ending at the prompt boundary becomes
         # available after prefill, when its lookahead token is known.
         saved_prefix = len(producer_tokens) if save_decode_cache else (len(producer_tokens) - lookahead) // 128 * 128
-        can_reuse_partial_page = not has_private_state and (
-            not speculative_method or (speculative_method == "dspark" and not vllm_version_is("0.34.0"))
-        )
+        can_reuse_partial_page = not has_private_state and (not speculative_method or speculative_method == "dspark")
         saved = dict(MemoryBackend.payloads)
         assert saved
         # Clear the real local prefix cache; the next request must use the Store.
