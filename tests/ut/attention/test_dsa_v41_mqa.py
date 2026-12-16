@@ -52,18 +52,16 @@ class TestV41MQAChunks(TestCase):
                     self.assertTrue(torch.all(output == 5))
                     self.assertEqual(gather.called, pad == 32 and offset == 0)
 
-    def test_chunk_limits(self):
+    def test_prefill_chunk_limits(self):
         size = indexer._mqa_chunk_size
-        self.assertEqual(size(32768, 69632, None, prefill=True), 4096)
-        self.assertEqual(size(4096, 69632, None, prefill=True), 4096)
-        self.assertEqual(size(1260, 139264, None, prefill=True), 1260)
-        self.assertEqual(size(4096, 139264, None, prefill=True), 3848)
-        self.assertEqual(size(4096, 139264, None, prefill=False), 240)
-        self.assertEqual(size(4096, 139264, Mock(), prefill=False), 4096)
+        self.assertEqual(size(32768, 69632), 4096)
+        self.assertEqual(size(4096, 69632), 4096)
+        self.assertEqual(size(1260, 139264), 1260)
+        self.assertEqual(size(4096, 139264), 3848)
         with patch.object(indexer, "_MQA_PREFILL_LOGITS_BYTES", 16 * 1024):
-            self.assertEqual(size(17, 512, None, prefill=True), 16)
-            self.assertEqual(size(17, 513, None, prefill=True), 8)
-            self.assertEqual(size(17, 32768, None, prefill=True), 1)
+            self.assertEqual(size(17, 512), 16)
+            self.assertEqual(size(17, 513), 8)
+            self.assertEqual(size(17, 32768), 1)
 
     def test_c2_chunk_slices_use_global_rows_and_packed_query_scales(self):
         query = torch.zeros(5, 32, 64, dtype=torch.uint8)
@@ -75,7 +73,7 @@ class TestV41MQAChunks(TestCase):
         metadata = Mock()
         paged_calls = []
 
-        def paged(views, q, sf, weights, pos, slots, meta, width, topk, out_lengths, *, plan, row_offset):
+        def paged(views, q, sf, weights, pos, slots, meta, width, topk, out_lengths, *, row_offset, plan=None):
             self.assertIs(views, view)
             self.assertIs(meta, metadata)
             self.assertIsNone(slots)
@@ -186,6 +184,52 @@ class TestV41MQAChunks(TestCase):
 
 
 class TestV41MQADecode(TestCase):
+    def test_eager_decode_keeps_whole_batch_and_reuses_c1_schedule(self):
+        # Both C1 and C2 exceed the former 64 MiB logits limit without a graph plan.
+        tokens, context = 256, 524288
+        query = torch.empty(tokens, 32, 64, dtype=torch.uint8)
+        scale = torch.empty(tokens, 32, 4, dtype=torch.uint8)
+        weights = torch.ones(tokens, 32)
+        positions = torch.arange(tokens)
+        slots = torch.arange(tokens)
+        view = torch.empty(1, 128, 1, 68, dtype=torch.uint8)
+        meta = SimpleNamespace(storage_block_size=128, block_table=torch.zeros(1, 1), cache_seq_lens=positions)
+        output = torch.empty(tokens, 8, dtype=torch.int32)
+        shared = SimpleNamespace(
+            candidates=torch.empty(tokens, 1, 8, dtype=torch.int32), topk_indices=output, topk_lengths=None
+        )
+        visible = positions.int() + 1
+        scheduled = (visible, None, None, visible, object())
+        modules = {
+            "deep_select": SimpleNamespace(get_stride_requirement=lambda: (1024, 32)),
+            "vllm_ascend.ops.tilelang.candidate_compact_lengths": SimpleNamespace(
+                candidate_compact_lengths=Mock(return_value=visible)
+            ),
+        }
+        with (
+            patch.dict("sys.modules", modules),
+            patch.object(indexer, "audited_page_view", return_value=view),
+            patch.object(indexer, "supports_paged_inputs", return_value=True),
+            patch.object(indexer, "_paged_logits", return_value=(None, visible)) as dense,
+            patch.object(indexer, "_select_candidates"),
+            patch.object(indexer, "_topk"),
+            patch.object(indexer, "_sparse_select", return_value=scheduled) as sparse,
+        ):
+            inputs = (query, scale, weights, positions, slots, meta)
+            indexer.select_c2_mqa(view, *inputs, context // 2, output, None)
+            dense.assert_called_once()
+            dense.return_value = (None, visible, None, None)
+            for layer in (20, 24, 28):
+                indexer.select_c1_mqa((view, view), "source", layer, layer == 20, 8, *inputs, context, shared)
+        self.assertIs(shared.flashmla_c1_plan[1], scheduled)
+        self.assertEqual(dense.call_count, 2)
+        for call in dense.call_args_list:
+            self.assertIs(call.args[1], query)
+            self.assertIs(call.args[5], slots)
+        self.assertEqual(sparse.call_count, 2)
+        self.assertIs(sparse.call_args.args[1], query)
+        self.assertIs(sparse.call_args.args[5], scheduled)
+
     def test_prefill_and_decode_select_shared_topk(self):
         prefix = "model.layers.0.self_attn.indexer.k_cache"
         positions = torch.tensor([7])
