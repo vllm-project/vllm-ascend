@@ -22,7 +22,7 @@ import unittest
 from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import replace
-from threading import Lock
+from threading import Barrier, Lock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 from uuid import UUID, uuid4
@@ -494,6 +494,61 @@ class TestKVPoolScheduler(unittest.TestCase):
                     self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (32, False))
                     lookup.assert_called_once()
 
+    def test_memcache_lookup_clients_ready_before_first_request(self):
+        backend = get_backend_class("memcache")
+        assert backend is not None
+        for concurrency in (1, 2, 18):
+            with self.subTest(concurrency=concurrency):
+                clients = [MagicMock() for _ in range(concurrency)]
+                config = self._make_config(
+                    "kv_both", {"backend": "memcache", "memcache_lookup_concurrency": concurrency}
+                )
+                with patch.object(backend, "create_scheduler_client", side_effect=clients) as create:
+                    scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
+                    self.addCleanup(scheduler.shutdown_async_lookup)
+                    self.assertEqual(create.call_count, concurrency)
+                    self.assertIs(scheduler.store_scheduler, clients[0])
+                    if concurrency > 1:
+                        barrier = Barrier(concurrency)
+
+                        def current_client(barrier=barrier, scheduler=scheduler):
+                            barrier.wait(timeout=5)
+                            return scheduler.store_scheduler
+
+                        for _ in range(2):
+                            jobs = [scheduler._lookup_executor.submit(current_client) for _ in clients]
+                            self.assertCountEqual([job.result(timeout=10) for job in jobs], clients)
+                    self.assertEqual(create.call_count, concurrency)
+                    scheduler.shutdown_async_lookup()
+                    clients[0].close.assert_not_called()
+                    for client in clients[1:]:
+                        client.close.assert_called_once_with()
+
+    def test_disabled_memcache_lookup_skips_extra_clients(self):
+        backend = get_backend_class("memcache")
+        assert backend is not None
+        config = self._make_config(
+            "kv_consumer", {"backend": "memcache", "enable_lookup": False, "memcache_lookup_concurrency": 18}
+        )
+        with patch.object(backend, "create_scheduler_client") as create:
+            scheduler = create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
+            self.addCleanup(scheduler.shutdown_async_lookup)
+            create.assert_called_once_with(config.parallel_config)
+            self.assertIsNone(scheduler._lookup_executor)
+
+    def test_memcache_lookup_init_failure_closes_created_clients(self):
+        backend = get_backend_class("memcache")
+        assert backend is not None
+        clients = [MagicMock(), MagicMock()]
+        config = self._make_config("kv_both", {"backend": "memcache", "memcache_lookup_concurrency": 3})
+        with (
+            patch.object(backend, "create_scheduler_client", side_effect=[*clients, RuntimeError("init failed")]),
+            self.assertRaisesRegex(RuntimeError, "init failed"),
+        ):
+            create_kv_pool_scheduler(config, True, make_resolved_cache_config(config))
+        for client in clients:
+            client.close.assert_called_once_with()
+
     def test_memcache_lookup_rejects_invalid_concurrency(self):
         for invalid in (0, -1, True, False, 1.5, "2", None):
             with self.subTest(invalid=invalid):
@@ -553,7 +608,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         self.assertNotIn(request.request_id, scheduler._lookup_jobs)
         request.block_hashes = [b"h"]
         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (None, False))
-        self.assertIsNone(scheduler._lookup_executor)
+        self.assertNotIn(request.request_id, scheduler._lookup_jobs)
         self.assertEqual(scheduler._lookup_running, pending)
         self.assertTrue(all(not future.done() for future in pending))
 

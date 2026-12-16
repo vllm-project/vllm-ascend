@@ -10,6 +10,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import chain
+from queue import SimpleQueue
 from threading import local
 from typing import TYPE_CHECKING, Any
 
@@ -86,12 +87,37 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
         self._lookup_running: set[Future[StoreLookupResult]] = set()
         self._lookup_local = local()
-        self._lookup_clients: list[Any] = []
+        self._extra_lookup_clients: list[Any] = []
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         if self.enable_lookup and self.use_layerwise_transfer:
-            logger.info(
-                "MemCache GVA lookup mode=%s concurrency=%d", "sync" if concurrency == 1 else "async", concurrency
+            if concurrency > 1:
+                self._init_lookup_pool()
+            logger.info("MemCache GVA lookup mode=%s clients=%d", "sync" if concurrency == 1 else "async", concurrency)
+
+    def _init_lookup_pool(self) -> None:
+        assert self.layerwise_backend is not None
+        # The connector owns the first client created by the base scheduler.
+        clients: SimpleQueue[Any] = SimpleQueue()
+        clients.put(self._store_scheduler)
+        try:
+            for _ in range(self._lookup_concurrency - 1):
+                client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
+                self._extra_lookup_clients.append(client)
+                clients.put(client)
+            self._lookup_executor = ThreadPoolExecutor(
+                max_workers=self._lookup_concurrency,
+                thread_name_prefix="memcache-lookup",
+                initializer=self._bind_lookup_client,
+                initargs=(clients,),
             )
+        except Exception:
+            # No connector can close the base client if scheduler construction fails.
+            self.shutdown_async_lookup()
+            self._store_scheduler.close()
+            raise
+
+    def _bind_lookup_client(self, clients: SimpleQueue[Any]) -> None:
+        self._lookup_local.client = clients.get_nowait()
 
     @property
     def store_scheduler(self) -> Any:
@@ -102,7 +128,7 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
         self._store_scheduler = client
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
-        if self._lookup_concurrency == 1 or not self.enable_lookup or not self.use_layerwise_transfer:
+        if self._lookup_executor is None:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
         self.load_specs.pop(request.request_id, None)
@@ -128,21 +154,12 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
 
         self._lookup_running.difference_update([job for job in self._lookup_running if job.done()])
         if len(self._lookup_running) < self._lookup_concurrency:
-            if self._lookup_executor is None:
-                self._lookup_executor = ThreadPoolExecutor(
-                    max_workers=self._lookup_concurrency, thread_name_prefix="memcache-lookup"
-                )
             future = self._lookup_executor.submit(self._run_async_lookup, request, num_computed_tokens)
             self._lookup_jobs[request.request_id] = num_computed_tokens, future
             self._lookup_running.add(future)
         return None, False
 
     def _run_async_lookup(self, request: Request, num_computed_tokens: int) -> StoreLookupResult:
-        if not hasattr(self._lookup_local, "client"):
-            assert self.layerwise_backend is not None
-            client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
-            self._lookup_local.client = client
-            self._lookup_clients.append(client)
         hit_tokens = self._get_layerwise_hit_tokens(
             request,
             len(request.prompt_token_ids),
@@ -171,9 +188,9 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
             self._lookup_executor.shutdown(wait=True, cancel_futures=True)
         self._lookup_jobs.clear()
         self._lookup_running.clear()
-        while self._lookup_clients:
+        while self._extra_lookup_clients:
             try:
-                self._lookup_clients.pop().close()
+                self._extra_lookup_clients.pop().close()
             except Exception:
                 logger.exception("Failed to close a MemCache async lookup client")
 

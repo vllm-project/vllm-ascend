@@ -849,6 +849,8 @@ Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher f
 
 To overlap prefix lookups with scheduling, add `"memcache_lookup_concurrency": 18`
 to `kv_connector_extra_config`. This can help when SSD reads delay lookups.
+With lookup enabled, each scheduler creates the configured number of MemCache
+clients at startup. Higher values increase startup time and client resource usage.
 Omit the key or set it to `1` to run synchronously without a thread pool.
 This setting does not enable SSD storage or change `load_async`.
 
