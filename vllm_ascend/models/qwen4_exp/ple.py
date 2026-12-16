@@ -228,17 +228,19 @@ def _pcp_prefill_state(inputs: torch.Tensor, metadata: Any, conv_state: torch.Te
     tails = get_pcp_group().all_gather(inputs.index_select(0, metadata.pcp_send_rows), dim=0)
     rows = metadata.pcp_window_rows
     slots = metadata.state_indices_tensor.long()
-    cache = conv_state[:, : rows.size(1)]
-    old = cache.index_select(0, slots)
-    history = torch.where(metadata.has_initial_states_p[:, None, None], old, 0)
+    # Slicing off the MTP extension before indexing can copy the entire cache on NPU.
+    state = conv_state.index_select(0, slots)
+    base_state = state[:, : rows.size(1)]
+    history = torch.where(metadata.has_initial_states_p[:, None, None], base_state, 0)
     sources = torch.cat((history.flatten(0, 1), tails), dim=0)
     windows = sources.index_select(0, rows.flatten()).view(*rows.shape, inputs.size(-1))
 
     # All segments now have private copies of the old history. Commit the
     # same request suffix on every rank without touching the MTP extension.
     update = (slots != NULL_BLOCK_ID) & (metadata.query_start_loc_p.diff() > 0)
-    final = windows[: metadata.num_prefills].to(cache.dtype)
-    cache.index_copy_(0, slots, torch.where(update[:, None, None], final, old))
+    final = windows[: metadata.num_prefills].to(state.dtype)
+    base_state.copy_(torch.where(update[:, None, None], final, base_state))
+    conv_state.index_copy_(0, slots, state)
     return windows
 
 
