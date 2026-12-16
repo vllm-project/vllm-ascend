@@ -224,6 +224,28 @@ class TestDispatchFFNCombine:
         return ok1 and ok2
 
 
+def _run_ep8_decode(rank: int, world_size: int, port: int):
+    torch.set_num_threads(1)
+    op = TestDispatchFFNCombine(rank, world_size, port)
+    op.generate_hcom()
+    try:
+        # Exercise both packed and per-expert NZ weights on the small-batch path.
+        for tensor_list in (False, True):
+            op.run_case(m=12, k=4096, n=4096, topk=8, e=36, tensor_list=tensor_list)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dispatch_ffn_combine_ep8_decode():
+    import pytest
+
+    world_size = 8
+    if torch.npu.device_count() < world_size:
+        pytest.skip("EP8 requires eight NPUs")
+    port = 29501 + random.randint(0, 10000)
+    mp.spawn(_run_ep8_decode, args=(world_size, port), nprocs=world_size)
+
+
 def worker(rank: int, world_size: int, port: int, q: mp.SimpleQueue):
     print(f"[worker rank {rank}] started", flush=True)
     op = TestDispatchFFNCombine(rank, world_size, port)
