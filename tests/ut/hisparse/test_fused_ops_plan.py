@@ -215,6 +215,8 @@ def test_unbound_row_carries_no_residency():
     cache.source_block_table[0, :2] = 3
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     assert plan.is_first_fill[0] == 0
+    assert plan.num_valid_rows.tolist() == [0]
+    assert plan.query_ends.tolist() == [0]
     assert torch.all(plan.resident_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.all(plan.source_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
@@ -225,11 +227,13 @@ def test_unbound_row_carries_no_residency():
 def test_padded_rows_follow_num_valid_rows():
     ops = _make_ops()
     cache, leader = _make_handles()
-    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1], dtype=torch.int32)
-    # Graph padding: the second request owns no valid token and one padded
-    # token row follows.
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 0], [256, 0], num_padded_tokens=1))
+    cache.runtime.request_state_indices[:2] = torch.tensor([0, -1], dtype=torch.int32)
+    # Graph padding: the second request is unbound. Under FULL graphs it still
+    # owns a query row (model_runner._pad_query_start_loc_for_fia), so the
+    # query boundaries alone would count it as a request of this forward.
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [256, 0]))
     assert plan.num_valid_rows.tolist() == [1]
+    assert plan.query_ends.tolist() == [1, 1]
     assert plan.is_first_fill.tolist() == [1, 0]
     assert plan.pool_entries.tolist() == [0, ops.max_num_reqs]
     assert torch.all(plan.resident_table[1] == RESIDENT_NULL_BLOCK)
@@ -273,6 +277,32 @@ def test_plan_is_built_once_per_forward_and_shared_by_followers(monkeypatch):
     # A forward whose leader did not run must not reuse the previous plan.
     context = object()
     assert ops.plan_for_forward(follower, leader, _make_metadata([1], [258])) is None
+
+
+def test_native_decode_drops_both_hot_bookkeepings(monkeypatch):
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    resets = []
+    cache.runtime.reset_hot_state = lambda: resets.append(None)
+    context = object()
+    monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
+    ops.plan_for_forward(cache, leader, _make_metadata([1], [256]))
+    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [257])).is_first_fill.tolist() == [0]
+    # Two layers of the forward fall back to swap_in: Core's resolver rewrote
+    # their hot rows, so LIM's history is dropped and the next plan refills
+    # from scratch although the region and the sequence did not change. Core's
+    # own bookkeeping is dropped once per forward.
+    ops.on_native_decode(cache.runtime)
+    ops.on_native_decode(cache.runtime)
+    assert resets == [None]
+    assert ops.plan_for_forward(cache, leader, _make_metadata([1], [258])).is_first_fill.tolist() == [1]
+    # The next forward starts from plan_for_forward again, as every layer's
+    # forward does, and drops Core's bookkeeping anew when a layer falls back.
+    context = object()
+    ops.plan_for_forward(cache, leader, _make_metadata([1], [259]))
+    ops.on_native_decode(cache.runtime)
+    assert resets == [None, None]
 
 
 def test_hma_page_stride_scales_device_tables():
@@ -492,10 +522,10 @@ def test_refill_plan_maps_lim_miss_list_to_rows():
     assert ops.stage_src[0, :3].tolist() == [3 * BLOCK + 2, 4 * BLOCK + 44, -1]
     assert ops.stage_dst[0, :3].tolist() == [102 * BLOCK + 4, 100 * BLOCK + 3, -1]
     assert ops.stage_counts[0] == 3
-    # A padded request keeps LIM's previous plan; it is not refilled.
-    cache.runtime.request_state_indices[1] = 1
+    # A padded request keeps LIM's previous plan; it is unbound, so it is not
+    # refilled even though it owns a query row.
     ops.miss_counts[1] = 7
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 0], [256, 0], num_padded_tokens=1))
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [256, 0]))
     ops._plan_staging(plan, cache)
     assert ops.stage_counts[1] == 0
 

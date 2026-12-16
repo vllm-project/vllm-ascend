@@ -930,6 +930,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 # Copy-SFA only computes these rows of the fused forward.
                 outputs.append(self._execute_fused(fused_plan, ql_nope, q_pe))
             else:
+                # A draft layer keeps the swap_in path every step and owns hot
+                # rows that only the resolver writes; any other layer reaching
+                # this branch fell back, and the two hot bookkeepings part here.
+                fused = getattr(cache.runtime.cache_ops, "fused", None)
+                if fused is not None and not cache.draft_layer:
+                    fused.on_native_decode(cache.runtime)
                 request_ids = metadata.req_id_per_token[:num_decode]
                 valid_rows = metadata.query_start_loc[-1:]
                 decode_query = ql_nope[:num_decode]

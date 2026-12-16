@@ -262,6 +262,9 @@ class AscendHiSparseFusedOps:
         # reused by its followers (see plan_for_forward).
         self._plan_context: Any = None
         self._group_plan: FusedPlan | None = None
+        # Whether a non-draft layer of this group already dropped Core's hot
+        # bookkeeping in the forward in progress (see on_native_decode).
+        self._native_decode_seen = False
 
     # --------------------------------------------------------------- tables
     def configure_payload(
@@ -419,19 +422,18 @@ class AscendHiSparseFusedOps:
         # the last valid token, which is past the sliced rows.
         last_row = attn_metadata.req_id_per_token.shape[0] - 1
         req_ids_req = attn_metadata.req_id_per_token.index_select(0, req_starts.to(torch.long).clamp_max(last_row))
-        num_valid_tokens = attn_metadata.query_start_loc[-1:]
-        # Graph padding appends dummy requests after the real ones: their first
-        # token row starts at or past the last valid token. The kernels skip
-        # every row from num_valid_rows on.
-        active_req = req_starts < num_valid_tokens
         # Padding tokens map to the last request (metadata builder); the clamp
         # keeps unbound ids in range.
         raw_state_rows = request_state_indices.index_select(0, req_ids_req.clamp_min(0).to(torch.long))
-        # Unbound rows (request_state_indices == -1, e.g. before the connector's
-        # first start_load_kv) own no residency: null every table entry so the
-        # kernels find neither resident pages nor a hot budget for them, and
-        # send their pool entries to the scratch row instead of state row 0.
-        active_valid = active_req & (raw_state_rows >= 0)
+        # The bound rows are the requests of this forward. Graph padding
+        # appends rows after them and the connector leaves their
+        # request_state_indices at -1; under FULL graphs those rows also carry
+        # a query length each (model_runner._pad_query_start_loc_for_fia), so
+        # the query boundaries cannot tell them apart. Unbound rows own no
+        # residency: null every table entry so the kernels find neither
+        # resident pages nor a hot budget for them, and send their pool entries
+        # to the scratch row instead of state row 0.
+        active_valid = raw_state_rows >= 0
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
         tables = self._block_table_buffer(
@@ -473,9 +475,17 @@ class AscendHiSparseFusedOps:
         resident.masked_fill_(no_residency, self.resident_null_block)
         source.masked_fill_(no_residency, self.resident_null_block)
         self.pool_entries[:num_decodes].copy_(torch.where(active_valid, state_rows, self.max_num_reqs).to(torch.int32))
-        self.num_valid_rows.copy_(active_req.sum(dim=0, dtype=torch.int32).reshape(1))
+        # The kernels take the active requests as the prefix [0, num_valid_rows).
+        self.num_valid_rows.copy_(active_valid.sum(dim=0, dtype=torch.int32).reshape(1))
         self.seq_lens[:num_decodes].copy_(seq_lens)
-        self.query_ends[:num_decodes].copy_(attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32))
+        # Copy-SFA reads the active range from the cumulative query ends alone.
+        # Rows past the prefix repeat the last bound end, i.e. own no query
+        # row, instead of the padded lengths the model runner writes for FULL
+        # graphs.
+        ends = attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32)
+        last_end = ends.gather(0, (self.num_valid_rows - 1).clamp_min(0).to(torch.long))
+        padded_ends = torch.where(self._request_rows[:num_decodes] < self.num_valid_rows, ends, last_end)
+        self.query_ends[:num_decodes].copy_(padded_ends * (self.num_valid_rows > 0))
         # is_first_fill: the readiness protocol over the hot region's page set
         # (see _last_hot_pages). Content checks make recycled state rows, a
         # region allocated, re-allocated or freed and preempted requests fill
@@ -539,9 +549,24 @@ class AscendHiSparseFusedOps:
         if context is not self._plan_context:
             self._plan_context = context
             self._group_plan = None
+            self._native_decode_seen = False
         if cache.runtime.is_group_leader:
             self._group_plan = self.plan_for_batch(cache, leader, attn_metadata)
         return self._group_plan
+
+    def on_native_decode(self, runtime: HiSparseRuntime) -> None:
+        """A layer of this group resolved its decode rows through Core's swap_in.
+
+        The resolver rewrote that layer's hot rows by its own bookkeeping,
+        which the fused layers never update: LIM's mappings are stale for
+        these rows afterwards, and Core's state is stale for the rows LIM
+        manages. Drop LIM's history, so the next fused plan fills from
+        scratch, and Core's hot bookkeeping, once per forward.
+        """
+        self._seen_state.fill_(-1)
+        if not self._native_decode_seen:
+            self._native_decode_seen = True
+            runtime.reset_hot_state()
 
     # ------------------------------------------------------------------- LIM
     def lim_select(
