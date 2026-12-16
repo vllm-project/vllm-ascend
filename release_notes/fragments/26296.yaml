@@ -4,5 +4,5 @@ entries:
     text: >-
       Fixed a startup failure reporting a conflicting data
       parallel size when serving dense models with internal
-      data parallelism and an explicit MooncakeConnectorV1
-      topology in prefill-decode disaggregated deployments.
+      data parallelism and explicit KV transfer DP sizes in
+      disaggregated prefill and decode deployments.
