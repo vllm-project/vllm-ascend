@@ -94,6 +94,11 @@ def infer(job, result):
     llm = LLM(
         model=job["path"],
         dtype="bfloat16",
+        # All prompts are text. The 0.8B vision tower has 12 heads, which
+        # cannot be split over TP 8 when vLLM constructs the tower.
+        language_model_only=True,
+        mm_encoder_tp_mode="data",
+        generation_config="vllm",
         tensor_parallel_size=tp,
         decode_context_parallel_size=dcp,
         distributed_executor_backend="mp",
@@ -114,12 +119,14 @@ def infer(job, result):
         "tp": parallel.tensor_parallel_size,
         "dcp": parallel.decode_context_parallel_size,
         "chunked": cfg.scheduler_config.enable_chunked_prefill,
+        "encoder_tp_mode": cfg.model_config.multimodal_config.mm_encoder_tp_mode,
         "speculative_method": getattr(cfg.speculative_config, "method", None),
     }
     if result["effective"] != {
         "tp": tp,
         "dcp": dcp,
         "chunked": True,
+        "encoder_tp_mode": "data",
         "speculative_method": "mtp" if job["mtp"] else None,
     }:
         raise RuntimeError("Runtime changed requested settings")
@@ -132,6 +139,8 @@ def infer(job, result):
             params = SamplingParams(temperature=temperature, seed=SEED, max_tokens=job["tokens"], min_tokens=1)
             (request,) = llm.generate([{"prompt_token_ids": ids}], sampling_params=params, use_tqdm=False)
             (output,) = request.outputs
+            if output.finish_reason not in ("stop", "length"):
+                raise RuntimeError(f"{key}: unexpected finish reason {output.finish_reason!r}")
             if not request.finished or list(request.prompt_token_ids) != ids or not output.token_ids:
                 raise RuntimeError(f"{key}: unfinished, altered input, or no generated tokens")
             result["cases"][key] = {
