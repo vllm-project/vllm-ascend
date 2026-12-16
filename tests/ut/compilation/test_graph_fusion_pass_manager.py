@@ -4,7 +4,7 @@ import torch
 from vllm.config import VllmConfig
 
 from tests.ut.base import TestBase
-from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import clear_ascend_config, get_ascend_config, init_ascend_config
 from vllm_ascend.compilation.graph_fusion_pass_manager import GraphFusionPassManager
 
 
@@ -100,12 +100,11 @@ class TestGraphFusionPassManagerConfig(TestBase):
                 "vllm_ascend.compilation.graph_fusion_pass_manager.enable_sp",
                 return_value=True,
             ),
-            # configure() imports the predicate from ascend_config at call
-            # time, so the patch must target the defining module.
-            patch(
-                "vllm_ascend.ascend_config.mega_moe_owns_aicpu_comm_resources",
-                return_value=True,
-            ),
+            # configure() imports is_mega_moe_supported from ascend_config at
+            # call time, so the patch targets the defining module; the fused
+            # MC2 check reads the live singleton's enable_fused_mc2 attribute.
+            patch.object(get_ascend_config(), "enable_fused_mc2", 1),
+            patch("vllm_ascend.ascend_config.is_mega_moe_supported", return_value=True),
         ):
             manager = GraphFusionPassManager()
             manager.configure(vllm_config)

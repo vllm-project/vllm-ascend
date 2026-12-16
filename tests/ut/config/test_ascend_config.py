@@ -54,7 +54,6 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
     is_mega_moe_supported,
-    mega_moe_owns_aicpu_comm_resources,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -2143,37 +2142,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # The rollback forces _MEGA_MOE_SUPPORTED=False, so the fused path
         # routes to dispatch_ffn_combine instead of mega_moe.
         self.assertFalse(is_mega_moe_supported())
-
-    @_clean_up
-    @patch(
-        "vllm_ascend.ascend_config.importlib.util.find_spec",
-        side_effect=lambda name, *args: object() if name == "cann_ops_transformer" else real_find_spec(name, *args),
-    )
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_mega_moe_owns_aicpu_comm_resources_tracks_active_megamoe(self, mock_fix, mock_find_spec):
-        # #25581: CANN MegaMoe (requested via enable_fused_mc2=2/3, collapsed
-        # to 1 after validation) reserves the device AI CPU (KFC) communication
-        # resources, so the predicate is True exactly while MegaMoe is active.
-        # Plain dispatch-FFN-combine (1) and the fused path off (0) keep it
-        # False. The published singleton is patched directly so the predicate's
-        # truth table stays testable on hosts without an Ascend device.
-        import vllm_ascend.ascend_config as ascend_config_module
-
-        for enable_fused_mc2, mega_moe_active, expected in (
-            (1, True, True),
-            (1, False, False),
-            (0, True, False),
-            (0, False, False),
-        ):
-            with (
-                self.subTest(enable_fused_mc2=enable_fused_mc2, mega_moe_active=mega_moe_active),
-                patch.object(
-                    ascend_config_module, "_ASCEND_CONFIG", SimpleNamespace(enable_fused_mc2=enable_fused_mc2)
-                ),
-                patch.object(ascend_config_module, "_is_ascend_config_initialized", return_value=True),
-                patch.object(ascend_config_module, "is_mega_moe_supported", return_value=mega_moe_active),
-            ):
-                self.assertEqual(mega_moe_owns_aicpu_comm_resources(), expected)
 
     @_clean_up
     @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", None)

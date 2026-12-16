@@ -106,26 +106,6 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
-def mega_moe_owns_aicpu_comm_resources() -> bool:
-    """Whether CANN MegaMoe currently owns the device AI CPU (KFC) communication resources.
-
-    MegaMoe is requested via ``enable_fused_mc2=2/3`` (collapsed to 1 during
-    validation, with the operator's actual availability recorded by
-    :func:`is_mega_moe_supported`) and reserves the KFC resources for its own
-    reduce-scatter. Allocating a second MC2-style operator in the same process
-    fails ``HcclAllocComResourceByTiling`` (error 507018), so every
-    GEMM+ReduceScatter fusion must stay off while it is active (#25581).
-    Plain dispatch-FFN-combine (``enable_fused_mc2=1`` without MegaMoe) does
-    not hold those resources and keeps the fusions.
-    """
-    global _ASCEND_CONFIG
-    if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):
-        # Without an initialized config no MegaMoe can be active; unit-test
-        # harnesses reach this op before init_ascend_config.
-        return False
-    return bool(_ASCEND_CONFIG.enable_fused_mc2) and is_mega_moe_supported()
-
-
 def validate_additional_config_bool(value: Any, path: str) -> bool:
     """Apply the same pydantic bool rules to values read before config init."""
     try:
