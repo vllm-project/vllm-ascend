@@ -324,7 +324,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         """This index group's Ascend fused-op state, or ``None`` when disabled."""
         if not self._fused_checked:
             self._fused_checked = True
-            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled
+            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled, host_block_table
 
             if not fused_ops_enabled():
                 self._fused_enabled = False
@@ -355,11 +355,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             dtype=self.hisparse_cache.runtime.kv_dtype,
         )
         cache = self.hisparse_cache
-        if cache.block_table is not None and cache.source_block_table is not None:
+        host_table = host_block_table(cache)
+        if cache.block_table is not None and host_table is not None:
             # Fixed table geometry once bound; allocate before graph capture.
             ops.bind_block_tables(
                 cache.block_table.shape[1],
-                cache.source_block_table.shape[1],
+                host_table.shape[1],
                 cache.runtime.hot_block_table.shape[1],
             )
         return ops

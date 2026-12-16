@@ -43,6 +43,14 @@ class _HashableNamespace(SimpleNamespace):
     __hash__ = object.__hash__
 
 
+class _Handle(SimpleNamespace):
+    """A cache handle that answers to either Core name for the Host page table."""
+
+    @property
+    def host_block_table(self):
+        return self.source_block_table
+
+
 def _make_handles(max_num_reqs=8, resident_pages=8, hot_width=6, page_stride=1):
     """A single-handle fake index group: the cache is its own leader.
 
@@ -66,7 +74,7 @@ def _make_handles(max_num_reqs=8, resident_pages=8, hot_width=6, page_stride=1):
             attention_cache=torch.zeros(2, BLOCK, 8, dtype=torch.bfloat16),
         ),
     )
-    cache = SimpleNamespace(
+    cache = _Handle(
         dummy_batch=False,
         draft_layer=False,
         block_table=torch.arange(1, max_num_reqs * resident_pages + 1, dtype=torch.int32).view(
