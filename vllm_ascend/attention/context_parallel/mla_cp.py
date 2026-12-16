@@ -130,6 +130,12 @@ class AscendMlaDCPMetadataBuilder(
     # Causal multi-token queries still need history/current split attention.
     supports_non_causal_multi_token_dcp = True
 
+    @property
+    def supports_device_lengths(self) -> bool:
+        """Whether speculative decode can skip the corrected CPU length snapshot."""
+        # FIA shares this builder but still needs host lengths.
+        return self.use_a3_mla_sink and self.flashmla_state is not None
+
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
         workspace_size = AscendMLAMetadataBuilder.determine_chunked_prefill_workspace_size(vllm_config)

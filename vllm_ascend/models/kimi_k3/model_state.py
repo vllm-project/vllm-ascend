@@ -69,33 +69,41 @@ class AscendKimiModelState(AscendMambaHybridModelState):
     def _target_uses_device_lengths(
         runner: "NPUModelRunner", draft_layer_names: set[str], *, require_matching_sfa: bool
     ) -> bool:
+        from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
         from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
         from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
         from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
         from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
         from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
 
-        # SFA (including DCP), its indexer and KDA read exact lengths from the
-        # device. Other builders may require the rejection-corrected host snapshot.
-        supported = {
-            AscendSFAMetadataBuilder,
-            AscendSFADCPMetadataBuilder,
-            AscendSFAIndexerMetadataBuilder,
-            KimiKDAHostMetadataBuilder,
-            AscendKimiKDARecoverSSMMetadataBuilder,
-        }
-        target_builders = {
-            type(builder)
-            for groups in runner.attn_groups
-            for group in groups
-            if any(name not in draft_layer_names for name in getattr(group, "layer_names", []) or [])
-            for builder in getattr(group, "metadata_builders", []) or []
-        }
-        if not target_builders or not target_builders <= supported:
+        is_k3 = runner.model_config.architecture == "KimiK3ForConditionalGeneration"
+        target_builders: list[object] = []
+        for groups in runner.attn_groups:
+            for group in groups:
+                names = getattr(group, "layer_names", None) or []
+                if names and all(name in draft_layer_names for name in names):
+                    continue
+                builders = getattr(group, "metadata_builders", None) or []
+                if is_k3 and (not names or not builders):
+                    return False
+                if names:
+                    target_builders.extend(builders)
+
+        kda = {KimiKDAHostMetadataBuilder, AscendKimiKDARecoverSSMMetadataBuilder}
+        if is_k3:
+            # Check every instance: different groups can select different backends.
+            mla = [builder for builder in target_builders if type(builder) not in kda]
+            return bool(mla) and all(
+                type(builder) is AscendMlaDCPMetadataBuilder and builder.supports_device_lengths for builder in mla
+            )
+
+        supported = kda | {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder, AscendSFAIndexerMetadataBuilder}
+        target_types = {type(builder) for builder in target_builders}
+        if not target_types or not target_types <= supported:
             return False
         if not require_matching_sfa:
             return True
-        sfa_builders = target_builders & {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder}
+        sfa_builders = target_types & {AscendSFAMetadataBuilder, AscendSFADCPMetadataBuilder}
         expected_sfa_builder = (
             AscendSFADCPMetadataBuilder
             if runner.parallel_config.decode_context_parallel_size > 1
@@ -144,38 +152,7 @@ class AscendKimiModelState(AscendMambaHybridModelState):
         if self.recoverssm is not None and type(self.recoverssm) is not RecoverSSMState:
             return False
         # Native RecoverSSM also commits using device state indices after rejection.
-        if runner.model_config.architecture == "KimiK31ForConditionalGeneration":
-            return self._target_uses_device_lengths(runner, draft.draft_attn_layer_names, require_matching_sfa=False)
-        return self._k3_dcp_uses_device_lengths(runner, draft.draft_attn_layer_names)
-
-    @staticmethod
-    def _k3_dcp_uses_device_lengths(runner: "NPUModelRunner", draft_layer_names: set[str]) -> bool:
-        from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
-        from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
-        from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
-
-        # FIA and the A3 sink share a builder class. Check the actual selection
-        # for every target group before dropping rejection-corrected host counts.
-        found_mla = False
-        for groups in runner.attn_groups:
-            for group in groups:
-                if not group.layer_names:
-                    return False
-                if all(name in draft_layer_names for name in group.layer_names):
-                    continue
-                if not group.metadata_builders:
-                    return False
-                for builder in group.metadata_builders:
-                    if type(builder) in (KimiKDAHostMetadataBuilder, AscendKimiKDARecoverSSMMetadataBuilder):
-                        continue
-                    if type(builder) is not AscendMlaDCPMetadataBuilder:
-                        return False
-                    if not getattr(builder, "use_a3_mla_sink", False):
-                        return False
-                    if getattr(builder, "flashmla_state", None) is None:
-                        return False
-                    found_mla = True
-        return found_mla
+        return self._target_uses_device_lengths(runner, draft.draft_attn_layer_names, require_matching_sfa=False)
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         return self._skip_spec_cpu_length_sync

@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
 from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
@@ -74,10 +75,18 @@ def use_k3_dcp_target(runner):
     runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
     mla = object.__new__(AscendMlaDCPMetadataBuilder)
     mla.use_a3_mla_sink = True
-    mla.flashmla_state = object()
+    mla.flashmla_state = object.__new__(FlashMLAMetadataBuilder)
     name = f"mla_{len(runner.attn_groups[0])}"
     runner.attn_groups[0].append(SimpleNamespace(layer_names=[name], metadata_builders=[mla]))
     return mla
+
+
+@pytest.mark.parametrize("use_a3,has_state", [(True, True), (False, True), (True, False), (False, False)])
+def test_mla_dcp_device_lengths_require_active_a3(use_a3, has_state):
+    builder = object.__new__(AscendMlaDCPMetadataBuilder)
+    builder.use_a3_mla_sink = use_a3
+    builder.flashmla_state = object.__new__(FlashMLAMetadataBuilder) if has_state else None
+    assert builder.supports_device_lengths is (use_a3 and has_state)
 
 
 @pytest.mark.parametrize("draft,recover", [("mla", False), ("mla", True), ("gqa", True), ("k3", False), ("k3", True)])
@@ -130,6 +139,28 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
     assert runner.num_computed_tokens_cpu.tolist() == ([-1, -1] if supported else [98, 195])
     assert runner.input_buffers.seq_lens_cpu.tolist() == ([204, 104] if supported else [199, 102])
     assert runner.req_states.num_computed_tokens.gpu.tolist() == [98, 195]
+
+
+@pytest.mark.parametrize("change", ["mixed_builders", "empty_builders", "missing_names", "sfa", "k31"])
+def test_target_length_policy_keeps_architectures_isolated(runner, change):
+    use_k3_dcp_target(runner)
+    group = runner.attn_groups[0][-1]
+    if change == "mixed_builders":
+        fia = object.__new__(AscendMlaDCPMetadataBuilder)
+        fia.use_a3_mla_sink = False
+        fia.flashmla_state = None
+        group.metadata_builders.append(fia)
+    elif change == "empty_builders":
+        runner.attn_groups[0][0].metadata_builders = []
+    elif change == "missing_names":
+        runner.attn_groups[0][0].layer_names = []
+    elif change == "sfa":
+        group.metadata_builders.append(object.__new__(AscendSFADCPMetadataBuilder))
+    else:
+        runner.model_config.architecture = "KimiK31ForConditionalGeneration"
+
+    NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+    assert not runner.model_state.can_skip_spec_cpu_length_sync()
 
 
 @pytest.mark.parametrize(
