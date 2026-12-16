@@ -5,9 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftBackend, FlashMLADraftMetadataBuilder
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch, flush_swa_groups
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
@@ -130,19 +132,28 @@ def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
     text_config = SimpleNamespace(sliding_window=page_size, head_dim=512)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=text_config),
+        cache_config=SimpleNamespace(block_size=page_size),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens, max_num_seqs=requests),
         speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=query_width),
     )
-    spec = AscendSlidingWindowMLASpec(
+    spec = AscendMLAAttentionSpec(
         block_size=page_size,
         num_kv_heads=1,
         head_size=528,
         dtype=torch.uint8,
-        sliding_window=page_size,
         cache_dtype_str="dsv41_flashmla_swa_fp8_e8m0",
         model_version="deepseek_v41",
     )
-    builder = FlashMLADraftMetadataBuilder(spec, [], config, device, build_query_metadata=False)
+    layer_name = "draft.layers.0.self_attn.swa_cache"
+    DeepseekV41CacheLayer(
+        config,
+        layer_name,
+        SlidingWindowManager.layer_config(spec, sliding_window=page_size),
+        FlashMLADraftBackend,
+    )
+    builder = FlashMLADraftMetadataBuilder(spec, [layer_name], config, device, build_query_metadata=False)
 
     def build(live_requests, page, position):
         live_tokens = live_requests * query_width

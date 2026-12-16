@@ -50,6 +50,9 @@ for _m in _to_remove:
     _saved_modules[_m] = sys.modules.pop(_m)
 
 
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager  # noqa: E402
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup  # noqa: E402
+
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (  # noqa: E402
     KVCacheRecvingLayerThread,
@@ -65,7 +68,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector imp
     ReqMeta,
     SendReqInfo,
     SendTask,
-    UniformTypeKVCacheSpecs,
     ensure_zmq_recv,
     ensure_zmq_send,
     group_concurrent_contiguous,
@@ -101,14 +103,19 @@ def _make_layer_metadata(**overrides):
     return LayerMetadata(**defaults)
 
 
-def _make_mock_kv_cache_config(block_size=16):
-    kv_cache_spec = MagicMock()
-    kv_cache_spec.block_size = block_size
-    group_spec = MagicMock()
-    group_spec.kv_cache_spec = kv_cache_spec
-    group_spec.layer_names = ["layer0"]
+def _make_mock_kv_cache_config(block_size=16, layer_names=None):
+    names = layer_names or ["layer0"]
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    group = KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(names, spec),
+        manager_config=FullAttentionManager.config(),
+        block_size=block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
     kv_cache_config = MagicMock()
-    kv_cache_config.kv_cache_groups = [group_spec]
+    kv_cache_config.kv_cache_groups = [group]
+    kv_cache_config.kv_cache_tensors = []
+    kv_cache_config.num_blocks = 10
     return kv_cache_config
 
 
@@ -842,12 +849,14 @@ class MockVllmConfig:
 
 class MockKVCacheConfig:
     def __init__(self, block_size=16):
-        kv_cache_spec = MagicMock()
-        kv_cache_spec.block_size = block_size
-        group_spec = MagicMock()
-        group_spec.kv_cache_spec = kv_cache_spec
-        group_spec.layer_names = ["encoder.layer.0"]
-        self.kv_cache_groups = [group_spec]
+        spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16)
+        group = KVCacheGroup(
+            kv_cache_specs={"encoder.layer.0": spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=block_size,
+            dcp_sharded=spec.dcp_sharded,
+        )
+        self.kv_cache_groups = [group]
         self.kv_cache_tensors = []
         self.num_blocks = 10
 
@@ -1315,7 +1324,8 @@ def _make_worker_for_cache_write_event_test():
     worker.enable_c8_quant = False
     worker.enable_kv_quant = False
     worker.sparse_sfa_c8_layers = set()
-    worker.kv_cache_specs = [MagicMock()]
+    worker.kv_cache_config = _make_mock_kv_cache_config(layer_names=["layer0"])
+    worker.kv_cache_specs = [worker.kv_cache_config.kv_cache_groups[0].distinct_specs[0]]
     worker.kv_send_layer_thread = MagicMock()
     worker.update_decoder_info = MagicMock(side_effect=lambda _req_id, req_meta: req_meta)
     worker._mark_layer_reuse_pending = MagicMock()
@@ -1389,6 +1399,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         self.worker.total_layers = 2
         self.worker.index_to_name = {0: ["layer0"], 1: ["mtp.layer1"]}
         self.worker.layer_metadata["mtp.layer1"] = _make_layer_metadata(tensor_group_idx=[0])
+        self.worker.kv_cache_config = _make_mock_kv_cache_config(layer_names=["layer0", "mtp.layer1"])
         self.worker.num_kv_cache_groups = 1
         self.worker.kernel_block_size_scale = [2]
         self.worker.attn_resharding_group_idx = set()
@@ -1682,21 +1693,20 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
 
     def _make_packed_sfa_worker(self, *, c8=True):
         layer_name = "model.layers.0.self_attn.attn"
-        group = MagicMock()
-        group.kv_cache_spec = UniformTypeKVCacheSpecs(
+        spec = AscendMLAAttentionSpec(
             block_size=16,
-            kv_cache_specs={
-                layer_name: AscendMLAAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=656,
-                    dtype=torch.float8_e4m3fn,
-                    cache_sparse_sfa_c8=c8,
-                    cache_sparse_sfa_turboquant=not c8,
-                )
-            },
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.float8_e4m3fn,
+            cache_sparse_sfa_c8=c8,
+            cache_sparse_sfa_turboquant=not c8,
         )
-        group.layer_names = [layer_name]
+        group = KVCacheGroup(
+            kv_cache_specs={layer_name: spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=16,
+            dcp_sharded=spec.dcp_sharded,
+        )
         kv_cache_config = MagicMock()
         kv_cache_config.kv_cache_groups = [group]
         kv_cache_config.kv_cache_tensors = []
@@ -1713,8 +1723,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
                 worker.enable_c8_quant = worker.enable_kv_quant = True
                 indexer_name = "model.layers.0.self_attn.indexer.k_cache"
                 group = worker.kv_cache_config.kv_cache_groups[0]
-                group.layer_names.append(indexer_name)
-                group.kv_cache_spec.kv_cache_specs[indexer_name] = MagicMock()
+                group.kv_cache_specs[indexer_name] = MagicMock()
                 caches: dict[str, tuple[MagicMock, ...]] = {}
                 # Register indexer first to check it never selects quant staging.
                 for name, count in ((indexer_name, 2), (layer_name, 1)):
@@ -1757,7 +1766,8 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         worker, layer_name = self._make_packed_sfa_worker()
         spec = C8Spec(block_size=16, num_kv_heads=1, head_size=656, dtype=torch.float8_e4m3fn)
         self.assertFalse(hasattr(spec, "uses_packed_sfa_main_cache"))
-        worker.kv_cache_specs[0].kv_cache_specs[layer_name] = spec
+        worker.kv_cache_config.kv_cache_groups[0].kv_cache_specs[layer_name] = spec
+        worker.kv_cache_specs[0] = spec
         cache = MagicMock()
         cache.shape = (10, 16, 1, 656)
         cache.data_ptr.return_value = 0x1000
@@ -1780,13 +1790,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         main_0 = "model.layers.0.self_attn.attn"
         indexer_0 = "model.layers.0.self_attn.indexer.k_cache"
         main_1 = "model.layers.1.self_attn.attn"
-        group = MagicMock()
-        group.kv_cache_spec = MagicMock(block_size=16)
-        group.layer_names = [main_0, indexer_0, main_1]
-        kv_cache_config = MagicMock()
-        kv_cache_config.kv_cache_groups = [group]
-        kv_cache_config.kv_cache_tensors = []
-        kv_cache_config.num_blocks = 10
+        kv_cache_config = _make_mock_kv_cache_config(block_size=16, layer_names=[main_0, indexer_0, main_1])
 
         def make_cache(addr, tensor_count=2):
             caches = []
@@ -1814,13 +1818,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
     def test_register_kv_caches_rejects_dcp_replicated_indexer_scale(self):
         main_name = "model.layers.0.self_attn.attn"
         indexer_name = "model.layers.0.self_attn.indexer.k_cache"
-        group = MagicMock()
-        group.kv_cache_spec = MagicMock(block_size=16)
-        group.layer_names = [main_name, indexer_name]
-        kv_cache_config = MagicMock()
-        kv_cache_config.kv_cache_groups = [group]
-        kv_cache_config.kv_cache_tensors = []
-        kv_cache_config.num_blocks = 10
+        kv_cache_config = _make_mock_kv_cache_config(block_size=16, layer_names=[main_name, indexer_name])
 
         main_cache = MagicMock()
         main_cache.shape = (10, 16, 1, 16)
@@ -1850,12 +1848,19 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
     def test_register_kv_caches_rejects_components_in_different_groups(self):
         main_name = "model.layers.0.self_attn.attn"
         indexer_name = "model.layers.0.self_attn.indexer.k_cache"
-        main_group = MagicMock()
-        main_group.kv_cache_spec = MagicMock(block_size=16)
-        main_group.layer_names = [main_name]
-        indexer_group = MagicMock()
-        indexer_group.kv_cache_spec = MagicMock(block_size=16)
-        indexer_group.layer_names = [indexer_name]
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+        main_group = KVCacheGroup(
+            kv_cache_specs={main_name: spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=16,
+            dcp_sharded=spec.dcp_sharded,
+        )
+        indexer_group = KVCacheGroup(
+            kv_cache_specs={indexer_name: spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=16,
+            dcp_sharded=spec.dcp_sharded,
+        )
         kv_cache_config = MagicMock()
         kv_cache_config.kv_cache_groups = [main_group, indexer_group]
         kv_cache_config.kv_cache_tensors = []
@@ -1883,13 +1888,7 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
     def test_register_kv_caches_uses_main_cache_for_quant_staging_buffer(self):
         main_name = "model.layers.0.self_attn.attn"
         indexer_name = "model.layers.0.self_attn.indexer.k_cache"
-        group = MagicMock()
-        group.kv_cache_spec = MagicMock(block_size=16)
-        group.layer_names = [indexer_name, main_name]
-        kv_cache_config = MagicMock()
-        kv_cache_config.kv_cache_groups = [group]
-        kv_cache_config.kv_cache_tensors = []
-        kv_cache_config.num_blocks = 10
+        kv_cache_config = _make_mock_kv_cache_config(block_size=16, layer_names=[indexer_name, main_name])
 
         indexer_cache = MagicMock()
         indexer_cache.shape = (10, 16, 1, 16)

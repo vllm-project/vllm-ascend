@@ -50,17 +50,11 @@ def _hisparse_device_cost(
 
 def _supports_hisparse_dspark_regrouping(vllm_config: VllmConfig) -> bool:
     """Check whether HiSparse and block-outermost hybrid KV cache layout are enabled."""
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    has_hisparse = transfer is not None and (
-        transfer.has_connector("HiSparseConnector")
-        if hasattr(transfer, "has_connector")
-        else getattr(transfer, "kv_connector", None) == "HiSparseConnector"
-    )
+    transfer = vllm_config.kv_transfer_config
+    has_hisparse = transfer is not None and transfer.has_connector("HiSparseConnector")
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     return (
-        has_hisparse
-        and getattr(layout, "is_block_outermost", False)
-        and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        has_hisparse and layout.is_block_outermost and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
     )
 
 

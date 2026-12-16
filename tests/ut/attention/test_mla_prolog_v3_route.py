@@ -272,7 +272,7 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0)
     owner.indexer = None
     owner.kv_cache_dtype = "auto"
     owner.head_size = impl.kv_lora_rank + impl.qk_rope_head_dim
-    # vLLM main's ``MLAAttention.get_kv_cache_spec`` reads this instance
+    # vLLM main's ``MLAAttention.get_kv_cache_config`` reads this instance
     # attribute set by ``__init__``; this stub bypasses ``__init__``.
     owner.topk_buffer_width = None
     owner.sliding_window = None

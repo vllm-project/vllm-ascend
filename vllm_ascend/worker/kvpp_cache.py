@@ -3,13 +3,9 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    KVCacheSpec,
+    KVCacheLayerConfig,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.core.kv_cache_placement import (
     KVPP_SCRATCH_BUFFER_COUNT,
     build_kvpp_layer_layout,
@@ -25,13 +21,12 @@ def _allocate_kvpp_buffer(size: int, device: torch.device) -> torch.Tensor:
     return raw.narrow(0, (-raw.data_ptr()) % KVPP_BUFFER_ALIGNMENT, size)
 
 
-def get_kvpp_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
-    specs: dict[str, KVCacheSpec] = {}
-    for group in kv_cache_config.kv_cache_groups:
-        spec = get_group_layout(group)
-        for name in group.layer_names:
-            specs[name] = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
-    return specs
+def get_kvpp_layer_configs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheLayerConfig]:
+    return {
+        name: KVCacheLayerConfig(group.manager_config, spec)
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+    }
 
 
 def allocate_kvpp_cache(
@@ -39,7 +34,7 @@ def allocate_kvpp_cache(
 ) -> dict[str, tuple[torch.Tensor, ...]]:
     """Allocate contiguous layer bundles and two shared Target scratch buffers."""
     plan = create_kvpp_cache_allocation_plan(
-        vllm_config, get_kvpp_cache_specs(kv_cache_config), get_kvpp_group().rank_in_group
+        vllm_config, get_kvpp_layer_configs(kv_cache_config), get_kvpp_group().rank_in_group
     )
     layouts = {
         name: build_kvpp_layer_layout(bundle, plan.tensor_sizes, kv_cache_config.num_blocks)

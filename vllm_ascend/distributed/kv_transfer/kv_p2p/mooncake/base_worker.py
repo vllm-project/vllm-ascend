@@ -24,21 +24,16 @@ from vllm.distributed.parallel_state import (
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -395,24 +390,19 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     def _build_kv_cache_spec_mappings(self) -> None:
         """Flatten group specs and map each layer to its group and spec.
 
-        A regular KV cache group contributes one spec. A uniform-type group
-        contributes each distinct inner spec in layer order. Spec uniqueness is
-        scoped to a group because different groups have different block tables,
-        even when their specs compare equal.
+        Each KV cache group contributes each distinct layer spec in layer
+        order. Spec uniqueness is scoped to a group because different groups
+        have different block tables, even when their specs compare equal.
         """
         self.kv_cache_specs: list[KVCacheSpec] = []
+        self.spec_index_to_group_index: list[int] = []
         self.layer_name_to_group_index: dict[str, int] = {}
         self.layer_name_to_spec_index: dict[str, int] = {}
 
         for group_index, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            group_spec = get_group_layout(group)
             group_spec_indices: list[int] = []
 
-            for layer_name in group.layer_names:
-                if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                    layer_spec = group_spec.kv_cache_specs[layer_name]
-                else:
-                    layer_spec = group_spec
+            for layer_name, layer_spec in group.kv_cache_specs.items():
                 spec_index = next(
                     (index for index in group_spec_indices if self.kv_cache_specs[index] == layer_spec),
                     -1,
@@ -420,6 +410,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 if spec_index < 0:
                     spec_index = len(self.kv_cache_specs)
                     self.kv_cache_specs.append(layer_spec)
+                    self.spec_index_to_group_index.append(group_index)
                     group_spec_indices.append(spec_index)
 
                 self.layer_name_to_group_index[layer_name] = group_index
@@ -487,15 +478,15 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
     @staticmethod
     def _get_transfer_block_shape(
-        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None
+        spec: KVCacheSpec,
+        cache: torch.Tensor,
+        kv_cache_layout: str | None = None,
+        *,
+        is_circular: bool = False,
     ) -> tuple[int, ...]:
         """Use the resolved head axis for HND and normalize byte-equivalent single-head NHD."""
         shape = tuple(cache.shape[1:])
-        if (
-            not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
-            or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
-            or is_circular_kv_cache_spec(spec)
-        ):
+        if not isinstance(spec, AttentionSpec) or isinstance(spec, MLAAttentionSpec) or is_circular:
             return shape
 
         heads = spec.num_kv_heads
@@ -644,16 +635,18 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 block_shapes: list[tuple[int, ...]] = []
                 block_size_scales: list[int] = []
 
+                group_index = self.layer_name_to_group_index[layer_name]
+                group = self.kv_cache_config.kv_cache_groups[group_index]
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
+                is_circular = issubclass(group.manager_cls, CircularBufferManager)
                 caches = as_kv_cache_tensors(cache_or_caches)
                 # KVPP and layerwise reuse can store indexer K and scales in
                 # separate buffers on the peer. Always advertise per-component
                 # indexer addresses even when packed into one local page.
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
-                    and not isinstance(spec, AscendSFAIndexerCacheSpec)
+                    if isinstance(spec, MLAAttentionSpec) and not isinstance(spec, AscendSFAIndexerCacheSpec)
                     else None
                 )
                 if shared_page_metadata is not None and _is_component_major_mla_binding(spec, caches):
@@ -681,7 +674,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache, layout_name)
+                        block_shape = self._get_transfer_block_shape(spec, cache, layout_name, is_circular=is_circular)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
@@ -697,7 +690,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 layer_block_sizes.append(layer_block_size)
                 layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size))
                 layer_dcp_sharded.append(spec.dcp_sharded)
-                group_indices.append(self.layer_name_to_group_index[layer_name])
+                group_indices.append(group_index)
                 kv_caches_base_addr.append(base_addrs)
                 block_strides_per_layer.append(block_strides)
                 block_lens_per_layer.append(block_lens)

@@ -12,6 +12,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import AttentionSelectorConfig
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention import fa_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -20,7 +21,6 @@ from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionImpl,
     AscendFlashAttentionMetadataBuilder,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
@@ -29,7 +29,7 @@ from vllm_ascend.worker.v2 import attn_utils
 def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1):
     layers = {f"draft.{i}": SimpleNamespace(impl=impl) for i, impl in enumerate(impls)}
     first = impls[0]
-    kv_spec = FullAttentionSpec(
+    kv_spec = AttentionSpec(
         block_size=128, num_kv_heads=first.num_kv_heads, head_size=first.head_size, dtype=torch.bfloat16
     )
     with monkeypatch.context() as patches:
@@ -47,7 +47,7 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1)
 
 @pytest.mark.parametrize("head_size,padding", [(128, None), (256, None), (192, None), (192, 64), (192, 1048576)])
 def test_flash_attn_physical_cache_budget(head_size, padding):
-    original = FullAttentionSpec(
+    original = AttentionSpec(
         block_size=128, num_kv_heads=8, head_size=head_size, dtype=torch.bfloat16, page_size_padded=padding
     )
     physical = AscendFlashAttentionBackend.customize_spec(original)
@@ -158,7 +158,7 @@ def test_flash_attn_192_cache_spec_integration(monkeypatch, backend):
         cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=None),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
-    spec = attn_utils.get_kv_cache_spec(config)["draft.attn"]
+    spec = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"].spec
     physical_size = 256 if backend is AscendFlashAttentionBackend else 192
     assert spec.head_size == spec.head_size_v == physical_size
     assert spec.page_size_bytes == 2 * 128 * 8 * physical_size * 2

@@ -7,12 +7,11 @@ import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.base import TestBase
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import vllm_version_is
@@ -859,13 +858,15 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
         dtypes=(torch.float32,),
     )
     groups = [
-        KVCacheGroupSpec(
-            layer_names=["compressed_attn"],
-            kv_cache_spec=compressed_spec,
+        KVCacheGroup(
+            kv_cache_specs={"compressed_attn": compressed_spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=compressed_spec.block_size,
         ),
-        KVCacheGroupSpec(
-            layer_names=["linear_attn"],
-            kv_cache_spec=mamba_spec,
+        KVCacheGroup(
+            kv_cache_specs={"linear_attn": mamba_spec},
+            manager_config=MambaManager.config(),
+            block_size=mamba_spec.block_size,
         ),
     ]
     worker = NPUWorker.__new__(NPUWorker)
@@ -877,13 +878,12 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
             KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if with_kv_transfer else None
         ),
     )
-    worker.get_kv_cache_spec = MagicMock(
+    worker.get_kv_cache_layer_configs = MagicMock(
         return_value={
-            "compressed_attn": compressed_spec,
-            "linear_attn": mamba_spec,
+            "compressed_attn": FullAttentionManager.layer_config(compressed_spec),
+            "linear_attn": MambaManager.layer_config(mamba_spec),
         }
     )
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
     for use_sparse in (False, True):
         worker.model_runner = SimpleNamespace(
             supports_standardized_shared_kv_backing=True,

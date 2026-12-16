@@ -52,7 +52,7 @@ from xlite._C import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.xlite.utils import (
     _DUMMY_TENSOR,
@@ -1497,7 +1497,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
             elif any(
                 isinstance(spec, MLAAttentionSpec)
                 and getattr(spec, "model_version", None) == "glm5_next"
-                and get_kv_cache_compression_ratio(spec) == 1
+                and spec.tokens_per_state == 1
                 for spec in specs
             ):
                 full_gid = gid

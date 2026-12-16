@@ -25,8 +25,8 @@ from enum import Enum
 from typing import Any, ClassVar, Final
 
 import torch
+from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP4_VALUES_PER_BYTE
@@ -92,7 +92,7 @@ class QSAIndexerFormat(str, Enum):
 
 
 @dataclass(frozen=True)
-class QSAMXSpec(FullAttentionSpec):
+class QSAMXSpec(AttentionSpec):
     """QSA payload with logical head dimensions and separate E8M0 scale pages."""
 
     # The layerwise allocator exposes one window and cannot address the separate scale banks.
@@ -113,7 +113,7 @@ class QSAMXFP4Spec(QSAMXSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class QSAInt8C8Spec(FullAttentionSpec):
+class QSAInt8C8Spec(AttentionSpec):
     """QSA INT8 payload keeping logical head dimensions while accounting for FP32 K scales (A2/A3)."""
 
     def __post_init__(self) -> None:

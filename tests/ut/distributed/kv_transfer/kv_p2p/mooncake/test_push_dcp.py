@@ -3,10 +3,19 @@
 
 import ctypes
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
 import pytest
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_sending import (
@@ -23,8 +32,20 @@ worker = test_push_sending.worker
 
 
 def configure(worker, monkeypatch, dcp=2, tp=2, interleave=4, local_scale=1, remote_scale=1, pcp=1):
-    spec = Mock(spec=push_worker.MLAAttentionSpec, dcp_sharded=True, sliding_window=None, is_circular=False)
+    spec = push_worker.MLAAttentionSpec(
+        block_size=4 * local_scale, num_kv_heads=1, head_size=4, dtype=torch.uint8, dcp_sharded=True
+    )
     worker.kv_cache_specs = [spec]
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs={"model.layers.0.attn": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=spec.block_size,
+                dcp_sharded=spec.dcp_sharded,
+            )
+        ]
+    )
     local = worker.transfer_metadata
     local.layer_block_sizes[:] = [4 * local_scale]
     local.block_size_scales[:] = [[local_scale]]
@@ -70,16 +91,22 @@ def test_chunked_write_matches_token_oracle(
     remote = configure(worker, monkeypatch, dcp, tp, interleave, local_scale, remote_scale)
     effective_dcp = dcp
     if cache_kind != "mla":
-        worker.kv_cache_specs = [
-            Mock(
-                spec=AscendSFAIndexerCacheSpec,
-                dcp_sharded=True,
-                sliding_window=None,
-                is_circular=False,
-                sfa_dcp_replicated_indexer_size=1,
-                indexer_cp_size=1,
-            )
-        ]
+        indexer_spec = AscendSFAIndexerCacheSpec(
+            block_size=4 * local_scale,
+            num_kv_heads=1,
+            head_size=4,
+            dtype=torch.uint8,
+            dcp_sharded=True,
+            sfa_dcp_replicated_indexer_size=1,
+            indexer_cp_size=1,
+        )
+        worker.kv_cache_specs = [indexer_spec]
+        worker.kv_cache_config.kv_cache_groups[0] = KVCacheGroup(
+            kv_cache_specs={"model.layers.0.attn": indexer_spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=indexer_spec.block_size,
+            dcp_sharded=indexer_spec.dcp_sharded,
+        )
         if cache_kind == "replicated_indexer":
             remote.metadata_by_pp_rank[0].indexer_replication_sizes[:] = [dcp]
             remote.metadata_by_pp_rank[0].layer_dcp_sizes[:] = [1]
@@ -180,7 +207,16 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
     remote = configure(worker, monkeypatch, dcp=d_tp, tp=d_tp)
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [False]
     worker.tp_size = worker.dcp_size = p_tp
-    worker.kv_cache_specs = [Mock(spec=push_worker.MambaSpec, dcp_sharded=False, tp_replicated=False)]
+    mamba_spec = push_worker.MambaSpec(
+        block_size=4, shapes=((2, 4),), dtypes=(torch.uint8,), dcp_sharded=False, tp_replicated=False
+    )
+    worker.kv_cache_specs = [mamba_spec]
+    worker.kv_cache_config.kv_cache_groups[0] = KVCacheGroup(
+        kv_cache_specs={"model.layers.0.attn": mamba_spec},
+        manager_config=MambaManager.config(),
+        block_size=mamba_spec.block_size,
+        dcp_sharded=False,
+    )
     worker.start_load_kv(metadata(0, 8, prompt=8, tp=d_tp))
     worker.wait_for_save()
     test_push_sending.wait_for_completions(worker)
@@ -192,22 +228,32 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
 @pytest.mark.parametrize("kind", ["swa", "circular", "replicated_indexer", "sharded_indexer"])
 def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
     remote = configure(worker, monkeypatch)
-    spec_type = {
-        "swa": push_worker.SlidingWindowMLASpec,
-        "circular": push_worker.MLAAttentionSpec,
-        "replicated_indexer": AscendSFAIndexerCacheSpec,
-        "sharded_indexer": AscendSFAIndexerCacheSpec,
-    }[kind]
-    worker.kv_cache_specs = [
-        Mock(
-            spec=spec_type,
-            dcp_sharded=kind != "swa",
-            is_circular=kind == "circular",
+    if kind in ("swa", "circular"):
+        spec = push_worker.MLAAttentionSpec(
+            block_size=4, num_kv_heads=1, head_size=4, dtype=torch.uint8, dcp_sharded=False
+        )
+        manager_config = (
+            SlidingWindowManager.config(sliding_window=4) if kind == "swa" else CircularBufferManager.config()
+        )
+    else:
+        spec = AscendSFAIndexerCacheSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=4,
+            dtype=torch.uint8,
+            dcp_sharded=True,
             sfa_dcp_replicated_indexer_size=1,
             indexer_cp_size=1,
         )
-    ]
-    remote.metadata_by_pp_rank[0].dcp_sharded[:] = [kind != "swa"]
+        manager_config = FullAttentionManager.config()
+    worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups[0] = KVCacheGroup(
+        kv_cache_specs={"model.layers.0.attn": spec},
+        manager_config=manager_config,
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
+    remote.metadata_by_pp_rank[0].dcp_sharded[:] = [kind not in ("swa", "circular")]
     remote.metadata_by_pp_rank[0].indexer_replication_sizes[:] = [2 if kind == "replicated_indexer" else 1]
     remote.metadata_by_pp_rank[0].layer_dcp_sizes[:] = [2 if kind == "sharded_indexer" else 1]
     assert worker._get_layer_dcp_sizes("model.layers.0.attn", remote, (0, 0, 0)) == (
@@ -221,7 +267,7 @@ def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
 def test_dcp_sharding_flags_are_independent(worker, monkeypatch, p_sharded, d_sharded, p_dcp, d_dcp):
     remote = configure(worker, monkeypatch, dcp=d_dcp, tp=4)
     worker.dcp_size = p_dcp
-    worker.kv_cache_specs[0].dcp_sharded = p_sharded
+    worker.kv_cache_specs[0] = replace(worker.kv_cache_specs[0], dcp_sharded=p_sharded)
     remote.metadata_by_pp_rank[0].dcp_sharded[:] = [d_sharded]
     remote.metadata_by_pp_rank[0].layer_dcp_sizes[:] = [d_dcp if d_sharded else 1]
     assert worker._get_layer_dcp_sizes("model.layers.0.attn", remote, (0, 0, 0)) == (
@@ -235,7 +281,8 @@ def test_dcp_flags_follow_layer_names_across_peers(worker):
     worker.dcp_size = 2
     sharded, _, unsharded = worker.transfer_metadata.layer_names
     worker.kv_cache_specs = [
-        Mock(spec=push_worker.MLAAttentionSpec, dcp_sharded=flag, is_circular=False) for flag in (True, False)
+        push_worker.MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.uint8, dcp_sharded=flag)
+        for flag in (True, False)
     ]
     worker.layer_name_to_spec_index[unsharded] = 1
     remote = replace(multi_cache_remote(worker), dcp_size=4)
@@ -261,9 +308,16 @@ def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, 
     remote = configure(worker, monkeypatch, dcp=4, tp=4)
     worker.tp_size = 4
     worker.dcp_size = 2
-    worker.kv_cache_specs = [
-        Mock(spec=push_worker.FullAttentionSpec, dcp_sharded=p_sharded, sliding_window=None, is_circular=False)
-    ]
+    spec = push_worker.AttentionSpec(
+        block_size=4, num_kv_heads=2, head_size=2, dtype=torch.uint8, dcp_sharded=p_sharded
+    )
+    worker.kv_cache_specs = [spec]
+    worker.kv_cache_config.kv_cache_groups[0] = KVCacheGroup(
+        kv_cache_specs={"model.layers.0.attn": spec},
+        manager_config=FullAttentionManager.config(),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
     pp = remote.metadata_by_pp_rank[0]
     pp.dcp_sharded[:] = [d_sharded]
     pp.layer_dcp_sizes[:] = [4 if d_sharded else 1]
@@ -305,7 +359,7 @@ def test_dcp_keeps_layer_event_snapshot(worker, monkeypatch):
 def test_dcp_draft_waits_for_its_own_hook(worker, monkeypatch, p_dcp):
     worker.dcp_size = worker.tp_size = p_dcp
     worker.kv_cache_specs = [
-        Mock(spec=push_worker.MLAAttentionSpec, dcp_sharded=True, sliding_window=None, is_circular=False)
+        push_worker.MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.uint8, dcp_sharded=True)
     ]
     remote = replace(multi_cache_remote(worker), dcp_size=2, tp_size=2)
     pp = remote.metadata_by_pp_rank[0]

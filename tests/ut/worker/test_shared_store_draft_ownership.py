@@ -4,11 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, legacy_manager_config
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -16,24 +16,24 @@ from vllm_ascend.worker.v2 import attn_utils
 @pytest.mark.parametrize("draft", [False, True])
 def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind, draft):
     if kind == "state":
-        source = MambaSpec(
-            block_size=640, shapes=((4, 8), (2, 4, 4)), dtypes=(torch.bfloat16, torch.float32), mamba_cache_mode="align"
-        )
+        source = MambaSpec(block_size=640, shapes=((4, 8), (2, 4, 4)), dtypes=(torch.bfloat16, torch.float32))
+        layer_config = MambaManager.layer_config(source)
     elif kind == "ring":
         source = AscendIndexerKPoolTailSpec(
             block_size=4,
             num_kv_heads=1,
             head_size=256,
             dtype=torch.float32,
-            sliding_window=4,
             compress_ratio=4,
             ring_capacity=5,
         )
+        layer_config = AscendCircularBufferManager.layer_config(source)
     else:
-        source = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+        source = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+        layer_config = FullAttentionManager.layer_config(source)
     layer = SimpleNamespace(
         is_draft_layer=draft,
-        get_kv_cache_config=lambda _: KVCacheLayerConfig(legacy_manager_config(source), source),
+        get_kv_cache_config=lambda _: layer_config,
         get_attn_backend=lambda: SimpleNamespace(
             customize_spec=lambda spec: spec,
             get_supported_kernel_block_sizes=lambda spec: [],

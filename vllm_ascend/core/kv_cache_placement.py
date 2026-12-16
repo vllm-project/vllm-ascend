@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,16 +10,15 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheLayerConfig,
     KVCacheSpec,
     MLAAttentionSpec,
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-)
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -200,17 +199,19 @@ def map_kvpp_layers_to_owners(vllm_config: VllmConfig, local_layer_names: Iterab
 
 def create_kvpp_cache_allocation_plan(
     vllm_config: VllmConfig,
-    worker_spec: dict[str, KVCacheSpec],
+    worker_configs: Mapping[str, KVCacheLayerConfig],
     kvpp_rank: int,
 ) -> KVPPPhysicalCachePlan:
     """Keep upstream's logical group while budgeting actual allocations."""
-    logical_spec = dict(worker_spec)
+    logical_spec = {name: config.spec for name, config in worker_configs.items()}
 
-    def is_full_layout(spec: KVCacheSpec) -> bool:
-        return type(spec) is AttentionSpec or isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
+    def is_full_layout(config: KVCacheLayerConfig) -> bool:
+        return config.manager_cls is FullAttentionManager and (
+            type(config.spec) is AttentionSpec or isinstance(config.spec, MLAAttentionSpec)
+        )
 
     if (
-        any(not is_full_layout(spec) for spec in logical_spec.values())
+        any(not is_full_layout(config) for config in worker_configs.values())
         or len({spec.block_size for spec in logical_spec.values()}) > 1
     ):
         raise ValueError("KVPP requires one full-attention cache group with a common block size.")

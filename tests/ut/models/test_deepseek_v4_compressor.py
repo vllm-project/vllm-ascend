@@ -323,6 +323,8 @@ class TestCompressorStateCache:
         compress_ratio: int,
         padding_index: int,
     ):
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
         cache = AscendCompressorStateCache.__new__(AscendCompressorStateCache)
@@ -335,9 +337,11 @@ class TestCompressorStateCache:
             cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
         )
 
-        spec = cache.get_kv_cache_spec(vllm_config)
+        layer_config = cache.get_kv_cache_config(vllm_config)
+        spec = layer_config.spec
 
+        assert layer_config.manager_cls is SlidingWindowManager
+        assert layer_config.manager_config.params.sliding_window == 64
         assert spec.block_size == 8
         assert spec.head_size == state_dim
-        assert spec.sliding_window == 64
         assert spec.page_size_padded == DSV4_BLOCK_SIZES[128][1][padding_index]

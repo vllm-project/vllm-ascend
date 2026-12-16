@@ -73,8 +73,8 @@ from vllm_ascend.ops.triton.step5.summary_update import (
 class AscendStep5CSATailRing(Step5CSATailRing):
     """Tail ring on the main KV page, sized exactly as upstream sizes it.
 
-    The inherited spec keeps the ring's ``CircularBufferSpec`` on the main
-    layer's page bytes (96 KiB here, capacity 96 rows for the required
+    The inherited layer config keeps the ring's ``CircularBufferManager`` on
+    the main layer's page bytes (96 KiB here, capacity 96 rows for the required
     ``7 + num_speculative_tokens``), so the ring group and the attention
     groups share one stride class inside the single envelope backing
     (vllm_ascend.models.step5.cache_config): every per-id byte span is

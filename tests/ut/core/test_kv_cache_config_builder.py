@@ -29,25 +29,28 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheGroupRole,
+    KVCacheLayerConfig,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder as builder_module
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layer_layouts,
-    get_group_layout,
-    register_all_kvcache_specs,
-)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
-    AscendSlidingWindowMLASpec,
-    register_ascend_kv_cache_specs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -62,17 +65,13 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cac
 from vllm_ascend.utils import vllm_version_is
 
 
-@pytest.fixture(autouse=True)
-def registered_specs():
-    register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
-
-
 def make_runtime():
     return SimpleNamespace(
         model_config=SimpleNamespace(supports_kv_cache_grouping=False, hf_config=SimpleNamespace(model_type="qwen3")),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=None,
+        kv_transfer_config=None,
     )
 
 
@@ -121,12 +120,20 @@ def sparse_attention_specs():
 
 
 def generic_specs():
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
     return {"layer.a": spec, "layer.b": spec}
 
 
 def builder_inputs(specs):
-    return make_layer_cache_configs(specs)
+    result: dict[str, KVCacheLayerConfig] = {}
+    for name, spec in specs.items():
+        if isinstance(spec, KVCacheLayerConfig):
+            result[name] = spec
+        elif isinstance(spec, MambaSpec):
+            result[name] = MambaManager.layer_config(spec)
+        else:
+            result[name] = FullAttentionManager.layer_config(spec)
+    return result
 
 
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
@@ -141,8 +148,7 @@ def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     inputs = builder_inputs(specs)
     with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {"layer_configs": inputs}
-    paired.assert_called_once_with(runtime, specs, **expected_kwargs)
+    paired.assert_called_once_with(runtime, inputs)
     group_generic.assert_not_called()
 
 
@@ -150,7 +156,7 @@ def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
     runtime = make_runtime()
     runtime.model_config.hf_config.model_type = "kimi_k31"
     specs = generic_specs()
-    groups = [KVCacheGroupSpec(["layer.a"], specs["layer.a"])]
+    groups = [KVCacheGroup.from_layers({"layer.a": FullAttentionManager.layer_config(specs["layer.a"])})]
     paired = Mock(return_value=groups)
     bytes_per_block = 14487552
     pool = Mock(return_value=bytes_per_block)
@@ -163,9 +169,8 @@ def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
     builder = AscendKVCacheConfigBuilder()
     inputs = builder_inputs(specs)
     resolved = builder.get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {"layer_configs": inputs}
-    paired.assert_called_once_with(runtime, specs, **expected_kwargs)
-    assert [get_group_layer_layouts(group) for group in resolved] == [{"layer.a": specs["layer.a"]}]
+    paired.assert_called_once_with(runtime, inputs)
+    assert [group.kv_cache_specs for group in resolved] == [{"layer.a": specs["layer.a"]}]
     assert builder._get_pool_bytes_per_block(runtime, resolved) == bytes_per_block
     pool.assert_called_once_with(groups)
     assert builder.get_kv_cache_config_from_groups(runtime, resolved, num_blocks) is expected
@@ -189,7 +194,7 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     assert host.host_resident
     assert host.layer_names == ["main"]
     assert pooled_indexer.role is KVCacheGroupRole.HISPARSE_INDEXER and not pooled_indexer.host_resident
-    indexer = get_group_layer_layouts(pooled_indexer)["indexer"]
+    indexer = pooled_indexer.kv_cache_specs["indexer"]
     assert indexer.block_size == 128
     assert (indexer.block_table_block_size or indexer.block_size) == 128
     from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
@@ -206,7 +211,7 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
         HiSparseHotManager,
     )
     assert all(group.kv_cache_specs == {group.layer_names[0]: state} for group in states)
-    hot_page = get_group_layout(hot)
+    hot_page = hot.distinct_specs[0]
     assert hot_page.get_block_stride_alignment() == hot_page.page_size_bytes == 128 * 656
     assert [group.layer_names for group in states] == [["state.0"], ["state.1"]]
     assert all(not group.host_resident for group in states)
@@ -223,7 +228,7 @@ def test_hybrid_hisparse_keeps_different_physical_page_sizes_separate():
     assert state == padded and state.page_size_bytes != padded.page_size_bytes
     inputs = builder_inputs({**sparse_attention_specs(), "state.0": state, "state.1": padded})
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_hisparse_runtime(), inputs)
-    assert [group.layer_names for group in groups if isinstance(get_group_layout(group), MambaSpec)] == [
+    assert [group.layer_names for group in groups if issubclass(group.manager_cls, MambaManager)] == [
         ["state.0"],
         ["state.1"],
     ]
@@ -332,13 +337,13 @@ def test_hybrid_hisparse_groups_recurrent_layers_by_resolved_device_stride():
     assert _max_memory_usage_bytes_from_groups(builder, runtime, selected) < _max_memory_usage_bytes_from_groups(
         builder, runtime, baseline
     )
-    old_states = [group for group in baseline if isinstance(get_group_layout(group), MambaSpec)]
-    new_states = [group for group in selected if isinstance(get_group_layout(group), MambaSpec)]
+    old_states = [group for group in baseline if issubclass(group.manager_cls, MambaManager)]
+    new_states = [group for group in selected if issubclass(group.manager_cls, MambaManager)]
     assert [len(group.layer_names) for group in old_states] == [2, 2, 2]
     assert [len(group.layer_names) for group in new_states] == [3, 3]
     assert {name for group in new_states for name in group.layer_names} == {f"state.{i}" for i in range(6)}
     (indexer,) = [group for group in selected if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
-    assert all(spec.block_size == 128 for spec in get_group_layer_layouts(indexer).values())
+    assert all(spec.block_size == 128 for spec in indexer.kv_cache_specs.values())
 
 
 @pytest.mark.parametrize(
@@ -380,7 +385,7 @@ def test_hybrid_hisparse_packs_whole_index_units_into_the_device_stride(
     assert state.layer_names == ["state"]
     assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
     assert indexer.layer_names == [f"indexer.{i}" for i in range(0, len(layer_names), unit_width)]
-    for spec in get_group_layer_layouts(indexer).values():
+    for spec in indexer.kv_cache_specs.values():
         assert spec.block_size == (spec.block_table_block_size or spec.block_size) == native_indexer.block_size
         assert spec.page_size_bytes == native_indexer.page_size_bytes
 
@@ -462,7 +467,7 @@ def test_hisparse_placement_uses_the_core_device_block_stride(monkeypatch, model
     assert "indexer" in device_layers
     if include_recurrent:
         assert "state" in device_layers
-        (state_group,) = [group for group in device_groups if isinstance(get_group_layout(group), MambaSpec)]
+        (state_group,) = [group for group in device_groups if issubclass(group.manager_cls, MambaManager)]
         assert state_group.layer_names == ["state"]
     assert all(
         tensor.block_stride == stride and tensor.size == stride * num_blocks
@@ -490,7 +495,11 @@ def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared)
             ]
         },
     )
-    groups = [KVCacheGroupSpec(["source"], generic_specs()["layer.a"], host_resident=True)]
+    groups = [
+        KVCacheGroup.from_layers(
+            {"source": FullAttentionManager.layer_config(generic_specs()["layer.a"])}, host_resident=True
+        )
+    ]
     expected = KVCacheConfig(num_blocks=16, kv_cache_groups=groups, kv_cache_tensors=[])
 
     def place_in_core(self, config, groups, num_blocks):
@@ -504,10 +513,8 @@ def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared)
 
 @pytest.mark.parametrize("draft_sharded", [True, False])
 def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
-    target = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
-    draft = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, dcp_sharded=draft_sharded
-    )
+    target = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    draft = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, dcp_sharded=draft_sharded)
     state = MambaSpec(block_size=16, shapes=((32, 16),), dtypes=(torch.bfloat16,))
     assert target.page_size_bytes == draft.page_size_bytes == state.page_size_bytes
     specs = {
@@ -515,7 +522,7 @@ def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
         "language_model.model.layers.1.state": state,
         "model.layers.0.attn": draft,
     }
-    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(specs)
+    groups = builder_module._get_kimi_k3_dspark_mixed_kv_cache_groups(builder_inputs(specs))
     if draft_sharded:
         assert groups is not None
         assert set(groups[0].layer_names) == {"language_model.model.layers.0.attn", "model.layers.0.attn"}
@@ -559,10 +566,8 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     builder = AscendKVCacheConfigBuilder()
     spec = generic_specs()["layer.a"]
     layers = {f"model.layers.{layer}.attn": spec for layer in range(4)}
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layers))]
-    rules = {FullAttentionSpec: True}
+    groups = [KVCacheGroup.from_layers(builder_inputs(layers))]
+    rules = {AttentionSpec: True}
     kwargs = {} if supported_backends is None else {"supported_backends": supported_backends}
     policy = cache_planner.CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
     monkeypatch.setattr(builder_module, "get_cache_reuse_policy", lambda _: policy)
@@ -583,19 +588,19 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
 
 def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):
     specs = generic_specs()
-    sentinel = [KVCacheGroupSpec(["layer.a"], specs["layer.a"])]
+    sentinel = [KVCacheGroup.from_layers({"layer.a": FullAttentionManager.layer_config(specs["layer.a"])})]
     glm_mock = Mock(return_value=sentinel)
     ascend_mock = Mock()
     monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: True)
     monkeypatch.setattr(builder_module, "get_glm5_next_kv_cache_groups", glm_mock)
     monkeypatch.setattr(builder_module, "group_and_unify_kv_cache_specs", ascend_mock)
     result = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), builder_inputs(specs))
-    assert [get_group_layer_layouts(group) for group in result] == [{"layer.a": specs["layer.a"]}]
+    assert [group.kv_cache_specs for group in result] == [{"layer.a": specs["layer.a"]}]
     ascend_mock.assert_not_called()
 
 
 def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
-    sentinel = [KVCacheGroupSpec(["tuple"], generic_specs()["layer.a"])]
+    sentinel = [KVCacheGroup.from_layers({"tuple": FullAttentionManager.layer_config(generic_specs()["layer.a"])})]
     ascend_mock = Mock(return_value=sentinel)
     kimi_mock = Mock(return_value=None)
     monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: False)
@@ -609,36 +614,27 @@ def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
 
 
 def test_turboquant_groups_use_packed_pool_bytes():
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    tq_spec = AscendSlidingWindowMLASpec(
+    tq_spec = AscendMLAAttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=SLOT_BYTES,
         dtype=torch.uint8,
-        sliding_window=128,
         cache_dtype_str=TURBOQUANT_CACHE_DTYPE,
         model_version="deepseek_v4",
     )
-    uniform = UniformTypeKVCacheSpecs.from_specs({"l0": tq_spec, "l1": tq_spec})
-    groups = [KVCacheGroupSpec(layer_names=["l0", "l1"], kv_cache_spec=uniform)]
+    layer_configs = {name: SlidingWindowManager.layer_config(tq_spec, sliding_window=128) for name in ("l0", "l1")}
+    groups = [KVCacheGroup.from_layers(layer_configs)]
     builder = AscendKVCacheConfigBuilder()
     assert tq_cache.uses_turboquant_groups(groups)
-    pool_bytes = builder._get_pool_bytes_per_block(make_runtime(), groups)
-    assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
-    assert pool_bytes >= sum(spec.page_size_bytes for spec in uniform.kv_cache_specs.values())
     runtime = make_runtime()
     runtime.cache_config = SimpleNamespace(prefix_cache_retention_interval=4096)
-    config = builder_module._get_kv_cache_config_deepseek_v4_main(runtime, groups, num_blocks=3)
+    pool_bytes = builder._get_pool_bytes_per_block(runtime, groups)
+    assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
+    assert pool_bytes >= sum(spec.page_size_bytes for spec in groups[0].kv_cache_specs.values())
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     assert config.num_blocks == 3 and config.prefix_cache_retention_interval == 4096
     assert config.kv_cache_tensors == tq_cache.cache_config(groups, num_blocks=3)[1]
-
-    # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
-    native_groups = [KVCacheGroup.from_layers(make_layer_cache_configs(uniform.kv_cache_specs))]
-    assert builder._get_pool_bytes_per_block(runtime, native_groups) == pool_bytes
-    native_config = builder.get_kv_cache_config_from_groups(runtime, native_groups, num_blocks=3)
-    assert native_config.kv_cache_tensors == config.kv_cache_tensors
-    assert native_config.kv_cache_groups == native_groups
+    assert config.kv_cache_groups == groups
 
 
 @pytest.mark.parametrize("override", [None, 11])
@@ -651,12 +647,10 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     config.model_config.original_max_model_len = config.model_config.max_model_len = 16
     config.max_in_flight_tokens = config.model_config.max_model_len
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1)
-    spec = LegacyMLAAttentionSpec(
+    spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
     )
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    specs = make_layer_cache_configs({"target": spec})
+    specs = builder_inputs({"target": spec})
     groups = [KVCacheGroup.from_layers(specs)]
     monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):

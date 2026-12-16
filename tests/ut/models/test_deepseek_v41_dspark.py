@@ -16,8 +16,7 @@ pytest.importorskip(
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-from vllm_ascend.core.kv_cache_compat import KVCacheSpecRegistry
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, register_ascend_kv_cache_specs
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.common.ops import sequence_parallel as sp
 from vllm_ascend.models.deepseek_v41 import dspark as deepseek_v41_dspark_module
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
@@ -30,7 +29,6 @@ from vllm_ascend.models.deepseek_v41.dspark import (
 )
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41LLMForCausalLM,
-    AscendDeepseekV41SWACache,
     DeepseekV41Model,
 )
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
@@ -95,34 +93,30 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
-    spec = AscendSlidingWindowMLASpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=512,
-        dtype=torch.bfloat16,
-        sliding_window=128,
-        cache_dtype_str="bfloat16",
-        model_version="deepseek_v41",
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    with patch.object(AscendDeepseekV41SWACache, "get_kv_cache_spec", return_value=spec):
-        cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
-        cache.spec = spec
-        draft = cache.get_kv_cache_spec(None)
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+    monkeypatch.setattr(deepseek_v41_module, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: False)
+    cache = DeepseekV41DSparkSWACache(
+        head_dim=512,
+        window_size=128,
+        dtype=torch.bfloat16,
+        prefix="mtp.0.self_attn.swa_cache",
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="bfloat16"),
+    )
+    draft = cache.get_kv_cache_config(vllm_config)
+    from vllm_ascend.attention.dsa_v41 import DeepseekV41SWABackend
 
-    assert cache.get_attn_backend() is DeepseekV41CacheBackend
-    assert type(draft) is AscendSlidingWindowMLASpec
-    assert draft.page_size_bytes == 131072
+    assert cache.get_attn_backend() is DeepseekV41SWABackend
+    assert draft.manager_cls is SlidingWindowManager
+    assert draft.manager_config.params == SlidingWindowManager.Params(sliding_window=128)
+    assert type(draft.spec) is AscendMLAAttentionSpec
+    assert draft.spec.model_version == "deepseek_v41"
+    assert draft.spec.page_size_bytes == 131072
     assert DeepseekV41DSparkDecoderLayer.attention_cls is DeepseekV41DSparkAttention
     assert DeepseekV41DSparkAttention.swa_cache_cls is DeepseekV41DSparkSWACache
-    registrations = {}
-
-    def record(kvcache_spec_cls, manager_class, uniform_type_base_spec):
-        registrations[kvcache_spec_cls] = manager_class
-
-    monkeypatch.setattr(KVCacheSpecRegistry, "register", record)
-    register_ascend_kv_cache_specs()
-    assert registrations[type(draft)] is SlidingWindowManager
 
 
 @pytest.mark.parametrize(

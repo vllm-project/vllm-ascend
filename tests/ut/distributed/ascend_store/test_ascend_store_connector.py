@@ -28,8 +28,8 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.v1.kv_cache_interface import MambaSpec
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     AscendStoreKVEvents,
@@ -432,22 +432,26 @@ class TestAscendStoreConnector(unittest.TestCase):
                 self.assertEqual(connector.supports_composite_kv_saves, expected)
 
     def test_parallel_validation_allows_replicas_and_state_shards(self):
-        attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-        sharded = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
-        replicated = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,), tp_replicated=True)
+        attention = FullAttentionManager.layer_config(
+            AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        )
+        sharded = MambaManager.layer_config(MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,)))
+        replicated = MambaManager.layer_config(
+            MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,), tp_replicated=True)
+        )
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
-        for spec, tp_size, pcp_size in (
+        for layer_config, tp_size, pcp_size in (
             (attention, 2, 2),
             (replicated, 2, 2),
             (sharded, 2, 1),
             (sharded, 1, 2),
             (sharded, 2, 2),
         ):
-            with self.subTest(spec=spec, tp_size=tp_size, pcp_size=pcp_size):
+            with self.subTest(layer_config=layer_config, tp_size=tp_size, pcp_size=pcp_size):
                 config = self._make_vllm_config()
                 config.parallel_config.tensor_parallel_size = tp_size
                 config.parallel_config.prefill_context_parallel_size = pcp_size
-                cache = types.SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)])
+                cache = types.SimpleNamespace(kv_cache_groups=[KVCacheGroup.from_layers({"layer": layer_config})])
                 with patch(f"{module}.create_kv_pool_scheduler") as scheduler:
                     connector = AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
                     scheduler.assert_called_once_with(config, False, cache)

@@ -9,17 +9,17 @@ import torch
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
     get_block_hash,
     get_request_block_hasher,
     init_none_hash,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, is_kv_cache_spec_uniform, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
 pytestmark = pytest.mark.cpu_test
@@ -27,7 +27,6 @@ pytestmark = pytest.mark.cpu_test
 
 @pytest.fixture(autouse=True)
 def _init_hash_seed():
-    register_all_kvcache_specs(None)
     init_none_hash(sha256)
 
 
@@ -61,7 +60,7 @@ def _make_full_manager(
         enable_caching=True,
         hash_block_size=physical_block_size,
     )
-    layout = KVCacheGroupSpec(["layer"], spec)
+    layout = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
     manager = FullAttentionManager(
         layout,
         block_pool=block_pool,
@@ -76,7 +75,7 @@ def full_cache_lookup_kwargs(spec):
     return {"block_size": spec.block_size, "manager_config": FullAttentionManager.config()}
 
 
-def test_ascend_mla_spec_is_not_uniform_with_mamba() -> None:
+def test_ascend_mla_spec_cannot_share_block_table_with_mamba() -> None:
     mla_spec, _, _ = _make_full_manager()
     mamba_spec = MambaSpec(
         block_size=1,
@@ -84,10 +83,10 @@ def test_ascend_mla_spec_is_not_uniform_with_mamba() -> None:
         dtypes=(torch.float32,),
     )
 
-    assert not is_kv_cache_spec_uniform(
+    assert not can_share_block_table(
         {
-            "mla": mla_spec,
-            "mamba": mamba_spec,
+            "mla": FullAttentionManager.layer_config(mla_spec),
+            "mamba": MambaManager.layer_config(mamba_spec),
         }
     )
 
@@ -112,8 +111,9 @@ def test_compressed_spec_separates_logical_and_storage_blocks(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
         ),
+        max_in_flight_tokens=logical_block_size * 3,
     )
-    assert spec.max_memory_usage_bytes(config) == spec.page_size_bytes * 3
+    assert FullAttentionManager.layer_config(spec).max_memory_usage_bytes(config) == spec.page_size_bytes * 3
 
     request_id = f"p{physical_block_size}-c{compress_ratio}"
     expected_blocks = {

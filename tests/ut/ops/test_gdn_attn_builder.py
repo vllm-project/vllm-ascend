@@ -31,7 +31,6 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBuilder,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
@@ -150,7 +149,6 @@ def test_rebind_gdn_group_matches_full_build(
             num_speculative_tokens=3 if draft_tokens is not None else 0,
             builder_cls=builder_cls,
             mamba_cache_mode=mamba_cache_mode,
-            num_speculative_blocks=3 if draft_tokens is not None else 0,
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if full_graph else CUDAGraphMode.NONE,
         )
         for _ in range(3)
@@ -198,7 +196,6 @@ def test_batched_update_preserves_spec_descriptor_policy(builder_cls, mamba_cach
         device=device,
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         builder_cls=builder_cls,
         mamba_cache_mode=mamba_cache_mode,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -230,7 +227,6 @@ def test_materialize_cached_spec_decode_preserves_descriptor_policy(monkeypatch)
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         enable_adaptive_verification=True,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
@@ -283,7 +279,6 @@ def test_empty_align_batch_skips_gather_on_build_and_update(builder_cls, num_spe
             device=device,
             num_heads=32,
             num_speculative_tokens=num_spec,
-            num_speculative_blocks=num_spec,
             builder_cls=builder_cls,
             mamba_cache_mode="align",
         )
@@ -322,7 +317,6 @@ def test_batched_spec_group_reuses_view_with_current_table(mamba_cache_mode):
             device=torch.device("cpu"),
             num_heads=32,
             num_speculative_tokens=3,
-            num_speculative_blocks=3,
             mamba_cache_mode=mamba_cache_mode,
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         )
@@ -374,7 +368,6 @@ def test_batched_gdn_graph_updates_match_individual_group_updates(draft_count, m
             device=torch.device("cpu"),
             num_heads=32,
             num_speculative_tokens=3,
-            num_speculative_blocks=3,
             mamba_cache_mode=mamba_cache_mode,
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         )
@@ -427,7 +420,6 @@ def test_shared_gdn_graph_inputs_refresh_without_repeated_public_staging(builder
             device=device,
             num_heads=32,
             num_speculative_tokens=3,
-            num_speculative_blocks=3,
             builder_cls=builder_cls,
             mamba_cache_mode=mamba_cache_mode,
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -492,7 +484,6 @@ def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state():
             device=device,
             num_heads=32,
             num_speculative_tokens=3,
-            num_speculative_blocks=3,
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         )
         for _ in range(2)
@@ -539,7 +530,7 @@ def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state():
 def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
     config = _make_vllm_config(num_speculative_tokens=3)
     config.parallel_config.prefill_context_parallel_size = pcp_size
-    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     assert builder.supports_update_block_table is (pcp_size == 1)
 
@@ -551,7 +542,7 @@ def test_zero_draft_static_decode_keeps_previous_accepted_state(builder_cls, ful
         num_speculative_tokens=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if full_graph else CUDAGraphMode.NONE,
     )
-    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([24, 48], [1, 1]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4) + 100
@@ -566,7 +557,7 @@ def test_zero_draft_static_decode_keeps_previous_accepted_state(builder_cls, ful
 
 def test_mixed_prefill_sentinels_do_not_cancel_live_drafts():
     config = _make_vllm_config(num_speculative_tokens=3)
-    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     builder = AscendGDNAttentionMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([24, 8], [2, 8]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4)
@@ -829,7 +820,6 @@ def _make_builder(
     builder_cls=AscendGDNAttentionMetadataBuilder,
     mamba_cache_mode: str = "none",
     block_size: int = 16,
-    num_speculative_blocks: int = 0,
     cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
 ):
     vllm_config = _make_vllm_config(
@@ -839,12 +829,10 @@ def _make_builder(
         mamba_cache_mode=mamba_cache_mode,
         cudagraph_mode=cudagraph_mode,
     )
-    spec = LegacyMambaSpec(
+    spec = MambaSpec(
         block_size=block_size,
         shapes=((1,), (1,)),
         dtypes=(torch.float32,),
-        mamba_cache_mode=mamba_cache_mode,
-        num_speculative_blocks=num_speculative_blocks,
     )
     return builder_cls(spec, ["layer0"], vllm_config, device)
 
@@ -858,7 +846,6 @@ def test_decode_layout_reuse_refreshes_offsets_lengths_and_physical_states(build
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         builder_cls=builder_cls,
         mamba_cache_mode=mamba_cache_mode,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -930,7 +917,6 @@ def test_host_layout_cache_hit_keeps_conv_buffers_bound():
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         builder_cls=AscendGDNHostMetadataBuilder,
         mamba_cache_mode="none",
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -974,7 +960,6 @@ def test_host_update_block_table_refreshes_conv_bindings_after_queued_writes():
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         builder_cls=AscendGDNHostMetadataBuilder,
         mamba_cache_mode="none",
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -1014,7 +999,6 @@ def test_decode_layout_reuse_respects_padding_changes():
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
     template = None
@@ -1567,7 +1551,6 @@ def test_spec_rows_preserve_previous_accepted_state(builder_cls, graph_mode, cac
         num_speculative_tokens=3,
         mamba_cache_mode=cache_mode,
         enable_adaptive_verification=True,
-        num_speculative_blocks=3,
         cudagraph_mode=graph_mode,
         builder_cls=builder_cls,
     )
@@ -1619,7 +1602,6 @@ def test_static_trimmed_drafts_preserve_accepted_state(
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         cudagraph_mode=graph_mode,
         builder_cls=builder_cls,
     )
@@ -1650,7 +1632,6 @@ def test_short_spec_query_preserves_previous_accepted_state_with_native_2d(graph
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         cudagraph_mode=graph_mode,
     )
     common = create_common_attn_metadata(BatchSpec([64, 64], query_lens), 16, torch.device("cpu"))
@@ -1677,7 +1658,6 @@ def test_native_spec_graph_capture_and_cached_replay_keep_index_abi():
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=3,
-        num_speculative_blocks=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
     for step, lengths in enumerate(([4, 4], [4, 2], [4, 2], [1, 1])):
@@ -1831,7 +1811,7 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=True, mamba_cache_mode="align")
     )
-    builder.kv_cache_spec = SimpleNamespace(num_speculative_blocks=3)
+    builder.kv_cache_spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     builder.num_speculative_blocks = 3
     builder.num_spec = 3
     builder.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
@@ -2107,7 +2087,6 @@ def test_mamba_align_cache_indices_follow_device_seq_lens(monkeypatch: pytest.Mo
         num_speculative_tokens=0,
         mamba_cache_mode="align",
         block_size=4,
-        num_speculative_blocks=2,
     )
 
     attn_metadata = builder.build(0, common_attn_metadata)
@@ -2143,7 +2122,6 @@ def test_mamba_align_with_padded_block_table_rows(monkeypatch: pytest.MonkeyPatc
         num_speculative_tokens=0,
         mamba_cache_mode="align",
         block_size=4,
-        num_speculative_blocks=2,
     )
 
     attn_metadata = builder.build(0, common_attn_metadata, num_actual_reqs=2)
@@ -2349,7 +2327,6 @@ def test_spec_width_prompt_chunk_retains_prefill_metadata(
         builder_cls=builder_cls,
         mamba_cache_mode="align",
         block_size=384,
-        num_speculative_blocks=num_spec,
         cudagraph_mode=graph_mode,
     )
     builder.vllm_config.parallel_config.decode_context_parallel_size = dcp_size

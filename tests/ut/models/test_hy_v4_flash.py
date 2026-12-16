@@ -31,12 +31,11 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash import attention, attention_backend
-from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec
+from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT
 from vllm_ascend.models.hy_v4_flash.engram import FlashNgramHashState, hash_ngrams
 from vllm_ascend.models.hy_v4_flash.model import (
     AscendHYV4FlashForCausalLM,
@@ -770,7 +769,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
 
     geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
     full = MLAAttentionSpec(**geometry)
-    sliding = PackedSlidingWindowSpec(**geometry, sliding_window=8)
+    sliding = MLAAttentionSpec(**geometry)
     groups = [
         KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(full) for name in ("a", "b")}),
         KVCacheGroup.from_layers({"c": SlidingWindowManager.layer_config(sliding, sliding_window=8)}),
@@ -888,8 +887,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         layer.window = 512
         layers[f"layer.{index}"] = layer
         configs[f"layer.{index}"] = layer.get_kv_cache_config(runtime)
-    assert all(isinstance(config.spec, MLAAttentionSpec) and config.spec.dtype == dtype for config in configs.values())
-    assert all(not isinstance(config.spec, SlidingWindowMLASpec) for config in configs.values())
+    assert all(type(config.spec) is MLAAttentionSpec and config.spec.dtype == dtype for config in configs.values())
     full = configs["layer.0"].spec
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
     assert len(resolved) == 1 and len(groups) == 7

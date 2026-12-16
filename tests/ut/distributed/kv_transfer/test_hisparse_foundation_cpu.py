@@ -20,12 +20,14 @@ from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_r
 pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.binding import resolve_hisparse_specs
 from vllm.v1.hisparse.layout import get_hisparse_kv_cache_config, get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
 from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
 from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     MLAAttentionSpec,
@@ -42,7 +44,6 @@ from vllm_ascend.attention.sfa_hisparse import (
     finish_hisparse_kv_update,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse import cache_ops as hisparse_ops
 from vllm_ascend.hisparse import host_pool
@@ -612,14 +613,6 @@ def indexer_spec():
     )
 
 
-@pytest.mark.parametrize("role", [SparseCacheRole.SPARSE, SparseCacheRole.INDEXER])
-def test_indexer_spec_merge_retains_core_cache_role(indexer_spec, role):
-    spec = replace(indexer_spec, cache_role=role)
-    merged = AscendSFAIndexerCacheSpec.merge([spec, spec])
-    assert merged.cache_role is role
-    assert merged.block_stride_alignment == spec.block_stride_alignment
-
-
 @pytest.mark.parametrize("blocks,stride", [(1, 1), (3, 2), (5, 3)])
 def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, blocks, stride):
     spec = indexer_spec
@@ -798,23 +791,16 @@ def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, 
         lambda _cfg, layer_cfgs, _layers: {**layer_cfgs, "res": _LayerCfg(spec=resident, tag="res")},
     )
 
-    aligned_specs, aligned_configs = ascend_binding.resolve_ascend_hisparse_specs(
+    aligned_configs = ascend_binding.resolve_ascend_hisparse_specs(
         NS(),
-        {"src": c8_source, "idx": c8_indexer},
+        initial_configs,
         {},
-        configs=initial_configs,
     )
-    assert {name: cfg.spec for name, cfg in aligned_configs.items()} == aligned_specs
     assert aligned_configs["idx"].spec.page_size_padded == 128 * (128 + 4)
     assert aligned_configs["res"].spec.get_block_stride_alignment() % C8_ROW_BYTES == 0
-
-
-@pytest.fixture
-def registered_kv_cache_specs():
-    """Register Core and Ascend KVCacheSpecs and restore global registries on exit."""
-    # The main planner uses the manager in each layer config.
-    yield
-    return
+    assert aligned_configs["src"].tag == "src"
+    assert aligned_configs["idx"].tag == "idx"
+    assert aligned_configs["res"].tag == "res"
 
 
 def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: int, use_c8_indexer: bool):
@@ -896,7 +882,6 @@ def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: in
     return aligned, groups, kv_cache_config
 
 
-@pytest.mark.usefixtures("registered_kv_cache_specs")
 def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
     for num_layers, expected_rows, expected_gcd in ((22, 576, 64), (21, 544, 32)):
         aligned, groups, kv_cache_config = _plan_hisparse_c8_allocation(
@@ -904,17 +889,22 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
         )
         assert aligned["layer_0.attn"].block_stride_alignment == MultipleOf(16)
         (source_group,) = [g for g in groups if g.host_resident]
-        hot_specs = [spec for g in groups if isinstance(spec := get_group_layout(g), HiSparseHotSpec)]
+        hot_specs = [
+            spec
+            for g in groups
+            if len(g.distinct_specs) == 1 and isinstance(spec := g.distinct_specs[0], HiSparseHotSpec)
+        ]
         resident_specs = [
             spec
             for g in groups
-            if isinstance(spec := get_group_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
+            if len(g.distinct_specs) == 1
+            and isinstance(spec := g.distinct_specs[0], HiSparseResidentSpec)
             and not isinstance(spec, HiSparseHotSpec)
         ]
         assert resident_specs and all(spec.block_stride_alignment is None for spec in resident_specs)
         assert hot_specs
 
-        source_specs = get_group_layer_layouts(source_group).values()
+        source_specs = source_group.kv_cache_specs.values()
         assert sum(spec.page_size_bytes for spec in source_specs) == num_layers * 128 * C8_ROW_BYTES
         assert all(spec.page_size_bytes == 128 * C8_ROW_BYTES for spec in source_specs)
         (host_tensor,) = [t for t in kv_cache_config.kv_cache_tensors if t.host_resident]
@@ -944,11 +934,14 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
         monkeypatch, block_size=24, num_layers=22, use_c8_indexer=False
     )
     assert aligned["layer_0.attn"].block_stride_alignment is None
-    hot_specs = [spec for g in groups if isinstance(spec := get_group_layout(g), HiSparseHotSpec)]
+    hot_specs = [
+        spec for g in groups if len(g.distinct_specs) == 1 and isinstance(spec := g.distinct_specs[0], HiSparseHotSpec)
+    ]
     resident_specs = [
         spec
         for g in groups
-        if isinstance(spec := get_group_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
+        if len(g.distinct_specs) == 1
+        and isinstance(spec := g.distinct_specs[0], HiSparseResidentSpec)
         and not isinstance(spec, HiSparseHotSpec)
     ]
     assert resident_specs and all(spec.block_stride_alignment is None for spec in resident_specs)
@@ -972,7 +965,16 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
 @pytest.mark.parametrize("field", ["scale_dim", "cache_sparse_li_c8", "cache_sparse_li_c4"])
 def test_unsupported_indexer_formats_are_rejected_before_pool_binding(indexer_spec, field):
     spec = replace(indexer_spec, **{field: 1})
-    config = NS(kv_cache_groups=[NS(layer_names=["indexer"], kv_cache_spec=spec)])
+    config = NS(
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs={"indexer": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=spec.block_size,
+                dcp_sharded=spec.dcp_sharded,
+            )
+        ]
+    )
     with pytest.raises(ValueError, match="C4|C8|scales"):
         AscendHiSparseBackend().validate_kv_cache_config(config)
 

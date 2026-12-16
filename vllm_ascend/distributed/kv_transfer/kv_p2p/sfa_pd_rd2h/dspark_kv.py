@@ -8,12 +8,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 MAX_DRAFT_KV_READ_DESCRIPTORS = 1024
 
@@ -45,14 +44,14 @@ def get_resident_dspark_layer_names(
 
 
 def apply_dspark_resident_kv_specs(
-    specs: dict[str, KVCacheSpec],
+    layer_configs: dict[str, KVCacheLayerConfig],
     vllm_config: VllmConfig,
     speculator: Any,
     *,
     sparse_offload_enabled: bool,
     is_last_pp_rank: bool,
     shared_kv_cache_layers: Mapping[str, str] | None = None,
-) -> dict[str, KVCacheSpec]:
+) -> dict[str, KVCacheLayerConfig]:
     """Keep draft MLA pages in HBM without changing attention semantics."""
     names = get_resident_dspark_layer_names(
         vllm_config,
@@ -61,13 +60,13 @@ def apply_dspark_resident_kv_specs(
         is_last_pp_rank=is_last_pp_rank,
         shared_kv_cache_layers=shared_kv_cache_layers,
     )
-    for name in names & specs.keys():
-        spec = specs[name]
-        if not isinstance(spec, AscendMLAAttentionSpec):
+    for name in names & layer_configs.keys():
+        cfg = layer_configs[name]
+        if not isinstance(cfg.spec, AscendMLAAttentionSpec):
             raise ValueError("Sparse KV offload currently requires an MLA DSpark draft checkpoint.")
         # Preserve dtype, non-causal attention and CP layout; change placement only.
-        specs[name] = replace(spec, store_on_host=False)
-    return specs
+        layer_configs[name] = replace(cfg, spec=replace(cfg.spec, store_on_host=False))
+    return layer_configs
 
 
 @dataclass(frozen=True)
@@ -106,7 +105,7 @@ def build_draft_kv_metadata(kv_cache_config: Any, kv_caches: Mapping[str, Any]) 
     """Use loader-owned names; never infer draft ownership from layer numbers."""
     names = tuple(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
     groups = {
-        name: (group_id, get_group_layout(group).block_size)
+        name: (group_id, group.block_size)
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         for name in group.layer_names
     }

@@ -27,7 +27,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
@@ -74,8 +73,6 @@ def _cache_configs(
     block_size=BLOCK_SIZE,
     hot_units=1,
 ):
-    # Register Core types before the combined builder adds its import-only spec.
-    register_all_kvcache_specs(None)
     hf_text_config = SimpleNamespace(model_type="glm_moe_dsa", index_topk=16)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig(device_buffer_size=2 * block_size)),
@@ -92,6 +89,7 @@ def _cache_configs(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=None,
         kv_transfer_config=_transfer_config(pool_connector),
         max_in_flight_tokens=in_flight_blocks * block_size,
     )
@@ -125,7 +123,7 @@ def _cache_configs(
 
 
 def _cache_manager(config, cache):
-    block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
+    block_size = cache.kv_cache_groups[0].block_size
     return KVCacheManager(
         generate_scheduler_kv_cache_config([cache]),
         max_model_len=config.model_config.max_model_len,
@@ -138,14 +136,11 @@ def _cache_manager(config, cache):
 
 def test_hybrid_ascendstore_admission_only_replaces_resident():
     from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime, sparse_attention_specs
-    from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,
         AscendStoreHiSparseResidentSpec,
     )
 
-    register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
     state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
     inputs = builder_inputs({**sparse_attention_specs(), "state": state})
@@ -159,8 +154,8 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
     store_source, store_indexer, store_resident, store_hot, store_recurrent = store_groups
     assert (store_source, store_indexer, store_hot, store_recurrent) == (source, indexer, hot, recurrent)
     assert store_resident.layer_names == resident.layer_names
-    assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
-    assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
+    assert not any(isinstance(spec, AscendStoreHiSparseResidentSpec) for spec in resident.distinct_specs)
+    assert all(isinstance(spec, AscendStoreHiSparseResidentSpec) for spec in store_resident.distinct_specs)
     assert resident.manager_cls is HiSparseDeviceManager
     assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 

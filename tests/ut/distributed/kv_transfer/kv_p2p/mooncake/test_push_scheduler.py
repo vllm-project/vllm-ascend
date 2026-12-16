@@ -11,13 +11,17 @@ from unittest.mock import Mock
 import httpx
 import msgspec
 import pytest
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
-from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_sliding_spec
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
+    make_full_group,
+    make_mamba_group,
+    make_sliding_group,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -75,7 +79,7 @@ def scheduler():
     obj.metaserver_client = None
     obj._remote_worker_addresses = ()
     obj.group_block_size = [16, 16]
-    obj.group_unique_specs = [[Mock(spec=FullAttentionSpec, is_circular=False)] for _ in range(2)]
+    obj.kv_cache_groups = [make_full_group([f"layer.{i}"]) for i in range(2)]
     obj.num_speculative_tokens = 0
     obj._reqs_pending_recv = {}
     obj._reqs_need_send_layerwise = {}
@@ -108,11 +112,25 @@ def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp, split):
 
     block_size = 128 * tp
     common = dict(num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
-    main = FullAttentionSpec(block_size=block_size, **common)
+    main = AttentionSpec(block_size=block_size, **common)
     index = AscendSFAIndexerCacheSpec(block_size=block_size * (2 if split else 1), indexer_cp_size=tp, **common)
     scheduler.dcp_size = 1
     scheduler.group_block_size = [main.block_size, index.block_size] if split else [block_size]
-    scheduler.group_unique_specs = [[main], [index]] if split else [[main, index]]
+    scheduler.kv_cache_groups = (
+        [
+            make_full_group(["main"], spec=main),
+            make_full_group(["index"], spec=index),
+        ]
+        if split
+        else [
+            KVCacheGroup(
+                kv_cache_specs={"main": main, "index": index},
+                manager_config=FullAttentionManager.config(),
+                block_size=block_size,
+                dcp_sharded=main.dcp_sharded,
+            )
+        ]
+    )
     blocks = ([7, 4, 9, 5], [13, 11, 12, 10]) if split else ([7, 4, 9, 5],)
     scheduler.metaserver_client = Mock()
     request = SimpleNamespace(
@@ -292,9 +310,7 @@ def test_producer_snapshots_new_and_cached_prefill_chunks(producer_scheduler):
 
 @pytest.mark.parametrize("num_speculative_blocks", [0, 2])
 def test_producer_mamba_excludes_speculative_tail(producer_scheduler, num_speculative_blocks):
-    producer_scheduler.group_unique_specs[1] = [
-        Mock(spec=MambaSpec, num_speculative_blocks=num_speculative_blocks, is_circular=False)
-    ]
+    producer_scheduler.kv_cache_groups[1] = make_mamba_group(["layer.1"], num_speculative_blocks=num_speculative_blocks)
     request = prefill_request()
     blocks = ([1, 2, 3], [10, 11, 12])
     allocate(producer_scheduler, request, blocks)
@@ -491,11 +507,9 @@ def test_push_load_order_covers_chunks_pending_sends_and_idle(producer_scheduler
 
 @pytest.mark.parametrize("use_replayssm", [False, True])
 def test_metaserver_mamba_blocks_exclude_only_speculative_tail(scheduler, use_replayssm, metaserver):
-    # MambaSpec derives this count from use_replayssm at model registration.
+    # MambaManager derives this count from use_replayssm at model registration.
     num_speculative_blocks = 0 if use_replayssm else 2
-    scheduler.group_unique_specs[1] = [
-        Mock(spec=MambaSpec, num_speculative_blocks=num_speculative_blocks, is_circular=False)
-    ]
+    scheduler.kv_cache_groups[1] = make_mamba_group(["layer.1"], num_speculative_blocks=num_speculative_blocks)
     scheduler.dcp_size = 1
     scheduler._metadata_thread = Mock(error=None)
     messages = []
@@ -567,7 +581,7 @@ def test_scheduler_shutdown_stops_metadata_even_if_client_cleanup_fails(schedule
 def test_swa_destination_table_ends_before_replayed_token(scheduler, cp):
     scheduler.dcp_size = cp
     scheduler.group_block_size = [16]
-    scheduler.group_unique_specs = [[replace(make_sliding_spec(), sliding_window=16)]]
+    scheduler.kv_cache_groups = [make_sliding_group(["layer.0"], sliding_window=16)]
     scheduler.metaserver_client = Mock()
     # The replay token starts a new page; publishing it would shift the suffix.
     request = SimpleNamespace(

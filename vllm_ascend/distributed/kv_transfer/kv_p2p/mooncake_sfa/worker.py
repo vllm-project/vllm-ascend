@@ -12,10 +12,10 @@ from typing import Any
 
 import torch
 from vllm.logger import logger
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowMLASpec, SlidingWindowSpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePPTransferMetadata,
     MooncakeTransferMetadata,
@@ -250,10 +250,9 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         append_addresses = self._append_sfa_block_transfer_addresses
 
         remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
-            spec,
-            (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
-        )
+        group = self.kv_cache_config.kv_cache_groups[self.spec_index_to_group_index[spec_index]]
+        is_circular = issubclass(group.manager_cls, CircularBufferManager)
+        transfer_whole_block = is_circular or isinstance(spec, MLAAttentionSpec)
         if transfer_whole_block:
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
                 local_base_addrs = self.kv_caches_base_addr[local_layer_index]
@@ -266,7 +265,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                 for cache_index, (local_base_addr, remote_base_addr) in enumerate(
                     zip(local_base_addrs, remote_base_addrs)
                 ):
-                    if is_circular_kv_cache_spec(spec):
+                    if is_circular:
                         local_shape = self.block_shapes[local_layer_index][cache_index]
                         remote_shape = remote_metadata.block_shapes[remote_layer_index][cache_index]
                         if local_shape != remote_shape:
@@ -312,7 +311,7 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                         )
             return
 
-        if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
+        if not isinstance(spec, AttentionSpec):
             raise NotImplementedError(f"Mooncake transfer address calculation does not support {type(spec).__name__}")
 
         first_local_layer_index, first_remote_layer_index = next(iter(transfer_entries_by_layer))
@@ -635,17 +634,22 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
             if self.kvpp_layer_owners.get(name) not in (None, rank):
                 continue
             spec = self.kv_cache_specs[spec_index]
+            group = self.kv_cache_config.kv_cache_groups[self.layer_name_to_group_index[name]]
+            is_circular = issubclass(group.manager_cls, CircularBufferManager)
             caches = as_kv_cache_tensors(self.kv_caches[name])
             shared = (
                 self._get_shared_page_metadata(caches)
-                if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
-                and not isinstance(spec, AscendSFAIndexerCacheSpec)
+                if isinstance(spec, MLAAttentionSpec) and not isinstance(spec, AscendSFAIndexerCacheSpec)
                 else None
             )
             block_lens.append(
                 [shared[2]]
                 if shared is not None
-                else [math.prod(self._get_transfer_block_shape(spec, cache)) * cache.element_size() for cache in caches]
+                else [
+                    math.prod(self._get_transfer_block_shape(spec, cache, is_circular=is_circular))
+                    * cache.element_size()
+                    for cache in caches
+                ]
             )
         return block_lens
 

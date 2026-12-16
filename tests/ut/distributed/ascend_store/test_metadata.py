@@ -27,13 +27,9 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 # isort: split
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    UniformTypeKVCacheSpecs,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerPoolKey,
     masked_block_runs,
@@ -76,45 +72,67 @@ class TestCacheLayoutHelpers(unittest.TestCase):
             self.assertIs(get_engine_transfer_config(config, None), child)
 
     def test_sharded_mamba_groups_exclude_tp_replicas(self):
-        mamba_spec = LegacyMambaSpec(
+        mamba_spec = MambaSpec(
             shapes=((4,),),
             dtypes=(torch.float32,),
             block_size=16,
-            mamba_cache_mode="align",
         )
-        specs = [
-            FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
-            mamba_spec,
-            replace(mamba_spec, tp_replicated=True),
-            UniformTypeKVCacheSpecs.from_specs({"layer.3": mamba_spec}),
-        ]
+        attn_spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
         config = SimpleNamespace(
-            kv_cache_groups=[KVCacheGroupSpec([f"layer.{group_id}"], spec) for group_id, spec in enumerate(specs)]
+            kv_cache_groups=[
+                KVCacheGroup.from_layers({"layer.0": FullAttentionManager.layer_config(attn_spec)}),
+                KVCacheGroup.from_layers(
+                    {"layer.1": MambaManager.layer_config(mamba_spec, enable_prefix_caching=True)}
+                ),
+                KVCacheGroup.from_layers(
+                    {
+                        "layer.2": MambaManager.layer_config(
+                            replace(mamba_spec, tp_replicated=True), enable_prefix_caching=True
+                        )
+                    }
+                ),
+                KVCacheGroup(
+                    kv_cache_specs={},
+                    manager_config=MambaManager.config(enable_prefix_caching=True),
+                    block_size=16,
+                    unprojected_specs=(mamba_spec,),
+                ),
+            ]
         )
         self.assertEqual(get_sharded_mamba_group_ids(config), {1, 3})
 
-    def test_uses_hybrid_kv_cache(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
+    @staticmethod
+    def _two_block_size_groups():
+        return [
+            KVCacheGroup.from_layers(
+                {
+                    "layer.0": FullAttentionManager.layer_config(
+                        AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+                    )
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "layer.1": FullAttentionManager.layer_config(
+                        AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float32)
+                    )
+                }
+            ),
         ]
+
+    def test_uses_hybrid_kv_cache(self):
+        groups = self._two_block_size_groups()
         scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
         self.assertTrue(uses_hybrid_kv_cache(scheduler_config, groups))
         self.assertFalse(uses_hybrid_kv_cache(scheduler_config, None))
 
     def test_uses_hybrid_kv_cache_disabled(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = self._two_block_size_groups()
         scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=True)
         self.assertFalse(uses_hybrid_kv_cache(scheduler_config, groups))
 
     def test_infer_group_block_sizes(self):
-        groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
-        ]
+        groups = self._two_block_size_groups()
         self.assertEqual(infer_group_block_sizes(8, groups), [16, 32])
         self.assertEqual(infer_group_block_sizes(8, None), [8])
 

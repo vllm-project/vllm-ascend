@@ -7,20 +7,20 @@ from unittest.mock import MagicMock
 import pytest
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
 )
 
 from .helpers import (
+    make_circular_group,
     make_circular_spec,
-    make_full_spec,
+    make_full_group,
     make_kpool_tail_spec,
-    make_mamba_spec,
+    make_mamba_group,
     make_request,
     make_sfa_indexer_spec,
-    make_sliding_spec,
+    make_sliding_group,
 )
 
 
@@ -58,8 +58,7 @@ def test_base_scheduler_initializes_parallel_layout_and_control_port(
     sliding_window: bool,
 ) -> None:
     config = make_scheduler_config()
-    spec = make_sliding_spec() if sliding_window else make_full_spec()
-    group = KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)
+    group = make_sliding_group(["layer.0"]) if sliding_window else make_full_group(["layer.0"])
     kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
     ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     init_ascend_config = MagicMock()
@@ -89,7 +88,7 @@ def test_base_scheduler_initializes_parallel_layout_and_control_port(
     assert scheduler.max_device_id == 24
     assert scheduler.side_channel_port == 6025
     assert scheduler.group_block_size == [16]
-    assert scheduler.group_unique_specs == [[group.kv_cache_spec]]
+    assert scheduler.kv_cache_groups == [group]
     assert scheduler.need_truncate is sliding_window
     init_ascend_config.assert_called_once_with(config)
 
@@ -137,7 +136,7 @@ def test_scheduler_keeps_ordinary_dcp_and_rejects_kvpp_with_indexer_cp(monkeypat
     config.parallel_config.decode_context_parallel_size = 1
     config.parallel_config.tensor_parallel_size = tp
     spec = replace(make_sfa_indexer_spec(replication_size=1), indexer_cp_size=tp if on else 1)
-    cache = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names=["index"], kv_cache_spec=spec)])
+    cache = SimpleNamespace(kv_cache_groups=[make_full_group(["index"], spec=spec)])
     monkeypatch.setattr(base_scheduler, "init_ascend_config", lambda _: None)
     monkeypatch.setattr(
         base_scheduler, "get_ascend_config", lambda: SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp))
@@ -196,23 +195,10 @@ def test_base_scheduler_accepts_producer_pcp(monkeypatch: pytest.MonkeyPatch) ->
     assert scheduler.side_channel_port == 6049
 
 
-def test_base_scheduler_expands_unique_uniform_specs_in_layer_order() -> None:
-    full = make_full_spec()
-    sliding = make_sliding_spec()
-    uniform = UniformTypeKVCacheSpecs(
-        block_size=16,
-        kv_cache_specs={"layer.0": full, "layer.1": full, "layer.2": sliding},
-    )
-    group = KVCacheGroupSpec(
-        layer_names=["layer.1", "layer.0", "layer.2"],
-        kv_cache_spec=uniform,
-    )
-
-    assert MooncakeBaseConnectorScheduler._get_group_unique_specs(group) == [full, sliding]
+def test_base_scheduler_truncates_when_any_group_has_sliding_window() -> None:
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace()))
-    scheduler.group_unique_specs = [scheduler._get_group_unique_specs(group)]
-    scheduler.kv_cache_groups = [KVCacheGroupSpec(["layer.0"], full), KVCacheGroupSpec(["layer.2"], sliding)]
+    scheduler.kv_cache_groups = [make_full_group(["layer.0"]), make_sliding_group(["layer.2"])]
     assert scheduler._needs_prefill_token_truncation() is True
 
 
@@ -221,8 +207,7 @@ def test_base_scheduler_transfer_blocks_handles_empty_and_state_without_speculat
     scheduler.pcp_size = 1
     scheduler.dcp_size = 1
     scheduler.num_speculative_tokens = 0
-    scheduler.group_block_size = [16]
-    scheduler.group_unique_specs = [[make_mamba_spec()]]
+    scheduler.kv_cache_groups = [make_mamba_group()]
 
     assert scheduler._get_transfer_block_ids((), prompt_len=32) == ()
     assert scheduler._get_transfer_block_ids(([10, 11],), prompt_len=32) == ([10, 11],)
@@ -233,8 +218,7 @@ def test_base_scheduler_keeps_recoverssm_checkpoint_and_trims_native_scratch_blo
     scheduler.pcp_size = 1
     scheduler.dcp_size = 1
     scheduler.num_speculative_tokens = 5
-    scheduler.group_block_size = [16, 16]
-    scheduler.group_unique_specs = [[make_mamba_spec()], [replace(make_mamba_spec(), num_speculative_blocks=5)]]
+    scheduler.kv_cache_groups = [make_mamba_group(), make_mamba_group(num_speculative_blocks=5)]
 
     assert scheduler._get_transfer_block_ids(([7], [20, 21, 22, 23, 24, 25]), prompt_len=32) == ([7], [20])
 
@@ -244,8 +228,7 @@ def test_base_scheduler_pcp_does_not_shard_attention_blocks() -> None:
     scheduler.pcp_size = 2
     scheduler.dcp_size = 1
     scheduler.num_speculative_tokens = 0
-    scheduler.group_block_size = [16]
-    scheduler.group_unique_specs = [[make_full_spec()]]
+    scheduler.kv_cache_groups = [make_full_group()]
 
     assert scheduler._get_transfer_block_ids(([10, 11, 12, 13],), prompt_len=64) == ([10, 11, 12, 13],)
 
@@ -255,8 +238,7 @@ def test_base_scheduler_dcp_shards_full_attention_but_keeps_swa_block_size() -> 
     scheduler.pcp_size = 2
     scheduler.dcp_size = 2
     scheduler.num_speculative_tokens = 0
-    scheduler.group_block_size = [16, 16]
-    scheduler.group_unique_specs = [[make_full_spec()], [make_sliding_spec()]]
+    scheduler.kv_cache_groups = [make_full_group(), make_sliding_group()]
 
     assert scheduler._get_transfer_block_ids(
         ([10, 11, 12, 13], [20, 21, 22, 23]),
@@ -270,8 +252,7 @@ def test_base_scheduler_keeps_single_circular_block_independent_of_prompt(spec: 
     scheduler.pcp_size = 2
     scheduler.dcp_size = 4
     scheduler.num_speculative_tokens = 3
-    scheduler.group_block_size = [16]
-    scheduler.group_unique_specs = [[spec]]
+    scheduler.kv_cache_groups = [make_circular_group(spec=spec)]
 
     assert scheduler._get_transfer_block_ids(([10],), prompt_len=4096) == ([10],)
 

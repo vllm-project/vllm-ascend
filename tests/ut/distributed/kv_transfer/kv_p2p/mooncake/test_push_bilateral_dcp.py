@@ -8,6 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import vllm_dcp_ranks_by_worker
@@ -35,7 +38,7 @@ def test_indexer_cp_push_uses_tp_ownership_with_ordinary_dcp_one(
     sources = [(ctypes.c_ubyte * 512)(*([254] * 512)) for _ in senders]
     targets = [(ctypes.c_ubyte * 512)(*([254] * 512)) for _ in range(tp)]
     for sender, source in zip(senders, sources, strict=True):
-        sender.kv_cache_specs[0].indexer_cp_size = p_size
+        sender.kv_cache_specs[0] = replace(sender.kv_cache_specs[0], indexer_cp_size=p_size)
         assert sender.dcp_size == 1 and sender.dcp_rank == 0
         owned = [token for token in range(32) if token // 4 % p_size == sender.tp_rank % p_size]
         for position, token in enumerate(owned):
@@ -117,22 +120,32 @@ def producers(worker, monkeypatch):
                 kv_caches_base_addr=[[0]],
             )
             if cache_kind in ("mla", "p_unsharded", "d_unsharded", "both_unsharded"):
-                spec = Mock(
-                    spec=push_worker.MLAAttentionSpec,
+                spec = push_worker.MLAAttentionSpec(
+                    block_size=4 * scale,
+                    num_kv_heads=1,
+                    head_size=4,
+                    dtype=torch.uint8,
                     dcp_sharded=cache_kind not in ("p_unsharded", "both_unsharded"),
-                    sliding_window=None,
-                    is_circular=False,
                 )
             else:
-                spec = Mock(
-                    spec=AscendSFAIndexerCacheSpec,
+                spec = AscendSFAIndexerCacheSpec(
+                    block_size=4 * scale,
+                    num_kv_heads=1,
+                    head_size=4,
+                    dtype=torch.uint8,
                     dcp_sharded=True,
-                    sliding_window=None,
-                    is_circular=False,
                     sfa_dcp_replicated_indexer_size=dcp if cache_kind in ("p_replicated", "both_replicated") else 1,
                     indexer_cp_size=1,
                 )
             obj.kv_cache_specs = [spec]
+            obj.kv_cache_config.kv_cache_groups = [
+                KVCacheGroup(
+                    kv_cache_specs={"model.layers.0.attn": spec},
+                    manager_config=FullAttentionManager.config(),
+                    block_size=spec.block_size,
+                    dcp_sharded=spec.dcp_sharded,
+                )
+            ]
             monkeypatch.setattr(obj, "_get_remote_metadata", lambda _: remote)
             monkeypatch.setattr(obj, "_send_done", Mock(return_value=True))
         return created
@@ -434,15 +447,21 @@ def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_
         )
         for field in ("layer_names", "kv_caches_base_addr", "block_shapes", "block_lens", "block_strides"):
             setattr(sender, field, getattr(sender.transfer_metadata, field))
-        sender.kv_cache_specs = [
-            Mock(
-                spec=push_worker.MambaSpec,
+        mamba_spec = push_worker.MambaSpec(
+            block_size=4,
+            shapes=((2, 4),),
+            dtypes=(torch.uint8, torch.uint8),
+            dcp_sharded=False,
+            tp_replicated=replicated,
+            mamba_type=mamba_type,
+        )
+        sender.kv_cache_specs = [mamba_spec]
+        sender.kv_cache_config.kv_cache_groups = [
+            KVCacheGroup(
+                kv_cache_specs={"model.layers.0.attn": mamba_spec},
+                manager_config=MambaManager.config(),
+                block_size=mamba_spec.block_size,
                 dcp_sharded=False,
-                tp_replicated=replicated,
-                mamba_type=mamba_type,
-                dtypes=("byte", "byte"),
-                sliding_window=None,
-                is_circular=False,
             )
         ]
         sender.engine.batch_transfer_sync_write.side_effect = copy

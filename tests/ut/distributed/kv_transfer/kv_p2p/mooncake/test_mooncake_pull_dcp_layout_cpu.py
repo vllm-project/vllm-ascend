@@ -8,33 +8,23 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    MambaSpec,
+    MLAAttentionSpec,
+)
+
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
 SOURCE = Path(__file__).resolve().parents[6] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake"
-
-
-class FullAttentionSpec(SimpleNamespace):
-    pass
-
-
-class MLAAttentionSpec(FullAttentionSpec):
-    pass
-
-
-class SlidingWindowSpec(SimpleNamespace):
-    pass
-
-
-class SlidingWindowMLASpec(SlidingWindowSpec):
-    pass
-
-
-class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
-    indexer_cp_size = 1
-    sfa_dcp_replicated_indexer_size = 1
-
-
-class MambaSpec(SimpleNamespace):
-    pass
 
 
 def load_class(filename, name, methods, dependencies=None):
@@ -47,8 +37,15 @@ def load_class(filename, name, methods, dependencies=None):
         math=math,
         prod=math.prod,
         dataclass=dataclass,
-        is_circular_kv_cache_spec=lambda spec: False,
         cdiv=lambda a, b: -(-a // b),
+        CircularBufferManager=CircularBufferManager,
+        FullAttentionManager=FullAttentionManager,
+        MambaManager=MambaManager,
+        SlidingWindowManager=SlidingWindowManager,
+        AttentionSpec=AttentionSpec,
+        MambaSpec=MambaSpec,
+        MLAAttentionSpec=MLAAttentionSpec,
+        AscendSFAIndexerCacheSpec=AscendSFAIndexerCacheSpec,
     )
     scope.update(dependencies or {})
     module = ast.Module(
@@ -62,7 +59,7 @@ def load_helper(filename, name):
     path = SOURCE / filename
     tree = ast.parse(path.read_text())
     node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
-    scope = dict(globals(), is_circular_kv_cache_spec=lambda spec: False)
+    scope = dict(globals())
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     return scope[node.name]
 
@@ -146,16 +143,18 @@ def worker():
     worker.pcp_rank = 0
     worker.dcp_size = 2
     worker.dcp_rank = 0
+    worker.group_indices = [0]
+    worker.spec_index_to_group_index = {0: 0}
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     return worker
 
 
-@pytest.mark.parametrize("spec_type", [FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec, SlidingWindowMLASpec])
+@pytest.mark.parametrize("spec_type", [AttentionSpec, MLAAttentionSpec])
 @pytest.mark.parametrize("heads", [1, 4])
 @pytest.mark.parametrize("local_sharded", [False, True])
 @pytest.mark.parametrize("remote_sharded", [False, True])
 def test_layout_uses_independent_endpoint_flags(worker, spec_type, heads, local_sharded, remote_sharded):
-    spec = spec_type(dcp_sharded=local_sharded)
+    spec = spec_type(block_size=16, num_kv_heads=heads, head_size=4, dtype=torch.float16, dcp_sharded=local_sharded)
     worker.block_shapes = [[(heads, 16, 4)]]
     remote = SimpleNamespace(layer_dcp_sizes=[4 if remote_sharded else 1], block_shapes=[[(heads, 16, 4)]])
     assert worker._get_attention_dcp_sizes(spec, 0, remote) == (
@@ -176,7 +175,23 @@ def test_layout_uses_independent_endpoint_flags(worker, spec_type, heads, local_
 def test_routing_and_block_mapping_follow_layout(
     worker, local_sharded, remote_sharded, local_heads, remote_heads, expected
 ):
-    spec = FullAttentionSpec(dcp_sharded=local_sharded)
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=local_heads,
+        head_size=4,
+        dtype=torch.float16,
+        dcp_sharded=local_sharded,
+    )
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs={"layer": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=16,
+                dcp_sharded=local_sharded,
+            )
+        ]
+    )
     worker.block_shapes = [[(local_heads, 16, 4)]]
     remote = SimpleNamespace(layer_dcp_sizes=[2 if remote_sharded else 1], block_shapes=[[(remote_heads, 16, 4)]])
     groups = worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 4, 2)
@@ -215,8 +230,15 @@ def test_scheduler_prompt_blocks_follow_layout(sharded, expected):
     cls = load_class("base_scheduler.py", "MooncakeBaseConnectorScheduler", {"_get_transfer_block_ids"})
     scheduler = cls()
     scheduler.dcp_size = 2
-    scheduler.group_unique_specs = [[FullAttentionSpec(dcp_sharded=sharded)]]
-    scheduler.group_block_size = [16]
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float16, dcp_sharded=sharded)
+    scheduler.kv_cache_groups = [
+        KVCacheGroup(
+            kv_cache_specs={"layer": spec},
+            manager_config=FullAttentionManager.config(),
+            block_size=16,
+            dcp_sharded=sharded,
+        )
+    ]
     assert scheduler._get_transfer_block_ids(([0, 1, 2, 3, 4],), 64) == (expected,)
 
 
@@ -252,7 +274,14 @@ def test_handshake_rejects_missing_layer_flags():
 @pytest.mark.parametrize("remote_replicas", [1, 2])
 @pytest.mark.parametrize("remote_scale", [1, 4])
 def test_indexer_replication_uses_explicit_metadata(worker, local_replicas, remote_replicas, remote_scale):
-    spec = AscendSFAIndexerCacheSpec(dcp_sharded=True, sfa_dcp_replicated_indexer_size=local_replicas)
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.float16,
+        dcp_sharded=True,
+        sfa_dcp_replicated_indexer_size=local_replicas,
+    )
     remote = SimpleNamespace(
         dcp_sharded=[True],
         layer_dcp_sizes=[1 if remote_replicas > 1 else 4],

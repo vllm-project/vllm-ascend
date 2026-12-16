@@ -35,10 +35,13 @@ from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
 class NPUWorker310(NPUWorker):
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         layers = self.get_kv_cache_layer_configs()
-        layout_resolver = getattr(self.vllm_config.cache_config, "get_resolved_kv_cache_layout", None)
-        if isinstance(layers, dict) and callable(layout_resolver):
+        if isinstance(layers, dict):
             groups = get_kv_cache_groups(self.vllm_config, layers)
-            share_slots = get_310p_shared_cache_slots(groups, layout_resolver()) if groups else {}
+            share_slots = (
+                get_310p_shared_cache_slots(groups, self.vllm_config.cache_config.get_resolved_kv_cache_layout())
+                if groups
+                else {}
+            )
         else:
             share_slots = {}
         if share_slots:

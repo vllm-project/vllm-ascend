@@ -24,7 +24,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -113,8 +113,6 @@ def get_spec_dcp_size(spec: "KVCacheSpec", ordinary_dcp_size: int) -> int:
     Ordinary DCP and Indexer CP are mutually exclusive today; the latter's
     TP width applies only to the sharded Index K layers, not the connector.
     """
-    if is_circular_kv_cache_spec(spec):
-        return 1
     if isinstance(spec, AscendSFAIndexerCacheSpec):
         # Replicated indexer pages already contain all sequence pieces.
         if spec.sfa_dcp_replicated_indexer_size > 1:

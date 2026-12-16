@@ -7,12 +7,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2 import attn_utils
@@ -73,7 +73,9 @@ def test_v2_common_lengths_are_shared_by_groups(monkeypatch, for_capture, use_dc
     cache = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec([name], spec) for name in ("layer0", "layer1")],
+        kv_cache_groups=[
+            KVCacheGroup({name: spec}, FullAttentionManager.config(), spec.block_size) for name in ("layer0", "layer1")
+        ],
     )
     groups = [
         [

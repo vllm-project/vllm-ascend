@@ -883,17 +883,7 @@ def _engine_pool_shapes(runner: VllmRunner) -> tuple[int, int, list[int]]:
     scheduler = getattr(core, "scheduler", None)
     kv_cache_config = getattr(scheduler, "kv_cache_config", None)
     groups = getattr(kv_cache_config, "kv_cache_groups", None) if kv_cache_config is not None else None
-    group_sizes: list[int] = []
-    if groups:
-        for group in groups:
-            spec = getattr(group, "kv_cache_spec", None)
-            if spec is None:
-                continue
-            # UniformTypeKVCacheSpecs wraps several identical per-layer specs.
-            inner = getattr(spec, "kv_cache_specs", None)
-            if inner:
-                spec = next(iter(inner.values()))
-            group_sizes.append(int(getattr(spec, "block_size", block_size)))
+    group_sizes: list[int] = [int(group.block_size) for group in groups] if groups else []
     if not group_sizes:
         # Out-of-process EngineCore (mp backend) does not expose the scheduler,
         # so the group layout cannot be read in-process.  Fall back to the cache

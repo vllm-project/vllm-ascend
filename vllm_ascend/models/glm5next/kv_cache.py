@@ -6,13 +6,14 @@ import torch
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
 )
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
 
 def is_glm5_next_cache_spec(spec: KVCacheSpec) -> bool:
@@ -98,13 +99,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return FullAttentionManager.layer_config(spec)
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         del vllm_config
-        return AscendMLAAttentionSpec(
+        spec = AscendMLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
@@ -116,6 +113,7 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             indexes_kv_by_block_stride=True,
             tokens_per_state=self.compress_ratio,
         )
+        return FullAttentionManager.layer_config(spec)
 
     def get_attn_backend(self):
         from vllm_ascend.attention.indexer_kpool import (
@@ -160,21 +158,17 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return KpoolTailManager.layer_config(spec)
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         del vllm_config
-        return AscendIndexerKPoolTailSpec(
+        spec = AscendIndexerKPoolTailSpec(
             block_size=self.compress_ratio,
             ring_capacity=self.ring_capacity,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
-            sliding_window=self.compress_ratio,
             compress_ratio=self.compress_ratio,
         )
+        return AscendCircularBufferManager.layer_config(spec)
 
     def get_attn_backend(self):
         from vllm_ascend.attention.indexer_kpool import (
@@ -184,9 +178,3 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         return AscendIndexerKPoolTailBackend
 
     def forward(self): ...
-
-
-class KpoolTailManager(CircularBufferManager):
-    """Reserve one zeroed ring block per request."""
-
-    zeroes_new_blocks = True
