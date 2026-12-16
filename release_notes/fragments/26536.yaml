@@ -1,0 +1,7 @@
+pr: 26536
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect embedding and pooling outputs when running pooling models
+      with `--pipeline-parallel-size > 1` on requests that span multiple
+      chunked-prefill steps.
