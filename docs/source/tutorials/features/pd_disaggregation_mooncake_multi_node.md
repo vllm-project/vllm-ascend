@@ -1432,6 +1432,9 @@ Both proxies share the following backend options.
 
 For client authentication, set a non-empty `OPENAI_API_KEY` in the environment of
 `load_balance_proxy_server_example.py` and start it with `--require-api-key`.
+With this flag, the proxy trims surrounding whitespace before using the key
+for both clients and backends. The key must contain only visible ASCII
+characters without spaces so HTTPX can send it in a backend request header.
 Send `-H "Authorization: Bearer ${OPENAI_API_KEY}"` with curl. Missing or invalid
 credentials return HTTP 401 before the proxy contacts a backend. Health checks
 and management routes outside `/v1/` remain unauthenticated.

@@ -866,8 +866,12 @@ def parse_args() -> argparse.Namespace:
         help="Log level for the proxy server.",
     )
     args = parser.parse_args()
-    if args.require_api_key and not os.environ.get("OPENAI_API_KEY", "").strip():
-        parser.error("--require-api-key requires a non-empty OPENAI_API_KEY")
+    if args.require_api_key:
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not key or not key.isascii() or not key.isprintable() or " " in key:
+            parser.error("--require-api-key requires a non-empty OPENAI_API_KEY with visible ASCII characters only")
+        # Use the same normalized key for client checks and HTTPX backend headers in every worker.
+        os.environ["OPENAI_API_KEY"] = key
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
         raise ValueError("Number of prefiller hosts must match number of prefiller ports")
     if len(args.decoder_hosts) != len(args.decoder_ports):
@@ -949,9 +953,13 @@ async def verify_api_key(request: Request) -> None:
         return
 
     values = request.headers.getlist("authorization")
-    scheme, _, token = values[0].partition(" ") if len(values) == 1 else ("", "", "")
-    key = os.environ.get("OPENAI_API_KEY", "")
-    if not key or scheme.lower() != "bearer" or not secrets.compare_digest(token.encode(), key.encode()):
+    # Recover the original header bytes before splitting on ASCII whitespace.
+    parts = values[0].encode("latin-1").split() if len(values) == 1 else []
+    if (
+        len(parts) != 2
+        or parts[0].lower() != b"bearer"
+        or not secrets.compare_digest(parts[1], os.environ["OPENAI_API_KEY"].encode("ascii"))
+    ):
         raise HTTPException(status_code=401, detail="Invalid API key", headers={"WWW-Authenticate": "Bearer"})
 
 

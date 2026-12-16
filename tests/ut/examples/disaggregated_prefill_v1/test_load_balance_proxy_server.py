@@ -52,8 +52,8 @@ PROXY_PORT = _worker_port(19080)
 MODEL = "test-model"
 
 
-@pytest.mark.parametrize("key", [None, "", "   "])
-def test_require_api_key_rejects_missing_configuration(monkeypatch, key):
+@pytest.mark.parametrize("key", [None, "", "   ", "clé", "two words", "key\nvalue", "key\x7f"])
+def test_require_api_key_rejects_invalid_configuration(monkeypatch, key):
     from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
 
     monkeypatch.setattr(sys, "argv", [str(PROXY_SCRIPT), "--require-api-key"])
@@ -66,14 +66,16 @@ def test_require_api_key_rejects_missing_configuration(monkeypatch, key):
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("require_key", [False, True])
-def test_proxy_client_authentication(monkeypatch, require_key):
+@pytest.mark.parametrize("scheme", [None, "Bearer ", "bearer   ", "BEARER\t"])
+def test_proxy_client_authentication(monkeypatch, scheme):
     from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as proxy
 
     key = "test-proxy-key"
-    monkeypatch.setenv("OPENAI_API_KEY", key)
+    require_key = scheme is not None
+    monkeypatch.setenv("OPENAI_API_KEY", f"  {key}\n" if require_key else key)
     monkeypatch.setattr(sys, "argv", [str(PROXY_SCRIPT)] + (["--require-api-key"] if require_key else []))
     monkeypatch.setattr(proxy, "global_args", proxy.parse_args())
+    assert httpx.Headers(proxy.auth_headers("req"))["authorization"] == f"Bearer {key}"
     models = AsyncMock(return_value={"data": []})
     completions = AsyncMock(return_value={"choices": []})
     monkeypatch.setattr(proxy, "handle_models_impl", models)
@@ -86,7 +88,7 @@ def test_proxy_client_authentication(monkeypatch, require_key):
     client = TestClient(proxy.app)
     assert client.get("/healthcheck").status_code == 200
     if require_key:
-        for value in ("", "Bearer wrong", "Basic " + key, "Bearer "):
+        for value in ("", "Bearer wrong", "Basic " + key, "Bearer ", "Bearer", f"Bearer {key} extra"):
             headers = {"Authorization": value} if value else {}
             response = client.get("/v1/models", headers=headers)
             assert response.status_code == 401
@@ -98,7 +100,7 @@ def test_proxy_client_authentication(monkeypatch, require_key):
         models.assert_not_awaited()
         completions.assert_not_awaited()
 
-    headers = {"Authorization": f"Bearer {key}"} if require_key else {}
+    headers = {"Authorization": f"{scheme}{key}"} if require_key else {}
     assert client.get("/v1/models", headers=headers).json() == {"data": []}
     assert client.post("/v1/chat/completions", headers=headers, json={}).json() == {"choices": []}
     models.assert_awaited_once()
