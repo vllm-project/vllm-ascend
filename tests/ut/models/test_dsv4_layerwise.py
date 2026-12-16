@@ -313,14 +313,13 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
             kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
         plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
     else:
+        from vllm.v1.engine.core import plan_kv_cache
         from vllm.v1.kv_cache_layout import KVCacheLayout
-
-        from vllm_ascend.patch.platform.patch_engine_core import _plan_kv_cache
 
         runtime.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
         with pytest.raises(ValueError, match="KV cache"):
-            _plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
-        scheduler, plans = _plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
+            plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
+        scheduler, plans = plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
         assert scheduler.kv_cache_tensors == []
         assert scheduler.kv_transfer_config.is_kv_producer
         assert get_layerwise_reuse_backing_bytes(scheduler) == get_layerwise_reuse_backing_bytes(plans[0])

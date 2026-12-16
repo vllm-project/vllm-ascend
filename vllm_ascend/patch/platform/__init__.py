@@ -48,22 +48,24 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs` (v0.35.0)
-#   2. `vllm.v1.engine.core.plan_kv_cache` (main, via patch_engine_core)
+#   2. `vllm.v1.engine.core.plan_kv_cache` (main)
 #    Why:
 #       On v0.35.0 the scheduler keeps one worker's projected config and
 #       cannot tell which PP stage owns a group that is empty on that worker.
-#       This includes global-only layers such as PLE state and draft-only
-#       groups, not just one model.
+#       On main, vLLM #71176 creates a separate scheduler config without
+#       stage ownership or the worker builder's transfer and DSpark roles.
 #    How:
 #       After all worker configs are resolved, record the PP stages that have
 #       local layers for each projected group and attach the map to every
 #       config. Mooncake layerwise uses it for lookup and empty-group checks.
+#       On main, also propagate transfer and DSpark metadata unless QSA
+#       HiSparse is enabled.
 #    Related PR (if no, explain why):
 #       No upstream API currently exposes per-group PP ownership on the
 #       scheduler config.
 #    Future Plan:
-#       Remove this patch when upstream carries group ownership metadata on
-#       the scheduler KV cache config.
+#       Remove this patch when upstream exposes PP ownership and a hook
+#       for scheduler KV cache metadata.
 #
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

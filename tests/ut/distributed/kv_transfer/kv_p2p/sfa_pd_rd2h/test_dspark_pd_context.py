@@ -119,12 +119,12 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
 
         scheduler_config = generate_scheduler_kv_cache_config([physical])
     else:
-        from vllm_ascend.patch.platform.patch_engine_core import _plan_kv_cache
+        from vllm.v1.engine.core import plan_kv_cache
 
         # Core constructs a fresh scheduler config without worker-specific attributes.
         scheduler_plan = replace(physical, kv_cache_tensors=[])
         with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [physical])):
-            scheduler_config, _ = _plan_kv_cache(vllm_config, [{}], [0], scheduler_plan.kv_cache_groups)
+            scheduler_config, _ = plan_kv_cache(vllm_config, [{}], [0], scheduler_plan.kv_cache_groups)
     scheduler_group = scheduler_config.kv_cache_groups[0]
     assert scheduler_group.kv_cache_specs["target"].store_on_host is True
     assert scheduler_group.kv_cache_specs["draft"].store_on_host is False

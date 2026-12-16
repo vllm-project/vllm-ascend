@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from vllm.v1 import kv_cache_interface as kvi
+from vllm.v1.core import kv_cache_planning
+from vllm.v1.engine import core as engine_core
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
@@ -28,12 +30,13 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
             )
         )
         if vllm_version_is("0.35.0"):
+            self.assertIs(engine_core.get_kv_cache_configs, kv_cache_planning.get_kv_cache_configs)
             for spec_kwarg in ("kv_cache_specs", "layer_configs"):
                 with self.subTest(spec_kwarg=spec_kwarg):
                     with patch.object(
                         patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs
                     ) as original:
-                        result = patch_kv_cache_owner_map._get_kv_cache_configs(
+                        result = engine_core.get_kv_cache_configs(
                             vllm_config=vllm_config,
                             **{spec_kwarg: []},
                             available_memory=[],
@@ -45,14 +48,13 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
                     self.assertEqual(result[1].pp_group_owner_stages, {0: (1,)})
 
         else:
-            from vllm.v1.engine.core import plan_kv_cache
-
+            self.assertIsNot(engine_core.plan_kv_cache, kv_cache_planning.plan_kv_cache)
             scheduler = SimpleNamespace()
             vllm_config.attention_config = SimpleNamespace(hisparse_config=None)
             vllm_config.speculative_config = None
             configs[0].kv_transfer_config = object()
-            with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler, configs)) as original:
-                planned, workers = plan_kv_cache(vllm_config, [{}, {}], [0, 0], [])
+            with patch.object(kv_cache_planning, "plan_kv_cache", return_value=(scheduler, configs)) as original:
+                planned, workers = engine_core.plan_kv_cache(vllm_config, [{}, {}], [0, 0], [])
             original.assert_called_once_with(vllm_config, [{}, {}], [0, 0], [])
             self.assertIs(planned, scheduler)
             self.assertIs(workers, configs)

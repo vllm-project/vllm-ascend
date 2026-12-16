@@ -275,12 +275,12 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
 
         scheduler_config = generate_scheduler_kv_cache_config([result])
     else:
-        from vllm_ascend.patch.platform.patch_engine_core import _plan_kv_cache
+        from vllm.v1.engine.core import plan_kv_cache
 
         # Core constructs a fresh scheduler config without worker-specific attributes.
         scheduler_plan = replace(result, kv_cache_tensors=[])
         with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [result])):
-            scheduler_config, _ = _plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
+            scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
     assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
