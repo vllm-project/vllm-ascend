@@ -353,11 +353,18 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
             layer._mxfp8_scale_buf = target_scale.contiguous()
         else:
-            # Subsequent calls (RL reload path): copy in place to keep data_ptr stable.
-            if layer._mxfp8_gmm_nz_layout:
-                # A5 only supports NZ-to-NZ copies into an internal-format buffer.
-                transposed_weight = maybe_trans_nz(transposed_weight, customize_dtype=torch.float8_e4m3fn)
-            layer._mxfp8_weight_buf.copy_(transposed_weight)
+            # Ordinary Linear can also own an NZ buffer. Match its physical format
+            # before copying in place to preserve the address captured by ACL graphs.
+            weight_buffer = layer._mxfp8_weight_buf
+            if weight_buffer.device.type == "npu":
+                destination_format = torch_npu.get_npu_format(weight_buffer)
+                if torch_npu.get_npu_format(transposed_weight) != destination_format:
+                    transposed_weight = torch_npu.npu_format_cast(
+                        transposed_weight, destination_format, **mxfp8_nz().cast_kwargs()
+                    )
+            elif layer._mxfp8_gmm_nz_layout:
+                transposed_weight = maybe_trans_nz(transposed_weight, **mxfp8_nz().cast_kwargs())
+            weight_buffer.copy_(transposed_weight)
             layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
 
         # V3 keeps views of the original ND storage. Ordinary QMM still uses NZ.
