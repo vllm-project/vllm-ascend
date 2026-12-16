@@ -53,6 +53,7 @@ class NodeInfo:
     tp_size: int
     dp_address: str
     cp_size: int = 1
+    pcp_size: int = 1
     sp_size: int = 1
     pp_size: int = 1
     pp_layer_partition: str = ""
@@ -65,7 +66,7 @@ class NodeInfo:
 
     @property
     def devices_per_rank(self) -> int:
-        base = self.tp_size * self.cp_size * self.sp_size
+        base = self.tp_size * self.cp_size * self.sp_size * self.pcp_size
         if self.nnodes > 1:
             return base
         return base * self.pp_size
@@ -98,6 +99,7 @@ class RankInfo:
     dp_size_local: int
     tp_size: int
     cp_size: int
+    pcp_size: int
     sp_size: int
     pp_size: int
     dp_address: str
@@ -340,6 +342,7 @@ class ExternalDPConfigLoader:
                     dp_rank_start=int(node.get("dp_rank_start", 0)),
                     tp_size=int(node.get("tp_size", 1)),
                     cp_size=int(node.get("cp_size", 1)),
+                    pcp_size=int(node.get("pcp_size", 1)),
                     sp_size=int(node.get("sp_size", 1)),
                     dp_address=str(node["dp_address"]),
                     pp_size=int(node.get("pp_size", 1)),
@@ -433,6 +436,7 @@ class ExternalDPConfigLoader:
                 "dp_size_local": node.dp_size_local,
                 "tp_size": node.tp_size,
                 "cp_size": node.cp_size,
+                "pcp_size": node.pcp_size,
                 "sp_size": node.sp_size,
                 "pp_size": node.pp_size,
             }
@@ -509,6 +513,7 @@ class RankResolver:
                     dp_size_local=node_info.dp_size_local,
                     tp_size=node_info.tp_size,
                     cp_size=node_info.cp_size,
+                    pcp_size=node_info.pcp_size,
                     sp_size=node_info.sp_size,
                     pp_size=node_info.pp_size,
                     dp_address=node_info.dp_address,

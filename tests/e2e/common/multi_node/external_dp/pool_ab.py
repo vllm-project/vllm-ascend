@@ -34,8 +34,10 @@ from tests.e2e.common.multi_node.external_dp.external_dp_config import (
 from tests.e2e.common.multi_node.external_dp.runtime import (
     ExternalDPProxyLauncher,
     ExternalDPServerManager,
+    RankProcess,
     build_proxy_server_cmd,
     create_kv_pool_manager,
+    rank_label,
     wait_ranks_ready,
 )
 from tests.e2e.common.multi_node.external_dp.utils import read_log_tail, start_logged_process
@@ -74,6 +76,37 @@ POOL_METRICS = (
 
 
 LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_LOG_ERROR_TAIL_LINES", "200"))
+# Mooncake logs this per rank once its pool segment is mounted.
+POOL_MOUNT_MARKER = b"Mounting segment"
+POOL_MOUNT_POLL_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_POLL_S", "5"))
+POOL_MOUNT_TIMEOUT_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_TIMEOUT_S", "300"))
+
+
+def _pool_logs_mount_marker(config: ExternalDPConfig) -> bool:
+    """Only the Mooncake store logs the mount marker."""
+    return config.kv_pool is not None and config.kv_pool.type == "mooncake"
+
+
+def _wait_pool_mounts(case_name: str, rank_processes: list[RankProcess], *, timeout: float) -> None:
+    """Block until every local rank has mounted its pool segment."""
+    if not rank_processes:
+        return
+    pending = {log_file: rank_label(rank) for _process, rank, log_file in rank_processes}
+    started = time.monotonic()
+    while pending:
+        for log_file in list(pending):
+            with contextlib.suppress(OSError):
+                if POOL_MOUNT_MARKER in log_file.read_bytes():
+                    pending.pop(log_file)
+        if not pending:
+            break
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            labels = ", ".join(sorted(pending.values()))
+            print(f"[kv_pool_pd] leg={case_name} pool segments not mounted after {int(elapsed)}s: {labels}", flush=True)
+            return
+        time.sleep(POOL_MOUNT_POLL_SECONDS)
+    print(f"[kv_pool_pd] leg={case_name} pool segments mounted on all {len(rank_processes)} local rank(s)", flush=True)
 
 
 def _dump_leg_logs(case_name: str, node_index: int) -> None:
@@ -153,6 +186,14 @@ def _http_prefill_ranks(ranks: list[RankInfo]) -> list[RankInfo]:
     if not selected:
         raise RuntimeError("no HTTP prefiller ranks were resolved")
     return selected
+
+
+def _prefix_caching_on(config: ExternalDPConfig, role: str) -> bool:
+    """Whether every node of ``role`` launches with prefix caching enabled."""
+    commands = [config.launch_templates[node].server_cmd_template for node in config.routing.groups.get(role, [])]
+    return bool(commands) and all(
+        "--enable-prefix-caching" in command and "--no-enable-prefix-caching" not in command for command in commands
+    )
 
 
 def _template_value(arguments: list[str], flag: str) -> str:
@@ -547,8 +588,13 @@ def _driver_leg(
                     kill_process_group=True,
                 ) as proxy:
                     proxy.wait_ready(timeout=PROXY_READY_TIMEOUT_SECONDS)
-                    # Ranks turn healthy before the KV transfer backend finishes
-                    # mounting, so let it settle before the first request.
+                    # Let the pool backend finish mounting before the first request.
+                    if use_pool and _pool_logs_mount_marker(config):
+                        _wait_pool_mounts(
+                            case_name,
+                            manager.rank_processes,
+                            timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                        )
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
                         time.sleep(settle_seconds)
@@ -562,9 +608,15 @@ def _driver_leg(
                         proxy_port=config.routing.proxy_port,
                         served_model_name=_served_model_name(config),
                         metrics_prefill=_http_prefill_ranks(ranks),
-                        # Reset decode on both legs, preserving B's local prefill hits.
+                        # Pool leg: drop prefill and decode local blocks so a hit
+                        # can only come from the pool. Control leg keeps the
+                        # prefill cache and resets only the decode side.
                         reset_ranks=[
-                            rank for rank in ranks if not rank.is_headless and (use_pool or rank.role == "decoder")
+                            rank
+                            for rank in ranks
+                            if not rank.is_headless
+                            and _prefix_caching_on(config, rank.role)
+                            and (use_pool or rank.role == "decoder")
                         ],
                     )
     finally:
@@ -626,6 +678,13 @@ def _run_follower_legs(
                             rank_processes=manager.rank_processes,
                             startup_diagnostics=True,
                         )
+                        # Report ready only after this node's pool segments are mounted.
+                        if use_pool and _pool_logs_mount_marker(config):
+                            _wait_pool_mounts(
+                                leg,
+                                manager.rank_processes,
+                                timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                            )
                         channel.send({"event": "ready"})
                         stop = channel.recv()
                         if stop.get("cmd") != "stop":
@@ -700,6 +759,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             answer_secret=case.secret,
             # DSpark cold/hit generation is not bit-identical; skip H3 for it.
             check_output=case.check_output,
+            max_tokens=case.accuracy_max_tokens,
             tag=case.case_name,
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]
