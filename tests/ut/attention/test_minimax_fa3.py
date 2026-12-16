@@ -781,6 +781,50 @@ def test_scheduler_warmup_precedes_metadata_builder(
         assert not builder.scheduler_buffers
 
 
+@pytest.mark.parametrize("query_len,num_reqs", [(3, 1), (3, 2), (3, 8), (4, 2)])
+def test_fa3_draft_graph_uses_its_own_query_width_and_tiling(fa3, query_len, num_reqs):
+    # With three speculative tokens DSpark queries three positions when
+    # sampling from the anchor and four otherwise. The target verifies four.
+    impl = fa3.AscendFlashAttentionImpl(6, 64, 0.125, num_kv_heads=1)
+    config = NS(
+        scheduler_config=NS(max_num_seqs=8),
+        compilation_config=NS(
+            cudagraph_mode=fa3.CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[4, 8, 16, 24, 32],
+            static_forward_context={"draft": NS(impl=impl)},
+        ),
+        speculative_config=NS(num_speculative_tokens=3),
+    )
+    builder = fa3.AscendFlashAttentionMetadataBuilder(
+        NS(block_size=128, dtype=torch.bfloat16), ["draft"], config, torch.device("cpu")
+    )
+    builder.configure_draft_graph([n * query_len for n in (1, 2, 4, 8)], query_len)
+    tokens = num_reqs * query_len
+    offsets = torch.arange(num_reqs + 1, dtype=torch.int32) * query_len
+    common = NS(
+        num_reqs=num_reqs,
+        num_actual_tokens=tokens,
+        num_input_tokens=tokens,
+        max_query_len=query_len,
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.full((num_reqs,), 64, dtype=torch.int32),
+        block_table_tensor=torch.zeros((num_reqs, 1), dtype=torch.int32),
+        slot_mapping=torch.arange(tokens),
+        causal=False,
+    )
+    fa3.get_scheduler_metadata.side_effect = lambda **kw: kw["cache_seqlens"].clone()
+    captured = builder.build(0, common)
+    tiling = next(iter(captured.scheduler_metadata.values()))
+    common.seq_lens.add_(1)
+    replay = builder.build(0, common)
+
+    assert captured.max_query_len == replay.max_query_len == query_len
+    assert [call.kwargs["max_seqlen_q"] for call in fa3.get_scheduler_metadata.call_args_list] == [query_len] * 2
+    assert next(iter(replay.scheduler_metadata.values())).data_ptr() == tiling.data_ptr()
+    torch.testing.assert_close(tiling, common.seq_lens)
+
+
 def test_glm_dflash_missing_loader_tag_falls_back(selection):
     from vllm.compilation import backends
 

@@ -202,6 +202,12 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
         return AttentionCGSupport.ALWAYS
 
+    def configure_draft_graph(self, token_sizes: list[int], query_len: int) -> None:
+        # DSpark can sample from the anchor. Its graph then uses K queries
+        # per request even though the target verifies K + 1.
+        self.capture_sizes = set(token_sizes)
+        self.capture_query_len = query_len
+
     def build(
         self,
         common_prefix_len: int,
