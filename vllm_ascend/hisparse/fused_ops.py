@@ -140,6 +140,11 @@ def _missing_native_ops(namespace: Any) -> list[str]:
     return [name for name in required if not hasattr(namespace, name)]
 
 
+def _stream_capturing() -> bool:
+    """Whether the current stream is recording a graph (patchable in tests)."""
+    return torch.npu.is_current_stream_capturing()
+
+
 def _native_namespace() -> Any:
     """The kernels' torch namespace, importing their package once to register it."""
     namespace = getattr(torch.ops, _NATIVE_NAMESPACE)
@@ -248,10 +253,13 @@ class AscendHiSparseFusedOps:
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
         self._request_rows = torch.arange(reqs, dtype=torch.int32, device=device)
-        # The host mapping Copy-SFA last read, and whether this process has
-        # opened one yet (see _host_view).
+        # The host mapping Copy-SFA last read, whether this process has opened
+        # one yet, and the opened view tensor (see _host_view): the kernels
+        # bind the cached tensor, so its address must be stable across graph
+        # capture and replay.
         self._host_view_key: tuple[Any, int] | None = None
         self._host_view_opened = False
+        self._host_view_tensor: torch.Tensor | None = None
         # The plan of the forward in progress: built by the group leader,
         # reused by its followers (see plan_for_forward).
         self._plan_context: Any = None
@@ -472,6 +480,13 @@ class AscendHiSparseFusedOps:
         # resident pages nor a hot budget for them, and send their pool entries
         # to the scratch row instead of state row 0.
         active_valid = raw_state_rows >= 0
+        if getattr(attn_metadata, "hisparse_for_capture", False):
+            # A capture forward only records kernel bindings: mask every row
+            # to the unbound path so the history scatters land on the scratch
+            # slot, the tables null out and num_valid_rows is zero. The
+            # recorded kernels do no work, and every replay re-derives the
+            # real rows from the live input buffers this chain reads.
+            active_valid = torch.zeros_like(active_valid)
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
         tables = self._block_table_buffer(
@@ -582,17 +597,20 @@ class AscendHiSparseFusedOps:
         run: layers of one forward share it and each run gets a new one. A
         forward without its leader therefore finds no plan and falls back
         instead of reusing the previous forward's.
+
+        Warmup and draft forwards fall back; capture forwards do not. The
+        whole plan chain is device ops over persistent buffers that read the
+        runner-owned live inputs (request ids, query boundaries, block
+        tables), so a captured graph replays it against each step's real
+        inputs: only buffer bindings freeze, never plan contents. The two
+        addresses that do freeze are made safe up front -- every buffer is
+        bound before capture (bind_block_tables / prepare_host_view), and
+        plan_for_batch masks a capture batch to the unbound path so the
+        recorded kernels do no work and no history state moves.
         """
-        if (
-            attn_metadata is None
-            or cache.dummy_batch
-            or cache.draft_layer
-            or leader.draft_layer
-            or getattr(attn_metadata, "hisparse_for_capture", False)
-        ):
-            # Warmup/capture forwards must fall back to the resolver: a plan
-            # built from their dummy rows would freeze host-computed plan
-            # state (source rows, first-fill flags) inside the captured graph.
+        if attn_metadata is None or cache.dummy_batch or cache.draft_layer or leader.draft_layer:
+            # Warmup runs before the tables are bound; draft layers must not
+            # advance LIM history (see plan_for_batch).
             return None
         context = get_forward_context()
         if context is not self._plan_context:
@@ -774,42 +792,65 @@ class AscendHiSparseFusedOps:
         return self.topk_src[rows]
 
     # -------------------------------------------------------------- Copy-SFA
-    def _host_view(
-        self,
-        cache: HiSparseCacheHandle,
-        native: Any,
-        dram: torch.Tensor,
-        device: torch.device,
-    ) -> torch.Tensor:
+    def prepare_host_view(self, cache: HiSparseCacheHandle) -> None:
+        """Open the host pool view before graph capture.
+
+        The IPC open is where the ranks of one instance race and a retry with
+        backoff cannot run inside a capture, so the cache-binding path calls
+        this once the tables are bound; from then on ``_host_view`` serves the
+        cached tensor and re-opens solely on an eager forward whose mapping
+        address changed.
+        """
+        if self._host_view_tensor is None:
+            self._host_view(cache)
+
+    def _host_view(self, cache: HiSparseCacheHandle) -> torch.Tensor:
         """The host pool as the kernel's device-address view.
 
-        Opening the mapping is where the ranks of one instance race: they all
-        reach their first Copy-SFA together and touch the same named IPC
-        object. Stagger this process's first open behind its rank and retry an
-        open that raises. A failure the driver only reports in its own log is
-        not visible from here.
+        The view is opened once (``prepare_host_view``, before graph capture)
+        and then served from the cache: the kernels must bind a stable tensor
+        across capture and replay. Opening the mapping is where the ranks of
+        one instance race -- they all reach their first open together and
+        touch the same named IPC object -- so this process's first open is
+        staggered behind its rank and an open that raises is retried with
+        backoff. A failure the driver only reports in its own log is not
+        visible from here. An eager forward whose mapping address moved
+        re-opens the view; a captured forward raises instead, because the
+        graph already holds the previous device address and replaying it
+        against a stale mapping would read freed memory.
         """
+        host = cache.runtime.host_cache
+        dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
         mapping = cache.runtime.cache_ops.host_mapping
         address = mapping.address_of(dram)
-        if (mapping, address) != self._host_view_key:
-            self._host_view_key = (mapping, address)
-            if not self._host_view_opened:
-                self._host_view_opened = True
-                time.sleep(_HOST_VIEW_STAGGER_SECONDS * _stagger_step())
-            for attempt in range(_HOST_VIEW_RETRIES + 1):
-                try:
-                    return native.hisparse_c8_host_view(dram, address, device)
-                except (RuntimeError, ImportError) as error:
-                    if attempt == _HOST_VIEW_RETRIES:
-                        raise
-                    logger.warning(
-                        "[hisparse] opening the host pool for Copy-SFA failed (%s); retry %d of %d",
-                        error,
-                        attempt + 1,
-                        _HOST_VIEW_RETRIES,
-                    )
-                    time.sleep(_HOST_VIEW_BACKOFF_SECONDS)
-        return native.hisparse_c8_host_view(dram, address, device)
+        if self._host_view_tensor is not None:
+            if (mapping, address) == self._host_view_key:
+                return self._host_view_tensor
+            if _stream_capturing():
+                raise RuntimeError(
+                    "HiSparse Copy-SFA host pool address changed under graph capture; "
+                    "the captured graph holds the previous device address"
+                )
+        self._host_view_key = (mapping, address)
+        if not self._host_view_opened:
+            self._host_view_opened = True
+            time.sleep(_HOST_VIEW_STAGGER_SECONDS * _stagger_step())
+        native = self._load_native()
+        for attempt in range(_HOST_VIEW_RETRIES + 1):
+            try:
+                self._host_view_tensor = native.hisparse_c8_host_view(dram, address, self.device)
+                return self._host_view_tensor
+            except (RuntimeError, ImportError) as error:
+                if attempt == _HOST_VIEW_RETRIES:
+                    raise
+                logger.warning(
+                    "[hisparse] opening the host pool for Copy-SFA failed (%s); retry %d of %d",
+                    error,
+                    attempt + 1,
+                    _HOST_VIEW_RETRIES,
+                )
+                time.sleep(_HOST_VIEW_BACKOFF_SECONDS)
+        raise AssertionError("unreachable")
 
     def copy_sfa(
         self,
@@ -840,13 +881,13 @@ class AscendHiSparseFusedOps:
         ):
             raise ValueError("HiSparse Copy-SFA requires packed 656-byte C8 rows in the hot and host caches")
         # The host cache is pinned and registered: the kernel reads it through
-        # its device address and writes the misses into the hot slots.
-        dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
+        # its device address (the cached view, see _host_view) and writes the
+        # misses into the hot slots.
         out = payload[rows][:tokens]
         copy_sfa_args = dict(
             query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
             hbm_kv_bytes=hbm_bytes,
-            dram_kv_bytes=self._host_view(cache, native, dram, query.device),
+            dram_kv_bytes=self._host_view(cache),
             source_block_table=plan.source_table,
             resident_block_table=plan.resident_table,
             hot_block_table=plan.hot_table,
