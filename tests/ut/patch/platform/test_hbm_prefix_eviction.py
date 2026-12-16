@@ -155,7 +155,7 @@ def test_cancelled_batch_blocks_released_only_before_hbm_reset(mode):
     from vllm.v1.core.sched.scheduler import Scheduler
 
     events = []
-    freed = []
+    freed: list[object] = []
     blocks = [object(), object()]
     scheduler = NS(
         defer_block_free=True,
@@ -286,7 +286,7 @@ def test_abort_recovery_releases_pd_requests_before_prefix_reset(hbm):
     for req in requests.values():
         req.is_finished = lambda req=req: RequestStatus.is_finished(req.status)
     owned = {key: [object()] for key in requests}
-    freed = []
+    freed: list[object] = []
     scheduler = NS(
         requests=requests,
         connector=NS(connector_scheduler=NS(_reqs_in_batch=set(), _reqs_need_recv={}, _reqs_need_send={})),
