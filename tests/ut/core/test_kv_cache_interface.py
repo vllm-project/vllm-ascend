@@ -451,7 +451,7 @@ def test_packed_fp4_row_requires_a_whole_number_of_groups(latent):
         get_sfa_fp4_packed_head_dim(latent)
 
 
-def test_fp4_spec_from_this_backend_keeps_its_packed_geometry():
+def test_packed_fp4_spec_keeps_its_row_geometry():
     spec = make_packed_fp4_spec(block_size=128)
     assert spec.page_size_bytes == 128 * 320
     assert spec.uses_packed_sfa_main_cache

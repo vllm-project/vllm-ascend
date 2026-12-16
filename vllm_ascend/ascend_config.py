@@ -1442,6 +1442,8 @@ class AscendConfig:
         rope_head_dim = getattr(hf_text_config, "qk_rope_head_dim", None)
         if rope_head_dim != 0:
             raise ValueError(f"--kv-cache-dtype fp4 requires NoPE (qk_rope_head_dim=0), but got {rope_head_dim}")
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            raise ValueError("--kv-cache-dtype fp4 does not support decode context parallelism (DCP).")
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:

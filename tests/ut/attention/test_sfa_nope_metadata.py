@@ -12,6 +12,7 @@ from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
 import vllm_ascend.attention.sfa_v1 as sfa
 import vllm_ascend.attention.sfa_v1 as sparse_mla
+from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 
 
@@ -761,12 +762,8 @@ def test_nope_c8_output_returns_kernel_buffer_without_python_mask(monkeypatch):
 
 
 def _fp4_plan_metadata(query_num_tokens=2, capacity=4):
-    """Metadata for one FP4 request.
-
-    ``capacity`` is the persistent buffer length the builder captured while
-    ``query_num_tokens`` is how many rows actually reach the kernel, so
-    ``capacity > query_num_tokens`` reproduces eager graph-padding trimming.
-    """
+    """Metadata for one FP4 request: ``capacity`` sizes the persistent buffers,
+    ``query_num_tokens`` the rows that reach the kernel."""
     return SimpleNamespace(
         block_size=128,
         seq_lens=torch.tensor([4], dtype=torch.int32),
@@ -784,6 +781,53 @@ def _fp4_plan_metadata(query_num_tokens=2, capacity=4):
 def _fp4_plan_namespace(plan=None):
     """Stand-in for the cann_ops_transformer namespace holding the FP4 ops."""
     return SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
+
+
+def test_sparse_mla_fp4_dispatches_quant_mode_4(monkeypatch):
+    # The compute op runs mode 4, while the metadata plan uses mode 1.
+    seen = {}
+
+    def op(query, quant_mode, **kwargs):
+        seen["query"], seen["quant_mode"], seen["kwargs"] = query, quant_mode, kwargs
+        return (torch.zeros(query.shape[0], query.shape[1], 512, dtype=query.dtype),)
+
+    monkeypatch.setattr(sparse_mla, "build_smla_metadata", lambda *args, **kwargs: args[1])
+    monkeypatch.setattr(
+        sparse_mla,
+        "_cann_ops_transformer",
+        lambda: SimpleNamespace(mixed_quant_sparse_flash_mla=op),
+    )
+    cache = torch.zeros(2, 128, 1, get_sfa_fp4_packed_head_dim(512), dtype=torch.uint8)
+    indices = torch.tensor([[[7, 6, -1]], [[2, -1, -1]]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        block_size=128,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        smla_sinks=torch.zeros(2, dtype=torch.float32),
+        smla_metadata=torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32),
+        smla_topk_length=torch.zeros(2, 1, dtype=torch.int32),
+        smla_valid_mask=torch.ones(2, 1, dtype=torch.bool),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        max_query_len=1,
+        max_seq_len=4,
+        num_actual_tokens=2,
+    )
+
+    out = sparse_mla.sparse_mla(torch.ones(2, 2, 512), cache, indices, metadata, 0.5, fp4=True)
+
+    assert seen["quant_mode"] == sparse_mla.FP4_MQSMLA_QUANT_MODE == 4
+    assert out.shape == (2, 2, 512)
+    kwargs = seen["kwargs"]
+    assert kwargs["cmp_kv"] is cache
+    # The slice shares the builder-owned storage, so graph replay sees the same buffer.
+    assert kwargs["cmp_topk_length"].data_ptr() == metadata.smla_topk_length.data_ptr()
+    assert kwargs["cmp_sparse_indices"].dtype is torch.int32
+    assert kwargs["rope_head_dim"] == sparse_mla.FP4_MQSMLA_ROPE_HEAD_DIM
+    assert kwargs["cmp_ratio"] == 1
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert kwargs["topk_value_mode"] == 1
+    # CMP-only: the original-KV branch is never populated.
+    assert "ori_kv" not in kwargs and "ori_sparse_indices" not in kwargs
 
 
 def test_fp4_plan_pins_the_cmp_only_operator_arguments(monkeypatch):

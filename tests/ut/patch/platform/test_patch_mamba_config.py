@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,6 +26,7 @@ from vllm.model_executor.models.config import (
     MambaModelConfig,
 )
 from vllm.platforms.interface import Platform
+from vllm.utils.torch_utils import get_dtype_size
 
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim, get_sfa_qsfa_packed_head_dim
@@ -246,14 +248,14 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
         get_num_kv_heads=lambda _parallel_config: 1,
         get_head_size=lambda: 512,
     )
-    # GLM-5.3-Flash's convolution and recurrent-state pages occupy 4,587,520
-    # bytes; one packed FP4 row is 256 payload bytes plus 32 bf16 group scales.
+    # One packed FP4 row is 256 payload bytes plus 32 bf16 group scales.
     fp4_row_bytes = get_sfa_fp4_packed_head_dim(512)
     assert fp4_row_bytes == 320
-    mamba_raw_page_size = 4587520
+    mamba_shapes = ((8, 24576), (64, 128, 128))
+    mamba_dtypes = (torch.bfloat16, torch.float32)
     model_cls = SimpleNamespace(
-        get_mamba_state_shape_from_config=lambda _config: ((8, 24576), (64, 128, 128)),
-        get_mamba_state_dtype_from_config=lambda _config: (torch.bfloat16, torch.float32),
+        get_mamba_state_shape_from_config=lambda _config: mamba_shapes,
+        get_mamba_state_dtype_from_config=lambda _config: mamba_dtypes,
     )
     backend = SimpleNamespace(
         get_preferred_block_size=lambda _default: 128,
@@ -272,13 +274,18 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
         assert config.cache_config.block_size == 128
         assert config.cache_config.mamba_page_size_padded is None
 
-        # The packed row covers the mamba page exactly: 14336 * 320 == 4587520.
+        # Derive the page from the model's declared shapes, not a literal.
+        mamba_raw_page_size = sum(
+            math.prod(shape) * get_dtype_size(dtype)
+            for shape, dtype in zip(mamba_shapes, mamba_dtypes, strict=True)
+        )
         runner_block_size = 14336
         for _ in range(2):
             config.cache_config.block_size = backend.get_preferred_block_size(128)
             NPUPlatform._align_hybrid_block_size(config, backend)
             assert config.cache_config.block_size == runner_block_size
-            assert runner_block_size * fp4_row_bytes == mamba_raw_page_size
+            # Read it back from the config so this holds whatever alignment picks.
+            assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
             assert config.cache_config.mamba_page_size_padded is None
             assert config.cache_config.block_size // 4 % 16 == 0
             expected_mamba_block_size = runner_block_size if prefix_caching else config.model_config.max_model_len

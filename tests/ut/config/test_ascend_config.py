@@ -2075,24 +2075,40 @@ class TestSparseSfaFp4HardwareValidation(TestBase):
         )
 
     @staticmethod
-    def _vllm_config(kv_lora_rank=512, qk_rope_head_dim=0):
+    def _vllm_config(kv_lora_rank=512, qk_rope_head_dim=0, dcp=1):
         hf_text_config = SimpleNamespace(kv_lora_rank=kv_lora_rank, qk_rope_head_dim=qk_rope_head_dim)
-        return SimpleNamespace(model_config=SimpleNamespace(hf_text_config=hf_text_config))
+        return SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=hf_text_config),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        )
 
     def test_disabled_accepts_any_hardware(self):
-        # A3 has no packed FP4 operator, but the check must stay inert.
+        # A3 has no packed FP4 operator, but the check must stay inert, and a
+        # layout that the mode would reject must not be reported either.
         with patch(
             "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A3),
         ):
             self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config())
+        self._config(False)._validate_sparse_sfa_fp4_cache(self._vllm_config(576, 64, dcp=2))
 
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
     def test_a5_accepts_packed_fp4(self, _mock_profile):
+        # A 512-wide NoPE latent is the only layout the packed row can describe.
         self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config())
+
+        for kwargs, err in (
+            ({"kv_lora_rank": 576}, r"requires kv_lora_rank=512, but got 576"),
+            ({"kv_lora_rank": None}, r"requires kv_lora_rank=512, but got None"),
+            ({"qk_rope_head_dim": 64}, r"requires NoPE \(qk_rope_head_dim=0\), but got 64"),
+            ({"qk_rope_head_dim": None}, r"requires NoPE \(qk_rope_head_dim=0\), but got None"),
+            ({"dcp": 2}, "does not support decode context parallelism"),
+        ):
+            with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, err):
+                self._config(True)._validate_sparse_sfa_fp4_cache(self._vllm_config(**kwargs))
 
     def test_non_a5_hardware_rejects_packed_fp4(self):
         for device in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType._310P):
