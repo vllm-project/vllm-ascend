@@ -11,6 +11,7 @@ from vllm.distributed.eplb.policy import DefaultEplbPolicy
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import (
     AscendEPLBController,
     is_eplb_load_collection_phase_matched,
@@ -106,7 +107,12 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
                 controller.state = state
                 controller.set_batch_phase(batch_has_prefill=batch_has_prefill)
 
-                controller.prepare_forward(object(), 7)
+                if vllm_version_is("0.35.0"):
+                    controller.prepare_forward(object(), 7)
+                    state.set_step_kind.assert_not_called()
+                else:
+                    controller.prepare_forward(object(), 7, None, batch_has_prefill)
+                    state.set_step_kind.assert_called_once_with(batch_has_prefill)
 
                 state.prepare_forward.assert_not_called()
                 state._should_record_current_step.assert_called_once_with(log_stats=False)
