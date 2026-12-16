@@ -98,6 +98,10 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
                   fh.write(f"{key}={value}\n")
 
+          def format_alert(level: str, title: str, detail: str) -> str:
+              quoted = "\n".join(f"> {line}" if line else ">" for line in detail.splitlines())
+              return f"---\n> [!{level}]\n> **🤖 vLLM Ascend Bot** · {title}\n{quoted}"
+
           def append_comment(text: str) -> None:
               path = f"repos/{repo}/issues/comments/{comment_id}"
               existing = gh("GET", path) or {}
@@ -105,8 +109,9 @@ jobs:
               updated = f"{current}\n\n{text}" if current else text
               gh("PATCH", path, {"body": updated})
 
-          def reject(reason: str) -> None:
-              append_comment(f"[Bot]: `{cmd_name}` failed: {reason}")
+          def reject(reason: str, level: str = "CAUTION") -> None:
+              title = f"`{cmd_name}` blocked" if level == "WARNING" else f"`{cmd_name}` failed"
+              append_comment(format_alert(level, title, reason))
               try:
                   gh("POST", f"repos/{repo}/issues/comments/{comment_id}/reactions", {"content": "confused"})
               except urllib.error.URLError:
@@ -135,7 +140,10 @@ jobs:
               reject(f"base branch `{base_ref}` is not supported for image builds (expected `main` or `releases/*`).")
           labels = {lbl.get("name", "") for lbl in pr.get("labels", [])}
           if "image-build" not in labels:
-              reject(f"`{cmd_name}` requires the `image-build` label on this PR. Ask a maintainer to add it first, then re-comment.")
+              reject(
+                  f"`{cmd_name}` requires the `image-build` label on this PR. Ask a maintainer to add it first, then re-comment.",
+                  level="WARNING",
+              )
 
           # 3. Parse optional target filter (all | a2 | a3 | 310p | a5)
           valid_targets = ("a2", "a3", "310p", "a5")
@@ -190,9 +198,12 @@ jobs:
               },
           )
           append_comment(
-              f"[Bot]: `{cmd_name}` accepted for commit `{pr_sha}` "
-              f"(targets: `{', '.join(selected)}`). "
-              f"See [workflow run]({run_url}) for details."
+              format_alert(
+                  "NOTE",
+                  f"`{cmd_name}` accepted",
+                  f"- **Commit**: `{pr_sha[:7]}` · **Targets**: `{', '.join(selected)}`\n"
+                  f"- **Progress**: [View workflow run]({run_url})",
+              )
           )
           try:
               gh("POST", f"repos/{repo}/issues/comments/{comment_id}/reactions", {"content": "rocket"})

@@ -192,6 +192,7 @@ def test_handle_event_enforces_label_prerequisites(
         assert len(patches) == 1
         updated = patches[0][2]["body"]
         assert updated.startswith(body)
+        assert "> [!WARNING]" in updated
         assert "requires" in updated
 
 
@@ -216,8 +217,8 @@ def test_handle_event_rejects_wrong_issue_type() -> None:
     assert not any(c[1].endswith("/dispatches") for c in calls)
     comments = [c[2]["body"] for c in calls if c[0] == "PATCH" and "/issues/comments/" in c[1]]
     assert len(comments) == 2
-    assert "only be used on pull requests" in comments[0]
-    assert "only be used on issues" in comments[1]
+    assert "> [!CAUTION]" in comments[0] and "only be used on pull requests" in comments[0]
+    assert "> [!CAUTION]" in comments[1] and "only be used on issues" in comments[1]
 
 
 def test_handle_event_ignores_bot_comments() -> None:
@@ -250,4 +251,7 @@ def test_handle_event_posts_deprecation_notice_for_legacy_alias() -> None:
     assert len(dispatches) == 1
     assert dispatches[0][2]["event_type"] == "rerun-command"
     patches = [c[2]["body"] for c in calls if c[0] == "PATCH" and c[1].endswith("/issues/comments/1001")]
-    assert any(body.startswith("/rerun") and "deprecated" in body and "/ci rerun" in body for body in patches)
+    assert any(
+        body.startswith("/rerun") and "> [!WARNING]" in body and "deprecated" in body and "/ci rerun" in body
+        for body in patches
+    )

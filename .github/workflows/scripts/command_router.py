@@ -298,6 +298,12 @@ def add_reaction(repo: str, comment_id: int, reaction: str, token: str) -> None:
         print(f"::warning::Failed to add reaction '{reaction}': {exc}", file=sys.stderr)
 
 
+def format_bot_alert(level: str, title: str, detail: str) -> str:
+    """Format a GitHub Alert card appended below the user's comment."""
+    quoted_detail = "\n".join(f"> {line}" if line else ">" for line in detail.splitlines())
+    return f"---\n> [!{level}]\n> **🤖 vLLM Ascend Bot** · {title}\n{quoted_detail}"
+
+
 def append_comment(repo: str, comment_id: int, body: str, token: str) -> None:
     """Append a bot reply onto the triggering comment, matching create-or-update-comment."""
     url = f"https://api.github.com/repos/{repo}/issues/comments/{comment_id}"
@@ -330,7 +336,12 @@ def handle_event(
 
     if isinstance(parsed, RouteError):
         add_reaction(repo, comment_id, "confused", reaction_token)
-        append_comment(repo, comment_id, f"[Bot]: {parsed.message}", token)
+        append_comment(
+            repo,
+            comment_id,
+            format_bot_alert("CAUTION", "Invalid command", parsed.message),
+            token,
+        )
         return 0
 
     is_pr = issue.get("pull_request") is not None
@@ -339,7 +350,11 @@ def handle_event(
         append_comment(
             repo,
             comment_id,
-            f"[Bot]: `{parsed.spec.canonical}` can only be used on pull requests.",
+            format_bot_alert(
+                "CAUTION",
+                f"`{parsed.spec.canonical}` not allowed here",
+                f"`{parsed.spec.canonical}` can only be used on pull requests.",
+            ),
             token,
         )
         return 0
@@ -348,7 +363,11 @@ def handle_event(
         append_comment(
             repo,
             comment_id,
-            f"[Bot]: `{parsed.spec.canonical}` can only be used on issues.",
+            format_bot_alert(
+                "CAUTION",
+                f"`{parsed.spec.canonical}` not allowed here",
+                f"`{parsed.spec.canonical}` can only be used on issues.",
+            ),
             token,
         )
         return 0
@@ -362,17 +381,25 @@ def handle_event(
         label_err = check_required_labels(parsed.spec, pr_labels)
         if label_err:
             add_reaction(repo, comment_id, "confused", reaction_token)
-            append_comment(repo, comment_id, f"[Bot]: {label_err}", token)
+            append_comment(
+                repo,
+                comment_id,
+                format_bot_alert("WARNING", f"`{parsed.spec.canonical}` blocked", label_err),
+                token,
+            )
             return 0
 
     if parsed.legacy_alias:
         append_comment(
             repo,
             comment_id,
-            (
-                f"[Bot]: `{parsed.raw_command}` is deprecated and replaced by "
-                f"`{parsed.spec.canonical}`. Forwarding your request for now — "
-                f"please use `{parsed.spec.canonical}` going forward."
+            format_bot_alert(
+                "WARNING",
+                f"`{parsed.raw_command}` is deprecated",
+                (
+                    f"Replaced by `{parsed.spec.canonical}`. "
+                    f"Forwarding your request for now — please use `{parsed.spec.canonical}` going forward."
+                ),
             ),
             token,
         )
