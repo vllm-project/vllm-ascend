@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, Any
 from vllm import envs
 
 from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
+    build_glm53_flash_meta_model,
     deepseek_v4_checkpoint_name,
     deepseek_v4_draft_parameters,
     deepseek_v4_vision_params,
     expand_fused_expert_params,
     expand_minimax_m3_params,
+    glm53_flash_checkpoint_name,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -41,6 +43,7 @@ class WeightUpdateModelCase:
     # (``DeepseekV41WeightSource`` in ``weight_source``).
     weight_source_factory: Callable[[Any, torch.device], WeightSource] | None = None
     meta_config_attribute: str | None = None
+    meta_model_builder: Callable[[Any], torch.nn.Module] | None = None
     checkpoint_model_prefix: str | None = None
     checkpoint_name_map: Callable[[str], str] | None = None
     checkpoint_param_expander: Callable[[str, tuple[int, ...]], list[tuple[str, tuple[int, ...]]]] = (
@@ -347,7 +350,33 @@ GLM51_CASE = WeightUpdateModelCase(
     },
 )
 
-GLM_CASES = (GLM51_CASE,)
+GLM53_FLASH_CASE = WeightUpdateModelCase(
+    id="glm-5.3-flash-kda-sfa-mhc",
+    # ModelScope's zai-org mirror lacks the tokenizer files.
+    model="ZhipuAI/GLM-5.3-Flash" if envs.VLLM_USE_MODELSCOPE else "zai-org/GLM-5.3-Flash",
+    hf_overrides={
+        "architectures": ["Glm5NextForCausalLM"],
+        # The generated payload is BF16, irrespective of the published FP8 config.
+        "quantization_config": None,
+        "text_config": {
+            "num_hidden_layers": 4,
+            "n_routed_experts": 8,
+            "num_nextn_predict_layers": 0,
+            "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+            "mlp_layer_types": ["dense"] * 3 + ["sparse"],
+            "indexer_types": ["full"] * 4,
+        },
+    },
+    meta_config_attribute="text_config",
+    meta_model_builder=build_glm53_flash_meta_model,
+    checkpoint_name_map=glm53_flash_checkpoint_name,
+    extra_server_args=(
+        "--block-size",
+        "128",
+        "--max-num-seqs",
+        "1",
+    ),
+)
 
 
 # Bound KV allocation to leave room for the sparse-attention graph workspace.
@@ -429,7 +458,7 @@ PACKED_LANE_SKIP_REASON = (
 )
 
 
-MODEL_CASES = (*QWEN_CASES, *DEEPSEEK_CASES, *DEEPSEEK_V41_CASES, *GLM_CASES, MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE)
+MODEL_CASES = (*QWEN_CASES, *DEEPSEEK_CASES, *DEEPSEEK_V41_CASES, GLM51_CASE, MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE)
 
 
 @dataclass(frozen=True)

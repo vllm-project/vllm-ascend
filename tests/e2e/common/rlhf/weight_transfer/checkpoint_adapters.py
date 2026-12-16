@@ -260,3 +260,39 @@ def expand_minimax_m3_params(name: str, shape: tuple[int, ...]) -> list[tuple[st
         prefix = name.removesuffix(".gate_up_proj.weight")
         return [(f"{prefix}.{projection}.weight", shard_shape) for projection in ("gate_proj", "up_proj")]
     return expand_fused_expert_params(name, shape)
+
+
+def build_glm53_flash_meta_model(config: Any) -> torch.nn.Module:
+    # Transformers exposes the text backbone without an AutoModelForCausalLM entry.
+    from transformers import Glm5NextTextModel
+
+    model = torch.nn.Module()
+    model.model = Glm5NextTextModel(config)
+    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    for layer in model.model.layers:
+        attn = layer.self_attn
+        if hasattr(attn, "conv1d"):
+            # HF fuses the KDA convolution; checkpoint loaders expect q/k/v.
+            for projection, weight in zip(("q", "k", "v"), attn.conv1d.weight.chunk(3, dim=0)):
+                conv = torch.nn.Module()
+                conv.register_parameter("weight", torch.nn.Parameter(weight))
+                setattr(attn, f"{projection}_conv1d", conv)
+            del attn.conv1d
+        if hasattr(layer.mlp, "gate"):
+            # HF stores this learned checkpoint tensor as a floating buffer.
+            # Expose it to the shared source's parameter enumeration.
+            gate = layer.mlp.gate
+            bias = gate.e_score_correction_bias
+            del gate.e_score_correction_bias
+            gate.register_parameter("e_score_correction_bias", torch.nn.Parameter(bias))
+    return model
+
+
+def glm53_flash_checkpoint_name(name: str) -> str:
+    for source, target in (
+        (".attn_hc.", ".hc_attn_"),
+        (".ffn_hc.", ".hc_ffn_"),
+        (".forget_gate.", "."),
+    ):
+        name = name.replace(source, target)
+    return name

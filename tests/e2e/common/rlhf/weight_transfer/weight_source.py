@@ -275,7 +275,10 @@ class FixedRandomWeightSource(WeightSource):
         self._case = case
         meta_config = getattr(config, case.meta_config_attribute) if case.meta_config_attribute else config
         with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
+            if case.meta_model_builder is not None:
+                meta_model = case.meta_model_builder(meta_config)
+            else:
+                meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
 
         persistent_state_names = set(meta_model.state_dict())
         self._buffer_values: dict[str, torch.Tensor] = {
