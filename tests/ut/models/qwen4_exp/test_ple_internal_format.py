@@ -362,65 +362,55 @@ def test_ple_wrap_transposes_dim_first_state(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize(
-    "mode,history,dtype,model_alignment,grid,expected",
+    "history,dtype,unit,block,expected",
     [
-        ("align", 9, torch.bfloat16, 64, 128, 128),
-        ("align", 9, torch.float32, 64, 128, 128),
-        ("align", 9, torch.float16, 64, 128, None),
-        ("align", 9, torch.bfloat16, None, 128, None),
-        ("align", 9, torch.bfloat16, 64, None, None),
-        ("align", 9, torch.bfloat16, 1, 8, None),
-        ("align", 0, torch.bfloat16, 64, 128, None),
-        ("all", 9, torch.bfloat16, 64, 128, None),
+        (9, torch.bfloat16, 64, 128, 1),
+        (9, torch.float32, None, 128, 1),
+        (9, torch.float16, 64, 128, None),
+        (9, torch.bfloat16, None, None, None),
+        (9, torch.bfloat16, 8, 128, None),
+        (9, torch.bfloat16, None, 8, None),
+        (0, torch.bfloat16, 64, 128, None),
     ],
 )
-def test_ple_checkpoint_spec(monkeypatch, mode, history, dtype, model_alignment, grid, expected):
-    spec = ple.MambaSpec(shapes=((12, 4),), dtypes=(dtype,), block_size=128)
-    layer = ple.AscendQwen4ExpPLELayer.__new__(ple.AscendQwen4ExpPLELayer)
-    torch.nn.Module.__init__(layer)
-    layer.cache_config = SimpleNamespace(mamba_cache_mode=mode, enable_prefix_caching=True)
-    layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
-    layer.conv_state_len = history
+def test_ple_checkpoint_window(monkeypatch, history, dtype, unit, block, expected):
+    layer = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, use_replayssm=False, prefix_match_unit=unit, mamba_block_size=block
+        ),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        conv_state_len=history,
+        get_state_dtype=lambda: (dtype,),
+    )
     monkeypatch.setattr(ple, "get_ascend_config", lambda: SimpleNamespace(gdn_internal_prefill_checkpoints=True))
     monkeypatch.setattr(ple, "get_pp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(layer, "get_state_dtype", lambda: (dtype,))
-    monkeypatch.setattr(ple, "get_mamba_cache_mode", lambda cache_config: cache_config.mamba_cache_mode)
-    monkeypatch.setattr(ple.Qwen4ExpPLELayer, "get_kv_cache_spec", lambda self, config: spec, raising=False)
-    monkeypatch.setattr(ple, "get_mamba_prefill_checkpoint_alignment", lambda config: model_alignment)
-    monkeypatch.setattr(ple, "get_mamba_prefill_checkpoint_grid", lambda config: grid)
-
-    config = SimpleNamespace()
-    assert layer.get_kv_cache_checkpoint_alignment(config) == expected
-    actual = layer.get_kv_cache_spec(config)
-    if "num_prefill_checkpoint_blocks" not in ple.MambaSpec.__dataclass_fields__:
-        assert actual is spec
-        return
-    if expected is None:
-        assert actual is spec
-    else:
-        assert actual.num_prefill_checkpoint_blocks == 1
-        assert actual.prefill_checkpoint_alignment == expected
-        assert actual.shapes == spec.shapes
+    assert ple.AscendPLELayer.requires_grid_checkpoint_alignment
+    assert ple.AscendPLELayer.get_cache_checkpoint_alignment(layer) == expected
 
 
 @pytest.mark.parametrize(
-    "opt_in,prefix_caching,pp_size,expected",
-    [(True, True, 1, 1), (False, True, 1, None), (True, True, 2, None), (True, False, 1, None)],
+    "opt_in,prefix_caching,pp_size,replay,expected",
+    [
+        (True, True, 1, False, 1),
+        (False, True, 1, False, None),
+        (True, True, 2, False, None),
+        (True, False, 1, False, None),
+        (True, True, 1, True, None),
+    ],
 )
-def test_ple_checkpoint_capability_requires_opt_in_and_single_pp_stage(
-    monkeypatch, opt_in, prefix_caching, pp_size, expected
-):
-    layer = SimpleNamespace(
-        cache_config=SimpleNamespace(mamba_cache_mode="align", enable_prefix_caching=prefix_caching),
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        conv_state_len=9,
-        get_state_dtype=lambda: (torch.bfloat16,),
+def test_ple_checkpoint_capability(monkeypatch, opt_in, prefix_caching, pp_size, replay, expected):
+    layer = ple.AscendPLELayer.__new__(ple.AscendPLELayer)
+    torch.nn.Module.__init__(layer)
+    layer.cache_config = SimpleNamespace(
+        enable_prefix_caching=prefix_caching, use_replayssm=replay, prefix_match_unit=64
     )
+    layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    layer.conv_state_len = 9
+    monkeypatch.setattr(layer, "get_state_dtype", lambda: (torch.bfloat16,))
     monkeypatch.setattr(ple, "get_ascend_config", lambda: SimpleNamespace(gdn_internal_prefill_checkpoints=opt_in))
     monkeypatch.setattr(ple, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size))
-
-    layer.get_prefill_checkpoint_alignment = lambda: ple.AscendQwen4ExpPLELayer.get_prefill_checkpoint_alignment(layer)
-    assert ple.AscendQwen4ExpPLELayer.get_cache_checkpoint_alignment(layer) == expected
+    assert layer.get_cache_checkpoint_alignment() == expected
+    assert layer.get_attn_backend() is (ple.AscendPLEBackend if replay else ple.PleShortConvAttentionBackend)
 
 
 @pytest.mark.parametrize("dim_first", [False, True])
@@ -429,10 +419,10 @@ def test_ple_wrap_exports_history_with_non_spec_token_map(monkeypatch: pytest.Mo
     monkeypatch.setattr(ple, "_set_allow_internal_format", lambda _enabled: None)
     monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
     exporter = Mock()
-    monkeypatch.setattr(ple, "MambaPrefillCheckpointExporter", lambda: exporter)
     state = torch.randn(3, 14, 4)
     cache = state.transpose(-1, -2) if dim_first else state
     layer = _make_ple_layer(cache, Mock())
+    layer._checkpoint_exporter = exporter
     metadata = _DummyPLEMetadata()
     metadata.checkpoint = object()
     metadata.non_spec_query_start_loc = torch.tensor([0, 1, 12])
@@ -573,7 +563,6 @@ def test_legacy_prefill_patch_skips_removed_upstream_method() -> None:
 
 def test_pcp_ple_does_not_advertise_internal_checkpoints() -> None:
     layer = ple.AscendPCPPLELayer.__new__(ple.AscendPCPPLELayer)
-    assert layer.get_prefill_checkpoint_alignment() is None
     assert layer.get_cache_checkpoint_alignment() is None
 
 
@@ -583,7 +572,6 @@ def test_pcp_wrap_preserves_gather_scatter_without_checkpoint_export(monkeypatch
     monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
     monkeypatch.setattr(ple, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
     exporter = Mock()
-    monkeypatch.setattr(ple, "MambaPrefillCheckpointExporter", exporter)
     gathered = torch.randn(4, 4)
     monkeypatch.setattr(ple, "pcp_gather_tokens", lambda *_args: gathered)
     monkeypatch.setattr(ple, "pcp_scatter_tokens", lambda tensor, *_args: tensor[:2])
@@ -595,6 +583,7 @@ def test_pcp_wrap_preserves_gather_scatter_without_checkpoint_export(monkeypatch
 
     layer = _make_ple_layer(torch.randn(3, 14, 4), dispatch)
     metadata = _DummyPLEMetadata()
+    layer._checkpoint_exporter = exporter
     metadata.pcp_restore_idx = object()
     metadata.checkpoint = object()  # PCP must never export from rank-local inputs.
     mamba_utils = _install_ple_forward_context(monkeypatch, {layer.prefix: metadata})
@@ -606,4 +595,4 @@ def test_pcp_wrap_preserves_gather_scatter_without_checkpoint_export(monkeypatch
     assert calls[0]["outer_residual"] is None
     assert calls[0]["metadata"].checkpoint is None
     torch.testing.assert_close(residual, torch.full_like(residual, 3))
-    exporter.assert_not_called()
+    exporter.export.assert_not_called()

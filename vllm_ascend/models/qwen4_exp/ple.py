@@ -25,14 +25,8 @@ from typing import Any, Literal
 import torch
 import torch.nn.functional as F
 import torch_npu
-from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group
 from vllm.logger import logger
-from vllm.model_executor.layers.mamba.abstract import (
-    get_mamba_prefill_checkpoint_alignment,
-    get_mamba_prefill_checkpoint_grid,
-)
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -40,7 +34,6 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
@@ -50,52 +43,6 @@ from vllm_ascend.ops.triton_ple import (
     ple_conv_prefill,
     ple_conv_spec,
 )
-from vllm_ascend.utils import get_mamba_cache_mode
-
-
-class AscendQwen4ExpPLELayer(Qwen4ExpPLELayer):
-    # The window can only be exported at offsets large enough to cover its history.
-    requires_grid_checkpoint_alignment = True
-
-    def get_cache_checkpoint_alignment(self) -> int | None:
-        return self.get_prefill_checkpoint_alignment()
-
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        if (
-            self.cache_config.enable_prefix_caching
-            and get_mamba_cache_mode(self.cache_config) == "align"
-            and getattr(get_ascend_config(), "gdn_internal_prefill_checkpoints", False)
-            # Model-wide alignment is resolved from the layers on this worker.
-            and get_pp_group().world_size == 1
-            and self.conv_state_len > 0
-            # Resuming from the cache must preserve the input history exactly.
-            and self.get_state_dtype()[0] in (self.model_config.dtype, torch.float32)
-        ):
-            return 1
-        return None
-
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-        if (
-            self.get_prefill_checkpoint_alignment() is None
-            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-        ):
-            return None
-        grid = get_mamba_prefill_checkpoint_grid(vllm_config)
-        # Every positive offset must cover a full window of this step's inputs.
-        if grid is None or grid < self.conv_state_len:
-            return None
-        return grid
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        # vLLM v0.34 stores the checkpoint policy on MambaSpec. Main resolves
-        # the model-wide policy in MambaBase.get_kv_cache_config.
-        spec = super().get_kv_cache_spec(vllm_config)
-        if not isinstance(spec, MambaSpec) or "num_prefill_checkpoint_blocks" not in MambaSpec.__dataclass_fields__:
-            return spec
-        grid = self.get_kv_cache_checkpoint_alignment(vllm_config)
-        if grid is None:
-            return spec
-        return replace(spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=grid)
 
 
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
@@ -418,7 +365,7 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 cu_seqlens = layer_attn_metadata.non_spec_query_start_loc
                 if cu_seqlens is None:
                     raise ValueError("non_spec_query_start_loc is required for PLE checkpoints")
-                MambaPrefillCheckpointExporter().export(
+                self._checkpoint_exporter.export(
                     checkpoint,
                     raw_qkv=inputs,
                     conv_state=conv_state[:, : self.conv_state_len, :].transpose(-1, -2),
@@ -453,8 +400,30 @@ class AscendPLEBackend(PleShortConvAttentionBackend):
 
 
 class AscendPLELayer(Qwen4ExpPLELayer):
-    def get_attn_backend(self) -> type[AscendPLEBackend]:
-        return AscendPLEBackend
+    requires_grid_checkpoint_alignment = True
+
+    def get_attn_backend(self) -> type[PleShortConvAttentionBackend]:
+        if self.cache_config.use_replayssm:
+            return AscendPLEBackend
+        return super().get_attn_backend()
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        # vLLM aligns offsets to a multiple of the prefix unit, or to the
+        # Mamba block size when no prefix unit is configured. Every positive
+        # offset must cover the entire input history without reading prior KV.
+        cache = self.cache_config
+        if not cache.enable_prefix_caching or cache.use_replayssm:
+            return None
+        grid = cache.prefix_match_unit if cache.prefix_match_unit is not None else cache.mamba_block_size
+        if grid is None or not 0 < self.conv_state_len <= grid:
+            return None
+        if (
+            get_ascend_config().gdn_internal_prefill_checkpoints
+            and get_pp_group().world_size == 1
+            and self.get_state_dtype()[0] in (self.model_config.dtype, torch.float32)
+        ):
+            return 1
+        return None
 
 
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
@@ -555,9 +524,6 @@ class AscendPCPPLELayer(AscendPLELayer):
     def get_cache_checkpoint_alignment(self) -> int | None:
         return None
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return None
-
     def get_attn_backend(self) -> type[AscendPCPPLEBackend]:
         return AscendPCPPLEBackend
 
@@ -600,4 +566,4 @@ def patch_upstream_ple_short_conv() -> None:
     _patch_legacy_prefill(Qwen4ExpPLELayer)
 
 
-__all__ = ["AscendQwen4ExpPLELayer", "patch_upstream_ple_short_conv"]
+__all__ = ["AscendPLELayer", "patch_upstream_ple_short_conv"]

@@ -52,7 +52,7 @@ from vllm_ascend.utils import vllm_version_is
 
 from . import ple_embedding  # noqa: F401 - register the OOT host embedding before model construction
 from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
-from .ple import AscendPCPPLELayer, AscendPLELayer, AscendQwen4ExpPLELayer, patch_upstream_ple_short_conv
+from .ple import AscendPCPPLELayer, AscendPLELayer, patch_upstream_ple_short_conv
 from .ple_embedding import ExternalPLEWeightsMixin, shared_ple_config
 from .topk_buffer import share_target_topk_buffers
 
@@ -121,9 +121,7 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
-    if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
-        return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
-    return AscendQwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
+    return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
 
 
 # The upstream decoder resolves this module global when it creates each PLE.
