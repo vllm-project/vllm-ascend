@@ -285,6 +285,15 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             "MiniMax M3 sparse attention requires sparse_num_index_heads == num_key_value_heads"
         )
         vllm_config = get_current_vllm_config()
+        parallel = vllm_config.parallel_config
+        self._packed_prefill = (
+            tp_size == 4
+            and parallel.pipeline_parallel_size > 1
+            and parallel.data_parallel_size == 1
+            and parallel.decode_context_parallel_size == parallel.prefill_context_parallel_size == 1
+            and vllm_config.model_config.enforce_eager
+            and get_ascend_device_type() == AscendDeviceType.A3
+        )
         replicate_index_query = get_indexer_cp_size(vllm_config) > 1
         self.num_idx_heads = self.total_idx_heads if replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
@@ -603,7 +612,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         positions: torch.Tensor,
         attn_output: torch.Tensor,
         index_qk: torch.Tensor | None = None,
-    ) -> None:
+    ) -> torch.Tensor:
         # Lazy-load Triton only for the supported NPU path. Cache access stays
         # inside the opaque attention op, like _run_sparse_attention.
         from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import (
@@ -634,7 +643,30 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             fused_index_cache = None
         else:
             fused_index_cache = index_cache
+        query_scales = None
+        if (
+            kv_int8
+            and index_int8
+            and index_qk is None
+            and self.num_kv_heads == 1
+            and main_meta.num_prefills == 0
+            and index_meta.decode is not None
+            and index_meta.decode.local_seq_lens is not None
+            and get_ascend_device_type() == AscendDeviceType.A3
+        ):
+            query_scales = (
+                qkv.new_empty((qkv.shape[0], self.num_heads), dtype=torch.float32),
+                qkv.new_empty((qkv.shape[0], self.num_idx_heads), dtype=torch.float32),
+            )
         wait_for_kv_layer_from_connector(self.layer_name)
+        # Q/K tiling only depends on the packed input, independent of how the scorer selects pages.
+        packed_prefill = (
+            self._packed_prefill
+            and main_meta.num_prefills > 0
+            and main_meta.num_decodes == 0
+            and self.rotary_emb.rotary_dim == 64
+            and self.rotary_emb.is_neox_style
+        )
         query, index_query = minimax_qknorm_rope_cache(
             qkv,
             self.rotary_emb.cos_sin_cache,
@@ -668,6 +700,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             v_scale=self.int8_v_scale if kv_int8 else None,
             index_key_out=index_key,
             index_query_out=index_query_out,
+            query_scales=query_scales,
+            bf16_prefill=packed_prefill and key_cache.dtype == index_cache.dtype == torch.bfloat16,
+            c8_prefill=packed_prefill and kv_int8 and index_int8 and self.num_idx_heads == self.num_kv_heads,
         )
         with attention_transfer_window():
             if index_qk_out is not None:
@@ -678,10 +713,21 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                     index_meta.slot_mapping[: index_meta.num_actual_tokens],
                 )
                 topk_idx = self.indexer(index_query, packed_query)
+            elif query_scales is not None:
+                topk_idx = self.indexer(index_query, query_scale=query_scales[1])
             else:
                 topk_idx = self.indexer(index_query)
-            self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
+            result = self.impl.forward(
+                self,
+                query,
+                self.kv_cache,
+                topk_idx,
+                attn_output,
+                return_direct=True,
+                query_scale=query_scales[0] if query_scales is not None else None,
+            )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        return result
 
     def agmm_with_residual(
         self, x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor
@@ -715,8 +761,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             qkv = attention_input = precomputed_qkv
         index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
         if self._can_fuse_sparse_prepare(positions, attention_input):
-            attn_out = attention_input.new_empty((attention_input.shape[0], self.q_size))
-            torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
+            attn_out = torch.ops.vllm.minimax_m3_fused_sparse_forward(
+                qkv, positions, self.q_size, self.layer_name, index_qk
+            )
         else:
             q, k, v, index_q, index_k = self._sparse_prepare(positions, qkv, index_qk)
             attn_out = torch.empty_like(q)

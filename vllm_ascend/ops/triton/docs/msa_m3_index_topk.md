@@ -89,9 +89,58 @@ exactness and trace coverage are reported separately.
 
 ## Indexer CP
 
+The CP merge is independent of the A5-only score fallback above. MiniMax
+M3 also calls it after native CANN scoring on A3. It supports eager execution
+and captured decode graphs.
+
 The sorted postprocess also accepts optional `init_blocks` and
 `local_blocks`. Indexer CP uses them to insert forced pages before the
 ordinary candidates from the shared pack/merge; ordinary candidates must
 exclude these pages. CP supplies contiguous output buffers and preserves
 their addresses across graph replay. Scoring and legacy output layouts
 are unchanged.
+
+### Merging 16 candidates per shard
+
+For the CANN Indexer CP path, `merge_index_decode_topk16` reads the owned
+head slice directly from the gathered INT32 pairs. Input shape is
+`[TP, local_heads, tokens, 16, 2]` with contiguous rows and a potentially
+larger stride between ranks. The wrapper rejects other dtypes, malformed
+pair shapes and gaps within a rank before allocating outputs.
+TP2 and TP4 supply 32 and 64 candidates per row.
+During eight-query DSpark verification, AllToAll routes each head to its TP
+owner when the partition is even. Other batches use AllGather and slicing.
+Table width does not change the pair layout or generate a new specialization.
+
+The FP32 score cutoff reserves room for forced pages. Every page above
+the cutoff wins, and lower logical IDs win ties at the cutoff. The kernel
+inserts the forced initial and recent pages, filters invisible slots and
+sorts the selected IDs in ascending order for GBSA. It emits INT32 IDs
+`[local_heads, tokens, 16]` with trailing `-1` and INT32 counts
+`[local_heads, tokens]`. Padded rows have zero count.
+
+The kernel specializes on the TP width, page size and forced-page policy.
+Row count, token count, rank stride and decode query length vary at runtime.
+Other TopK widths use the separate merge and sorted postprocess.
+The A3 comparison against those two operations covers ties, nonfinite scores,
+strided head slices, padding and page boundaries in
+`test_msa_topk16_fused_merge_matches_split`.
+
+### Fused merge validation
+
+The MiniMax M3 NPU indexer supplies read-only candidates, the integer
+query length and one INT32 sequence length per request. Both outputs
+are allocated by the wrapper. Empty rows skip launch. The sequence stride is constant for
+a given layout. Compare all IDs and counts exactly against the split merge,
+including ties and nonfinite scores. The TP2 and TP4 graph replay test
+compares Q=8 at one and 30 requests and Q=1 at 30 requests against a
+dense reference on each rank.
+
+```bash
+test_file=tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py
+export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+pytest -q "$test_file" -k msa_topk
+for tp in 2 4; do
+    torchrun --standalone --nproc-per-node="$tp" -m pytest -q --import-mode=importlib "$test_file" -k native_sharded_tp_graph_replay
+done
+```

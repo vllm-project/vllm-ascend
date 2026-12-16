@@ -119,12 +119,12 @@ def minimax_m3_sparse_attn_union(
     max_query_len: int,
     max_seq_len: int,
     sm_scale: float,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     metadata: torch.Tensor,
     *,
     select_num_idx: torch.Tensor | None = None,
     indices_are_sorted: bool = False,
-) -> None:
+) -> torch.Tensor:
     """Union eight adjacent queries while preserving their exact selected KV sets.
 
     The caller selects supported geometry and supplies host-side capacities.
@@ -179,7 +179,7 @@ def minimax_m3_sparse_attn_union(
         attn_mask=exact_mask,
         softmax_scale=sm_scale,
         return_softmax_lse=False,
-        attention_out_dtype=output.dtype,
+        attention_out_dtype=q.dtype if output is None else output.dtype,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_kv=None,
         seqused_kv=seq_lens,
@@ -194,4 +194,4 @@ def minimax_m3_sparse_attn_union(
         residual_block_mode=0,  # No separate residual block.
         is_consistent_topk=False,
     )
-    output.copy_(result)
+    return result if output is None else output.copy_(result)

@@ -32,6 +32,8 @@ def _pack_candidates(
     scores_ptr,
     packed_ptr,
     rows,
+    visible_lengths_ptr,
+    page_limits_ptr,
     INDEX_ROW_STRIDE: tl.constexpr,
     SCORE_ROW_STRIDE: tl.constexpr,
     INDEX_COL_STRIDE: tl.constexpr,
@@ -42,7 +44,8 @@ def _pack_candidates(
     INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
-    visible_lengths_ptr,
+    HEADS: tl.constexpr = 1,
+    INIT_BLOCKS: tl.constexpr = 0,
 ):
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)[None, :]
     lanes = tl.program_id(1) * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)[None, :]
@@ -52,10 +55,15 @@ def _pack_candidates(
     # Pack either BF16 or FP32 QLI scores as FP32 comparison keys.
     score = tl.load(scores_ptr + row * SCORE_ROW_STRIDE + col * SCORE_COL_STRIDE, mask, -float("inf")).to(tl.float32)
     valid = (local >= 0) & (tl.abs(score) < float("inf"))
+    if page_limits_ptr is not None:
+        page_limit = tl.load(page_limits_ptr + row % (rows // HEADS), row < rows, 0)
+        valid &= local < page_limit
     local = tl.where(valid, local, 0).to(tl.int32)
     # Recover the remainder algebraically so mapping needs only one division.
     local_block = local // INTERLEAVE
     global_id = local + (local_block * (WORLD - 1) + RANK) * INTERLEAVE
+    if INIT_BLOCKS:
+        valid &= global_id >= INIT_BLOCKS
     global_id = tl.where(valid, global_id, -1)
     score = tl.where(valid, score, -float("inf"))
     pair = tl.reshape(tl.join(global_id, score.to(tl.int32, bitcast=True)), (ROWS_PER_PROGRAM, 2 * BLOCK))
@@ -594,6 +602,8 @@ def pack_local_candidates(
             scores,
             packed,
             rows,
+            visible_lengths,
+            None,
             indices.stride(0),
             scores.stride(0),
             indices.stride(-1),
@@ -604,8 +614,44 @@ def pack_local_candidates(
             interleave,
             block,
             rows_per_program,
-            visible_lengths,
         )
+    return packed
+
+
+def pack_local_msa_candidates(
+    indices: torch.Tensor,
+    scores: torch.Tensor,
+    page_limits: torch.Tensor,
+    world_size: int,
+    rank: int,
+    init_blocks: int,
+) -> torch.Tensor:
+    """Mask invisible and forced-prefix pages while packing native MSA TopK."""
+    heads, tokens, topk = indices.shape
+    rows = heads * tokens
+    indices = indices.reshape(rows, topk)
+    scores = scores.reshape(rows, topk)
+    packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
+    _pack_candidates[(triton.cdiv(rows, PACK_ROWS_PER_PROGRAM), 1)](
+        indices,
+        scores,
+        packed,
+        rows,
+        None,
+        page_limits,
+        indices.stride(0),
+        scores.stride(0),
+        indices.stride(1),
+        scores.stride(1),
+        topk,
+        world_size,
+        rank,
+        1,
+        triton.next_power_of_2(topk),
+        PACK_ROWS_PER_PROGRAM,
+        HEADS=heads,
+        INIT_BLOCKS=init_blocks,
+    )
     return packed
 
 
