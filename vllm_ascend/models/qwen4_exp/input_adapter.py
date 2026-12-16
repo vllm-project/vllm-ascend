@@ -16,12 +16,15 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
+from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
-from .lightning_indexer import request_batched_decode_width
+from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
+from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
+
+_QLI_READ64_MANAGER_TOKENS = 1792
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -36,17 +39,13 @@ def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
     )
 
 
-def _layer_indexer_format(layer: Any) -> QSAIndexerFormat:
+def _layer_indexer_quant_mode(layer: Any) -> int:
     fmt = getattr(layer.indexer, "qsa_indexer_format", None)
     if isinstance(fmt, QSAIndexerFormat):
-        return fmt
+        return fmt.quant_mode
     compressed_cache = getattr(layer.indexer, "compressed_key_cache", None)
     dtype = getattr(compressed_cache, "dtype", None)
-    if dtype == torch.uint8:
-        return QSAIndexerFormat.FP8_E4M3
-    if dtype == torch.int8:
-        return QSAIndexerFormat.INT8_DYNAMIC
-    return QSAIndexerFormat.BF16
+    return indexer_quant_mode(dtype, getattr(compressed_cache, "head_size", INDEXER_HEAD_DIM + 4))
 
 
 class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
@@ -248,6 +247,13 @@ class Qwen4ExpPreparedInputAdapter:
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
             if main is None or raw is None or compressed is None:
                 continue
+            if getattr(main, "qsa_dcp_batches", None) is not None:
+                # Each gathered view uses its own request boundaries and page table.
+                continue
+            if getattr(layer.indexer, "use_qli_read64", False):
+                compressed.qsa_qli_read_block_table = self._prepare_qli_read_table(
+                    layer, main, compressed, prepared_this_step
+                )
             self._prepare_lightning(
                 layer,
                 compressed,
@@ -271,6 +277,49 @@ class Qwen4ExpPreparedInputAdapter:
                     kv_format=layer_kv_format(layer),
                     prepared_this_step=prepared_this_step,
                 )
+
+    def _prepare_qli_read_table(
+        self, layer: Any, main: Any, compressed: Any, prepared_this_step: dict[tuple[object, ...], Any]
+    ) -> torch.Tensor | None:
+        indexer = layer.indexer
+        plan = getattr(main, "qsa_request_plan", None)
+        if getattr(indexer, "qli_read64_prefill", False):
+            # Only the producer's complete prefill suffixes can opt in.
+            # Dummy DP steps and batches with any decode span keep 32 states.
+            if not getattr(main, "qsa_packed_prefill", False) or plan is None or plan.decode_spans:
+                return None
+        elif not getattr(main, "qsa_qli_decode", False) or plan is not None or main.max_query_len not in (1, 4):
+            return None
+        cache = indexer.compressed_key_cache
+        table = compressed.block_table
+        pages_per_manager = _QLI_READ64_MANAGER_TOKENS // GBSA_PAGE_SIZE
+        if (
+            indexer.index_n_heads != 4
+            or indexer.compress_ratio != GBSA_COMPRESS_RATIO
+            or cache.cache_config.block_size != _QLI_READ64_MANAGER_TOKENS
+            or table.ndim != 2
+            or not all(table.shape)
+            or table.shape[1] % pages_per_manager
+            or table.dtype != torch.int32
+            or not can_pair_mxfp4_indexer_pages(cache.kv_cache)
+            or table.device != cache.kv_cache[0].device
+            or cache.kv_cache[0].shape[0] % pages_per_manager
+        ):
+            return None
+
+        # AttnGroup maps each manager ID b to b * 14 + [0..13]. Pairing
+        # adjacent pages therefore never crosses an allocation boundary.
+        # Capture and replay both take this stable view before layer forward.
+        signature = ("qli_read64", *_tensor_storage_signature(table))
+        if (prepared := prepared_this_step.get(signature)) is None:
+            paired_columns = table[:, ::2]
+            prepared = self._metadata_buffers.get(signature)
+            if prepared is None:
+                prepared = torch.empty(paired_columns.shape, dtype=table.dtype, device=table.device)
+                self._metadata_buffers[signature] = prepared
+            torch.div(paired_columns, 2, rounding_mode="floor", out=prepared)
+            prepared_this_step[signature] = prepared
+        return prepared
 
     def _persistent_metadata(
         self,
@@ -325,7 +374,8 @@ class Qwen4ExpPreparedInputAdapter:
         requests = int(metadata.seq_lens.shape[0])
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
-        field = "qsa_c8_lightning_v2_metadata"
+        mode = QSAIndexerFormat.INT8_DYNAMIC.quant_mode
+        field = INDEXER_METADATA_FIELDS[mode]
         buf_key: tuple[object, ...] = (
             field,
             num_heads_q,
@@ -359,7 +409,7 @@ class Qwen4ExpPreparedInputAdapter:
             head_dim,
             block_topk,
             batch_size=requests,
-            quant_mode=2,
+            quant_mode=mode,
             max_seqlen_q=width,
             max_seqlen_k=max_seqlen_k,
             cu_seqlens_q=cu_q_clamped,
@@ -393,8 +443,8 @@ class Qwen4ExpPreparedInputAdapter:
         full_graph: bool = True,
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
-        indexer_format = _layer_indexer_format(layer)
-        if indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+        mode = _layer_indexer_quant_mode(layer)
+        if mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode:
             self._prepare_int8_lightning(
                 layer,
                 metadata,
@@ -402,8 +452,7 @@ class Qwen4ExpPreparedInputAdapter:
                 prepared_this_step=prepared_this_step,
             )
             return
-        fp8_quantized = indexer_format is QSAIndexerFormat.FP8_E4M3
-        field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
+        field = INDEXER_METADATA_FIELDS[mode]
         # QSA forward slices query rows to this existing metadata field.
         # Keep padded request capacity and use the same device boundaries as LI.
         rows = int(getattr(metadata, "qsa_num_live_tokens", metadata.num_actual_tokens))
@@ -452,9 +501,9 @@ class Qwen4ExpPreparedInputAdapter:
         import cann_ops_transformer  # noqa: F401
 
         ops = torch.ops.cann_ops_transformer
-        metadata_op = ops.quant_lightning_indexer_metadata if fp8_quantized else ops.lightning_indexer_metadata
-        if fp8_quantized:
-            common["quant_mode"] = 1
+        metadata_op = ops.quant_lightning_indexer_metadata if mode else ops.lightning_indexer_metadata
+        if mode:
+            common["quant_mode"] = mode
         generated = metadata_op(
             layer.indexer.index_n_heads,
             1,
@@ -488,19 +537,16 @@ class Qwen4ExpPreparedInputAdapter:
             # Sharded PCP can leave a rank without local query rows.
             main.qsa_gbsa_metadata = None
             main.qsa_mxfp8_gbsa_metadata = None
+            main.qsa_mxfp4_gbsa_metadata = None
             main.qsa_c8_gbsa_metadata = None
             return
         requests = int(raw.seq_lens.shape[0])
         token_to_req = raw.token_to_req[:rows]
         positions = raw.logical_positions[:rows]
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
-        is_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
+        field, mode = kv_format.gbsa_metadata
         is_int8 = kv_format is QSAKVCacheFormat.INT8_C8
-        field = "qsa_c8_gbsa_metadata" if is_int8 else ("qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata")
-        quant_mode = (
-            int(GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC) if is_int8 else (int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0)
-        )
-
+        is_quantized = kv_format is not QSAKVCacheFormat.BF16
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
         fixed_width = 0
@@ -529,7 +575,7 @@ class Qwen4ExpPreparedInputAdapter:
             main.qsa_request_cu_q = None
         cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
         request_layout = cu_q is not None
-        if (is_mxfp8 or is_int8) and getattr(layer.indexer, "skip_topk", False):
+        if is_quantized and getattr(layer.indexer, "skip_topk", False):
             # The saved LI-v2 selection determines the draft step's schedule.
             # Populate persistent offsets before leaving the prepared path.
             if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
@@ -572,8 +618,8 @@ class Qwen4ExpPreparedInputAdapter:
             positions.add(1).clamp_min(0),
             raw.seq_lens[req_i64],
         ).to(torch.int32)
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO)
-        counts = counts.clamp_max(max_groups)
+        # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
+        counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
         sparse_idx = torch.zeros(
             (num_kv_heads, rows, max_groups),
@@ -587,9 +633,7 @@ class Qwen4ExpPreparedInputAdapter:
             kv_lengths = raw.seq_lens
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
-        used_q = (
-            torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if (is_mxfp8 or is_int8) and request_layout else None
-        )
+        used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_quantized and request_layout else None
         common = dict(
             seqused_q=used_q,
             cu_seqlens_q=cu_q,
@@ -598,7 +642,7 @@ class Qwen4ExpPreparedInputAdapter:
             layout_kv=layout_kv,
             layout_sparse_pattern=4,
             mask_mode=1,
-            quant_mode=quant_mode,
+            quant_mode=mode,
             softmax_precision=0,
             residual_block_mode=1,
             is_consistent_topk=False,

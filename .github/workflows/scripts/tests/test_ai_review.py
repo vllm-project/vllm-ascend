@@ -633,8 +633,11 @@ def test_authorize_labeled_guide_and_quota_reset(env_gh):
     assert req["command"] == "labeled"
     guide_body = fake.issue_comments[req["guide_id"]]["body"]
     assert guide_body.startswith(ai.GUIDE_MARKER)
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in guide_body
     assert "<details open>\n<summary>How to use AI Review</summary>" in guide_body
     assert "`/ai-review` as a new PR comment" in guide_body
+    ai.command_feedback("repos/org/repo", req["guide_id"], "CAUTION", "Run failed", "[View run](https://r)")
+    assert "[!WARNING]" not in fake.issue_comments[req["guide_id"]]["body"]
 
     # Reapplying label on a PR with an existing summary resets budget_used without running AI.
     sid, _ = seed_summary(fake, budget_used=15, round_total=15)
@@ -657,7 +660,9 @@ def test_authorize_review_requires_label_and_accepts_focus(env_gh, actor):
     focused = fake.command_event("/ai-review check edge case", actor=actor)
     req = ai.authorize("repos/org/repo", focused)
     assert req["command"] == "/ai-review" and req["argument"] == "check edge case"
-    assert "Queued (with focus note)" in fake.issue_comments[focused["comment"]["id"]]["body"]
+    receipt = fake.issue_comments[focused["comment"]["id"]]["body"]
+    assert "Queued (with focus note)" in receipt
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in receipt
 
 
 @pytest.mark.parametrize("command", ["/ai-review", "/ai-review-waive F001 intentional"])
@@ -686,7 +691,9 @@ def test_restart_requires_label_permission_even_for_author(env_gh):
     restart = fake.command_event("/ai-review-restart fresh look")
     req = ai.authorize("repos/org/repo", restart)
     assert req["command"] == "/ai-review-restart" and req["argument"] == "fresh look"
-    assert "Queued (restart)" in fake.issue_comments[restart["comment"]["id"]]["body"]
+    receipt = fake.issue_comments[restart["comment"]["id"]]["body"]
+    assert "Queued (restart)" in receipt
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in receipt
 
 
 def seed_open_findings(fake):
@@ -1630,6 +1637,7 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
     assert fake.statuses == [(HEAD_SHA, "pending"), (HEAD_SHA, "success")]
     cmd_body = fake.issue_comments[cmd_comment["id"]]["body"]
     assert "**AI Review · Round 1 completed" in cmd_body
+    assert "[!WARNING]" not in cmd_body
     assert "<summary>Review focus</summary>\n\nChecking a.py." in cmd_body
     assert "<summary>Round 1 summary</summary>" in cmd_body
 
