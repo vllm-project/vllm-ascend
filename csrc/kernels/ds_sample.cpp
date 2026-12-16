@@ -121,8 +121,9 @@ __aicore__ inline void StoreRowOutput(
     WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
 }
 
-// Shared UB-native O(M) hardware GatherMask compactor (k <= 512, proof-safe +32 headroom)
-// Enforces deterministic lexicographic order: (-logit, token_id).
+// Shared UB-native hardware GatherMask compactor (k <= 512, proof-safe +32 headroom).
+// Uses vectorized GatherMask for GT/EQ filtering plus a bounded scalar max-heap
+// (worst-case O(N_eq log k) on cutoff ties) to enforce deterministic (-logit, token_id) order.
 __aicore__ inline void CompactLinearFp32(
     LocalTensor<float>& candVal,
     LocalTensor<uint32_t>& candIdx,

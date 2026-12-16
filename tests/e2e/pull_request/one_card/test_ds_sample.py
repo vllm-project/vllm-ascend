@@ -451,18 +451,18 @@ def test_ds_sample_deterministic_tie_breaking_matrix(dtype, splits):
     device = torch.device("npu:0")
     vocab = 32768
     # Row 0: same-page cutoff ties (page 0)
-    # Row 1: cross-page cutoff ties (pages 0, 1, 5, 7)
+    # Row 1: cross-page cutoff ties (pages 0, 1, 2, 5, 7)
     # Row 2: cross-split cutoff ties (spread across 8 splits)
-    # Row 3: many equal max ties (16 tied max tokens) with K > 1
+    # Row 3: 12 tied max tokens across pages/splits (greedy temp=0, K=5)
     logits = torch.full((4, vocab), -4.0, dtype=dtype, device=device)
 
-    # Row 0: 2 strictly larger + 6 tied at cutoff 5.0 within page 0 (K=4 -> keeps smallest 2 tied IDs: 11, 23)
+    # Row 0: 2 strictly larger + 6 tied at cutoff 5.0 within page 0 (K=5 -> keeps smallest 3 tied IDs: 11, 23, 300)
     logits[0, 100] = 9.0
     logits[0, 200] = 8.0
     for idx in (11, 23, 300, 900, 2048, 4095):
         logits[0, idx] = 5.0
 
-    # Row 1: 1 strictly larger + 6 tied at cutoff 6.0 across pages (K=4 -> keeps smallest 3 tied IDs: 17, 4096, 8193)
+    # Row 1: 1 strictly larger + 6 tied at cutoff 6.0 across pages (K=5 -> keeps smallest 4 tied IDs: 17, 4096, 8193, 20480)
     logits[1, 30000] = 9.5
     for idx in (17, 4096, 8193, 20480, 28672, 32700):
         logits[1, idx] = 6.0
@@ -473,7 +473,7 @@ def test_ds_sample_deterministic_tie_breaking_matrix(dtype, splits):
     for s in range(8):
         logits[2, s * 4096 + 10 + s * 4] = 7.0
 
-    # Row 3: 16 tied max tokens across pages/splits (greedy temp=0 and K=6)
+    # Row 3: 12 tied max tokens across pages/splits (greedy temp=0 and K=5)
     for idx in (5, 77, 4096, 4097, 8192, 12288, 16384, 20480, 24576, 28672, 30000, 32767):
         logits[3, idx] = 8.5
 
@@ -481,9 +481,23 @@ def test_ds_sample_deterministic_tie_breaking_matrix(dtype, splits):
     temperatures = torch.tensor([1.0, 1.0, 1.0, 0.0], dtype=torch.float32, device=device)
     top_p = torch.tensor([1.0, 1.0, 1.0, 1.0], dtype=torch.float32, device=device)
 
-    # Sweep uniforms across all K probability intervals to verify every kept candidate matches stable reference
-    for u_val in (0.01, 0.25, 0.55, 0.85, 0.99):
-        uniform = torch.full((4,), u_val, dtype=torch.float32, device=device)
+    # Compute exact FP64 CDF midpoints for every rank r in [0, K-1] of each stochastic row
+    # so every retained Top-K candidate (including every cutoff tie) is explicitly hit and verified.
+    logits_cpu = logits[:3].float().cpu().double()
+    midpoints = []
+    for row in range(3):
+        vals, _ = torch.sort(logits_cpu[row], descending=True, stable=True)
+        probs_ref = torch.softmax(vals[:top_k], dim=-1)
+        cdf = torch.cumsum(probs_ref, dim=-1)
+        prev = torch.cat([torch.zeros(1, dtype=torch.float64), cdf[:-1]])
+        midpoints.append(((prev + cdf) * 0.5).tolist())
+
+    for rank in range(top_k):
+        uniform = torch.tensor(
+            [midpoints[0][rank], midpoints[1][rank], midpoints[2][rank], 0.5],
+            dtype=torch.float32,
+            device=device,
+        )
         sampled, probs = _ds_sample(logits, top_k, temperatures, top_p, uniform=uniform, splits=splits)
         torch.npu.synchronize()
         # Check stochastic rows 0..2 against FP64 stable reference
@@ -491,13 +505,42 @@ def test_ds_sample_deterministic_tie_breaking_matrix(dtype, splits):
             logits[:3], temperatures[:3], top_p[:3], uniform[:3], top_k=top_k
         )
         assert torch.equal(sampled[:3].cpu(), ref_tokens), (
-            f"Mismatch for dtype={dtype}, splits={splits}, u={u_val}: "
+            f"Mismatch for dtype={dtype}, splits={splits}, rank={rank}: "
             f"got {sampled[:3].cpu().tolist()} vs ref {ref_tokens.tolist()}"
         )
         torch.testing.assert_close(probs[:3].cpu(), ref_probs, rtol=1e-3, atol=1e-3)
         # Check greedy tie row 3 always picks smallest tied max token ID (5)
         assert int(sampled[3].item()) == 5
         assert float(probs[3].item()) == pytest.approx(1.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("splits", [1, 2, 8])
+def test_ds_sample_all_equal_logits_k512_tie_stress(dtype, splits):
+    device = torch.device("npu:0")
+    vocab, top_k = 32768, 512
+    # Worst-case all-equal logits: Top-K must retain exactly token IDs [0..511] in ascending order.
+    logits = torch.full((4, vocab), 1.5, dtype=dtype, device=device)
+    temperatures = torch.tensor([1.0, 1.0, 1.0, 0.0], dtype=torch.float32, device=device)
+    top_p = torch.ones(4, dtype=torch.float32, device=device)
+    # Probe first, middle, and last ranks of [0..511] via exact uniform midpoints (r + 0.5) / 512.
+    probe_ranks = [0, 255, 511]
+    uniform = torch.tensor(
+        [(r + 0.5) / top_k for r in probe_ranks] + [0.5],
+        dtype=torch.float32,
+        device=device,
+    )
+    sampled, probs = _ds_sample(logits, top_k, temperatures, top_p, uniform=uniform, splits=splits)
+    torch.npu.synchronize()
+    assert sampled[:3].cpu().tolist() == probe_ranks
+    torch.testing.assert_close(
+        probs[:3].cpu(),
+        torch.full((3,), 1.0 / top_k, dtype=torch.float32),
+        rtol=1e-3,
+        atol=1e-4,
+    )
+    assert int(sampled[3].item()) == 0
+    assert float(probs[3].item()) == pytest.approx(1.0, abs=1e-6)
 
 
 @pytest.mark.parametrize("splits", [1, 2])

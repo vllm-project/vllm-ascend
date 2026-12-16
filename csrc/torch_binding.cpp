@@ -771,7 +771,7 @@ std::tuple<at::Tensor, at::Tensor> ds_sample(
     TORCH_CHECK(logits.scalar_type() == at::kFloat || logits.scalar_type() == at::kBFloat16,
                 "logits must be float32 or bfloat16");
     TORCH_CHECK(logits.size(0) > 0 && logits.size(1) > 0, "logits must have non-empty batch and vocabulary dimensions");
-    TORCH_CHECK(logits.size(0) <= std::numeric_limits<uint32_t>::max() &&
+    TORCH_CHECK(logits.size(0) <= std::numeric_limits<int32_t>::max() &&
                     logits.size(1) <= std::numeric_limits<int32_t>::max(),
                 "logits dimensions exceed the DS-Sample kernel's supported range");
     TORCH_CHECK(top_k >= 1 && top_k <= 512 && top_k <= logits.size(1),
