@@ -35,30 +35,30 @@ allocated or freed, rewound sequence), 0 when it can. ``num_valid_rows`` bounds
 the real requests; graph padding appends the rest. ``dst_slot = -1`` means "no
 hot slot" (null).
 
-Host refill: neither kernel reads the host pool. LIM's request-level miss plan
-(``miss_src_ids`` source token ids, ``miss_dst_slots`` hot slots,
-``miss_counts``) is turned into host and hot row ids and copied by the backend's
-own ``hisparse_gather_compact``, the resolver's ``swap_in`` staging, on the index
-group's copy stream. Copy-SFA then runs with zero miss and copy counts and a
-one-page device buffer in place of the host pool: it computes attention over the
-resident pages and the refilled hot slots only.
+Host refill: Copy-SFA reads the host pool itself. LIM's request-level miss
+plan (``miss_src_ids`` source token ids, ``miss_dst_slots`` hot slots,
+``miss_counts``) is handed to the kernel as its ``copy_*`` lists together
+with the host pool as a device-address view of its pinned registration: one
+launch refills the hot slots from it and computes the attention.
 
 Copy-SFA v2 (``_copysfa_v2_requested``): routing through the rewritten upstream
 operator ``torch.ops.copy_sfa_hisparse``, an independent custom-op package with
-a byte-identical keyword contract; LIM stays on the delivered package. The
-operator is loaded at engine init and requires its vendor directory on
-``ASCEND_CUSTOM_OPP_PATH`` before process start.
+a byte-identical keyword contract; LIM and the host-address view stay on the
+delivered package. The operator is loaded at engine init and requires its
+vendor directory on ``ASCEND_CUSTOM_OPP_PATH`` before process start.
 """
 
 from __future__ import annotations
 
 import importlib
 import os
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
@@ -95,6 +95,14 @@ _NATIVE_PACKAGE = "nanovllm.ops"
 _NATIVE_NAMESPACE = "nanovllm_dsa"
 _NATIVE_LIM = "fused_quant_lightning_indexer_manage"
 _NATIVE_COPY_SFA = "hisparse_fused_copy_sfa_c8"
+_NATIVE_HOST_VIEW = "hisparse_c8_host_view"
+
+# Opening the host mapping is where the ranks of one instance race: they reach
+# their first Copy-SFA together and touch the same named IPC object (see
+# AscendHiSparseFusedOps._host_view).
+_HOST_VIEW_STAGGER_SECONDS = 0.05
+_HOST_VIEW_RETRIES = 5
+_HOST_VIEW_BACKOFF_SECONDS = 1.0
 
 
 def fused_ops_enabled() -> bool:
@@ -104,8 +112,8 @@ def fused_ops_enabled() -> bool:
 
 # The rewritten upstream Copy-SFA operator: an independent CANN custom-op
 # package whose ``torch.ops.copy_sfa_hisparse`` entry point takes the same
-# keyword arguments as the delivered v1 call. LIM stays on the delivered
-# package either way.
+# keyword arguments as the delivered v1 call. LIM and the host-address view
+# stay on the delivered package either way.
 _COPYSFA_V2_PACKAGE = "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
 
 
@@ -139,10 +147,14 @@ def host_block_table(cache: HiSparseCacheHandle) -> torch.Tensor | None:
     return cache.host_block_table
 
 
+def _rank_in_group() -> int:
+    return get_tp_group().rank_in_group
+
+
 def _missing_native_ops(namespace: Any, *, v2: bool = False) -> list[str]:
     # With v2, Copy-SFA itself comes from the rewritten package; the delivered
-    # one only has to provide LIM.
-    required = (_NATIVE_LIM,) if v2 else (_NATIVE_LIM, _NATIVE_COPY_SFA)
+    # one has to provide LIM and the host-address view.
+    required = (_NATIVE_LIM, _NATIVE_HOST_VIEW) if v2 else (_NATIVE_LIM, _NATIVE_COPY_SFA, _NATIVE_HOST_VIEW)
     return [name for name in required if not hasattr(namespace, name)]
 
 
@@ -255,23 +267,11 @@ class AscendHiSparseFusedOps:
         self._last_seq = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
-        # Host refill of LIM's miss plan: per listed entry the host row
-        # (source page * 128 + offset) and the hot row (hot page * 128 + offset),
-        # plus each request's entry count. Rebuilt once per forward after LIM.
-        self.stage_src = torch.full((reqs, LIM_UNION_ROWS), -1, dtype=torch.int32, device=device)
-        self.stage_dst = torch.full_like(self.stage_src, -1)
-        self.stage_counts = torch.zeros(reqs, dtype=torch.int32, device=device)
         self._request_rows = torch.arange(reqs, dtype=torch.int32, device=device)
-        # One recorded event per layer runtime: a layer's attention waits for
-        # its own refill, the way Core's swap_in waits for its staged rows.
-        self._stage_events: dict[HiSparseRuntime, torch.Event] = {}
-        # Copy-SFA copies nothing: it gets zero miss and copy counts and a
-        # one-page device buffer where the host pool used to be, so it never
-        # dereferences Host memory. Its copy lists are all null (-1).
-        self.no_miss = torch.zeros(rows, dtype=torch.int32, device=device)
-        self.no_copy = torch.full((reqs, 1, LIM_UNION_ROWS), -1, dtype=torch.int32, device=device)
-        self.no_copy_counts = torch.zeros(reqs, dtype=torch.int32, device=device)
-        self.dram_stub = torch.zeros((1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES), dtype=torch.int8, device=device)
+        # The host mapping Copy-SFA last read, and whether this process has
+        # opened one yet (see _host_view).
+        self._host_view_key: tuple[Any, int] | None = None
+        self._host_view_opened = False
         # The plan of the forward in progress: built by the group leader,
         # reused by its followers (see plan_for_forward).
         self._plan_context: Any = None
@@ -753,78 +753,42 @@ class AscendHiSparseFusedOps:
             logger.debug("[hisparse] LIM first-call arg shapes %s", shapes)
             self._first_call_logged = True
         native.fused_quant_lightning_indexer_manage(**lim_args)
-        # LIM's miss plan is final from here: turn it into the row ids that the
-        # host refill of every layer in the group consumes.
-        self._plan_staging(plan, cache)
         return self.topk_src[rows]
 
-    # ------------------------------------------------------------ host refill
-    def _plan_staging(self, plan: FusedPlan, cache: HiSparseCacheHandle) -> None:
-        """Turn LIM's request-level miss plan into the row ids of the host refill.
-
-        LIM lists source token ids and hot logical slots. The backend's gather
-        takes a host row (source page * block_size + offset) and a hot row (hot
-        page * block_size + offset) instead. The source page comes from the
-        plan's source table; the hot page from the plan's hot table, which is
-        scaled by the HMA page stride for the kernels and is unscaled again
-        here. Only the first ``miss_counts[b]`` entries of a row are consumed:
-        LIM leaves the rest, and the whole plan of a padded request, at their
-        previous values, so every lookup is clamped and padded rows get a zero
-        count.
-        """
-        requests = plan.num_decodes
-        rows = slice(None, requests)
-        block = plan.block_size
-        tokens = self.miss_src[rows, 0]
-        slots = self.miss_dst[rows, 0]
-        safe_tokens = tokens.clamp_min(0)
-        safe_slots = slots.clamp_min(0)
-        last_page = plan.source_table.shape[1] - 1
-        token_pages = (safe_tokens // block).clamp_max(last_page).to(torch.int64)
-        slot_pages = (safe_slots // block).clamp_max(last_page).to(torch.int64)
-        source_pages = plan.source_table.gather(1, token_pages)
-        hot_pages = plan.hot_table.gather(1, slot_pages)
-        hot = cache.runtime.hot
-        page_stride = hot.attention_block_stride // hot.block_size
-        if page_stride > 1:
-            hot_pages = hot_pages // page_stride
-        null = self.resident_null_block
-        valid = (tokens >= 0) & (slots >= 0)
-        valid &= (source_pages >= 0) & (source_pages != null)
-        valid &= (hot_pages >= 0) & (hot_pages != null)
-        self.stage_src[:requests].copy_(torch.where(valid, source_pages * block + safe_tokens % block, -1))
-        self.stage_dst[:requests].copy_(torch.where(valid, hot_pages * block + safe_slots % block, -1))
-        # Padded rows follow num_valid_rows: LIM keeps their previous output.
-        active = self._request_rows[:requests] < plan.num_valid_rows
-        self.stage_counts[:requests].copy_(torch.where(active, self.miss_counts[:requests], 0))
-
-    def _refill_hot(self, plan: FusedPlan, cache: HiSparseCacheHandle) -> None:
-        """Copy this layer's planned rows from the host pool into its hot cache.
-
-        Same operator, stream and event discipline as Core's per-layer staging
-        in ``swap_in``: the gather runs on the index group's copy stream once
-        the work already queued on the compute stream (LIM and the row-id plan)
-        is done, and the attention that follows waits for it.
-        """
-        runtime = cache.runtime
-        event = self._stage_events.get(runtime)
-        if event is None:
-            event = self._stage_events[runtime] = torch.Event()
-        compute_stream = torch.accelerator.current_stream()
-        copy_stream = runtime.index_group.copy_stream
-        copy_stream.wait_stream(compute_stream)
-        with copy_stream:
-            runtime.cache_ops.hisparse_gather_compact(
-                runtime.host_cache,
-                runtime.hot.cache,
-                self.stage_src[: plan.num_decodes],
-                self.stage_dst[: plan.num_decodes],
-                self.stage_counts[: plan.num_decodes],
-            )
-            event.record(copy_stream)
-        compute_stream.wait_event(event)
-
     # -------------------------------------------------------------- Copy-SFA
+    def _host_view(
+        self, cache: HiSparseCacheHandle, native: Any, dram: torch.Tensor, device: torch.device
+    ) -> torch.Tensor:
+        """The host pool as the kernel's device-address view.
+
+        Opening the mapping is where the ranks of one instance race: they all
+        reach their first Copy-SFA together and touch the same named IPC
+        object. Stagger this process's first open behind its rank and retry an
+        open that raises. A failure the driver only reports in its own log is
+        not visible from here.
+        """
+        mapping = cache.runtime.cache_ops.host_mapping
+        address = mapping.address_of(dram)
+        if (mapping, address) != self._host_view_key:
+            self._host_view_key = (mapping, address)
+            if not self._host_view_opened:
+                self._host_view_opened = True
+                time.sleep(_HOST_VIEW_STAGGER_SECONDS * _rank_in_group())
+            for attempt in range(_HOST_VIEW_RETRIES + 1):
+                try:
+                    return native.hisparse_c8_host_view(dram, address, device)
+                except (RuntimeError, ImportError) as error:
+                    if attempt == _HOST_VIEW_RETRIES:
+                        raise
+                    logger.warning(
+                        "[hisparse] opening the host pool for Copy-SFA failed (%s); retry %d of %d",
+                        error,
+                        attempt + 1,
+                        _HOST_VIEW_RETRIES,
+                    )
+                    time.sleep(_HOST_VIEW_BACKOFF_SECONDS)
+        return native.hisparse_c8_host_view(dram, address, device)
+
     def copy_sfa(
         self,
         plan: FusedPlan,
@@ -833,27 +797,34 @@ class AscendHiSparseFusedOps:
         query_rope: torch.Tensor | None,
         scale: float,
     ) -> torch.Tensor:
-        """Refill this layer's hot rows, then run Copy-SFA on the decode rows.
+        """Run Copy-SFA for this layer's decode rows; ``[T,N,512]``.
 
-        The kernel only computes attention, over the resident pages and the hot
-        slots the refill has just filled: it receives zero miss and copy counts
-        and ``dram_stub`` in place of the host pool. ``[T,N,512]``.
+        The kernel refills the hot slots from the host pool itself, by LIM's
+        request-level plan, and computes the attention in the same launch.
         """
         payload = self._ensure_payload(query.dtype)
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
         assert query_rope is not None, "Copy-SFA requires RoPE queries"
-        # Resident and hot block ids address the same dense page alias of the
-        # layer slab (the tables carry scaled ids).
-        hbm_bytes = cache.runtime.hot.attention_cache.view(torch.int8).unsqueeze(-2)
-        if hbm_bytes.shape[-1] != C8_ROW_BYTES:
-            raise ValueError("HiSparse Copy-SFA requires packed 656-byte C8 rows in the hot cache")
-        self._refill_hot(plan, cache)
+        hot = cache.runtime.hot
+        host = cache.runtime.host_cache
+        # Both caches hold packed C8 rows. Resident and hot block ids address the
+        # same dense page alias of the layer slab (the tables carry scaled ids).
+        hbm_bytes = hot.attention_cache.view(torch.int8).unsqueeze(-2)
+        if (
+            hbm_bytes.shape[-1] != C8_ROW_BYTES
+            or host.shape[0] % LIM_CACHE_BLOCK_SIZE
+            or host.shape[-1] * host.element_size() != C8_ROW_BYTES
+        ):
+            raise ValueError("HiSparse Copy-SFA requires packed 656-byte C8 rows in the hot and host caches")
+        # The host cache is pinned and registered: the kernel reads it through
+        # its device address and writes the misses into the hot slots.
+        dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
         out = payload[rows][:tokens]
         copy_sfa_args = dict(
             query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
             hbm_kv_bytes=hbm_bytes,
-            dram_kv_bytes=self.dram_stub,
+            dram_kv_bytes=self._host_view(cache, native, dram, query.device),
             source_block_table=plan.source_table,
             resident_block_table=plan.resident_table,
             hot_block_table=plan.hot_table,
@@ -862,10 +833,10 @@ class AscendHiSparseFusedOps:
             is_first_fill=plan.is_first_fill,
             topk_src_ids=self.topk_src[rows],
             topk_dst_slots=self.topk_dst[rows],
-            topk_miss_counts=self.no_miss[rows],
-            copy_src_ids=self.no_copy[: plan.num_decodes],
-            copy_dst_slots=self.no_copy[: plan.num_decodes],
-            copy_counts=self.no_copy_counts[: plan.num_decodes],
+            topk_miss_counts=self.topk_miss_counts[rows],
+            copy_src_ids=self.miss_src[: plan.num_decodes],
+            copy_dst_slots=self.miss_dst[: plan.num_decodes],
+            copy_counts=self.miss_counts[: plan.num_decodes],
             scale_value=float(scale),
             attention_out=out,
             # The same Resident null marker as the LIM call; the source table
