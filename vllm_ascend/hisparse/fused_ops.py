@@ -769,6 +769,7 @@ class AscendHiSparseFusedOps:
             }
             logger.debug("[hisparse] LIM first-call arg shapes %s", shapes)
             self._first_call_logged = True
+        logger.info_once("[hisparse] fused decode forward executed (LIM live)")
         native.hisparse_fused_quant_lightning_indexer_manage(**lim_args)
         return self.topk_src[rows]
 
