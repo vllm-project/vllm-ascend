@@ -95,6 +95,13 @@ def test_scheduler_receipt_requires_actual_release(tmp_path, producer):
     proof = json.loads((tmp_path / "pull.json").read_text())
     assert proof["clean"] and proof["sequence"] == 5
     assert proof["requests"] == {"req": {"completed": True}}
+    detached = writer.snapshot(scheduler, manager)
+    detached["requests"]["req"]["completed"] = False
+    assert writer.snapshot(scheduler, manager)["requests"] == proof["requests"]
+    manager.block_pool.get_num_free_blocks = lambda: 10
+    assert not writer.publish(scheduler, manager)
+    assert writer.snapshot(scheduler, manager)["failure"] == "invalid_block_pool"
+    manager.block_pool.get_num_free_blocks = lambda: 9
     thread.lease_expired = thread.notification_failed = True
     assert not writer.publish(scheduler, manager)
     assert json.loads((tmp_path / "pull.json").read_text())["failure"] == (
@@ -112,3 +119,16 @@ def test_private_bounded_non_replayable_receipts(tmp_path):
         writer.record(key, completed=True)
         writer.record(key, completed=True)
         assert writer.failure == failure
+
+
+def test_positive_allocation_and_successful_receive_are_both_required(tmp_path):
+    tmp_path.chmod(0o700)
+    writer = PullReceipts(str(tmp_path))
+    writer.record("d", external_tokens=16)
+    assert not writer.received("d")
+    writer.record("d", failed=False)
+    assert writer.received("d")
+    writer.record("recompute", failed=False, external_tokens=0)
+    writer.record("failed", failed=True, external_tokens=16)
+    assert not writer.received("recompute")
+    assert not writer.received("failed")

@@ -100,21 +100,35 @@ class PullReceipts:
         ):
             raise ValueError("pull_receipt_dir must be an absolute private directory owned by the scheduler user")
         self.sequence = 0
-        self.requests: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+        self._requests: dict[str, dict[str, Any]] = {}
         self.failure: str | None = None
 
     def record(self, request_id: str, **fields) -> None:
-        if self.failure is not None:
-            return
-        if len(request_id) > 256 or (request_id not in self.requests and len(self.requests) >= 16384):
-            self.failure = "overflow"
-            return
-        row = self.requests.setdefault(request_id, {})
-        if row.keys() & fields.keys():
-            self.failure = "duplicate"
-        row.update(fields)
+        with self._lock:
+            if self.failure is not None:
+                return
+            if len(request_id) > 256 or (request_id not in self._requests and len(self._requests) >= 16384):
+                self.failure = "overflow"
+                return
+            row = self._requests.setdefault(request_id, {})
+            if row.keys() & fields.keys():
+                self.failure = "duplicate"
+                return
+            row.update(fields)
+
+    def received(self, request_id: str) -> bool:
+        with self._lock:
+            row = self._requests.get(request_id, {})
+            return row.get("external_tokens", 0) > 0 and row.get("failed") is False
 
     def snapshot(self, scheduler, manager) -> dict[str, Any]:
+        # The EngineCore scheduler owns the cache manager. External controllers
+        # read the published file, never live cache objects on an API thread.
+        with self._lock:
+            requests = {key: row.copy() for key, row in self._requests.items()}
+            failure = self.failure
+            sequence = self.sequence
         pending = {
             "send": len(scheduler._reqs_need_send),
             "recv": len(scheduler._reqs_need_recv),
@@ -124,7 +138,6 @@ class PullReceipts:
         sender = scheduler._sending_thread
         receiver = scheduler._recving_thread
         heartbeat = scheduler._heartbeat_thread
-        failure = self.failure
         if scheduler.kv_transfer_config.is_kv_producer:
             if sender is None or not sender.is_alive():
                 failure = "sender_unavailable"
@@ -151,21 +164,28 @@ class PullReceipts:
         else:
             # A DONE can reach the scheduler before the engine frees its blocks.
             pool = manager.block_pool
-            pending["owned_blocks"] = pool.num_gpu_blocks - pool.get_num_free_blocks() - 1
-            pending["owners"] = sum(any(manager.get_block_ids(key)) for key in self.requests)
+            # Match BlockPool.reset_prefix_cache: the null block is never free.
+            used = pool.num_gpu_blocks - pool.get_num_free_blocks()
+            if used < 1:
+                failure = "invalid_block_pool"
+            pending["owned_blocks"] = max(0, used - 1)
+            pending["owners"] = sum(any(manager.get_block_ids(key)) for key in requests)
         return dict(
             version=1,
-            sequence=self.sequence,
+            sequence=sequence,
             engine_id=str(scheduler.engine_id),
             role=scheduler.kv_transfer_config.kv_role,
             failure=failure,
             pending=pending,
-            requests=self.requests.copy(),
+            requests=requests,
             clean=failure is None and not any(pending.values()),
         )
 
     def publish(self, scheduler, manager) -> bool:
-        self.sequence += 1
+        # A reset cannot forgive forced release or forget the old IDs. A new
+        # process and private directory start a new ledger after a fault.
+        with self._lock:
+            self.sequence += 1
         status = self.snapshot(scheduler, manager)
         with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as out:
             json.dump(status, out)

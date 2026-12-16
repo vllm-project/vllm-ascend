@@ -636,13 +636,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             return False, None
         if self.receipts is not None and self.kv_transfer_config.is_kv_consumer:
             normal = request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
-            row = self.receipts.requests.get(request.request_id, {})
             consumed = bool(
                 normal
                 and not request.num_preemptions
                 and request.output_token_ids
-                and row.get("external_tokens", 0) > 0
-                and row.get("failed") is False
+                and self.receipts.received(request.request_id)
             )
             self.receipts.record(request.request_id, consumed=consumed, status=request.status.name)
         # Keep renewing in-flight READs even after client cancellation. Their
