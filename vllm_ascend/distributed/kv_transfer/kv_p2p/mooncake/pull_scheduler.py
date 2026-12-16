@@ -662,15 +662,6 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         prompt_len = len(prompt_token_ids)
         computed_block_ids = self._get_transfer_block_ids(block_ids, prompt_len)
         num_computed_blocks = sum(len(group_block_ids) for group_block_ids in computed_block_ids)
-        # TEMP-DIAG: dump the delay decision inputs (revert after rc0 round).
-        print(
-            f"[DIAG-rf] req={request.request_id} status={request.status} "
-            f"do_remote_decode={bool(params and params.get('do_remote_decode'))} "
-            f"prompt_len={prompt_len} raw_groups={[len(g) for g in block_ids]} "
-            f"computed_groups={[len(g) for g in computed_block_ids]} "
-            f"delay={num_computed_blocks > 0}",
-            flush=True,
-        )
         delay_free_blocks = num_computed_blocks > 0
         if delay_free_blocks:
             logger.info(

@@ -77,12 +77,16 @@ def _preserve_global_kv_state():
 @pytest.mark.parametrize("speculative_method", [None, "mtp", "dspark"])
 def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_connector, block_size, monkeypatch):
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
-    if kv_connector not in KVConnectorFactory._registry:
-        KVConnectorFactory.register_connector(
-            kv_connector,
-            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
-            CONNECTOR_CLASSES[kv_connector],
-        )
+    # vLLM v0.36.0rc0 registers its own V1 "MooncakePullConnector", so the name
+    # is already present and would resolve to the upstream connector (whose
+    # scheduler has no prefill-token truncation). Claim both names for the
+    # Ascend pull scheduler so this regression always exercises our connector.
+    KVConnectorFactory._registry.pop(kv_connector, None)
+    KVConnectorFactory.register_connector(
+        kv_connector,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        CONNECTOR_CLASSES[kv_connector],
+    )
     config = create_vllm_config(
         max_num_batched_tokens=2 * block_size,
         block_size=block_size,
@@ -131,14 +135,6 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
             block_hasher=get_request_block_hasher(hash_size, sha256, config.num_hash_lookahead_tokens),
         )
         scheduler.add_request(request)
-        # TEMP-DIAG: what did the factory resolve on this lane?
-        print(
-            f"[DIAG-add] req={req_id} connector={type(scheduler.connector).__name__} "
-            f"scheduler={type(scheduler.connector.connector_scheduler).__name__} "
-            f"need_truncate={scheduler.connector.connector_scheduler.need_truncate} "
-            f"params={request.kv_transfer_params} prompt={request.num_prompt_tokens}",
-            flush=True,
-        )
         starts = []
         for _ in range(12):
             output = scheduler.schedule()
@@ -154,23 +150,7 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
                 output = scheduler.schedule()
                 result = create_model_runner_output([])
                 result.kv_connector_output = KVConnectorOutput(finished_sending={req_id})
-                try:
-                    scheduler.update_from_output(output, result)
-                except AssertionError:
-                    # TEMP-DIAG: dump scheduler state at the rc0 assert site.
-                    print(
-                        f"[DIAG-test] req={req_id} status={request.status} "
-                        f"prompt={request.num_prompt_tokens} computed={request.num_computed_tokens} "
-                        f"max_tokens={request.max_tokens} in_requests={req_id in scheduler.requests} "
-                        f"connector={type(scheduler.connector).__name__} "
-                        f"scheduler={type(scheduler.connector.connector_scheduler).__name__} "
-                        f"need_truncate={scheduler.connector.connector_scheduler.need_truncate} "
-                        f"params={request.kv_transfer_params} "
-                        f"kv_transfer_req_ids={sorted(scheduler._kv_transfer_req_ids)} "
-                        f"finished_req_ids={sorted(scheduler.finished_req_ids)}",
-                        flush=True,
-                    )
-                    raise
+                scheduler.update_from_output(output, result)
                 scheduler.schedule()
                 break
         assert request.is_finished()
