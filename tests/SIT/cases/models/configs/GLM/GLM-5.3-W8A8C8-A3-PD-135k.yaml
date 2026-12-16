@@ -18,7 +18,7 @@ config:
     dp_size_local: 1
     dp_rank_start: 0
     tp_size: 1
-    pcp_size: 16
+    cp_size: 16
     pp_size: 2
     nnodes: 2
     node_rank: 0
@@ -34,7 +34,7 @@ config:
     dp_size_local: 1
     dp_rank_start: 0
     tp_size: 1
-    pcp_size: 16
+    cp_size: 16
     pp_size: 2
     nnodes: 2
     node_rank: 1
@@ -103,7 +103,7 @@ templates:
       - "--tensor-parallel-size"
       - "${TP_SIZE}"
       - "--prefill-context-parallel-size"
-      - "${PCP_SIZE}"
+      - "${CP_SIZE}"
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--distributed-executor-backend"
@@ -170,7 +170,7 @@ templates:
       - "--tensor-parallel-size"
       - "${TP_SIZE}"
       - "--prefill-context-parallel-size"
-      - "${PCP_SIZE}"
+      - "${CP_SIZE}"
       - "--pipeline-parallel-size"
       - "${PP_SIZE}"
       - "--distributed-executor-backend"
