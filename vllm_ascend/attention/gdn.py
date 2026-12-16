@@ -451,8 +451,10 @@ def _bound_gdn_state_slots(
     """
     if index is None or num_slots <= 0 or index.numel() == 0:
         return index
-    valid = (index >= 0) & (index < num_slots)
-    torch.where(valid, index, torch.full_like(index, NULL_BLOCK_ID), out=index)
+    # ``masked_fill_`` avoids the ``full_like`` temporary this hot path would
+    # otherwise allocate on every step.
+    invalid = (index < 0) | (index >= num_slots)
+    index.masked_fill_(invalid, NULL_BLOCK_ID)
     return index
 
 
