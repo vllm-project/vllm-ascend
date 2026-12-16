@@ -335,7 +335,7 @@ def test_local_dp_batch_requires_safe_dispatch(megamoe_producer, monkeypatch, se
     )
 
 
-@pytest.mark.parametrize("case", ["dspark", "dflash", "eagle", "dynamic", "adaptive", "standalone", "custom"])
+@pytest.mark.parametrize("case", ["dspark", "dflash", "eagle", "standalone", "custom"])
 def test_parallel_draft_replay_vote(megamoe_producer, monkeypatch, case):
     config = megamoe_producer
     if case == "standalone":
@@ -344,10 +344,7 @@ def test_parallel_draft_replay_vote(megamoe_producer, monkeypatch, case):
     spec = object.__new__(SpeculativeConfig)
     spec.method = case if case in ("dflash", "eagle") else "dspark"
     spec.custom_method = "custom" if case == "custom" else None
-    spec.enforce_eager = True
     spec.draft_model_config = SimpleNamespace()
-    spec.num_speculative_tokens_per_batch_size = [(1, 8, 5)] if case == "dynamic" else None
-    spec.enable_adaptive_verification = case == "adaptive"
     config.speculative_config = spec
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
     local_batch = utils.can_use_local_dp_batch(config)

@@ -1621,16 +1621,12 @@ def can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
     if kv is None or not kv.is_kv_producer:
         return False
 
-    # Built-in fixed-width parallel drafters rebuild their uniform DP batch
-    # from the maximum request count. Other drafters may reuse target token counts.
+    # Built-in parallel drafters inherit the target's graph mode and rebuild
+    # their uniform DP batch from the maximum request count. vLLM fixes K for MoE DP.
     parallel = vllm_config.parallel_config
     return (
         spec.custom_method is None
         and spec.speculator_config.parallel_drafting
-        and spec.enforce_eager is True
-        and not spec.uses_dynamic_speculative_decoding()
-        and not spec.enable_adaptive_verification
-        and parallel.data_parallel_size > 1
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
     )
