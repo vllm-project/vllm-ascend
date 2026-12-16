@@ -113,55 +113,24 @@ def test_sgmv_wrappers_drop_unused_batch_metadata() -> None:
     assert expand.call_args_list[1].args == (inputs, b_weights, indices, seq_len, expand_out, 8, 16)
 
 
-def test_lora_is_capturing_v1_forward_context() -> None:
-    fake_npu = SimpleNamespace(is_current_stream_capturing=lambda: False)
+@pytest.mark.parametrize(
+    "has_context,extra_capturing,stream_capturing,expected",
+    [
+        (True, True, False, True),
+        (True, False, True, True),
+        (True, False, False, False),
+        (True, None, False, False),
+        (False, None, True, True),
+    ],
+)
+def test_lora_is_capturing(has_context, extra_capturing, stream_capturing, expected) -> None:
+    fake_npu = SimpleNamespace(is_current_stream_capturing=lambda: stream_capturing)
     with (
-        patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=SimpleNamespace(capturing=True)),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=None)),
+        patch.object(lora_ops, "is_forward_context_available", return_value=has_context),
+        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=extra_capturing)),
         patch.object(torch, "npu", fake_npu, create=True),
     ):
-        assert lora_ops._lora_is_capturing() is True
-
-    with (
-        patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=SimpleNamespace(capturing=False)),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
-        patch.object(torch, "npu", fake_npu, create=True),
-    ):
-        assert lora_ops._lora_is_capturing() is False
-
-
-def test_lora_is_capturing_v2_forward_context_without_capturing_attr() -> None:
-    # V2 ForwardContext does not define a `.capturing` attribute; `_lora_is_capturing()`
-    # must not short-circuit on AttributeError before checking `_EXTRA_CTX` or stream capture.
-    v2_fc = SimpleNamespace(additional_kwargs={})
-    fake_npu_idle = SimpleNamespace(is_current_stream_capturing=lambda: False)
-    fake_npu_capturing = SimpleNamespace(is_current_stream_capturing=lambda: True)
-
-    with (
-        patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=True)),
-        patch.object(torch, "npu", fake_npu_idle, create=True),
-    ):
-        assert lora_ops._lora_is_capturing() is True
-
-    with (
-        patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
-        patch.object(torch, "npu", fake_npu_capturing, create=True),
-    ):
-        assert lora_ops._lora_is_capturing() is True
-
-    with (
-        patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=None)),
-        patch.object(torch, "npu", fake_npu_idle, create=True),
-    ):
-        assert lora_ops._lora_is_capturing() is False
+        assert lora_ops._lora_is_capturing() is expected
 
 
 @pytest.mark.parametrize("single_lora_slot", [True, False])

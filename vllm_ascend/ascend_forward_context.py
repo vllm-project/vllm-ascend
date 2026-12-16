@@ -203,10 +203,6 @@ def set_ascend_forward_context(
 
         forward_context.in_profile_run = in_profile_run
 
-        # NOTE: This cannot be set using set_forward_context
-        # due to multiple warmups before actual capturing
-        forward_context.capturing = False
-
         # TODO: remove it when fia merge in fiav2
         forward_context.sinks = has_sinks
 
