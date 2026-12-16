@@ -11,6 +11,9 @@ extern "C" int launch_moon_filter(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_
                                   uint32_t, float);
 
 namespace {
+constexpr int64_t kStatusWords = 8;
+constexpr int64_t kScratchWords = 9216 / sizeof(int32_t);
+constexpr int64_t kRowWords = kStatusWords + kScratchWords;
 using Result = std::tuple<at::Tensor, at::Tensor>;
 
 int64_t vector_cores() {
@@ -41,7 +44,7 @@ Result moon_meta(const at::Tensor& logits, const at::Tensor& k, const std::optio
   check(k, at::kInt);
   if (p) check(*p, at::kFloat);
   // One 32-byte status block and 9216 bytes of scratch per row in a single allocation.
-  auto state = at::empty_symint(c10::SymDimVector{rows * 2312}, logits.options().dtype(at::kInt));
+  auto state = at::empty_symint(c10::SymDimVector{rows * kRowWords}, logits.options().dtype(at::kInt));
   return {at::empty_like(logits), state};
 }
 
@@ -51,15 +54,22 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
   auto stream = c10_npu::getCurrentNPUStream().stream();
   at_npu::native::OpCommand cmd;
   cmd.Name("moon_filter");
+  auto ptr = [](const at::Tensor& t) {
+    auto data = static_cast<uint8_t*>(t.data_ptr());
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(data) % 32 == 0, "Moon requires 32-byte aligned inputs");
+    return data;
+  };
+  uint32_t rows = logits.size(0);
+  // Queue only addresses. Capturing tensor handles here retains entire batches
+  // in the NPU command queue. The buffers are allocated on the launch stream.
+  auto input = ptr(logits);
+  auto output = ptr(std::get<0>(result));
+  auto state = ptr(std::get<1>(result));
+  auto ks = ptr(k);
+  auto ps = p ? ptr(*p) : nullptr;
+  uint32_t blocks = std::min<int64_t>(32 * rows, vector_cores());
   cmd.SetCustomHandler([=]() -> int {
-    auto ptr = [](const at::Tensor& t) {
-      auto data = static_cast<uint8_t*>(t.data_ptr());
-      TORCH_CHECK(reinterpret_cast<uintptr_t>(data) % 32 == 0, "Moon requires 32-byte aligned inputs");
-      return data;
-    };
-    uint32_t rows = logits.size(0);
-    return launch_moon_filter(ptr(logits), ptr(std::get<0>(result)), ptr(std::get<1>(result)), ptr(k),
-                              p ? ptr(*p) : nullptr, rows, std::min<int64_t>(32 * rows, vector_cores()), stream,
+    return launch_moon_filter(input, output, state, ks, ps, rows, blocks, stream,
                               248320, -std::numeric_limits<float>::infinity());
   });
   cmd.Run();
