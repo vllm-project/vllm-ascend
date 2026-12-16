@@ -290,7 +290,7 @@ def test_shared_kv_reader_uses_producer_cache(head_size, use_bnsd, state):
     impl.kv_sharing_target_layer_name = "model.layers.14.self_attn.attn"
     impl.key_cache = None
     impl.value_cache = None
-    impl.use_bnsd_kv_cache = use_bnsd
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBHNC" if use_bnsd else "LBNHC"))
     impl.attn_type = attn_module.AttentionType.DECODER
     impl.sinks = None
     impl.sliding_window = None
@@ -306,6 +306,7 @@ def test_shared_kv_reader_uses_producer_cache(head_size, use_bnsd, state):
         num_actual_tokens=5,
         actual_seq_lengths_q=[2, 5],
         seq_lens_list=[2, 3],
+        # FIA is mocked, so CPU tensors suffice to check the cache and sequence lengths passed to it.
         seq_lens=torch.tensor([2, 3]),
         block_tables=torch.tensor([[2], [0]], dtype=torch.int32),
         max_query_len=3,

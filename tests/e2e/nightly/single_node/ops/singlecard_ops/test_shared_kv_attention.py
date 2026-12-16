@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import (
@@ -55,7 +56,8 @@ def test_shared_kv_attention_matches_dense_reference(head_size, sliding_window, 
     impl.kv_sharing_target_layer_name = "producer"
     impl.key_cache = key_cache.npu()
     impl.value_cache = value_cache.npu()
-    impl.use_bnsd_kv_cache = False
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
+    impl.attn_type = AttentionType.DECODER
     impl.sinks = None
     impl.sliding_window = sliding_window
     impl.num_heads = num_heads

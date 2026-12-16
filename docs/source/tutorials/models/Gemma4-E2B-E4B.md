@@ -116,6 +116,8 @@ fewshot-as-multiturn、batch 8、关闭 thinking，默认最多生成 256 token�
 | E2B | 0.54 | 0.66 |
 | E4B | 0.73 | 0.80 |
 
+表中为本次实测值。E2B 配置文件中 strict-match 的回归参考值为 0.53。
+
 ```shell
 python -m pytest -s tests/e2e/models/test_lm_eval_correctness.py \
   --config tests/e2e/models/configs/gemma-4-E2B-it.yaml
