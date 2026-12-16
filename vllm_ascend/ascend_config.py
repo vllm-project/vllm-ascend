@@ -1899,8 +1899,8 @@ class SparseKVOffloadConfig:
     use_fp8_kv_cache: bool = True
     echo_prefetch_mode: Literal["split_oproj_prolog", "overlap", "serial"] = "split_oproj_prolog"
     oproj_split_pct: int = 100
-    oproj_prefetch_aivs: int = 4
-    prolog_prefetch_aivs: int = 4
+    oproj_prefetch_aivs: int = 64
+    prolog_prefetch_aivs: int = 64
     wait_oproj_prefetch_after_matmul: bool = False
 
     @property
