@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prefix lookup and output construction shared by copied schedulers."""
+"""KV cache handling and output construction shared by copied schedulers."""
 
 from __future__ import annotations
 
@@ -47,6 +47,16 @@ def get_prefix_cache_hit(scheduler: Scheduler, request: Request) -> tuple[KVCach
             request, max_cache_hit_length
         )
     return blocks, local, external, load_async
+
+
+def get_loaded_kv_group_ids(scheduler: Scheduler, request: Request, num_computed_tokens: int) -> tuple[int, ...]:
+    """Return the groups an async KV load will populate so allocation skips zeroing them."""
+    connector = scheduler.connector
+    if connector is None:
+        return ()
+    if vllm_version_is("0.35.0"):
+        return connector.get_loaded_kv_cache_group_ids(request)
+    return connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
 
 
 def make_cached_request_data(

@@ -46,7 +46,12 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
-from vllm_ascend.core.scheduler_output import get_prefix_cache_hit, make_cached_request_data, take_step_cache_operations
+from vllm_ascend.core.scheduler_output import (
+    get_loaded_kv_group_ids,
+    get_prefix_cache_hit,
+    make_cached_request_data,
+    take_step_cache_operations,
+)
 from vllm_ascend.utils import get_ascend_config, vllm_version_is
 
 
@@ -809,21 +814,15 @@ class RecomputeScheduler(Scheduler):
                     num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
 
                 reserved_blocks = 0
+                skip_zeroing_group_ids: tuple[int, ...] = ()
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations), to
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
+                    skip_zeroing_group_ids = get_loaded_kv_group_ids(self, request, num_computed_tokens)
 
-                skip_zeroing_group_ids: tuple[int, ...] = ()
-                if load_kv_async and self.connector is not None:
-                    if vllm_version_is("0.35.0"):
-                        skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids(request)
-                    else:
-                        skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
-                            request, num_computed_tokens
-                        )
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens,
