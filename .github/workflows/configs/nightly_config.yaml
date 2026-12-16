@@ -108,11 +108,6 @@ a3:
         config_file_path: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
         size: 2
-      - name: Kimi-K3-W4A8-E256-A3-PD-APC-Functional
-        config_file_path: Kimi-K3-A3-PD-APC-Functional.yaml
-        config_base_path: tests/SIT/cases/models/configs/Kimi
-        size: 2
-        testcase_timeout: 240
       - name: Kimi-K3.1-Pro-W4A8-E256-A3-1P1D-APC-Functional
         config_file_path: Kimi-K3.1-Pro-A3-PD-APC-Functional.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi

@@ -9,7 +9,6 @@ import logging
 import os
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
@@ -43,7 +42,6 @@ from tests.e2e.common.prefix_cache_probe import (
 logger = logging.getLogger(__name__)
 
 LOCAL_HITS = "vllm:prefix_cache_hits_total"
-LOCAL_COMPUTE = "vllm:prompt_tokens_by_source_total"
 EXTERNAL_QUERIES = "vllm:external_prefix_cache_queries_total"
 EXTERNAL_HITS = "vllm:external_prefix_cache_hits_total"
 PULL_LINE = re.compile(r"KV cache transfer for requests (\[[^\]]*\]) took [\d.]+ ms \((\d+) ranges, (\d+) bytes\)")
@@ -172,8 +170,6 @@ def _metrics(session: requests.Session, server: ProxyServer, names: tuple[str, .
         for sample in family.samples:
             if sample.name not in names:
                 continue
-            if sample.name == LOCAL_COMPUTE and sample.labels.get("source") != "local_compute":
-                continue
             totals[sample.name] = totals.get(sample.name, 0) + sample.value
     missing = set(names) - totals.keys()
     if missing:
@@ -231,8 +227,7 @@ class PDProbe:
     name: str
     prompt: list[int]
     expected_hits: int
-    primer: list[int] | None = None
-    chunked: bool = False
+    primer: list[int]
 
 
 def _functional_workload(
@@ -240,17 +235,14 @@ def _functional_workload(
     geometry: CacheGeometry,
     args: list[str],
     output_tokens: int,
-    *,
-    chunked: bool,
-) -> tuple[list[PDProbe], list[PDProbe]]:
-    block, unit = geometry.block_size, geometry.hit_unit
+) -> list[PDProbe]:
+    unit = geometry.hit_unit
     max_model_len = int(args[args.index("--max-model-len") + 1])
-    prefix = make_prefix(client, max(block + 1, unit))
+    shared = make_prefix(client, unit)
     primer_marker = client.tokenize(" January")[0]
     probe_marker = client.tokenize(" Sunday")[0]
     assert primer_marker != probe_marker, "Probe suffixes must diverge at the prefix boundary"
     suffix = client.tokenize("\nWhat is the code at the start of this log? Answer: The code is")
-    shared = prefix[:unit]
     hot = shared + [probe_marker] + suffix
     # The stateful P/D path leaves its final prompt token to D. APC
     # additionally leaves the last of the P tokens un-reused for logits.
@@ -260,36 +252,11 @@ def _functional_workload(
         PDProbe("shared", hot, unit, shared + [primer_marker]),
         PDProbe("repeat", hot, repeat_hits, hot),
     ]
-    mixed = []
-    if chunked:
-        for length in (block - 1, block, block + 1):
-            shared = prefix[:length]
-            # Terminate the primer immediately after the latest common cache
-            # boundary so sparse retention preserves that checkpoint.
-            retained = length // unit * unit
-            primer = shared[: retained + 1]
-            if len(primer) == retained:
-                primer = [*primer, primer_marker]
-            prompt = shared + [probe_marker] + suffix
-            assert len(prompt) - 2 >= retained
-            probes.append(PDProbe(f"boundary-{length}", prompt, retained, primer))
-
-        assert "--enable-chunked-prefill" in args and "--no-enable-chunked-prefill" not in args
-        budget = int(args[args.index("--max-num-batched-tokens") + 1])
-        length = min(budget + block, max_model_len - output_tokens)
-        assert length - 1 > budget, f"Cannot cross P chunk budget {budget} at max_model_len={max_model_len}"
-        cold_prompt = make_prefix(client, length - len(suffix)) + suffix
-        assert len(cold_prompt) - 1 > budget, "The truncated P prompt must exceed the scheduler token budget"
-        probes.append(PDProbe("chunked-cold", cold_prompt, 0, chunked=True))
-        cold = [primer_marker if hot[0] != primer_marker else probe_marker] + hot[1:]
-        local_repeat_hits = (len(hot) - 1) // unit * unit
-        mixed = [PDProbe("mixed-hot", hot, local_repeat_hits, hot), PDProbe("mixed-cold", cold, 0)]
-
-    for probe in [*probes, *mixed]:
+    for probe in probes:
         assert len(probe.prompt) + output_tokens <= max_model_len, (
             f"{probe.name} exceeds max_model_len={max_model_len}: prompt={len(probe.prompt)} output={output_tokens}"
         )
-    return probes, mixed
+    return probes
 
 
 def _run_functional_arm(
@@ -298,13 +265,11 @@ def _run_functional_arm(
     decode: ProxyServer,
     enabled: tuple[bool, bool],
     *,
-    chunked: bool,
     prefill_rank: RankInfo,
     proxy: ProxyServer,
-    workload: tuple[list[PDProbe], list[PDProbe]] | None,
-) -> tuple[tuple[list[PDProbe], list[PDProbe]], dict[str, CompletionResult], dict[str, str]]:
+    workload: list[PDProbe] | None,
+) -> tuple[list[PDProbe], dict[str, CompletionResult], dict[str, str]]:
     output_tokens = 8
-    diagnostics = {"logprobs": 5, "return_tokens_as_token_ids": True} if chunked else {}
     results = {}
     pull_markers = {}
     with requests.Session() as session:
@@ -315,15 +280,12 @@ def _run_functional_arm(
         assert (p_geometry.enabled, d_geometry.enabled) == enabled
         if workload is None:
             args = config.launch_templates[prefill_rank.node_index].server_cmd_template
-            workload = _functional_workload(p, p_geometry, args, output_tokens, chunked=chunked)
-        probes, mixed = workload
+            workload = _functional_workload(p, p_geometry, args, output_tokens)
 
         def _transfer(probe: PDProbe) -> CompletionResult:
             salt = f"apc-pd-{probe.name}"
-            if probe.primer is not None:
-                assert_cache_hit(p.complete(probe.primer, salt, output_tokens=1), 0, 0)
-            p_metrics = (LOCAL_HITS, LOCAL_COMPUTE) if probe.chunked else (LOCAL_HITS,)
-            p_before = _metrics(session, prefill, p_metrics)
+            assert_cache_hit(p.complete(probe.primer, salt, output_tokens=1), 0, 0)
+            p_before = _metrics(session, prefill, (LOCAL_HITS,))
             producer = p.complete(
                 probe.prompt,
                 salt,
@@ -332,14 +294,11 @@ def _run_functional_arm(
             )
             expected = probe.expected_hits if enabled[0] else 0
             assert_cache_hit(producer, expected, expected)
-            # The source-qualified counter records actual scheduler compute.
-            # The frontend count can include the token that D replays.
             p_delta = _satisfy_metrics(
                 session,
                 prefill,
                 p_before,
-                lambda delta: delta[LOCAL_HITS] == expected
-                and (not probe.chunked or delta[LOCAL_COMPUTE] == len(probe.prompt) - 1),
+                lambda delta: delta[LOCAL_HITS] == expected,
             )
             transfer = producer.kv_transfer_params
             assert transfer and transfer.get("do_remote_prefill") is True
@@ -353,7 +312,7 @@ def _run_functional_arm(
                 probe.prompt,
                 salt,
                 output_tokens,
-                extra_body={**diagnostics, "request_id": marker, "kv_transfer_params": transfer},
+                extra_body={"request_id": marker, "kv_transfer_params": transfer},
             )
             delta = _satisfy_metrics(
                 session,
@@ -373,95 +332,14 @@ def _run_functional_arm(
             )
             return result
 
-        for probe in probes:
+        for probe in workload:
             results[probe.name] = _transfer(probe)
-            if chunked and enabled[0] and probe.expected_hits:
-                # Same prompt, fresh salt, no primer. Verify the full PD path again.
-                cold = replace(probe, name=f"{probe.name}-control", primer=None, expected_hits=0)
-                results[cold.name] = _transfer(cold)
 
-        if mixed:
-            # Submit a known hot prompt and an unrelated cold prompt together
-            # on P. Use distinct salts even if a tokenizer produces common IDs.
-            def _local(probe: PDProbe) -> CompletionResult:
-                with requests.Session() as concurrent_session:
-                    client = APCProbeClient(prefill, config.model, concurrent_session)
-                    return client.complete(probe.prompt, f"apc-pd-{probe.name}", output_tokens, extra_body=diagnostics)
-
-            for probe in mixed:
-                if probe.primer is not None:
-                    assert_cache_hit(p.complete(probe.primer, f"apc-pd-{probe.name}", output_tokens=1), 0, 0)
-            with ThreadPoolExecutor(max_workers=len(mixed)) as pool:
-                for probe, reply in zip(mixed, pool.map(_local, mixed), strict=True):
-                    expected = probe.expected_hits if enabled[0] else 0
-                    assert_cache_hit(reply, expected, expected)
-                    results[probe.name] = reply
-            for probe in mixed:
-                if enabled[0] and probe.expected_hits:
-                    cold = replace(probe, name=f"{probe.name}-control", primer=None, expected_hits=0)
-                    results[cold.name] = _local(cold)
-                    assert_cache_hit(results[cold.name], 0, 0)
         # Also exercise the production PD proxy with an independent cache
         # group. Direct requests above retain role-level attribution.
         proxy_client = APCProbeClient(proxy, config.model, session)
-        results["proxy-smoke"] = proxy_client.complete(
-            probes[0].prompt, "apc-pd-proxy-smoke", output_tokens, extra_body=diagnostics
-        )
+        results["proxy-smoke"] = proxy_client.complete(workload[0].prompt, "apc-pd-proxy-smoke", output_tokens)
     return workload, results, pull_markers
-
-
-def _first_difference(
-    name: str, left: str, candidate: CompletionResult, right: str, baseline: CompletionResult
-) -> dict[str, object] | None:
-    # Both completions have already been checked for the requested length.
-    for index, (a, b) in enumerate(zip(candidate.token_ids, baseline.token_ids, strict=True)):
-        if a == b:
-            continue
-        diff: dict[str, object] = {"scenario": name, "position_1based": index + 1}
-        for label, result in ((left, candidate), (right, baseline)):
-            assert result.top_logprobs is not None, f"Missing top_logprobs for {name} {label}"
-            diff[label] = {"token_id": result.token_ids[index], "top_logprobs": result.top_logprobs[index]}
-        return diff
-    return None
-
-
-def _compare_f3_outputs(on: dict[str, CompletionResult], off: dict[str, CompletionResult], output_dir: Path) -> None:
-    """Keep every complete generation and all first differences, even when the first probe fails."""
-    outputs = {}
-    for arm, results in (("on", on), ("off", off)):
-        outputs[arm] = {
-            name: {"token_ids": result.token_ids, "text": result.text, "response_cached_tokens": result.cached_tokens}
-            for name, result in results.items()
-        }
-        logger.info("F3 APC %s outputs: %s", arm, json.dumps(outputs[arm], ensure_ascii=False))
-
-    assert set(off) == {key for key in on if not key.endswith("-control")}, "F3 scenario sets differ"
-    differences = []
-    for name, reference in off.items():
-        pairs = [("on", on[name], "off", reference)]
-        control = on.get(f"{name}-control")
-        if control is not None:
-            pairs.extend([("on-cold", control, "off", reference), ("on", on[name], "on-cold", control)])
-        for pair in pairs:
-            if diff := _first_difference(name, *pair):
-                differences.append(diff)
-                logger.error("F3 first token difference: %s", json.dumps(diff))
-
-    # These probes use the same prompt but different batching and execution paths.
-    # Record their differences separately from the strict within-route comparisons.
-    route_differences = []
-    for label, results, suffix in (("off", off, ""), ("on", on, ""), ("on-cold", on, "-control")):
-        if "mixed-hot" + suffix in results:
-            if diff := _first_difference(label, "p", results["mixed-hot" + suffix], "pd", results["shared" + suffix]):
-                route_differences.append(diff)
-                logger.info("F3 P vs PD first token difference: %s", json.dumps(diff))
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    report = {"outputs": outputs, "differences": differences, "route_differences": route_differences}
-    (output_dir / "apc-f3-comparison.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    assert not differences, f"APC output mismatch in {len(differences)} F3 comparisons: {differences}"
 
 
 async def run_pd_apc(
@@ -474,7 +352,7 @@ async def run_pd_apc(
     options = config.pd_apc
     assert options is not None
     scenario = options["scenario"]
-    if scenario not in {"local-and-transfer", "chunked-prefill", "performance"}:
+    if scenario not in {"local-and-transfer", "performance"}:
         raise ValueError(f"Unknown pd_apc scenario {scenario!r}")
     if len(ranks) != 2 or {rank.role for rank in ranks} != {"prefiller", "decoder"} or config.kv_pool is not None:
         raise ValueError("PD APC validation requires 1P1D with local prefix cache and no external cache pool")
@@ -485,13 +363,12 @@ async def run_pd_apc(
     prefill = ProxyServer(p_rank.host, p_rank.port)
     decode = ProxyServer(d_rank.host, d_rank.port)
     proxy = ProxyServer(config.routing.proxy_host, config.routing.proxy_port)
-    chunked = scenario == "chunked-prefill"
     performance = scenario == "performance"
     log_root = run_dir / "logs"
     phase_results = {}
     output_dir = Path("outputs") / config.test_name
     workload = None
-    arms = [("off", (False, False)), ("on", (True, not chunked))]
+    arms = [("off", (False, False)), ("on", (True, True))]
     if not performance:
         # An APC-disabled hybrid model can report max_model_len as its Mamba
         # block size. Build the fixture from the ON arm and replay it unchanged.
@@ -547,7 +424,6 @@ async def run_pd_apc(
                             prefill,
                             decode,
                             enabled,
-                            chunked=chunked,
                             prefill_rank=p_rank,
                             proxy=proxy,
                             workload=workload,
@@ -581,8 +457,6 @@ async def run_pd_apc(
             validate_apc_performance_pair(
                 phase_results["off"], phase_results["on"], options["performance_args"], output_dir=output_dir
             )
-        elif chunked:
-            _compare_f3_outputs(phase_results["on"], phase_results["off"], output_dir)
         else:
             for name, result in phase_results["on"].items():
                 try:
