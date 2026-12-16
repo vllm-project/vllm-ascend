@@ -536,28 +536,21 @@ class TestCaMem(PytestBase):
         mock_ctx.__exit__.return_value = None
 
         with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
-            original_npu_empty_cache = torch.npu.empty_cache
-            original_cuda_empty_cache = torch.cuda.empty_cache
-            original_npu_memory_empty_cache = torch.npu.memory.empty_cache
+            originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+            assert len(originals) >= 3
             with allocator.use_memory_pool(tag="my_tag"):
                 assert allocator.current_tag == "my_tag"
-                assert torch.npu.empty_cache is not original_npu_empty_cache
-                assert torch.cuda.empty_cache is not original_cuda_empty_cache
-                assert torch.npu.memory.empty_cache is not original_npu_memory_empty_cache
-                torch.npu.empty_cache(device="npu:0")
-                torch.cuda.empty_cache(device="npu:0")
-                torch.npu.memory.empty_cache(device="npu:0")
+                for module, name, original in originals:
+                    assert getattr(module, name) is not original
+                    getattr(module, name)(device="npu:0")
             # restore the allocator hook and tag after the context exits
-            assert torch.npu.empty_cache is original_npu_empty_cache
-            assert torch.cuda.empty_cache is original_cuda_empty_cache
-            assert torch.npu.memory.empty_cache is original_npu_memory_empty_cache
+            for module, name, original in originals:
+                assert getattr(module, name) is original
             assert allocator.current_tag == old_tag
 
     def test_use_memory_pool_restores_empty_cache_on_error(self):
         allocator = CaMemAllocator.get_instance()
-        original_npu_empty_cache = torch.npu.empty_cache
-        original_cuda_empty_cache = torch.cuda.empty_cache
-        original_npu_memory_empty_cache = torch.npu.memory.empty_cache
+        originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
         mock_ctx = MagicMock()
         mock_ctx.__enter__.return_value = "data"
         mock_ctx.__exit__.return_value = None
@@ -569,9 +562,33 @@ class TestCaMem(PytestBase):
         ):
             raise RuntimeError("test error")
 
-        assert torch.npu.empty_cache is original_npu_empty_cache
-        assert torch.cuda.empty_cache is original_cuda_empty_cache
-        assert torch.npu.memory.empty_cache is original_npu_memory_empty_cache
+        for module, name, original in originals:
+            assert getattr(module, name) is original
+        assert getattr(allocator, "_empty_cache_guard_depth", 0) == 0
+
+    def test_use_memory_pool_guard_survives_out_of_order_nesting(self):
+        allocator = CaMemAllocator.get_instance()
+        originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+        pool = MagicMock()
+        pool.snapshot.return_value = []
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.return_value = (pool, "allocator")
+        mock_ctx.__exit__.return_value = None
+
+        with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+            outer = allocator.use_memory_pool(tag="outer")
+            inner = allocator.use_memory_pool(tag="inner")
+            outer.__enter__()
+            inner.__enter__()
+            try:
+                # Leave the outer context first: the real empty_cache must stay suppressed.
+                outer.__exit__(None, None, None)
+                for module, name, original in originals:
+                    assert getattr(module, name) is not original
+            finally:
+                inner.__exit__(None, None, None)
+            for module, name, original in originals:
+                assert getattr(module, name) is original
 
     def test_use_memory_pool_keeps_all_pools_per_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()

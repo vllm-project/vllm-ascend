@@ -61,6 +61,10 @@ def unmap_and_release(allocation_handle: HandleType) -> None:
     python_unmap_and_release(*allocation_handle)
 
 
+def _noop_empty_cache(*args, **kwargs) -> None:
+    """Drop-in replacement for empty_cache() while a CaMem pool is active."""
+
+
 # Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
 
@@ -305,15 +309,8 @@ class CaMemAllocator(CuMemAllocator):
         assert isinstance(tag, str)
 
         old_tag = self.current_tag
-        original_npu_empty_cache = torch.npu.empty_cache
-        original_cuda_empty_cache = torch.cuda.empty_cache
-        original_npu_memory_empty_cache = torch.npu.memory.empty_cache
+        self._enter_empty_cache_guard()
         self.current_tag = tag
-        # transfer_to_npu copies function objects onto compatibility aliases;
-        # replacing one attribute does not update the other bound references.
-        torch.npu.empty_cache = lambda *args, **kwargs: None
-        torch.cuda.empty_cache = lambda *args, **kwargs: None
-        torch.npu.memory.empty_cache = lambda *args, **kwargs: None
         try:
             if tag != old_tag:
                 # Older pools of this tag are never reused, so trim them.
@@ -328,10 +325,51 @@ class CaMemAllocator(CuMemAllocator):
                 # empty_cache(); trim the pool explicitly.
                 self._trim(data[0])
         finally:
-            torch.npu.empty_cache = original_npu_empty_cache
-            torch.cuda.empty_cache = original_cuda_empty_cache
-            torch.npu.memory.empty_cache = original_npu_memory_empty_cache
+            self._exit_empty_cache_guard()
             self.current_tag = old_tag
+
+    def _enter_empty_cache_guard(self) -> None:
+        """Make empty_cache() a no-op while any pool context is open.
+
+        The guard is reference-counted: a nested or out-of-order context exit
+        must not restore the real empty_cache() while another pool is still
+        active.
+        """
+        depth = getattr(self, "_empty_cache_guard_depth", 0)
+        if depth == 0:
+            self._empty_cache_originals = {
+                (id(module), name): (module, name, getattr(module, name))
+                for module, name in self._empty_cache_targets()
+            }
+            for module, name in self._empty_cache_targets():
+                setattr(module, name, _noop_empty_cache)
+        self._empty_cache_guard_depth = depth + 1
+
+    def _exit_empty_cache_guard(self) -> None:
+        self._empty_cache_guard_depth -= 1
+        if self._empty_cache_guard_depth == 0:
+            for module, name, original in self._empty_cache_originals.values():
+                setattr(module, name, original)
+            self._empty_cache_originals = {}
+
+    @staticmethod
+    def _empty_cache_targets():
+        # vLLM main calls torch.accelerator.empty_cache() directly, and its
+        # torch 2.13 implementation goes to C++ without touching the
+        # torch.npu/cuda Python functions, so it needs its own entry.
+        # transfer_to_npu also exposes *.memory.empty_cache as separate
+        # bound aliases; replacing the top-level attribute does not update them.
+        targets = []
+        for module_name in ("npu", "cuda", "accelerator"):
+            module = getattr(torch, module_name, None)
+            if module is None:
+                continue
+            if hasattr(module, "empty_cache"):
+                targets.append((module, "empty_cache"))
+            memory = getattr(module, "memory", None)
+            if memory is not None and hasattr(memory, "empty_cache"):
+                targets.append((memory, "empty_cache"))
+        return targets
 
     def _trim(self, pool) -> None:
         for allocation in pool.snapshot():
