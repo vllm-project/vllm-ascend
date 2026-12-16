@@ -209,7 +209,7 @@ def test_hixl_reads_registered_remote_expert(monkeypatch):
     communicator.execute()
 
     assert engine.local_engine == "192.0.2.1:12345"
-    assert engine.options == {}
+    assert engine.options == {"BufferPool": "0:0"}
     assert engine.connected == [("192.0.2.2:12346", 300_000)]
     assert len(engine.registered) == 1
     assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)

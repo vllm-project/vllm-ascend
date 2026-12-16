@@ -15,14 +15,14 @@ from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import WorkerProc
-
-from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
+
+from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
 
 
 class _FakeNpuPlatform:
@@ -41,14 +41,8 @@ def _npu_parallel_config_platform():
 
 @contextmanager
 def _without_any_hixl_binding():
-    """Make both the official package and the ctypes fallback unavailable."""
-    with (
-        patch.dict("sys.modules", {"hixl": None}),
-        patch(
-            "vllm_ascend.distributed.eplb.hixl_compat.ensure_available",
-            side_effect=RuntimeError("No CANN HIXL libraries found"),
-        ),
-    ):
+    """Make the official hixl package unavailable."""
+    with patch.dict("sys.modules", {"hixl": None}):
         yield
 
 
@@ -127,20 +121,19 @@ def _resolver_fixtures(communicator=None, auto_selected=False, additional_config
 
 
 def test_resolve_ascend_communicator_selects_hixl_when_group_agrees():
-    for binding in ("official", "ctypes"):
-        for provisional in (None, "torch_gloo", "hixl"):
-            parallel_config, ascend_eplb_config, vllm_config = _resolver_fixtures(
-                communicator=provisional, auto_selected=True
-            )
-            with (
-                patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value=binding),
-                patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
-            ):
-                stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
+    for provisional in (None, "torch_gloo", "hixl"):
+        parallel_config, ascend_eplb_config, vllm_config = _resolver_fixtures(
+            communicator=provisional, auto_selected=True
+        )
+        with (
+            patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="official"),
+            patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
+        ):
+            stair_config = patch_eplb.resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
 
-            assert parallel_config.eplb_config.communicator == "hixl"
-            assert stair_config is ascend_eplb_config.stair_config
-            assert vllm_config.additional_config == {}
+        assert parallel_config.eplb_config.communicator == "hixl"
+        assert stair_config is ascend_eplb_config.stair_config
+        assert vllm_config.additional_config == {}
 
 
 def test_resolve_ascend_communicator_falls_back_to_gloo_and_clamps_unset_limits():
@@ -174,7 +167,7 @@ def test_resolve_ascend_communicator_keeps_explicit_limits_on_gloo_fallback():
         },
     )
     with (
-        patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="mixed"),
+        patch.object(patch_eplb, "_group_hixl_binding_consensus", return_value="none"),
         patch("vllm_ascend.patch.platform.patch_eplb.get_current_vllm_config", return_value=vllm_config),
         patch.object(patch_eplb.logger, "warning") as warning,
     ):
@@ -222,9 +215,7 @@ def test_group_hixl_binding_consensus_combines_rank_bindings(monkeypatch):
         return patch_eplb._group_hixl_binding_consensus()
 
     assert consensus_with_rank_bindings(["official", "official", "official"]) == "official"
-    assert consensus_with_rank_bindings(["ctypes", "ctypes", "ctypes"]) == "ctypes"
-    assert consensus_with_rank_bindings(["official", "ctypes"]) == "mixed"
-    assert consensus_with_rank_bindings(["ctypes", "none"]) == "none"
+    assert consensus_with_rank_bindings(["official", "none"]) == "none"
 
 
 def test_group_hixl_binding_consensus_degrades_when_probe_fails(monkeypatch):
@@ -1177,7 +1168,6 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.model_loader import base_loader, default_loader
     from vllm.model_executor.model_loader import utils as loader_utils
-
     from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 
     patch_eplb._patch_initial_expert_layout()

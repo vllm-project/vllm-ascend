@@ -50,28 +50,16 @@ class _HixlTransferTiming:
 
 
 def _resolve_hixl_module() -> Any:
-    """Prefer the official CANN hixl package; fall back to the ctypes binding.
+    """Return the official ``hixl`` Python package shipped with CANN.
 
-    The fallback drives ``libcann_hixl.so`` directly so environments that ship
-    the toolkit library without the Python package (for example CANN 9.1.0)
-    keep the default HIXL transfer path.
+    Ranks without it are degraded to torch_gloo by the group consensus in
+    ``patch_eplb`` before any HIXL session is built.
     """
     try:
         import hixl  # type: ignore[import-not-found]
-    except ImportError:
-        pass
-    else:
-        return hixl
-
-    from vllm_ascend.distributed.eplb import hixl_compat
-
-    try:
-        hixl_compat.ensure_available()
-    except Exception as error:
-        raise RuntimeError(
-            "HIXL EPLB requires the official hixl Python package or a CANN toolkit providing libcann_hixl.so"
-        ) from error
-    return hixl_compat
+    except ImportError as error:
+        raise RuntimeError("HIXL EPLB requires the official hixl Python package shipped with CANN") from error
+    return hixl
 
 
 def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
