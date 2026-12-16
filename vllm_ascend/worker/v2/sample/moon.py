@@ -3,7 +3,8 @@
 
 import torch
 
-_STATUS_WORDS = 8  # One 32-byte DMA block per row, before scratch.
+_DMA_ALIGNMENT_BYTES = 32
+_STATUS_WORDS = _DMA_ALIGNMENT_BYTES // 4  # One block of int32 per row, before scratch.
 _MAX_COUNT = 31  # The final shortlist slot is reserved for a lower witness.
 
 
@@ -32,7 +33,7 @@ def moon_or_stock(logits, k, p, stock, *, batch_invariant: bool, mask_value=floa
         or k.shape != (logits.shape[0],)
         or (p is not None and (p.dtype != torch.float32 or p.shape != k.shape))
         or any(
-            t.device != logits.device or not t.is_contiguous() or t.data_ptr() % 32
+            t.device != logits.device or not t.is_contiguous() or t.data_ptr() % _DMA_ALIGNMENT_BYTES
             for t in (logits, k, p)
             if t is not None
         )

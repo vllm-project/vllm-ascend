@@ -8,10 +8,11 @@
 #include "acl/acl_rt.h"
 
 extern "C" int launch_moon_filter(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, void*,
-                                  uint32_t, float);
+                                  uint32_t);
 
 namespace {
-constexpr int64_t kStatusWords = 8;
+constexpr int64_t kDmaAlignmentBytes = 32;
+constexpr int64_t kStatusWords = kDmaAlignmentBytes / sizeof(int32_t);
 constexpr int64_t kScratchWords = 9216 / sizeof(int32_t);
 constexpr int64_t kRowWords = kStatusWords + kScratchWords;
 using Result = std::tuple<at::Tensor, at::Tensor>;
@@ -56,7 +57,7 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
   cmd.Name("moon_filter");
   auto ptr = [](const at::Tensor& t) {
     auto data = static_cast<uint8_t*>(t.data_ptr());
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(data) % 32 == 0, "Moon requires 32-byte aligned inputs");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(data) % kDmaAlignmentBytes == 0, "Moon requires 32-byte aligned inputs");
     return data;
   };
   uint32_t rows = logits.size(0);
@@ -69,8 +70,7 @@ Result try_moon(const at::Tensor& logits, const at::Tensor& k, const std::option
   auto ps = p ? ptr(*p) : nullptr;
   uint32_t blocks = std::min<int64_t>(32 * rows, vector_cores());
   cmd.SetCustomHandler([=]() -> int {
-    return launch_moon_filter(input, output, state, ks, ps, rows, blocks, stream,
-                              248320, -std::numeric_limits<float>::infinity());
+    return launch_moon_filter(input, output, state, ks, ps, rows, blocks, stream, 248320);
   });
   cmd.Run();
   return result;

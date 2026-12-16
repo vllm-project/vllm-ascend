@@ -4,17 +4,43 @@
 using namespace AscendC;
 
 namespace {
-constexpr int statusWords = 8; // One 32-byte DMA block per row.
+constexpr int dmaWords = 32 / sizeof(float);
+constexpr int statusWords = dmaWords; // One 32-byte DMA block per row.
 constexpr int scanWidth = 248320;
 constexpr int pairs = 32; // score/ID pairs per lane
 constexpr int stripeSize = 256;
-constexpr int stepSize = 32 * stripeSize;
-constexpr int groupsPerStripe = stripeSize / 64;
-constexpr int pairWords = 32 * pairs * 2;
-constexpr int scratchWords = pairWords + 256;
+constexpr int lanes = 32;
+constexpr int stepSize = lanes * stripeSize;
+constexpr int groupSize = 64;
+constexpr int groupsPerStripe = stripeSize / groupSize;
+constexpr int pairWords = lanes * pairs * 2;
+constexpr int scratchWords = pairWords + lanes * dmaWords;
 constexpr uint32_t scratchBytes = scratchWords * sizeof(float);
-constexpr int span = scanWidth / 16;
-static_assert(scanWidth == 248320 && scanWidth % stripeSize == 0);
+constexpr int outputTiles = 16;
+constexpr int span = scanWidth / outputTiles;
+constexpr float maskValue = -__builtin_inff();
+
+// Unified buffer offsets in 32-bit words. Sort records contain a score and an ID.
+constexpr int groupCount = stepSize / groupSize;
+constexpr int selectedGroups = 8;
+constexpr int selectedCount = selectedGroups * groupSize;
+constexpr int scanMergeOffset = 2 * selectedCount;
+constexpr int scoresOffset = scanMergeOffset + 2 * selectedCount;
+constexpr int idsOffset = scoresOffset + selectedCount;
+constexpr int peaksOffset = idsOffset + selectedCount;
+constexpr int indicesOffset = peaksOffset + groupCount;
+constexpr int rankedPeaksOffset = indicesOffset + groupCount;
+constexpr int boundOffset = rankedPeaksOffset + 2 * groupCount;
+constexpr int scanBufferWords = boundOffset + dmaWords;
+
+// Reserve space for two four-way merge results and one final merge result.
+constexpr int rankedOffset = pairWords + 8 * pairs * 2;
+constexpr int limitsOffset = rankedOffset + 4 * pairs * 2;
+constexpr int vectorWords = 256 / sizeof(float);
+constexpr int flagOffset = limitsOffset + vectorWords;
+constexpr int tileOffset = flagOffset + vectorWords;
+constexpr int finishBufferWords = tileOffset + span;
+static_assert(scanWidth % stripeSize == 0 && scanWidth % outputTiles == 0);
 static_assert(scratchBytes == 9216 && span <= 16384);
 using ScanQueue = TQue<QuePosition::VECIN, 2>;
 
@@ -44,30 +70,30 @@ __aicore__ inline void readStripe(GlobalTensor<float> src, int lane, ScanQueue& 
 // The ninth maximum bounds every discarded group, including ties.
 __aicore__ inline float rankLane(int lane, ScanQueue& in, LocalTensor<float> mergeInput) {
     // Word offsets: two merge buffers, selected scores, IDs, maxima, indices, ranked maxima.
-    auto mergedGroups = mergeInput[1024];
-    auto selectedScores = mergeInput[2048];
-    auto ids = mergeInput[2560].ReinterpretCast<int32_t>();
-    auto peaks = mergeInput[3072];
-    auto groupIndices = mergeInput[3200].ReinterpretCast<int32_t>();
-    auto rankedPeaks = mergeInput[3328];
-    CreateVecIndex(groupIndices, int32_t(0), 128);
+    auto mergedGroups = mergeInput[scanMergeOffset];
+    auto selectedScores = mergeInput[scoresOffset];
+    auto ids = mergeInput[idsOffset].ReinterpretCast<int32_t>();
+    auto peaks = mergeInput[peaksOffset];
+    auto groupIndices = mergeInput[indicesOffset].ReinterpretCast<int32_t>();
+    auto rankedPeaks = mergeInput[rankedPeaksOffset];
+    CreateVecIndex(groupIndices, int32_t(0), groupCount);
     PipeBarrier<PIPE_V>();
     auto scores = in.DeQue<float>();
     int padded = fullStripes(lane) * stripeSize;
-    if (padded < 8192) Duplicate(scores[padded], -__builtin_inff(), 8192 - padded);
+    if (padded < stepSize) Duplicate(scores[padded], maskValue, stepSize - padded);
     PipeBarrier<PIPE_V>();
-    WholeReduceMax(peaks, scores, 64, 128, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+    WholeReduceMax(peaks, scores, groupSize, groupCount, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
     PipeBarrier<PIPE_V>();
     Sort32(mergeInput, peaks, groupIndices.ReinterpretCast<uint32_t>(), 4);
     PipeBarrier<PIPE_V>();
     mergeFour<32, 1>(rankedPeaks, mergeInput);
     SetFlag<HardEvent::V_S>(0);
     WaitFlag<HardEvent::V_S>(0);
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < selectedGroups; j++) {
         int g = rankedPeaks.ReinterpretCast<uint32_t>().GetValue(2 * j + 1);
-        DataCopy(selectedScores[j * 64], scores[g * 64], 64);
-        int group = (g / groupsPerStripe * 32 + lane) * groupsPerStripe + g % groupsPerStripe;
-        Adds(ids[j * 64], groupIndices, int32_t(group * 64), 64);
+        DataCopy(selectedScores[j * groupSize], scores[g * groupSize], groupSize);
+        int group = (g / groupsPerStripe * lanes + lane) * groupsPerStripe + g % groupsPerStripe;
+        Adds(ids[j * groupSize], groupIndices, int32_t(group * groupSize), groupSize);
     }
     PipeBarrier<PIPE_V>();
     Sort32(mergeInput, selectedScores, ids.ReinterpretCast<uint32_t>(), 16);
@@ -80,7 +106,7 @@ __aicore__ inline float rankLane(int lane, ScanQueue& in, LocalTensor<float> mer
     SetFlag<HardEvent::V_S>(0);
     WaitFlag<HardEvent::V_S>(0);
     in.FreeTensor(scores);
-    return rankedPeaks.GetValue(16);
+    return rankedPeaks.GetValue(2 * selectedGroups);
 }
 
 __aicore__ inline void scanStream(GM_ADDR input, GM_ADDR scratch, uint32_t rows) {
@@ -90,28 +116,28 @@ __aicore__ inline void scanStream(GM_ADDR input, GM_ADDR scratch, uint32_t rows)
     TPipe pipe;
     ScanQueue in;
     TBuf<QuePosition::VECCALC> tmp;
-    pipe.InitBuffer(in, 2, 8192 * 4);
-    pipe.InitBuffer(tmp, 4096 * 4);
-    auto a = tmp.Get<float>();
-    auto bound = a[3584];
-    uint32_t first = GetBlockIdx(), step = GetBlockNum(), jobs = rows * 32;
+    pipe.InitBuffer(in, 2, stepSize * sizeof(float));
+    pipe.InitBuffer(tmp, scanBufferWords * sizeof(float));
+    auto mergeInput = tmp.Get<float>();
+    auto bound = mergeInput[boundOffset];
+    uint32_t first = GetBlockIdx(), step = GetBlockNum(), jobs = rows * lanes;
     if (first >= jobs) return;
-    readStripe(src[(first / 32) * scanWidth], first % 32, in);
+    readStripe(src[(first / lanes) * scanWidth], first % lanes, in);
     for (uint32_t j = first; j < jobs; j += step) {
         uint32_t next = j + step;
-        if (next < jobs) readStripe(src[(next / 32) * scanWidth], next % 32, in);
+        if (next < jobs) readStripe(src[(next / lanes) * scanWidth], next % lanes, in);
         // The next load can run while we wait to reuse the current output UB.
         if (j != first) {
             SetFlag<HardEvent::MTE3_V>(0);
             WaitFlag<HardEvent::MTE3_V>(0);
         }
-        float ninth = rankLane(j % 32, in, a);
-        Duplicate(bound, ninth, 8);
+        float ninth = rankLane(j % lanes, in, mergeInput);
+        Duplicate(bound, ninth, dmaWords);
         SetFlag<HardEvent::V_MTE3>(0);
         WaitFlag<HardEvent::V_MTE3>(0);
-        uint32_t row = (j / 32) * scratchWords;
-        DataCopy(ws[row + (j % 32) * 2 * pairs], a, 2 * pairs);
-        DataCopy(ws[row + pairWords + (j % 32) * 8], bound, 8);
+        uint32_t row = (j / lanes) * scratchWords;
+        DataCopy(ws[row + (j % lanes) * 2 * pairs], mergeInput, 2 * pairs);
+        DataCopy(ws[row + pairWords + (j % lanes) * dmaWords], bound, dmaWords);
     }
 }
 
@@ -140,18 +166,18 @@ __aicore__ inline void stableSplit(LocalTensor<float> t, int count, int k) {
 }
 
 // Match the short combined path of ops-nn 57a2c53e, including explicit p=1.
-__aicore__ inline uint32_t shortCount(LocalTensor<float> ranked, LocalTensor<float> x,
-                                      LocalTensor<float> w, int k, float p) {
-    auto sum = x[128];
+__aicore__ inline uint32_t shortCount(LocalTensor<float> ranked, LocalTensor<float> ascendingScores,
+                                      LocalTensor<float> weights, int k, float p) {
+    auto sum = ascendingScores[2 * vectorWords];
     float shift = -ranked.GetValue(0);
-    for (int i = 0; i < k; ++i) x.SetValue(i, ranked.GetValue(2 * (k - 1 - i)));
+    for (int i = 0; i < k; ++i) ascendingScores.SetValue(i, ranked.GetValue(2 * (k - 1 - i)));
     SetFlag<HardEvent::S_V>(0);
     WaitFlag<HardEvent::S_V>(0);
-    Adds(w, x, shift, k);
+    Adds(weights, ascendingScores, shift, k);
     PipeBarrier<PIPE_V>();
-    Exp(w, w, k);
+    Exp(weights, weights, k);
     PipeBarrier<PIPE_V>();
-    ReduceSum(sum, w, sum, k);
+    ReduceSum(sum, weights, sum, k);
     SetFlag<HardEvent::V_S>(0);
     WaitFlag<HardEvent::V_S>(0);
     float total = sum.GetValue(0);
@@ -159,12 +185,12 @@ __aicore__ inline uint32_t shortCount(LocalTensor<float> ranked, LocalTensor<flo
     float inv = 1.f / total;
     SetFlag<HardEvent::S_V>(0);
     WaitFlag<HardEvent::S_V>(0);
-    Muls(w, w, inv, k);
+    Muls(weights, weights, inv, k);
     SetFlag<HardEvent::V_S>(0);
     WaitFlag<HardEvent::V_S>(0);
     float prefix = 0.f;
     for (int i = 0; i < k - 1; ++i) {
-        prefix += w.GetValue(i);
+        prefix += weights.GetValue(i);
         if (prefix > 1.f - p) return k - i;
     }
     return 1;
@@ -173,7 +199,8 @@ __aicore__ inline uint32_t shortCount(LocalTensor<float> ranked, LocalTensor<flo
 // Only a strict cutoff above all omitted maxima certifies a complete prefix.
 // Rank 32 must exist as a witness outside the inclusive Top-K set.
 __aicore__ inline uint32_t selectCount(LocalTensor<float> t, LocalTensor<float> limits,
-                                      LocalTensor<float> a, LocalTensor<float> b, int k, float p, bool hasP) {
+                                      LocalTensor<float> ascendingScores, LocalTensor<float> weights,
+                                      int k, float p, bool hasP) {
     if (k < 1 || k >= pairs || (hasP && !(p > 0.f && p <= 1.f))) return 0;
     float cutoff = t.GetValue(2 * (k - 1));
     for (int i = 0; i < 4; ++i)
@@ -182,28 +209,28 @@ __aicore__ inline uint32_t selectCount(LocalTensor<float> t, LocalTensor<float> 
     if (k == pairs) return 0;
     // An explicit P=1 still takes the FP32 prefix path.
     if (!hasP) return k;
-    uint32_t count = shortCount(t, a, b, k, p);
+    uint32_t count = shortCount(t, ascendingScores, weights, k, p);
     if (count && count < k && t.GetValue(2 * count - 2) == t.GetValue(2 * count))
         stableSplit(t, count, k);
     return count;
 }
 
 __aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR status,
-                                  int lane, int writers, int k, float p, bool hasP, float maskValue) {
+                                  int lane, int writers, int k, float p, bool hasP) {
     GlobalTensor<float> ws, dst;
     ws.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scratch), scratchWords);
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(output), scanWidth);
     TPipe pipe;
     TQue<QuePosition::VECIN, 1> in;
     TBuf<QuePosition::VECCALC> tmp;
-    pipe.InitBuffer(in, 1, scratchWords * 4);
-    pipe.InitBuffer(tmp, 20000 * 4);
+    pipe.InitBuffer(in, 1, scratchBytes);
+    pipe.InitBuffer(tmp, finishBufferWords * sizeof(float));
     auto mergeInput = tmp.Get<float>();
     auto mergedGroups = mergeInput[pairWords];
-    auto ranked = mergeInput[pairWords + 512];
-    auto limits = mergeInput[pairWords + 768];
-    auto flag = mergeInput[pairWords + 832];
-    auto outputTile = mergeInput[pairWords + 896];
+    auto ranked = mergeInput[rankedOffset];
+    auto limits = mergeInput[limitsOffset];
+    auto flag = mergeInput[flagOffset];
+    auto outputTile = mergeInput[tileOffset];
     auto load = in.AllocTensor<float>();
     DataCopy(load, ws, scratchWords);
     in.EnQue(load);
@@ -234,7 +261,7 @@ __aicore__ inline void finishLane(GM_ADDR scratch, GM_ADDR output, GM_ADDR statu
         DataCopy(code, flag.ReinterpretCast<uint32_t>(), statusWords);
     }
     // Writers own disjoint tiles. A decline leaves the entire output row untouched.
-    for (int tile = lane; count && tile < 16; tile += writers) {
+    for (int tile = lane; count && tile < outputTiles; tile += writers) {
         int start = tile * span;
         if (tile != lane) {
             // Finish reading the previous DMA source before reusing it.
@@ -263,7 +290,7 @@ extern "C" __global__ __aicore__ void moon_scan(GM_ADDR input, GM_ADDR scratch, 
 
 extern "C" __global__ __aicore__ void moon_finish(GM_ADDR scratch, GM_ADDR output, GM_ADDR status,
                                                   GM_ADDR ks, GM_ADDR ps, uint32_t rows, uint32_t writers,
-                                                  uint32_t hasP, float maskValue) {
+                                                  uint32_t hasP) {
     constexpr uint64_t rowBytes = scanWidth * sizeof(float);
     GlobalTensor<int32_t> k;
     GlobalTensor<float> p;
@@ -274,27 +301,26 @@ extern "C" __global__ __aicore__ void moon_finish(GM_ADDR scratch, GM_ADDR outpu
         int limit = k.GetValue(r);
         float prob = hasP ? p.GetValue(r) : 0.f;
         finishLane(scratch + uint64_t(r) * scratchBytes, output + r * rowBytes,
-                   status + r * statusWords * sizeof(uint32_t), j % writers, writers, limit, prob, hasP != 0, maskValue);
+                   status + r * statusWords * sizeof(uint32_t), j % writers, writers, limit, prob, hasP != 0);
     }
 }
 
 // Return -1 before enqueue on invalid metadata. Callers must also check each row's status.
 extern "C" int launch_moon_filter(uint8_t *input, uint8_t *output, uint8_t *status, uint8_t *ks,
-                             uint8_t *ps, uint32_t rows, uint32_t blocks, void *stream, uint32_t width,
-                             float maskValue) {
+                             uint8_t *ps, uint32_t rows, uint32_t blocks, void *stream, uint32_t width) {
     // Scan addresses are in 32-bit words. Finish uses 64-bit byte offsets.
     if (!input || !output || !status || !ks || !rows || !blocks ||
-        width != scanWidth || rows > UINT32_MAX / scanWidth || blocks > UINT32_MAX - rows * 32)
+        width != scanWidth || rows > UINT32_MAX / scanWidth || blocks > UINT32_MAX - rows * lanes)
         return -1;
     auto scratch = status + statusWords * sizeof(uint32_t) * rows;
     // One writer per row beyond one wave.
     uint32_t capacity = blocks < rows ? 1 : blocks / rows;
-    if (capacity > 16) capacity = 16;
-    uint32_t tiles = (16 + capacity - 1) / capacity;
-    uint32_t writers = (16 + tiles - 1) / tiles;
+    if (capacity > outputTiles) capacity = outputTiles;
+    uint32_t tiles = (outputTiles + capacity - 1) / capacity;
+    uint32_t writers = (outputTiles + tiles - 1) / tiles;
     uint32_t finishBlocks = blocks < writers * rows ? blocks : writers * rows;
     moon_scan<<<blocks, nullptr, stream>>>(input, scratch, rows);
     moon_finish<<<finishBlocks, nullptr, stream>>>(scratch, output, status, ks, ps ? ps : ks,
-                                                   rows, writers, ps != nullptr, maskValue);
+                                                   rows, writers, ps != nullptr);
     return 0;
 }

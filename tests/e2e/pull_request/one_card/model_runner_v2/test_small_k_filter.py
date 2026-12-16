@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from tests.e2e.pull_request.one_card.model_runner_v2.utils import fp32_boundary_inputs
 from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_ascend_device_type
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.moon import moon_or_stock
@@ -108,16 +109,27 @@ def test_capture_routes_to_stock(moon):
 
 def test_per_row_fp32_boundary(moon):
     # Same rounding-sensitive scores as #25903. Stock on this device decides the exact cutoff.
-    scores = [0.0, -0.9523125290870667, -2.618126630783081, *range(-30, -47, -1)]
-    x = torch.full((4, 248320), -torch.inf, dtype=torch.float32)
-    x[:, :20] = torch.tensor(scores, dtype=torch.float32)
-    x = x.npu()
-    k = torch.tensor([20, 20, 20, 2], dtype=torch.int32, device="npu")
-    p = torch.tensor([0.9499, 0.95, 0.9501, 0.9501], dtype=torch.float32, device="npu")
+    logits, k, p = fp32_boundary_inputs(-torch.inf)
+    x = logits.npu()
     out, state = moon(x, k, p)
     # A fallback would make the differential comparison vacuous.
     assert (state[:32].cpu() > 0).all()
     assert_same_bits(out, apply_top_k_top_p(x, k=k, p=p))
+
+
+def test_explicit_one_drops_underflowed_probability(moon):
+    # exp(-200) rounds to zero in FP32. Only an explicit P runs the prefix scan.
+    x, k, p = inputs(1)
+    x.fill_(-torch.inf)
+    x[0, 0] = 0.0
+    x[0, 1] = -200.0
+    k.fill_(2)
+    p.fill_(1.0)
+    for probability, expected_count in ((None, 2), (p, 1)):
+        out, state = moon(x, k, probability)
+        assert state[:8].cpu().tolist() == [expected_count] * 8
+        assert_same_bits(out, apply_top_k_top_p(x.clone(), k=k, p=probability))
+        assert torch.isfinite(out.cpu()).sum().item() == expected_count
 
 
 def test_custom_fill(moon):

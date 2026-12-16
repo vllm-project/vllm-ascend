@@ -55,7 +55,7 @@ At B=8, after one warmup, 12 synchronized raw calls with discarded outputs incre
 Build the extension, then run the one-card test.
 
 ```bash
-pytest -sv tests/ut/worker/test_moon.py
+pytest -sv tests/ut/worker/v2/sample/test_moon.py
 pytest -sv tests/e2e/pull_request/one_card/model_runner_v2/test_small_k_filter.py
 ```
 
