@@ -441,30 +441,26 @@ jobs:
                   print("gate passed; no failure comment to update")
               sys.exit(0)
 
-          # The gate aggregates every problem before failing, so the reason
-          # is often multi-line. Render it inside a code fence sized to
-          # outlast any backtick run inside the text, so it renders
-          # literally.
-          longest_backticks = 0
-          run = 0
-          for ch in reason:
-              run = run + 1 if ch == "`" else 0
-              longest_backticks = max(longest_backticks, run)
-          fence = "`" * max(3, longest_backticks + 1)
-          fenced_reason = f"{fence}text\n{reason}\n{fence}"
+          # Render each gate failure line as a wrapped bullet inside the
+          # alert card instead of a code fence so long messages wrap cleanly
+          # without horizontal scrollbars.
+          reason_lines = [line.strip() for line in reason.splitlines() if line.strip()]
+          bullet_reason = "\n".join(
+              f"> - {line.replace('<', '&lt;').replace('>', '&gt;')}"
+              for line in reason_lines
+          )
           # Freshness stamp: the comment is updated in place (edits are
           # silent and sink down the timeline), so the reader needs to see
           # at a glance whether it describes the current head or a stale
           # verdict from an older push.
           updated_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M UTC+8")
-          quoted_reason = "\n".join(f"> {line}" if line else ">" for line in fenced_reason.splitlines())
           body = (
               f"{marker}\n"
               f"> [!CAUTION]\n"
               f"> **🤖 vLLM Ascend Bot · {title}** (`{head_sha[:7]}` · {updated_at})\n"
               f"> See [workflow run]({run_url}) for full logs. This comment updates in place and turns green once resolved.\n"
               ">\n"
-              f"{quoted_reason}"
+              f"{bullet_reason}"
           )
           if label_check_failed:
               body += (
