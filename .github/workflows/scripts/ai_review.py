@@ -58,7 +58,7 @@ DOC_RULE_DIRS = {
 # =========================================================================================
 
 
-def gh(endpoint, *args, payload=None, recover=None):
+def gh(endpoint, *args, payload=None, recover=None, token=None):
     """Retry reads and PATCH. Reconcile an uncertain comment creation before sending it again."""
     command = ["gh", "api", endpoint, *args]
     if payload is not None:
@@ -66,9 +66,10 @@ def gh(endpoint, *args, payload=None, recover=None):
     body = json.dumps(payload) if payload is not None else None
     method = args[args.index("--method") + 1] if "--method" in args else ("GET" if payload is None else "POST")
     safe = method in ("GET", "PATCH") or (endpoint == "graphql" and payload["query"].startswith("query"))
+    env = {**os.environ, "GH_TOKEN": token} if token is not None else None
 
     for attempt in range(3):
-        response = subprocess.run(command, input=body, text=True, capture_output=True)
+        response = subprocess.run(command, input=body, text=True, capture_output=True, env=env)
         if not response.returncode:
             return json.loads(response.stdout) if response.stdout.strip() else None
 
@@ -483,7 +484,8 @@ def round_changes(state, before, label, comment_url):
 def publish_gate(repo, pr, state):
     """Apply the pass label and commit status for the reviewed head."""
     if review_passed(state):
-        gh(f"{repo}/issues/{pr}/labels", payload={"labels": [AI_REVIEW_PASSED_LABEL]})
+        # The workflow token prevents this label from starting a skipped E2E run that shadows ci-gate.
+        gh(f"{repo}/issues/{pr}/labels", payload={"labels": [AI_REVIEW_PASSED_LABEL]}, token=os.environ["GITHUB_TOKEN"])
         commit_status(repo, state["head"], "success")
     else:
         commit_status(repo, state["head"], "failure")

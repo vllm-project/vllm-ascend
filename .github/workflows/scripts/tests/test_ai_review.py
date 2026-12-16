@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -98,7 +99,7 @@ class FakeGitHub:
             "sender": {"login": actor, "type": "User"},
         }
 
-    def gh(self, endpoint, *args, payload=None, recover=None):
+    def gh(self, endpoint, *args, payload=None, recover=None, token=None):
         """Emulate ai_review.gh() for REST and GraphQL endpoints."""
         method = args[args.index("--method") + 1] if "--method" in args else ("POST" if payload is not None else "GET")
         pr = self.pull["number"]
@@ -204,6 +205,7 @@ def env_gh(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_RUN_ID", "777")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setenv("GITHUB_SHA", KB_SHA)
+    monkeypatch.setenv("GITHUB_TOKEN", "actions-token")
     monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path / "ws"))
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "tmp"))
     monkeypatch.setenv("AI_REVIEW_MODEL", "test-model")
@@ -576,6 +578,24 @@ def test_large_summary_retains_blockers_and_full_state(env_gh):
     assert f"[F160]({findings[-1]['url']})" in board
     assert "Long investigation" not in board
     assert ai.load_state("repos/org/repo", 42, BOT_ID)[1] == state
+
+
+def test_publish_gate_uses_workflow_token_only_for_pass_label(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "review-pat")
+    monkeypatch.setenv("GITHUB_TOKEN", "actions-token")
+    monkeypatch.setattr(ai, "actions_run_url", lambda: "https://github.com/org/repo/actions/runs/777")
+    requests = []
+
+    def record(command, *, env=None, **kwargs):
+        requests.append((command[2], (env or os.environ)["GH_TOKEN"]))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", record)
+    ai.publish_gate("repos/org/repo", 42, {"head": HEAD_SHA, "findings": []})
+    assert requests == [
+        ("repos/org/repo/issues/42/labels", "actions-token"),
+        (f"repos/org/repo/statuses/{HEAD_SHA}", "review-pat"),
+    ]
 
 
 def test_review_passed_and_disposition_label(env_gh):
