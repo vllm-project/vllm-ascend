@@ -191,9 +191,16 @@ class AscendSharedExperts:
             self.hidden_size,
         )
         self.in_dtype = moe_config.in_dtype
-        self.swiglu_limit = 0.0 if moe_config.swiglu_limit is None else moe_config.swiglu_limit
-        self.swiglu_alpha = 1.0 if moe_config.swiglu_alpha is None else moe_config.swiglu_alpha
-        self.swiglu_beta = 0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta
+        act_fn = getattr(layer, "act_fn", None)
+        self._unclamped_swiglu = isinstance(act_fn, SiluAndMul) and not isinstance(act_fn, SiluAndMulWithClamp)
+        if self._unclamped_swiglu:
+            self.swiglu_limit = 0.0
+            self.swiglu_alpha = 1.0
+            self.swiglu_beta = 0.0
+        else:
+            self.swiglu_limit = 0.0 if moe_config.swiglu_limit is None else moe_config.swiglu_limit
+            self.swiglu_alpha = 1.0 if moe_config.swiglu_alpha is None else moe_config.swiglu_alpha
+            self.swiglu_beta = 0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta
         self.is_sequence_parallel = moe_config.is_sequence_parallel
         self.situ_activation = layer.act_fn if isinstance(layer.act_fn, SituAndMul) else None
         if (
@@ -1264,7 +1271,22 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
-            mode, limit = getattr(self, "_online_int8_swiglu", (1, self.swiglu_limit))
+            if hasattr(self, "_online_int8_swiglu"):
+                mode, limit = self._online_int8_swiglu
+                use_tuning_args = True
+            elif getattr(self, "_unclamped_swiglu", False):
+                mode, limit = 0, 0.0
+                use_tuning_args = False
+            else:
+                mode, limit = 1, self.swiglu_limit
+                use_tuning_args = True
+            swiglu_kwargs: dict[str, int | float] = {
+                "swiglu_mode": mode,
+                "clamp_limit": limit,
+            }
+            if use_tuning_args and get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS):
+                swiglu_kwargs["glu_alpha"] = self.swiglu_alpha
+                swiglu_kwargs["glu_bias"] = self.swiglu_beta
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=submitted_gate_up.gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
@@ -1275,13 +1297,7 @@ class AscendSharedExperts:
                 group_index=None,
                 activate_left=True,
                 quant_mode=1,
-                swiglu_mode=mode,
-                clamp_limit=limit,
-                **(
-                    {}
-                    if not get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)
-                    else {"glu_alpha": self.swiglu_alpha, "glu_bias": self.swiglu_beta}
-                ),
+                **swiglu_kwargs,
             )
         self._wait_for_routed_stage(
             milestones,
