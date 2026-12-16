@@ -287,7 +287,7 @@ jobs:
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
-          uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+          uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261215'
           # Preserve CI availability during the transition by compiling on the
           # NPU only when the new CPU-produced cache is unavailable.
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
@@ -304,8 +304,14 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: |
           set -euo pipefail
-          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261126"
+          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
           python3 -c "import fla_npu.ops.ascendc"
+
+      - name: Install FlashInfer Ascend for A2 and A3 selected tests
+        if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
+        env:
+          NPU_TYPE: ${{ matrix.group.npu_type }}
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0.dev0"
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -380,7 +386,7 @@ jobs:
         run: |
           set -euo pipefail
           uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
 
       - name: Uninstall Triton for 310P tests

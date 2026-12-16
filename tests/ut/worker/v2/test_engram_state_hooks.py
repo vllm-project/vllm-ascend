@@ -274,6 +274,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
 
     manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
     manager.update_stream = Mock()
+    manager.recovery_replayed_graphs = None
     metadata = Mock()
     manager.model_runner = SimpleNamespace(
         dp_size=2,

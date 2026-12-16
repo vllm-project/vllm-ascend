@@ -1,17 +1,13 @@
 # Standard
-import hashlib
-import json
 import os
 import threading
 import time
-from copy import copy
 from enum import Enum
 from typing import Any
 
+import regex as re
 import torch
 from vllm.config import ParallelConfig
-from vllm.config.utils import hash_config
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -24,7 +20,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     parse_qos_from_extra_config,
     require_aligned_batch_results,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+    layerwise_cp_layout_digest,
+    projected_pp_owners,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -36,62 +36,69 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
+_MEMCACHE_DRAM_SIZE = "ock.mmc.local_service.dram.size"
+_MEMCACHE_HBM_SIZE = "ock.mmc.local_service.hbm.size"
+_MEMCACHE_STORAGE_ENABLED = "ock.mmc.local_service.storage.enabled"
+_ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE | re.ASCII)
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
 def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
-    """Bind one identity shared by the scheduler and every projected PP stage."""
-    parallel = vllm_config.parallel_config
-    model = vllm_config.model_config
-    cache = copy(vllm_config.cache_config)
-    # Core can rewrite CacheConfig.block_size after workers are spawned.
-    # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
-    partitions = [
-        get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
-        for stage in range(parallel.pipeline_parallel_size)
-    ]
-    speculative = vllm_config.speculative_config
-    load_config = getattr(vllm_config, "load_config", None)
-    revision = getattr(model, "revision", None)
-    identity = (
-        str(model.model),
-        str(getattr(revision, "resolved", revision)),
-        str(getattr(model, "code_revision", None)),
-        hash_config(model),
-        hash_config(cache),
-        hash_config(speculative) if speculative is not None else None,
-        hash_config(load_config) if load_config is not None else None,
-        parallel.tensor_parallel_size,
-        parallel.prefill_context_parallel_size,
-        parallel.decode_context_parallel_size,
-        parallel.cp_kv_cache_interleave_size,
-        partitions,
-        block_sizes,
-    )
-    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
 
-def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
+def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> dict[str, str]:
     config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
     if not config_path:
         raise ValueError("The environment variable 'MMC_LOCAL_CONFIG_PATH' is not set.")
-    protocol = None
+
+    settings: dict[str, str] = {}
     with open(config_path, encoding="utf-8") as config_file:
         for line in config_file:
             line = line.strip()
             if not line or line.startswith(("#", ";")):
                 continue
             key, separator, value = line.partition("=")
-            if separator and key.strip() == _MEMCACHE_PROTOCOL_KEY:
-                if protocol is not None:
-                    raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {_MEMCACHE_PROTOCOL_KEY} entries.")
-                protocol = value.strip()
-                if not reject_duplicates:
-                    # Keep first-match semantics for regular device_sdma lazy initialization.
-                    return protocol
-    return protocol
+            key = key.strip()
+            if not separator or key not in keys:
+                continue
+            if key in settings and reject_duplicates:
+                raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {key} entries.")
+            settings.setdefault(key, value.strip())
+            if not reject_duplicates and len(settings) == len(keys):
+                break
+    return settings
+
+
+def validate_standalone_memcache_worker_config() -> None:
+    error = (
+        "AscendStore on A3 requires standalone MemCache. The worker's MemCache DRAM and HBM contributions "
+        "must be zero because the standalone LocalService provides the KV pool capacity. "
+        "Start the standalone LocalService and point the worker's MMC_LOCAL_CONFIG_PATH to its zero-capacity config."
+    )
+    try:
+        settings = read_memcache_local_settings(_MEMCACHE_DRAM_SIZE, _MEMCACHE_HBM_SIZE, _MEMCACHE_STORAGE_ENABLED)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{error} {exc}") from exc
+
+    dram_size = settings.get(_MEMCACHE_DRAM_SIZE)
+    if dram_size is None:
+        raise ValueError(f"{error} Missing required field {_MEMCACHE_DRAM_SIZE}. Set it to 0GB in the worker config.")
+
+    # The SDK defaults to zero HBM and disabled SSD storage.
+    hbm_size = settings.get(_MEMCACHE_HBM_SIZE, "0")
+    for key, size in ((_MEMCACHE_DRAM_SIZE, dram_size), (_MEMCACHE_HBM_SIZE, hbm_size)):
+        if not _ZERO_SIZE.fullmatch(size):
+            raise ValueError(f"{error} Set {key}=0GB in that config.")
+    if settings.get(_MEMCACHE_STORAGE_ENABLED, "false").lower() != "false":
+        raise ValueError(f"{error} Set {_MEMCACHE_STORAGE_ENABLED}=false in that config.")
+
+
+def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
+    return read_memcache_local_settings(_MEMCACHE_PROTOCOL_KEY, reject_duplicates=reject_duplicates).get(
+        _MEMCACHE_PROTOCOL_KEY
+    )
 
 
 def require_hisparse_host_tcp() -> None:
@@ -260,11 +267,22 @@ class MemcacheBackend(Backend):
         corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
-        namespace = (
-            _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if separate_dcp_shards or corrected_state_spans
-            else ""
-        )
+        owners = None
+        identity = getattr(kv_cache_config, "layerwise_cp_identity", None)
+        if separate_dcp_shards and pp_size > 1 and identity is not None:
+            spans, digest = identity
+            if tuple(grouped_block_size) != spans:
+                raise ValueError("Layerwise block spans disagree with the engine cache plan")
+            # An old writer could commit an empty projection. Isolate its keys.
+            namespace = f"{_PCP_DCP_KEY_NAMESPACE}:{digest}-pp-owners-v2"
+            presence = getattr(kv_cache_config, "worker_group_presence", None)
+            if presence is not None:
+                owners = projected_pp_owners(presence, pp_size, pcp_size, num_groups)
+                logger.debug("Layerwise PP owners=%s spans=%s", owners, grouped_block_size)
+        elif separate_dcp_shards or corrected_state_spans:
+            namespace = _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+        else:
+            namespace = ""
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
@@ -278,6 +296,7 @@ class MemcacheBackend(Backend):
             dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
+            group_pp_ranks=owners,
         )
 
     def __init__(
@@ -493,7 +512,20 @@ class MemcacheBackend(Backend):
             )
             return [0] * len(keys)
         assert self.store is not None
-        return self.store.batch_is_exist(keys)
+        # Keep each MMC RPC bounded after PP/DCP key expansion.
+        if len(keys) <= 512:
+            return self.store.batch_is_exist(keys)
+        values = []
+        for start in range(0, len(keys), 512):
+            batch = keys[start : start + 512]
+            result = self.store.batch_is_exist(batch)
+            if result is None or len(result) != len(batch):
+                raise BatchResultShapeError(
+                    f"MMC existence probe at offset {start} returned {0 if result is None else len(result)} "
+                    f"results for {len(batch)} keys"
+                )
+            values.extend(result)
+        return values
 
     def batch_get_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._lazy_init and not self._store_initialized:

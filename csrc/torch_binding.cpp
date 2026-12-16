@@ -37,6 +37,9 @@
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
 #endif
+#include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
+#include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
@@ -52,6 +55,8 @@
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_torch_adpt.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
@@ -2909,11 +2914,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
             "Tensor(a!)? swap_host, Tensor(a!)? swap_device, Tensor(a!)? swap_counts, Tensor(a!)? miss_mask, "
             "Tensor(a!)? stats, int host_rows, int hot_block_size, int source_block_size, int resident_block_size, "
-            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0) -> ()");
+            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0, "
+            "Tensor(b!)? workspace=None) -> ()");
+    ops.def("hisparse_resolver_workspace_size(int hot, int union_rows, int rows) -> int",
+            &vllm_ascend::hisparse::resolver_workspace_size);
     ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency);
     ops.def("hisparse_resolver_validate_scratch(int hot, int union_rows) -> ()",
             [](int64_t hot, int64_t union_rows) {
-                vllm_ascend::hisparse::validate_resolver_scratch(hot, union_rows);
+                vllm_ascend::hisparse::resolver_workspace_size(hot, union_rows, 0);
             });
     ops.def("get_npu_view_from_cpu_tensor(Tensor cpu_tensor) -> Tensor?");
     ops.impl("get_npu_view_from_cpu_tensor", c10::DispatchKey::CompositeExplicitAutograd,
@@ -2938,6 +2946,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
         "bool return_materialized=False, bool mix=True, bool optimize_prefill=False) -> (Tensor(c), Tensor(b), Tensor(c))");
     ops.impl("attn_res_fwd", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd);
+    ops.def(
+        "causal_conv1d_update_packed_qkv_beta(Tensor received, Tensor(a!) conv_state, Tensor weight, "
+        "Tensor query_start_loc, Tensor conv_state_indices, Tensor num_accepted_tokens, "
+        "int max_query_len) -> (Tensor, Tensor)");
+    ops.impl("causal_conv1d_update_packed_qkv_beta", torch::kPrivateUse1,
+             &vllm_ascend::causal_conv1d_update_packed_qkv_beta);
+    ops.def(
+        "attn_res_fwd_with_expert_add(Tensor prefix_sum, Tensor shared, Tensor routed, Tensor(a!) block_residual, "
+        "Tensor proj_weight, Tensor norm_weight, float norm_eps, int num_valid_blocks, "
+        "Tensor? output_norm_weight=None, float output_norm_eps=1e-5, int block_write_idx=-1, "
+        "bool optimize_prefill=False) -> (Tensor, Tensor)");
+    ops.impl("attn_res_fwd_with_expert_add", torch::kPrivateUse1, &vllm_ascend::attn_res_fwd_with_expert_add);
 
     ops.def(
         "dequant_situ_quant(Tensor x, "
@@ -3340,6 +3360,17 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         " -> (Tensor y, Tensor y_fp32)"
     );
     ops.impl("npu_rms_norm_cast", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_cast);
+
+    ops.def("fast_concat_qkv_beta(Tensor qkv, Tensor beta) -> Tensor");
+    ops.impl("fast_concat_qkv_beta", torch::kPrivateUse1, &vllm_ascend::fastConcatQkvBeta);
+    ops.def("fused_transpose_gated_rmsnorm(Tensor x, Tensor received_gate, Tensor weight, "
+            "int num_actual_tokens, float eps, bool is_silu=False) -> Tensor");
+    ops.def("fused_transpose_gated_rmsnorm.out(Tensor(a) x, Tensor received_gate, Tensor weight, "
+            "int num_actual_tokens, float eps, bool is_silu, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("fused_transpose_gated_rmsnorm.out", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnormImpl);
+    ops.impl("fused_transpose_gated_rmsnorm", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnorm);
+    ops.def("mega_post_sfa_gate(Tensor attn_out, Tensor gate_raw, int t_local, int tp_size, int chunk_size, int gate_cap, int o_cap) -> Tensor");
+    ops.impl("mega_post_sfa_gate", torch::kPrivateUse1, &vllm_ascend::megaPostSfaGate);
 
     ops.def(
         "qsa_union_inputs(Tensor compact_indices, Tensor visible_lengths, "

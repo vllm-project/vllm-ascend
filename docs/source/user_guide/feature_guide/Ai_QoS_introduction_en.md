@@ -23,7 +23,7 @@ As shown in the VL mapping diagram, different types of traffic are mapped to dif
 ## Build AI QoS Module
 
 Build and install the AI QoS extension before running `python -m tools.ai_qos`.
-The DSMI include‑file (dsmi_common_interface.h) and library‑file (libdrvdsmi_host.so) paths are environment-dependent. Locate the paths on your machine first, then replace `YOUR_DSMI_INCLUDE_DIR` and `YOUR_DSMI_LIBRARY_FILE` in the command (for example, `/usr/local/Ascend/driver/include` and `/usr/local/Ascend/driver/lib64/driver/libdrvdsmi_host.so`).
+The DSMI include-file (dsmi_common_interface.h) and library-file (libdrvdsmi_host.so) paths are environment-dependent. Locate the paths on your machine first, then replace `YOUR_DSMI_INCLUDE_DIR` and `YOUR_DSMI_LIBRARY_FILE` in the command (for example, `/usr/local/Ascend/driver/include` and `/usr/local/Ascend/driver/lib64/driver/libdrvdsmi_host.so`).
 
 In most deployments, these commands are executed inside a container. When creating the container, make sure the DSMI header/library directories are mounted into the container filesystem; otherwise CMake cannot find the files.
 
@@ -63,8 +63,8 @@ python -m tools.ai_qos --mode manual --AIV {priority} --SDMA {priority} --PCIEDM
 
 | Name              | Type | Default                                                      | Description                                                  |
 | ----------------- | ---- | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| mode              | str  | auto                                                         | The  mode of AI QoS, default mode is "auto", another mode is "manual", some parameters need to be configured if you choose "manual" mode. |
-| AIV, SDMA, PCIEDMA | str | AIV: high,<br />SDMA: low,<br />PCIEDMA: high | Parameters for "manual" mode that determine the QoS priority of different traffic types.<br />The default configuration is the same as "auto" mode.<br />AIV covers AIV-based Device-to-Device communication, such as dispatch and combine, and AIV-based operator delivery.<br />SDMA covers SDMA-based Device-to-Device communication, such as Allreduce and Allgather, and Host-to-Device/Device-to-Host communication, such as KVCache offloading and prefetching.<br />PCIEDMA covers PCIe DMA-based operator delivery.<br />All three parameters support "high/middle/low". |
+| mode              | str  | auto                                                         | The mode of AI QoS, default mode is "auto", another mode is "manual", some parameters need to be configured if you choose "manual" mode. |
+| AIV, SDMA, PCIEDMA | str | AIV: high,<br />SDMA: low,<br />PCIEDMA: high | Parameters for "manual" mode that determine the QoS priority of different traffic types.<br />The default configuration is the same as "auto" mode.<br />AIV covers AIV-based Device-to-Device communication, such as dispatch and combine, and AIV-based operator delivery.<br />SDMA covers SDMA-based Device-to-Device communication, such as AllReduce and AllGather, and Host-to-Device/Device-to-Host communication, such as KVCache offloading and prefetching.<br />PCIEDMA covers PCIe DMA-based operator delivery.<br />All three parameters support "high/middle/low". |
 
 **How to disable AI QoS**:
 
@@ -72,7 +72,7 @@ python -m tools.ai_qos --mode manual --AIV {priority} --SDMA {priority} --PCIEDM
 python -m tools.ai_qos unset
 ```
 
-​The command for disabling the AI QoS feature on the UB Switch will be printed on the screen. Please log in to the UB Switch and execute the command printed on the screen to complete the feature disabling.
+​The command for disabling the AI QoS feature on the UB switch will be printed on the screen. Please log in to the UB switch and execute the command printed on the screen to complete the feature disabling.
 
 ## Usage Constraints
 

@@ -25,6 +25,26 @@ from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyn
 _PATCHED = False
 
 _OriginalRunEngineCore = EngineCoreProc.run_engine_core
+_original_scheduler_config = _engine_core_mod.generate_scheduler_kv_cache_config
+
+
+def _scheduler_config_with_pp_owners(kv_cache_configs):
+    """Keep worker membership lost when Core copies the first worker's config."""
+    cfg = _original_scheduler_config(kv_cache_configs)
+    if getattr(cfg, "layerwise_cp_identity", None) is not None:
+        # Remove this adapter when Core exposes projected ownership to connectors.
+        if any(worker.layerwise_cp_identity != cfg.layerwise_cp_identity for worker in kv_cache_configs):
+            raise ValueError("Layerwise workers disagree on cache layout")
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+
+        # PP0 may have no layers for a state group owned by a later stage.
+        cfg.layerwise_pcp_sharded_group_ids = {
+            group_id for worker in kv_cache_configs for group_id in get_sharded_mamba_group_ids(worker)
+        }
+        cfg.worker_group_presence = tuple(
+            tuple(bool(group.layer_names) for group in worker.kv_cache_groups) for worker in kv_cache_configs
+        )
+    return cfg
 
 
 def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
@@ -44,6 +64,10 @@ def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0,
     vllm_config = kwargs.get("vllm_config")
     init_ascend_config(vllm_config)
 
+    if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
+        from vllm_ascend.patch.platform.patch_engine_core_sentinel import AscendEngineCoreSentinel
+
+        _engine_core_mod.EngineCoreSentinel = AscendEngineCoreSentinel
     _patch_dp_engine_core_proc(vllm_config, dp_rank)
 
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
@@ -60,6 +84,7 @@ def _apply_patch() -> None:
     # 1. Patch EngineCore.__init__ by _apply_profiling_patches
     # 2. Patch class DPEngineCoreProc by _patch_dp_engine_core_proc
     EngineCoreProc.run_engine_core = staticmethod(_run_engine_core_patch_func)
+    _engine_core_mod.generate_scheduler_kv_cache_config = _scheduler_config_with_pp_owners
 
 
 _apply_patch()

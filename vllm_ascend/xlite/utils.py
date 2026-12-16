@@ -66,6 +66,11 @@ def is_dummy_tensor(tensor: torch.Tensor) -> bool:
     return tensor.numel() == 0 or tensor.data_ptr() == _DUMMY_TENSOR.data_ptr()
 
 
+def as_cache_tuple(cache: Any) -> tuple[Any, ...]:
+    """One runner cache entry as a tuple of its component tensors."""
+    return tuple(cache) if isinstance(cache, (list, tuple)) else (cache,)
+
+
 class _TensorRepr:
     """
     A simple class to provide a string representation of a tensor or an iterable of tensors.

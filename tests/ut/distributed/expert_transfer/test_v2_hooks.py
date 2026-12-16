@@ -81,6 +81,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         Parent,
         {
             "torch": torch,
+            "HAS_TILELANG": False,
             "expert_offload": expert_offload,
             "logger": Mock(),
             "CUDAGraphMode": SimpleNamespace(NONE=0),

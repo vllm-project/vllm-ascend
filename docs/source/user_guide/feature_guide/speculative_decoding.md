@@ -1,5 +1,7 @@
 # Speculative Decoding Guide
 
+This guide shows how to use Speculative Decoding with vLLM Ascend, covering the speculator-verifier principle, supported methods, sampling and verification settings, configuration parameters, and feature verification; it applies to users deploying LLM inference on Ascend NPUs.
+
 ## Feature Introduction
 
 This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
@@ -177,7 +179,7 @@ vllm serve Qwen/Qwen3.5-4B \
 ```
 
 For a target that uses an assistant, such as Gemma 4, set `model` in the
-speculative config to the matching assistant checkpoint. See the
+`speculative_config` to the matching assistant checkpoint. See the
 [Gemma 4 tutorial](../../tutorials/models/Gemma4.md) for deployment.
 
 !!! note "Single-layer MTP"
@@ -387,7 +389,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Draft Sampling
 
-Draft sampling is greedy by default. For drafters that support probabilistic
+Draft sampling is greedy by default. For draft models that support probabilistic
 sampling, add this to `speculative_config` to sample at the request temperature.
 
 ```json
@@ -429,8 +431,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Block Verification
 
-Add this to `speculative_config` to verify draft tokens as a block while
-preserving the target sampling distribution.
+Add this to `speculative_config` to verify draft tokens as a block.
 
 ```json
 {
@@ -469,16 +470,17 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-Greedy requests retain greedy verification. Use Block Verification separately
-from Entropy Verify and synthetic rejection sampling.
+Greedy requests retain greedy verification. Block Verification preserves the
+target distribution when Entropy Verify is disabled. Synthetic rejection
+sampling uses a separate verification method.
 
 #### Entropy Verify
 
 Entropy Verify changes the acceptance threshold for
 non-greedy requests to improve throughput.
 
-Keep `rejection_sample_method` at its default, `"standard"`, and add this to
-`additional_config` (`--additional-config` for online serving).
+Set `rejection_sample_method` to `"standard"` (the default) or `"block"` and add
+the following to `additional_config` (`--additional-config` for online serving).
 
 ```json
 {
@@ -537,10 +539,18 @@ vllm serve Qwen/Qwen3-8B \
 The threshold per position is `min(exp(-entropy * posterior_alpha), posterior_threshold)`,
 using entropy computed after request sampling settings.
 
+To combine the two features, change `"rejection_sample_method": "standard"` to
+`"rejection_sample_method": "block"` in either example above. Each draft
+prefix uses the entropy at its last position. Rejected tokens still use
+block verification's recovery distribution.
+
 !!! warning
 
-    Changing the acceptance threshold can change generated tokens. Evaluate
-    output quality on your workload before using Entropy Verify in production.
+    Entropy Verify can change the sampling distribution in both standard and
+    block verification. Increasing `posterior_alpha` can lower the acceptance
+    threshold for high-entropy tokens. This may improve throughput but reduce
+    output quality. Evaluate both on your workload before using Entropy Verify
+    in production.
 
 #### Synthetic Rejection Sampling
 
@@ -837,7 +847,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:spec_decode_num_draft_toke
 An increase in the counter confirms that speculative decoding generated draft tokens.
 See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/#relationship-to-prometheus-metrics).
 
-## Configuration Parameters
+## Configuration Parameters {: #configuration-parameters}
 
 | Parameter | Type | Default | Required | Allowed values and meaning |
 | --- | --- | --- | --- | --- |

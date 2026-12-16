@@ -4,10 +4,14 @@ from unittest.mock import Mock, patch
 
 import regex as re
 import torch
+from vllm.forward_context import override_forward_context
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
+from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.quantization.methods.w4a8 import w4a8
 from vllm_ascend.quantization.methods.w4a8.w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
     AscendW4A8DynamicLinearMethod,
@@ -20,19 +24,125 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
     input_size = 16
     output_size = 56
 
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")
-    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_mc2_group")
-    @patch("torch.distributed.get_rank", return_value=0)
-    def setUp(self, mock_get_rank, mock_get_mc2_group, get_current_vllm_config):
+    def setUp(self):
+        self.quant_method = self._create_quant_method()
+
+    def _create_quant_method(self, **parallel_overrides):
+        parallel = dict(
+            enable_expert_parallel=True,
+            enable_eplb=False,
+            tensor_parallel_size=1,
+            data_parallel_size=2,
+            prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
+        )
+        parallel.update(parallel_overrides)
         mock_vllm_config = Mock()
         mock_vllm_config.quant_config = Mock(quant_description={"group_size": 0})
         mock_vllm_config.quant_config.get_name.return_value = ASCEND_QUANTIZATION_METHOD
-        mock_vllm_config.parallel_config = Mock(enable_expert_parallel=True, enable_eplb=False)
+        tp_pcp = parallel["tensor_parallel_size"] * parallel["prefill_context_parallel_size"]
+        mock_vllm_config.parallel_config = SimpleNamespace(
+            **parallel, world_size=tp_pcp * parallel["pipeline_parallel_size"]
+        )
+        group = SimpleNamespace(world_size=tp_pcp * parallel["data_parallel_size"])
+        mock_vllm_config.additional_config = {}
         mock_vllm_config.scheduler_config = Mock(
             max_num_batched_tokens=2048, max_model_len=2048, enable_chunked_prefill=False
         )
-        get_current_vllm_config.return_value = mock_vllm_config
-        self.quant_method = AscendW4A8DynamicFusedMoEMethod()
+        with (
+            patch.object(w4a8, "get_current_vllm_config", return_value=mock_vllm_config),
+            patch.object(w4a8, "get_tensor_model_parallel_world_size", return_value=parallel["tensor_parallel_size"]),
+            patch.object(w4a8, "get_ep_group", return_value=group),
+            patch.object(w4a8, "get_mc2_group"),
+            patch("torch.distributed.get_rank", return_value=0),
+        ):
+            return AscendW4A8DynamicFusedMoEMethod()
+
+    def test_shared_scale_matches_unsharded_activation_with_different_routing_orders(self):
+        def dynamic_quant(hidden_states, dst_type):
+            scale = hidden_states.abs().amax(dim=-1, keepdim=True) / 127
+            quantized = (hidden_states / scale.clamp_min(torch.finfo(hidden_states.dtype).tiny)).round()
+            return quantized.clamp(-127, 127).to(dst_type), scale.squeeze(-1)
+
+        layouts = ((2, 1, 1), (1, 2, 1), (1, 1, 2), (1, 4, 1), (2, 2, 1), (2, 1, 2), (1, 2, 2), (2, 2, 2))
+        for tp, dp, pcp in layouts:
+            quant_method = self._create_quant_method(
+                enable_expert_parallel=False,
+                tensor_parallel_size=tp,
+                data_parallel_size=dp,
+                prefill_context_parallel_size=pcp,
+            )
+            shards = tp * dp * pcp
+            # Each shard owns one row's largest magnitude. The last row is padding.
+            rows = shards + 1
+            activations = torch.ones(rows, shards, 2)
+            activations[:-1, :, 0].diagonal().copy_(-torch.arange(2, rows + 1))
+            activations[-1].zero_()
+            reference, reference_scale = dynamic_quant(activations.flatten(1), torch.int8)
+            maxima = activations.abs().amax(dim=-1)
+            group = Mock(world_size=shards)
+            group.all_gather.return_value = maxima.T.contiguous().flatten()
+            with (
+                self.subTest(tp=tp, dp=dp, pcp=pcp),
+                override_forward_context(SimpleNamespace(additional_kwargs={"moe_comm_type": MoECommType.ALLGATHER})),
+                patch.object(w4a8, "get_ep_group", return_value=group),
+                patch.object(w4a8.torch_npu, "npu_dynamic_quant", side_effect=dynamic_quant),
+            ):
+                self.assertFalse(quant_method.supports_fused_activation(MoEActivation.SILU))
+                for rank in range(shards):
+                    sorted_rows = torch.arange(rows).roll(rank + 1)
+                    # The dispatcher records the sorted position of each original assignment.
+                    router_to_sorted = sorted_rows.argsort().to(torch.int32)
+                    inputs = SimpleNamespace(activation=MoEActivation.SILU, expanded_row_idx=router_to_sorted)
+                    for limit in (rows, rows - 1):
+                        with (
+                            self.subTest(rank=rank, limit=limit),
+                            patch.object(w4a8, "_MAX_SORTED_ROUTING_ROWS", limit),
+                        ):
+                            quantized, scale = quant_method.apply_act_quant(inputs, activations[sorted_rows, rank])
+                            torch.testing.assert_close(group.all_gather.call_args.args[0], maxima[:, rank])
+                            self.assertEqual(group.all_gather.call_args.kwargs, {"dim": 0})
+                            torch.testing.assert_close(quantized, reference.chunk(shards, dim=-1)[rank][sorted_rows])
+                            torch.testing.assert_close(scale, reference_scale[sorted_rows])
+                            self.assertTrue(quantized.is_contiguous())
+
+    def test_shared_scale_skips_collective_outside_supported_layout_or_when_empty(self):
+        for overrides, comm_type, rows, uses_fused in (
+            ({"enable_expert_parallel": True}, MoECommType.ALLGATHER, 2, True),
+            ({"data_parallel_size": 1}, MoECommType.ALLGATHER, 2, True),
+            ({"data_parallel_size": 1, "pipeline_parallel_size": 2}, MoECommType.ALLGATHER, 2, True),
+            ({}, MoECommType.ALLTOALL, 2, True),
+            ({}, MoECommType.ALLGATHER, 0, False),
+        ):
+            parallel = {"enable_expert_parallel": False} | overrides
+            quant_method = self._create_quant_method(**parallel)
+            with (
+                self.subTest(parallel=parallel, comm_type=comm_type, rows=rows),
+                override_forward_context(SimpleNamespace(additional_kwargs={"moe_comm_type": comm_type})),
+                patch.object(w4a8, "get_ep_group") as get_group,
+                patch.object(w4a8.torch_npu, "npu_dynamic_quant") as quant,
+            ):
+                hidden_states = torch.zeros(rows, 2)
+                inputs = SimpleNamespace(activation=MoEActivation.SILU)
+                self.assertEqual(quant_method.supports_fused_activation(MoEActivation.SILU), uses_fused)
+                self.assertIs(quant_method.apply_act_quant(inputs, hidden_states), quant.return_value)
+                quant.assert_called_once_with(hidden_states, dst_type=torch.int8)
+                get_group.assert_not_called()
+
+    def test_shared_scale_skips_collective_without_forward_context(self):
+        quant_method = self._create_quant_method(enable_expert_parallel=False)
+        inputs = SimpleNamespace(activation=MoEActivation.SILU)
+        hidden_states = torch.zeros(2, 2)
+
+        with (
+            override_forward_context(None),
+            patch.object(w4a8, "get_ep_group") as get_group,
+            patch.object(w4a8.torch_npu, "npu_dynamic_quant") as quant,
+        ):
+            self.assertTrue(quant_method.supports_fused_activation(MoEActivation.SILU))
+            self.assertIs(quant_method.apply_act_quant(inputs, hidden_states), quant.return_value)
+            quant.assert_called_once_with(hidden_states, dst_type=torch.int8)
+            get_group.assert_not_called()
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_tensor_model_parallel_world_size")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config")

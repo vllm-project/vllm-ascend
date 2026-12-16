@@ -590,6 +590,18 @@ def get_kv_cache_coordinator(  # type: ignore[misc]
                 replace(group, kv_cache_spec=_manager_spec(group.kv_cache_spec))
                 for group in kv_cache_config.kv_cache_groups
             ]
+        # Unitary lookup runs in Core, which cannot see the PD role. Match
+        # the hybrid producer policy without changing standalone draft replay.
+        transfer = getattr(kv_cache_config, "kv_transfer_config", None)
+        if (
+            use_eagle
+            and enable_caching
+            and num_cacheable_groups == 1
+            and transfer is not None
+            and _skips_eagle_block_drop(transfer)
+            and isinstance(_manager_spec(kv_cache_config.kv_cache_groups[0].kv_cache_spec), FullAttentionSpec)
+        ):
+            use_eagle = False
         orig_kwargs = dict(
             kv_cache_config=kv_cache_config,
             max_model_len=max_model_len,

@@ -35,9 +35,7 @@ _BATCH_INVALIDATE_TILE = 2048
 
 def _load_resolver():
     namespace = torch.ops._C_ascend
-    if not all(
-        hasattr(namespace, name) for name in ("hisparse_resolver_validate_scratch", "hisparse_resolve_residency")
-    ):
+    if not all(hasattr(namespace, name) for name in ("hisparse_resolver_workspace_size", "hisparse_resolve_residency")):
         raise RuntimeError("HiSparse requires its compiled AscendC resolver. Rebuild vllm-ascend for this target.")
     return namespace
 
@@ -57,7 +55,12 @@ class ResolverWorkspace:
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
         self.native = _load_resolver()
-        self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
+        size = (
+            self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
+            if device.type == "npu"
+            else 0
+        )
+        self.aclnn_workspace = torch.empty(size, dtype=torch.uint8, device=device) if size else None
         # One resolved Host row per selected token, not per Hot-cache slot.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
@@ -287,6 +290,7 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
+            workspace=workspace.aclnn_workspace,
         )
 
     def hisparse_gather_compact(
@@ -341,6 +345,9 @@ class HiSparseNPUOps:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
             return
+        # Prefill staging sizes vary with context length. Pass those dimensions
+        # as runtime scalars while using constexpr geometry for the other paths.
+        is_prefill = counts is None and state is None and attention is None
         parallel_columns = min(topk, 128) if counts is not None else 0
         gather_rows_kernel[(parallel_columns, rows) if parallel_columns else (rows, topk)](
             self.host_mapping.address_of(host_cache),
@@ -352,16 +359,18 @@ class HiSparseNPUOps:
             attention if attention is not None else source,
             state if state is not None else source,
             HOST_ROWS=host_cache.size(0),
-            HOT_ROWS=hot_rows,
+            HOT_ROWS=0 if is_prefill else hot_rows,
             ROW_BYTES=row_bytes,
             HOT_BLOCK=block_size,
             HOT_STRIDE_BYTES=hot_stride,
-            TOP_K=topk,
+            TOP_K=0 if is_prefill else topk,
             ATTENTION_BLOCK=attention_block,
             HAS_ATTENTION=attention is not None,
             HAS_STATE=state is not None,
             BLOCK=min(1024, triton.next_power_of_2(row_bytes)),
             PARALLEL_COLUMNS=parallel_columns,
+            prefill_hot_rows=hot_rows if is_prefill else None,
+            prefill_plan_width=topk if is_prefill else None,
             multibuffer=False,
         )
 

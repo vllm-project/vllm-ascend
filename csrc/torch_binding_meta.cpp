@@ -6,7 +6,12 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
+#include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
+#include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -1725,7 +1730,7 @@ void npu_fused_quant_lightning_indexer_manage_meta(
 }
 
 // hisparse_resolve_residency: fully in-place (all outputs are caller-owned
-// buffers annotated (a!) in the schema and the op returns nothing), so there
+// buffers and optional workspace, with no return value), so there
 // are no shapes or dtypes to infer and the meta kernel is a no-op.
 void hisparse_resolve_residency_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
@@ -1734,7 +1739,8 @@ void hisparse_resolve_residency_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+    const std::optional<at::Tensor>&) {}
 
 void npu_indexer_region_score_ids_out_meta(
     const at::Tensor &query, const at::Tensor &weights, const at::Tensor &keySummary,
@@ -1825,6 +1831,9 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
+    ops.impl("causal_conv1d_update_packed_qkv_beta",
+             &vllm_ascend::meta::causal_conv1d_update_packed_qkv_beta_meta);
+    ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",
@@ -1850,6 +1859,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
     ops.impl("qsa_union_inputs", &vllm_ascend::meta::qsa_union_inputs_meta);
+    ops.impl("fast_concat_qkv_beta", &vllm_ascend::fastConcatQkvBetaMeta);
+    ops.impl("fused_transpose_gated_rmsnorm", &vllm_ascend::fusedTransposeGatedRmsnormMeta);
+    ops.impl("fused_transpose_gated_rmsnorm.out", &vllm_ascend::fusedTransposeGatedRmsnormOutMeta);
+    ops.impl("mega_post_sfa_gate", &vllm_ascend::megaPostSfaGateMeta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);

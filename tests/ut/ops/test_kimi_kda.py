@@ -125,10 +125,11 @@ def test_kda_output_norm_uses_checkpoint_epsilon():
 
     config = SimpleNamespace(rms_norm_eps=1e-6)
     vllm_config = SimpleNamespace(
+        speculative_config=None,
         model_config=SimpleNamespace(
             multimodal_config=None,
             enable_prompt_embeds=False,
-        )
+        ),
     )
     with patch(
         "vllm_ascend.ops.kimi_kda.KimiK3DeltaAttention.__init__",
@@ -496,6 +497,7 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
 def test_recurrent_preserves_preprocessed_beta_and_mtp_state(lower_bound, qkv_padding):
     attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     nn.Module.__init__(attention)
+    attention._adaptive_verification = False
     attention.gate_lower_bound = lower_bound
     attention.A_log, attention.dt_bias = torch.zeros(1), torch.zeros(128)
     q, k, v = (torch.ones(1, 4, 1, 128 + qkv_padding * i, dtype=torch.bfloat16)[..., :128] for i in (1, 2, 3))
@@ -698,7 +700,6 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
     )
 
     def verify(*args, **kwargs):
-        assert kwargs["store_raw_gate"] is True
         expected_beta = raw_beta if spec_tokens is None else raw_beta.index_select(1, spec_tokens)
         torch.testing.assert_close(args[4], expected_beta)
         torch.testing.assert_close(args[12], torch.tensor([7], dtype=torch.int32))
@@ -826,7 +827,8 @@ def test_kda_prefill_direct_norm_and_idle_output(mode, recover):
 @pytest.mark.parametrize("mode", ["decode", "verify", "mixed", "idle", "no_metadata"])
 @pytest.mark.parametrize("comm_mode", ["CCU_SCHED", "AIV", "AIV_ONLY"])
 @pytest.mark.parametrize("in_profile_run", [False, True])
-def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, in_profile_run):
+@pytest.mark.parametrize("packed_eligible", [False, True])
+def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, in_profile_run, packed_eligible):
     """Trace stream submissions through the real KDA dispatch, including owners with no recurrent work."""
     trace = []
     main, aux = MagicMock(), MagicMock()
@@ -873,8 +875,18 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         mark("AG_submit")
         return torch.cat([hidden, hidden]), SimpleNamespace(wait=lambda: mark("AG_wait"))
 
-    def exchange(out, src, group):
-        mark("QKV_A2A" if src.shape[-1] == 3 * q_layout.width + q_layout.heads else "G_A2A")
+    def exchange(out, src, group, async_op=False):
+        is_qkv = src.shape[-1] == 3 * q_layout.width + q_layout.heads
+        mark("QKV_A2A" if is_qkv else "G_A2A")
+        if async_op:
+            assert is_qkv and q_group is not None and group is q_group.device_group
+            out.fill_(float("nan"))
+
+            def wait():
+                mark("QKV_wait")
+                out.copy_(src)
+
+            return SimpleNamespace(wait=wait)
         out.copy_(src)
 
     monkeypatch.setattr(projection_module, "all_gather_async", gather_async)
@@ -887,6 +899,14 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     layout = common_projection.KDAInputProjectionTPLayout
     q_layout, g_layout = layout(q_group, 2, 2), layout(g_group, 2, 2)
     restore_gate = g_layout.restore_gate
+    restore_qkv_beta = q_layout.restore_qkv_beta
+
+    def restore_inputs(received, capacity):
+        # The async mock only populates the receive buffer on wait().
+        torch.testing.assert_close(received, torch.ones_like(received))
+        return restore_qkv_beta(received, capacity)
+
+    monkeypatch.setattr(q_layout, "restore_qkv_beta", restore_inputs)
 
     def restore(received, capacity):
         mark("restore_G")
@@ -914,7 +934,6 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         return v.contiguous()
 
     def verify(q, k, v, *args, **kwargs):
-        assert kwargs["store_raw_gate"] is False
         mark("verify")
         return v.contiguous()
 
@@ -965,8 +984,9 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         head_dim=2,
         prefix="layer",
         use_recoverssm=speculative,
+        _packed_conv_eligible=packed_eligible,
         num_spec=1,
-        kv_cache=(None, None),
+        kv_cache=(torch.empty(0), None),
         A_log=torch.zeros(2),
         dt_bias=None,
         gate_lower_bound=-5.0,
@@ -1002,9 +1022,17 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
     assert trace[quant_index : quant_index + 3] == [("quant", "main"), ("QKV", "main"), ("beta", "main")]
     gate_index = trace.index(("G", "main"))
     assert trace.index(("F_a", "main")) < trace.index(("F_b", "main")) < quant_index < gate_index
+    async_qkv = q_group is not None and packed_eligible and comm_mode in ("AIV", "AIV_ONLY") and not in_profile_run
+    assert trace.count(("QKV_wait", "main")) == int(async_qkv)
     if q_group is not None:
         qkv_exchange_index = trace.index(("QKV_A2A", qkv_exchange_stream))
-        assert gate_index < qkv_exchange_index
+        if async_qkv:
+            wait_index = trace.index(("QKV_wait", "main"))
+            assert quant_index + 2 < qkv_exchange_index < gate_index < wait_index
+            if mode not in ("idle", "no_metadata"):
+                assert wait_index < trace.index(("conv", "main"))
+        else:
+            assert gate_index < qkv_exchange_index
         if in_profile_run:
             assert trace.index(("AG", "main")) < trace.index(("F_a", "main"))
         else:
@@ -1084,6 +1112,7 @@ def test_kimi_projection_checks_its_own_head_contract(qkv_size, gate_size, heads
 
     config = SimpleNamespace(linear_attn_config={"use_full_rank_gate": full_rank})
     vc = SimpleNamespace(
+        speculative_config=None,
         quant_config=SimpleNamespace(uses_kimi_k3_mixed_kda_projection=lambda prefix: True),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         additional_config={

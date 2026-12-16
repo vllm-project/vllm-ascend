@@ -1,0 +1,10 @@
+pr: 25846
+entries:
+  - category: breaking
+    text: >-
+      On non-A5 devices with HDK below 26.1.0, decode nodes that previously used
+      `AscendStoreConnector` with `kv_role="kv_consumer"` now fail to start.
+      Upgrade HDK to 26.1.0 or later to keep KV pooling, or remove
+      `AscendStoreConnector` from the decode node.
+      Ascend 950 (A5) and devices with HDK 26.1.0 or later now initialize the
+      KV pool eagerly to avoid KV transfer timeouts.

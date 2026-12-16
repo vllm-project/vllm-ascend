@@ -18,6 +18,8 @@
 import types
 import unittest
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 # isort: off
@@ -94,6 +96,17 @@ def _merged_worker_events(
 
 
 class TestAscendStoreKVEvents(unittest.TestCase):
+    def test_paired_cp_events_wait_for_only_owning_stages(self):
+        events = AscendStoreKVEvents(num_workers=64, group_required_reports=(64, 32))
+        full, partial = _cpu_event(b"full", 0), _cpu_event(b"partial", 1)
+        events.add_events([partial] * 31 + [full] * 63)
+        self.assertEqual(events.pop_common_events(), [])
+        events.add_events([partial])
+        self.assertEqual(events.pop_common_events(), [partial])
+        events.add_events([full])
+        self.assertEqual(events.pop_common_events(), [full])
+        self.assertFalse(events.has_events())
+
     def test_event_lifecycle(self):
         event = _cpu_event(b"h")
         ev = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=(2,))
@@ -134,6 +147,7 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         worker = types.SimpleNamespace(
             dcp_size=1,
             use_kvpp=False,
+            _paired_cp=False,
             sharded_mamba_group_ids={2},
             group_uses_align_state=[False, True],
             put_step=2,
@@ -268,6 +282,41 @@ class TestLookupKeyServer(unittest.TestCase):
 
 
 class TestAscendStoreConnector(unittest.TestCase):
+    def test_a3_memcache_worker_requires_zero_pool_capacity(self):
+        from vllm_ascend.device.hardware import AscendDeviceType
+        from vllm_ascend.device.hardware_profile import get_hardware_profile
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import ascend_store_connector as module
+
+        profile = get_hardware_profile(AscendDeviceType.A3)
+        config = self._make_vllm_config(extra_config={"backend": "memcache"})
+        config.parallel_config.rank = 1
+        zero_dram = "ock.mmc.local_service.dram.size = 0GB\n"
+        with (
+            TemporaryDirectory() as tmp_path,
+            patch.object(module, "create_kv_pool_worker") as worker,
+            patch.object(module, "get_current_hardware_profile", return_value=profile),
+        ):
+            local_config = Path(tmp_path) / "mmc-local.conf"
+            with patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": str(local_config)}):
+                for contents, message in (
+                    ("", r"Missing required field ock\.mmc\.local_service\.dram\.size"),
+                    ("ock.mmc.local_service.dram.size = 1GB\n", "dram.size"),
+                    (zero_dram + "ock.mmc.local_service.hbm.size = 1GB\n", "hbm.size"),
+                    (zero_dram + "ock.mmc.local_service.storage.enabled = true\n", "storage.enabled"),
+                ):
+                    local_config.write_text(contents, encoding="utf-8")
+                    with (
+                        self.subTest(message=message),
+                        self.assertRaisesRegex(
+                            ValueError, f"standalone LocalService provides the KV pool capacity.*{message}"
+                        ),
+                    ):
+                        AscendStoreConnector(config, KVConnectorRole.WORKER)
+                worker.assert_not_called()
+                local_config.write_text(zero_dram, encoding="utf-8")
+                AscendStoreConnector(config, KVConnectorRole.WORKER)
+                worker.assert_called_once()
+
     def test_hybrid_failures_use_request_results(self):
         for layerwise in (False, True):
             with self.subTest(layerwise=layerwise):

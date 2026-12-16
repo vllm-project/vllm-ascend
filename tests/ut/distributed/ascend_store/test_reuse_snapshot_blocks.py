@@ -72,7 +72,6 @@ def worker():
     w._make_layerwise_partial_key = lambda r, group, block, end: f"{r.req_id}:snapshot:{block}:{end}"
     w._invalid_block_ids, w._invalid_block_ids_lock = set(), threading.Lock()
     w._save_disabled = threading.Event()
-    w.layerwise_max_transfer_blocks = 0
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
     reset(w)
@@ -85,6 +84,8 @@ def set_rotating_window(w, spec):
 
 
 def reset(w):
+    w._scheduler_gva_read_lease = None
+    w._uses_scheduler_lease = False
     w._step_load_keys = set()
     w._masked_runs_cache = {}
     w.layer_save_tasks, w.layer_load_tasks = [[], []], [[], []]
@@ -194,7 +195,7 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
         w, SlidingWindowSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, sliding_window=9)
     )
     del w._compute_reachable_load_masks  # Exercise the worker's actual continuation path.
-    public = np.zeros(34, dtype=bool)
+    public: np.ndarray = np.zeros(34, dtype=bool)
     public[[3, 8]] = True
     ids = np.arange(1, 35)
     ids[[8, 28]] = 0

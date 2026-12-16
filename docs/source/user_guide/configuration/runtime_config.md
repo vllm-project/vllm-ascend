@@ -74,7 +74,8 @@ Handlers record a metric when its declared level is less than or equal to this v
 ## detector (shared)
 
 Stop-detect is controlled by `report.max_per_req` (write-full), not a shared detector flag.
-Default `actions.defaults.on_trigger` includes ``report``.
+Default `actions.defaults.on_trigger` includes `report`.
+Detector thresholds are heuristics: see [Runtime Guard — Missed detections and false alerts](../feature_guide/runtime_guard.md#missed-detections-and-false-alerts) for known cases where an incident can be missed or an alert misattributed.
 
 Detector JSON sections are declared on each detector class (`schema`) and
 registered in `runtime_config.detector_catalog` — add/remove a detector there
@@ -140,7 +141,7 @@ Not a detector — control-plane for `dump.manual_dump`. Always runs `dump_kv` o
 }
 ```
 
-## Example (detection + dump on repeat)
+## Example (detection and dump on repeat)
 
 ```json
 {

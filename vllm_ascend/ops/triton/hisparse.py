@@ -106,7 +106,8 @@ def scatter_min_representatives(
     return representatives
 
 
-@triton.jit
+# Suppress size and alignment specialization so prefill staging sizes share one variant.
+@triton.jit(do_not_specialize=["prefill_hot_rows", "prefill_plan_width"])
 def gather_rows_kernel(
     host_address,
     hot,
@@ -127,6 +128,8 @@ def gather_rows_kernel(
     HAS_STATE: tl.constexpr,
     BLOCK: tl.constexpr,
     PARALLEL_COLUMNS: tl.constexpr = 0,
+    prefill_hot_rows=None,
+    prefill_plan_width=None,
 ):
     row = tl.program_id(1) if PARALLEL_COLUMNS > 0 else tl.program_id(0)
     offset = tl.arange(0, BLOCK)
@@ -154,8 +157,10 @@ def gather_rows_kernel(
                         )
                         tl.store(hot + destination_offset + start + offset, payload, mask=start + offset < ROW_BYTES)
     else:
+        plan_width = TOP_K if prefill_plan_width is None else prefill_plan_width
+        hot_rows = HOT_ROWS if prefill_hot_rows is None else prefill_hot_rows
         col = tl.program_id(1)
-        index = row * TOP_K + col
+        index = row * plan_width + col
         dst = tl.load(destination + index)
         if HAS_ATTENTION:
             value = tl.where(
@@ -165,7 +170,7 @@ def gather_rows_kernel(
         copy = tl.load(mask_ptr + index) != 0
         if copy & ~padding:
             src = tl.load(source + index)
-            valid = (src >= 0) & (dst >= 0) & (dst < HOT_ROWS)
+            valid = (src >= 0) & (dst >= 0) & (dst < hot_rows)
             if valid:
                 host = host_address.to(tl.pointer_type(tl.uint8))
                 destination_offset = dst.to(tl.int64) // HOT_BLOCK * HOT_STRIDE_BYTES + dst % HOT_BLOCK * ROW_BYTES
@@ -371,35 +376,79 @@ def gather_resident_rows_kernel(
 
 
 @triton.jit
-def _invalidate_recycled_groups(
-    tables,
-    blocks,
-    state_indices,
-    STATES: tl.constexpr,
-    HOT: tl.constexpr,
-    BLOCK_COUNT: tl.constexpr,
-    PAGE_ROWS: tl.constexpr,
-    ITERATIONS: tl.constexpr,
-    TILE: tl.constexpr,
-):
+def _load_recycled_tile(tables, state_indices, STATES: tl.constexpr, HOT: tl.constexpr, TILE: tl.constexpr):
     table = tl.load(tables + tl.program_id(0)).to(tl.pointer_type(tl.int32))
     state = tl.load(state_indices + tl.program_id(1))
     slot = tl.program_id(2) * TILE + tl.arange(0, TILE)
-    valid = (state >= 0) & (state < STATES) & (slot < HOT)
-    value = tl.load(table + state * HOT + slot, mask=valid, other=_INVALID_INDEX)
-    valid = valid & (value >= 0)
-    page = tl.maximum(value, 0) // PAGE_ROWS
-    first = tl.load(blocks)
-    last = tl.load(blocks + BLOCK_COUNT - 1)
-    valid = valid & (page >= first) & (page <= last)
-    low = tl.full((TILE,), 0, tl.int32)
-    high = tl.full((TILE,), BLOCK_COUNT, tl.int32)
-    for _ in tl.static_range(ITERATIONS):
-        active = valid & (low < high)
-        middle = low + (high - low) // 2
-        key = tl.load(blocks + middle, mask=active, other=0)
-        advance = active & (key < page)
-        high = tl.where(active & ~advance, middle, high)
-        low = tl.where(advance, middle + 1, low)
-    key = tl.load(blocks + low, mask=valid & (low < BLOCK_COUNT), other=0)
-    tl.store(table + state * HOT + slot, _INVALID_INDEX, mask=valid & (low < BLOCK_COUNT) & (key == page))
+    mask = (state >= 0) & (state < STATES) & (slot < HOT)
+    ptr = table + state * HOT + slot
+    value = tl.load(ptr, mask=mask, other=_INVALID_INDEX)
+    return ptr, mask, value
+
+
+@triton.jit(do_not_specialize=["first", "last"], do_not_specialize_on_alignment=["first", "last"])
+def _invalidate_recycled_range(
+    tables,
+    state_indices,
+    first,
+    last,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    PAGE_ROWS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    hit = (value >= first * PAGE_ROWS) & (value <= last * PAGE_ROWS + (PAGE_ROWS - 1))
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
+
+
+# The tuple length is fixed at warmup. Its elements are runtime block IDs.
+RECYCLED_BLOCK_BUCKET = 32
+_RECYCLED_BLOCK_BUCKET = tl.constexpr(RECYCLED_BLOCK_BUCKET)
+RECYCLED_FLAG_COUNT = 4096
+_FLAG_COUNT = tl.constexpr(RECYCLED_FLAG_COUNT)
+
+
+@triton.jit(do_not_specialize=["blocks"], do_not_specialize_on_alignment=["blocks"])
+def _invalidate_recycled_groups(
+    tables,
+    state_indices,
+    blocks,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    PAGE_ROWS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    # Integer page starts stay exact at INT32_MAX on A3, unlike division.
+    hit = tl.full((TILE,), False, tl.int1)
+    if (PAGE_ROWS & (PAGE_ROWS - 1)) == 0:
+        page_start = value & (-PAGE_ROWS)
+        for i in tl.static_range(_RECYCLED_BLOCK_BUCKET):
+            hit = hit | (page_start == blocks[i] * PAGE_ROWS)
+    else:
+        for i in tl.static_range(_RECYCLED_BLOCK_BUCKET):
+            first = blocks[i] * PAGE_ROWS
+            hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
+
+
+@triton.jit(do_not_specialize=["base"], do_not_specialize_on_alignment=["base"])
+def _invalidate_recycled_flags(
+    tables,
+    state_indices,
+    flags,
+    base,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    SHIFT: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    relative = (tl.maximum(value, 0) >> SHIFT) - base
+    # Load a contiguous window once per tile. Mask the gather index, then reject
+    # out-of-window tags so wrapping never invalidates an unrelated page.
+    keys = tl.load(flags + tl.arange(0, _FLAG_COUNT)).to(tl.float32)
+    flag = tl.gather(keys, relative & (_FLAG_COUNT - 1), axis=0)
+    hit = (value >= 0) & (relative >= 0) & (relative < _FLAG_COUNT) & (flag != 0)
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)

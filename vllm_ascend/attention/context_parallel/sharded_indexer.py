@@ -27,8 +27,24 @@ def gathered_candidate_row_tile(rows: int, world_size: int, local_k: int) -> int
     return max(MIN_SINGLE_TILE_ROWS, MAX_GATHERED_CANDIDATE_BYTES // row_bytes)
 
 
+def _max_local_tokens(max_model_len: int | None, world_size: int, interleave: int) -> int | None:
+    # Rank 0 owns the first stripe in the last, possibly partial, cycle.
+    if max_model_len is None:
+        return None
+    cycles, tail = divmod(max_model_len, world_size * interleave)
+    return cycles * interleave + min(tail, interleave)
+
+
 def distributed_topk(
-    indices, scores, group, topk: int, interleave: int, *, return_local: bool = False, visible_lengths=None
+    indices,
+    scores,
+    group,
+    topk: int,
+    interleave: int,
+    *,
+    return_local: bool = False,
+    visible_lengths=None,
+    max_model_len: int | None = None,
 ):
     from vllm_ascend.ops.triton.sharded_indexer import MAX_FUSED_TOPK, merge_packed_candidates, pack_local_candidates
 
@@ -40,6 +56,7 @@ def distributed_topk(
     # The merge may omit local sorts only when pack established their order.
     # This contract depends on shared shapes, never rank-local candidate data.
     presorted = topk == MAX_FUSED_TOPK and local_k <= MAX_FUSED_TOPK
+    max_local_tokens = _max_local_tokens(max_model_len, group.world_size, interleave)
     query_tile = gathered_candidate_row_tile(rows, group.world_size, local_k)
     for start in range(0, rows, query_tile):
         end = min(start + query_tile, rows)
@@ -51,6 +68,7 @@ def distributed_topk(
             interleave,
             sort_candidates=presorted,
             fuse_sort=return_local and presorted,
+            max_local_tokens=max_local_tokens,
             visible_lengths=visible_lengths[start:end] if visible_lengths is not None else None,
         )
         gathered = group.all_gather(packed, dim=0)

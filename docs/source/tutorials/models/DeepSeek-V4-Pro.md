@@ -33,7 +33,7 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the fea
 |-----------------------------|---------------------------------------------------------------------|----------------|
 | `DeepSeek-V4-Pro-w4a8-mtp`  | 2 Atlas 800I A3 (128GB × 8) nodes or 4 Atlas 800I A2 (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp) |
 | `DeepSeek-V4-Pro-0813-w4a8` | 2 Atlas 800I A3 (128GB × 8) nodes or 4 Atlas 800I A2 (64GB × 8) nodes | [ModelScope](https://modelscope.cn/models/Eco-Tech/DeepSeek-V4-Pro-0813-w4a8)    |
-| `DeepSeek-V4-Pro-0813-w4a4c8` | 950PR&950DT products | Quantize locally with [msmodelslim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_pro_w4a4c8.yaml) |
+| `DeepSeek-V4-Pro-0813-w4a4c8` | 950PR&950DT products | Quantize locally with [msModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_pro_w4a4c8.yaml) |
 | `DeepSeek-V4-Pro-0813` | 950DT products | [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Pro-0813) \| [DeepSeek-V4-Pro-0813](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro-0813)|
 
 - `DeepSeek-V4-Pro-0813-w4a8` (Official release with DSpark after quantization): This checkpoint includes the DSpark draft weights, so no separate draft-model path is required.
@@ -56,11 +56,13 @@ If you want to deploy a multi-node environment, you need to verify multi-node co
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
-Select an image based on your machine type and start the docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image-selection).
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
+Select an image based on your machine type and start the Docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image-selection).
 
 === "950DT products"
 
-    Start the docker image on each node.
+    Start the Docker image on each node.
 
     ```bash
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
@@ -72,7 +74,6 @@ Select an image based on your machine type and start the docker image on your no
         --net=host \
         --shm-size=512g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /root/.cache:/root/.cache \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
@@ -81,7 +82,7 @@ Select an image based on your machine type and start the docker image on your no
 
 === "A3 series"
 
-    Start the docker image on each node.
+    Start the Docker image on each node.
 
     ```bash
 
@@ -99,7 +100,7 @@ Select an image based on your machine type and start the docker image on your no
 
 === "A2 series"
 
-    Start the docker image on each node.
+    Start the Docker image on each node.
 
     ```bash
 
@@ -119,7 +120,7 @@ After a successful docker run, you can verify the running container service by e
 
 ### 4.2 Source Code Installation
 
-If you don't want to use the docker image as above, you can also build all from source:
+If you don't want to use the Docker image as above, you can also build all from source:
 
 - Install `vllm-ascend` from source, refer to [installation](../../getting_started/installation.md).
 
@@ -455,6 +456,7 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
       --data-parallel-address $node0_ip  \
       --data-parallel-size 4 \
       --data-parallel-size-local 1 \
+      --data-parallel-rpc-port 6987 \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --served-model-name dsv4 \
@@ -496,10 +498,22 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
 
     **Node1-Node3**
 
+    The three headless nodes run the same script. Set `start_rank` to the
+    node's global DP rank:
+
+    | Node | `start_rank` |
+    |------|--------------|
+    | Node1 | 1 |
+    | Node2 | 2 |
+    | Node3 | 3 |
+
     ```bash
     # nic_name is the network interface that owns local_ip on the current node.
     nic_name="xxx"
     local_ip="xxx"
+
+    # Node1: 1, Node2: 2, Node3: 3.
+    start_rank=1
 
     # node0_ip must be the local_ip of Node0 on every node.
     node0_ip="xxxx"
@@ -532,7 +546,8 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
       --data-parallel-address $node0_ip  \
       --data-parallel-size 4 \
       --data-parallel-size-local 1 \
-      --data-parallel-start-rank 1 \
+      --data-parallel-start-rank $start_rank \
+      --data-parallel-rpc-port 6987 \
       --tensor-parallel-size 8 \
       --enable-expert-parallel \
       --served-model-name dsv4 \
@@ -575,9 +590,9 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
 Key Parameter Descriptions:
 
 - `--data-parallel-size` sets the global number of data parallel ranks, and `--data-parallel-size-local` sets the number of DP ranks on the current node.
-- `--data-parallel-start-rank` specifies the starting data parallel rank of the current node. Set a unique value on each headless node (e.g., Node1 = 1). On Node0, omit `--data-parallel-start-rank` even when the start rank is 0, to avoid enabling hybrid load balancing with headless remote engines.
+- `--data-parallel-start-rank` specifies the starting data parallel rank of the current node. On the three headless nodes, set it to 1, 2, and 3 respectively (the example uses the `start_rank` variable). On Node0, omit `--data-parallel-start-rank` even when the start rank is 0, to avoid enabling hybrid load balancing with headless remote engines.
 - `--data-parallel-address` specifies the IP address of the data parallel master node (Node0). It must be consistent across all nodes.
-- `--data-parallel-rpc-port` is the DP RPC port. Use the same value on all nodes and ensure the port is available.
+- `--data-parallel-rpc-port` is the DP RPC port. Use the same value on all nodes and ensure the port is available; the examples use `6987`.
 - `--tensor-parallel-size` sets the tensor parallel size within each DP rank. Configure it together with the DP sizes according to the deployment topology and available NPUs.
 - `--prefill-context-parallel-size` configures prefill context parallelism (PCP) on Model Runner V2 (MRv2), which spreads a long prompt across multiple NPUs during prefill. Besides speeding up prefill, enabling PCP also shards the o_proj weights across the PCP group, providing partial tensor parallelism even when `--tensor-parallel-size` is `1`. The 950DT DP mixed-deployment uses `DP2/TP1` with PCP `8`, and the o_proj weight sharding also relieves its memory pressure. Do not combine it with `enable_dsa_cp`, which is mutually exclusive with PCP and unsupported by the V2 model runner.
 - `--enable-expert-parallel` enables expert parallelism for MoE layers. Do not mix MoE tensor parallelism and expert parallelism in the same MoE layer.
@@ -949,7 +964,7 @@ Select the tab that matches the deployment hardware.
                 }'
             ```
 
-        2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server, and assign a unique `kv_port`, for example `"kv_port":"30200"`.
+        2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
 
     3. Prepare `run_dp_template.sh` on both Decode nodes, in the same directory as `launch_online_dp.py`.
 
@@ -1453,7 +1468,7 @@ Common Issues Tip: If you encounter issues with PD separation deployment, please
 
 This section provides PD separation deployments that add a KV Cache Pool for
 cross-engine KV reuse. Each hardware series uses the pool backend that suits its
-interconnect: the A3 series and 950DT products use the MemCache backend, and the
+interconnect: the A3 series and 950DT products use the Memcache backend, and the
 A2 series uses the Mooncake backend. Topology, connector roles, and pool settings
 are explained in each hardware tab; apply only the settings for the selected platform.
 
@@ -2025,7 +2040,7 @@ Select the tab that matches the deployment hardware.
             }'
         ```
 
-    2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server, and assign a unique `kv_port`, for example `"kv_port":"30200"`.
+    2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
 
     After the Decode engines are ready, start the Prefill master node before its
     worker node in separate terminals on the corresponding machines. The first
@@ -2604,11 +2619,11 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How do the W4A4C8 ultra-low-bit quantized weights preserve accuracy?
 
-A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Pro-0813` are quantized with [msmodelslim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_pro_w4a4c8.yaml). To preserve accuracy at such a low bit-width, a mixed-precision strategy is used: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
+A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Pro-0813` are quantized with [msModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_pro_w4a4c8.yaml). To preserve accuracy at such a low bit-width, a mixed-precision strategy is used: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
 
 | Module | Quantization configuration |
 | ------ | -------------------------- |
@@ -2623,3 +2638,7 @@ A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Pro-0813` are qu
     - **Indexer cache** (enabled with `--attention_config.indexer_kv_dtype fp8`): both indexer Q and K are first rotated by a Hadamard matrix to spread outliers, and then dynamically quantized per token to FP8 (E4M3) with per-token FP32 scales.
 
 For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

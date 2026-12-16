@@ -141,7 +141,7 @@ def test_one_producer_replica_per_destination(worker, monkeypatch, p_tp, d_tp, d
             worker.tp_rank = p_rank
             # This fixture switches between otherwise distinct producer workers.
             worker._transfer_partition_cache.clear()
-            if worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, d_rank)) is not None:
+            if worker._get_transfer_partitions(remote, (0, 0, d_rank)).get("model.layers.0.attn") is not None:
                 owners.append(p_rank)
         assert owners == [d_rank % p_tp]
 
@@ -252,13 +252,13 @@ def test_full_attention_with_dcp_requires_unsharded_layout(worker, monkeypatch, 
     pp.block_shapes[:] = [[(2, 4, 1)]]
     if p_sharded or d_sharded:
         with pytest.raises(ValueError, match="Push DCP does not support"):
-            worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 0))
+            worker._get_transfer_partitions(remote, (0, 0, 0))
     else:
         for p_rank in range(4):
             worker.tp_rank = p_rank
             worker._transfer_partition_cache.clear()
             for d_rank in range(4):
-                assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, d_rank)) == (
+                assert worker._get_transfer_partitions(remote, (0, 0, d_rank)).get("model.layers.0.attn") == (
                     (0, 0, 2) if p_rank == d_rank else None
                 )
 

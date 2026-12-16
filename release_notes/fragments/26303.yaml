@@ -1,0 +1,7 @@
+pr: 26303
+entries:
+  - category: performance
+    text: >-
+      Layerwise Memcache now automatically staggers shared prefix reads across
+      prefill context parallel ranks to reduce contention on long prefixes.
+      No configuration change is required.

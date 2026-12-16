@@ -12,7 +12,7 @@ namespace AttnResFwd {
 // The arch22 reload header supplies InitParams and the common
 // vector helpers. Scores use whole rows or cooperative H slices as selected by
 // the host; output cores are independently reassigned to token/H slices.
-template <typename D_IN>
+template <typename D_IN, bool EXPERT_ADD = false>
 class AttnResFwdCooperative {
  public:
   __aicore__ inline AttnResFwdCooperative(TPipe* pipe, const AttnResFwdTilingData* tiling)
@@ -41,6 +41,9 @@ class AttnResFwdCooperative {
     materialized_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.materialized));
     if (tiling_->fusedAdd != 0) {
       addend_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.addend));
+    }
+    if constexpr (EXPERT_ADD) {
+      expertAddend_.tensor.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.expertAddend));
     }
     if (tiling_->outputNormEps > 0.0f) {
       outputNorm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.outputNorm));
@@ -287,18 +290,23 @@ class AttnResFwdCooperative {
 
   __aicore__ inline void PreparePrefix(uint32_t token, uint32_t start, uint32_t count) {
     const uint64_t offset = static_cast<uint64_t>(token) * hidden_ + start;
-    auto in = ReadRow(prefix_, offset, count);
-    CopyBf16(rowBf16_, in, count);
-    inQue_.FreeTensor(in);
-    if (tiling_->fusedAdd != 0) {
-      CastToFloat(row_, rowBf16_, count);
-      in = ReadRow(addend_, offset, count);
-      CastToFloat(acc_, in, count);
-      inQue_.FreeTensor(in);
-      Add(row_, row_, acc_, count);
-      PipeBarrier<PIPE_V>();
-      CastToBf16(rowBf16_, row_, count);
+    if constexpr (EXPERT_ADD) {
+      PrepareExpertPrefix(inQue_, prefix_, addend_, expertAddend_.tensor, offset, count, rowBf16_, row_, acc_);
       WriteRow(prefixOut_, offset, count);
+    } else {
+      auto in = ReadRow(prefix_, offset, count);
+      CopyBf16(rowBf16_, in, count);
+      inQue_.FreeTensor(in);
+      if (tiling_->fusedAdd != 0) {
+        CastToFloat(row_, rowBf16_, count);
+        in = ReadRow(addend_, offset, count);
+        CastToFloat(acc_, in, count);
+        inQue_.FreeTensor(in);
+        Add(row_, row_, acc_, count);
+        PipeBarrier<PIPE_V>();
+        CastToBf16(rowBf16_, row_, count);
+        WriteRow(prefixOut_, offset, count);
+      }
     }
     if (tiling_->blockWriteIdx >= 0) {
       const uint64_t bankOffset = static_cast<uint64_t>(token) * tiling_->blockTokenStride +
@@ -555,6 +563,7 @@ class AttnResFwdCooperative {
   GlobalTensor<D_IN> proj_;
   GlobalTensor<D_IN> norm_;
   GlobalTensor<D_IN> addend_;
+  ExpertInput<D_IN, EXPERT_ADD> expertAddend_;
   GlobalTensor<D_IN> prefixOut_;
   GlobalTensor<D_IN> output_;
   GlobalTensor<D_IN> materialized_;

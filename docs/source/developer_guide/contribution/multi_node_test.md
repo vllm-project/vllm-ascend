@@ -6,11 +6,11 @@ Multi-Node CI is designed to test distributed scenarios of very large models, fo
 
 The following picture shows the basic deployment view of the multi-node CI mechanism. It shows how the GitHub action interacts with [LWS](https://lws.sigs.k8s.io/docs/overview/) (a kind of Kubernetes CRD resource).
 
-![alt text](../../assets/deployment.png)
+![Deployment view: GitHub Actions creates an LWS multi-node cluster](../../assets/deployment.png)
 
 From the workflow perspective, we can see how the final test script is executed. The key point is that the shared files `tests/e2e/common/multi_node/lws.yaml.jinja2` and `tests/e2e/common/multi_node/run.sh` define the cluster template and pod entry script. Each node executes different logic according to the [LWS_WORKER_INDEX](https://lws.sigs.k8s.io/docs/reference/labels-annotations-and-environment-variables/) environment variable, so that multiple nodes can form a distributed cluster to perform tasks. `run.sh` launches the common pytest entrypoint, which reads `dp_load_balancing` from the config and delegates to `internal_dp/test_multi_node.py` or `external_dp/test_external_dp.py`.
 
-![alt text](../../assets/workflow.png)
+![Workflow view: each LWS worker node runs run.sh to launch the pytest case](../../assets/workflow.png)
 
 ## Scheduling
 
@@ -167,7 +167,7 @@ loader which model-family directory contains the config. Every entry should set
 `config_base_path`; the YAML's `dp_load_balancing` field selects the internal or
 external DP runtime.
 
-## Run Multi-Node tests locally
+## Run multi-node tests locally
 
 ### 1. Use Kubernetes
 
@@ -175,7 +175,7 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
 
 - Step 1. Install LWS CRD resources
 
-    See <https://lws.sigs.k8s.io/docs/installation/>, which can be used as a reference.
+    See the [LWS installation guide](https://lws.sigs.k8s.io/docs/installation/), which can be used as a reference.
 
 - Step 2. Deploy the following yaml file `lws.yaml` as needed
 
@@ -325,7 +325,7 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
 
     Should get an output similar to this:
 
-    ```bash
+    ```output
     NAME       READY   STATUS    RESTARTS   AGE
     vllm-0     1/1     Running   0          2s
     vllm-0-1   1/1     Running   0          2s

@@ -5,6 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.sparse_index_remap import _sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -236,14 +237,14 @@ def _merge_owner_prefix(
     OWNER: tl.constexpr,
     INTERLEAVE: tl.constexpr,
     LOG_BLOCK: tl.constexpr,
+    TILE_RANKS: tl.constexpr,
     TILE: tl.constexpr,
-    BLOCK_RANKS: tl.constexpr,
 ):
     """Select an owner's exact sorted prefix without sorting other owners."""
     K: tl.constexpr = 1 << LOG_BLOCK
     col = tl.arange(0, K)
     lanes = tl.arange(0, 2 * TILE)
-    ranks = tl.arange(0, BLOCK_RANKS)
+    ranks = tl.arange(0, triton.next_power_of_2(WORLD))
     for row in range(tl.program_id(0), ROWS, tl.num_programs(0)):
         own = packed + (OWNER * ROWS + row) * K * 2
         own_pair = tl.load(own + tl.arange(0, 2 * K))
@@ -271,6 +272,20 @@ def _merge_owner_prefix(
         # This chooses a probe only; exact counts still establish all bounds.
         skewed = (peer_peak - head_score) > (head_score - tail_score)
         pivot = tl.where(skewed, 0, tl.minimum(tl.full((), K // WORLD, tl.int32), upper - 1))
+        if TILE_RANKS > 1:
+            # Each tile of a sorted peer has exactly one ordered upper endpoint.
+            end_col = (tl.arange(0, K // TILE) + 1) * TILE - 1
+            peer_base = (peer_rank * ROWS + row) * (2 * K)
+            endpoints = packed + peer_base[:, None] + end_col[None, :] * 2
+            end_ids = tl.load(endpoints).to(tl.float32)
+            end_scores = tl.load(endpoints + 1).to(tl.float32, bitcast=True)
+            end_valid = (end_ids >= 0) & (tl.abs(end_scores) < float("inf"))
+        elif WORLD <= 24:
+            # A sorted peer with an invalid head has no valid candidates.
+            # Bits 0 through 23 sum to at most 2**24 - 1, so FP32 is exact.
+            # Bit 24 plus bit 0 would round, so larger groups scan all peers.
+            peer_bits = tl.where(peer_valid, 1 << ranks, 0)
+            active_peers = tl.sum(peer_bits.to(tl.float32), 0).to(tl.int32)
         # Three interpolation probes are followed by enough bisections for
         # every possible boundary. Estimates affect work only, never selection.
         iteration = tl.full((), 0, tl.int32)
@@ -278,23 +293,44 @@ def _merge_owner_prefix(
             pivot_id = tl.load(own + pivot * 2).to(tl.float32)
             pivot_score = tl.load(own + pivot * 2 + 1).to(tl.float32, bitcast=True)
             pivot_valid = (pivot_id >= 0) & (tl.abs(pivot_score) < float("inf"))
-            count = pivot.to(tl.float32)
-            for rank in range(WORLD):
-                if rank != OWNER:
-                    start = tl.full((), 0, tl.int32)
-                    amount = tl.full((), TILE, tl.float32)
-                    # Sorted peers cannot have a better candidate after
-                    # the first tile containing any non-better candidate.
-                    while (start < K) & (amount == TILE):
-                        pair = tl.load(packed + (rank * ROWS + row) * K * 2 + start * 2 + lanes)
-                        raw_ids, bits = tl.split(tl.reshape(pair, (TILE, 2)))
-                        ids = raw_ids.to(tl.float32)
-                        scores = bits.to(tl.float32, bitcast=True)
-                        valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
-                        better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
-                        amount = tl.sum(better.to(tl.float32), 0)
-                        count += amount
-                        start += TILE
+            if TILE_RANKS > 1:
+                # A full tile is better iff its last candidate precedes the pivot.
+                ahead = end_valid & ((end_scores > pivot_score) | ((end_scores == pivot_score) & (end_ids < pivot_id)))
+                n_full = tl.sum(ahead.to(tl.float32), 1).to(tl.int32)
+                offset = n_full * TILE
+                # A completely better peer needs no residual tile. Clamp the
+                # address even for the lanes masked out in the final reduction.
+                ptrs = packed + (peer_base + 2 * tl.minimum(offset, K - TILE))[:, None] + lanes[None, :]
+                pair = tl.load(ptrs)
+                raw_ids, bits = tl.split(tl.reshape(pair, (TILE_RANKS, TILE, 2)))
+                ids = raw_ids.to(tl.float32)
+                scores = bits.to(tl.float32, bitcast=True)
+                valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+                better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
+                residual = tl.sum(better.to(tl.float32), 1)
+                per_peer = offset.to(tl.float32) + tl.where(offset < K, residual, 0.0)
+                count = pivot.to(tl.float32) + tl.sum(tl.where(head_mask, per_peer, 0.0), 0)
+            else:
+                count = pivot.to(tl.float32)
+                for rank in range(WORLD):
+                    visit_peer = rank != OWNER
+                    if WORLD <= 24:
+                        visit_peer = (active_peers & (1 << rank)) != 0
+                    if visit_peer:
+                        start = tl.full((), 0, tl.int32)
+                        amount = tl.full((), TILE, tl.float32)
+                        # Sorted peers cannot have a better candidate after
+                        # the first tile containing any non-better candidate.
+                        while (start < K) & (amount == TILE):
+                            pair = tl.load(packed + (rank * ROWS + row) * K * 2 + start * 2 + lanes)
+                            raw_ids, bits = tl.split(tl.reshape(pair, (TILE, 2)))
+                            ids = raw_ids.to(tl.float32)
+                            scores = bits.to(tl.float32, bitcast=True)
+                            valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+                            better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
+                            amount = tl.sum(better.to(tl.float32), 0)
+                            count += amount
+                            start += TILE
             selected = pivot_valid & (count < K)
             # Let S be the number of better peer entries. Monotonicity
             # makes K-S an upper bound after a selected pivot, or a lower
@@ -489,6 +525,68 @@ def _sort_local_candidates(indices, scores, visible_lengths=None):
     return torch.gather(sorted_keys, -1, score_order), ordered_scores
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _pack_bf16_local14(
+    indices,
+    scores,
+    packed,
+    visible_lengths,
+    rows,
+    K: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+):
+    """Exact BF16 descending, then 14-bit local ID ascending for a DCP owner."""
+    row = tl.program_id(0)
+    col = row * K + tl.arange(0, K)
+    active = _candidate_row_valid(visible_lengths, row, rows)
+    local = tl.load(indices + col, active, -1)
+    score = tl.load(scores + col, active, 0.0)
+    bits = score.to(tl.int16, bitcast=True).to(tl.int32)
+    mag = bits & 0x7FFF
+    sign = bits < 0
+    valid = (local >= 0) & (mag < 0x7F80)
+
+    # Map finite scores to [-32639,32639] in descending order. Give
+    # +/-0 two adjacent buckets, interleaving by ID before the sign bit.
+    order = tl.where(sign, mag, -mag)
+    # An even bias leaves the low 15 bits free at zero. The smallest
+    # finite key is (bias - 32639) << 14, above the FP32 subnormal range.
+    bias: tl.constexpr = (1 << 15) + (1 << 9)
+    high = order + bias + (order > 0).to(tl.int32)
+    low = tl.where(mag == 0, local * 2 + sign.to(tl.int32), local)
+    # The bias makes all keys positive normal FP32 bit patterns, including
+    # the invalid sentinel. Sorting the keys directly avoids a gather.
+    key = tl.where(valid, (high << 14) | low, 0x60000000)
+    keys = _sort(key.to(tl.float32, bitcast=True), descending=False).to(tl.int32, bitcast=True)
+
+    bucket = (keys >> 14) - bias
+    payload = keys & 0x3FFF
+    zero = (bucket == 0) | (bucket == 1)
+    local_id = tl.where(zero, (keys & 0x7FFF) >> 1, payload)
+    negative = (bucket > 1) | (zero & ((payload & 1) != 0))
+    abs_bits = tl.where(bucket > 0, bucket - 1, -bucket)
+    out_bits = (abs_bits | (negative.to(tl.int32) << 15)) << 16
+    gid = local_id + ((local_id // INTERLEAVE) * (WORLD - 1) + RANK) * INTERLEAVE
+    keep = keys != 0x60000000
+    # -0x00800000 is the signed INT32 bit pattern for FP32 -inf.
+    pairs = tl.join(tl.where(keep, gid, -1), tl.where(keep, out_bits, -0x00800000))
+    tl.store(packed + row * (2 * K) + tl.arange(0, 2 * K), tl.reshape(pairs, (2 * K,)))
+
+
+def _owner_scan_tile(world_size: int, topk: int) -> int:
+    return min(topk, triton.next_power_of_2(max(1, 2 * topk // world_size)))
+
+
+def _use_parallel_candidates(world_size: int, topk: int) -> bool:
+    # Keep a single merge group or a partially filled rank vector on the
+    # regular path. Preload at most one serial scan tile of endpoints per row.
+    if world_size <= MERGE_RANKS_PER_GROUP or world_size & (world_size - 1):
+        return False
+    return world_size * world_size <= _owner_scan_tile(world_size, topk)
+
+
 def pack_local_candidates(
     indices,
     scores,
@@ -498,6 +596,7 @@ def pack_local_candidates(
     *,
     sort_candidates=False,
     fuse_sort=False,
+    max_local_tokens: int | None = None,
     visible_lengths=None,
 ):
     """Pack local candidates as global INT32 IDs and FP32 score-bit pairs.
@@ -508,7 +607,9 @@ def pack_local_candidates(
     applies to token IDs before global mapping, not candidate-array positions.
     Callers must ensure this bound; it is not validated by the wrapper.
     Sorting orders scores descending, then IDs ascending. ``fuse_sort`` permits
-    fused sorting for workloads that meet the occupancy and merge-work gates.
+    fused sorting. For native QLI with unique valid IDs, callers may provide
+    max_local_tokens as a tighter exclusive upper bound on every local ID.
+    None keeps the general sorting path.
     ``visible_lengths`` defaults to None. If supplied, it is a contiguous
     INT32 tensor of shape [rows] or [rows, 1] on the candidate device.
     Zero denotes padding or an empty local prefix. Pack masks those rows
@@ -529,6 +630,32 @@ def pack_local_candidates(
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
         if sort_candidates and fuse_sort and topk == MAX_FUSED_TOPK:
+            # Small decode batches cannot amortize the general radix sort.
+            # Use only host metadata to prove that every local ID fits.
+            if (
+                rows <= 8
+                and max_local_tokens is not None
+                and 0 < max_local_tokens <= 1 << 14
+                and scores.dtype == torch.bfloat16
+                and indices.dtype == torch.int32
+                and indices.shape == scores.shape == (rows, 1, topk)
+                and indices.is_contiguous()
+                and scores.is_contiguous()
+                and _use_parallel_candidates(world_size, topk)
+            ):
+                _pack_bf16_local14[(rows,)](
+                    indices,
+                    scores,
+                    packed,
+                    visible_lengths,
+                    rows,
+                    topk,
+                    world_size,
+                    rank,
+                    interleave,
+                    multibuffer=False,
+                )
+                return packed
             init_device_properties_triton()
             cores = get_vectorcore_num()
             log_block = MAX_FUSED_TOPK.bit_length() - 1
@@ -536,7 +663,7 @@ def pack_local_candidates(
             serial_merge_levels = (world_size - 1) * log_block
             # The A3/A5 sweep finds that fused sorting needs both row
             # occupancy and enough downstream merge work to pay off.
-            # Small workloads retain native preparation but still use the
+            # Remaining small workloads use native preparation and the
             # exact owner-prefix merge. No device-model whitelist is needed.
             if rows * 100 >= cores * MIN_FUSED_SORT_ROW_PERCENT and serial_merge_levels >= local_sort_levels:
                 _pack_sorted_candidates[(min(rows, cores),)](
@@ -611,7 +738,12 @@ def merge_packed_candidates(
         programs = min(rows, cores)
         block = MAX_FUSED_TOPK  # The supported fused shape already is a power of two.
         if presorted and owner_sharded and local_rank is not None and 0 <= local_rank < world_size and local_k == topk:
-            tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
+            if _use_parallel_candidates(world_size, block) and get_current_hardware_profile().supports(
+                HardwareCapability.NATIVE_INT8_SPARSE
+            ):
+                tile_ranks, tile = world_size, block // world_size
+            else:
+                tile_ranks, tile = 1, _owner_scan_tile(world_size, block)
             _merge_owner_prefix[(programs,)](
                 packed,
                 output,
@@ -620,8 +752,8 @@ def merge_packed_candidates(
                 local_rank,
                 interleave,
                 block.bit_length() - 1,
+                tile_ranks,
                 tile,
-                triton.next_power_of_2(world_size),
                 multibuffer=False,
             )
             return output

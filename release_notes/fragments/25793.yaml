@@ -1,0 +1,8 @@
+pr: 25793
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure when MooncakeConnectorV2 and AscendStoreConnector
+      share a worker and register overlapping KV cache memory. SFA KV offload
+      uses a fixed staging capacity for the lifetime of the worker. Restart
+      the worker when changing the KV cache layout.

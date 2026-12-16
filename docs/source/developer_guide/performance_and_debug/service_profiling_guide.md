@@ -2,7 +2,7 @@
 
 In an inference service process, it is sometimes necessary to monitor the internal execution flow of the inference service framework to identify performance issues. By collecting start and end timestamps of key processes, identifying key functions or iterations, recording critical events, and gathering various types of information, performance bottlenecks can be quickly located.
 
-This guide will walk you through the process of collecting performance data from the vLLM-Ascend service framework and operators. It covers the complete workflow from preparation, collection, analysis, to visualization, helping you quickly get started with performance collection tools.
+This guide will walk you through the process of collecting performance data from the vLLM Ascend service framework and operators. It covers the complete workflow from preparation, collection, analysis, to visualization, helping you quickly get started with performance collection tools.
 
 Two performance collection solutions are provided below: Ascend PyTorch Profiler and MS Service Profiler. You can choose the appropriate tool for performance analysis and troubleshooting based on your actual requirements.  
 
@@ -10,7 +10,7 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 | Feature | Ascend PyTorch Profiler | MS Service Profiler |
 |:-----|:------------------------|:------------------|
-| Installation Method | Built-in, no additional installation required | Requires building msserviceprofiler from source |
+| Installation Method | Built-in, no additional installation required | Requires building msServiceProfiler from source |
 | Collection Granularity | PyTorch operator level | Service framework function level |
 | Control Method | API request control | Configuration file control |
 | Applicable Scenarios | Model operator performance analysis | Service framework workflow analysis |
@@ -26,6 +26,36 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 ---
 
 ## Ascend PyTorch Profiler
+
+!!! note
+
+    Profiling adds overhead to the inference service. In vLLM Ascend inference, the profiling collection threads compete with the inference threads for CPU cores, and the end-to-end performance can drop by more than 10% while collection is active. If this happens, prefer msProf dynamic profiling in attach mode: start the service as usual, attach `msprof` to an NPU worker process, and control collection with the `start` and `stop` commands from the interactive prompt, so that the collection runs from outside the service process.
+
+    ```bash
+    # Set this before starting the service, so that the process can be attached later.
+    export PROFILING_MODE=dynamic
+    # After the service is up, attach msprof to an NPU worker process. Use the PID as seen where
+    # msprof runs: on bare metal, the Process id column of npu-smi info; in a non-privileged
+    # container, run npu-smi info inside the container; in a privileged container, npu-smi info
+    # reports the host PID, so read the container value from
+    # `cat /proc/<host_pid>/status | grep NSpid`. The API server process owns no NPU, and a
+    # tensor-parallel deployment needs one attach per rank.
+    msprof --dynamic=on --pid=<npu_worker_pid> --output=./msprof_profile
+    ```
+
+    Then control the collection from the interactive prompt:
+
+    ```text
+    (msprof) start
+    (msprof) stop
+    (msprof) quit
+    ```
+
+    See [Collect performance data dynamically](https://gitcode.com/cann/oam-tools/blob/master/docs/zh/user_guide/profiling/msprof_cmd/dynamically.md) for the full command reference and for how to obtain the process ID. Run the attach command in the same container as the service.
+
+    Attach mode collects CANN and NPU layer data. It does not produce the PyTorch operator data or the `*_ascend_pt` output described in [4. Analyze Data](#4-analyze-data) and [5. View Results](#5-view-results); parse the generated `PROF_*` directory with `msprof` instead.
+
+    If the PyTorch-level data collected by `/start_profile` is required and the overhead is still unacceptable, move the collection threads off the inference cores: list the threads of the NPU worker with `ps -T -p <npu_worker_pid>`, start collection, list them again, and set the affinity of the threads that appear only during collection with `taskset -pc <cpu_list> <tid>`. Choose `<cpu_list>` outside the worker CPU pool described in [CPU Binding](../../user_guide/feature_guide/cpu_binding.md), which is available on ARM servers only. Do not use `taskset -c` or `taskset -acp`, which move the inference threads as well. Automatic binding of the profiling threads is planned for a later release.
 
 ### 0. Installation and Configuration
 
@@ -46,7 +76,7 @@ python3 -m vllm.entrypoints.openai.api_server \
 --max-model-len 256
 ```
 
-> Note: **January 19, 2026: The vLLM mainline has deprecated the VLLM_TORCH_PROFILER_DIR environment variable.** [Related PR](https://github.com/vllm-project/vllm-ascend/pull/5928) When using the vLLM-Ascend mainline code to collect profiler data, remember to use the `--profiler-config` (online) parameter or the `profiler_config` (offline) parameter.
+> Note: **January 19, 2026: The vLLM mainline has deprecated the VLLM_TORCH_PROFILER_DIR environment variable.** [Related PR](https://github.com/vllm-project/vllm-ascend/pull/5928) When using the vLLM Ascend mainline code to collect profiler data, remember to use the `--profiler-config` (online) parameter or the `profiler_config` (offline) parameter.
 
 ### 2. Start Collection
 
@@ -230,7 +260,7 @@ The configuration is in JSON format. Main parameters:
 | enable | Switch for profiling: <br />0: disable<br />1: enable<br />Default: 0 | Yes |
 | prof_dir | Directory to store collected performance data. <br />Default: `${HOME}/.ms_server_profiler` | No |
 | profiler_level | Data collection level. Default is "INFO" (normal level). | No |
-| acl_task_time | Switch to collect operator dispatch latency and execution latency. Values: <br />0: off (default); 0 or any invalid value means off.<br />1: on. When enabled, calls `aclprofCreateConfig` with `ACL_PROF_TASK_TIME_L0`.<br />2: on. MSPTI-based dump. When enabled, set before starting the service: `export LD_PRELOAD={INSTALL_DIR}/lib64/libmspti.so`, where `{INSTALL_DIR}` is the CANN installation root (e.g., `/usr/local/Ascend/cann` for a typical root install).<br />3: on. Torch Profiler–based dump. | No |
+| acl_task_time | Switch to collect operator dispatch latency and execution latency. Values: <br />0: off (default); 0 or any invalid value means off.<br />1: on. When enabled, calls `aclprofCreateConfig` with `ACL_PROF_TASK_TIME_L0`.<br />2: on. msPTI-based dump. When enabled, set before starting the service: `export LD_PRELOAD={INSTALL_DIR}/lib64/libmspti.so`, where `{INSTALL_DIR}` is the CANN installation root (e.g., `/usr/local/Ascend/cann` for a typical root install).<br />3: on. Torch Profiler–based dump. | No |
 | acl_prof_task_time_level | Profiling level and duration. Values: <br />L0: collect operator dispatch and execution latency only; lower overhead (no operator basic info).<br />L1: collect AscendCL interface performance (host–device and inter-device sync/async memory copy latencies), plus operator dispatch, execution, and basic info for comprehensive analysis.<br />`{time}`: optional duration segment; integer 1–999, unit seconds.<br />If unset, defaults to L0 until program exit; invalid values fall back to defaults.<br />Level and duration can be combined, e.g., `"acl_prof_task_time_level": "L1;10"`.<br />**Note:** When Torch Profiler is used (`acl_task_time` set to `3`), `{time}` duration is not supported. | No |
 | timelimit | Profiling duration for the service. The process stops automatically after this time. Range: integer 0–7200, unit: seconds. Default 0 means unlimited. Recommend at least 120s; shorter runs may lack data for parsed outputs and trigger warnings. | No |
 | domain | Limit profiling to the specified domains to reduce data volume. String, separated by semicolons, case-sensitive, e.g., "Request; KVCache".<br />Empty means all available domains.<br />Available domains: Request, KVCache, ModelExecute, BatchSchedule, Communication.<br />Note: If the selected domains are incomplete, analysis output may show warnings due to missing data. See [Reference Table 1](https://www.hiascend.com/document/detail/zh/canncommercial/850/devaids/Profiling/mindieprofiling_0010.html). | No |

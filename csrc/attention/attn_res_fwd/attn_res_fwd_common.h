@@ -8,14 +8,14 @@
 
 namespace vllm_ascend::detail {
 
-inline std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_impl(
+template <typename CheckExtra, typename Launch>
+inline auto attn_res_fwd_impl(
     const at::Tensor& prefix, const c10::optional<at::Tensor>& addend,
-    at::Tensor blocks, const at::Tensor& proj, const at::Tensor& norm,
+    const at::Tensor& blocks, const at::Tensor& proj, const at::Tensor& norm,
     double eps, int64_t valid, const c10::optional<at::Tensor>& output_norm,
-    double output_eps, int64_t write_idx, bool save_materialized, bool mix,
-    bool optimize_prefill)
+    double output_eps, int64_t write_idx, const char* op_name,
+    CheckExtra check_extra, Launch launch)
 {
-    constexpr const char* op_name = "attn_res_fwd";
     TORCH_CHECK(AttnResFwd::IsValidNormEpsilon(eps),
                 op_name, ": norm_eps must be finite and positive in float32");
     TORCH_CHECK(prefix.dim() == 2 && blocks.dim() == 3 &&
@@ -45,6 +45,7 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_impl(
         TORCH_CHECK(write_idx < 0 || !blocks.is_alias_of(*addend),
                     op_name, ": writable bank must not alias read-only inputs");
     }
+    check_extra();
     if (output_norm.has_value()) {
         TORCH_CHECK(output_norm->sizes() == norm.sizes() && output_norm->dtype() == prefix.dtype() &&
                     output_norm->device() == prefix.device() && output_norm->is_contiguous() &&
@@ -55,17 +56,12 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_impl(
     }
     auto output = at::empty_like(prefix);
     auto raw_prefix = addend.has_value() ? at::empty_like(prefix) : prefix;
-    auto materialized = save_materialized ? at::empty_like(prefix) : output;
     auto add_input = addend.value_or(prefix);
     auto output_norm_input = output_norm.value_or(norm);
     const auto bank_token_stride = blocks.stride(0);
     const double fused_output_eps = output_norm.has_value() ? output_eps : 0.0;
     const bool fuse_add = addend.has_value();
-    EXEC_NPU_CMD(aclnnAttnResFwd, prefix, blocks, proj, norm,
-        add_input, output_norm_input, eps, valid, bank_token_stride, write_idx,
-        fused_output_eps, save_materialized, mix, fuse_add, optimize_prefill,
-        output, raw_prefix, materialized);
-    return {output, raw_prefix, materialized};
+    return launch(add_input, output_norm_input, bank_token_stride, fused_output_eps, fuse_add, output, raw_prefix);
 }
 
 } // namespace vllm_ascend::detail

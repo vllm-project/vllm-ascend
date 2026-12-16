@@ -202,7 +202,7 @@ def test_worker_dummy_batch_uses_idle_decorator():
     tree = ast.parse(src)
     fns = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "execute_dummy_batch"]
     assert len(fns) == 1
-    assert _decorator_names(fns[0]) == ["runtime_guard_idle_step"]
+    assert _decorator_names(fns[0]) == ["runtime_guard_idle_step", "fault_barrier_wrapper"]
     # The lockstep sync itself lives in the hook, not in the worker body.
     assert "rg.begin_wave" not in src
 

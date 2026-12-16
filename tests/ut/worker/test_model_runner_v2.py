@@ -890,15 +890,21 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger.step.assert_called_once_with()
 
 
-@pytest.mark.parametrize("load_dummy_weights", [False, True])
-def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights):
+@pytest.mark.parametrize("load_dummy_weights,with_kda", [(False, True), (True, False)])
+def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights, with_kda):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
-    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
+    layers = {"kda": SimpleNamespace(_requires_kda_state_copy=True)} if with_kda else {}
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL, static_forward_context=layers)
+    runner.device = torch.device("cpu")
+    runner.model_memory_usage = 1000
 
     aux_layers = (2, 4)
     with (
         patch.object(GPUModelRunner, "load_model") as parent_load_model,
+        patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
+        patch("vllm_ascend.ops.tilelang.kimi.kda_recoverssm.prepare_kda_verify") as prepare_verify,
+        patch.object(torch.npu, "memory_allocated", side_effect=[100, 148]) as memory_allocated,
         patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
         patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread") as join_nz,
@@ -907,6 +913,7 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights)
         order.attach_mock(start_nz, "start_nz")
         order.attach_mock(parent_load_model, "parent_load")
         order.attach_mock(join_nz, "join_nz")
+        order.attach_mock(prepare_verify, "prepare_verify")
         runner.load_model(load_dummy_weights, "load_arg", load_option=True)
 
     parent_load_model.assert_called_once_with(load_dummy_weights, "load_arg", load_option=True)
@@ -916,11 +923,14 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights)
     # method returns, which is before memory profiling.
     start_nz.assert_called_once_with("thread")
     join_nz.assert_called_once_with()
+    assert prepare_verify.call_args_list == ([((list(layers.values()),), {})] if with_kda else [])
+    assert memory_allocated.call_count == 2 * int(with_kda)
+    assert runner.model_memory_usage == 1000 + 48 * int(with_kda)
     assert [entry[0] for entry in order.mock_calls] == [
         "start_nz",
         "parent_load",
         "join_nz",
-    ]
+    ] + (["prepare_verify"] if with_kda else [])
 
 
 def test_load_model_skips_dump_in_eager_mode():
@@ -1753,6 +1763,60 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
+
+
+@pytest.mark.parametrize("warmup_enabled", [False, True])
+def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled):
+    """The runner supplies the bound layout and warmup flag to the backend."""
+    runner = _make_runner()
+    layer = SimpleNamespace(_requires_kda_state_copy=True)
+    layers = {"kda": layer}
+    runner.compilation_config = SimpleNamespace(static_forward_context=layers)
+    runner.vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        compilation_config=runner.compilation_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=None,
+        kernel_config=SimpleNamespace(enable_jit_warmup=warmup_enabled),
+    )
+    runner.max_num_reqs = 8
+    runner.model_config = SimpleNamespace(architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace())
+    runner.vllm_config.model_config = runner.model_config
+    runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
+    runner.jit_warmup_registry = SimpleNamespace(activate=nullcontext)
+    config = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+    checkpoint = object()
+    order = []
+
+    def bind_cache(self, bound_config, kv_cache_allocation_context=None):
+        self.kv_cache_config = bound_config
+        self.attn_groups = []
+        self.block_tables = SimpleNamespace(block_tables=[])
+        layer.kv_cache = (None, checkpoint)
+        order.append("bind")
+
+    def register(context, *, warmup):
+        assert layer.kv_cache[1] is checkpoint
+        order.append("register")
+
+    with (
+        patch.object(GPUModelRunner, "initialize_kv_cache", bind_cache),
+        patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
+        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
+        patch(
+            "vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy",
+            side_effect=lambda *_args: order.append("state_copy"),
+        ),
+        patch(
+            "vllm_ascend.ops.tilelang.kimi.kda_recoverssm.register_kda_verify", side_effect=register
+        ) as register_verify,
+        patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
+        patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
+    ):
+        runner.initialize_kv_cache(config)
+
+    register_verify.assert_called_once_with(layers, warmup=warmup_enabled)
+    assert order == ["bind", "state_copy", "register"]
 
 
 def test_initialize_kv_cache_forwards_allocation_context():
@@ -2703,13 +2767,14 @@ def test_pp_exact_counts_override_device_length_exemption(model_type):
 
 
 def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
-    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
+    from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
     from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
-    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
+    from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
     runner, _, _ = _device_length_runner("kimi_linear")
+    runner.num_computed_tokens_stream = Mock()
     runner.model_config.architecture = "KimiK31ForConditionalGeneration"
     runner.parallel_config = SimpleNamespace(
         pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
@@ -2720,9 +2785,9 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
     runner.speculator.attn_backends = {"draft": draft_backend}
     runner.speculator.attn_groups = [[SimpleNamespace(backend=draft_backend, layer_names=["draft"])]]
     runner.attn_groups = [
-        [SimpleNamespace(backend=KimiKDAHostMetadataBackend, layer_names=["kda"])],
-        [SimpleNamespace(backend=AscendSFABackend, layer_names=["sfa"])],
-        [SimpleNamespace(backend=AscendSFAIndexerBackend, layer_names=["indexer"])],
+        [SimpleNamespace(metadata_builders=[object.__new__(KimiKDAHostMetadataBuilder)], layer_names=["kda"])],
+        [SimpleNamespace(metadata_builders=[object.__new__(AscendSFAMetadataBuilder)], layer_names=["sfa"])],
+        [SimpleNamespace(metadata_builders=[object.__new__(AscendSFAIndexerMetadataBuilder)], layer_names=["indexer"])],
         *runner.speculator.attn_groups,
     ]
     return runner
@@ -2761,7 +2826,7 @@ def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
     elif unsupported == "drafter_type":
         runner.speculator = SimpleNamespace(attn_groups=runner.speculator.attn_groups)
     elif unsupported == "target_backend":
-        runner.attn_groups.append([SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"])])
+        runner.attn_groups.append([SimpleNamespace(metadata_builders=[object()], layer_names=["other_target"])])
     elif unsupported == "draft_backend":
         runner.speculator.attn_backends["draft"] = AscendAttentionBackend
         runner.speculator.attn_groups[0][0].backend = AscendAttentionBackend
@@ -3097,7 +3162,7 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu
@@ -3238,3 +3303,34 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
             runner.shutdown()
         assert first.close_host_offload.call_count == 2
         assert runner._shared_engram_shutdown_pending == []
+
+
+def test_supports_v2_triton_warmup():
+    """The three V2 Triton warmup skip conditions live on NPUModelRunner.
+
+    Moving them here keeps the pre-capture call site from reaching into the
+    runner's private ``_finegrained_tp_requires_graph`` flag.
+    """
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    runner = object.__new__(NPUModelRunner)
+    lora_on = SimpleNamespace(max_loras=4)
+    cases = (
+        (None, False, False, True),
+        (None, True, False, False),
+        (None, False, True, False),
+        (None, True, True, False),
+        # LoRA skips the warmup even when neither TP condition applies.
+        (lora_on, False, False, False),
+        (lora_on, True, False, False),
+    )
+    for lora_config, lmhead_tp, finegrained_graph, expected in cases:
+        runner.lora_config = lora_config
+        runner._finegrained_tp_requires_graph = finegrained_graph
+        with patch(
+            "vllm_ascend.worker.v2.model_runner.lmhead_tp_enable",
+            return_value=lmhead_tp,
+        ):
+            assert runner.supports_v2_triton_warmup() is expected, (
+                f"lora={lora_config is not None} lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
+            )

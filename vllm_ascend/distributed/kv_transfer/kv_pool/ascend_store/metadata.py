@@ -293,6 +293,9 @@ def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[in
     """Return IDs of Mamba cache groups whose states are not TP-replicated."""
     if kv_cache_config is None:
         return set()
+    projected = getattr(kv_cache_config, "layerwise_pcp_sharded_group_ids", None)
+    if isinstance(projected, set):
+        return projected.copy()
     group_ids: set[int] = set()
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
         for name in group.layer_names:
@@ -1380,6 +1383,15 @@ class ReqMeta:
         )
 
 
+@dataclass(frozen=True)
+class SchedulerGvaReadLease:
+    event_id: int
+    # Public key -> leased base GVA.
+    key_gva_map: dict[str, int]
+    # Estimated wall-clock lease expiry for diagnostics.
+    copy_deadline: float
+
+
 class AscendConnectorMetadata(KVConnectorMetadata):
     def __init__(
         self,
@@ -1392,6 +1404,7 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         self.preempted_req_ids = preempted_req_ids
         self.loading_req_ids = loading_req_ids or set()
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
+        self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self.snapshot_batch_id: str | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:

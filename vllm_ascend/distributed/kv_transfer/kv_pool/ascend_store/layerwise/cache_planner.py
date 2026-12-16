@@ -45,14 +45,16 @@ def get_spec_reuse_rules(vllm_config: VllmConfig) -> SpecReuseRules | None:
     return resolve_obj_by_qualname(path) if path is not None else None
 
 
-def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any] | None:
+def get_layerwise_ascend_store_config(kv_transfer_config: Any, *, producer_only: bool = False) -> dict[str, Any] | None:
     """Return the extra config for layerwise AscendStore."""
+    role = getattr(kv_transfer_config, "kv_role", None)
     store_connectors = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
     connector_name = getattr(kv_transfer_config, "kv_connector", None)
     extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
     if connector_name == "MultiConnector":
         for child_config in extra_config.get("connectors", ()):
             if isinstance(child_config, dict) and child_config.get("kv_connector") in store_connectors:
+                role = child_config.get("kv_role")
                 extra_config = child_config.get("kv_connector_extra_config") or {}
                 break
         else:
@@ -60,18 +62,19 @@ def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any]
     elif connector_name not in store_connectors:
         return None
 
-    if not extra_config.get("use_layerwise", False):
+    if (producer_only and role != "kv_producer") or not extra_config.get("use_layerwise", False):
         return None
     if extra_config.get("layerwise_num_shared_buffers") is not None:
+        # Shared buffers are a process-wide resource governed by the outer role.
         assert getattr(kv_transfer_config, "kv_role", None) == "kv_producer", (
             "Layerwise shared-buffer KV reuse requires kv_role=kv_producer"
         )
     return extra_config
 
 
-def get_layerwise_gva_config(kv_transfer_config: Any) -> dict[str, Any] | None:
+def get_layerwise_gva_config(kv_transfer_config: Any, *, producer_only: bool = False) -> dict[str, Any] | None:
     """Return the config for a layerwise store using GVA."""
-    extra_config = get_layerwise_ascend_store_config(kv_transfer_config)
+    extra_config = get_layerwise_ascend_store_config(kv_transfer_config, producer_only=producer_only)
     if extra_config is None:
         return None
     backend_class = get_backend_class(str(extra_config.get("backend", "mooncake")))
