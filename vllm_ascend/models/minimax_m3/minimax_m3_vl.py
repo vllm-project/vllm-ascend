@@ -104,7 +104,15 @@ def _install_fused_allreduce_norm_fallback() -> None:
                     hidden_states = torch.nn.functional.pad(
                         hidden_states, (0, 0) * (hidden_states.ndim - 1) + (0, padding)
                     )
+                    # Residual must follow the same pad + shard as the hidden
+                    # states: the norm below adds them row-wise, so mismatched
+                    # row counts would crash (or silently misalign) whenever
+                    # sequence parallel shards the token dimension.
+                    residual = torch.nn.functional.pad(
+                        residual, (0, 0) * (residual.ndim - 1) + (0, padding)
+                    )
                 hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
+                residual = tensor_model_parallel_reduce_scatter(residual, 0)
             else:
                 hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         return norm(hidden_states, residual)
