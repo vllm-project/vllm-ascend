@@ -37,6 +37,7 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -47,7 +48,6 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_agmm import (
-    QWEN_SP_PREFILL_TOKENS,
     supports_gdn_agmm,
     supports_mc2_collectives,
     supports_qwen_sp_fusion,
@@ -250,7 +250,7 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             )
 
         fused_input = None
-        if use_sp and is_gdn and getattr(self, "_use_gdn_agmm", False):
+        if use_sp and is_gdn and full_num_tokens in getattr(self, "_agmm_tokens", ()):
             fused_input = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens)
         if use_sp and fused_input is None:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
@@ -354,9 +354,8 @@ def _install_attention_mmrs(layer, config: VllmConfig) -> bool:
     ):
         return False
 
-    op = _QwenAttentionMMRS(
-        proj, attention_layer_name=name, min_tokens=QWEN_SP_PREFILL_TOKENS, max_tokens=QWEN_SP_PREFILL_TOKENS + 1
-    )
+    lower, upper = get_ascend_config().ascend_fusion_config.qwen_mmrs_tokens
+    op = _QwenAttentionMMRS(proj, attention_layer_name=name, min_tokens=lower, max_tokens=upper + 1)
     if not op.enabled:
         return False
     # Both the fused and ordinary MMRS paths now return a token shard.
@@ -376,12 +375,15 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     _QWEN3_5_LAYER_ORIGINAL_INIT(self, vllm_config, layer_type, prefix=prefix)
     self._attention_owns_reduce_scatter = _install_attention_mmrs(self, vllm_config)
     dense_sp = enable_dense_sp(vllm_config)
-    self._use_gdn_agmm = (
+    self._agmm_tokens = range(0)
+    if (
         layer_type == "linear_attention"
         and (self.use_attn_reduce_scatter_for_moe or dense_sp)
         and getattr(type(self.linear_attn), "forward", None) is AscendGatedDeltaNetAttention.forward_with_projection
         and supports_gdn_agmm(self.linear_attn, vllm_config)
-    )
+    ):
+        lower, upper = get_ascend_config().ascend_fusion_config.qwen_agmm_tokens
+        self._agmm_tokens = range(lower, upper + 1)
     if not dense_sp or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag

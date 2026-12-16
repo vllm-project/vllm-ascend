@@ -13,10 +13,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import is_internal_npu_format
 
-# Limit dispatch to the measured BF16 prefill tile. In particular the
-# gathered rows must not include SP padding or the BA projection sees it.
 QWEN_SP_TP_SIZE = 8
-QWEN_SP_PREFILL_TOKENS = 16384
 _HIDDEN_SIZE = 4096
 _LOCAL_QKVZ_SIZE = 2560
 
@@ -78,8 +75,8 @@ def _qkvz_weight(proj) -> torch.Tensor | None:
 def try_gdn_agmm(layer, shard: torch.Tensor, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return the gathered input and local QKVZ, or leave both operations to the caller."""
     if (
-        num_tokens != QWEN_SP_PREFILL_TOKENS
-        or shard.shape != (QWEN_SP_PREFILL_TOKENS // QWEN_SP_TP_SIZE, _HIDDEN_SIZE)
+        num_tokens <= 0
+        or shard.shape != ((num_tokens + QWEN_SP_TP_SIZE - 1) // QWEN_SP_TP_SIZE, _HIDDEN_SIZE)
         or shard.dtype != torch.bfloat16
         # A pre-hook may replace hidden states after QKVZ has already been computed.
         or "forward" in vars(layer)
@@ -114,4 +111,7 @@ def try_gdn_agmm(layer, shard: torch.Tensor, num_tokens: int) -> tuple[torch.Ten
     projected, gathered = torch_npu.npu_all_gather_base_mm(
         shard.contiguous(), weight.t(), hcom, group.world_size, gather_output=True, comm_mode="ccu"
     )
+    # Match the native SP gather for both the BA and QKVZ branches.
+    if num_tokens % QWEN_SP_TP_SIZE:
+        return gathered[:num_tokens], projected[:num_tokens]
     return gathered, projected

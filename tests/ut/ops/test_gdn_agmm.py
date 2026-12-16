@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import gdn
 from vllm_ascend.ops import gdn_agmm
 from vllm_ascend.patch.worker import patch_qwen3_5
@@ -15,6 +16,8 @@ from vllm_ascend.patch.worker import patch_qwen3_5
 
 @pytest.fixture
 def case(monkeypatch):
+    config_stub = SimpleNamespace(ascend_fusion_config=AscendFusionConfig())
+    monkeypatch.setattr(patch_qwen3_5, "get_ascend_config", lambda: config_stub)
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "CCU_SCHED")
     monkeypatch.delenv("HCCL_ALGO", raising=False)
     profile = Mock()
@@ -80,8 +83,18 @@ def test_gather_output_falls_back(case):
     case.op.assert_not_called()
 
 
-@pytest.mark.parametrize("tokens", [0, 1, 16383, 16385])
-def test_unvalidated_or_padded_rows(case, tokens):
+@pytest.mark.parametrize("tokens", [9217, 12288, 20479, 20480])
+def test_trim_sp_padding(case, tokens):
+    rows = (tokens + 7) // 8
+    shard = case.shard.new_empty(rows, 4096)
+    case.op.return_value = shard.new_empty(rows * 8, 2560), shard.new_empty(rows * 8, 4096)
+    gathered, projected = gdn_agmm.try_gdn_agmm(case.layer, shard, tokens)
+    assert gathered.shape == (tokens, 4096)
+    assert projected.shape == (tokens, 2560)
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 16376, 16385])
+def test_invalid_shard_size(case, tokens):
     assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, tokens) is None
     case.op.assert_not_called()
 
@@ -175,6 +188,7 @@ def test_decoder_reuses_gathered_input(case, monkeypatch):
     gathered = torch.empty(16384, 4096, device="meta", dtype=torch.bfloat16)
     case.op.return_value = projected, gathered
     patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp(layer, case.layer.vllm_config, "linear_attention")
+    assert layer._agmm_tokens == range(9216, 20481)
     patch_qwen3_5.AscendQwen3_5DecoderLayer.forward(layer, case.shard, None, torch.arange(16384))
     hook.assert_called_once()
     gather.assert_not_called()

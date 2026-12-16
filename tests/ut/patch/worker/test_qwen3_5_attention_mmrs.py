@@ -8,12 +8,15 @@ import pytest
 import torch
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.ops import linear_op, mmrs
 from vllm_ascend.patch.worker import patch_qwen3_5 as qwen
 
 
 @pytest.fixture
 def case(monkeypatch):
+    config_stub = SimpleNamespace(ascend_fusion_config=AscendFusionConfig())
+    monkeypatch.setattr(qwen, "get_ascend_config", lambda: config_stub)
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "CCU_SCHED")
     monkeypatch.delenv("HCCL_ALGO", raising=False)
     group = Mock(world_size=8, rank_in_group=0)
@@ -56,7 +59,7 @@ def case(monkeypatch):
 
 
 @pytest.mark.parametrize(("kind", "key"), [("linear_attention", "gdn"), ("full_attention", "attn")])
-@pytest.mark.parametrize("mode", ["prefill", "tail", "decode", "spec", "profile", "sole"])
+@pytest.mark.parametrize("mode", ["prefill", "tail", "upper", "above", "decode", "spec", "profile", "sole"])
 def test_projection_owns_exactly_one_reduction(case, kind, key, mode, monkeypatch):
     layer = case.layer
     layer.layer_type = kind
@@ -67,12 +70,12 @@ def test_projection_owns_exactly_one_reduction(case, kind, key, mode, monkeypatc
     assert case.proj.custom_op.attention_layer_name == key
     if mode == "sole":
         monkeypatch.setenv("HCCL_ALGO", "allgather:sole{level0=mesh};reducescatter:sole{level0=mesh}")
-    rows = 16383 if mode == "tail" else 16384
+    rows = {"tail": 7168, "upper": 20480, "above": 20481}.get(mode, 7169)
     if mode != "profile":
         case.context.attn_metadata[key] = SimpleNamespace(
             num_prefills=int(mode != "decode"), num_decodes=int(mode == "decode"), num_spec_decodes=int(mode == "spec")
         )
-    shard = torch.empty(2048, 4096, device="meta", dtype=torch.bfloat16)
+    shard = torch.empty((rows + 7) // 8, 4096, device="meta", dtype=torch.bfloat16)
     fused = Mock(return_value=shard)
     fallback = Mock(return_value=shard)
     external = Mock()
@@ -95,8 +98,9 @@ def test_projection_owns_exactly_one_reduction(case, kind, key, mode, monkeypatc
     result, _ = qwen.AscendQwen3_5DecoderLayer.forward(layer, shard, None, torch.arange(rows))
     assert result is shard
     external.assert_not_called()
-    assert fused.call_count == int(mode == "prefill")
-    assert fallback.call_count == int(mode != "prefill")
+    expect_fused = mode in ("prefill", "upper")
+    assert fused.call_count == int(expect_fused)
+    assert fallback.call_count == int(not expect_fused)
 
 
 @pytest.mark.parametrize("reason", ["disabled", "scale", "custom", "lora", "pcp", "weight", "mode", "graph"])
