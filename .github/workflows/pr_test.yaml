@@ -160,6 +160,12 @@ jobs:
       non_ut_src: ${{ steps.filter.outputs.non_ut_src }}
       ci_pipeline_logic: ${{ steps.filter.outputs.ci_pipeline_logic }}
       ci_pipeline_config: ${{ steps.filter.outputs.ci_pipeline_config }}
+      # Use the same branch and path decisions for scheduling and for ci-gate.
+      docs_linkcheck: ${{ github.base_ref == 'main' && steps.filter.outputs.docs_linkcheck }}
+      doc_test: ${{ (github.base_ref == 'main' || startsWith(github.base_ref, 'releases/v')) && steps.filter.outputs.doc_test }}
+      recipes: ${{ github.repository_owner == 'vllm-project' && steps.filter.outputs.recipes }}
+      build_lint: ${{ (github.base_ref == 'main' || startsWith(github.base_ref, 'releases/v')) && steps.filter.outputs.build_lint }}
+      build_tools: ${{ steps.filter.outputs.build_tools }}
       # Paths the coverage recommender does not map onto CPU UT, plus csrc/.
       # A hit appends the cpu-ut alias to the recommendation, and selection
       # runs that suite the same way it runs any recommended UT target.
@@ -287,6 +293,31 @@ jobs:
               - 'requirements.txt'
               - 'requirements-dev.txt'
               - 'requirements-lint.txt'
+            docs_linkcheck:
+              - 'docs/source/**/*.md'
+              - 'docs/requirements-linkcheck.txt'
+              - 'mkdocs.yml'
+              - '.github/workflows/schedule_doc_linkcheck.yaml'
+              - '.github/workflows/scripts/check_md_links.py'
+            doc_test:
+              - '.github/workflows/schedule_doc_getting_started_test.yaml'
+              - 'mkdocs.yml'
+              - 'docs/source/getting_started/**'
+              - 'tests/e2e/doctests/**'
+            recipes:
+              - 'recipes/**'
+              - '.github/workflows/recipes.yml'
+              - '.github/workflows/_recipes_validate_ascend.yaml'
+            build_lint:
+              - '.github/workflows/schedule_lint_image_build.yaml'
+              - '.github/vllm-main-verified.commit'
+              - '.github/workflows/dockerfiles/Dockerfile.lint'
+              - 'requirements-lint.txt'
+              - 'requirements-dev.txt'
+              - 'requirements.txt'
+            build_tools:
+              - '.github/workflows/dockerfiles/dockerfile.tools'
+              - '.github/workflows/tools_image_build.yaml'
             # Source paths that require precision/full test execution. This
             # category is the single source of truth for "does this PR need
             # NPU tests" and is consumed by every downstream job.
@@ -472,6 +503,36 @@ jobs:
           export PYTHONPATH
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/run_mypy_parallel.py
+
+  docs-linkcheck:
+    name: Docs link check
+    needs: pre-commit
+    if: ${{ !cancelled() && needs.pre-commit.result == 'success' && needs.pre-commit.outputs.docs_linkcheck == 'true' }}
+    uses: ./.github/workflows/schedule_doc_linkcheck.yaml
+
+  doc-test:
+    name: Doc Test
+    needs: pre-commit
+    if: ${{ !cancelled() && needs.pre-commit.result == 'success' && needs.pre-commit.outputs.doc_test == 'true' }}
+    uses: ./.github/workflows/schedule_doc_getting_started_test.yaml
+
+  recipes:
+    name: Recipes
+    needs: pre-commit
+    if: ${{ !cancelled() && needs.pre-commit.result == 'success' && needs.pre-commit.outputs.recipes == 'true' }}
+    uses: ./.github/workflows/recipes.yml
+
+  build-lint:
+    name: Lint Image Build
+    needs: pre-commit
+    if: ${{ !cancelled() && needs.pre-commit.result == 'success' && needs.pre-commit.outputs.build_lint == 'true' }}
+    uses: ./.github/workflows/schedule_lint_image_build.yaml
+
+  build-tools:
+    name: Tools Image Build
+    needs: pre-commit
+    if: ${{ !cancelled() && needs.pre-commit.result == 'success' && needs.pre-commit.outputs.build_tools == 'true' }}
+    uses: ./.github/workflows/tools_image_build.yaml
 
   cpu-ut:
     # Run after test selection when that selection includes UT. A ut_relevant
@@ -1103,7 +1164,19 @@ jobs:
     name: >-
       ${{ needs.pre-commit.result == 'skipped' && needs.lint-image.result == 'skipped' &&
           needs.check-revert-waiver.outputs.verified_label_event == '' && 'ci-ignored' || 'ci-gate' }}
-    needs: [check-revert-waiver, lint-image, pre-commit, cpu-ut, select-tests, run-selected-tests, run-selected-tests-a5]
+    needs:
+      - check-revert-waiver
+      - lint-image
+      - pre-commit
+      - docs-linkcheck
+      - doc-test
+      - recipes
+      - build-lint
+      - build-tools
+      - cpu-ut
+      - select-tests
+      - run-selected-tests
+      - run-selected-tests-a5
     # The only producer of the required `ci-gate` check. Review events
     # re-evaluate the gate by re-running this job inside the original
     # pull_request run (see pr_refresh_ci_gate.yaml), so the required check
@@ -1399,6 +1472,22 @@ jobs:
             add "The release lint image could not be resolved. See the lint-image job."
           elif [ "${PRE_COMMIT_RESULT}" != "success" ]; then
             add "pre-commit failed (lint / markdownlint / mypy / gitleaks). Open the failed 'pre-commit' job above, fix the reported issues in your PR, and push again. No test label is needed for this failure."
+          else
+            check_path_job() {
+              local name="$1" required="$2" result="$3"
+              if [ "$required" = "true" ]; then
+                if [ "$result" != "success" ]; then
+                  add "$name ended as '$result', expected 'success'."
+                fi
+              elif [ "$required" != "false" ]; then
+                add "Missing or invalid path selection for $name."
+              fi
+            }
+            check_path_job "Docs link check" "${{ needs.pre-commit.outputs.docs_linkcheck }}" "${{ needs.docs-linkcheck.result }}"
+            check_path_job "Doc Test" "${{ needs.pre-commit.outputs.doc_test }}" "${{ needs.doc-test.result }}"
+            check_path_job "Recipes" "${{ needs.pre-commit.outputs.recipes }}" "${{ needs.recipes.result }}"
+            check_path_job "Lint Image Build" "${{ needs.pre-commit.outputs.build_lint }}" "${{ needs.build-lint.result }}"
+            check_path_job "Tools Image Build" "${{ needs.pre-commit.outputs.build_tools }}" "${{ needs.build-tools.result }}"
           fi
 
           # Downstream jobs are skipped when lint failed; their results are

@@ -4,7 +4,10 @@
 name: Image Build Tools
 
 on:
+  workflow_call:
+  # Keep standalone checks only on branches outside pr_test.yaml.
   pull_request:
+    branches-ignore: [main, '*-dev', 'releases/v*']
     paths:
       - '.github/workflows/dockerfiles/dockerfile.tools'
       - '.github/workflows/tools_image_build.yaml'

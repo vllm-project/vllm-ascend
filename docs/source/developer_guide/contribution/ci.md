@@ -4,18 +4,23 @@ This page explains what runs on a pull request, how to read the results, and wha
 
 ## What runs on a pull request
 
-One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml), runs on every pull request. Its jobs run in this order:
+[`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml) coordinates PR checks. After `pre-commit` passes, the selected documentation, recipe, and image checks run in parallel with test selection.
 
 | Job | What it does |
 | --- | --- |
 | `pre-commit` | Checks the PR title, scans for secrets, runs the lint hooks and mypy, and works out which groups of paths the pull request changed. |
+| Docs link check | Checks Markdown links for documentation or checker changes targeting `main`. |
+| Doc Test | Plans and runs affected Getting Started examples on `main` and `releases/v*`. |
+| Recipes | Validates changed recipes against the upstream renderer and checks Ascend configurations. |
+| Lint Image Build | Builds a fresh lint image when its dependencies, verified vLLM commit, Dockerfile, or workflow change on `main` or `releases/v*`. |
+| Tools Image Build | Builds the amd64 and arm64 tools images when their Dockerfile or workflow changes. |
 | `recommend-tests` | Maps the changed lines to the tests that cover them, using the coverage data of earlier runs. |
 | `select-tests` | Turns the recommendation into the list of tests and the runner groups for this run. |
 | `cpu-ut` | Runs the selected unit tests on CPU. |
 | `run-selected-tests` | Runs the selected E2E tests on NPU runners against the verified vLLM main commit. With `main2main` it runs twice, also against the matched release tag. It only runs with `ready-precise` or `main2main`. |
 | `run-selected-tests-upstream` | Runs a selection of the upstream vLLM tests against the verified vLLM main commit. It only runs with `ready-precise`. |
 | `run-selected-tests-a5` | Runs the curated A5 tests. It only runs with `ready-a5`. |
-| `gate` | Collects the results of every job into the required `ci-gate` check. |
+| `gate` | Collects the results of required jobs into the `ci-gate` check. |
 
 The last job matters most for you. `ci-gate` is the check that blocks or allows the merge, and it fails when a required job failed or when something is still missing, such as a test label or an owner approval.
 
@@ -23,7 +28,7 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 ## Triggers and labels
 
-The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
+The workflow runs when a pull request is opened or reopened, when a CI label is added, and when you comment `/run`. After pushing more commits, comment `/run` to check the latest commit. This also starts the documentation, recipe, and image checks selected by the PR diff. If a selected check fails, is cancelled, or is skipped, `ci-gate` fails. PR checks never publish the images.
 
 Which tests run is decided by the labels and by the changed paths.
 
@@ -130,10 +135,10 @@ Workflows with a native cron trigger:
 
 | Workflow | Additional triggers |
 | --- | --- |
-| `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
+| `schedule_doc_linkcheck.yaml` | `workflow_call` from PR CI, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
-| `schedule_lint_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
+| `schedule_lint_image_build.yaml` | `create` (release branches), `workflow_call` from PR CI, `workflow_dispatch`, `push` |
 | `schedule_stale_manage.yaml` | `issue_comment` |
 
 Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
@@ -141,7 +146,7 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | Workflow | Additional triggers |
 | --- | --- |
 | `schedule_daily_test.yaml` | `repository_dispatch` |
-| `schedule_doc_getting_started_test.yaml` | PR path filter |
+| `schedule_doc_getting_started_test.yaml` | `workflow_call` from PR CI |
 | `schedule_e2e_test.yaml` | - |
 | `schedule_image_build_and_push.yaml` | PR label, `push` |
 | `schedule_main2main.yaml` | - |

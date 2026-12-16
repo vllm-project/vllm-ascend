@@ -1,17 +1,7 @@
 name: Image Build Lint
 on:
   create:
-  pull_request:
-    branches:
-      - main
-      - 'releases/v*'
-    paths:
-      - '.github/workflows/schedule_lint_image_build.yaml'
-      - '.github/vllm-main-verified.commit'
-      - '.github/workflows/dockerfiles/Dockerfile.lint'
-      - 'requirements-lint.txt'
-      - 'requirements-dev.txt'
-      - 'requirements.txt'
+  workflow_call:
   schedule:
     # Runs daily at 20:00 UTC
     - cron: '0 20 * * *'
@@ -31,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: lint-image-${{ github.ref }}
   cancel-in-progress: true
 
 env:

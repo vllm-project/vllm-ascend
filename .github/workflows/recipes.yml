@@ -4,14 +4,17 @@ name: Recipes
 # renderer code from main, matching the renderer that publishes recipes.vllm.ai.
 
 on:
+  workflow_call:
+  # Keep standalone checks only on branches outside pr_test.yaml.
   pull_request:
+    branches-ignore: [main, '*-dev', 'releases/v*']
     paths:
       - 'recipes/**'
       - '.github/workflows/recipes.yml'
       - '.github/workflows/_recipes_validate_ascend.yaml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: recipes-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

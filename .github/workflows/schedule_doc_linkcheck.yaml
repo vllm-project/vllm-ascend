@@ -4,15 +4,7 @@ on:
   schedule:
     # GitHub cron uses UTC. This runs every Sunday at 20:00 UTC+8.
     - cron: '0 12 * * 0'
-  pull_request:
-    branches:
-      - 'main'
-    paths:
-      - 'docs/source/**/*.md'
-      - 'docs/requirements-linkcheck.txt'
-      - 'mkdocs.yml'
-      - '.github/workflows/schedule_doc_linkcheck.yaml'
-      - '.github/workflows/scripts/check_md_links.py'
+  workflow_call:
   workflow_dispatch:
 
 defaults:

@@ -31,16 +31,8 @@ on:
         required: false
         type: string
         default: ''
-  # Path filtering starts planning; the helper then selects affected marked blocks.
-  pull_request:
-    branches:
-      - main
-      - 'releases/v*'
-    paths:
-      - '.github/workflows/schedule_doc_getting_started_test.yaml'
-      - 'mkdocs.yml'
-      - 'docs/source/getting_started/**'
-      - 'tests/e2e/doctests/**'
+  # pr_test.yaml filters PR paths; the planner selects affected marked blocks.
+  workflow_call:
 
 permissions:
   contents: read
