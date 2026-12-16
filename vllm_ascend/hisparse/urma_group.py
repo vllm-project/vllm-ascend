@@ -165,11 +165,25 @@ class _GroupCapture:
     next_follower: int = 0
 
 
+def resolve_direct(cache, resolver, *args, **kwargs):
+    return resolver(*args, **kwargs)
+
+
+def select_batch_resolver(cache, metadata):
+    """Select once on the leader after prepare_for_batch, before any layer executes."""
+    if metadata is None or metadata.num_decode_tokens == 0:
+        return resolve_direct
+    group = getattr(cache.runtime.cache_ops, "urma_group", None)
+    if group is None or not group.eligible_for_batch(cache, metadata):
+        return resolve_direct
+    return group.resolve_and_wait
+
+
 class UrmaGroup:
     def __init__(self):
         self._capture: ContextVar[_GroupCapture | None] = ContextVar("hisparse_urma_group", default=None)
 
-    def _eligible_followers(self, cache, metadata):
+    def eligible_for_batch(self, cache, metadata) -> bool:
         from .urma_prefetch import MAX_URMA_ROWS
         from .urma_sync import capturing
 
@@ -177,53 +191,49 @@ class UrmaGroup:
         group = leader.index_group
         if (
             not cache.prefetch_decode_group
-            or metadata is None
             or metadata.num_prefills
             or metadata.pcp_has_global_prefill
             or metadata.num_decode_tokens != metadata.num_actual_tokens
-            or metadata.num_decode_tokens == 0
             or metadata.num_decode_tokens > MAX_URMA_ROWS
             or get_forward_context().cudagraph_runtime_mode not in (CUDAGraphMode.FULL, CUDAGraphMode.NONE)
             or not leader.backend.is_current_stream_capturing()
             or not capturing()
         ):
-            return None
+            return False
 
-        followers = tuple(group.followers)
+        followers = group.followers
         members = cache.index_group_caches
-        if (
-            len(followers) != 3
-            or len(members) != 4
-            or cache is not members[0]
-            or any(getattr(member, "draft_layer", False) for member in members)
-            or any(follower.cache_ops.urma_group is not self for follower in followers)
-            or leader.cache_ops.urma_prefetch_workspace is None
-        ):
-            return None
-        return followers
+        return (
+            len(followers) == 3
+            and len(members) == 4
+            and cache is members[0]
+            and not any(getattr(member, "draft_layer", False) for member in members)
+            and all(follower.cache_ops.urma_group is self for follower in followers)
+            and leader.cache_ops.urma_prefetch_workspace is not None
+        )
 
-    def select_swap_in(self, cache, metadata, resolve_residency):
-        """Wrap the selected residency resolver so the three follower gathers are batched onto URMA."""
-        followers = self._eligible_followers(cache, metadata)
-        if followers is None:
-            return resolve_residency
+    def resolve_and_wait(self, cache, resolver, *args, **kwargs):
+        """Stage all followers on the leader. Join each copy only at its consumer."""
+        from .urma_sync import wait_for_follower
 
-        leader = cache.runtime
+        runtime = cache.runtime
+        if not runtime.is_group_leader:
+            physical = resolver(*args, **kwargs)
+            wait_for_follower(runtime.cache_ops)
+            return physical
 
-        def _swap_in(*args, **kwargs):
-            capture = _GroupCapture(leader, followers)
-            token = self._capture.set(capture)
-            try:
-                result = resolve_residency(*args, **kwargs)
-            finally:
-                self._capture.reset(token)
-            if capture.next_follower != len(followers):
-                raise RuntimeError(
-                    f"HiSparse URMA expected {len(followers)} follower gathers in order, got {capture.next_follower}"
-                )
-            return result
-
-        return _swap_in
+        followers = tuple(runtime.index_group.followers)
+        capture = _GroupCapture(runtime, followers)
+        token = self._capture.set(capture)
+        try:
+            physical = resolver(*args, **kwargs)
+        finally:
+            self._capture.reset(token)
+        if capture.next_follower != len(followers):
+            raise RuntimeError(
+                f"HiSparse URMA expected {len(followers)} follower gathers in order, got {capture.next_follower}"
+            )
+        return physical
 
     def gather_follower(self, ops, source, destination, counts) -> bool:
         from .urma_prefetch import prefetch_followers

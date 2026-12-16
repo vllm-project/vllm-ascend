@@ -24,17 +24,19 @@ def _make_case():
     )
     followers = [
         SimpleNamespace(
+            is_group_leader=False,
             cache_ops=type("_Ops", (), {"urma_group": dispatch})(),
         )
         for _ in range(3)
     ]
     group = SimpleNamespace(followers=followers, copy_stream=copy_stream, shared_topk=shared)
     leader = SimpleNamespace(
+        is_group_leader=True,
         index_group=group,
         backend=SimpleNamespace(is_current_stream_capturing=lambda: True),
         cache_ops=SimpleNamespace(urma_group=dispatch, urma_prefetch_workspace=object()),
     )
-    members = [SimpleNamespace(draft_layer=False) for _ in range(4)]
+    members = [SimpleNamespace(runtime=runtime, draft_layer=False) for runtime in (leader, *followers)]
 
     def fake_swap_in(*_args, **_kwargs):
         assert not dispatch.gather_follower(leader.cache_ops, None, None, None)
@@ -66,7 +68,7 @@ def _make_case():
 
 @pytest.mark.parametrize("condition", ["eager", "mixed", "unarmed", "too_many_rows"])
 def test_ineligible_keeps_original(condition):
-    case, resolver = _make_case()
+    case, _ = _make_case()
     if condition == "eager":
         case.mode.cudagraph_runtime_mode = CUDAGraphMode.NONE
         case.leader.backend.is_current_stream_capturing = lambda: False
@@ -76,10 +78,12 @@ def test_ineligible_keeps_original(condition):
         case.metadata.num_decode_tokens = case.metadata.num_actual_tokens = 1025
     scope = nullcontext() if condition == "unarmed" else urma_sync.capture_scope(SimpleNamespace())
     with patch.object(urma_group, "get_forward_context", return_value=case.mode), scope:
-        assert case.dispatch.select_swap_in(case.cache, case.metadata, resolver) is resolver
+        entry = urma_group.select_batch_resolver(case.cache, case.metadata)
+        assert entry is urma_group.resolve_direct
+        assert entry(case.cache, lambda value: value, "physical") == "physical"
 
 
-def test_standalone_select_swap_in_and_gather_follower():
+def test_group_resolves_then_waits_at_each_consumer():
     case, resolver = _make_case()
     calls = []
     ticket = urma_sync.LayerWaits(case.group.copy_stream)
@@ -97,14 +101,33 @@ def test_standalone_select_swap_in_and_gather_follower():
         patch.object(torch, "npu", SimpleNamespace(current_stream=lambda *_: compute), create=True),
         urma_sync.capture_scope(graph),
     ):
-        swap_in = case.dispatch.select_swap_in(case.cache, case.metadata, resolver)
-        assert swap_in is not resolver
-        assert swap_in() == "physical"
-        for follower in case.group.followers:
-            urma_sync.wait_for_follower(follower.cache_ops)
+        entry = urma_group.select_batch_resolver(case.cache, case.metadata)
+        assert entry(case.cache, resolver) == "physical"
+        assert calls == [("prefetch", 3, (4, 8))]
 
-    assert calls[0] == ("prefetch", 3, (4, 8))
-    assert sum(1 for c in calls if c[0] == "wait") == 3
+        def resolve_follower(index, *, result):
+            calls.append(("resolve", index))
+            return result
+
+        for i, member in enumerate(case.cache.index_group_caches[1:]):
+            assert entry(member, resolve_follower, i, result=i) == i
+            assert calls[-2:] == [("resolve", i), ("wait", ticket.payload_events[i][0])]
+        assert len(calls) == 7
+
+
+def test_batch_selection_is_refreshed_for_mixed_and_unbound_batches():
+    case, _ = _make_case()
+    with (
+        patch.object(urma_group, "get_forward_context", return_value=case.mode),
+        urma_sync.capture_scope(SimpleNamespace()),
+    ):
+        assert urma_group.select_batch_resolver(case.cache, case.metadata) == case.dispatch.resolve_and_wait
+        case.metadata.num_prefills = 1
+        assert urma_group.select_batch_resolver(case.cache, case.metadata) is urma_group.resolve_direct
+        case.metadata.num_prefills = 0
+        case.leader.cache_ops = None
+        assert urma_group.select_batch_resolver(case.cache, case.metadata) is urma_group.resolve_direct
+        assert urma_group.select_batch_resolver(None, None) is urma_group.resolve_direct
 
 
 @pytest.mark.parametrize(
@@ -118,7 +141,7 @@ def test_standalone_select_swap_in_and_gather_follower():
         ((1, 2, 3, 3), "out-of-order"),
     ],
 )
-def test_select_swap_in_rejects_invalid_follower_order(order, match):
+def test_batch_resolver_rejects_invalid_follower_order(order, match):
     case, _ = _make_case()
     shared = case.group.shared_topk
 
@@ -137,7 +160,8 @@ def test_select_swap_in_rejects_invalid_follower_order(order, match):
         pytest.raises(RuntimeError, match=match),
         urma_sync.capture_scope(SimpleNamespace()),
     ):
-        case.dispatch.select_swap_in(case.cache, case.metadata, resolve)()
+        entry = urma_group.select_batch_resolver(case.cache, case.metadata)
+        entry(case.cache, resolve)
 
     assert not case.dispatch.gather_follower(case.group.followers[0].cache_ops, None, None, None)
 

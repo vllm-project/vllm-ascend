@@ -35,6 +35,7 @@ from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
+from vllm_ascend.hisparse.urma_group import resolve_direct, select_batch_resolver
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.utils import vllm_version_is
 
@@ -448,6 +449,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
+            # Core has refreshed every member's prefetch flags. Replace the previous
+            # selection even for dummy, mixed and non-captured batches.
+            self.index_group._ascend_resolve_and_wait = select_batch_resolver(self.hisparse_cache, attn_metadata)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
@@ -773,20 +777,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            urma_group = getattr(cache.runtime.cache_ops, "urma_group", None)
-            if urma_group is not None:
-                resolve_residency = urma_group.select_swap_in(cache, metadata, resolve_residency)
-            physical = resolve_residency(
+            resolve_and_wait = getattr(self.index_group, "_ascend_resolve_and_wait", resolve_direct)
+            physical = resolve_and_wait(
+                cache,
+                resolve_residency,
                 metadata.req_id_per_token[:num_decode],
                 block_table=host_block_table,
                 logical_topk_indices=logical[:num_decode],
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],
             )
-            if urma_group is not None:
-                from vllm_ascend.hisparse.urma_sync import wait_for_follower
-
-                wait_for_follower(cache.runtime.cache_ops)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
