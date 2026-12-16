@@ -561,7 +561,7 @@ def _mask_decode_topk_indices_kernel(
 # regular vector addresses. The invalid tail is also written with a common
 # column vector and a row mask; no per-query dynamic scatter is used.
 # ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["score_block_count"])
+@triton.jit(do_not_specialize=["score_block_count", "base_queries", "extra_programs"])
 def _prepare_prefill_topk_scores_kernel(
     score_ptr,
     query_start_offsets_ptr,
@@ -574,8 +574,8 @@ def _prepare_prefill_topk_scores_kernel(
     score_token_stride,
     score_block_stride,
     sparse_block_size: tl.constexpr,
-    MAX_QUERY_LEN: tl.constexpr,
-    PROGRAMS_PER_BATCH_HEAD: tl.constexpr,
+    base_queries,
+    extra_programs,
     BLOCK_SIZE_FORCE: tl.constexpr,
 ):
     """Applies init/local priorities with contiguous block stores."""
@@ -587,8 +587,9 @@ def _prepare_prefill_topk_scores_kernel(
     # Programs are divided across each (batch, head) group. Each program owns
     # one contiguous query range; query is a scalar loop dimension, while the
     # vector dimension is always the contiguous score block dimension.
-    base_queries: tl.constexpr = MAX_QUERY_LEN // PROGRAMS_PER_BATCH_HEAD
-    extra_programs: tl.constexpr = MAX_QUERY_LEN % PROGRAMS_PER_BATCH_HEAD
+    # base_queries / extra_programs arrive as runtime values: folding the
+    # per-step max_query_len into constexpr (as MAX_QUERY_LEN once was)
+    # re-specialized the kernel for every chunked-prefill length.
     query_count = base_queries + tl.where(query_program_id < extra_programs, 1, 0)
     query_start = query_program_id * base_queries + tl.minimum(query_program_id, extra_programs)
 
@@ -1258,6 +1259,7 @@ def minimax_m3_index_topk(
     programs_per_batch_head = max(1, triton.cdiv(target_program_count, batch_head_count))
     programs_per_batch_head = min(programs_per_batch_head, max(1, max_query_len))
     prepare_grid = (programs_per_batch_head, batch_head_count)
+    capped_query_len = max(1, max_query_len)
     _prepare_prefill_topk_scores_kernel[prepare_grid](
         score,
         cu_seqlens_q,
@@ -1269,9 +1271,11 @@ def minimax_m3_index_topk(
         score.stride(0),
         score.stride(1),
         score.stride(2),
+        # Host-side query partition, replacing the constexpr fold so varying
+        # chunked-prefill lengths reuse one compiled kernel.
+        capped_query_len // programs_per_batch_head,
+        capped_query_len % programs_per_batch_head,
         sparse_block_size=SPARSE_BLOCK_SIZE,
-        MAX_QUERY_LEN=max(1, max_query_len),
-        PROGRAMS_PER_BATCH_HEAD=programs_per_batch_head,
         BLOCK_SIZE_FORCE=force_tile_size,
     )
 
