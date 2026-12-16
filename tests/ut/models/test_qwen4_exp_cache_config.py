@@ -406,6 +406,45 @@ def _allocate_mrv2_kv_cache(
     return raw, caches, layout
 
 
+@pytest.mark.parametrize("use_main", [False, True])
+def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch, use_main):
+    groups = _groups()
+    layer = "model.layers.0.linear_attn"
+    group = next(group for group in groups if layer in group.layer_names)
+    gdn = group.kv_cache_spec
+    # Each replay row holds a value delta, a key and one decay scalar.
+    replay_shape = (1, 4, sum(gdn.shapes[1]) + 1)
+    group.kv_cache_spec = replace(gdn, shapes=(*gdn.shapes, replay_shape), dtypes=(*gdn.dtypes, torch.float32))
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch, use_main=use_main)
+    assert layout is not None
+    assert layout.owner(layer).role == GDN
+    assert layout.owner("model.ple").role == PLE
+    slot, conv, checkpoint, replay = (layout.region(name) for name in ("r0", "r1", "r2", "r3"))
+    assert checkpoint.offset + checkpoint.page_size_bytes <= replay.offset
+    assert replay.offset + replay.page_size_bytes <= slot.page_size_bytes
+
+    views = caches[layer]
+    assert views[2].dtype == torch.float32
+    for view, region in zip(views, (conv, checkpoint, replay), strict=True):
+        assert view.stride(0) * view.element_size() == region.block_stride == slot.block_stride
+        assert view.storage_offset() * view.element_size() == region.offset
+        view.zero_()
+
+    # Write all three middle pages before checking for overlap and changes to their neighbors.
+    values = (2, 3, 7.5)
+    for view, value in zip(views, values, strict=True):
+        view[1].fill_(value)
+    for view, value in zip(views, values, strict=True):
+        assert torch.all(view[1] == value)
+        assert torch.count_nonzero(view[0]) == torch.count_nonzero(view[2]) == 0
+
+
 @pytest.mark.parametrize("runner_kind", ["v2", "v2_main"])
 @pytest.mark.parametrize("with_kv_transfer", [False, True])
 def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, runner_kind, with_kv_transfer) -> None:

@@ -73,8 +73,16 @@ These model, attention, quantization, distributed, and utility modules retain
 their existing paths. Their use depends on model, hardware, and feature
 configuration rather than the runner input or sampling interface.
 
+HY4 DFly's C8 layout preparation and CANN dispatch live in
+[`models/hy_v4_flash/dfly_attention.py`](../../models/hy_v4_flash/dfly_attention.py).
+The HY4 subdirectory below contains only Triton implementations; the model
+calls shared normalization, activation and attention-gate operators directly.
+
 | Module | Functional area |
 | --- | --- |
+| [hy_v4_flash/compact_draft_c8_rows.py](hy_v4_flash/compact_draft_c8_rows.py) | HY4 DFly; [operator contract](docs/hy4_compact_draft_c8_rows.md) |
+| [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
+| [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Shared JIT warmup infrastructure |
