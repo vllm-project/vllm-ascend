@@ -53,7 +53,9 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    AscendDeviceType,
     dispose_tensor,
+    get_ascend_device_type,
     is_rl_weight_update_enabled,
     npu_stream_switch,
     shared_expert_tp_enable,
@@ -73,6 +75,10 @@ SWIGLU_MX_QUANT_MODE = 2
 # required to keep each reduction within a single output row.
 DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT = 64
 DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH = 128
+
+SHARED_INT8_GATHER_TP_SIZE = 8
+SHARED_INT8_GATHER_HIDDEN_SIZE = 6144
+SHARED_INT8_GATHER_LOCAL_TOKENS = (2048, 4096)
 
 
 class SharedExpertParallelMode(Enum):
@@ -951,6 +957,30 @@ class AscendSharedExperts:
         on the default stream can deadlock HCCL when ranks make different
         progress across the two process groups.
         """
+        if (
+            self.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and self.moe_config.tp_group.world_size == SHARED_INT8_GATHER_TP_SIZE
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == SHARED_INT8_GATHER_HIDDEN_SIZE
+            and hidden_states.shape[0] in SHARED_INT8_GATHER_LOCAL_TOKENS
+            and _EXTRA_CTX.num_tokens == hidden_states.shape[0] * SHARED_INT8_GATHER_TP_SIZE
+            and hidden_states.dtype == torch.bfloat16
+            and getattr(self.layer, "expert_gate", None) is None
+            and self.quant_type == QuantType.W8A8
+            and self._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
+        ):
+            # Dynamic quantization is row-local. Gather INT8 rows and their
+            # FP32 scales in the same TP order as the original BF16 gather.
+            x, scale = torch_npu.npu_dynamic_quant(hidden_states)
+            full_x = tensor_model_parallel_all_gather(x, dim=0)
+            full_scale = tensor_model_parallel_all_gather(scale.reshape(-1, 1), dim=0)
+            return PreparedSharedExpertInput(
+                hidden_states=hidden_states,
+                is_gathered=True,
+                gathered_int8=(full_x, full_scale.flatten()),
+            )
+
         if not (
             self.multistream_overlap
             and self.parallel_mode()
@@ -1019,11 +1049,12 @@ class AscendSharedExperts:
             mode
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
             and not prepared_input.is_gathered
+            and prepared_input.gathered_int8 is None
         ):
             # TP-sharded weights require full activations. Multistream starts
             # this gather before the routed path; the serial path does it here.
             hidden_states = self._gather_sp_input(hidden_states)
-        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY:
+        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY and prepared_input.gathered_int8 is None:
             # An early gather keeps padding across the custom-op boundary so
             # tracing sees the explicit gathered dependency. The MLP consumes
             # only the original tokens.
@@ -1058,7 +1089,7 @@ class AscendSharedExperts:
                 milestones,
                 mode,
             )
-            gate_up_input = self._prepare_gate_up_input(hidden_states)
+            gate_up_input = prepared_input.gathered_int8 or self._prepare_gate_up_input(hidden_states)
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
@@ -1451,7 +1482,7 @@ class AscendSharedExperts:
                     milestones,
                     mode,
                 )
-                gate_up_input = self._prepare_gate_up_input(hidden_states)
+                gate_up_input = prepared_input.gathered_int8 or self._prepare_gate_up_input(hidden_states)
             prepared_execution = PreparedSharedExpertExecution(
                 hidden_states=hidden_states,
                 gate_up_input=gate_up_input,
