@@ -915,7 +915,45 @@ class NPUWorker(GPUWorker):
             output.__class__ = AscendAsyncOutput
         return output
 
-    def load_model(self) -> None:
+    def _maybe_release_checkpoint_page_cache(self, *, wait_for_world: bool) -> None:
+        load_config = getattr(self.vllm_config, "load_config", None)
+        if not getattr(load_config, "release_weight_page_cache", False):
+            return
+        # The option is absent from older vLLM releases without this feature,
+        # so the guard above returns without importing the helper.
+        from vllm.model_executor.model_loader.weight_utils import (
+            release_checkpoint_page_cache,
+        )
+
+        if wait_for_world:
+            # Slow ranks may still be reading or prefetching the shared
+            # checkpoint files; wait for all of them before dropping pages.
+            get_world_group().barrier()
+        release_checkpoint_page_cache()
+
+    @contextmanager
+    def _discard_new_checkpoint_records_on_failure(self) -> Iterator[None]:
+        """Drop files recorded by a failed weight reload.
+
+        DefaultModelLoader records checkpoint files before iterating them, so a
+        failed disk reload can leave paths in the process-wide registry. A
+        later successful in-memory reload must not release those files.
+        """
+        load_config = getattr(self.vllm_config, "load_config", None)
+        if not getattr(load_config, "release_weight_page_cache", False):
+            yield
+            return
+        from vllm.model_executor.model_loader import weight_utils
+
+        recorded_before = set(weight_utils._checkpoint_files)
+        try:
+            yield
+        except BaseException:
+            for path in set(weight_utils._checkpoint_files) - recorded_before:
+                weight_utils._checkpoint_files.pop(path, None)
+            raise
+
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             context = allocator.use_memory_pool(tag="weights")
@@ -937,12 +975,16 @@ class NPUWorker(GPUWorker):
             if self.vllm_config.model_config.enable_sleep_mode:
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
+                    load_dummy_weights=load_dummy_weights,
                     weights_allocation_context=context,
                     runtime_allocation_context=allocator.use_memory_pool(tag="runtime"),
                 )
             else:
                 with context:
-                    self.model_runner.load_model()
+                    self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+
+        if not load_dummy_weights:
+            self._maybe_release_checkpoint_page_cache(wait_for_world=True)
 
         # Model loading establishes the receive buffers and their sequence-parallel layout.
         if self._pp_transport is None:
@@ -1526,8 +1568,9 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
-        super().reload_weights(*args, **kwargs)
-        self._refresh_after_weight_update()
+        with self._discard_new_checkpoint_records_on_failure():
+            super().reload_weights(*args, **kwargs)
+            self._refresh_after_weight_update()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)

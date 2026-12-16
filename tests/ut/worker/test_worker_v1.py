@@ -1123,6 +1123,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config = MagicMock()
             worker.vllm_config.model_config = MagicMock()
             worker.vllm_config.model_config.enable_sleep_mode = True
+            worker.vllm_config.load_config = SimpleNamespace(release_weight_page_cache=False)
             worker.vllm_config.weight_transfer_config = None
             worker.vllm_config.kv_transfer_config = None
             worker.worker_sentinel = None
@@ -1144,7 +1145,9 @@ class TestNPUWorker(TestBase):
             assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
             mock_context.__enter__.assert_not_called()
             worker.model_runner.load_model.assert_called_once_with(
-                weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+                load_dummy_weights=False,
+                weights_allocation_context=mock_context,
+                runtime_allocation_context=runtime_context,
             )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
@@ -1160,6 +1163,7 @@ class TestNPUWorker(TestBase):
             worker.vllm_config.model_config.enable_sleep_mode = False
             worker._pp_transport = None
             worker.vllm_config.parallel_config.pipeline_parallel_size = 1
+            worker.vllm_config.load_config = SimpleNamespace(release_weight_page_cache=False)
             worker.vllm_config.weight_transfer_config = None
             worker.worker_sentinel = None
 
