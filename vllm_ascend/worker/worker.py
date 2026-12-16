@@ -94,6 +94,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     get_group_layer_layouts,
 )
+from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -967,7 +968,7 @@ class NPUWorker(GPUWorker):
         if not configs:
             return available_memory
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
-        if not kv_cache_groups:
+        if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the

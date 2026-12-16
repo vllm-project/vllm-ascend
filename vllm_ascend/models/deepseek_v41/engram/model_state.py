@@ -20,6 +20,7 @@
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
@@ -87,7 +88,7 @@ class EngramModelState(AscendModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._replay_start_np: npt.NDArray[np.int32] = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
         # requests. Only the gathered replay metadata uses that local layout.
         max_num_local_reqs = self.max_num_reqs
