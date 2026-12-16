@@ -22,7 +22,6 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
@@ -114,8 +113,7 @@ def test_lmhead_tp_pads_to_capacity_then_trims(at_capacity):
     capacity = runner._lmhead_tp_max_num_logits()
     num_logits = indices.shape[0]
     hidden_dim = 4
-    if not vllm_version_is("0.34.0"):
-        runner.masked_token_ids = torch.tensor([2], dtype=torch.int64)
+    runner.masked_token_ids = torch.tensor([2], dtype=torch.int64)
     hidden_states = torch.randn(10, hidden_dim)
     input_batch = _make_input_batch(indices)
 
@@ -448,7 +446,6 @@ def test_idle_graph_contract_at_real_model_state_entry(
     monkeypatch, hybrid, runtime_idle, requires_graph, embedding_tp_size, mode
 ):
     from vllm_ascend.ascend_config import FinegrainedTPConfig
-    from vllm_ascend.worker.v2.attn_utils import skip_ring_state_update
     from vllm_ascend.worker.v2.model_states import default, mamba_hybrid
 
     state_cls = mamba_hybrid.AscendMambaHybridModelState if hybrid else default.AscendModelState
@@ -467,5 +464,6 @@ def test_idle_graph_contract_at_real_model_state_entry(
     expected = (
         pytest.raises(RuntimeError, match="captured graph") if rejects else pytest.raises(AssertionError, match="DBO")
     )
-    with skip_ring_state_update(runtime_idle), expected:
+    state.is_runtime_idle_dp_run = runtime_idle
+    with expected:
         state.prepare_attn(None, mode, (), None, [], None, ubatch_idx=1)

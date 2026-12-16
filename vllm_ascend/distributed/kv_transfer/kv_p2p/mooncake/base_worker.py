@@ -10,7 +10,7 @@ import torch
 import torch_npu  # noqa: F401
 from vllm import envs as envs_vllm
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorTransferResults,
@@ -62,11 +62,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     tensor_storage_key,
     validate_register_region_count,
 )
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -210,10 +206,7 @@ class MooncakeTransferAddressMixin:
                     mamba_type = spec.mamba_type
                     local_projection_widths: tuple[int, ...]
                     remote_projection_widths: tuple[int, ...]
-                    if vllm_version_is("0.34.0") and mamba_type == MambaAttentionBackendEnum.MAMBA1:
-                        local_projection_widths = (local_shape[1],)
-                        remote_projection_widths = (remote_shape[1],)
-                    elif mamba_type in (MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN):
+                    if mamba_type in (MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN):
                         if len(local_shapes) < 2 or len(remote_shapes) < 2:
                             raise ValueError(
                                 f"Mooncake {mamba_type.name} conv transfer requires a temporal state shape"
@@ -364,8 +357,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         pcp_group = get_pcp_group()
         self.pcp_rank = pcp_group.rank_in_group
         self.pcp_size = pcp_group.world_size
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        dcp_group = get_dcp_group()
+        self.dcp_size = dcp_group.world_size
+        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
 
         self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
         self.side_channel_host = get_ip()

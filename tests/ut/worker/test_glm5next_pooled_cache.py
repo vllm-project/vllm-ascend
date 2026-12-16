@@ -330,7 +330,6 @@ def test_speculative_tail_view_preserves_all_nine_physical_rows():
     assert not torch.count_nonzero(view[2])
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, SparseCacheRole
@@ -421,7 +420,6 @@ def test_padded_page_layout_rejected_for_packed_hybrid_pool():
     assert not requires_padded_page_layout(specs)
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     from vllm.config.attention import HiSparseConfig
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
@@ -480,7 +478,6 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     assert draft_group.kv_cache_specs["draft"] == draft
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 @pytest.mark.parametrize(
     "indexer_dtype,scale_dtype,mla_head_size,draft_group_sizes,expected_stride",
     [
@@ -500,7 +497,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.core.kv_cache_utils import BlockHash
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
-    from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs, get_hisparse_source_layers
+    from vllm.v1.hisparse.layout import get_hisparse_page_layer_configs
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole, prefix_lookup_groups
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -565,7 +562,12 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     layers.update(dict.fromkeys(draft_names, draft))
 
     builder = AscendKVCacheConfigBuilder()
-    on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_source_layers(layers))}
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.hisparse.layout import get_hisparse_source_layers as get_hisparse_layers
+    else:
+        from vllm.v1.hisparse.layout import get_hisparse_layers
+
+    on_layers = {**layers, **get_hisparse_page_layer_configs(config, get_hisparse_layers(layers))}
     baseline = restore_c8_indexer_pages(DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, on_layers), on_layers)
     groups = builder.get_kv_cache_groups(config, on_layers, resolve_dcp_interleave=False)
     baseline_target = [group for group in baseline if set(group.layer_names).isdisjoint(draft_names)]
@@ -633,7 +635,6 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
         assert off_groups[0].manager_cls is FullAttentionManager
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 @pytest.mark.parametrize(
     "target_head_sizes,baseline_is_split,split_stride_kib",
     [
