@@ -12,8 +12,8 @@ fingerprint, sequence monotonicity), the table alignment (stale hot rows, HMA
 page stride, unbound and padded rows, one width for the three tables), the
 pool rows and the valid-row count, on CPU, without the fused kernels.
 
-The kernel-call tests replace ``torch.ops.nanovllm_dsa`` with a recording
-stand-in and pin what the glue hands the delivered LIM / Copy-SFA kernels:
+The kernel-call tests replace ``torch.ops._C_ascend`` with a recording
+stand-in and pin what the glue hands the compiled LIM / Copy-SFA kernels:
 the host pool as a device-address view and LIM's miss plan as the copy lists.
 """
 
@@ -110,7 +110,10 @@ def _make_metadata(query_lens, seq_lens, block_size=BLOCK, num_padded_tokens=0):
     )
     if num_padded_tokens:
         req_id_per_token = torch.cat(
-            (req_id_per_token, torch.full((num_padded_tokens,), num_decodes - 1, dtype=torch.int32))
+            (
+                req_id_per_token,
+                torch.full((num_padded_tokens,), num_decodes - 1, dtype=torch.int32),
+            )
         )
     return SimpleNamespace(
         num_actual_tokens=num_tokens,
@@ -270,7 +273,9 @@ def test_plan_is_built_once_per_forward_and_shared_by_followers(monkeypatch):
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     follower = _HashableNamespace(
-        dummy_batch=False, draft_layer=False, runtime=_HashableNamespace(is_group_leader=False)
+        dummy_batch=False,
+        draft_layer=False,
+        runtime=_HashableNamespace(is_group_leader=False),
     )
     context = object()
     monkeypatch.setattr(fused_ops, "get_forward_context", lambda: context)
@@ -328,7 +333,7 @@ def test_hma_page_stride_scales_device_tables():
 
 
 class _KernelStub:
-    """Stands in for ``torch.ops.nanovllm_dsa`` and records what the glue passes."""
+    """Stands in for ``torch.ops._C_ascend`` and records what the glue passes."""
 
     def __init__(self):
         self.lim = None
@@ -338,7 +343,7 @@ class _KernelStub:
         # How many host-view opens raise before one succeeds.
         self.host_view_failures = 0
 
-    def fused_quant_lightning_indexer_manage(self, **kwargs):
+    def hisparse_fused_quant_lightning_indexer_manage(self, **kwargs):
         self.lim = kwargs
 
     def hisparse_c8_host_view(self, host, address, device):
@@ -348,7 +353,7 @@ class _KernelStub:
             raise RuntimeError("simulated failure opening the host mapping")
         return self.host_tensor
 
-    def hisparse_fused_copy_sfa_c8(self, **kwargs):
+    def hisparse_fused_scatter_copy_quant_sparse_flash_attention(self, **kwargs):
         self.copy_sfa = kwargs
 
 
@@ -517,7 +522,11 @@ def test_stagger_follows_the_data_parallel_replicas(monkeypatch):
     monkeypatch.setattr(fused_ops, "get_dp_group", lambda: SimpleNamespace(rank_in_group=7))
     assert fused_ops._stagger_step() == 7
     # The TP peers of a replica get a step of their own.
-    monkeypatch.setattr(fused_ops, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=1))
+    monkeypatch.setattr(
+        fused_ops,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, rank_in_group=1),
+    )
     monkeypatch.setattr(fused_ops, "get_dp_group", lambda: SimpleNamespace(rank_in_group=3))
     assert fused_ops._stagger_step() == 7
 
@@ -550,18 +559,22 @@ def test_first_host_view_open_is_staggered_and_retried(monkeypatch):
 
 def test_kernel_package_is_imported_once(monkeypatch):
     namespace = SimpleNamespace()
-    monkeypatch.setattr(torch.ops, "nanovllm_dsa", namespace, raising=False)
+    monkeypatch.setattr(torch.ops, "_C_ascend", namespace, raising=False)
     ops = _make_ops()
 
     def missing(name):
         raise ImportError(name)
 
     monkeypatch.setattr(fused_ops.importlib, "import_module", missing)
-    with pytest.raises(RuntimeError, match="kernel package"):
+    with pytest.raises(RuntimeError, match="compiled vllm-ascend kernels"):
         ops._load_native()
 
     def registers(name):
-        for op_name in ("fused_quant_lightning_indexer_manage", "hisparse_fused_copy_sfa_c8", "hisparse_c8_host_view"):
+        for op_name in (
+            "hisparse_fused_quant_lightning_indexer_manage",
+            "hisparse_fused_scatter_copy_quant_sparse_flash_attention",
+            "hisparse_c8_host_view",
+        ):
             setattr(namespace, op_name, lambda **kwargs: None)
 
     monkeypatch.setattr(fused_ops.importlib, "import_module", registers)
