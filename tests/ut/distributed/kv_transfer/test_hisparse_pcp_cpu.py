@@ -344,6 +344,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     builder.device = torch.device("cpu")
     builder.is_pcp_decode_sharded = True
     builder._row_capacity = padded
+    builder._fused_decode_rows = False
     builder._request_row_buffers = {}
     builder._pcp_request_state_indices = torch.empty(num_reqs, dtype=torch.int32)
     common = NS(num_reqs=num_reqs, query_start_loc_cpu=starts)
