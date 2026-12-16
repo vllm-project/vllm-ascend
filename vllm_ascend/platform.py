@@ -1878,6 +1878,12 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     return min(max_num_seqs * decode_query_len, 512)
 
 
+# The config fields that declare the number of MTP draft layers, in the order
+# upstream vLLM reads them: Qwen4Exp and Qwen3.5 name the count
+# ``mtp_num_hidden_layers``, the other MTP models ``num_nextn_predict_layers``.
+_MTP_DRAFT_LAYER_FIELDS = ("mtp_num_hidden_layers", "num_nextn_predict_layers")
+
+
 def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
     """Report MTP draft layers that no speculative config makes use of.
 
@@ -1894,31 +1900,38 @@ def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
     if model_config is None:
         return
 
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+
     # Multimodal checkpoints carry the MTP head in the text config, text-only
     # checkpoints in the top-level config, so both are inspected.
     num_mtp_layers = 0
+    num_mtp_layers_field = ""
     seen: set[int] = set()
-    for config in (
-        getattr(model_config, "hf_config", None),
-        getattr(model_config, "hf_text_config", None),
-    ):
+    for config in (hf_config, hf_text_config):
         if config is None or id(config) in seen:
             continue
         seen.add(id(config))
-        num_nextn_layers = getattr(config, "num_nextn_predict_layers", None)
-        if isinstance(num_nextn_layers, bool) or not isinstance(num_nextn_layers, int):
-            continue
-        num_mtp_layers = max(num_mtp_layers, num_nextn_layers)
+        for field in _MTP_DRAFT_LAYER_FIELDS:
+            num_layers = getattr(config, field, None)
+            if isinstance(num_layers, bool) or not isinstance(num_layers, int):
+                continue
+            # The first field the config declares decides, as upstream does.
+            if num_layers > num_mtp_layers:
+                num_mtp_layers = num_layers
+                num_mtp_layers_field = field
+            break
 
     if num_mtp_layers <= 0:
         return
 
-    hf_config = getattr(model_config, "hf_config", None)
-    model_type = getattr(hf_config, "model_type", None) or "unknown"
+    model_type = getattr(hf_config, "model_type", None) or getattr(hf_text_config, "model_type", None)
+    model_type = model_type or "unknown"
     logger.warning_once(
         "Speculative decoding is not enabled, but model %s declares %d MTP draft layer(s) "
-        "(num_nextn_predict_layers). Pass --speculative-config to enable MTP; otherwise the "
-        "draft layers stay unused and decoding runs at the non-speculative speed.",
+        "(%s). Pass --speculative-config to enable MTP; otherwise the draft layers stay "
+        "unused and decoding runs at the non-speculative speed.",
         model_type,
         num_mtp_layers,
+        num_mtp_layers_field,
     )
