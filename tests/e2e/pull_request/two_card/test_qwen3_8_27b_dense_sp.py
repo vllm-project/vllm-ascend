@@ -31,6 +31,20 @@ PROMPTS = [
     "The future of AI is",
 ]
 
+# Long prompts whose prefill batch exceeds the dense-SP fusion threshold
+# (_DENSE_SP_FUSED_MIN_TOKENS = 8192): each prompt alone tokenizes above
+# 8192 tokens (10 tokens per sentence repetition with the Qwen tokenizer),
+# so a single-prompt prefill already crosses the threshold and the fused
+# matmul-collective kernels (AllGather+Matmul / Matmul+ReduceScatter)
+# take the fused path instead of the unfused fallback covered by the
+# short-prompt cases. Narrative text avoids an immediate EOS after the
+# prefill, so the 3-token generation the logprob comparison expects
+# actually completes.
+FUSED_PROMPTS = [
+    "The quick brown fox jumps over the lazy dog. " * 1200,
+    "In a distant kingdom surrounded by mountains, there lived a young blacksmith who dreamed of forging a sword so sharp it could cut through stone and so bright it shone like the morning sun. " * 260,
+]
+
 RUNNER_KWARGS = {
     "model_name": MODEL,
     "max_model_len": 1024,
@@ -76,4 +90,30 @@ def test_qwen3_8_27b_dense_sequence_parallel_tp2_graph(monkeypatch) -> None:
             },
         },
         prompts=PROMPTS,
+    )
+
+
+@wait_until_npu_memory_free(0.7)
+def test_qwen3_8_27b_dense_sequence_parallel_tp2_fused_eager(monkeypatch) -> None:
+    monkeypatch.delenv("HCCL_OP_EXPANSION_MODE", raising=False)
+
+    # Long prefills push the total token count past the fusion threshold
+    # (_DENSE_SP_FUSED_MIN_TOKENS = 8192), so the qkv / o_proj / MLP
+    # projections run the fused AllGather+Matmul / Matmul+ReduceScatter
+    # kernels. The fused kernels are numerically identical to the unfused
+    # dense-SP layout (verified on A3: the same logprob values with the
+    # threshold raised above the batch size), so the residual drift here
+    # is the bf16 reduction-order difference of the sequence-parallel
+    # layout itself versus the non-SP baseline, which grows with the
+    # sequence length — hence the wider atol than the short-prompt cases.
+    compare_logprobs(
+        runner_kwargs={
+            **RUNNER_KWARGS,
+            "max_model_len": 16384,
+            "max_num_seqs": 1,
+            "max_num_batched_tokens": 16384,
+            "enforce_eager": True,
+        },
+        prompts=FUSED_PROMPTS,
+        atol=0.4,
     )
