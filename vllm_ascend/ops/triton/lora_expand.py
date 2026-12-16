@@ -244,7 +244,11 @@ def try_sgmv_linear(x, weights_a, weights_b, y, ids, lengths, scale, widths, z):
 
 
 def try_bgmv_linear(x, weights_a, weights_b, y, ids, scale, widths):
-    """Fuse small rank-eight batches without an externally visible Shrink buffer."""
+    """Fuse small rank-eight batches in Eager to save one launch per slice.
+
+    Punica keeps separate Shrink and Expand launches during graph capture.
+    The fused kernel recomputes Shrink for each output tile.
+    """
     rows, hidden = x.shape
     if not 0 < rows <= 4 or ids.shape != (rows,) or not _can_run_linear(x, weights_a, weights_b, y, ids, widths):
         return False

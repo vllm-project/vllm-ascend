@@ -106,6 +106,42 @@ def test_small_bgmv_linear_slices(dtype):
         torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
 
 
+def test_small_linear_replays_updated_adapter_ids():
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+
+    x = torch.ones(4, 128, dtype=torch.bfloat16, device="npu")
+    y = x.new_zeros(4, 16)
+    a = x.new_ones(2, 1, 8, 128)
+    b = x.new_ones(2, 1, 16, 8)
+    b[1].mul_(2)
+    wrapper = PunicaWrapperNPU(4, 4, x.device)
+    wrapper.no_lora = False
+    wrapper.is_prefill = False
+    ids = wrapper._token_lora_indices[:4]
+    ids.zero_()
+
+    def run():
+        wrapper.add_lora_linear(y, x, (a,), (b,), 0.5, (16,))
+
+    with patch.object(triton_ops, "_torch_project", side_effect=AssertionError("unexpected Torch fallback")):
+        run()
+        torch.testing.assert_close(y, torch.full_like(y, 512), atol=0, rtol=0)
+        graph = torch.npu.NPUGraph()
+        with (
+            patch.object(triton_ops.lora_expand, "try_bgmv_linear", side_effect=AssertionError("Eager-only fusion")),
+            torch.npu.graph(graph),
+        ):
+            run()
+        for route in ([1, -1, 0, 1], [-1, 0, 1, -1]):
+            ids.copy_(torch.tensor(route))
+            y.zero_()
+            graph.replay()
+            expected = (torch.tensor(route) + 1) * 512
+            torch.testing.assert_close(y.cpu(), expected[:, None].expand_as(y).to(y.dtype), atol=0, rtol=0)
+
+
 def test_single_segment_uses_live_length():
     if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
         pytest.skip("Only A3 and A5 select the Triton backend")

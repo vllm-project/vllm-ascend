@@ -205,6 +205,30 @@ def test_single_slot_linear_mixed_input_or_padding(input_dtype, padding):
         torch.testing.assert_close(y, expected, atol=0, rtol=0)
 
 
+def test_linear_warmup_skips_repeated_layer_shapes():
+    seen = set()
+    x = torch.empty(16, 128, dtype=torch.bfloat16)
+    y = x.new_empty(16, 256)
+    expand, shrink = Mock(), Mock()
+    expand.try_bgmv_linear.return_value = True
+
+    def warm_layer():
+        a = x.new_empty(2, 1, 8, 128)
+        b = x.new_empty(2, 1, 256, 8)
+        triton_ops.warmup_linear(seen, x, y, (a,), (b,), (256,), 1.0, True, 16)
+
+    with (
+        patch.object(triton_ops, "lora_expand", expand, create=True),
+        patch.object(triton_ops, "lora_shrink", shrink, create=True),
+    ):
+        warm_layer()
+        launches = (expand.try_bgmv_linear, shrink.try_lora_shrink, expand.try_lora_expand)
+        counts = [op.call_count for op in launches]
+        assert all(counts)
+        warm_layer()
+        assert [op.call_count for op in launches] == counts
+
+
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
     with (
         patch(

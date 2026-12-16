@@ -7,6 +7,8 @@ from collections.abc import Callable
 import torch
 from vllm.triton_utils import tl, triton
 
+# The default Triton-Ascend launch limits the flattened grid (coreDim)
+# to UINT16_MAX. Do not require TRITON_ALL_BLOCKS_PARALLEL for larger grids.
 _MAX_GRID = 65535
 _launchers: dict[tuple, Callable[..., None]] = {}
 
