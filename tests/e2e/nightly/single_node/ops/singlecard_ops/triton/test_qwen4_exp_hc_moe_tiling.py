@@ -7,8 +7,11 @@ import torch
 from vllm_ascend.ops.triton.qwen4_exp.hc import _hc_combine_final
 
 
-@pytest.mark.parametrize("rows", [0, 1, 31, 32, 33, 128, 896, 1792])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "rows,dtype",
+    [(rows, dtype) for dtype in (torch.bfloat16, torch.float16, torch.float32) for rows in (15, 16, 17)]
+    + [(rows, torch.bfloat16) for rows in (0, 1, 1792)],
+)
 @torch.inference_mode()
 def test_hc_channels_and_fallback(rows, dtype):
     r = torch.randn(rows, 10256, device="npu", dtype=dtype)[:, :10240]

@@ -178,6 +178,14 @@ def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch
     assert torch.equal(nz_down, down.tensor) and torch.equal(nz_up, up.tensor)
     assert not list(module.buffers()) and not module.state_dict()
 
+    with patch.object(
+        vendor, "npu_format_cast", side_effect=[down.tensor.clone(), RuntimeError("up cast failed")]
+    ) as cast:
+        assert not module.prepare_textgr_nz_weights()
+        assert cast.call_count == 2
+        assert module._textgr_nz_down is None and module._textgr_nz_up is None
+
+    assert module.prepare_textgr_nz_weights()
     monkeypatch.setattr(hc_mod, "_textgr_decomposed_nz_supported", lambda: False)
     assert not module.prepare_textgr_nz_weights()
     assert module._textgr_nz_down is None and module._textgr_nz_up is None

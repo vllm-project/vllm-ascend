@@ -223,4 +223,5 @@ def test_prepare_model_textgr_requires_complete_successful_nz_pair(missing):
         logger.info.assert_not_called()
     else:
         scope[node.name](model)
-        assert logger.info.call_args.args[1:] == (1, 2048)
+        size = sum(w.untyped_storage().nbytes() for w in (model._textgr_nz_down, model._textgr_nz_up))
+        assert logger.info.call_args.args[1:] == (1, size)

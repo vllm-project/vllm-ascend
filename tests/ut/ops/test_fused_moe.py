@@ -4154,10 +4154,11 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
         return x
 
     # This is FX/custom-op runtime coverage, not ACL capture/replay evidence.
-    graph = make_fx(reduce_in_place)(states)
+    expected = states.clone()
+    graph = make_fx(reduce_in_place)(states.clone())
     for comm in (MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLGATHER):
         context.moe_comm_type = comm
-        torch.testing.assert_close(graph(states), states, rtol=0, atol=0)
+        torch.testing.assert_close(graph(states.clone()), expected, rtol=0, atol=0)
     reducer.assert_not_called()
     # The pre-existing unfused ALLGATHER path must still perform its reduction.
     enabled["value"] = False

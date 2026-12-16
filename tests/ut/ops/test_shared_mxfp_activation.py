@@ -73,9 +73,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "QuantType": self.quant,
             "Enum": Enum,
             "auto": auto,
-            "SubmittedSharedExpertGateUp": lambda **kwargs: SimpleNamespace(
-                routed_output=None, routed_output_is_reduced=False, **kwargs
-            ),
+            "SubmittedSharedExpertGateUp": lambda **kwargs: SimpleNamespace(routed_output=None, **kwargs),
             "npu_stream_switch": lambda *args, **kwargs: nullcontext(),
             "shared_experts_calculation_stream": lambda: None,
             "PreparedLinearInput": self.prepared_cls,

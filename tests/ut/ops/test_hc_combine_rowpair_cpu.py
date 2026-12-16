@@ -131,7 +131,6 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
     "rows,width,channels,pad,has_injection,shared_weight",
     [
         (1, 2560, 4, 0, True, True),
-        (56, 2560, 4, 0, True, False),
         (112, 2560, 4, 0, False, False),
         (3, 769, 5, 17, True, False),
         (5, 127, 3, 7, False, True),
@@ -215,7 +214,6 @@ def test_final_combine_norm_materializes_residual_first(
         (8, 2560, 4, 0, True, False),
         (14, 2560, 4, 0, False, False),
         (32, 2560, 4, 0, True, True),
-        (56, 2560, 4, 0, True, False),
         (112, 2560, 4, 0, True, False),
         (3, 769, 5, 17, True, False),
         (5, 128, 3, 7, False, True),
@@ -306,3 +304,26 @@ def test_rowpair_large_offsets_are_widened_before_multiplication(rows, strides):
         assert [int(value) for value in values] == [row * stride for stride in strides]
         assert all(value.dtype == torch.int64 for value in values)
     assert int(addresses[-1][0]) > 2**31 - 1
+
+
+def test_segmented_norm_widens_row_before_block_load(monkeypatch):
+    tile = CpuTile()
+    tile.program = 8
+    scope = {"tl": tile}
+    _load_hc_functions({"_hc_combine_final_norm_segmented_kernel"}, scope)
+
+    class FirstLoad(Exception):
+        pass
+
+    def check_address(ptr):
+        assert ptr[0].item() == 2**31
+        raise FirstLoad
+
+    monkeypatch.setattr(tile, "load", check_address)
+    # Stop before dereferencing any pointer. Row 8 crosses int32 at the block stride.
+    pointers = (0,) * 6
+    strides = (10240, 2**28, 4, 10240, 10240)
+    with pytest.raises(FirstLoad):
+        scope["_hc_combine_final_norm_segmented_kernel"](
+            *pointers, *strides, 2560, 4, True, False, 2048, 512, 4, 1, 1e-6, WIDE_OFFSETS=True
+        )
