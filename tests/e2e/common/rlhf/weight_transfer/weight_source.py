@@ -282,7 +282,10 @@ class FixedRandomWeightSource(WeightSource):
             persistent_state_names = set()
         else:
             with torch.device("meta"):
-                meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
+                if case.meta_model_builder is not None:
+                    meta_model = case.meta_model_builder(meta_config)
+                else:
+                    meta_model = AutoModelForCausalLM.from_config(meta_config, trust_remote_code=case.trust_remote_code)
             named_shapes = ((name, tuple(param.shape)) for name, param in meta_model.named_parameters())
             named_buffers = meta_model.named_buffers()
             persistent_state_names = set(meta_model.state_dict())
