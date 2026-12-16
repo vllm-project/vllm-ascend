@@ -65,9 +65,9 @@ class MuseSparkExpertParallelWorker:
 
     def check_muse_spark_expert_parallel(self) -> str:
         from vllm_ascend.ascend_forward_context import select_moe_comm_method
-        from vllm_ascend.models.muse_spark import AscendMuseSpark1xMoE
+        from vllm_ascend.models.muse_spark import AscendMuseSparkMoE
 
-        moes = [module for module in self.model_runner.model.modules() if isinstance(module, AscendMuseSpark1xMoE)]
+        moes = [module for module in self.model_runner.model.modules() if isinstance(module, AscendMuseSparkMoE)]
         assert moes, "no Muse Spark MoE layer on this rank"
         for moe in moes:
             assert moe.use_ep
@@ -127,9 +127,9 @@ class MuseSparkTensorParallelWorker:
 
     def check_muse_spark_tensor_parallel(self) -> str:
         from vllm_ascend.ascend_forward_context import select_moe_comm_method
-        from vllm_ascend.models.muse_spark import AscendMuseSpark1xMoE, AscendMuseSparkMoERunner
+        from vllm_ascend.models.muse_spark import AscendMuseSparkMoE, AscendMuseSparkMoERunner
 
-        moes = [module for module in self.model_runner.model.modules() if isinstance(module, AscendMuseSpark1xMoE)]
+        moes = [module for module in self.model_runner.model.modules() if isinstance(module, AscendMuseSparkMoE)]
         assert moes, "no Muse Spark MoE layer on this rank"
         for moe in moes:
             assert not moe.use_ep

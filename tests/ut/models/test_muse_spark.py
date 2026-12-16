@@ -35,7 +35,7 @@ from vllm_ascend.quantization.configs.modelslim_config import (  # noqa: E402
 @pytest.mark.parametrize(
     ("adapter", "model_type"),
     [
-        (muse_spark.AscendMuseSpark1xForCausalLM, "muse_spark_text"),
+        (muse_spark.AscendMuseSparkForCausalLM, "muse_spark_text"),
         (muse_spark.AscendMuseSparkForConditionalGeneration, "muse_spark"),
     ],
 )
@@ -146,7 +146,7 @@ def _registered_architectures() -> dict[str, str]:
 def test_both_entry_points_are_registered():
     registered = _registered_architectures()
 
-    assert registered["MuseSpark1xForCausalLM"] == "vllm_ascend.models.muse_spark:AscendMuseSpark1xForCausalLM"
+    assert registered["MuseSpark1xForCausalLM"] == "vllm_ascend.models.muse_spark:AscendMuseSparkForCausalLM"
     assert (
         registered["MuseSparkForConditionalGeneration"]
         == "vllm_ascend.models.muse_spark:AscendMuseSparkForConditionalGeneration"
@@ -280,7 +280,7 @@ def test_the_norm_lands_on_the_scheme_a_quantized_checkpoint_installs():
     )
 
 
-def _attention(rotary_emb=None) -> muse_spark.AscendMuseSpark1xAttention:
+def _attention(rotary_emb=None) -> muse_spark.AscendMuseSparkAttention:
     attention = object.__new__(MuseSparkAttention)
     nn.Module.__init__(attention)
     attention.num_heads = NUM_HEADS
@@ -306,7 +306,7 @@ def _attention(rotary_emb=None) -> muse_spark.AscendMuseSpark1xAttention:
 def test_attention_hands_the_kv_cache_write_back_to_the_backend():
     attention = _attention()
 
-    assert type(attention) is muse_spark.AscendMuseSpark1xAttention
+    assert type(attention) is muse_spark.AscendMuseSparkAttention
     # The norms are left on their upstream classes; the fused kernel serves them.
     assert type(attention.qk_norm) is MuseSparkRMSNorm
     assert attention.fused_qk_norm_rope_kv_insert is False
@@ -385,11 +385,11 @@ def test_output_gate_uses_upstream_norm_and_sigmoid():
 
 def test_quantization_configs_other_than_modelslim_are_rejected():
     """Their schemes reach method classes the per-route norm was never put on."""
-    model = object.__new__(muse_spark.AscendMuseSpark1xForCausalLM)
+    model = object.__new__(muse_spark.AscendMuseSparkForCausalLM)
     vllm_config = SimpleNamespace(quant_config=SimpleNamespace(get_name=lambda: "compressed-tensors"))
 
     with pytest.raises(NotImplementedError, match="ModelSlim"):
-        muse_spark.AscendMuseSpark1xForCausalLM.__init__(model, vllm_config=vllm_config)
+        muse_spark.AscendMuseSparkForCausalLM.__init__(model, vllm_config=vllm_config)
 
 
 def _moe_vllm_config(
@@ -477,7 +477,7 @@ def _build_moe(*, vllm_config=None, ep_world_size: int = 1, ep_rank: int = 0, en
             return_value=SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
         ),
     ):
-        moe = muse_spark.AscendMuseSpark1xMoE(vllm_config, layer_idx=1, prefix="model.layers.1.mlp")
+        moe = muse_spark.AscendMuseSparkMoE(vllm_config, layer_idx=1, prefix="model.layers.1.mlp")
     return moe, fused_moe.call_args.kwargs
 
 

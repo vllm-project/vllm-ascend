@@ -96,7 +96,7 @@ ROUTER_SCORE_NORMALIZATION = "sigmoid"
 ROUTER_SCORE_DIVISION_EPS = 1e-15
 
 
-class AscendMuseSpark1xAttention(MuseSparkAttention):
+class AscendMuseSparkAttention(MuseSparkAttention):
     """Muse Spark attention with Ascend QK-norm and RoPE handling."""
 
     def _qk_norm_rope_kv_insert(
@@ -139,7 +139,7 @@ class AscendMuseSpark1xAttention(MuseSparkAttention):
 # switches each instance to the Ascend subclass once construction finishes.
 # The subclasses add no state, so the switch keeps every parameter and buffer.
 ASCEND_MODULE_CLASSES: dict[type[nn.Module], type[nn.Module]] = {
-    MuseSparkAttention: AscendMuseSpark1xAttention,
+    MuseSparkAttention: AscendMuseSparkAttention,
 }
 
 
@@ -154,7 +154,7 @@ def adopt_ascend_modules(model: nn.Module) -> None:
         if ascend_cls is None:
             continue
         module.__class__ = ascend_cls
-        if isinstance(module, AscendMuseSpark1xAttention):
+        if isinstance(module, AscendMuseSparkAttention):
             # The Ascend attention backend owns the KV cache write.
             module.fused_qk_norm_rope_kv_insert = False
             module.attn.kv_cache_update_bypass = False
@@ -444,7 +444,7 @@ class AscendMuseSparkRouter(MuseSparkRouter):
         return weights, ids.to(indices_type or torch.int32)
 
 
-class AscendMuseSpark1xMoE(MuseSparkMoE):
+class AscendMuseSparkMoE(MuseSparkMoE):
     """Muse Spark latent MoE on the Ascend fused-MoE path.
 
     The upstream constructor is not called: it pins a CUDA/ROCm runner and a
@@ -617,12 +617,12 @@ class AscendMuseSpark1xMoE(MuseSparkMoE):
         return output
 
 
-class AscendMuseSpark1xDecoderLayer(MuseSparkDecoderLayer):
-    moe_cls = AscendMuseSpark1xMoE
+class AscendMuseSparkDecoderLayer(MuseSparkDecoderLayer):
+    moe_cls = AscendMuseSparkMoE
 
 
-class AscendMuseSpark1xForCausalLM(MuseSparkForCausalLM):
-    decoder_layer_cls = AscendMuseSpark1xDecoderLayer
+class AscendMuseSparkForCausalLM(MuseSparkForCausalLM):
+    decoder_layer_cls = AscendMuseSparkDecoderLayer
     # Core reads this class mapping for quantization before construction.
     # The upstream instance still excludes the four-way projection from LoRA.
     packed_modules_mapping = {
@@ -665,7 +665,7 @@ class AscendMuseSpark1xForCausalLM(MuseSparkForCausalLM):
 
 
 @register_omni_processor
-class AscendMuseSparkForConditionalGeneration(MuseSparkOmniMixin, AscendMuseSpark1xForCausalLM, SupportsMultiModal):
+class AscendMuseSparkForConditionalGeneration(MuseSparkOmniMixin, AscendMuseSparkForCausalLM, SupportsMultiModal):
     """Muse Spark Omni: the upstream vision and audio towers over the Ascend text stack."""
 
     hf_to_vllm_mapper = MuseSparkForCausalLM.hf_to_vllm_mapper | OMNI_WEIGHTS_MAPPER
@@ -677,6 +677,6 @@ class AscendMuseSparkForConditionalGeneration(MuseSparkOmniMixin, AscendMuseSpar
 
 
 __all__ = [
-    "AscendMuseSpark1xForCausalLM",
+    "AscendMuseSparkForCausalLM",
     "AscendMuseSparkForConditionalGeneration",
 ]

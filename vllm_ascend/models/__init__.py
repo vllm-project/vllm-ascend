@@ -95,7 +95,7 @@ def register_model():
     if _upstream_has_module("vllm.models.muse_spark"):
         ModelRegistry.register_model(
             "MuseSpark1xForCausalLM",
-            "vllm_ascend.models.muse_spark:AscendMuseSpark1xForCausalLM",
+            "vllm_ascend.models.muse_spark:AscendMuseSparkForCausalLM",
         )
         ModelRegistry.register_model(
             "MuseSparkForConditionalGeneration",

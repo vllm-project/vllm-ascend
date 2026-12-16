@@ -85,8 +85,8 @@ class MuseSparkWorker:
     def check_muse_spark_paths(self) -> bool:
         model = self.model_runner.model
         names = [type(module).__name__ for module in model.modules()]
-        assert names.count("AscendMuseSpark1xAttention") == NUM_LAYERS
-        assert names.count("AscendMuseSpark1xMoE") == MLP_LAYER_TYPES.count("sparse")
+        assert names.count("AscendMuseSparkAttention") == NUM_LAYERS
+        assert names.count("AscendMuseSparkMoE") == MLP_LAYER_TYPES.count("sparse")
         assert "MuseSparkRMSNorm" not in names
         assert "MuseSparkRMSNormWithInputScale" not in names
 

@@ -404,17 +404,10 @@ def _get_stacked_expert_quant_type(
     quant_type = values[0]
     if quant_type == values[1] == "FLOAT" and not any(key in quant_description for key in scale_keys):
         return "FLOAT"
-    if not isinstance(quant_type, str) or any(not isinstance(value, str) for value in values[1:]):
+    if any(value is None for value in values):
         raise ValueError(f"Incomplete stacked expert weight or scale description for {prefix}.")
-    if any(value != quant_type for value in values[1:]) or quant_type == "FLOAT":
+    if not isinstance(quant_type, str) or quant_type == "FLOAT" or any(value != quant_type for value in values[1:]):
         raise ValueError(f"Inconsistent stacked expert quantization for {prefix}: {values}.")
-
-    # Older exports emit FLOAT descriptors for logical projections that the
-    # stacked loader does not load. A conflicting quantized alias is ambiguous.
-    for alias in ("gate_up_proj", "down_proj"):
-        key = _find_quant_description_key(quant_description, f"{prefix}.{alias}")
-        if key is not None and quant_description[key] not in ("FLOAT", quant_type):
-            raise ValueError(f"Conflicting quantization at {key} for stacked expert weights in {prefix}.")
     return quant_type
 
 
