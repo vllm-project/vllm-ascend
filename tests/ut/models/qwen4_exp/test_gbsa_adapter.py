@@ -7,8 +7,10 @@ import pytest
 import torch
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.qwen4_exp import gbsa
-from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_kernel_page_cache
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 @pytest.fixture
@@ -21,6 +23,39 @@ def gbsa_ops(monkeypatch):
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention_metadata", metadata)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
     return metadata, attention
+
+
+def _make_qsa_kernel_page_cache(
+    backing: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    num_blocks: int,
+    manager_block_size: int,
+    kernel_block_size: int,
+    num_kv_heads: int,
+    head_size: int,
+    head_size_v: int,
+    storage_offset: int,
+    block_stride: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build interleaved [K, V] kernel-page views via production AscendQSABackend helpers."""
+    spec = FullAttentionSpec(
+        block_size=manager_block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        head_size_v=head_size_v,
+        dtype=dtype,
+    )
+    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
+        spec,
+        num_blocks,
+        kernel_block_size=kernel_block_size,
+    )
+    kernel_pages = manager_block_size // kernel_block_size
+    assert block_stride % kernel_pages == 0
+    raw = backing[storage_offset : storage_offset + num_blocks * block_stride]
+    key, value = create_cache_component_views(raw, shapes, dtypes, block_stride // kernel_pages)
+    return key, value
 
 
 @pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
@@ -108,7 +143,7 @@ def test_qsa_gbsa_uses_kernel_paged_cache(gbsa_ops, dtype, tail_tokens, storage_
     page_bytes = 128 * 2 * 128 * dtype_size
     block_stride = subpages
     backing = torch.zeros(3 * block_stride * 2 * page_bytes, dtype=torch.int8)
-    input_keys, input_values = make_qsa_kernel_page_cache(
+    input_keys, input_values = _make_qsa_kernel_page_cache(
         backing,
         dtype=dtype,
         num_blocks=3,
@@ -238,7 +273,7 @@ def test_kernel_page_views_preserve_packed_addresses(manager_block_size, head_si
     manager_bytes = manager_block_size * heads * head_size * 2
     block_stride = 2 * manager_bytes
     backing = torch.zeros(num_blocks * block_stride + 32, dtype=torch.int8)
-    cache = make_qsa_kernel_page_cache(
+    cache = _make_qsa_kernel_page_cache(
         backing,
         dtype=torch.float16,
         num_blocks=num_blocks,
@@ -306,7 +341,7 @@ def test_whole_page_kernel_pairs_reuse_mrv2_ids(num_kv_heads):
     page_bytes = kernel_size * num_kv_heads * head_size * 2
     manager_bytes = 7 * 2 * page_bytes
     backing = torch.zeros(num_blocks * manager_bytes, dtype=torch.int8)
-    keys, values = make_qsa_kernel_page_cache(
+    keys, values = _make_qsa_kernel_page_cache(
         backing,
         dtype=torch.bfloat16,
         num_blocks=num_blocks,

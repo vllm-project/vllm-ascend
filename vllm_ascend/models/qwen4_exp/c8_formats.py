@@ -116,6 +116,10 @@ class QSAMXFP4Spec(QSAMXSpec):
 class QSAInt8C8Spec(FullAttentionSpec):
     """QSA INT8 payload keeping logical head dimensions while accounting for FP32 K scales (A2/A3)."""
 
+    # INT8 C8 packs FP32 K scales alongside INT8 payloads and is not yet
+    # supported by layerwise cache reuse.
+    supports_layerwise_reuse = False
+
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.dtype != torch.int8 or self.head_size != self.head_size_v or self.head_size % INT8_C8_SCALE_BYTES:

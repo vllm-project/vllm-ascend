@@ -25,7 +25,6 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
 
         QSAIndexerMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
-        QSAIndexerBackend = qsa_indexer.QSAIndexerBackend
         from vllm.v1.attention.backends.short_conv_attn import (
             PleShortConvAttentionBackend,
             PleShortConvAttentionMetadataBuilder,
@@ -82,7 +81,11 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 Qwen4ExpQSAMetadataBuilder,
                 AscendQSAMetadataBuilder,
             ),
-            QSAIndexerBackend: qsa_state_builders,
+            ascend_qsa.AscendQSAMXFP8Backend: (
+                Qwen4ExpQSAMetadataBuilder,
+                AscendQSAMetadataBuilder,
+            ),
+            ascend_qsa.AscendQSAIndexerBackend: qsa_state_builders,
             ascend_qsa.AscendQSACompressedKeyBackend: qsa_state_builders,
             AscendGDNAttentionBackend: (AscendGDNAttentionMetadataBuilder,),
             AscendGDNHostMetadataBackend: (AscendGDNHostMetadataBuilder,),
@@ -111,9 +114,10 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
                 allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
             draft_supported = (
-                any(backend is AscendQSABackend for backend, _ in draft_pairs)
+                any(issubclass(backend, AscendQSABackend) for backend, _ in draft_pairs)
                 and runner.speculator.attn_architecture == "QSA"
-                and runner.speculator.attn_backend is AscendQSABackend
+                and isinstance(runner.speculator.attn_backend, type)
+                and issubclass(runner.speculator.attn_backend, AscendQSABackend)
             )
         else:
             from vllm_ascend.attention import fa_v1
@@ -139,7 +143,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             draft_supported
             and bool(draft_pairs)
             and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
-            and any(backend is AscendQSABackend for backend, _ in target_pairs)
+            and any(issubclass(backend, AscendQSABackend) for backend, _ in target_pairs)
             and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:
