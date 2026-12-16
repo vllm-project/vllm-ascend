@@ -136,7 +136,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: nightly command failed: you do not have permission. Only users with triage+ permission can trigger /nightly.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci nightly` permission denied
+            > Only users with triage+ permission can trigger `/ci nightly` / `/ci weekly` / `/ci presmoke`.
           reactions: confused
 
       - name: Fail if unauthorized
@@ -239,7 +242,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: `/${{ steps.block_window.outputs.command }}` is temporarily disabled during the maintenance window (Beijing time `${{ steps.block_window.outputs.window }}`). Please retry after the window ends.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci ${{ steps.block_window.outputs.command }}` paused
+            > Temporarily disabled during the maintenance window (Beijing time `${{ steps.block_window.outputs.window }}`). Please retry after the window ends.
           reactions: confused
 
       - name: Resolve test cases and branch
@@ -260,7 +266,7 @@ jobs:
           ALL_ARGS=$(echo "$ALL_ARGS" | xargs)
           if [ -z "$ALL_ARGS" ]; then
             gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-              -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
+              -f body="$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci %s\` missing test names\n> Please specify test names, e.g. \`/ci %s all\` or \`/ci %s test_custom_op\`." "$COMMAND" "$COMMAND" "$COMMAND")" \
               --silent
             exit 1
           fi
@@ -517,7 +523,7 @@ jobs:
 
           if [ -z "$TEST_CASES" ]; then
             gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-              -f body="[Bot]: \`/$COMMAND\` without test names will not dispatch. Please specify test names, e.g. \`/$COMMAND all\` or \`/$COMMAND test_custom_op\`." \
+              -f body="$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci %s\` missing test names\n> Please specify test names, e.g. \`/ci %s all\` or \`/ci %s test_custom_op\`." "$COMMAND" "$COMMAND" "$COMMAND")" \
               --silent
             exit 1
           fi
@@ -585,7 +591,7 @@ jobs:
                     ;;
                   *)
                     gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-                      -f body="[Bot]: \`/presmoke\` accepts chip names only: a2, a3, 310p, a5 (or \`all\`). Got: \`$CHIP\`." \
+                      -f body="$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci presmoke\` invalid chip\n> Accepts chip names only: \`a2\`, \`a3\`, \`310p\`, \`a5\` (or \`all\`). Got: \`%s\`." "$CHIP")" \
                       --silent
                     exit 1
                     ;;
@@ -652,7 +658,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: `--publish` requires maintain/admin permission; the image was not published.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci presmoke --publish` permission denied
+            > `--publish` requires maintain/admin permission; the image was not published.
           reactions: confused
 
       - name: Fail if publish unauthorized

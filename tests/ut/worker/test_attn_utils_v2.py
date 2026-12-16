@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec, mxfp_paged_cache_views
@@ -64,6 +65,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2 import attn_utils
@@ -849,7 +851,8 @@ def test_v2_zeroer_constructs_component_zeroers(monkeypatch):
         }
 
 
-def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
+@pytest.mark.parametrize("speculator", [None, SimpleNamespace(), SimpleNamespace(attn_groups=None)])
+def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch, speculator):
     class RecordingZeroer:
         def __init__(self, *args, **kwargs):
             self.args = args
@@ -871,6 +874,7 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.device = torch.device("cpu")
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
+    runner.speculator = speculator
     runner.attn_groups = [[group]]
     runner.kernel_block_sizes = [4]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -932,9 +936,73 @@ def test_v2_zeroer_covers_each_mla_component_view():
     assert all(zeroer._meta[-1] == 3 for zeroer in zeroer._zeroers)
 
 
-def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
-    from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
+def _mock_zero_kernel(monkeypatch, raw):
+    # Replay the real segment table on CPU, replacing only the Triton launch.
+    def launch(seg_addrs, seg_block_strides, seg_page_sizes, block_ids, BLOCK_SIZE):
+        buf = raw.view(torch.int32).reshape(-1)
+        for addr, stride, page in zip(
+            seg_addrs.tolist(), seg_block_strides.tolist(), seg_page_sizes.tolist(), strict=True
+        ):
+            offset = (addr - raw.data_ptr()) // buf.element_size()
+            for block_id in block_ids.tolist():
+                start = offset + block_id * stride
+                assert 0 <= start < start + page <= buf.numel()
+                buf[start : start + page].zero_()
 
+    kernel = MagicMock()
+    kernel.__getitem__.return_value = launch
+    monkeypatch.setattr("vllm.v1.worker.utils._zero_kv_blocks_kernel", kernel)
+    # vLLM #60766 resolves pin memory lazily. Avoid NPU-pinned allocations on CPU.
+    monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
+
+
+@pytest.mark.parametrize("pages", [1, 9])
+@pytest.mark.parametrize("shared", [False, True])
+def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
+    # Interleave draft K/V, dynamic K scale, static V scale and target K/V.
+    backing = torch.ones(3 * pages, 6, 4, 1, 4, dtype=torch.bfloat16)
+    key, value, k_scale, v_scale, target_k, target_v = backing.unbind(dim=1)
+    target = (key, value) if shared else (target_k, target_v)
+    context = {
+        "target": SimpleNamespace(kv_cache=target),
+        "draft": SimpleNamespace(kv_cache=(key, value, k_scale, v_scale), static_kv_cache_components=(3,)),
+    }
+    kwargs = dict(block_size=4 * pages, num_kv_heads=1, head_size=4, dtype=backing.dtype)
+    full = FullAttentionSpec(**kwargs)
+    swa = SlidingWindowSpec(sliding_window=16, **kwargs)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.kernel_block_sizes = [4]
+    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
+    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.compilation_config = SimpleNamespace(static_forward_context=context)
+    runner.attn_groups = [[AttentionGroup(AscendAttentionBackend, ["target"], full, 0)]]
+    runner.speculator = SimpleNamespace(attn_groups=[[AttentionGroup(AscendAttentionBackend, ["draft"], swa, 0)]])
+    _mock_zero_kernel(monkeypatch, backing)
+    runner._init_kv_zero_meta()
+    zeroer = runner.kv_block_zeroer
+
+    # Compare every byte, including static scales and NaN/Inf in the live block.
+    backing[:pages, :2].fill_(float("nan"))
+    key[2 * pages].fill_(float("nan"))
+    value[2 * pages].fill_(float("inf"))
+    expected = backing.clone()
+    expected[:pages, :3].zero_()
+    if not shared:
+        expected[:pages, 4:].zero_()
+    runner._zero_null_block()
+    assert runner.kv_block_zeroer is zeroer
+    assert torch.equal(backing.view(torch.uint8), expected.view(torch.uint8))
+
+    # Recycle block 1 without clearing block 0 again.
+    expected[pages : 2 * pages].copy_(expected[:pages])
+    backing[:pages].fill_(2)
+    expected[:pages].fill_(2)
+    zeroer.zero_block_ids([1])
+    assert torch.equal(backing.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     heads, k_dim, v_dim, block = 2, 64, 64, 512
     num_blocks = 3
     k_bytes = heads * block * k_dim
@@ -945,9 +1013,9 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     raw = torch.full((128 + num_blocks * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
     spec = mxfp_cache_spec(_plain_full_attention_spec())
-    layer = torch.nn.Module()
-    layer.num_kv_heads, layer.head_size_v, layer.kv_cache = heads, v_dim, views
-    AscendC8MXFPKVCacheAttentionMethod({}, "attn").create_weights(layer)
+    layer = make_mxfp_layer(heads, v_dim)
+    layer.v_cache_scale.fill_(37)
+    bind_kv_cache_to_layers({"attn": views}, {"attn": layer})
     zeroer = AscendV2KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=[
@@ -963,32 +1031,11 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
         num_blocks=num_blocks,
     )
 
-    # Only K, V and the dynamic K scale participate in block reuse.
+    # The generic zeroer must neither clear nor refill the static V scales.
     assert len(zeroer._zeroers) == 3
+    views[3][0].fill_(73)
 
-    # CPU runners cannot launch the Triton kernel; replay its segment-table
-    # zeroing in plain torch.
-    class _CpuZeroKernel:
-        def __getitem__(self, grid):
-            def launch(seg_addrs, seg_block_strides, seg_page_sizes, block_ids, BLOCK_SIZE):
-                buf = raw.view(torch.int32)
-                base = raw.data_ptr()
-                for seg in range(seg_addrs.numel()):
-                    start = (int(seg_addrs[seg]) - base) // 4
-                    stride = int(seg_block_strides[seg])
-                    page = int(seg_page_sizes[seg])
-                    for block_id in block_ids.tolist():
-                        buf[start + block_id * stride : start + block_id * stride + page] = 0
-
-            return launch
-
-    monkeypatch.setattr("vllm.v1.worker.utils._zero_kv_blocks_kernel", _CpuZeroKernel())
-    # vLLM #60766 made async_tensor_h2d resolve pin memory lazily through
-    # is_pin_memory_available(). The NPU platform advertises pinned-memory
-    # support, so this CPU runner would allocate a PrivateUse1-pinned tensor
-    # and fail. The release lane captures PIN_MEMORY at import (False here),
-    # so only the main lane needs the resolver disabled.
-    monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
+    _mock_zero_kernel(monkeypatch, raw)
     zeroer.zero_block_ids([0])
 
     # Block 0 payload: k, k_scale and v are cleared, v_scale is preserved.
@@ -996,7 +1043,7 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     assert torch.all(raw[128 + k_bytes : 128 + k_bytes + ks_bytes] == 0)
     assert torch.all(raw[128 + k_bytes + ks_bytes : 128 + k_bytes + ks_bytes + v_bytes] == 0)
     vs_start = k_bytes + ks_bytes + v_bytes
-    assert torch.all(raw[128 + vs_start : 128 + vs_start + vs_bytes] == 37)
+    assert torch.all(raw[128 + vs_start : 128 + vs_start + vs_bytes] == 73)
     # Page padding, later blocks and guard regions are untouched.
     assert torch.all(raw[128 + vs_start + vs_bytes : 128 + pitch] == 37)
     assert torch.all(raw[128 + pitch :] == 37)
@@ -3058,7 +3105,6 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
 
 def test_mrv2_binds_v41_cache_views_directly():
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
