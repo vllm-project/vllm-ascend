@@ -39,7 +39,7 @@ class AscendInkling2Attention(nn.Module):
         self.num_kv_heads = divide(cfg[prefix + "num_key_value_heads"], tp_size)
         self.cache_layers = nn.ModuleList()
 
-    def forward(self, inputs, w, cache, offset):
+    def forward(self, inputs, w, cache, offset, tau):
         cfg, local = self.cfg, self.is_local
         xq, xk, xv = inputs
         prefix = "swa_" if local else ""
@@ -65,10 +65,7 @@ class AscendInkling2Attention(nn.Module):
         if "key" in cache:
             k = torch.cat((cache["key"], k))
             v = torch.cat((cache["value"], v))
-        end = offset + len(xq)
-        pos = torch.arange(offset, end, device=xq.device)
         if not local:
-            tau = 1 + cfg["log_scaling_alpha"] * ((pos.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
             q = (q.float() * tau[:, None, None]).bfloat16()
             r = (r.float() * tau[:, None, None]).bfloat16()
         attended = self._attend(q, k, v, r, w["attn.rel_logits_proj.proj"], project(xq, "attn_sink_proj"), offset)
