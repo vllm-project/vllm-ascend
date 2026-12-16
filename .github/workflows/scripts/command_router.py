@@ -298,10 +298,13 @@ def add_reaction(repo: str, comment_id: int, reaction: str, token: str) -> None:
         print(f"::warning::Failed to add reaction '{reaction}': {exc}", file=sys.stderr)
 
 
-def post_comment(repo: str, issue_number: int, body: str, token: str) -> None:
-    """Post a reply comment on the issue/PR."""
-    url = f"https://api.github.com/repos/{repo}/issues/{issue_number}/comments"
-    github_request("POST", url, token, {"body": body})
+def append_comment(repo: str, comment_id: int, body: str, token: str) -> None:
+    """Append a bot reply onto the triggering comment, matching create-or-update-comment."""
+    url = f"https://api.github.com/repos/{repo}/issues/comments/{comment_id}"
+    existing = github_request("GET", url, token) or {}
+    current_body = (existing.get("body") or "").rstrip()
+    updated_body = f"{current_body}\n\n{body}" if current_body else body
+    github_request("PATCH", url, token, {"body": updated_body})
 
 
 def handle_event(
@@ -327,24 +330,24 @@ def handle_event(
 
     if isinstance(parsed, RouteError):
         add_reaction(repo, comment_id, "confused", reaction_token)
-        post_comment(repo, issue_number, f"[Bot]: {parsed.message}", token)
+        append_comment(repo, comment_id, f"[Bot]: {parsed.message}", token)
         return 0
 
     is_pr = issue.get("pull_request") is not None
     if parsed.spec.issue_type == "pull-request" and not is_pr:
         add_reaction(repo, comment_id, "confused", reaction_token)
-        post_comment(
+        append_comment(
             repo,
-            issue_number,
+            comment_id,
             f"[Bot]: `{parsed.spec.canonical}` can only be used on pull requests.",
             token,
         )
         return 0
     if parsed.spec.issue_type == "issue" and is_pr:
         add_reaction(repo, comment_id, "confused", reaction_token)
-        post_comment(
+        append_comment(
             repo,
-            issue_number,
+            comment_id,
             f"[Bot]: `{parsed.spec.canonical}` can only be used on issues.",
             token,
         )
@@ -359,13 +362,13 @@ def handle_event(
         label_err = check_required_labels(parsed.spec, pr_labels)
         if label_err:
             add_reaction(repo, comment_id, "confused", reaction_token)
-            post_comment(repo, issue_number, f"[Bot]: {label_err}", token)
+            append_comment(repo, comment_id, f"[Bot]: {label_err}", token)
             return 0
 
     if parsed.legacy_alias:
-        post_comment(
+        append_comment(
             repo,
-            issue_number,
+            comment_id,
             (
                 f"[Bot]: `{parsed.raw_command}` is deprecated and replaced by "
                 f"`{parsed.spec.canonical}`. Forwarding your request for now — "

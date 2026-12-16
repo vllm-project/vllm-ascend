@@ -172,6 +172,8 @@ def test_handle_event_enforces_label_prerequisites(
         calls.append((method, url, payload))
         if method == "GET" and "/pulls/42" in url:
             return _make_pr(labels)
+        if method == "GET" and "/issues/comments/1001" in url:
+            return {"body": body}
         return None
 
     with mock.patch.object(cr, "github_request", side_effect=fake_request):
@@ -186,9 +188,11 @@ def test_handle_event_enforces_label_prerequisites(
         assert client_payload["github"]["payload"]["comment"]["id"] == 1001
     else:
         assert len(dispatches) == 0
-        comments = [c for c in calls if c[1].endswith("/issues/42/comments")]
-        assert len(comments) == 1
-        assert "requires" in comments[0][2]["body"]
+        patches = [c for c in calls if c[0] == "PATCH" and c[1].endswith("/issues/comments/1001")]
+        assert len(patches) == 1
+        updated = patches[0][2]["body"]
+        assert updated.startswith(body)
+        assert "requires" in updated
 
 
 def test_handle_event_rejects_wrong_issue_type() -> None:
@@ -201,6 +205,8 @@ def test_handle_event_rejects_wrong_issue_type() -> None:
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         calls.append((method, url, payload))
+        if method == "GET" and "/issues/comments/" in url:
+            return {"body": "/cmd"}
         return None
 
     with mock.patch.object(cr, "github_request", side_effect=fake_request):
@@ -208,7 +214,7 @@ def test_handle_event_rejects_wrong_issue_type() -> None:
         cr.handle_event(_make_event("/issue wait-feedback", is_pr=True), "o/r", "t", "rt")
 
     assert not any(c[1].endswith("/dispatches") for c in calls)
-    comments = [c[2]["body"] for c in calls if c[1].endswith("/comments")]
+    comments = [c[2]["body"] for c in calls if c[0] == "PATCH" and "/issues/comments/" in c[1]]
     assert len(comments) == 2
     assert "only be used on pull requests" in comments[0]
     assert "only be used on issues" in comments[1]
@@ -231,8 +237,10 @@ def test_handle_event_posts_deprecation_notice_for_legacy_alias() -> None:
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         calls.append((method, url, payload))
-        if method == "GET":
+        if method == "GET" and "/pulls/42" in url:
             return _make_pr(["ready-precise"])
+        if method == "GET" and "/issues/comments/1001" in url:
+            return {"body": "/rerun"}
         return None
 
     with mock.patch.object(cr, "github_request", side_effect=fake_request):
@@ -241,5 +249,5 @@ def test_handle_event_posts_deprecation_notice_for_legacy_alias() -> None:
     dispatches = [c for c in calls if c[1].endswith("/dispatches")]
     assert len(dispatches) == 1
     assert dispatches[0][2]["event_type"] == "rerun-command"
-    comments = [c[2]["body"] for c in calls if c[1].endswith("/comments")]
-    assert any("deprecated" in body and "/ci rerun" in body for body in comments)
+    patches = [c[2]["body"] for c in calls if c[0] == "PATCH" and c[1].endswith("/issues/comments/1001")]
+    assert any(body.startswith("/rerun") and "deprecated" in body and "/ci rerun" in body for body in patches)
