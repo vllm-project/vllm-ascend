@@ -1684,8 +1684,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     chunked prefill enabled (the model default). GLM-5.3-Flash has
     linear-attention state, and `AscendStoreConnector`
     requires `mamba_cache_mode=align`; the model configuration selects this mode
-    when prefix caching is enabled. Keep the hybrid KV cache manager enabled
-    and `use_layerwise` disabled for this configuration.
+    when prefix caching is enabled. Keep the hybrid KV cache manager enabled.
+    For `AscendStoreConnector`, set `use_layerwise=true` on Prefill and
+    `use_layerwise=false` on Decode.
 
     Replace the final `--kv-transfer-config` argument in `run_p.sh` with the
     following fragment. Keep the pool-specific overrides above and
@@ -1710,7 +1711,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
               "kv_role": "kv_producer",
               "kv_connector_extra_config": {
                 "backend": "memcache",
-                "use_layerwise": false,
+                "use_layerwise": true,
                 "lookup_rpc_port": '"$((37000 + $4))"'
               }
             }
@@ -1806,7 +1807,11 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     successful pool saves, lookups, loads, and cache hits, and check Decode
     output for successful P→D transfers.
 
-    Capture the Prefill launcher's standard output and standard error when starting the service. Compare `vllm:ascend_store_load_get_keys_total` at the Prefill API's `/metrics` endpoint before and after repeating the prefix: an increase records pool GET keys, unlike a local prefix-cache hit alone. Also verify that requests complete successfully; a GET counter alone does not prove a successful transfer or an accuracy result.
+    Compare `vllm:external_prefix_cache_hits_total` at the Prefill API's
+    `/metrics` endpoint before and after repeating the prefix. An increase
+    indicates an external cache hit. Check the Prefill log for positive
+    `kvpool hit tokens` and `need to load` values for the repeated request.
+    Confirm that the request completes successfully.
 
     With one Prefill engine, a repeated request can hit its local prefix cache.
     In an isolated validation deployment, start Prefill with
