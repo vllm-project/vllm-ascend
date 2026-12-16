@@ -1,9 +1,10 @@
 from dataclasses import replace
+from typing import Any
 
 import torch
 from torch import nn
 from vllm.compilation.backends import set_model_tag
-from vllm.config import CacheConfig, SpeculativeConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -20,6 +21,7 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights
@@ -42,21 +44,36 @@ class DFlashGroupedConv(upstream_dflash2.DFlashGroupedConv):
         )
 
 
-def _resolve_dflash_query_width(speculative_config: SpeculativeConfig) -> int:
+def _resolve_dflash_query_width(speculative_config: Any) -> int:
     """Resolve per-request query width to match the active speculator layout."""
     speculator_config = speculative_config.speculator_config
     if not isinstance(speculator_config, DFlashSpeculatorConfig):
         raise TypeError(
-            f"DFlash2Qwen3DecoderLayer requires DFlashSpeculatorConfig, got {type(speculator_config).__name__}."
+            "DFlash2Qwen3DecoderLayer requires a DFlashSpeculatorConfig (or subclass such as "
+            f"DFlash2SpeculatorConfig / DSparkSpeculatorConfig), got {type(speculator_config).__name__}."
         )
     num_spec = speculative_config.num_speculative_tokens
     if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
         raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
 
-    num_query_tokens = speculator_config.num_query_tokens
-    if isinstance(num_query_tokens, bool) or not isinstance(num_query_tokens, int) or num_query_tokens <= 0:
-        raise ValueError(f"num_query_tokens must be a positive integer, got {num_query_tokens!r}.")
-    return num_query_tokens
+    num_query_tokens = getattr(speculator_config, "num_query_tokens", None)
+    if num_query_tokens is not None:
+        if isinstance(num_query_tokens, bool) or not isinstance(num_query_tokens, int) or num_query_tokens <= 0:
+            raise ValueError(f"num_query_tokens must be a positive integer, got {num_query_tokens!r}.")
+        return num_query_tokens
+
+    # Older vLLM baselines do not expose DFlashSpeculatorConfig.num_query_tokens.
+    # Preserve the actual producer width: only DSpark packs K rows when
+    # sample_from_anchor is enabled, whereas DFlash/DFlash2 pack 1 + K rows per
+    # request (and ignore a top-level sample_from_anchor flag).
+    draft_model_config = speculative_config.draft_model_config
+    if (
+        isinstance(speculator_config, DSparkSpeculatorConfig)
+        and draft_model_config is not None
+        and getattr(draft_model_config.hf_config, "sample_from_anchor", True)
+    ):
+        return num_spec
+    return num_spec + 1
 
 
 class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
