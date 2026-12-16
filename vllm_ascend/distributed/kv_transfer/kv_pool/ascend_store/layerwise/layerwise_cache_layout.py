@@ -263,10 +263,11 @@ def parse_layerwise_prefetch_layers(value: Any, *, default: int) -> int:
     Accepts a positive ``int`` or, for legacy string configs, a decimal
     string that parses losslessly to a positive integer. Bool, float, empty
     or non-decimal strings, zero and negatives are rejected here so that an
-    invalid value never reaches a backend client or a transfer thread.
+    invalid value never reaches a transfer thread; the resolved default is
+    validated the same way.
     """
     if value is None:
-        return default
+        value = default
     if isinstance(value, bool):
         raise TypeError(f"{_PREFETCH_LAYERS} must be a positive integer, got bool")
     if isinstance(value, str):
@@ -274,7 +275,7 @@ def parse_layerwise_prefetch_layers(value: Any, *, default: int) -> int:
             raise ValueError(f"{_PREFETCH_LAYERS} must be a positive integer, got {value!r}")
         value = int(value)
     elif not isinstance(value, int):
-        raise TypeError(f"{_PREFETCH_LAYERS} must be a positive integer, got {type(value).__name__}")
+        raise TypeError(f"{_PREFETCH_LAYERS} must be a positive integer, got {value!r}")
     if value < 1:
         raise ValueError(f"{_PREFETCH_LAYERS} must be at least 1")
     return value

@@ -27,7 +27,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     reset_attention_load_gate,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
-    get_backend_class,
+    resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     require_aligned_batch_results,
@@ -113,16 +113,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._init_layerwise_config()
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
-        backend_name = extra_config.get("backend", "mooncake").lower()
-        self.layerwise_backend = get_backend_class(backend_name)
+        backend_name, self.layerwise_backend = resolve_backend(extra_config)
         self.layerwise_data_plane = (
             self.layerwise_backend.layerwise_data_plane if self.layerwise_backend is not None else None
         )
-        if use_layerwise and self.layerwise_data_plane not in ("block_key", "gva"):
-            raise ValueError(
-                f"Backend {backend_name!r} does not support layerwise KV pooling: "
-                f"unsupported layerwise_data_plane={self.layerwise_data_plane!r}"
-            )
+        if use_layerwise:
+            if self.layerwise_data_plane not in ("block_key", "gva"):
+                raise ValueError(
+                    f"Backend {backend_name!r} does not support layerwise KV pooling: "
+                    f"unsupported layerwise_data_plane={self.layerwise_data_plane!r}"
+                )
+            # Validate the user value before the base init reaches the
+            # backend; each branch of _init_layerwise_config resolves its
+            # own default later.
+            parse_layerwise_prefetch_layers(extra_config.get("layerwise_prefetch_layers"), default=1)
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
@@ -368,9 +372,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             self.num_prefetch_layers = layerwise_settings.num_prefetch_layers
         else:
-            # Supported non-GVA key-based layerwise submits one layer ahead by
-            # default; the GVA branch above derives its default from the
-            # shared-buffer budget instead.
+            # Supported non-GVA key-based layerwise without buffer reuse
+            # submits one layer ahead by default. With a reuse layout the
+            # first branch applies min(layerwise_num_shared_buffers, 8) on
+            # either data plane, and the GVA branch derives its default from
+            # the stage layer count.
             self.num_prefetch_layers = 1
             if self.use_layerwise:
                 self.num_prefetch_layers = parse_layerwise_prefetch_layers(

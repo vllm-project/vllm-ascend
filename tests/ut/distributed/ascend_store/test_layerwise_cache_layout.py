@@ -140,22 +140,46 @@ def test_prefetch_count_can_be_overridden(extra_config, expected):
     assert layout.num_prefetch_layers == expected
 
 
-def test_prefetch_count_defaults_follow_shared_buffer_budget():
-    # Default is min(layerwise_num_shared_buffers, 8); without buffer reuse
-    # the stage layer count takes the buffer count's place.
-    assert LayerwiseCacheConfig.parse(27, {"layerwise_num_shared_buffers": 5}).num_prefetch_layers == 5
-    assert LayerwiseCacheConfig.parse(27, {"layerwise_num_shared_buffers": 12}).num_prefetch_layers == 8
-    assert LayerwiseCacheConfig.parse(27, stage_layers=range(3)).num_prefetch_layers == 3
+@pytest.mark.parametrize(
+    ("extra_config", "stage_layers", "expected"),
+    [
+        # min(layerwise_num_shared_buffers, 8); without buffer reuse the
+        # stage layer count takes the buffer count's place.
+        ({"layerwise_num_shared_buffers": 5}, None, 5),
+        ({"layerwise_num_shared_buffers": 12}, None, 8),
+        (None, range(3), 3),
+    ],
+)
+def test_prefetch_count_defaults_follow_shared_buffer_budget(extra_config, stage_layers, expected):
+    layout = LayerwiseCacheConfig.parse(27, extra_config, stage_layers=stage_layers)
+
+    assert layout.num_prefetch_layers == expected
 
 
 @pytest.mark.parametrize(
-    "invalid_value",
-    [True, False, 0, -1, 1.5, 2.0, float("inf"), float("nan"), "", " ", "abc", "1.5", "-1", "+3", [2]],
+    ("invalid_value", "expected_error"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        (1.5, TypeError),
+        (2.0, TypeError),
+        (float("inf"), TypeError),
+        (float("nan"), TypeError),
+        ([2], TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+        ("", ValueError),
+        (" ", ValueError),
+        ("abc", ValueError),
+        ("1.5", ValueError),
+        ("-1", ValueError),
+        ("+3", ValueError),
+    ],
 )
-def test_prefetch_count_rejects_non_positive_integers(invalid_value):
-    with pytest.raises((TypeError, ValueError)):
+def test_prefetch_count_rejects_non_positive_integers(invalid_value, expected_error):
+    with pytest.raises(expected_error, match="layerwise_prefetch_layers must be"):
         LayerwiseCacheConfig.parse(27, {"layerwise_prefetch_layers": invalid_value})
-    with pytest.raises((TypeError, ValueError)):
+    with pytest.raises(expected_error, match="layerwise_prefetch_layers must be"):
         parse_layerwise_prefetch_layers(invalid_value, default=1)
 
 

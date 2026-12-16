@@ -124,8 +124,7 @@ for node startup, P/D transfer, and proxy configuration. Configure the
     "kv_connector_extra_config": {
         "lookup_rpc_port": "0",
         "backend": "mooncake",
-        "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "use_layerwise": true
     }
 }
 ```
@@ -140,8 +139,7 @@ for node startup, P/D transfer, and proxy configuration. Configure the
     "kv_connector_extra_config": {
         "lookup_rpc_port": "0",
         "backend": "mooncake",
-        "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "use_layerwise": true
     }
 }
 ```
@@ -222,7 +220,7 @@ When using `MultiConnector`, place them under the Store connector entry.
 | `backend` | string | `"mooncake"` | Selects the Mooncake Store backend. |
 | `use_layerwise` | bool | `false` | Set to `true` to enable layerwise save and load. |
 | `load_async` | bool | `false` | Keep `false` for layerwise loading. Future-layer prefetch is managed by the layerwise transfer pipeline. |
-| `layerwise_prefetch_layers` | int | `1` | Prefetch distance in layers; larger values submit loads earlier. Accepts a positive integer (or a decimal string that parses losslessly to one); other values are rejected during initialization. See the [layerwise support matrix](kv_cache_pool_ascend_store.md#layerwise-support-matrix). |
+| `layerwise_prefetch_layers` | int | `1` (`min(layerwise_num_shared_buffers, 8)` when buffer reuse is enabled) | Prefetch distance in layers; larger values submit loads earlier. Accepts a positive integer (or a decimal string that parses losslessly to one); other values are rejected during initialization. See the [layerwise support matrix](kv_cache_pool_ascend_store.md#layerwise-support-matrix). |
 
 Mooncake layerwise range transfers submit all active keys and their complete
 segments in one call per cache group. Remove `layerwise_max_transfer_blocks`

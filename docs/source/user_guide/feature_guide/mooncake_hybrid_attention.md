@@ -120,8 +120,7 @@ Use these Store connector configurations for hybrid models.
     "kv_connector_extra_config": {
         "lookup_rpc_port": "0",
         "backend": "mooncake",
-        "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "use_layerwise": true
     }
 }
 ```
@@ -136,8 +135,7 @@ Use these Store connector configurations for hybrid models.
     "kv_connector_extra_config": {
         "lookup_rpc_port": "0",
         "backend": "mooncake",
-        "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "use_layerwise": true
     }
 }
 ```
@@ -206,7 +204,7 @@ model's cache configuration.
 | --- | --- |
 | `kv_connector_extra_config.backend` | Set to `"mooncake"`. |
 | `kv_connector_extra_config.use_layerwise` | Set to `true`. |
-| `kv_connector_extra_config.layerwise_prefetch_layers` | Positive integer (or a lossless decimal string), default `1`; controls future-layer load distance. Invalid values are rejected during initialization. |
+| `kv_connector_extra_config.layerwise_prefetch_layers` | Positive integer (or a lossless decimal string), default `1` (`min(layerwise_num_shared_buffers, 8)` with buffer reuse); controls future-layer load distance. Invalid values are rejected during initialization. |
 | `mamba_cache_mode` | Use `"align"` for models with recurrent-state groups. |
 | `decode_context_parallel_size` | Default `1`. Sharing instances must use the same value. See the [supported DCP layouts](#decode-context-parallelism-dcp). |
 | `prefill_context_parallel_size` | Default `1`; sharing instances must use the same value. |
