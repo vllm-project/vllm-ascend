@@ -908,7 +908,6 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
   --dtype bfloat16 \
   --max-model-len 4096 \
   --no-enable-prefix-caching \
-  --mamba-cache-mode none \
   --mamba-ssm-cache-dtype float32 \
   --use-replayssm \
   --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
