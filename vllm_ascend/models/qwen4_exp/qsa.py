@@ -1608,7 +1608,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
         candidate_slots = _compact_qsa_width(layer) - 3
         geometry = None
-        if request_plan.union_batches and not self.uses_c8_cache():
+        if request_plan.union_batches and not self.uses_quantized_cache():
             # Share a schedule only across layers using the same local heads and paged KV layout.
             context = self.vllm_config.compilation_config.static_forward_context
             for name in layer_names:
