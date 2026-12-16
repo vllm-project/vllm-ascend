@@ -15,8 +15,9 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_cacheable_group_ids
 
 
 def make_block_key(
@@ -132,18 +133,31 @@ def validate_pp_groups(
         )
 
 
-def validate_dcp_groups(kv_cache_config: Any) -> None:
-    """Reject cache groups that cannot be sharded across DCP ranks."""
+def validate_dcp_groups(kv_cache_config: Any, *, stacked_cp: bool = False) -> None:
+    """Check the groups transferred by the layerwise block-key data plane."""
     if kv_cache_config is None:
         return None
     groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
     if not groups:
         return None
     group_block_sizes: list[int] = []
-    for group in groups:
+    # Use the scheduler's pool projection. Compressor rings and replay-only
+    # windows have no pool keys. Keep the original checks for standalone DCP.
+    group_ids = infer_cacheable_group_ids(groups) if stacked_cp else range(len(groups))
+    for group_id in group_ids:
+        group = groups[group_id]
         spec = get_group_layout(group)
         specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
         for sub_spec in specs:
+            # V4.1 keeps a full SWA page on each PCP owner. Preserve the rank in
+            # the object key, but infer_group_block_sizes keeps the local token span.
+            if (
+                stacked_cp
+                and isinstance(sub_spec, AscendSlidingWindowMLASpec)
+                and sub_spec.model_version == "deepseek_v41"
+                and not sub_spec.dcp_sharded
+            ):
+                continue
             if isinstance(sub_spec, SlidingWindowSpec):
                 raise ValueError("Mooncake layerwise DCP does not support sliding-window cache groups.")
             if isinstance(sub_spec, MambaSpec) and getattr(sub_spec, "mamba_cache_mode", None) == "align":
@@ -153,7 +167,7 @@ def validate_dcp_groups(kv_cache_config: Any) -> None:
                     "Mooncake layerwise DCP requires every cache group to be DCP-sharded; "
                     f"found {type(sub_spec).__name__}."
                 )
-        if not is_prefix_cacheable(spec):
+        if not stacked_cp and not is_prefix_cacheable(spec):
             continue
         block_size_signature = group_block_size_signature(group)
         if len(block_size_signature) != 1:

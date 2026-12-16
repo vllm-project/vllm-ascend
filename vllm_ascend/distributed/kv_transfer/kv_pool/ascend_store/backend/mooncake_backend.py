@@ -344,7 +344,7 @@ class MooncakeBackend(Backend):
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
-            mooncake_layerwise.validate_dcp_groups(kv_cache_config)
+            mooncake_layerwise.validate_dcp_groups(kv_cache_config, stacked_cp=stacked_cp)
             model_config = getattr(vllm_config, "model_config", None)
             tp_size = parallel.tensor_parallel_size
             if stacked_cp:
