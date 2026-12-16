@@ -240,11 +240,9 @@ def test_single_module_mtp_consumer_prefill_keeps_checkpoints_and_progress(
     assert all(49 - end >= 1 for _, end in intervals[:-1])
 
 
-@pytest.mark.parametrize(
-    "threshold, use_pull, expected",
-    [(0, True, 4), (1, True, 1), (2, True, 1), (3, True, 1), (4, True, 4), (0, False, 1)],
-)
-def test_mtp3_cached_final_token(monkeypatch, tmp_path, threshold, use_pull, expected):
+@pytest.mark.parametrize("drafts", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("limit", ["none", "short", "exact"])
+def test_cached_final_token_preserves_full_draft_width(monkeypatch, tmp_path, drafts, limit):
     from vllm_ascend.core.recompute_scheduler import RecomputeScheduler
 
     scheduler = _make_scheduler(
@@ -256,22 +254,15 @@ def test_mtp3_cached_final_token(monkeypatch, tmp_path, threshold, use_pull, exp
         budget=32,
         role="kv_consumer",
         speculative_method="mtp",
-        num_speculative_tokens=3,
+        num_speculative_tokens=drafts,
     )
-    scheduler.scheduler_config.long_prefill_token_threshold = threshold
-
-    class MooncakePullConnector(MagicMock):
-        pass
-
-    if use_pull:
-        scheduler.connector = MooncakePullConnector(spec=KVConnectorBase_V1)
-    scheduler.connector.requires_kv_delivery = False
-    scheduler.connector.supports_divergent_local_hybrid_hits = False
-    scheduler.connector.build_connector_meta.return_value = None
-    scheduler.connector.take_events.return_value = ()
+    width = 1 + drafts
+    scheduler.scheduler_config.long_prefill_token_threshold = {"none": 0, "short": drafts, "exact": width}[limit]
+    # Use the generic fixture connector, without a Mooncake-specific type.
     scheduler.connector.get_num_new_matched_tokens.return_value = (31, False)
     request = create_request(5, num_tokens=32, block_size=16)
     scheduler.add_request(request)
     output = scheduler.schedule()
+    expected = 1 if limit == "short" else width
     assert output.num_scheduled_tokens[request.request_id] == expected
     assert output.scheduled_spec_decode_tokens.get(request.request_id, []) == [-1] * (expected - 1)

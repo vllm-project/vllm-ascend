@@ -793,6 +793,17 @@ class RecomputeScheduler(Scheduler):
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
+                        # Only the final real prompt token needs alignment. The remaining
+                        # rows are invalid draft slots. Keep the full verifier width only
+                        # when no budget or chunk limit has already shortened it.
+                        keep_padded_tail = (
+                            pad_spec_decode
+                            and num_new_tokens == padded_num_tokens
+                            and num_computed_tokens > 0
+                            and num_computed_tokens + 1 == request.num_tokens == request.num_prompt_tokens
+                            and request.num_tokens % self.block_size == 0
+                            and not request.has_encoder_inputs
+                        )
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -802,23 +813,10 @@ class RecomputeScheduler(Scheduler):
                         if num_new_tokens == 0:
                             break
                         if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
-                            # A fully cached prefix may leave exactly one real token at
-                            # the end of the last block. Only the invalid draft slots
-                            # cross this checkpoint. Preserve the uniform MTP batch.
-                            if (
-                                num_new_tokens == 1
-                                and num_computed_tokens > 0
-                                and num_computed_tokens + 1 == request.num_tokens == request.num_prompt_tokens
-                                and request.num_tokens % self.block_size == 0
-                                and not request.has_encoder_inputs
-                                and self.num_spec_tokens == 3
-                                and self.num_sampled_tokens_per_step == 1
-                                and request_token_budget >= 4
-                                and not 0 < threshold < 4
-                                and type(self.connector).__name__ == "MooncakePullConnector"
-                            ):
-                                num_new_tokens = 1 + self.num_spec_tokens
+                            if keep_padded_tail and num_new_tokens == 1:
+                                num_new_tokens = padded_num_tokens
                             else:
+                                # Never advertise a partially padded verifier window.
                                 num_new_tokens = 1
                                 pad_spec_decode = False
 
