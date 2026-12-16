@@ -1971,6 +1971,10 @@ On 950DT products, stop the basic PD deployment before starting this case. Both 
 
 `MultiConnector` combines Mooncake P-to-D transport with MemCache-backed KV caching in HBM, DRAM, and SSD. Each hardware tab contains its complete pooling Prefill and Decode commands. A2 uses the basic PD topology from [Section 5.2](#52-basic-pd-separation-deployment). A3 uses a dedicated Prefill topology for the 128k/1k multi-prefix workload. This section does not cover colocated deployment, the image-and-text 10k case, or the long-context case.
 
+For optional [RecoverSSM pooling](../../user_guide/feature_guide/speculative_decoding.md#recoverssm),
+add `--use-replayssm` to both 950DT commands below. The A2 and A3 examples
+use pipeline parallelism on Prefill and cannot enable this option as written.
+
 **Before starting:**
 
 Prepare the container, SSD mapping, configuration directory, and A2 HDK requirement in [Section 4.3](#43-docker-for-three-tier-pd-pooling). Run the following inside the container. A3 HCCS also requires LingQu Computing Network 1.5 or later; see the [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for runtime dependencies.

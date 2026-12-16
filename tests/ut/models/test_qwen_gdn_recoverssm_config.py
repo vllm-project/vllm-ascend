@@ -154,6 +154,39 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
     )
 
 
+@pytest.mark.parametrize(
+    "role,architecture,model_type",
+    [
+        ("kv_producer", "Qwen4ExpForCausalLM", "qwen4_exp_text"),
+        ("kv_consumer", "Qwen4MoeForConditionalGeneration", "qwen4_moe_text"),
+    ],
+)
+def test_qwen4_memcache_pd_requires_prefill_only_pooling(role, architecture, model_type):
+    from vllm.config import KVTransferConfig
+
+    config = make_config()
+    config.model_config.hf_config = NS(architectures=[architecture])
+    config.model_config.hf_text_config.model_type = model_type
+    children = [
+        {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+        {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": {"backend": "memcache"}},
+    ]
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": children}
+    )
+    config.kv_transfer_config = transfer
+    validate = helpers["validate_qwen_gdn_recoverssm"]
+    validate(config)
+
+    store = transfer.kv_connector_extra_config["connectors"][1]
+    if role == "kv_producer":
+        store["kv_connector_extra_config"]["backend"] = "mooncake"
+    else:
+        store["kv_connector_extra_config"]["save_decode_cache"] = True
+    with pytest.raises(ValueError, match="MemCache"):
+        validate(config)
+
+
 @pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakeLayerwiseConnector", "MultiConnector", None])
 def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(connector):
     config = make_config()

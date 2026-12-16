@@ -961,6 +961,22 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
+**MemCache pooling with Qwen3.8-Flash-Next and Qwen4-35B-A3B**
+
+Enable `--use-replayssm` on both Prefill and Decode with speculative decoding.
+Use PP, PCP and DCP of 1 on each side. Configure the built-in `MultiConnector`
+with exactly two children, `MooncakeConnectorV2` for P/D transfer and
+`AscendStoreConnector` with `backend="memcache"` for pooling. Give both children
+the same role as their parent (`kv_producer` on Prefill, `kv_consumer` on Decode).
+
+Keep the default synchronous, whole-block transfers. Leave `store_tp_size` unset
+and keep `use_layerwise`, `load_async` and `save_decode_cache` disabled.
+Only Prefill looks up and saves prefixes. Leave `enable_lookup` at its role default.
+For GDN layers, the pool stores the convolution state and checkpoint.
+Replay records stay local. To verify an external hit, repeat a prefix after
+evicting it locally and check the [MemCache backend](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
+read counters.
+
 #### Dynamic Speculative Decoding
 
 Add `num_speculative_tokens_per_batch_size` to `speculative_config`.

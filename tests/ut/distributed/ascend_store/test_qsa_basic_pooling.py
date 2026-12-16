@@ -241,23 +241,29 @@ def test_mooncake_preserves_partial_get_errors():
     assert backend.get(["ok", "missing"], [[100], [200]], [[514], [514]]) == [0, -800]
 
 
-@pytest.mark.parametrize("backend_name", ["memcache", "mooncake"])
-def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
+@pytest.mark.parametrize("backend_name,recover", [("memcache", False), ("mooncake", False), ("memcache", True)])
+def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, recover, worker_factory):
     """Restore actual shared-page views without touching another live owner."""
-    from types import SimpleNamespace
-
     import torch
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, LegacyMambaSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     main = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
     raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16)
     compressed = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=4, dtype=torch.float16, tokens_per_state=4)
-    gdn = MambaSpec(block_size=128, shapes=((2, 4), (4, 4)), dtypes=(torch.float16, torch.float32))
-    ple = MambaSpec(block_size=128, shapes=((2, 4),), dtypes=(torch.float16,))
+    gdn = LegacyMambaSpec(
+        block_size=128,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        shapes=((2, 4), (4, 4), (4, 9)) if recover else ((2, 4), (4, 4)),
+        dtypes=(torch.bfloat16, torch.bfloat16, torch.float32) if recover else (torch.float16, torch.float32),
+    )
+    ple = LegacyMambaSpec(
+        block_size=128, mamba_type=MambaAttentionBackendEnum.SHORT_CONV, shapes=((2, 4),), dtypes=(torch.float16,)
+    )
     groups = [
         KVCacheGroupSpec(["model.layers.0.self_attn.attn"], main),
         KVCacheGroupSpec(["model.layers.0.self_attn.indexer.raw_key_cache"], raw),
@@ -297,8 +303,8 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
                 *layer_views(comp_desc, ((blocks, 32, 1, 4),), (torch.float16,)),
             ],
             1: layer_views(raw_desc, ((blocks, 8, 1, 4),), (torch.float16,)),
-            2: layer_views(gdn_desc, ((blocks, 2, 4), (blocks, 4, 4)), (torch.float16, torch.float32)),
-            3: layer_views(ple_desc, ((blocks, 2, 4),), (torch.float16,)),
+            2: layer_views(gdn_desc, tuple((blocks, *shape) for shape in gdn.shapes), gdn.dtypes),
+            3: layer_views(ple_desc, tuple((blocks, *shape) for shape in ple.shapes), ple.dtypes),
         }
 
     source_views, target_views = views(source), views(destination)
@@ -309,6 +315,23 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
         for tensor_id, tensor in enumerate(source_views[group_id]):
             for block_id in source_ids:
                 tensor[block_id].fill_(group_id * 11 + tensor_id + block_id + 1)
+
+    if recover:
+        from vllm_ascend.models.qwen4_exp.model import AscendQwen4ExpForCausalLM
+
+        worker = worker_factory(backend_name)
+        worker.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_model_cls",
+            return_value=AscendQwen4ExpForCausalLM,
+        ):
+            for pages in (source_views, target_views):
+                local = {"model.layers.1.linear_attn": pages[2], "model.ple": pages[3]}
+                exported = worker._recoverssm_store_caches(local)
+                pages[2], pages[3] = exported["model.layers.1.linear_attn"], exported["model.ple"]
+                assert len(local["model.layers.1.linear_attn"]) == 3
+                assert pages[2] == tuple(local["model.layers.1.linear_attn"][:2])
+                assert pages[3] == tuple(local["model.ple"])
 
     def database(cache_views):
         result = ChunkedTokenDatabase([KeyMetadata("next", 0, 0, 0)], [128, 8, 128, 128], None)
@@ -328,17 +351,18 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
     source_db, target_db = database(source_views), database(target_views)
     keys, source_rows, target_rows = [], [], []
     expected = destination.copy()
+    expected_views = views(expected)
     for group_id, (source_ids, target_ids) in mappings.items():
         for index, (source_id, target_id) in enumerate(zip(source_ids, target_ids, strict=True)):
             keys.append(f"{group_id}-{index}")
             tokens = 8 if group_id == 1 else 128
-            src = source_db.prepare_value(group_id, tokens, [], block_id=source_id)
-            dst = target_db.prepare_value(group_id, tokens, [], block_id=target_id)
+            src = source_db.prepare_value(0, tokens, [], kv_cache_group_id=group_id, block_id=source_id)
+            dst = target_db.prepare_value(0, tokens, [], kv_cache_group_id=group_id, block_id=target_id)
             source_rows.append(src)
             target_rows.append(dst)
-            for src_addr, dst_addr, length in zip(src[0], dst[0], src[1], strict=True):
-                offset = dst_addr - destination.ctypes.data
-                expected[offset : offset + length] = np.frombuffer(ctypes.string_at(src_addr, length), dtype=np.uint8)
+            # Build the expected bytes from logical pages, independently of the transfer descriptors.
+            for component, tensor in enumerate(source_views[group_id]):
+                expected_views[group_id][component][target_id].copy_(tensor[source_id])
 
     store = BufferStore([source, destination])
     backend = make_backend(backend_name, store)

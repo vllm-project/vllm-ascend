@@ -337,6 +337,11 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     The limit includes the prompt and generated tokens. For example, to generate up to 1,024 tokens, keep the formatted prompt within 998,976 tokens. Check that both roles have enough KV cache for the target length before increasing concurrency.
 
+To add [MemCache pooling with RecoverSSM](../../user_guide/feature_guide/speculative_decoding.md#recoverssm),
+wrap each Mooncake configuration below in a `MultiConnector` alongside
+`AscendStoreConnector`. Keep the P/D topology and ports for this model.
+Use PP, PCP and DCP of 1 on both sides and enable `--use-replayssm` on both.
+
 === "A2 series"
 
     | Parameter | Prefill | Decode |
