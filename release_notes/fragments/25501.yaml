@@ -1,0 +1,16 @@
+pr: 25501
+entries:
+  - category: documentation
+    text: >-
+      Added a MooncakeStore standalone deployment guide for the Mooncake KV
+      pool backend, covering master and client startup for DRAM-only and
+      DRAM+SSD tiering, the zero-memory mooncake.json for vLLM workers,
+      verification steps, and observed behavior when the master or the
+      standalone client fails or restarts.
+  - category: config
+    text: >-
+      When global_segment_size is "0" (standalone storage mode) and
+      local_buffer_size is not set in mooncake.json, local_buffer_size now
+      defaults to "0" instead of 1GB, so zero-memory workers no longer
+      register 1 GiB of pinned host memory each. Set local_buffer_size
+      explicitly to restore the previous behavior.

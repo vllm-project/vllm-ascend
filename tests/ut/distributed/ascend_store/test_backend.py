@@ -240,6 +240,7 @@ class TestMooncakeStoreConfig(unittest.TestCase):
         defaults = _make_mooncake_store_config()
         self.assertEqual(defaults.protocol, "ascend")
         self.assertEqual(defaults.device_name, "")
+        self.assertEqual(defaults.local_buffer_size, 1024**3)
         self.assertFalse(defaults.enable_ssd_offload)
         self.assertEqual(defaults.tenant_id, DEFAULT_TENANT_ID)
 
@@ -247,6 +248,20 @@ class TestMooncakeStoreConfig(unittest.TestCase):
         self.addCleanup(lambda: os.rmdir(ssd_path))
         ssd = _make_mooncake_store_config(enable_ssd_offload=True, ssd_offload_path=ssd_path)
         self.assertEqual(ssd.ssd_offload_path, ssd_path)
+
+    def test_from_file_standalone_defaults_local_buffer_size_to_zero(self):
+        standalone = _make_mooncake_store_config(global_segment_size="0")
+        self.assertEqual(standalone.global_segment_size, 0)
+        self.assertEqual(standalone.local_buffer_size, 0)
+
+        with patch.dict(os.environ, {"MOONCAKE_GLOBAL_SEGMENT_SIZE": "0"}, clear=False):
+            env_standalone = _make_mooncake_store_config(global_segment_size="2GB")
+        self.assertEqual(env_standalone.global_segment_size, 0)
+        self.assertEqual(env_standalone.local_buffer_size, 0)
+
+        explicit_override = _make_mooncake_store_config(global_segment_size="0", local_buffer_size="512MB")
+        self.assertEqual(explicit_override.global_segment_size, 0)
+        self.assertEqual(explicit_override.local_buffer_size, 512 * 1024**2)
 
     def test_from_file_normalizes_tenant_id(self):
         for value, expected in (
