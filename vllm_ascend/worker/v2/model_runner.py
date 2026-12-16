@@ -26,6 +26,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.compilation import breakable_cudagraph
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
@@ -131,7 +132,6 @@ from vllm_ascend.utils import (
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
     requires_lmhead_dp_sync,
-    set_potential_max_tokens,
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
 )
@@ -213,9 +213,6 @@ class NPUModelRunner(GPUModelRunner):
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
-        # FusedMoE can be constructed by the parent initializer and reads this
-        # capacity while setting up MC2 communication.
-        set_potential_max_tokens(vllm_config)
         parallel_config = vllm_config.parallel_config
 
         spec_pp_support = resolve_spec_pp_support(vllm_config)
@@ -365,7 +362,6 @@ class NPUModelRunner(GPUModelRunner):
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
         set_mc2_tokens_capacity(vllm_config, self.max_num_reqs, self.decode_query_len)
         set_mc2_mask(vllm_config, self.device)
-        set_potential_max_tokens(vllm_config)
 
         # msprobe dump (same as v1 NPUModelRunner; not via DFX).
         dump_cfg = self.ascend_config.dump_config_path
@@ -1242,7 +1238,7 @@ class NPUModelRunner(GPUModelRunner):
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
-            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+            cu_num_logits_np: npt.NDArray[np.int32] = np.arange(num_reqs + 1, dtype=np.int32)
             cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
             expanded_idx_mapping = idx_mapping
             expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
@@ -1271,7 +1267,7 @@ class NPUModelRunner(GPUModelRunner):
         # See _pad_query_start_loc_for_fia.
         # Inputs are still global here; eager PCP descriptors carry local counts.
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
-        query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
+        query_start_loc_np: npt.NDArray[np.int32] = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
@@ -1395,7 +1391,7 @@ class NPUModelRunner(GPUModelRunner):
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
-        seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
+        seq_lens_cpu_upper_bound_np: npt.NDArray[np.int32] = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
             num_computed_tokens_np,
             num_scheduled_tokens_upper_bound,
@@ -1982,7 +1978,9 @@ class NPUModelRunner(GPUModelRunner):
                 num_reqs_padded += 1
             return query_start_loc_np, num_reqs_padded
 
-        cumulative_padding = np.arange(1, num_padding_reqs + 1, dtype=np.int32) * num_padding_tokens // num_padding_reqs
+        cumulative_padding: npt.NDArray[np.int32] = (
+            np.arange(1, num_padding_reqs + 1, dtype=np.int32) * num_padding_tokens // num_padding_reqs
+        )
         query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = last_loc + cumulative_padding
         return query_start_loc_np, num_reqs_padded
 

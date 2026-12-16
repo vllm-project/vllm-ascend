@@ -943,6 +943,12 @@ class NPUPlatform(Platform):
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
+        # Resolve any model-owned transfer view before scheduler and worker configs diverge.
+        if vllm_config.kv_transfer_config is not None:
+            from vllm_ascend.models import configure_kv_transfer
+
+            configure_kv_transfer(vllm_config)
+
     @classmethod
     def set_additional_forward_context(
         cls,
@@ -1005,7 +1011,6 @@ class NPUPlatform(Platform):
         is_draft_model = False
         # v2 has 2 graphs in eager, one for prefill, the other for decodes, this flag is aimed to distinguish them.
         is_draft_model_prefill = False
-        sinks = False
         in_profile_run = get_mrv2_in_profile_run()
 
         try:
@@ -1074,7 +1079,6 @@ class NPUPlatform(Platform):
             "is_draft_model_prefill": is_draft_model_prefill,
             "in_profile_run": in_profile_run,
             "padded_num_tokens": padded_num_tokens,
-            "sinks": sinks,
             "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
         }
         if draft_moe_comm_types:
@@ -1140,6 +1144,26 @@ def _normalize_sleep_backend(model_config) -> None:
     elif model_config.sleep_mode_backend != "camem":
         raise ValueError(
             "Only the in-tree camem backend is supported on Ascend; third-party backends are not supported yet."
+        )
+
+
+def _force_fx_aot_cache() -> None:
+    """Keep vLLM on the FX-based AOT cache instead of mega artifacts."""
+    # Mega AOT artifacts require Inductor's serialize()/deserialize() contract.
+    # AscendCompiler returns other callables, which vLLM silently omits when
+    # saving such an artifact; reload then binds the missing subgraphs to None.
+    os.environ["VLLM_USE_MEGA_AOT_ARTIFACT"] = "0"
+    # The cache is normally still off here, since enable_envs_cache() runs later
+    # in the engine core; only a getter that already cached a value needs it.
+    cache_clear = getattr(getattr(envs_vllm, "__getattr__", None), "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+    # Compare against what vLLM reads rather than how the cache is implemented,
+    # so a cached value that outlives the override stays visible.
+    if envs_vllm.VLLM_USE_MEGA_AOT_ARTIFACT:
+        logger.warning_once(
+            "VLLM_USE_MEGA_AOT_ARTIFACT is still enabled after being set to 0, so "
+            "mega artifacts may drop the subgraphs AscendCompiler returns."
         )
 
 
@@ -1370,6 +1394,8 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
                 "parameter=use_inductor_graph_partition, action: resetting to False."
             )
             vllm_config.compilation_config.use_inductor_graph_partition = False
+
+    _force_fx_aot_cache()
 
     # ==================== 11. VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS ====================
     if envs_vllm.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS < 1836:

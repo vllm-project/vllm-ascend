@@ -91,6 +91,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     get_group_layer_layouts,
 )
+from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -122,7 +123,7 @@ from vllm_ascend.distributed.pp_transport import create_pp_transport
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
-from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
@@ -130,6 +131,7 @@ from vllm_ascend.utils import (
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
+    set_potential_max_tokens,
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
@@ -243,6 +245,10 @@ class NPUWorker(GPUWorker):
         **kwargs,
     ):
         """Initialize the worker for Ascend."""
+        # Ray workers keep the environment they were started with, so the
+        # driver-side reset does not reach them.
+        _force_fx_aot_cache()
+
         if not envs_ascend.COMPILE_CUSTOM_KERNELS:
             logger.warning(
                 "COMPILE_CUSTOM_KERNELS is set to False. "
@@ -270,6 +276,11 @@ class NPUWorker(GPUWorker):
 
         configure_ascend_file_logging(ascend_config.ascend_log_path)
         check_ascend_device_type()
+
+        # FusedMoE may read the decode capacity during model runner construction.
+        # XLite can also build sharded token embeddings on encoder-only workers.
+        if not vllm_config.is_mm_encoder_only or ascend_config.xlite_graph_config.enabled:
+            set_potential_max_tokens(vllm_config)
 
         # Keep FT off around super(): GPUWorker builds a GPU sentinel that rejects
         # Ascend.
@@ -935,7 +946,7 @@ class NPUWorker(GPUWorker):
         if not configs:
             return available_memory
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
-        if not kv_cache_groups:
+        if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
