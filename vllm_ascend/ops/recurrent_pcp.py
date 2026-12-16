@@ -10,7 +10,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
+from vllm_ascend.ops.triton.recurrent_pcp import invert_pcp_permutation, pcp_index_mask
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -113,9 +113,12 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         scatter_mask = self._pcp_scatter_mask[:scatter_tokens]
         scatter_idx.zero_()
         scatter_mask.zero_()
-        logical_idx = self._pcp_logical_idx[: restore.numel()]
-        scatter_idx.scatter_(0, restore, logical_idx)
-        scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
+        if cache is not None and restore.device.type == "npu":
+            invert_pcp_permutation(restore, scatter_idx, scatter_mask)
+        else:
+            logical_idx = self._pcp_logical_idx[: restore.numel()]
+            scatter_idx.scatter_(0, restore, logical_idx)
+            scatter_mask.scatter_(0, restore, torch.ones_like(restore, dtype=torch.bool))
         local_idx = self._pcp_local_idx[:local_tokens]
         local_mask = self._pcp_local_mask[:local_tokens]
         local_idx.zero_()

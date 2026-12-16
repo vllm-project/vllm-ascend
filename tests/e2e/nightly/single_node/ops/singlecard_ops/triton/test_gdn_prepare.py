@@ -15,6 +15,7 @@ from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_
 from vllm_ascend.attention import gdn_attn_builder as builder_module
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.gdn_prepare import _prepare_gdn_kernel
+from vllm_ascend.ops.triton.recurrent_pcp import invert_pcp_permutation
 
 
 def _assert_metadata_equal(actual, expected):
@@ -225,3 +226,23 @@ def test_fused_metadata_reuses_kernel_across_batch_counts(mode, graph_mode):
     assert len(compiled_kernels) == len(counts)
     assert compiled_kernels[0] is not None
     assert all(kernel is compiled_kernels[0] for kernel in compiled_kernels)
+
+
+@pytest.mark.parametrize("n", [0, 1, 511, 512, 513, 8191, 16384])
+@pytest.mark.parametrize("strided", [False, True])
+def test_invert_pcp_permutation_with_padding(n, strided):
+    torch.npu.set_device(0)
+    capacity = n + 7
+    restore = torch.randperm(capacity, generator=torch.Generator().manual_seed(42))[:n]
+    expected = torch.zeros(capacity, dtype=torch.int64)
+    expected[restore] = torch.arange(n)
+    mask = torch.zeros(capacity, dtype=torch.bool)
+    mask[restore] = True
+    scatter = torch.zeros_like(expected, device="npu")
+    valid = torch.zeros_like(mask, device="npu")
+    source = restore.npu()
+    if strided:
+        source = torch.stack([source, source], dim=1)[:, 0]
+    invert_pcp_permutation(source, scatter, valid)
+    assert torch.equal(scatter.cpu(), expected)
+    assert torch.equal(valid.cpu(), mask)
