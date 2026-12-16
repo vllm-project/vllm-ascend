@@ -35,6 +35,7 @@ jobs:
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
 
+            ---
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/issue wait-feedback` permission denied
             > Only authorized users can trigger `/issue wait-feedback`.
