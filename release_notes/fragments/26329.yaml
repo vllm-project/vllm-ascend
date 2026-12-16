@@ -1,0 +1,8 @@
+pr: 26329
+entries:
+  - category: config
+    text: >-
+      MemCache layerwise GVA prefix lookup now supports `memcache_lookup_concurrency`
+      in `kv_connector_extra_config` for both DRAM and SSD pools. Leave it at
+      the default of 1 for synchronous lookup or set a larger integer to run
+      up to that many lookups concurrently per scheduler. Values above 32 are capped at 32.

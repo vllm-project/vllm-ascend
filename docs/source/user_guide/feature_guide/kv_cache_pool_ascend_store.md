@@ -888,6 +888,14 @@ Expected output: MetaService starts successfully with no errors.
 
 Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
 
+To overlap prefix lookups with scheduling, add `"memcache_lookup_concurrency": 18`
+to `kv_connector_extra_config`. This can help when SSD reads delay lookups.
+Each scheduler keeps one dedicated MemCache client. With asynchronous lookup enabled,
+up to 32 additional clients are created at startup, one per lookup thread.
+For example, concurrency 18 uses 19 clients in total.
+Omit the key or set it to `1` to run synchronously without a thread pool.
+This setting does not enable SSD storage or change `load_async`.
+
 When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before running the vLLM launcher.
 
 === "PD Disaggregation Scenario"
@@ -1693,6 +1701,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
+| `memcache_lookup_concurrency` | int | 1 | No | Positive integer | MemCache layerwise GVA prefix lookup only. Values above 32 are capped at 32 with a warning. Set to 1 for synchronous lookup or a higher value for the maximum concurrent background lookups per scheduler. Applies to both DRAM and SSD pools. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
 | `use_scheduler_lookup`{: #use-scheduler-lookup } | bool | false | No | true / false | Scheduler-side KV lookup reduces worker preparation before the forward pass. Requires `backend=memcache`, `use_layerwise=true`, the `mp` executor, and synchronized clocks across hosts. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
