@@ -66,16 +66,28 @@ def _patch_pd_token_cut_rounds():
     if getattr(current_step, _PATCH_MARKER, False):
         return
 
+    check_interval = max(1, int(os.environ.get("PD_TOKEN_CUT_CHECK_INTERVAL", "8")))
+
     @wraps(current_schedule)
     def schedule(self, throttle_prefills=False):
         if getattr(self, "_moe_token_cut_pd_restore_round", False):
             return _schedule_pd_restore_round(self, current_schedule, throttle_prefills)
         output = current_schedule(self, throttle_prefills)
-        if _is_pd_token_cut(self.vllm_config) and not output.scheduled_new_reqs and output.num_scheduled_tokens:
-            # Benchmarks mark measured requests through SamplingParams.extra_args.
-            # During warmup and the health check no request is marked.
-            if not all(_request_allows_pd_cut(self.requests[rid]) for rid in output.num_scheduled_tokens):
+        if output.num_scheduled_tokens and _is_pd_token_cut(self.vllm_config):
+            if not getattr(self, "_moe_token_cut_step_allows_cut", True):
                 output.moe_token_cut_allow_cut = False
+                return output
+            check_opt_in = not output.scheduled_new_reqs
+            once = self.vllm_config.additional_config["moe_token_cut_config"].get("cut_once_per_request", False)
+            if once or check_opt_in:
+                for rid in output.num_scheduled_tokens:
+                    request = self.requests[rid]
+                    if (once and getattr(request, "_moe_token_cut_used", False)) or (
+                        check_opt_in and not _request_allows_pd_cut(request)
+                    ):
+                        # The worker still participates if an EP peer needs communication.
+                        output.moe_token_cut_allow_cut = False
+                        break
         return output
 
     @wraps(current_step)
@@ -88,9 +100,28 @@ def _patch_pd_token_cut_rounds():
             return current_step(self)
 
         scheduler = self.scheduler
-        scheduler._moe_token_cut_pd_restore_round = ParallelConfig.has_unfinished_dp(
-            self.dp_group, bool(getattr(scheduler, "_moe_token_cut_parked_request_ids", ()))
+        step = getattr(self, "_moe_token_cut_engine_step", 0)
+        self._moe_token_cut_engine_step = step + 1
+        restore_active = getattr(self, "_moe_token_cut_restore_active", False)
+        step_allows_cut = (check_interval <= 1) or (step % check_interval == 0)
+        # A cut can only occur on step % check_interval == 0. Therefore parked
+        # rows can only exist right after a cut-eligible step ((step - 1) % check_interval == 0)
+        # or while a multi-step restore cycle is already active. Skip the blocking
+        # CPU Gloo all_reduce on all other steps (7/8 of steps when interval=8).
+        need_gloo = (
+            check_interval <= 1
+            or restore_active
+            or (step > 0 and ((step - 1) % check_interval == 0))
         )
+        if need_gloo:
+            restore_round = ParallelConfig.has_unfinished_dp(
+                self.dp_group, bool(getattr(scheduler, "_moe_token_cut_parked_request_ids", ()))
+            )
+            self._moe_token_cut_restore_active = bool(restore_round)
+            scheduler._moe_token_cut_pd_restore_round = restore_round
+        else:
+            scheduler._moe_token_cut_pd_restore_round = False
+        scheduler._moe_token_cut_step_allows_cut = step_allows_cut
         # Once this rank joined the active wave, it must run a dummy forward
         # even if the final local request was cancelled during the step.
         self.engines_running = True
@@ -98,6 +129,7 @@ def _patch_pd_token_cut_rounds():
             return current_step(self)
         finally:
             scheduler._moe_token_cut_pd_restore_round = False
+            scheduler._moe_token_cut_step_allows_cut = True
 
     @wraps(current_add_request)
     def add_request(self, request, request_wave=0):
@@ -175,6 +207,10 @@ def _patch_scheduler_update_from_output() -> None:
         if pd_token_cut:
             # KV error handling can finish a request during the upstream update.
             deferred = {rid for rid in deferred if rid in self.requests and not self.requests[rid].is_finished()}
+            if deferred and self.vllm_config.additional_config["moe_token_cut_config"].get("cut_once_per_request"):
+                # Charge the committed cut once, even if a restore or preemption follows.
+                for rid in deferred:
+                    self.requests[rid]._moe_token_cut_used = True
         self._moe_token_cut_parked_request_ids = update_parked_request_ids(parked, scheduled, deferred)
         return result
 

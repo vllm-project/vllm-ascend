@@ -231,6 +231,7 @@ private:
     uint32_t blockNum_{0};
     uint32_t batchSize_{0};
     bool enableCut_{false};
+    bool localAllowCut_{false};
     bool enablePad_{true};
     uint32_t step_{0};
     uint32_t topK_{0};
@@ -414,9 +415,15 @@ __aicore__ inline void MoeTokenCut<T>::LoadRuntimeControls()
         noCutRankNumGm_[0]);
     int32_t runtimeStep = localCutCountGm_.GetValue(0);
     int32_t runtimeBs = batchSizeGm_.GetValue(0);
+    // enableCutGm_ mode:
+    //   0: identity / restore-only (no HCCL exchange, no local cut)
+    //   1: communicate counts + allow local cut (subject to batchSize > cutCountThreshold)
+    //   2: communicate counts only (peer_communication, suppress local cut without task_update)
+    int32_t enableMode = enableCutGm_.GetValue(0);
 
     batchSize_ = static_cast<uint32_t>(runtimeBs);
-    enableCut_ = enableCutGm_.GetValue(0) != 0;
+    enableCut_ = enableMode != 0;
+    localAllowCut_ = enableMode == 1;
     enablePad_ = noCutRankNumGm_.GetValue(0) != 0;
     step_ = static_cast<uint32_t>(runtimeStep);
 }
@@ -443,11 +450,13 @@ __aicore__ inline void MoeTokenCut<T>::InitBuffers(TPipe *pipe)
     tempBufferBytes_ =
         tempBufferBytes_ > commLocalBytes ? tempBufferBytes_ : commLocalBytes;
 
+    // Place restoreCtrlBuf_ at UB offset 0 so it never overlaps CopyGmToGm's
+    // hardcoded [76 KB, 190 KB] ping-pong scratch region during RestoreDiscarded.
+    pipe_->InitBuffer(restoreCtrlBuf_,
+        AlignUp(MAX_BATCH_SIZE * sizeof(int32_t), ALIGN_BYTES));
     pipe_->InitBuffer(localCountsBuf_, countsBytesAligned_);
     pipe_->InitBuffer(localTokenIndicesBuf_, localIndicesBytesAligned_);
     pipe_->InitBuffer(tempBuf_, tempBufferBytes_);
-    pipe_->InitBuffer(restoreCtrlBuf_,
-        AlignUp(MAX_BATCH_SIZE * sizeof(int32_t), ALIGN_BYTES));
 }
 
 template <typename T>
@@ -548,12 +557,16 @@ __aicore__ inline void MoeTokenCut<T>::RestoreDiscarded()
     const int32_t group = static_cast<int32_t>(blockNum_ / 4U);
     pipe_barrier(PIPE_ALL);
 
+    // One owner writes the small ID/label span at the same ledger offset.
     LocalTensor<int32_t> ctrlLocal = restoreCtrlBuf_.Get<int32_t>();
-    Duplicate(ctrlLocal, static_cast<int32_t>(1), n);
-    SyncFunc<HardEvent::S_MTE2>();
-    CopyGmToGm(reqIdListGm_[runningLabelBs], discardMoeReqIdGm_,
-        static_cast<int32_t>(n), static_cast<int32_t>(blockNum_), 0);
-    CpUBtoGM(discardLabelGm_[runningLabelBs], ctrlLocal, 1, n * sizeof(int32_t));
+    if (blockIdx_ == 0U) {
+        CopyGmToGm(reqIdListGm_[runningLabelBs], discardMoeReqIdGm_,
+            static_cast<int32_t>(n), 1, 0);
+        Duplicate(ctrlLocal, static_cast<int32_t>(1), n);
+        SyncFunc<HardEvent::V_MTE3>();
+        CpUBtoGM(discardLabelGm_[runningLabelBs], ctrlLocal, 1, n * sizeof(int32_t));
+        SyncFunc<HardEvent::MTE3_S>();
+    }
     CopyGmToGm(hiddenGm_[static_cast<uint32_t>(runningBs) * hiddenDim_],
         discardTokensGm_, static_cast<int32_t>(n * hiddenDim_), group, 0);
     CopyGmToGm(residualsGm_[static_cast<uint32_t>(runningBs) * hiddenDim_],
@@ -565,9 +578,12 @@ __aicore__ inline void MoeTokenCut<T>::RestoreDiscarded()
     CopyGmToGm(topkWeightsGm_[static_cast<uint32_t>(runningBs) * topK_],
         discardTopkWeightGm_, static_cast<int32_t>(n * topK_), group,
         group * 3);
-    
-    SyncFunc<HardEvent::MTE3_S>();
 
+    // No core may advance either cursor while another core can still
+    // read the old batch/history sizes to address its part of the payload.
+    SyncFunc<HardEvent::MTE3_S>();
+    PipeBarrier<PIPE_ALL>();
+    SyncAll<true>();
     if (blockIdx_ == 0U) {
         ctrlLocal.SetValue(0, runningBs + addCnt);
         SyncFunc<HardEvent::S_MTE3>();
@@ -576,13 +592,14 @@ __aicore__ inline void MoeTokenCut<T>::RestoreDiscarded()
         ctrlLocal.SetValue(0, historyBs + addCnt);
         SyncFunc<HardEvent::S_MTE3>();
         CpUBtoGM(historyBsGm_, ctrlLocal, 1, sizeof(int32_t));
-    } else {
+    } else if (blockIdx_ == 2U) {
         ctrlLocal.SetValue(0, 0);
         SyncFunc<HardEvent::S_MTE3>();
         CpUBtoGM(moeCntGm_, ctrlLocal, 1, sizeof(int32_t));
     }
 
-    // combine_and_dispatch_rebatch 在这里结束 kernel；融合后补齐完成边界。
+    // Publish all three counters before LoadRuntimeControls reloads them.
+    PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
 }
 
@@ -651,11 +668,12 @@ __aicore__ inline void MoeTokenCut<T>::SendCounts()
     LocalTensor<int32_t> localCounts = localCountsBuf_.Get<int32_t>();
     LocalTensor<int64_t> flagLocal = tempBuf_.Get<int64_t>();
 
-    // 高 32 位保存作为 magic 的层号，低 32 位保存截断状态。
-
-    const uint32_t magic = layerIdx_ + 1U;
+    // 高 32 位保存作为 magic 的通信代次（layerIdx_ + device step_ + 1），
+    // 低 32 位保存截断状态。静态图复用固定 layerIdx_，通过 device Tensor
+    // local_cut_count(step_) 推进代次，免除每轮 graph_task_update。
+    const uint32_t magic = layerIdx_ + step_ + 1U;
     const uint32_t sendStatus =
-        (!enableCut_ || batchSize_ <= cutCountThreshold_) ? 2U : 1U;
+        (!localAllowCut_ || batchSize_ <= cutCountThreshold_) ? 2U : 1U;
     const uint64_t sendFlag = 
         (static_cast<uint64_t>(magic) << MAGIC_SHIFT) | sendStatus;
     for (uint32_t peer = blockIdx_; peer < rankNum_; peer += sendAivNum_) {
@@ -699,7 +717,7 @@ __aicore__ inline void MoeTokenCut<T>::WaitCounts()
         return;
     }
     uint32_t recvIndex = blockIdx_ - sendAivNum_;
-    const uint64_t expectedMagic = static_cast<uint64_t>(layerIdx_ + 1U);
+    const uint64_t expectedMagic = static_cast<uint64_t>(layerIdx_ + step_ + 1U);
     for (uint32_t source = recvIndex; source < rankNum_; source += recvAivNum_) {
         // 层号可以为 0，因此还要校验低位状态，避免初始全零 flag 被误判。
         while (true) {
@@ -830,7 +848,7 @@ __aicore__ inline void MoeTokenCut<T>::DecideAndBuildPrefix(
     // 每张卡只根据自身 batch 状态决定是否截断；其他 source rank 的
     // status 仅用于 noCutRankNum 统计，不参与目标 expert rank 的判断。
     const uint32_t targetLevel = levelLimit_;
-    const bool localCanCut = enableCut_ && batchSize_ > cutCountThreshold_;
+    const bool localCanCut = localAllowCut_ && batchSize_ > cutCountThreshold_;
     const uint32_t oddStepExpertOffset = expertPerRank_ / 2U;
     const uint32_t startOffset =
         (step_ & 1U) != 0U ? oddStepExpertOffset : 0U;
@@ -840,23 +858,50 @@ __aicore__ inline void MoeTokenCut<T>::DecideAndBuildPrefix(
     SyncFunc<HardEvent::V_S>();
 
     if (localCanCut) {
+        constexpr uint32_t kNumBuckets = 4U;
+        const uint32_t bucketCaps[kNumBuckets] = {
+            2U, 6U, 14U, smallExpertTokenThreshold_
+        };
         for (uint32_t rankPos = 0; rankPos < rankNum_; ++rankPos) {
             const uint32_t rank = static_cast<uint32_t>(
                 rankOrderLocal.GetValue(rankPos));
             const uint32_t begin = rank * expertPerRank_;
             int32_t level = static_cast<int32_t>(rankLevelsLocal.GetValue(rank));
-            // 不排序，只按 expert id 单遍扫描 token 数不超过阈值的小专家。
-            // 候选不足时允许该 rank 仍高于目标档位，这是用精度换取低开销。
-            for (uint32_t localExpert = 0; localExpert < expertPerRank_ && level > static_cast<int32_t>(targetLevel); ++localExpert) {
-                const uint32_t expert =  begin + (startOffset + localExpert) % expertPerRank_;
-                int32_t count = globalCountsLocal.GetValue(ExpertCountOffset(expert));
-                if (count <= 0 ||
-                    static_cast<uint32_t>(count) > smallExpertTokenThreshold_) {
+            // 按冷度分桶由小到大扫描，优先剔除 token 数最少的冷专家，
+            // 用最少截断行数换取最大计算块（level）降幅。
+            for (uint32_t b = 0U;
+                 b < kNumBuckets && level > static_cast<int32_t>(targetLevel);
+                 ++b) {
+                const uint32_t cap = bucketCaps[b] < smallExpertTokenThreshold_
+                    ? bucketCaps[b]
+                    : smallExpertTokenThreshold_;
+                const uint32_t prevCap = b == 0U
+                    ? 0U
+                    : (bucketCaps[b - 1U] < smallExpertTokenThreshold_
+                        ? bucketCaps[b - 1U]
+                        : smallExpertTokenThreshold_);
+                if (cap <= prevCap) {
                     continue;
                 }
-                deletedMaskLocal.SetValue(expert, 1);
-                level -= (count + static_cast<int32_t>(LEVEL_TOKEN_GRANULARITY) - 1) /
-                    static_cast<int32_t>(LEVEL_TOKEN_GRANULARITY);
+                for (uint32_t localExpert = 0;
+                     localExpert < expertPerRank_ &&
+                     level > static_cast<int32_t>(targetLevel);
+                     ++localExpert) {
+                    const uint32_t expert =
+                        begin + (startOffset + localExpert) % expertPerRank_;
+                    if (deletedMaskLocal.GetValue(expert) != 0) {
+                        continue;
+                    }
+                    const int32_t count =
+                        globalCountsLocal.GetValue(ExpertCountOffset(expert));
+                    if (count <= static_cast<int32_t>(prevCap) ||
+                        static_cast<uint32_t>(count) > cap) {
+                        continue;
+                    }
+                    deletedMaskLocal.SetValue(expert, 1);
+                    level -= (count + static_cast<int32_t>(LEVEL_TOKEN_GRANULARITY) - 1) /
+                        static_cast<int32_t>(LEVEL_TOKEN_GRANULARITY);
+                }
             }
         }
     }
@@ -878,32 +923,49 @@ __aicore__ inline void MoeTokenCut<T>::DecideAndBuildPrefix(
     }
 
     int32_t remaining = static_cast<int32_t>(batchSize_);
-    const int32_t minRemaining =  static_cast<int32_t>(cutCountThreshold_ < batchSize_ ? cutCountThreshold_ : batchSize_);
+    const int32_t minRemaining = static_cast<int32_t>(
+        cutCountThreshold_ < batchSize_ ? cutCountThreshold_ : batchSize_);
     if (localCanCut) {
+        constexpr uint32_t MIN_COLD_EXPERT_HITS = 2U;
+        uint8_t hitCount[MAX_BATCH_SIZE];
+        for (uint32_t t = 0U; t < MAX_BATCH_SIZE; ++t) {
+            hitCount[t] = 0U;
+        }
         for (uint32_t rankPos = 0; rankPos < rankNum_; ++rankPos) {
             const uint32_t rank = static_cast<uint32_t>(
                 rankOrderLocal.GetValue(rankPos));
             const uint32_t begin = rank * expertPerRank_;
             for (uint32_t localExpert = 0;
-                localExpert < expertPerRank_;
-                ++localExpert) {
+                 localExpert < expertPerRank_;
+                 ++localExpert) {
                 const uint32_t expert =
                     begin + (startOffset + localExpert) % expertPerRank_;
                 if (deletedMaskLocal.GetValue(expert) == 0) {
                     continue;
                 }
-                int32_t count = localCounts.GetValue(ExpertCountOffset(expert));
+                const int32_t count =
+                    localCounts.GetValue(ExpertCountOffset(expert));
                 for (int32_t i = 0; i < count; ++i) {
-                    int32_t token =
-                        localTokenIndices.GetValue(
-                            expert * MAX_BATCH_SIZE + i);
-                    const uint32_t tokenIndex =
-                        static_cast<uint32_t>(token);
-                    if (cutIdxLocal.GetValue(tokenIndex) != 0 &&
-                        remaining > minRemaining) {
-                        cutIdxLocal.SetValue(tokenIndex, 0);
-                        --remaining;
+                    const uint32_t tokenIndex = static_cast<uint32_t>(
+                        localTokenIndices.GetValue(expert * MAX_BATCH_SIZE + i));
+                    if (tokenIndex < batchSize_) {
+                        ++hitCount[tokenIndex];
                     }
+                }
+            }
+        }
+        // 按命中待删冷专家数从高到低截断，要求至少命中 MIN_COLD_EXPERT_HITS 个
+        // 冷专家，避免偶发命中单个冷专家的热请求被误切。
+        for (uint32_t targetHits = topK_;
+             targetHits >= MIN_COLD_EXPERT_HITS && remaining > minRemaining;
+             --targetHits) {
+            for (uint32_t tokenIndex = 0U;
+                 tokenIndex < batchSize_ && remaining > minRemaining;
+                 ++tokenIndex) {
+                if (static_cast<uint32_t>(hitCount[tokenIndex]) == targetHits &&
+                    cutIdxLocal.GetValue(tokenIndex) != 0) {
+                    cutIdxLocal.SetValue(tokenIndex, 0);
+                    --remaining;
                 }
             }
         }

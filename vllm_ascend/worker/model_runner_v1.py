@@ -3390,10 +3390,17 @@ class NPUModelRunner(GPUModelRunner):
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
     ) -> tuple[CUDAGraphMode, BatchDescriptor, bool, torch.Tensor | None, CUDAGraphStat | None]:
-        # Token-cut chooses one fixed-capacity FULL descriptor only after EP
-        # agreement, inside _model_forward. Keep profile/prefill/mixed batches
-        # and generic dummy runs out of the ordinary FULL graph path.
-        if self.moe_token_cut_model_graph is not None:
+        # Token-cut under mode=0 chooses one fixed-capacity FULL descriptor only
+        # after EP agreement. Under mode=3 (VLLM_COMPILE) PD consumer uses stock's
+        # compiled+fused FULL decode graph for non-cut steps and only enters the
+        # fixed-capacity Work Graph on cut/restore steps.
+        if (
+            self.moe_token_cut_model_graph is not None
+            and not (
+                self.moe_token_cut_model_graph.pd_consumer
+                and self.compilation_config.mode == CompilationMode.VLLM_COMPILE
+            )
+        ):
             force_eager = True
         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
         has_initial_state = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
@@ -5767,12 +5774,40 @@ class NPUModelRunner(GPUModelRunner):
 
     def capture_model(self) -> int:
         """Capture NPU graphs and return actual graph pool memory bytes consumed."""
-        if self.moe_token_cut_model_graph is not None:
+        adapter = self.moe_token_cut_model_graph
+        use_native_compiled = (
+            adapter is not None
+            and adapter.pd_consumer
+            and self.compilation_config.mode == CompilationMode.VLLM_COMPILE
+        )
+        cuda_graph_size = 0
+        if adapter is None or use_native_compiled:
+            parent_module_name = _get_gpu_model_runner_module_name(self)
+            with _torch_cuda_wrapper(), _replace_gpu_model_runner_function_wrapper(parent_module_name):
+                cuda_graph_size = GPUModelRunner.capture_model(self)
+
+            mgr = self.encoder_cudagraph_manager
+            if mgr is not None and self.update_stream is not None:
+                mgr.update_stream = self.update_stream
+
+        if adapter is not None:
             from vllm.compilation.counter import compilation_counter
             from vllm.compilation.monitor import set_cudagraph_capturing_enabled
             from vllm.distributed.parallel_state import graph_capture
 
-            adapter = self.moe_token_cut_model_graph
+            native_entries = []
+            if use_native_compiled:
+                native_entries = [
+                    key
+                    for key, entry in self.model.concrete_aclgraph_entries.items()
+                    if isinstance(key, BatchDescriptor) and entry.aclgraph is not None
+                ]
+                if not native_entries:
+                    raise RuntimeError(
+                        "PD token-cut under mode=3 failed to capture native FULL_DECODE_ONLY ACLGraph; "
+                        "refusing to fall back to eager for non-cut steps."
+                    )
+
             compilation_counter.num_gpu_runner_capture_triggers += 1
             set_cudagraph_capturing_enabled(True)
             adapter.startup_capture = True
@@ -5787,18 +5822,18 @@ class NPUModelRunner(GPUModelRunner):
                     )
                     torch.npu.synchronize()
                     graph_bytes = max(0, before - torch.npu.mem_get_info()[0])
+                if use_native_compiled:
+                    print(
+                        f"[PD_TOKEN_CUT_CAPTURE] mode=VLLM_COMPILE native_full_descs={native_entries} "
+                        f"native_decode_bytes={cuda_graph_size} work_graph_capacity={adapter.capacity} "
+                        f"work_graph_bytes={graph_bytes}",
+                        flush=True,
+                    )
                 logger.info("Captured token-cut decode with ACLGraphWrapper (capacity=%d)", adapter.capacity)
-                return graph_bytes
+                return cuda_graph_size + graph_bytes
             finally:
                 adapter.startup_capture = False
                 set_cudagraph_capturing_enabled(False)
-        parent_module_name = _get_gpu_model_runner_module_name(self)
-        with _torch_cuda_wrapper(), _replace_gpu_model_runner_function_wrapper(parent_module_name):
-            cuda_graph_size = GPUModelRunner.capture_model(self)
-
-        mgr = self.encoder_cudagraph_manager
-        if mgr is not None and self.update_stream is not None:
-            mgr.update_stream = self.update_stream
 
         return cuda_graph_size
 

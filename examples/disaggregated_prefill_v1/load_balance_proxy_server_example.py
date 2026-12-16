@@ -138,6 +138,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 logger = logging.getLogger(__name__)
+DECODE_RANK_HEADER = "X-PD-Decode-Rank"
 
 try:
     import uvloop  # type: ignore[import-not-found]
@@ -370,12 +371,19 @@ class SharedProxyScheduler:
 
     def healthcheck(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            status = {
                 "status": "ok",
                 "prefill_instances": len(self.prefillers),
                 "decode_instances": len(self.decoders),
                 "request_num": self.request_num,
             }
+            if len(self.decoders) == 1:
+                status["decode_rank_header"] = DECODE_RANK_HEADER
+            return status
+
+    def only_decoder_key(self) -> str | None:
+        with self._lock:
+            return next(iter(self.decoders)) if len(self.decoders) == 1 else None
 
     def _pick_server(
         self,
@@ -424,8 +432,10 @@ class SharedProxyScheduler:
         with self._lock:
             return self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
 
-    def pick_decoder(self, load: float) -> dict[str, Any]:
+    def pick_decoder(self, load: float, expected_key: str | None = None) -> dict[str, Any]:
         with self._lock:
+            if expected_key is not None and self.only_decoder_key() != expected_key:
+                raise ValueError("The decode endpoint changed while serving a rank-routed request")
             return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
 
     def release_prefill_kv(self, key: str, load: float) -> None:
@@ -868,8 +878,11 @@ async def stream_service_response(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    decode_rank: int | None = None,
 ):
     headers = auth_headers(request_id)
+    if decode_rank is not None:
+        headers["X-Data-Parallel-Rank"] = str(decode_rank)
     max_attempts = max(1, max_retries)
     for attempt in range(1, max_attempts + 1):
         first_chunk_sent = False
@@ -937,6 +950,7 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    expected_decoder_key: str | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
@@ -968,7 +982,7 @@ async def assign_instances(
 
     decoder_key = None
     try:
-        decoder = await runtime.schedule("pick_decoder", decoder_score)
+        decoder = await runtime.schedule("pick_decoder", decoder_score, expected_decoder_key)
         decoder_key = decoder["key"]
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
@@ -998,12 +1012,15 @@ async def reassign_instances(
     previous_instance: InstanceInfo,
     *,
     previous_prefiller_kv_released: bool,
+    expected_decoder_key: str | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     if not previous_prefiller_kv_released:
         await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
     await runtime.schedule("release_decoder", previous_instance.decoder_key, previous_instance.decoder_score)
-    return await assign_instances(api, req_data, request_length, is_initial_request=False)
+    return await assign_instances(
+        api, req_data, request_length, is_initial_request=False, expected_decoder_key=expected_decoder_key
+    )
 
 
 async def _replay_first_chunk(first_chunk: bytes, gen: Any):
@@ -1024,11 +1041,25 @@ async def handle_completions_impl(api: str, request: Request):
     runtime = get_runtime()
     args = get_global_args()
     request_released = False
+    decode_rank = None
+    expected_decoder_key = None
+    rank_values = request.headers.getlist(DECODE_RANK_HEADER)
+    if rank_values:
+        value = rank_values[0]
+        if (len(rank_values) != 1 or len(value) > 10 or not value.isascii() or not value.isdecimal()
+                or int(value) > 2**31 - 1):
+            return JSONResponse(status_code=400, content={"error": f"Invalid {DECODE_RANK_HEADER}"})
+        decode_rank = int(value)
+        expected_decoder_key = await runtime.schedule("only_decoder_key")
+        if expected_decoder_key is None:
+            return JSONResponse(status_code=400, content={"error": f"{DECODE_RANK_HEADER} requires one decode endpoint"})
     try:
         req_data = await request.json()
         req_body = await request.body()
         request_length = len(req_body)
-        instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
+        instance_info = await assign_instances(
+            api, req_data, request_length, is_initial_request=True, expected_decoder_key=expected_decoder_key
+        )
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
 
@@ -1055,6 +1086,7 @@ async def handle_completions_impl(api: str, request: Request):
             request_id=instance_info.request_id,
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
+            decode_rank=decode_rank,
         )
         try:
             preopened_first = await preopened_gen.__anext__()
@@ -1120,6 +1152,7 @@ async def handle_completions_impl(api: str, request: Request):
                             request_id=instance_info.request_id,
                             max_retries=args.max_retries,
                             base_delay=args.retry_delay,
+                            decode_rank=decode_rank,
                         )
                     async for chunk in gen:
                         if not released_kv and chunk:
@@ -1182,6 +1215,7 @@ async def handle_completions_impl(api: str, request: Request):
                                 tmp_request_length,
                                 instance_info,
                                 previous_prefiller_kv_released=released_kv,
+                                expected_decoder_key=expected_decoder_key,
                             )
                             released_kv = False
                             break

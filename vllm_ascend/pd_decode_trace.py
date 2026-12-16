@@ -1,4 +1,4 @@
-"""Optional single-host PD diagnostic for emitted tokens 3 and 4 (Linux tmpfs)."""
+"""Optional single-host PD trace for token 3/4 timing and full-run graph ownership."""
 
 import csv
 import json
@@ -51,6 +51,39 @@ def _rank_buffer(run, rank, width=0):
         return mmap.mmap(stream.fileno(), 0)
 
 
+@lru_cache(maxsize=8)
+def _event_stream(run, rank):
+    # Open after _rank_buffer validates the private run directory. Unbuffered
+    # tmpfs writes are visible to the bench exporter before the server exits.
+    return (SHM / run / f"ownership-{rank}").open("ab", buffering=0)
+
+
+def _export_full_events(directory, output, ranks):
+    counts = Counter()
+    covered = set()
+    with output.with_name("decode-cut-events.csv").open("x", newline="") as events, \
+            output.with_name("decode-watched-steps.csv").open("x", newline="") as watches:
+        event_writer = csv.writer(events)
+        watch_writer = csv.writer(watches)
+        event_writer.writerow(("dataset_row", "dp_rank", "step", "event", "output_tokens_before"))
+        watch_writer.writerow(("dataset_row", "dp_rank", "step", "scheduler_allow_cut", "ownership_known"))
+        for path in sorted(directory.glob("ownership-*")):
+            rank = int(path.name.removeprefix("ownership-"))
+            covered.add(rank)
+            with path.open(newline="") as stream:
+                for kind, step, row, before, allow_cut, known in csv.reader(stream):
+                    if kind in ("cut", "restore"):
+                        event_writer.writerow((row, rank, step, kind, before))
+                    elif kind == "scheduled":
+                        watch_writer.writerow((row, rank, step, allow_cut, known))
+                    elif kind != "unknown":
+                        raise ValueError(f"unexpected ownership event {kind!r} in {path}")
+                    counts[kind] += 1
+    print(f"Full D trace: cuts={counts['cut']} restores={counts['restore']} "
+          f"rank_steps_without_ownership={counts['unknown']} "
+          f"ranks_missing_event_trace={sorted(ranks - covered)}")
+
+
 def install_scheduler_trace(scheduler_cls):
     """Install only in the D EngineCore, after normal scheduler patches."""
     add = scheduler_cls.add_request
@@ -58,6 +91,9 @@ def install_scheduler_trace(scheduler_cls):
         return
     schedule = scheduler_cls.schedule
     update = scheduler_cls.update_from_output
+    watch_rows = frozenset(int(value) for value in
+                           os.environ.get("ASCEND_PD_TRACE_WATCH_ROWS", "651,652,653").split(",")
+                           if value.strip())
 
     @wraps(add)
     def add_request(self, request):
@@ -67,6 +103,8 @@ def install_scheduler_trace(scheduler_cls):
             rank = self.vllm_config.parallel_config.data_parallel_rank
             try:
                 buf = _rank_buffer(run, rank)
+                if 0 <= row < len(buf) // SLOT:
+                    journal = _event_stream(run, rank)
             except (OSError, ValueError):
                 # An expired or unrecognised client tag must not stop serving.
                 buf = None
@@ -75,6 +113,7 @@ def install_scheduler_trace(scheduler_cls):
                 admissions, = HEADER.unpack_from(buf, offset)
                 HEADER.pack_into(buf, offset, admissions + 1)
                 request._pd_trace_34 = (buf, offset, run)
+                request._pd_event_stream = journal
         return add(self, request)
 
     @wraps(schedule)
@@ -122,9 +161,25 @@ def install_scheduler_trace(scheduler_cls):
             ownership = getattr(model_runner_output, "_pd_trace_ownership", None)
             if ownership is not None:
                 cut_ids, restored_ids = map(set, ownership)
+            records = {}
+            unknown_streams = set()
+            allow_cut = getattr(scheduler_output, "moe_token_cut_allow_cut", None)
+            allow_field = "" if allow_cut is None else int(allow_cut)
             # A parked request can be absent from batch.outputs. Inspect all
             # scheduled rows, using the output count saved before the update.
-            for rid, (_, (buf, offset, _run), previous) in targets.items():
+            for rid, (request, (buf, offset, _run), previous) in targets.items():
+                row = offset // SLOT
+                journal = request._pd_event_stream
+                if ownership is None:
+                    unknown_streams.add(journal)
+                else:
+                    if rid in restored_ids:
+                        records.setdefault(journal, []).append(f"restore,{step},{row},{previous},,1\n")
+                    if rid in cut_ids:
+                        records.setdefault(journal, []).append(f"cut,{step},{row},{previous},,1\n")
+                if row in watch_rows:
+                    records.setdefault(journal, []).append(
+                        f"scheduled,{step},{row},{previous},{allow_field},{int(ownership is not None)}\n")
                 if previous != 3:
                     continue
                 pos = offset + HEADER.size + 2 * EVENT.size
@@ -143,6 +198,10 @@ def install_scheduler_trace(scheduler_cls):
                         last_restore = step
                 GAP_OWNERSHIP.pack_into(buf, pos, visits + 1, known, cuts, first_cut, last_cut,
                                         restores, first_restore, last_restore)
+            for journal in unknown_streams:
+                records.setdefault(journal, []).append(f"unknown,{step},,,,0\n")
+            for journal, lines in records.items():
+                journal.write("".join(lines).encode("ascii"))
             for batch in result.values():
                 for out in batch.outputs:
                     if out.request_id not in targets:
@@ -153,12 +212,13 @@ def install_scheduler_trace(scheduler_cls):
                         if previous < token <= emitted:
                             pos = offset + HEADER.size + (token - 3) * EVENT.size
                             EVENT.pack_into(buf, pos, *event)
-                    if emitted >= 4:
+                    if previous < 4 <= emitted:
                         agreement = getattr(model_runner_output, "_pd_trace_agreement", None)
-                        if previous < 4 and agreement is not None:
+                        if agreement is not None:
                             rank = self.vllm_config.parallel_config.data_parallel_rank
                             _save_agreement(run, rank, offset // SLOT, step, agreement)
-                        del request._pd_trace_34
+                    # Keep the tag on the request through completion for later
+                    # cut/restore events. Request teardown owns its lifetime.
         return result
 
     add_request._pd_decode_34 = True
@@ -487,6 +547,7 @@ def export_trace(directory, output, count, metrics):
     for key, row in steps.items():
         row.update(_describe_agreement(agreements.get(key)))
     _export_steps(steps, output.with_name("decode-step4.csv"))
+    _export_full_events(directory, output, {entry[0] for entries in ranks_by_row for entry in entries})
     _print_eager_reasons(steps)
     if invalid:
         raise ValueError(f"{invalid} requests have missing or ambiguous D observations; see {output}")

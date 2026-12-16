@@ -21,7 +21,7 @@ import json
 import os
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, TypeAdapter, model_validator
+from pydantic import ConfigDict, StrictBool, TypeAdapter, model_validator
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
@@ -233,6 +233,9 @@ class MoETokenCutRuntimeConfig:
     small_expert_token_threshold: int = 4
     send_aiv_num: int = 8
     recv_aiv_num: int = 8
+    # On D, a previously cut request vetoes new cuts for its local batch.
+    cut_once_per_request: StrictBool = False
+    min_cut_ranks: int = 1
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -267,7 +270,7 @@ class MoETokenCutRuntimeConfig:
             value = getattr(self, field_name)
             if value < 0:
                 raise ValueError(f"moe_token_cut_config.{field_name} must be non-negative")
-        for field_name in ("send_aiv_num", "recv_aiv_num"):
+        for field_name in ("send_aiv_num", "recv_aiv_num", "min_cut_ranks"):
             value = getattr(self, field_name)
             if value <= 0:
                 raise ValueError(f"moe_token_cut_config.{field_name} must be positive")
@@ -578,6 +581,12 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.moe_token_cut_config.cut_once_per_request and not (
+            self.moe_token_cut_config.enabled
+            and self.moe_token_cut_config.mode == "apply"
+            and is_token_cut_mooncake_consumer(vc.kv_transfer_config)
+        ):
+            raise ValueError("cut_once_per_request requires enabled PD token-cut apply mode on the KV consumer.")
         if self.moe_token_cut_config.enabled:
             from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
@@ -593,7 +602,7 @@ class AscendConfig:
                 if vc.model_config.enforce_eager:
                     raise ValueError("full_decode token-cut graph requires enforce_eager=False")
                 if (
-                    vc.compilation_config.mode != CompilationMode.NONE
+                    vc.compilation_config.mode not in (CompilationMode.NONE, CompilationMode.VLLM_COMPILE)
                     or vc.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
                 ):
                     raise ValueError(

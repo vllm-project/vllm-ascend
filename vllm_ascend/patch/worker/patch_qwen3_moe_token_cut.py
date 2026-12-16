@@ -140,4 +140,25 @@ def _qwen3_moe_forward_with_token_refill(
     return hidden_states
 
 
+_original_qwen3_moe_call = Qwen3MoeModel.__call__
+
+
+@wraps(_original_qwen3_moe_call)
+def _qwen3_moe_call_with_token_cut(self, *args, **kwargs):
+    try:
+        forward_context = get_forward_context()
+    except AssertionError:
+        return _original_qwen3_moe_call(self, *args, **kwargs)
+    token_cut_state = getattr(forward_context, "moe_token_cut_state", None)
+    frame = getattr(token_cut_state, "model_graph_frame", None)
+    if frame is not None:
+        # Bypass TorchCompileWrapperWithCustomDispatcher under mode=3 so Work Graph
+        # warmup/capture runs ModelGraphFrame.forward() directly without entering Dynamo.
+        input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
+        positions = args[1] if len(args) > 1 else kwargs.get("positions")
+        return frame.forward(self, forward_context, input_ids, positions)
+    return _original_qwen3_moe_call(self, *args, **kwargs)
+
+
 Qwen3MoeModel.forward = _qwen3_moe_forward_with_token_refill
+Qwen3MoeModel.__call__ = _qwen3_moe_call_with_token_cut

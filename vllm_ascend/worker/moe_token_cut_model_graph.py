@@ -179,6 +179,158 @@ def drain_startup_gates(events, stream):
     stream.synchronize()
 
 
+def _work_graph_fusion_flags():
+    """Return (fuse_norm_quant, fuse_qknorm_rope) aligned 1-to-1 with baseline mode=3."""
+    from vllm.config import CompilationMode, get_current_vllm_config
+
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.utils import is_310p
+
+    vllm_config = get_current_vllm_config()
+    if vllm_config.compilation_config.mode != CompilationMode.VLLM_COMPILE:
+        return False, False
+    ascend_comp = get_ascend_config().ascend_compilation_config
+    fuse_norm_quant = bool(ascend_comp.fuse_norm_quant and not is_310p())
+    fuse_qknorm_rope = bool(ascend_comp.fuse_qknorm_rope)
+    return fuse_norm_quant, fuse_qknorm_rope
+
+
+def _run_work_graph_norm_and_attn(
+    layer,
+    positions: torch.Tensor,
+    hidden: torch.Tensor,
+    residual: torch.Tensor | None,
+    *,
+    fuse_norm_quant: bool,
+    fuse_qknorm_rope: bool,
+):
+    """Run input_layernorm + self_attn using the exact same fusions as baseline mode=3."""
+    from vllm_ascend.device.device_op import DeviceOperator
+    from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
+    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+
+    norm = layer.input_layernorm
+    attn = layer.self_attn
+    qkv_proj = attn.qkv_proj
+    did_nq = False
+    did_qkr = False
+
+    if residual is None:
+        residual = hidden
+        hidden = norm(hidden)
+        if not fuse_qknorm_rope:
+            return attn(positions=positions, hidden_states=hidden), residual, False, False
+        qkv, _ = qkv_proj(hidden)
+    else:
+        norm_bias = getattr(norm, "bias", None)
+        scheme = getattr(getattr(qkv_proj, "quant_method", None), "quant_method", None)
+        if fuse_norm_quant and hasattr(qkv_proj, "aclnn_input_scale") and hasattr(qkv_proj, "aclnn_input_offset"):
+            # Exact parity with AddRMSNormQuantFusionPass (static W8A8).
+            if norm_bias is not None:
+                out = torch.ops.npu.npu_add_rms_norm_quant(
+                    hidden,
+                    residual,
+                    norm.weight,
+                    qkv_proj.aclnn_input_scale,
+                    qkv_proj.aclnn_input_offset,
+                    epsilon=norm.variance_epsilon,
+                    beta=norm_bias,
+                )
+            else:
+                out = torch.ops.npu.npu_add_rms_norm_quant(
+                    hidden,
+                    residual,
+                    norm.weight,
+                    qkv_proj.aclnn_input_scale,
+                    qkv_proj.aclnn_input_offset,
+                    epsilon=norm.variance_epsilon,
+                )
+            qkv_input, residual = out[0], out[2]
+            qkv, _ = qkv_proj(qkv_input)
+            did_nq = True
+        elif (
+            fuse_norm_quant
+            and isinstance(scheme, AscendW8A8DynamicLinearMethod)
+            and getattr(scheme, "act_quant_type", None) == torch.int8
+            and getattr(qkv_proj, "tp_size", 1) == 1
+        ):
+            # Exact parity with AddRMSNormDynamicQuantPattern (dynamic W8A8).
+            if norm_bias is not None:
+                out = torch.ops.npu.npu_add_rms_norm_dynamic_quant(
+                    hidden,
+                    residual,
+                    norm.weight,
+                    epsilon=norm.variance_epsilon,
+                    output_mask=[True, False],
+                    beta=norm_bias,
+                )
+            else:
+                out = torch.ops.npu.npu_add_rms_norm_dynamic_quant(
+                    hidden,
+                    residual,
+                    norm.weight,
+                    epsilon=norm.variance_epsilon,
+                    output_mask=[True, False],
+                )
+            quantized_x, pertoken_scale, residual = out[0], out[3], out[2]
+            qkv_bias = None if getattr(qkv_proj, "skip_bias_add", False) else getattr(qkv_proj, "bias", None)
+            qkv = torch_npu.npu_quant_matmul(
+                quantized_x,
+                qkv_proj.weight,
+                qkv_proj.weight_scale,
+                pertoken_scale=pertoken_scale,
+                bias=qkv_bias,
+                output_dtype=hidden.dtype,
+            )
+            did_nq = True
+        else:
+            hidden, residual = norm(hidden, residual)
+            if not fuse_qknorm_rope:
+                return attn(positions=positions, hidden_states=hidden), residual, False, False
+            qkv, _ = qkv_proj(hidden)
+
+    can_fuse_qkr = (
+        fuse_qknorm_rope
+        and qkv.dtype == torch.bfloat16
+        and hasattr(attn, "q_norm")
+        and hasattr(attn, "k_norm")
+        and hasattr(attn, "rotary_emb")
+        and not isinstance(attn.rotary_emb, AscendMRotaryEmbedding)
+        and getattr(attn, "head_dim", None) == 128
+        and getattr(attn.q_norm, "variance_epsilon", None) in (1e-6, 1e-5)
+        and getattr(attn.rotary_emb, "is_neox_style", True)
+    )
+    if can_fuse_qkr:
+        # Exact parity with QKNormRopeFusionPass.
+        q_bias = getattr(attn.q_norm, "bias", None) if getattr(attn.q_norm, "bias_loaded", False) else None
+        k_bias = getattr(attn.k_norm, "bias", None) if getattr(attn.k_norm, "bias_loaded", False) else None
+        q, k, v = DeviceOperator.split_qkv_rmsnorm_rope(
+            input=qkv,
+            q_weight=attn.q_norm.weight,
+            k_weight=attn.k_norm.weight,
+            q_hidden_size=attn.q_size,
+            kv_hidden_size=attn.kv_size,
+            head_dim=attn.head_dim,
+            eps=attn.q_norm.variance_epsilon,
+            q_bias=q_bias,
+            k_bias=k_bias,
+            cos_sin_cache=attn.rotary_emb.cos_sin_cache,
+            positions=positions,
+        )
+        did_qkr = True
+    else:
+        q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+        q_by_head = q.view(*q.shape[:-1], q.shape[-1] // attn.head_dim, attn.head_dim)
+        q = attn.q_norm(q_by_head).view(q.shape)
+        k_by_head = k.view(*k.shape[:-1], k.shape[-1] // attn.head_dim, attn.head_dim)
+        k = attn.k_norm(k_by_head).view(k.shape)
+        q, k = attn.rotary_emb(positions, q, k)
+
+    attn_output = attn.attn(q, k, v)
+    output, _ = attn.o_proj(attn_output)
+    return output, residual, did_nq, did_qkr
+
+
 class ModelGraphFrame:
     """Fixed buffers and captured layer operations, independent of graph launch."""
 
@@ -423,7 +575,7 @@ class ModelGraphFrame:
         if planned_restore_count:
             self.restore_metadata_ids.fill_(-1)
         self.reset_layer_controls(
-            communicate=communicate, allow_restore=allow_restore, restore_count=planned_restore_count
+            communicate=communicate, allow_cut=allow_cut, allow_restore=allow_restore, restore_count=planned_restore_count
         )
         # Each layer owns disjoint outputs and executes once per model replay.
         # Clear all layer tails together before replay, not eight times/layer.
@@ -498,17 +650,28 @@ class ModelGraphFrame:
         else:
             torch.index_select(source, 0, indices, out=target)
 
+    def _active_layer_slice(self):
+        if not self.layers:
+            return slice(None)
+        return slice(min(self.layers), max(self.layers) + 1)
+
     def stage_restore_metadata(self, count):
         """Broadcast selected metadata into independent native layer buckets."""
+        layer_slice = self._active_layer_slice()
         for name, value in self.restore_metadata.items():
-            self.layer_metadata_banks[name][:, :count].copy_(value[:count].unsqueeze(0))
-        self.layer_control_banks["attn_ids"].copy_(self.restore_metadata_ids.unsqueeze(0))
-        self.layer_control_banks["attn_count"].fill_(count)
+            self.layer_metadata_banks[name][layer_slice, :count].copy_(value[:count].unsqueeze(0))
+        self.layer_control_banks["attn_ids"][layer_slice].copy_(self.restore_metadata_ids.unsqueeze(0))
+        self.layer_control_banks["attn_count"][layer_slice].fill_(count)
 
-    def reset_layer_controls(self, *, communicate, allow_restore, restore_count=0):
+    def reset_layer_controls(self, *, communicate, allow_cut=False, allow_restore, restore_count=0):
         """Reset by field; restored metadata overwrites two banks separately."""
         if self.identity_only:
             return
+        layer_slice = self._active_layer_slice()
+        # Device-side enable_cut mode avoids per-replay graph_task_update:
+        # 0 = identity/restore-only, 1 = communicate + local cut,
+        # 2 = communicate-only (peer_communication, no local deletion).
+        enable_mode = 0 if not communicate else (1 if allow_cut else 2)
         for name, bank in self.layer_control_banks.items():
             if restore_count and name in ("attn_ids", "attn_count"):
                 # stage_restore_metadata overwrites both complete banks before
@@ -516,13 +679,16 @@ class ModelGraphFrame:
                 continue
             value = -1 if name in ("moe_ids", "attn_ids") else 0
             if name == "enable_cut":
-                value = int(communicate)
+                value = enable_mode
             elif name == "en_pad":
                 value = int(allow_restore)
             elif name == "local_cut_count_temp":
-                value = self.state.policy.local_cut_count
-            bank.fill_(value)
-        self.cache_counts.zero_()
+                # Kernel computes magic = layerIdx_ + step_ + 1. Advancing
+                # self.generation via this device Tensor eliminates scalar
+                # layer_idx task updates before replay.
+                value = self.generation if communicate else self.state.policy.local_cut_count
+            bank[layer_slice].fill_(value)
+        self.cache_counts[layer_slice].zero_()
 
     def bind_layer_storage(self, layer, buffers):
         """Bind fixed views once, before warmup/capture; never rebind on replay."""
@@ -698,17 +864,13 @@ class ModelGraphFrame:
         )
         b.inputs.topk_ids[: self.capacity].copy_(dispatch.topk_ids)
         b.inputs.topk_weights[: self.capacity].copy_(dispatch.topk_weights)
+        # Generation and local cut gating flow through device control Tensors
+        # (local_cut_count_temp and enable_cut mode 0/1/2), so the captured
+        # moe_token_cut node keeps fixed scalar attributes and needs no
+        # ExternalEvent wait or per-replay graph_task_update.
         if self.capturing:
             stream = torch.npu.current_stream()
-            event = torch.npu.ExternalEvent()
-            self.events[layer] = event
-            event.wait(stream)
-            event.reset(stream)
-            torch.npu.graph_task_group_begin(stream)
-            invoke_native_op(MOE_TOKEN_CUT_SCHEMA, self.cut_arguments(layer))
-            self.handles[layer] = torch.npu.graph_task_group_end(stream)
-        else:
-            invoke_native_op(MOE_TOKEN_CUT_SCHEMA, self.cut_arguments(layer))
+        invoke_native_op(MOE_TOKEN_CUT_SCHEMA, self.cut_arguments(layer))
         invoke_native_op(REBATCH_AND_UPDATE_SCHEMA, b.rebatch_arguments)
         if self.capturing:
             # Wake the next FIA's updater while this layer runs dispatch/FFN/combine.
@@ -732,11 +894,11 @@ class ModelGraphFrame:
         return MoETokenCutOutput(output, c["cut_idx_temp"], c["actual_bs_temp"], c["prefix_index_temp"], c["en_pad"])
 
     def cut_arguments(self, layer):
-        # Rank-local no-delete is an integer threshold. All ranks still join
-        # the communicating branch selected at the graph-entry agreement.
+        # Fixed capture-time scalar attributes; runtime generation and local
+        # cut suppression are delivered through device control Tensors.
         arguments = self.layers[layer].cut_arguments
-        arguments["layer_idx"] = self.generation + self.layer_ordinals[layer]
-        arguments["cut_count_threshold"] = self.cut_threshold
+        arguments["layer_idx"] = self.layer_ordinals[layer]
+        arguments["cut_count_threshold"] = self.state.policy.cut_count_threshold
         return arguments
 
     @property
@@ -761,6 +923,11 @@ class ModelGraphFrame:
         original_metadata = context.attn_metadata
         moe_ordinal = 0
         limit = self.state.config.cut_layer_limit
+        fuse_norm_quant, fuse_qknorm_rope = _work_graph_fusion_flags()
+        norm_quant_fused_layers = 0
+        qknorm_rope_fused_layers = 0
+        cached_slot_mapping = None
+        cached_slot_key = None
         try:
             for layer_idx, layer in enumerate(
                 islice(model.layers, model.start_layer, model.end_layer), start=model.start_layer
@@ -768,7 +935,11 @@ class ModelGraphFrame:
                 self.current_layer = layer_idx
                 mask = self.current_mask
                 meta = copy(self.metadata_templates[layer.self_attn.attn.layer_name])
-                meta.slot_mapping = torch.where(mask, slots, -1)
+                slot_key = (id(mask), id(slots))
+                if cached_slot_key != slot_key:
+                    cached_slot_mapping = torch.where(mask, slots, -1)
+                    cached_slot_key = slot_key
+                meta.slot_mapping = cached_slot_mapping
                 meta.seq_lens = lengths
                 meta.block_tables = blocks
                 meta.moe_token_cut_model_graph = True
@@ -776,12 +947,16 @@ class ModelGraphFrame:
                 # Native metadata writes compact valid prefixes. Their unused
                 # suffix is zero-initialized; slots retain an explicit -1 mask
                 # for compatibility with kernels that clear their slots to 0.
-                if residual is None:
-                    residual = hidden
-                    hidden = layer.input_layernorm(hidden)
-                else:
-                    hidden, residual = layer.input_layernorm(hidden, residual)
-                hidden = layer.self_attn(positions=positions, hidden_states=hidden)
+                hidden, residual, did_nq, did_qkr = _run_work_graph_norm_and_attn(
+                    layer,
+                    positions,
+                    hidden,
+                    residual,
+                    fuse_norm_quant=fuse_norm_quant,
+                    fuse_qknorm_rope=fuse_qknorm_rope,
+                )
+                norm_quant_fused_layers += int(did_nq)
+                qknorm_rope_fused_layers += int(did_qkr)
                 hidden, residual = layer.post_attention_layernorm(hidden, residual)
                 experts = getattr(layer.mlp, "experts", None)
                 is_moe = hasattr(layer.mlp, "experts")
@@ -820,6 +995,14 @@ class ModelGraphFrame:
                         rows.block_tables[: self.capacity],
                     )
             hidden, _ = model.norm(hidden, residual)
+            if self.capturing:
+                print(
+                    "[PD_TOKEN_CUT_WORK_GRAPH_FUSION] "
+                    f"identity_only={self.identity_only} "
+                    f"fuse_norm_quant={fuse_norm_quant} norm_quant_fused_layers={norm_quant_fused_layers} "
+                    f"fuse_qknorm_rope={fuse_qknorm_rope} qknorm_rope_fused_layers={qknorm_rope_fused_layers}",
+                    flush=True,
+                )
             return torch.where(self.current_mask[:, None], hidden, 0)
         finally:
             context.attn_metadata = original_metadata
@@ -1001,14 +1184,15 @@ class ModelGraphFrame:
         # A communicating local-cut round may populate any layer. Copy its
         # small metadata tables in the same snapshot as counts/ownership,
         # avoiding a second Host wait to discover then read pending layers.
-        snapshot_caches = self.communicate and self.allow_cut
+        snapshot_caches = self.communicate and self.allow_cut and bool(self.layers)
+        layer_slice = self._active_layer_slice()
         reads = [
             *((host, self.shared_controls[name]) for name, host in self.summary_cpu.items()),
-            (self.cache_counts_cpu, self.cache_counts),
+            (self.cache_counts_cpu[layer_slice], self.cache_counts[layer_slice]),
         ]
         if snapshot_caches:
             reads.extend(
-                (self.cache_readback_banks[name], value)
+                (self.cache_readback_banks[name][layer_slice], value[layer_slice])
                 for name, value in (
                     ("moe_ids", self.layer_control_banks["moe_ids"]),
                     ("attn_ids", self.layer_control_banks["attn_ids"]),
@@ -1031,11 +1215,13 @@ class ModelGraphFrame:
                 completed_numbers = confirmed
         if len(completed_numbers) != count:
             active_slots = [(i, number) for i, (number, label) in enumerate(zip(numbers, labels)) if label == 1]
+            selected_by_layer = {layer: len(rids) for layer, rids in sorted(self.selected.items())}
             raise RuntimeError(
                 f"model graph request labels disagree with live count: "
                 f"running_bs={count}, active_labels={len(completed_numbers)}, "
                 f"scheduled={len(self.state._request_ids)}, fresh={len(self.fresh_request_ids)}, "
                 f"restore_selected={sum(map(len, self.selected.values()))}, "
+                f"selected_by_layer={selected_by_layer}, "
                 f"allow_cut={self.allow_cut}, communicate={self.communicate}, generation={self.generation}, "
                 f"active_slots={active_slots}"
             )
@@ -1323,6 +1509,13 @@ class MoETokenCutModelGraph:
         self.observe_step = None
         self._updated_cut_tasks = {}
         self._replay_inflight = False
+        self._need_update_stream_sync = False
+        self._logged_native_identity = False
+        self._logged_skip_agreement = False
+        self._agreement_step = 0
+        self._global_pending_cycle = False
+        self._check_interval = max(1, int(os.getenv("PD_TOKEN_CUT_CHECK_INTERVAL", "8")))
+        self.skipped_agreement_replays = 0
         self.pd_prompt_tail_enabled = pd_consumer and os.getenv("ASCEND_PD_REPLAY_PROMPT_TAIL") == "1"
         self._pd_trace_enabled = pd_consumer and os.getenv("ASCEND_PD_TRACE_DECODE_34") == "1"
         self._pd_trace_decode_inputs = None
@@ -1374,6 +1567,7 @@ class MoETokenCutModelGraph:
                 "batch_descriptor",
                 "moe_token_cut_graph_manager",
                 "moe_layer_index",
+                "skip_compiled",
             )
         }
         self.state.model_graph_frame = self.frame
@@ -1385,6 +1579,7 @@ class MoETokenCutModelGraph:
         context.cudagraph_runtime_mode = CUDAGraphMode.FULL
         context.batch_descriptor = BatchDescriptor(self.capacity, num_reqs=self.capacity, uniform=True)
         context.moe_token_cut_graph_manager = self
+        context.skip_compiled = True
         try:
             yield
         finally:
@@ -1406,6 +1601,8 @@ class MoETokenCutModelGraph:
 
     def update_tasks(self):
         frame = self.frame
+        if not frame.handles:
+            return
         sample = getattr(self, "_timing_sample", None)
         generation, threshold = frame.generation, frame.cut_threshold
         if generation + len(frame.layers) >= INT32_MAX:
@@ -1461,6 +1658,7 @@ class MoETokenCutModelGraph:
             raise RuntimeError("identity graph requires prepared host KV lengths")
         planned_by_layer = getattr(self.frame, "known_attention_lengths", {})
         anchors = getattr(self, "_attention_anchors", None)
+        deferred_ready_waits = []
         with torch.npu.stream(self.update_stream):
             for layer, task in self.frame.attention_tasks.items():
                 trace_layer = anchors is not None and layer in anchors and not capture
@@ -1478,7 +1676,14 @@ class MoETokenCutModelGraph:
                             source_args = self.frame.attention_tasks[source]["last_update_arguments"]
                             planned = source_args["actual_seq_lengths_kv"]
                     elif not identity_only:
-                        task["ready_wait"].wait()
+                        if planned is None:
+                            task["ready_wait"].wait()
+                        else:
+                            # Lengths are already known on Host (restore,
+                            # peer_communication, or pre-cut layers). Post all
+                            # FIA updates/gates immediately and drain ready
+                            # events afterward so main_stream never stalls.
+                            deferred_ready_waits.append(task["ready_wait"])
                     if planned is None:
                         task["host_lengths"].copy_(task["device_lengths"], non_blocking=True)
                         if sample is not None:
@@ -1528,6 +1733,9 @@ class MoETokenCutModelGraph:
                     }
                 if sample is not None:
                     sample["fia_reuses" if reuse else "fia_updates"] += 1
+            for ready_wait in deferred_ready_waits:
+                ready_wait.wait()
+        self._need_update_stream_sync = bool(deferred_ready_waits)
 
     def run(self, runner, context, model_inputs, output_rows):
         if self.failed:
@@ -1558,6 +1766,43 @@ class MoETokenCutModelGraph:
         else:
             if self._replay_inflight:
                 raise RuntimeError("cannot enter graph agreement before the previous replay completed")
+            from vllm.config import CompilationMode
+
+            use_native_compiled = (
+                self.pd_consumer
+                and runner.compilation_config.mode == CompilationMode.VLLM_COMPILE
+            )
+            step_id = self._agreement_step
+            self._agreement_step += 1
+            if (
+                use_native_compiled
+                and self._check_interval > 1
+                and not self._global_pending_cycle
+                and self.observe_step is None
+                and (step_id % self._check_interval) != 0
+            ):
+                # All ranks share the exact same lockstep step_id and
+                # _global_pending_cycle (updated only from all_reduce results).
+                # When no rank holds parked checkpoints, skip EP all_reduce +
+                # blocking D2H on non-check steps and run stock's mode=3 graph.
+                state.active = False
+                state.allow_cut_this_forward = False
+                state.allow_restore_this_forward = False
+                state.apply_compaction_this_forward = False
+                if self.frame is not None:
+                    self.frame.last_cuts = ()
+                    self.frame.last_restored = ()
+                if not self._logged_skip_agreement:
+                    self._logged_skip_agreement = True
+                    print(
+                        f"[PD_TOKEN_CUT_SKIP_AGREEMENT] check_interval={self._check_interval} "
+                        f"mode={context.cudagraph_runtime_mode} batch_descriptor={context.batch_descriptor}",
+                        flush=True,
+                    )
+                self.replays += 1
+                self.identity_replays += 1
+                self.skipped_agreement_replays += 1
+                return None
             group = get_mc2_group()
             comm_name = getattr(context.moe_comm_type, "name", None)
             # A verified tail supplies real rows to the decode graph. Its local
@@ -1567,9 +1812,13 @@ class MoETokenCutModelGraph:
                 and not state.active and not state._resume_checkpoints
             )
             local_eligible = (state.active or tail or not state._request_ids) and comm_name == "MC2"
+            min_cut_ranks = getattr(state.config, "min_cut_ranks", 1)
+            use_cut_votes = self.pd_consumer and min_cut_ranks > 1
             if self._agreement_flags is None:
-                flags_count = 4 if self.pd_consumer else 3
+                flags_count = 5 if self.pd_consumer else 3
                 if self._pd_trace_enabled:
+                    flags_count += group.world_size
+                if use_cut_votes:
                     flags_count += group.world_size
                 self._agreement_flags = torch.empty(flags_count, dtype=torch.int32, device=runner.device)
                 self._agreement_cpu = torch.empty(
@@ -1579,32 +1828,51 @@ class MoETokenCutModelGraph:
             local_allow_cut = state.allow_cut_this_forward
             if self.pd_consumer:
                 local_allow_cut, controls[3] = pd_graph_cut_controls(state)
+                controls[4] = int(bool(state._resume_checkpoints))
             local_allow_cut = local_allow_cut and not tail
             # Graph eligibility and the group's need for communication are
             # separate votes. A tail can join without voting for a local cut.
             controls[:3] = (not local_eligible, local_allow_cut, state.active or tail)
+            rank = group.rank_in_group
+            trace_base = 5
+            vote_base = trace_base + (group.world_size if self._pd_trace_enabled else 0)
             if self._pd_trace_enabled:
                 # All members (including idle ones) contribute one private lane
                 # to the existing MAX reduction. Clear the previous all-rank result.
                 from vllm_ascend.pd_decode_trace import encode_rank_vote
 
-                rank = group.rank_in_group
-                controls[4:] = 0
-                controls[4 + rank] = encode_rank_vote(
+                controls[trace_base : trace_base + group.world_size] = 0
+                controls[trace_base + rank] = encode_rank_vote(
                     state, local_eligible, comm_name, self._pd_trace_decode_inputs, MAX_MOE_TOKEN_CUT_BATCH_SIZE,
                     identity_tail=tail,
                 )
+            if use_cut_votes:
+                # Piggyback per-rank cut votes onto the same MAX reduction so
+                # a single overloaded rank does not drag idle peers into Work Graph.
+                controls[vote_base : vote_base + group.world_size] = 0
+                controls[vote_base + rank] = int(local_allow_cut)
             flags = self._agreement_flags
             flags.copy_(self._agreement_cpu, non_blocking=torch.device(runner.device).type == "npu")
             dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group.device_group)
             self._agreement_cpu.copy_(flags, non_blocking=False)
             agreed = self._agreement_cpu.tolist()
             incompatible, communicate, any_active = agreed[:3]
+            if use_cut_votes and communicate:
+                cut_vote_count = sum(agreed[vote_base : vote_base + group.world_size])
+                if cut_vote_count < min_cut_ranks:
+                    communicate = 0
+                    local_allow_cut = False
+            any_pending = agreed[4] if self.pd_consumer else 0
+            self._global_pending_cycle = bool(
+                communicate or (agreed[3] if self.pd_consumer else 0) or any_pending
+            )
             # Cut on any rank needs group participation. Restore on any rank
             # needs that rank's saved native slots, even with no cut vote.
             identity_only = self.pd_consumer and not (communicate or agreed[3])
             if self._pd_trace_enabled:
-                self._pd_trace_agreement = (incompatible, any_active, rank, tuple(agreed[4:]))
+                self._pd_trace_agreement = (
+                    incompatible, any_active, rank, tuple(agreed[trace_base : trace_base + group.world_size])
+                )
             # Every rank enters this collective only after its preceding model
             # graph completed (the completion wait inside finish). Reading its result
             # therefore also acknowledges completion across the whole group.
@@ -1620,6 +1888,26 @@ class MoETokenCutModelGraph:
                 state.allow_restore_this_forward = False
                 state.apply_compaction_this_forward = False
                 return None
+            if identity_only and use_native_compiled and self.observe_step is None:
+                # Under mode=3 (VLLM_COMPILE), stock's compiled+fused FULL_DECODE_ONLY
+                # ACLGraph serves non-cut steps with full 94-layer operator fusion.
+                state.active = False
+                state.allow_cut_this_forward = False
+                state.allow_restore_this_forward = False
+                state.apply_compaction_this_forward = False
+                if self.frame is not None:
+                    self.frame.last_cuts = ()
+                    self.frame.last_restored = ()
+                if not self._logged_native_identity:
+                    self._logged_native_identity = True
+                    print(
+                        f"[PD_TOKEN_CUT_NATIVE_IDENTITY] mode={context.cudagraph_runtime_mode} "
+                        f"batch_descriptor={context.batch_descriptor}",
+                        flush=True,
+                    )
+                self.replays += 1
+                self.identity_replays += 1
+                return None
         if any(model_inputs.get(name) is not None for name in ("inputs_embeds", "intermediate_tensors")):
             raise RuntimeError("model graph requires token IDs with TP=PP=1")
         metadata = context.attn_metadata
@@ -1629,6 +1917,15 @@ class MoETokenCutModelGraph:
                 if candidate.block_tables.data_ptr() != source.block_tables.data_ptr():
                     raise RuntimeError("model graph currently requires one shared KV block-table layout")
         if self.pd_consumer and self.startup_capture:
+            from vllm.config import CompilationMode
+
+            if runner.compilation_config.mode == CompilationMode.VLLM_COMPILE:
+                # Stock mode=3 native FULL decode graph handles non-cut steps;
+                # only capture the fixed-capacity Work Graph here.
+                return self._run_variant(
+                    runner, context, model_inputs, output_rows, source,
+                    identity_only=False, communicate=False, allow_cut=False, allow_restore=False,
+                )
             # Capture both bodies in the same order on every rank after KV
             # cache initialization. Runtime requests only select cached entries.
             self._run_variant(
@@ -1756,14 +2053,16 @@ class MoETokenCutModelGraph:
                     self._attention_anchors = dict.fromkeys((layers[0], layers[len(layers) // 2], layers[-1]))
                 window_start = perf_counter_ns()
                 self._timing_sample = Counter()
+            # Identity/refill-only kernels do not exchange window messages.
+            # Advance generation BEFORE prepare_caches so reset_layer_controls
+            # writes the new communication generation into device control Tensors.
+            if communicate:
+                if frame.generation + len(frame.layers) >= INT32_MAX:
+                    raise RuntimeError("model graph communication generation exhausted")
+                frame.generation += len(frame.layers)
             frame.prepare_caches(
                 communicate=communicate, allow_cut=allow_cut, allow_restore=allow_restore,
             )
-            # Identity/refill-only kernels do not exchange window messages.
-            # Keep their integer attributes stable so repeated rounds can reuse
-            # task parameters. All ranks advance together on communicating rounds.
-            if communicate:
-                frame.generation += len(frame.layers)
             if timing is not None:
                 update_start = perf_counter_ns()
             runner._update_full_graph_params_if_needed(context, self.capacity, token_cut_phase="before_replay")
@@ -1777,6 +2076,10 @@ class MoETokenCutModelGraph:
             if timing is not None:
                 attention_end = perf_counter_ns()
             result = frame.finish(output, output_rows, verify=self.observe_step is not None)
+            if self._need_update_stream_sync:
+                self._need_update_stream_sync = False
+                if self.update_stream is not None and torch.device(runner.device).type == "npu":
+                    self.update_stream.synchronize()
             if timing is not None:
                 finish_end = perf_counter_ns()
                 timing.record(
