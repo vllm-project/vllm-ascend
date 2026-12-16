@@ -285,8 +285,9 @@ def allocate_urma_host(size: int, *, shared_singleton: bool = False) -> MappedHo
             config.scene = offload.Scene.LOCAL
     except (ImportError, AttributeError) as exc:
         raise RuntimeError("HiSparse URMA prefetch requires a compatible MemFabric AICPU executor") from exc
-    # Check cleanup hooks before acquiring resources, and the copy hook before graph capture.
-    for method in ("uninitialize", "free", "sparse_copy"):
+    # Check cleanup hooks before acquiring resources, and copy/DVA hooks before publishing or capture.
+    required_methods = ("uninitialize", "free", "sparse_copy", "get_dva") if shared_singleton else ("uninitialize", "free", "sparse_copy")
+    for method in required_methods:
         if not callable(getattr(arena, method, None)):
             raise AttributeError(f"MemFabric Offload requires a callable {method}")
     _device_builder()
@@ -456,12 +457,17 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 
 def _try_pd_shared_urma(size: int) -> MappedHostTensor | None:
-    """Roll back only before publishing the pool to the transfer engine."""
+    """Allocate a process-lifetime SHARED+AICPU pool, rolling back only before publication.
+
+    GlobalMemfabricTE.register_buffer pins the first registered host MR for the worker
+    process lifetime without deregistration, so replacing an active owner requires a
+    worker restart rather than in-process teardown.
+    """
     if _pd_urma_owners:
         raise RuntimeError("Restart the D worker before replacing a registered SHARED AICPU pool")
     try:
         return allocate_urma_host(size, shared_singleton=True)
-    except (ImportError, AttributeError, OSError, MemoryError, RuntimeError, ValueError) as exc:
+    except (ImportError, AttributeError, TypeError, OSError, MemoryError, RuntimeError, ValueError) as exc:
         logger.warning("HiSparse PD SHARED+AICPU unavailable (%s). Falling back to SHARED+MTE and AIV.", exc)
         return None
 
