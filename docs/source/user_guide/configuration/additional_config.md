@@ -51,7 +51,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `dump_config`                       | dict | `None`  | Inline msprobe dump configuration. vLLM Ascend will materialize it to a temporary JSON file and pass that file to the debugger. |
 | `dump_config_path`                  | str  | `None`  | Configuration file path for msprobe dump (compatible legacy option).                                      |
 | `enable_shared_expert_dp`           | bool | `False` | Replicate shared-expert weights across TP ranks and run the shared expert with data parallelism. This option is independent of upstream MoE sequence parallelism; either feature or both can be enabled. It improves performance but consumes more memory. |
-| `enable_force_eplb`                 | bool | `False` | Force a deterministic round-robin expert routing to measure the EPLB performance ceiling. **Analysis and profiling only — never enable in production.** It replaces the real MoE router output, so model results and accuracy are invalid. |
+| `enable_force_eplb`                 | bool | `False` | Use synthetic MoE routing for performance analysis. The default target gives round-robin routing. Model outputs are invalid for accuracy evaluation. |
+| `force_eplb_peak_to_mean`           | float | `1.0` | Target ratio of maximum to mean routed assignments per EP rank. Values greater than 1 require `enable_force_eplb` and fixed linear expert placement. See [Synthetic EP Load](../feature_guide/expert_parallelism_load_balancer.md#performance-ceiling-analysis-enable_force_eplb) for limits and measurement. |
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
@@ -166,8 +167,11 @@ No separate owner process is required. The hardware selects A2 AI CPU RDMA,
 A5 AI CPU URMA, or A3 mapped lookup with fused dequantization. The existing
 [independent-owner configuration](../feature_guide/shared_engram.md) remains
 available through `standalone_pool`; do not mix standalone-pool fields with
-worker-pool fields. With neither pool selected, CPU offload continues to use
-HostRegister UVA.
+worker-pool fields. With neither pool selected, DeepSeek V4.1 native MXFP8
+tables on A5 (TP=1, PCP=1, DP>1 without sleep mode) automatically use DeepEP
+shared host storage with NPU-sharded scales when the installed `deep_ep` wheel
+implements `EngramBuffer(use_cpu_rdma_storage=True)`; all other local
+CPU-offload configurations continue to use HostRegister UVA.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

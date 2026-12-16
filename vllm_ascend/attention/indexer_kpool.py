@@ -28,8 +28,9 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
@@ -39,7 +40,6 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.utils import vllm_version_is
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -297,6 +297,10 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
     """Build pool-level addressing for the compressed indexer cache."""
 
     @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec) -> int | None:
+        return max_decode_query_len(vllm_config)
+
+    @classmethod
     def get_cudagraph_support(
         cls,
         vllm_config: VllmConfig,
@@ -390,6 +394,13 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         if not self._indexer_row_sharding_supported(num_rows, graph_capture):
             return None
         num_reqs = common_attn_metadata.num_reqs
+        # With adaptive verification enabled, only pure prefill batches can use row sharding.
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        if getattr(spec, "enable_adaptive_verification", False) and (
+            common_attn_metadata.is_prefilling is None
+            or common_attn_metadata.is_prefilling[:num_reqs].count_nonzero().item() != num_reqs
+        ):
+            return None
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].to(
             dtype=torch.int64, device="cpu"
         )
@@ -689,6 +700,10 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
     """Build independent metadata for the GLM-Next compressor tail."""
 
     @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec) -> int | None:
+        return max_decode_query_len(vllm_config)
+
+    @classmethod
     def get_cudagraph_support(
         cls,
         vllm_config: VllmConfig,
@@ -728,6 +743,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
+        draft_index: int | None = None,
         **kwargs,
     ) -> AscendIndexerKPoolTailMetadata:
         del common_prefix_len, fast_build
@@ -758,9 +774,16 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
                     for name in ("writes", "state", "retained")
                 },
             }
-        retained_width = (
-            min(self.block_size, getattr(write_common, "max_query_len", self.block_size)) if self._lookahead else 0
-        )
+        max_query_len = getattr(write_common, "max_query_len", self.block_size)
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        # V2 builds metadata directly. Only later autoregressive steps are
+        # fixed at one token, even when the initial pass captured one token.
+        if draft_index is None:
+            draft_index = getattr(common_attn_metadata, "draft_index", 0)
+        single_token_draft = draft_index > 0 and max_query_len == 1
+        if getattr(spec, "enable_adaptive_verification", False) and not single_token_draft:
+            max_query_len = max(max_query_len, max_decode_query_len(self.vllm_config))
+        retained_width = min(self.block_size, max_query_len) if self._lookahead else 0
         cann_inputs = build_tail_inputs(
             write_common,
             self._pool_size,
@@ -768,7 +791,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             self._page_rows,
             max(1, retained_width) if self._lookahead else 0,
             self._tail_inputs[key],
-            use_slot_mapping=vllm_version_is("0.34.0"),
+            use_slot_mapping=False,
         )
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,
@@ -794,8 +817,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         draft_index: int,
         **kwargs,
     ) -> AscendIndexerKPoolTailMetadata:
-        del draft_index
-        return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
+        return self.build(0, common_attn_metadata, fast_build=True, draft_index=draft_index, **kwargs)
 
 
 class AscendIndexerKPoolTailBackend(AttentionBackend):
@@ -852,6 +874,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     """
 
     _head_weight_f32: torch.Tensor | None
+    _kg_weight: torch.Tensor | None
 
     def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
         super().__init__()
@@ -901,6 +924,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             )
         self._init_cann_ops()
         self._head_weight_f32 = None
+        self._kg_weight = None
 
     @property
     def topk_output_width(self) -> int:
@@ -920,7 +944,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         return 2 if self.enable_sparse_li_c8 or self.kpool_int8 else 1
 
     def process_weights_after_loading(self) -> None:
-        """Refill the sole derived weight without moving its captured address."""
+        """Refill the derived weights without moving their captured addresses."""
         head_weight = (
             self.wk_weights_proj.weight[self.head_dim :].detach().to(dtype=torch.float32, copy=True).contiguous()
         )
@@ -930,6 +954,61 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._head_weight_f32 = head_weight
         else:
             self._head_weight_f32.copy_(head_weight)
+        tail_cache = self.tail_cache
+        # Only speculative rollback rows are projected here; plain decode
+        # keeps the tail ring at its compress ratio and never reads the
+        # stacked weight, so skip the allocation that would stay unused.
+        # Mirrors the tail metadata builder's `_lookahead` (ring_capacity >
+        # compress_ratio), the condition that makes `retained_indices`
+        # non-None and reaches `_project_tail_key_gate`; keep the two in sync
+        # so that assertion only runs when the stacked weight exists.
+        if getattr(tail_cache, "ring_capacity", 0) <= getattr(tail_cache, "compress_ratio", 0):
+            return
+        # The tail key and gate projections share their input, so stacking the
+        # two [head_dim, hidden] weights along N yields one
+        # [2 * head_dim, hidden] GEMM with no input reshuffle. Concatenate once
+        # here rather than per forward, and refresh in place so the captured
+        # address survives layerwise reloads and refits.
+        kg_weight = torch.cat(
+            (
+                self.wk_weights_proj.weight[: self.head_dim].detach(),
+                self.index_kpool_compress_gate.detach(),
+            ),
+            dim=0,
+        )
+        if self._kg_weight is None:
+            self._kg_weight = kg_weight
+        else:
+            self._kg_weight.copy_(kg_weight)
+
+    def _project_tail_key_gate(
+        self,
+        tail_hidden: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+        norm_bias: torch.Tensor | None,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project the MTP rollback rows into the tail key and gate halves.
+
+        The two projections consume the same hidden rows, so one N-concatenated
+        GEMM replaces the two launches. The tail writeback consumes the result
+        through per-row key/gate strides and a gate pointer that already points
+        at the second half: without a norm both halves are views of the fused
+        buffer, with a norm the key is the layer-normed output (a fresh
+        contiguous tensor) and the gate stays a strided view into the tail of
+        the same buffer.
+        """
+        assert self._kg_weight is not None
+        fused = F.linear(tail_hidden, self._kg_weight).float()
+        # The kernel adds `cols - head_dim` to the gate pointer, so it must
+        # start at the second half rather than at the row start.
+        tail_gate = fused[:, self.head_dim :]
+        if norm_weight is None:
+            return fused, tail_gate
+        # layer_norm accepts the strided slice and returns a contiguous key,
+        # so an explicit .contiguous() here would only add a copy per layer.
+        tail_key = F.layer_norm(fused[:, : self.head_dim], (self.head_dim,), norm_weight, norm_bias, norm_eps)
+        return tail_key, tail_gate
 
     @staticmethod
     def _bound_caches(layer: Any) -> tuple[torch.Tensor, ...]:
@@ -1165,10 +1244,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if tail_metadata.cann_inputs.retained_indices is not None:
             # Re-project the live MTP rollback window missing from CANN state.
             tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-            tail_key = F.linear(tail_hidden, key_weight).float()
-            if norm_weight is not None:
-                tail_key = F.layer_norm(tail_key, (self.head_dim,), norm_weight, norm_bias, norm_eps)
-            tail_gate = F.linear(tail_hidden, gate_weight).float()
+            tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
         self._write_keypool_caches(
             tail_cache,
             indexer_cache,

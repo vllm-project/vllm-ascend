@@ -45,8 +45,10 @@ def test_default_does_not_change_native_cache_contract():
     "connector", [None, "MooncakeConnectorV2", "MooncakePullConnector", "AscendStoreConnector", "MultiConnector"]
 )
 @pytest.mark.parametrize("prefix_caching", [False, True])
-def test_configuration_validation_derives_recoverssm_before_worker_initialization(connector, prefix_caching):
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_configuration_validation_derives_recoverssm_before_worker_initialization(connector, prefix_caching, adaptive):
     config = make_config()
+    config.speculative_config.enable_adaptive_verification = adaptive
     config.cache_config.enable_prefix_caching = prefix_caching
     config.cache_config.mamba_cache_mode = "align" if prefix_caching or connector == "AscendStoreConnector" else "none"
     if connector is not None:
@@ -68,6 +70,7 @@ def test_initialization_requires_speculative_decoding():
 @pytest.mark.parametrize(
     "section,field,value,message",
     [
+        ("mamba_config", "enable_stochastic_rounding", True, "stochastic rounding"),
         ("parallel_config", "pipeline_parallel_size", 2, "PP=1"),
         ("parallel_config", "prefill_context_parallel_size", 2, "requires a KV producer"),
         ("parallel_config", "decode_context_parallel_size", 2, "DCP=1"),

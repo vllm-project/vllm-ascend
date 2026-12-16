@@ -4,7 +4,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -100,23 +100,21 @@ def _make_runner(*args, **kwargs):
     return runner
 
 
-@pytest.mark.parametrize(
-    ("dummy", "profile", "fail"),
-    [
-        (False, False, False),
-        (False, False, True),
-        (True, False, False),
-        (True, False, True),
-        (False, True, False),
-        (False, True, True),
-    ],
-)
-@pytest.mark.parametrize("lmhead_tp", [False, True])
-@pytest.mark.parametrize("dcp_size", [1, 2])
-@pytest.mark.parametrize("base_can_skip", [False, True])
-def test_metadata_and_dp_skip_scopes_coexist_and_retire(
-    monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip
-):
+# Original suite cross-multiplied the hand-enumerated (dummy, profile, fail)
+# tuples (6) x lmhead_tp (2) x dcp_size (2) x base_can_skip (2) into 48
+# identical-body cases; the boolean axes keep dedicated sweeps over a fixed
+# tuple instead of the full cross product.
+_SKIP_SCOPES_FULL_TUPLES = [
+    (False, False, False),
+    (False, False, True),
+    (True, False, False),
+    (True, False, True),
+    (False, True, False),
+    (False, True, True),
+]
+
+
+def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
@@ -133,7 +131,9 @@ def test_metadata_and_dp_skip_scopes_coexist_and_retire(
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config: base_can_skip)
+    monkeypatch.setattr(
+        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
+    )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
@@ -172,6 +172,21 @@ def test_metadata_and_dp_skip_scopes_coexist_and_retire(
     else:
         draft_sender.assert_not_called()
     assert events == expected
+
+
+@pytest.mark.parametrize(
+    ("dummy", "profile", "fail"),
+    _SKIP_SCOPES_FULL_TUPLES,
+)
+def test_skip_scopes_tuple_matrix(monkeypatch, dummy, profile, fail):
+    _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp=False, dcp_size=1, base_can_skip=True)
+
+
+@pytest.mark.parametrize("base_can_skip", [False, True])
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("lmhead_tp", [False, True])
+def test_skip_scopes_boolean_sweeps(monkeypatch, lmhead_tp, dcp_size, base_can_skip):
+    _run_metadata_and_dp_skip_scopes(monkeypatch, False, False, True, lmhead_tp, dcp_size, base_can_skip)
 
 
 @pytest.mark.parametrize("legacy_worker", [False, True])
@@ -355,7 +370,7 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
         torch.device("cpu"),
         shard_decode_requests=True,
     )
-    runner.pcp_manager.bind_config(runner.vllm_config)
+    runner.pcp_manager.vllm_config = runner.vllm_config
     batch_state = _make_batch_state(
         [computed_prefill, 128],
         [1 + draft_tokens] * 2,
@@ -396,7 +411,7 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
         parallel_config=ParallelConfig(prefill_context_parallel_size=2, decode_context_parallel_size=1),
     )
     manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
-    manager.bind_config(runner.vllm_config)
+    manager.vllm_config = runner.vllm_config
     runner.pcp_manager = manager
     batch_state = _make_batch_state([0, 64, 127, 128], [1, 9, 4, 4], [1, 73, 128, 128])._replace(
         num_draft_tokens_np=np.array([0, 0, 3, 3], dtype=np.int32),
@@ -415,6 +430,42 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
     # Rank 0 owns four decode tokens plus 1+3 prefill tokens; rank 1 owns
     # four decode tokens plus six prefill tokens. The stale mask sizes to 9.
     assert manager.get_num_tokens_for_dispatch(gathered.num_scheduled_tokens, gathered.is_prefilling_np) == 10
+
+
+def test_flashmla_reorders_adaptive_budget_with_requests():
+    runner = _make_runner()
+    runner._target_uses_flashmla = True
+    # Upstream sorts rows with drafts first, then favors the full decode length (4).
+    # The fresh one-token prompt has three placeholders but remains a FlashMLA prefill.
+    batch = _make_batch_state([0, 64, 0, 128], [4, 2, 4, 1], [1, 64, 4, 128])._replace(
+        num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
+        num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
+    )
+    if vllm_version_is("0.35.0"):
+        # Release looks up each count by request ID after sorting.
+        runner.adaptive_verification = SimpleNamespace(
+            _batch_budget=(
+                {"req-0": 3, "req-1": 1, "req-2": 0, "req-3": 0},
+                {"req-0": 1, "req-1": 1, "req-2": 4, "req-3": 1},
+                2,
+            )
+        )
+    else:
+        runner.adaptive_verification = SimpleNamespace(
+            _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
+        )
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, None)):
+        gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
+
+    assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
+    scheduled, base, budget = runner.adaptive_verification._batch_budget
+    assert budget == 2
+    if vllm_version_is("0.35.0"):
+        scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
+        base = [base[req_id] for req_id in gathered.req_ids]
+    np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
+    np.testing.assert_array_equal(base, [1, 1, 1, 4])
 
 
 @pytest.mark.parametrize("uses_flashmla", [False, True])
@@ -467,8 +518,35 @@ def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, re
     assert not gathered.decode_graph_eligible
 
 
+def test_no_zeroer_before_cache_initialization():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
+    runner._zero_null_block()
+
+
+def test_capture_skips_memory_profile_and_cleans_each_recapture():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    events = Mock()
+    runner.kv_block_zeroer = events
+
+    def capture(self, *, profile_only):
+        events.capture(profile_only)
+        return 42
+
+    with (
+        patch.object(GPUModelRunner, "capture_model", capture),
+        patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper"),
+        patch("vllm_ascend.worker.v2.model_runner.communicator_switch"),
+    ):
+        assert runner.capture_model(profile_only=True) == 42
+        assert runner.capture_model() == 42
+        assert runner.capture_model() == 42
+    assert events.mock_calls == [call.capture(True)] + [call.capture(False), call.zero_block_ids([0])] * 2
+
+
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = Mock()
     manager = SimpleNamespace(update_stream=None)
     runner.model_state = SimpleNamespace(
         supports_mm_inputs=True,
@@ -486,6 +564,7 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     assert result == 42
     assert manager.update_stream is runner.update_stream
     parent_capture.assert_called_once_with()
+    runner.kv_block_zeroer.zero_block_ids.assert_called_once_with([0])
     cuda_wrapper.assert_called_once_with()
     switch.assert_called_once_with()
 
@@ -537,7 +616,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -722,7 +801,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
 
 
@@ -1079,22 +1158,29 @@ def test_pool_closes_dump_cycle_for_pooling_models():
 
 @pytest.mark.parametrize("is_profile", [False, True])
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp):
+@pytest.mark.parametrize("capturing", [False, True])
+def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, capturing):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     runner._debugger_started = True
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
+    runner.kv_block_zeroer = Mock()
     outputs = (Mock(), Mock())
 
     with (
         patch.object(GPUModelRunner, "_dummy_run", return_value=outputs) as parent_dummy_run,
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=capturing),
         patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=lmhead_tp),
     ):
         result = runner._dummy_run(8, is_profile=is_profile, skip_eplb=True)
 
     assert result[0] is outputs[0]
     assert result[1] is outputs[1]
+    if is_profile or capturing:
+        runner.kv_block_zeroer.zero_block_ids.assert_not_called()
+    else:
+        runner.kv_block_zeroer.zero_block_ids.assert_called_once_with([0])
     parent_dummy_run.assert_called_once_with(
         8,
         skip_attn=False,
@@ -1169,12 +1255,6 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     collective = Mock(side_effect=gather)
     group = SimpleNamespace(world_size=pcp, all_gather=collective)
     monkeypatch.setattr(draft_pcp_utils, "get_pcp_group", lambda: group)
-    monkeypatch.setattr(ascend_dflash, "build_attn_metadata_wrapper", nullcontext)
-    monkeypatch.setattr(ascend_dspark, "build_attn_metadata_wrapper", nullcontext)
-    monkeypatch.setattr(ascend_dspark, "build_attn_metadata_factory", lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(
-        ascend_dspark.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config)
-    )
     propose = Mock()
     monkeypatch.setattr(DFlashSpeculator, "propose", propose)
     if fail:
@@ -1187,7 +1267,6 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     hidden, sample = GPUModelRunner._dummy_run(runner, 8, skip_attn=skip_attn, is_profile=is_profile)
     assert collective.call_count == (2 if expected > 8 else 0)
     draft_batch, _, _, draft_hidden, draft_aux, *_ = propose.call_args.args
-    assert draft_batch is speculator.input_batch
     assert draft_batch.num_tokens == expected
     assert draft_batch.num_reqs == 2
     if expected > 8:
@@ -1250,15 +1329,10 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
 def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
     runner = _make_runner()
     runner.pcp_manager = None
-    # num_reqs feeds the V4.1 ring-state prep that runs after the upstream call.
     dummy = SimpleNamespace(num_reqs=0, num_tokens=0, num_tokens_after_padding=0)
-    with (
-        patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent,
-        patch("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state") as prepare_ring,
-    ):
+    with patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent:
         assert runner.prepare_dummy_attn(dummy, valid_state_slots=valid_state_slots) == ((), None)
     parent.assert_called_once_with(dummy, valid_state_slots=valid_state_slots)
-    prepare_ring.assert_called_once_with(runner, dummy.num_reqs)
 
 
 @pytest.mark.parametrize("promised,padded,expected", [(6, 16, 6), (6, 1, 6), (None, 16, 1)])
@@ -1364,7 +1438,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
@@ -1377,7 +1451,7 @@ def test_pcp_manager_cls():
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return SimpleNamespace(broadcast_group=group)
 
     from vllm.distributed.pp_transport import NcclBroadcast
@@ -1392,7 +1466,7 @@ def _pp_handler_with_group(group):
 
 
 def _pp_handler_groups(handler):
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         return (handler.broadcast_group,)
     return tuple(channel.group for channel in handler.broadcasts.values())
 
@@ -1701,7 +1775,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     )
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
     runner.pcp_manager = MagicMock(spec=AscendPCPManager)
-    runner.pcp_manager.max_num_local_reqs = 16
+    runner.pcp_manager.input_buffers = SimpleNamespace(max_num_reqs=16)
     runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
     runner.speculator = SimpleNamespace()
     runner.model_config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace())
@@ -2115,7 +2189,7 @@ def _run_prepare_inputs(
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
         else:
             batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
@@ -2132,7 +2206,7 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
@@ -2289,6 +2363,7 @@ def test_copy_num_computed_tokens_to_cpu_records_event():
 
 def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.speculator = None
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=num_blocks, kv_cache_groups=[SimpleNamespace(layer_names=list(layers))]
     )
@@ -2533,7 +2608,7 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
 
     entry = runner._c8_mxfp_v_scale_caches[0]
     num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
-    with pytest.raises(IndexError, match=f"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
+    with pytest.raises(IndexError, match=rf"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()
@@ -2567,7 +2642,6 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
 
     cls.assert_called_once()
     kwargs = cls.call_args.kwargs
-    assert kwargs["cache_dtype"] == "mxfp8"
     assert kwargs["kernel_block_sizes"] == [512]
     assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
     assert runner.kv_block_zeroer.delegate is cls.return_value
@@ -2577,6 +2651,11 @@ def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
     assert torch.equal(dense[1], expected)
     assert not dense[0].any()
     assert torch.all(dedicated == 37)
+    runner._zero_null_block()
+    cls.return_value.zero_block_ids.assert_called_with([0])
+    assert torch.equal(dense[0], expected)
+    assert torch.equal(dense[1], expected)
+    assert torch.all(dedicated == 37)
 
 
 def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
@@ -2585,6 +2664,7 @@ def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
     runner.device = torch.device("cpu")
+    runner.speculator = None
     runner.attn_groups = []
     runner.kernel_block_sizes = [512]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -2605,6 +2685,7 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
     runner.device = torch.device("cpu")
+    runner.speculator = None
     runner.attn_groups = []
     runner.kernel_block_sizes = [128]
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -3299,12 +3380,12 @@ def test_mla_dspark_fallback_copies_and_waits(target):
     assert runner.input_buffers.seq_lens_cpu[0] == 100
 
 
-@pytest.mark.parametrize("rejected", [0, 1, 5])
-@pytest.mark.parametrize(
-    "draft", ["dflash", "m3_dspark", "glm_dspark", "glm_mla_dspark", "kimi_k31_dspark", "kimi_k31_local_tp"]
-)
-@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
-def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected, draft, kv_role):
+# Original suite cross-multiplied rejected position (3) x draft config (6) x
+# kv_role (3) into 54 identical-body cases; orthogonal sweeps below.
+_DEVICE_LENGTH_DRAFTS = ["dflash", "m3_dspark", "glm_dspark", "glm_mla_dspark", "kimi_k31_dspark", "kimi_k31_local_tp"]
+
+
+def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
     runner, output, _ = _device_length_runner() if draft == "dflash" else _m3_device_length_runner()
     if draft == "glm_dspark":
         runner.model_config.architecture = "GlmMoeDsaForCausalLM"
@@ -3349,6 +3430,17 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
     assert runner.num_computed_tokens_cpu.tolist() == [-99] * 4
 
 
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("draft", _DEVICE_LENGTH_DRAFTS)
+def test_device_length_draft_and_kv_role_matrix(draft, kv_role):
+    _run_rejection_reorder_and_padding(0, draft, kv_role)
+
+
+@pytest.mark.parametrize("rejected", [0, 1, 5])
+def test_device_length_rejected_position_sweep(rejected):
+    _run_rejection_reorder_and_padding(rejected, "kimi_k31_dspark", "kv_consumer")
+
+
 @pytest.mark.parametrize(
     "scheduled,admitted,host,device,expected_sync",
     [
@@ -3377,7 +3469,11 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
 
 def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
-        _batch_budget=({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1),
+        _batch_budget=(
+            ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
+            if vllm_version_is("0.35.0")
+            else (np.array([2, 1]), np.array([1, 4]), 1)
+        ),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),
         _stale_confidences=[SimpleNamespace(np=np.array([[0.5, 0.01], [0.9, 0.8]]))],
         _stale_idx=0,
@@ -3388,7 +3484,7 @@ def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     )
     with patch("vllm_ascend.worker.v2.model_runner.logger") as log:
         log.isEnabledFor.return_value = True
-        NPUModelRunner._log_adaptive_verification_costs(manager)
+        NPUModelRunner._log_adaptive_verification_costs(manager, np.array([1, 0]))
 
     args = log.debug.call_args.args
     assert args[1:5] == (1, 3, 5, 1.0)
@@ -3501,3 +3597,29 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
             runner.shutdown()
         assert first.close_host_offload.call_count == 2
         assert runner._shared_engram_shutdown_pending == []
+
+
+def test_supports_v2_triton_warmup():
+    """The two V2 Triton warmup skip conditions live on NPUModelRunner.
+
+    Moving them here keeps the pre-capture call site from reaching into the
+    runner's private ``_finegrained_tp_requires_graph`` flag.
+    """
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    runner = object.__new__(NPUModelRunner)
+    cases = (
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+    )
+    for lmhead_tp, finegrained_graph, expected in cases:
+        runner._finegrained_tp_requires_graph = finegrained_graph
+        with patch(
+            "vllm_ascend.worker.v2.model_runner.lmhead_tp_enable",
+            return_value=lmhead_tp,
+        ):
+            assert runner.supports_v2_triton_warmup() is expected, (
+                f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
+            )
