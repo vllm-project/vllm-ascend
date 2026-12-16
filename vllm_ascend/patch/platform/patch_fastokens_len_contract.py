@@ -90,7 +90,8 @@ def apply_fastokens_len_contract_patch() -> None:
             )
         return base + reachable_cache[cache_key]
 
-    _fastokens_len._fastokens_len_contract = True
+    # Assigning an attribute to a plain Callable needs an ignore for mypy.
+    _fastokens_len._fastokens_len_contract = True  # type: ignore[attr-defined]
     TokenizersBackend.__len__ = _fastokens_len
     logger.info("Applied fastokens len() contract patch.")
 
