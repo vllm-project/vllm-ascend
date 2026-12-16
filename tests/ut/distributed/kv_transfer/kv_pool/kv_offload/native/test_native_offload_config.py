@@ -26,6 +26,7 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
     )
     vllm_config = SimpleNamespace(
         cache_config=cache_config,
+        attention_config=SimpleNamespace(hisparse_config=None),
         kv_transfer_config=transfer_config,
         parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
