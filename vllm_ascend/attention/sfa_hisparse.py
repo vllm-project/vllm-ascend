@@ -324,7 +324,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         """This index group's Ascend fused-op state, or ``None`` when disabled."""
         if not self._fused_checked:
             self._fused_checked = True
-            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled, host_block_table
+            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled
 
             if not fused_ops_enabled():
                 self._fused_enabled = False
@@ -337,6 +337,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 self._fused_enabled = True
         if not self._fused_enabled:
             return None
+        # Bind on every call: the one-shot check block above imports the name
+        # only on the first invocation, and a local imported there is unbound
+        # in this frame on every later call (UnboundLocalError at the use below).
+        from vllm_ascend.hisparse.fused_ops import host_block_table
+
         # Resolve per call: a KV-cache rebind creates fresh cache_ops; the
         # configured payload geometry is identical, so re-configuring is a no-op.
         if self.hisparse_cache.runtime.cache_ops is None:
