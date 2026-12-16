@@ -133,7 +133,7 @@ Workflows with a native cron trigger:
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
-| `schedule_lint_image_build.yaml` | `workflow_dispatch`, `push` |
+| `schedule_lint_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_stale_manage.yaml` | `issue_comment` |
 
 Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
@@ -159,6 +159,20 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | `schedule_weekly_test_a3_560t.yaml` | - |
 
 `pr_main2main_command.yml` also patrols the open main2main pull requests every two hours. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
+
+### Lightweight CI images
+
+CI helper jobs use
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`
+for test planning, workflow orchestration, PR automation, artifact processing
+and report uploads. The image supports AMD64 and ARM64.
+
+Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
+to `lite-tools`. Wait for the image to sync to SWR before merging changes that
+require new tools. PRs validate both architectures without publishing.
+
+See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
+for pre-commit images and registry credentials.
 
 ### Authoring a workflow
 

@@ -30,7 +30,6 @@ from vllm_ascend.lora.fused_moe import (
     sync_lora_context,
 )
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
-from vllm_ascend.utils import vllm_version_is
 
 
 def _make_base_layer(*, num_local_experts=256, is_act_and_mul=True, shared_experts=None, use_ep=False):
@@ -105,11 +104,8 @@ def test_build_lora_context_propagates_ep_flag() -> None:
     context = MoELoRAContext(**{field.name: Mock() for field in fields(MoELoRAContext) if field.init})
     with patch.object(FusedMoEWithLoRA, "_build_lora_context", return_value=context):
         out = wrapper._build_lora_context()
-    if vllm_version_is("0.34.0"):
-        assert out is context
-    else:
-        assert isinstance(out, MoELoRAContext)
-        assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
+    assert isinstance(out, MoELoRAContext)
+    assert all(getattr(out, field.name) is getattr(context, field.name) for field in fields(MoELoRAContext))
     assert out.use_ep is True
 
 
@@ -335,6 +331,7 @@ def test_assert_warns_once_for_shared_experts() -> None:
 def test_decode_metadata_refreshes_no_lora(index_mapping, expected_no_lora) -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
     mapping = SimpleNamespace(index_mapping=index_mapping)
+    wrapper._single_lora_mask = None
     with patch.object(PunicaWrapperBase, "update_metadata"):
         wrapper.update_metadata(mapping, [], 2, 100)
     assert wrapper.no_lora is expected_no_lora
@@ -345,8 +342,9 @@ def test_single_lora_mask_follows_token_mapping() -> None:
     wrapper._token_lora_indices = torch.tensor([0, -1, 0, -1])
     wrapper._single_lora_mask = torch.empty(4, 1, dtype=torch.bfloat16)
     wrapper.indices_len = [4, 0, 0, 0]
+    mapping = SimpleNamespace(is_prefill=False, index_mapping=[1, 0, 1, 0])
     with patch.object(PunicaWrapperBase, "_update_base_metadata"):
-        wrapper._update_base_metadata(Mock(), [], 1, 100)
+        wrapper.update_metadata(mapping, [], 1, 100)
     torch.testing.assert_close(
         wrapper._single_lora_mask,
         torch.tensor([[1], [0], [1], [0]], dtype=torch.bfloat16),

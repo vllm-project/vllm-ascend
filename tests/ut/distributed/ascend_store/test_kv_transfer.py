@@ -29,6 +29,7 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm.distributed.kv_events import BlockStored
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -51,11 +52,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend, MmcDirect
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KeyHeadMode,
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
     dcp_write_layout,
     get_bulk_by_memory_location,
+    group_lookup_key_coordinates,
+    key_head_or_tp_rank,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -63,7 +67,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     LayerBatchBuilder,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-from vllm_ascend.utils import vllm_version_is
 
 
 class FakeStore:
@@ -172,6 +175,102 @@ class TestLayerBatchBuilderOffsets(unittest.TestCase):
         np.testing.assert_array_equal(layer_1[0], [3600])
         np.testing.assert_array_equal(layer_1[1], [30])
         np.testing.assert_array_equal(layer_1[2], [530])
+
+
+class TestLookupKeyCoordinates(unittest.TestCase):
+    """Pin the write-side key-coordinate mapping with hand-computed pairs.
+
+    Expected lists below are derived by hand from the DCP grouping rule
+    (idx = tp_rank * pcp_size + pcp_rank, dcp_rank = idx % dcp_size), never
+    from the implementation under test, so a drift on either side fails.
+    Pairs are (head_or_tp_rank, dcp_rank), sorted by (dcp, head).
+    """
+
+    def test_mla_pairs_cover_only_dcp_shards(self):
+        # MLA (put_step == tp_size): the head field is always 0, so the set
+        # is one pair per DCP shard -- identical to the legacy cross product.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 2, 2, 4, put_step=2),
+            [(0, 0), (0, 1), (0, 2), (0, 3)],
+        )
+
+    def test_multi_head_pairs_deduplicate_put_step_replicas(self):
+        # 2 KV heads over TP4: tp ranks {0,1} share head 0, {2,3} share head 1.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 1, 1, put_step=2),
+            [(0, 0), (1, 0)],
+        )
+        # head count >= TP: every rank owns a distinct head.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 2, 1, 1, put_step=1),
+            [(0, 0), (1, 0)],
+        )
+
+    def test_multi_head_pairs_with_dcp(self):
+        # put_step > 1 and dcp > 1 together (review scenario: 2 KV heads over
+        # TP4 with DCP active).
+        # TP4/PCP2/DCP2/put_step=2: idx = tp*2+pcp, dcp = idx%2; each tp pair
+        # spans both dcp shards, so the result is the full 2x2 grid -- the same
+        # set the legacy cross product produced.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 2, 2, put_step=2),
+            [(0, 0), (1, 0), (0, 1), (1, 1)],
+        )
+        # TP4/PCP2/DCP8/put_step=2 (dcp == pcp * tp / 2): idx = tp*2+pcp covers
+        # dcp {0,1,2,3} for tp {0,1} (head 0) and {4,5,6,7} for tp {2,3}
+        # (head 1). The legacy cross product demanded 16 pairs, 8 of them
+        # phantom.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 2, 8, put_step=2),
+            [(0, 0), (0, 1), (0, 2), (0, 3), (1, 4), (1, 5), (1, 6), (1, 7)],
+        )
+
+    def test_sharded_mamba_pairs_follow_the_write_diagonal(self):
+        # TP1/PCP2/DCP2 (minimal reproducer from PR 24102 review): the two
+        # writers publish exactly (0, 0) and (1, 1); the legacy cross product
+        # also demanded (0, 1) and (1, 0), which never exist.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 1, 2, 2),
+            [(0, 0), (1, 1)],
+        )
+        # TP2/PCP2/DCP4 (dcp == pcp * tp): four writers, four diagonal pairs.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 2, 4),
+            [(0, 0), (1, 1), (2, 2), (3, 3)],
+        )
+        # TP2/PCP4/DCP4 (dcp == pcp): idx wraps around the dcp range.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 4, 4),
+            [(0, 0), (4, 0), (1, 1), (5, 1), (2, 2), (6, 2), (3, 3), (7, 3)],
+        )
+        # Without DCP the set degenerates to the plain head range.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 2, 1),
+            [(0, 0), (1, 0), (2, 0), (3, 0)],
+        )
+
+    def test_align_state_pairs_track_tp_rank(self):
+        # dcp == pcp: every TP column covers every shard, i.e. the full
+        # tp x dcp grid the legacy cross product produced.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_RANK, 2, 4, 4),
+            [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2), (0, 3), (1, 3)],
+        )
+        # dcp == pcp * tp: only the per-column diagonal exists; the legacy
+        # cross product asked for 8 pairs, 4 of them phantom.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_RANK, 2, 2, 4),
+            [(0, 0), (0, 1), (1, 2), (1, 3)],
+        )
+
+    def test_kvpp_pairs_use_pcp_major_index(self):
+        # kvpp_rank = pcp_rank * tp_size + tp_rank (PCP-major, unlike idx).
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.PCP_TP_IDX, 2, 2, 1),
+            [(0, 0), (1, 0), (2, 0), (3, 0)],
+        )
+        self.assertEqual(key_head_or_tp_rank(KeyHeadMode.PCP_TP_IDX, 0, 1, 2, 2), 2)
+        self.assertEqual(key_head_or_tp_rank(KeyHeadMode.TP_PCP_IDX, 0, 1, 2, 2), 1)
 
 
 class TestKVTransferThread(unittest.TestCase):
@@ -1755,7 +1854,14 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         aggregator = utils.KVOutputAggregator(expected_finished_count=2)
         metadata = AscendConnectorMetadata(set(), loading_req_ids={"r1"})
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
-        coordinator._pending_imports = {"r1": 16}
+        pending_imports = {"r1": 16}
+        # This test checks completion notification. No real pages need to be restored.
+        if vllm_version_is("0.35.0"):
+            coordinator._pending_imports = pending_imports
+            coordinator.resident_managers = ()
+        else:
+            coordinator._pending_import_tokens = pending_imports
+            coordinator.device_managers = ()
         hisparse = HiSparseConnector.__new__(HiSparseConnector)
         hisparse.connector_scheduler = HiSparseConnectorScheduler.__new__(HiSparseConnectorScheduler)
         hisparse.connector_scheduler.coordinator = coordinator
@@ -1774,8 +1880,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.connector = multi
         scheduler.requests = {"r1": request}
-        if not vllm_version_is("0.34.0"):
-            hisparse.connector_scheduler.requests = {"r1": request}
+        hisparse.connector_scheduler.requests = {"r1": request}
         scheduler._aborted_kv_loads = set()
         scheduler._kv_transfer_req_ids = set()
         scheduler.deferred_loads = {}
@@ -1870,12 +1975,11 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         assert poll(ranks).finished_recving is None
         assert poll(ranks).finished_recving is None
         delayed_store.get.assert_not_called()
-        assert coordinator._pending_imports == {"r1": 16}
+        assert pending_imports == {"r1": 16}
         if abort:
             with patch.object(scheduler, "_connector_finished", return_value=(False, None)):
                 scheduler.finish_requests("r1", RequestStatus.FINISHED_ABORTED)
-            if not vllm_version_is("0.34.0"):
-                hisparse.request_finished_all_groups(request, ([2], [3]))
+            hisparse.request_finished_all_groups(request, ([2], [3]))
             assert scheduler._aborted_kv_loads == {"r1"}
             cache_manager.free.assert_not_called()
             assert pool._async_loading_req_ids == {"r1"}
@@ -1884,17 +1988,12 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         result = poll(ranks)
         assert result.finished_recving == {"r1"}
         assert result.failed_recving == ({"r1"} if any(rank_failures) else set())
-        with patch.object(coordinator, "complete_host_import") as publish:
+        with patch.object(coordinator, "finish_host_import", wraps=coordinator.finish_host_import) as publish:
             scheduler._update_from_kv_xfer_finished(result)
-        if any(rank_failures):
-            publish.assert_not_called()
-        elif vllm_version_is("0.34.0"):
-            publish.assert_called_once_with("r1", 16)
-        else:
-            publish.assert_called_once_with("r1", 16, restore=not abort)
+        publish.assert_called_once_with("r1", failed=any(rank_failures), restore=not abort)
         assert not pool._async_loading_req_ids
         assert pool._failed_external_load_req_ids == ({"r1"} if any(rank_failures) and not abort else set())
-        assert not coordinator._pending_imports
+        assert not pending_imports
         if abort:
             assert not scheduler._aborted_kv_loads
             assert not scheduler.requests

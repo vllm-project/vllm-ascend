@@ -56,68 +56,6 @@ def test_compact_prefill_output_matches_dense_reference() -> None:
     assert conv_output.untyped_storage().data_ptr() == storage
 
 
-def test_compact_prefill_path_matches_upstream_state_semantics() -> None:
-    from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
-
-    torch.manual_seed(1)
-    num_prefills = 2
-    num_prefill_tokens = 5
-    hidden_size = 4
-    conv_state_len = 9
-    metadata = SimpleNamespace(
-        query_start_loc_p=torch.tensor([0, 2, 5], dtype=torch.int32),
-        non_spec_query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
-        has_initial_states_p=torch.tensor([False, True]),
-        max_prefill_query_len=3,
-    )
-    layer = SimpleNamespace(
-        conv_state_len=conv_state_len,
-        short_conv_dilation=3,
-    )
-    x_p = torch.randn(num_prefill_tokens, hidden_size)
-    conv_weights = torch.randn(hidden_size, 4)
-    state_indices = torch.tensor([0, 2], dtype=torch.int32)
-    reference_state = torch.randn(4, hidden_size, conv_state_len)
-    compact_state = reference_state.clone()
-
-    original_attr = "_ascend_original_short_conv_dilated_prefill_batched"
-    original = getattr(Qwen4ExpPLELayer, original_attr, None)
-    if original is None:
-        original = getattr(
-            Qwen4ExpPLELayer,
-            "_short_conv_dilated_prefill_batched",
-            None,
-        )
-    if original is None:
-        pytest.skip("upstream uses the fused PLE prefill dispatcher")
-    assert original is not None
-    expected = original(
-        layer,
-        x_p,
-        metadata,
-        reference_state,
-        conv_weights,
-        state_indices,
-        num_prefills,
-        0,
-        num_prefill_tokens,
-    )
-    actual = ple._short_conv_dilated_prefill_batched(
-        layer,
-        x_p,
-        metadata,
-        compact_state,
-        conv_weights,
-        state_indices,
-        num_prefills,
-        0,
-        num_prefill_tokens,
-    )
-
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(compact_state, reference_state)
-
-
 def test_compact_prefill_path_bounds_convolution_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

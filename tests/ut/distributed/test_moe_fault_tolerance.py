@@ -105,7 +105,7 @@ def test_mega_moe_retry_synchronizes_before_leaving_quarantine(instruction):
     sentinel._requires_restart = False
     sentinel.worker_faulted = True
     sentinel.reset_device = Mock()
-    sentinel._agree_retry_and_release_transfers = Mock(return_value=(False, False, ([], [])))
+    sentinel._agree_retry_and_release_transfers = Mock(return_value=(False, ([], []), True))
     sentinel._restore_after_retry = Mock()
     request = SimpleNamespace(request_id="recovery-test", instruction=instruction)
 

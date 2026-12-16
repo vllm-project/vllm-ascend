@@ -39,6 +39,7 @@ class FakeGitHub:
             "head": {"sha": head},
             "labels": [{"name": name} for name in (labels or [])],
         }
+        self.triagers = {"triager", "maintainer"}
         self.issue_comments = {}
         self.pull_comments = {}
         self.statuses = []
@@ -105,6 +106,9 @@ class FakeGitHub:
 
         if endpoint == "user":
             return {"id": BOT_ID, "login": "ai-bot", "type": "Bot"}
+        if endpoint.startswith(f"{repo}/collaborators/") and endpoint.endswith("/permission"):
+            actor = endpoint.split("/")[-2]
+            return {"permission": "read", "user": {"permissions": {"triage": actor in self.triagers}}}
         if endpoint == f"{repo}/pulls/{pr}":
             return deepcopy(self.pull)
         if endpoint.startswith(f"{repo}/issues/{pr}/comments"):
@@ -194,7 +198,7 @@ class FakeGitHub:
 
 @pytest.fixture
 def env_gh(monkeypatch, tmp_path):
-    """Set standard GitHub env vars, create workspace with allowlist, and patch ai.gh."""
+    """Set standard GitHub env vars, create the review workspace, and patch ai.gh."""
     monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
     monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
     monkeypatch.setenv("GITHUB_RUN_ID", "777")
@@ -211,7 +215,6 @@ def env_gh(monkeypatch, tmp_path):
     (kb / "L0").mkdir()
     (kb / "L1").mkdir()
     (kb / "context").mkdir()
-    (kb / "allowlist.txt").write_text("# ops\nmaintainer\ntriager # inline comment\n")
     (kb / "domains.yaml").write_text("domains:\n  - name: core\n    paths: ['vllm_ascend/*.py']\n")
     (kb / "L0/general.md").write_text("- `general#bug` [Default: MUST-FIX]: Real bug.\n")
     (kb / "L1/checklist.md").write_text("- `L1#style` [Default: SHOULD-FIX]: Keep clean.\n")
@@ -404,9 +407,8 @@ def test_git_fetch_retries_transient_failures(monkeypatch, error, attempts):
     assert waits == list(range(1, attempts))
 
 
-def test_parse_allowlist_and_command_feedback(env_gh):
+def test_command_feedback(env_gh):
     fake, _ = env_gh
-    assert ai.parse_allowlist("# header\nalice\n  bob # maintainer\n\n") == {"alice", "bob"}
 
     comment = fake.add_issue_comment("/ai-review check memory")
     ai.command_feedback(
@@ -593,90 +595,105 @@ def test_review_passed_and_disposition_label(env_gh):
 
 
 def test_authorize_ignores_closed_bot_and_unknown_events(env_gh):
-    fake, ws = env_gh
+    fake, _ = env_gh
     fake.set_labels(ai.AI_REVIEW_LABEL)
-    assert ai.authorize("repos/org/repo", fake.command_event("hello world"), ws) is None
-    assert ai.authorize("repos/org/repo", fake.command_event("/ai-review", actor="bot", actor_type="Bot"), ws) is None
+    assert ai.authorize("repos/org/repo", fake.command_event("hello world")) is None
+    assert ai.authorize("repos/org/repo", fake.command_event("/ai-review", actor="bot", actor_type="Bot")) is None
     fake.pull["state"] = "closed"
-    assert ai.authorize("repos/org/repo", fake.command_event("/ai-review"), ws) is None
-    assert ai.authorize("repos/org/repo", fake.pr_event("labeled"), ws) is None
+    assert ai.authorize("repos/org/repo", fake.command_event("/ai-review")) is None
+    assert ai.authorize("repos/org/repo", fake.pr_event("labeled")) is None
 
 
 def test_authorize_synchronize_and_unlabeled(env_gh):
-    fake, ws = env_gh
+    fake, _ = env_gh
     fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
-    assert ai.authorize("repos/org/repo", fake.pr_event("synchronize"), ws) is None
+    assert ai.authorize("repos/org/repo", fake.pr_event("synchronize")) is None
     assert fake.label_names == {ai.AI_REVIEW_LABEL}
     assert fake.statuses == []
 
     # Removing an unrelated label leaves ai-review intact.
     fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
-    assert ai.authorize("repos/org/repo", fake.pr_event("unlabeled"), ws) is None
+    assert ai.authorize("repos/org/repo", fake.pr_event("unlabeled")) is None
     assert ai.AI_REVIEW_PASSED_LABEL in fake.label_names
 
     # Removing ai-review clears the label but preserves the published commit status.
     fake.statuses.append((HEAD_SHA, "success"))
     fake.set_labels(ai.AI_REVIEW_PASSED_LABEL)
-    assert ai.authorize("repos/org/repo", fake.pr_event("unlabeled"), ws) is None
+    assert ai.authorize("repos/org/repo", fake.pr_event("unlabeled")) is None
     assert fake.label_names == set()
     assert fake.statuses == [(HEAD_SHA, "success")]
 
 
-def test_authorize_labeled_permissions_guide_and_quota_reset(env_gh):
-    fake, ws = env_gh
+def test_authorize_labeled_guide_and_quota_reset(env_gh):
+    fake, _ = env_gh
     fake.set_labels(ai.AI_REVIEW_LABEL)
 
-    # Non-allowlisted actor gets label removed and warning posted.
-    assert ai.authorize("repos/org/repo", fake.pr_event("labeled", actor="outsider"), ws) is None
-    assert ai.AI_REVIEW_LABEL not in fake.label_names
-    assert any(ai.NOTICE_MARKER in c["body"] for c in fake.issue_comments.values())
-
-    # Allowlisted actor first time posts guide and queues review.
-    fake.set_labels(ai.AI_REVIEW_LABEL)
-    req = ai.authorize("repos/org/repo", fake.pr_event("labeled", actor="maintainer"), ws)
+    # GitHub has already authorized the label change.
+    req = ai.authorize("repos/org/repo", fake.pr_event("labeled", actor="triager"))
     assert req["command"] == "labeled"
     guide_body = fake.issue_comments[req["guide_id"]]["body"]
     assert guide_body.startswith(ai.GUIDE_MARKER)
-    assert "**Quick workflow**" in guide_body
-    assert "optional `<focus>`" in guide_body
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in guide_body
+    assert "<details open>\n<summary>How to use AI Review</summary>" in guide_body
+    assert "`/ai-review` as a new PR comment" in guide_body
+    ai.command_feedback("repos/org/repo", req["guide_id"], "CAUTION", "Run failed", "[View run](https://r)")
+    assert "[!WARNING]" not in fake.issue_comments[req["guide_id"]]["body"]
 
     # Reapplying label on a PR with an existing summary resets budget_used without running AI.
     sid, _ = seed_summary(fake, budget_used=15, round_total=15)
-    assert ai.authorize("repos/org/repo", fake.pr_event("labeled", actor="triager"), ws) is None
+    assert ai.authorize("repos/org/repo", fake.pr_event("labeled", actor="triager")) is None
     _, reloaded, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
     assert reloaded["budget_used"] == 0
     assert reloaded["round_total"] == 15
     assert sid in fake.issue_comments
 
 
-def test_authorize_review_and_restart_commands(env_gh):
-    fake, ws = env_gh
-    # Missing ai-review label warns author.
-    ev = fake.command_event("/ai-review", actor="author")
-    assert ai.authorize("repos/org/repo", ev, ws) is None
+@pytest.mark.parametrize("actor", ["author", "triager"])
+def test_authorize_review_requires_label_and_accepts_focus(env_gh, actor):
+    fake, _ = env_gh
+    ev = fake.command_event("/ai-review", actor=actor)
+    assert ai.authorize("repos/org/repo", ev) is None
     assert "Not enabled" in fake.issue_comments[ev["comment"]["id"]]["body"]
+    assert not fake.label_names
 
     fake.set_labels(ai.AI_REVIEW_LABEL)
-    # Non-author non-allowlisted denied.
-    denied = fake.command_event("/ai-review", actor="stranger")
-    assert ai.authorize("repos/org/repo", denied, ws) is None
+    focused = fake.command_event("/ai-review check edge case", actor=actor)
+    req = ai.authorize("repos/org/repo", focused)
+    assert req["command"] == "/ai-review" and req["argument"] == "check edge case"
+    receipt = fake.issue_comments[focused["comment"]["id"]]["body"]
+    assert "Queued (with focus note)" in receipt
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in receipt
+
+
+@pytest.mark.parametrize("command", ["/ai-review", "/ai-review-waive F001 intentional"])
+def test_authorize_rejects_other_readers(env_gh, command):
+    fake, _ = env_gh
+    fake.set_labels(ai.AI_REVIEW_LABEL)
+    denied = fake.command_event(command, actor="stranger")
+    assert ai.authorize("repos/org/repo", denied) is None
     assert "Permission denied" in fake.issue_comments[denied["comment"]["id"]]["body"]
 
-    # Author can run /ai-review with focus note, cannot run /ai-review-restart.
-    focused = fake.command_event("/ai-review check edge case", actor="author")
-    req = ai.authorize("repos/org/repo", focused, ws)
-    assert req["command"] == "/ai-review" and req["argument"] == "check edge case"
-    assert "Queued (with focus note)" in fake.issue_comments[focused["comment"]["id"]]["body"]
 
-    denied_restart = fake.command_event("/ai-review-restart", actor="author")
-    assert ai.authorize("repos/org/repo", denied_restart, ws) is None
-    assert "Permission denied" in fake.issue_comments[denied_restart["comment"]["id"]]["body"]
+def test_restart_requires_label_permission_even_for_author(env_gh):
+    fake, _ = env_gh
+    fake.set_labels(ai.AI_REVIEW_LABEL)
+    denied = fake.command_event("/ai-review-restart")
+    assert ai.authorize("repos/org/repo", denied) is None
+    assert "Permission denied" in fake.issue_comments[denied["comment"]["id"]]["body"]
 
-    # Allowlisted operator can run /ai-review-restart.
-    restart = fake.command_event("/ai-review-restart fresh look", actor="maintainer")
-    req_r = ai.authorize("repos/org/repo", restart, ws)
-    assert req_r["command"] == "/ai-review-restart" and req_r["argument"] == "fresh look"
-    assert "Queued (restart)" in fake.issue_comments[restart["comment"]["id"]]["body"]
+    fake.triagers.add("author")
+    fake.set_labels()
+    disabled = fake.command_event("/ai-review-restart")
+    assert ai.authorize("repos/org/repo", disabled) is None
+    assert "Not enabled" in fake.issue_comments[disabled["comment"]["id"]]["body"]
+
+    fake.set_labels(ai.AI_REVIEW_LABEL)
+    restart = fake.command_event("/ai-review-restart fresh look")
+    req = ai.authorize("repos/org/repo", restart)
+    assert req["command"] == "/ai-review-restart" and req["argument"] == "fresh look"
+    receipt = fake.issue_comments[restart["comment"]["id"]]["body"]
+    assert "Queued (restart)" in receipt
+    assert f"[View run]({ai.actions_run_url()})\n\n> [!WARNING]\n" in receipt
 
 
 def seed_open_findings(fake):
@@ -702,18 +719,18 @@ def seed_open_findings(fake):
 
 
 def test_authorize_waive_same_head_and_cross_commit(env_gh):
-    fake, ws = env_gh
+    fake, _ = env_gh
     seed_open_findings(fake)
 
     # Missing reason rejected.
     no_reason = fake.command_event("/ai-review-waive F001", actor="author")
-    assert ai.authorize("repos/org/repo", no_reason, ws) is None
+    assert ai.authorize("repos/org/repo", no_reason) is None
     assert "Waiver rejected" in fake.issue_comments[no_reason["comment"]["id"]]["body"]
 
     # Waive F001 on a NEWER head: updates finding/thread/summary, does NOT touch pass label or commit status.
     fake.pull["head"]["sha"] = HEAD_SHA_2
     waive1 = fake.command_event("/ai-review-waive F001 intentional design", actor="author")
-    assert ai.authorize("repos/org/repo", waive1, ws) is None
+    assert ai.authorize("repos/org/repo", waive1) is None
     assert "Waiver applied to `F001`" in fake.issue_comments[waive1["comment"]["id"]]["body"]
     assert fake.resolved_threads == ["T1"]
     assert fake.statuses == []
@@ -724,7 +741,7 @@ def test_authorize_waive_same_head_and_cross_commit(env_gh):
     # A long reason should still fit in its thread when the bot stores the exact evidence.
     reason = "Accepted risk. See the caller. -->\n" * 1000
     waive_all = fake.command_event(f"/ai-review-waive all {reason.strip()}", actor="maintainer")
-    assert ai.authorize("repos/org/repo", waive_all, ws) is None
+    assert ai.authorize("repos/org/repo", waive_all) is None
     assert fake.resolved_threads == ["T1", "T2"]
     sid, waived, threads = ai.load_state("repos/org/repo", 42, BOT_ID)
     assert f"[Waived by maintainer]({waive_all['comment']['html_url']})" in fake.issue_comments[sid]["body"]
@@ -736,11 +753,11 @@ def test_authorize_waive_same_head_and_cross_commit(env_gh):
 
 
 def test_batch_waiver_validates_all_rows_before_writing(env_gh):
-    fake, ws = env_gh
+    fake, _ = env_gh
     seed_open_findings(fake)
     for invalid in ("F001 duplicate", "F002", "all invalid", "F003 missing"):
         event = fake.command_event(f"/ai-review-waive\nF001 valid\n{invalid}")
-        ai.authorize("repos/org/repo", event, ws)
+        ai.authorize("repos/org/repo", event)
         assert "Waiver rejected" in fake.issue_comments[event["comment"]["id"]]["body"]
     assert len(fake.pull_comments) == 2
     assert not fake.resolved_threads and not fake.statuses
@@ -768,7 +785,7 @@ def test_unchanged_pr_preserves_history_and_quota_without_inference(tmp_path, mo
 
 @pytest.mark.parametrize("drift", ["none", "push", "unlabeled", "closed"])
 def test_batch_waiver_tracks_individual_reasons_and_rechecks_gate(env_gh, monkeypatch, drift):
-    fake, ws = env_gh
+    fake, _ = env_gh
     seed_open_findings(fake)
     save_summary = ai.save_summary
 
@@ -783,7 +800,7 @@ def test_batch_waiver_tracks_individual_reasons_and_rechecks_gate(env_gh, monkey
 
     monkeypatch.setattr(ai, "save_summary", save_then_change_pr)
     event = fake.command_event("/ai-review-waive\r\nF002 second reason\r\nF001 first reason")
-    ai.authorize("repos/org/repo", event, ws)
+    ai.authorize("repos/org/repo", event)
     _, state, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
     assert [f["evidence"] for f in state["findings"]] == ["first reason", "second reason"]
     assert state["round_history"][-1]["waived"] == ["F001", "F002"]
@@ -793,9 +810,11 @@ def test_batch_waiver_tracks_individual_reasons_and_rechecks_gate(env_gh, monkey
     assert (ai.AI_REVIEW_PASSED_LABEL in fake.label_names) == (drift == "none")
 
 
-def test_authorize_clean_removes_only_ai_comments(env_gh):
-    fake, ws = env_gh
-    fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
+@pytest.mark.parametrize("enabled", [True, False])
+def test_authorize_clean_removes_only_ai_comments(env_gh, enabled):
+    fake, _ = env_gh
+    if enabled:
+        fake.set_labels(ai.AI_REVIEW_LABEL, ai.AI_REVIEW_PASSED_LABEL)
     guide = fake.add_issue_comment(f"{ai.GUIDE_MARKER}\nGuide", login="ai-bot", user_id=BOT_ID, user_type="Bot")
     summary_id, _ = seed_summary(fake)
     human_issue = fake.add_issue_comment("Normal PR comment", login="author")
@@ -805,12 +824,12 @@ def test_authorize_clean_removes_only_ai_comments(env_gh):
 
     # Author cannot clean.
     denied = fake.command_event("/ai-review-clean", actor="author")
-    assert ai.authorize("repos/org/repo", denied, ws) is None
+    assert ai.authorize("repos/org/repo", denied) is None
     assert "Permission denied" in fake.issue_comments[denied["comment"]["id"]]["body"]
 
-    # Allowlisted cleans all AI comments and passed label, leaving human comments untouched.
-    clean_ev = fake.command_event("/ai-review-clean", actor="maintainer")
-    assert ai.authorize("repos/org/repo", clean_ev, ws) is None
+    # A triager can remove AI comments and the passed label while preserving human comments.
+    clean_ev = fake.command_event("/ai-review-clean", actor="triager")
+    assert ai.authorize("repos/org/repo", clean_ev) is None
     assert guide["id"] not in fake.issue_comments and summary_id not in fake.issue_comments
     assert human_issue["id"] in fake.issue_comments
     assert ai_root["id"] not in fake.pull_comments and ai_reply["id"] not in fake.pull_comments
@@ -1514,7 +1533,11 @@ def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
             {"id": "F002", "pending_comments": []},
         ]
     }
-    long_evidence = "Downgraded after checking callers. " + ("Detail sentence. " * 20)
+    # Comfortably above REPLY_FOLD_CHARS so the reply folds into <details>;
+    # the assert pins the coupling so raising the threshold again cannot
+    # silently break this expectation (#25685 did exactly that).
+    long_evidence = "Downgraded after checking callers. " + ("Detail sentence. " * 40)
+    assert len(long_evidence) > ai.REPLY_FOLD_CHARS
     result = {
         "summary": "- Resolved F001, downgraded F002.",
         "elapsed": 25,
@@ -1614,6 +1637,7 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
     assert fake.statuses == [(HEAD_SHA, "pending"), (HEAD_SHA, "success")]
     cmd_body = fake.issue_comments[cmd_comment["id"]]["body"]
     assert "**AI Review · Round 1 completed" in cmd_body
+    assert "[!WARNING]" not in cmd_body
     assert "<summary>Review focus</summary>\n\nChecking a.py." in cmd_body
     assert "<summary>Round 1 summary</summary>" in cmd_body
 

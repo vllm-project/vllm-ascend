@@ -2,10 +2,26 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
+    # String registrations keep model imports lazy in non-worker processes.
+    ModelRegistry.register_model(
+        "HYV4FlashForCausalLM",
+        "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "HYV4FlashVLForConditionalGeneration",
+        "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
+    )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )
+    # Ascend's DFly draft requires the target-specific Ascend speculator config.
+    from vllm.v1.worker.gpu.spec_decode import speculator_config
+
+    target_configs = getattr(speculator_config, "_CONFIG_BY_TARGET_MODEL_TYPE", {}).get("dfly", {})
+    if "hy_v4_flash" in target_configs:
+        target_configs["hy_v4_flash"] = "vllm_ascend.models.hy_v4_flash.dfly_config.AscendFlashDFlyConfig"
     ModelRegistry.register_model(
         "Qwen4ExpForCausalLM",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForCausalLM",

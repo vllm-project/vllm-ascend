@@ -242,6 +242,7 @@ def test_qwen4_qsa_shared_groups_reject_split_cache_roles():
 
 
 def test_native_replay_refreshes_qsa_tables(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.models.qwen4_exp.model_state.use_qwen4_compatibility_backend", lambda: True)
     monkeypatch.setattr(
         "vllm_ascend._310p.models.qwen4_exp.model_state.get_ascend_config",
         lambda: SimpleNamespace(enable_native_sparse_attention=True),
@@ -419,6 +420,7 @@ def test_native_single_ids_matches_ple_with_eos_and_overflow():
 
 
 def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.models.qwen4_exp.model_state.use_qwen4_compatibility_backend", lambda: True)
     monkeypatch.setattr(
         "vllm_ascend._310p.models.qwen4_exp.model_state.get_ascend_config",
         lambda: SimpleNamespace(enable_native_sparse_attention=True),
