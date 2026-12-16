@@ -20,6 +20,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from numpy.typing import NDArray
 
 ROOT = Path(__file__).resolve().parents[3]
 OP_DIR = ROOT / "vllm_ascend/ops/triton/linearnorm"
@@ -1513,11 +1514,13 @@ class DirectGroupedTests(unittest.TestCase):
                     raw = [torch.tensor(rng.normal(size=256), dtype=torch.bfloat16) for _ in range(2)]
                     weights = [_array((x.float() + 1).to(x.dtype).float().numpy()) for x in raw]
                     cache = np.array(rng.normal(size=(257, 72)), dtype=np.float32)
-                    backing = np.full((3, 2), 999, dtype=np.int64)
+                    backing: NDArray[np.int64] = np.full((3, 2), 999, dtype=np.int64)
                     backing[: len(positions), 0] = positions
                     inputs = [qkv, cache, backing]
                     original = [x.tobytes() for x in inputs]
-                    outputs = [np.full(n * 256, np.nan, dtype=np.float32) for n in (hq, hkv, hkv, hq)]
+                    outputs: list[NDArray[np.float32]] = [
+                        np.full(n * 256, np.nan, dtype=np.float32) for n in (hq, hkv, hkv, hq)
+                    ]
                     ptrs = [_Pointer(x, np.zeros(x.size, dtype=np.int32)) for x in inputs + outputs]
                     for head in range(max(hq, hkv) if grouped else 1):
                         ns["_process_single_row"](

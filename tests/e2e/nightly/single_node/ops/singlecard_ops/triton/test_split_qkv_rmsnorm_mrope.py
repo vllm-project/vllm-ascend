@@ -1,5 +1,6 @@
 import gc
 import importlib
+from typing import TypedDict
 
 import pytest
 import torch
@@ -546,6 +547,16 @@ def test_adaptive_routes_and_remainders(monkeypatch, direct, block_m, heads, tok
     _assert_copy_exact(actual[3], gate.reshape(tokens, qsize))
 
 
+class _GateGeometry(TypedDict):
+    num_q_heads: int
+    num_kv_heads: int
+    head_size: int
+    eps: float
+    mrope_section: list[int]
+    is_interleaved: bool
+    rope_dim: int
+
+
 def _gate_case(rows):
     torch.manual_seed(23)
     heads, kv_heads, width = 12, 1, 256
@@ -556,7 +567,7 @@ def _gate_case(rows):
     storage.sub_(3)
     positions = storage[:, :rows]
     gathered = cache[positions.clamp(0, cache.shape[0] - 1)]
-    geometry = dict(
+    geometry: _GateGeometry = dict(
         num_q_heads=heads,
         num_kv_heads=kv_heads,
         head_size=width,
