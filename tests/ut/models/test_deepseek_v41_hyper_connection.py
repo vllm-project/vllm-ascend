@@ -596,7 +596,9 @@ def test_v41_dspark_decoder_uses_draft_experts_instead_of_target_config():
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(n_routed_experts=384)),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
-        speculative_config=SimpleNamespace(draft_model_config=SimpleNamespace(hf_text_config=draft)),
+        speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False, draft_model_config=SimpleNamespace(hf_text_config=draft)
+        ),
         quant_config=None,
     )
 

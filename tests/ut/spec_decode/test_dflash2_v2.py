@@ -513,6 +513,7 @@ def test_lilicorr_uses_ascend_dflash_runtime_hooks():
 @pytest.mark.parametrize("head_mode", [None, *VocabParallelMode])
 def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_mode, head_mode):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
+    speculator.context_kv_only = False
     embedding = SimpleNamespace(parallel_mode=embedding_mode)
     model = SimpleNamespace(lm_head=SimpleNamespace(parallel_mode=head_mode))
     target, layers = object(), {"target.0"}
@@ -550,6 +551,7 @@ def test_lilicorr_requires_enforce_eager(monkeypatch):
     )
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
 
+    speculator.context_kv_only = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=True)
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert calls == [CUDAGraphMode.NONE]

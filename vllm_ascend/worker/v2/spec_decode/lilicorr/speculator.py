@@ -24,7 +24,7 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # DFlash2 supports ACL graphs, but LiLiCorr's scoring path still
         # requires eager execution. Keep this restriction local to LiLiCorr.
-        if getattr(self, "context_kv_only", False) is not True and not self.speculative_config.enforce_eager:
+        if not self.context_kv_only and not self.speculative_config.enforce_eager:
             raise NotImplementedError("LiLiCorr does not currently support graph mode; please enable enforce_eager.")
         super().init_cudagraph_manager(CUDAGraphMode.NONE)
 
@@ -33,7 +33,7 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
         target_model: torch.nn.Module,
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
-        if getattr(self, "context_kv_only", False) is True:
+        if self.context_kv_only:
             # Context-KV-only prefill never scores or samples candidates; reuse
             # the common Ascend DFlash loader before LiLiCorr's candidate
             # target-embedding and LM-head checks.

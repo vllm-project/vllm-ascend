@@ -106,7 +106,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             model,
             self.vllm_config,
             getattr(self, "draft_model_config", None),
-            context_kv_only=getattr(self, "context_kv_only", False),
+            context_kv_only=self.context_kv_only,
         )
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
@@ -128,7 +128,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         (``max_num_reqs * num_speculative_steps``) into the LM-head
         collectives, then the logits are trimmed back to the real rows.
         """
-        if not lmhead_tp_enable() or getattr(self, "context_kv_only", False) is True:
+        if not lmhead_tp_enable() or self.context_kv_only:
             return
 
         original = model.compute_draft_logits

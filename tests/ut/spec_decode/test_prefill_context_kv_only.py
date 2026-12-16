@@ -76,12 +76,9 @@ def test_qwen3_dflash_keeps_ascend_k_norm():
     )
 
 
-def test_qwen3_dflash_unannotated_fallbacks():
+def test_glm5_keeps_all_draft_weights():
     glm5 = _new(Glm5DSparkForCausalLM, model=_mod(context_proj=_lin(), mlp=_lin()))
     _assert_retained(glm5, (glm5.model.context_proj.weight, glm5.model.mlp.weight), ())
-    no_fused = type("_NoFused", (DFlashQwen3Model,), {"_build_fused_kv_buffers": _fn()})
-    q_sub = _new(no_fused, hidden_norm=nn.LayerNorm(4), mlp=_lin())
-    _assert_retained(q_sub, (q_sub.hidden_norm.weight, q_sub.mlp.weight), ())
 
 
 @pytest.mark.parametrize("ckv", [False, True])
@@ -157,6 +154,23 @@ def _run_kv_cache_init(monkeypatch, names: tuple[str, ...], speculator: Any, spe
     return r, init_backend
 
 
+def _build_metadata(r, blocks, slots):
+    starts = _t([0, 1])
+    return attn_utils.build_attn_metadata(
+        attn_groups=r.attn_groups,
+        num_reqs=1,
+        num_tokens=1,
+        query_start_loc_gpu=starts,
+        query_start_loc_cpu=starts,
+        max_query_len=1,
+        seq_lens=_t([1]),
+        max_seq_len=1,
+        block_tables=tuple(_t([[block]]) for block in blocks),
+        slot_mappings=_t(slots),
+        kv_cache_config=r.kv_cache_config,
+    )
+
+
 def test_mrv2_import_and_kv_init_without_speculation(monkeypatch):
     """MRV2 modules import cleanly and KV init preserves the option-off path on both pins."""
     import importlib
@@ -174,20 +188,7 @@ def test_mrv2_import_and_kv_init_without_speculation(monkeypatch):
     r, init_backend = _run_kv_cache_init(monkeypatch, ("target.0",), speculator=None, spec_cfg=None)
     assert [len(g[0].metadata_builders) for g in r.attn_groups] == [1]
     assert init_backend.call_args.kwargs["no_attn_metadata_layer_names"] == set()
-    starts = _t([0, 1])
-    meta = attn_utils.build_attn_metadata(
-        attn_groups=r.attn_groups,
-        num_reqs=1,
-        num_tokens=1,
-        query_start_loc_gpu=starts,
-        query_start_loc_cpu=starts,
-        max_query_len=1,
-        seq_lens=_t([1]),
-        max_seq_len=1,
-        block_tables=(_t([[20]]),),
-        slot_mappings=_t([[7]]),
-        kv_cache_config=r.kv_cache_config,
-    )
+    meta = _build_metadata(r, blocks=[20], slots=[[7]])
     assert meta == {"target.0": (20, 7)}
 
 
@@ -230,22 +231,7 @@ def test_initialize_kv_cache_forwards_no_attn_metadata_layer_names(
     assert [len(g[0].metadata_builders) for g in r.attn_groups] == [expect_draft, 1]
     assert init_backend.call_args.kwargs["draft_layer_names"] == {"draft.0"}
     assert init_backend.call_args.kwargs["no_attn_metadata_layer_names"] == ({"draft.0"} if prefill_only else set())
-    starts = _t([0, 1])
-    kwargs = dict(
-        num_reqs=1,
-        num_tokens=1,
-        query_start_loc_gpu=starts,
-        query_start_loc_cpu=starts,
-        max_query_len=1,
-        seq_lens=_t([1]),
-        max_seq_len=1,
-        block_tables=(_t([[10]]), _t([[20]])),
-        slot_mappings=_t([[3], [7]]),
-        kv_cache_config=r.kv_cache_config,
-    )
-    if prefill_only:
-        assert attn_utils.build_attn_metadata(attn_groups=r.attn_groups[:1], dcp_local_seq_lens=_t([1]), **kwargs) == {}
-    meta = attn_utils.build_attn_metadata(attn_groups=r.attn_groups, **kwargs)
+    meta = _build_metadata(r, blocks=[10, 20], slots=[[3], [7]])
     assert meta == ({"draft.0": (10, 3), "target.0": (20, 7)} if expect_draft else {"target.0": (20, 7)})
 
 

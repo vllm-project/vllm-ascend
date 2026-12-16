@@ -518,10 +518,11 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     quant_config = object()
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(
                 hf_text_config=config,
                 hf_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
-            )
+            ),
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -590,10 +591,11 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     quant_config = SimpleNamespace(get_name=lambda: runtime_quant_method)
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(
                 hf_text_config=config,
                 hf_config=SimpleNamespace(quantization_config=quantization_config),
-            )
+            ),
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),

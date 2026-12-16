@@ -108,7 +108,7 @@ def _duplicate_context_wkv_weights(
 
 def _init_draft_oproj_pool(layers: nn.ModuleDict, vllm_config: VllmConfig) -> OProjBufferPool:
     pool = OProjBufferPool()
-    if getattr(vllm_config.speculative_config, "prefill_context_kv_only", False) is True:
+    if vllm_config.speculative_config.prefill_context_kv_only:
         return pool
     for layer in layers.values():
         impl = layer.self_attn.dsa_attn.dsa_attn.impl
@@ -123,9 +123,7 @@ def _context_kv_layer_modules(layers: nn.ModuleDict) -> Iterable[nn.Module]:
         attn = layer.self_attn
         yield attn.kv_norm
         yield attn.dsa_attn.swa_cache_layer
-        cache_attention = getattr(attn.dsa_attn, "dsa_attn", None)
-        if isinstance(cache_attention, nn.Module):
-            yield cache_attention
+        yield attn.dsa_attn.dsa_attn
 
 
 class DeepseekV4DSparkModel(nn.Module):

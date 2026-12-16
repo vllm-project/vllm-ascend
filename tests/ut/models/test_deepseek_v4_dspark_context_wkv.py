@@ -28,6 +28,7 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch):
     quant_config = object()
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(hf_config=config),
         ),
         model_config=SimpleNamespace(dtype=torch.float16),

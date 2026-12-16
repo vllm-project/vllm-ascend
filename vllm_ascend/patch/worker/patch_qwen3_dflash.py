@@ -87,11 +87,6 @@ def precompute_and_store_context_kv(
 
 
 def context_kv_modules(self) -> list[torch.nn.Module]:
-    if not hasattr(self, "_num_attn_layers"):
-        self._build_fused_kv_buffers()
-    if not hasattr(self, "_attn_layers") or not hasattr(self, "_context_qkv_projs"):
-        # A custom writer may skip the base projection setup entirely.
-        return [self]
     # The NPU writer applies each layer's K norm to the upstream projection.
     # Sunset: retire alongside precompute_and_store_context_kv once Ascend
     # adopts upstream's fused K-norm/RoPE context writer or upstream exposes

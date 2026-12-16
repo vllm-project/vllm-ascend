@@ -389,9 +389,6 @@ def build_attn_metadata(
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
     attn_groups = [groups_with_metadata_builders(groups) for groups in attn_groups]
-    # An empty cache-group list still goes through DCP config validation.
-    if attn_groups and not any(attn_groups):
-        return {}
 
     if seq_lens_np is None:
         if seq_lens_cpu_upper_bound is not None:
