@@ -561,6 +561,8 @@ if __name__ == "__main__":
         process.start()
     for process in processes:
         process.join()
+    if any(process.exitcode != 0 for process in processes):
+        raise SystemExit(1)
 ```
 
 The launcher passes visible devices, engine port, global DP size, DP rank, DP
