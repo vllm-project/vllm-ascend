@@ -1,0 +1,6 @@
+pr: 26471
+entries:
+  - category: breaking
+    text: Mooncake block-key layerwise KV pooling now defaults `layerwise_prefetch_layers` to `1` (previously `2`). Explicitly configured values keep working unchanged; set `"layerwise_prefetch_layers": 2` to restore the previous prefetch depth.
+  - category: bugfix
+    text: Users should be aware that invalid `layerwise_prefetch_layers` values (booleans, floats such as `1.5`, non-numeric strings, zero, negatives) and `use_layerwise=true` on backends without layerwise support (such as `yuanrong`) now fail fast at startup with a clear error, instead of being silently truncated or surfacing late as a hang or an unrelated error.
