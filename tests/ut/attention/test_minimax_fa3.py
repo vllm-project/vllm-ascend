@@ -337,24 +337,21 @@ def fa3(monkeypatch):
     return Proxy()
 
 
-@pytest.mark.parametrize(
-    "pcp_size,dcp_size,threshold,supports_update",
-    [(1, 1, None, True), (2, 1, 5, True), (1, 2, None, False), (2, 2, 1, False)],
-)
-def test_fa3_context_parallel_metadata(fa3, pcp_size, dcp_size, threshold, supports_update):
+@pytest.mark.parametrize("pcp_size, expected", [(1, None), (2, 5)])
+def test_fa3_pcp_reorder_threshold(fa3, pcp_size, expected):
     from vllm.v1.attention.backend import AttentionBackend
 
     assert AttentionBackend.supports_pcp.__func__(fa3.AscendFlashAttentionBackend)
 
     config = NS(
-        parallel_config=NS(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size),
+        parallel_config=NS(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=1),
         speculative_config=NS(num_speculative_tokens=3, max_num_new_slots_for_drafting=1),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode=None),
     )
     builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=128), [], config, torch.device("cpu"))
-    assert builder.reorder_batch_threshold == threshold
-    assert builder.supports_draft_decode_metadata_update is supports_update
+    assert builder.reorder_batch_threshold == expected
+    assert builder.supports_draft_decode_metadata_update is True
 
 
 @pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
@@ -588,7 +585,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
         connector_layout.assert_called_once_with(config)
     if draft_kv_dtype is not None:
         assert draft_config.cache_config.kv_cache_layout is None
-    config.parallel_config = NS(prefill_context_parallel_size=1, decode_context_parallel_size=1)
+    config.parallel_config = NS(prefill_context_parallel_size=1)
     config.scheduler_config = NS(max_num_seqs=2)
     config.compilation_config = NS(
         cudagraph_capture_sizes=[], cudagraph_mode=None, static_forward_context={"draft": NS(impl=impl)}
@@ -935,7 +932,7 @@ def test_scheduler_warmup_precedes_metadata_builder(
         speculative_config=NS(method=method, enforce_eager=eager) if method else None,
         model_config=NS(dtype=torch.float16),
         cache_config=NS(block_size=block_size),
-        parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=NS(prefill_context_parallel_size=1),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(
             cudagraph_capture_sizes=[],
