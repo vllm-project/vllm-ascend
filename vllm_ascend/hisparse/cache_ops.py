@@ -55,11 +55,7 @@ class ResolverWorkspace:
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
         self.native = _load_resolver()
-        size = (
-            self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
-            if device.type == "npu"
-            else 0
-        )
+        size = self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
         self.aclnn_workspace = torch.empty(size, dtype=torch.uint8, device=device) if size else None
         # One resolved Host row per selected token, not per Hot-cache slot.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
