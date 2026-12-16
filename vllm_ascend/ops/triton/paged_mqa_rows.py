@@ -178,7 +178,7 @@ def gather_c2_prefill(cache, positions, metadata, pitch, topk, lengths):
     segments = table.new_empty((requests * pages_per_req, 4))
     tokens = positions.numel()
     starts, stops, visible = positions.new_empty((3, tokens), dtype=torch.int32).unbind()
-    _c2_bounds_kernel[(32,)](
+    _c2_bounds_kernel[(_MQA_MAX_ROW_PROGRAMS,)](
         metadata.query_start_loc,
         metadata.cache_seq_lens,
         positions,
