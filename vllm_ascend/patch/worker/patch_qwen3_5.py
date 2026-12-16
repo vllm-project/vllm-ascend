@@ -351,6 +351,8 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         )
         shard_gdn_heads_over_pcp(attn, parallel, head_parallel_group=group)
         attn.use_packed_gdn = packed
+        # Pipeline stages without SP need all rank-local rows after the joint reduction.
+        attn.gather_pcp_output = attn.out_proj.reduce_results
     if not enable_dense_sp(vllm_config) or self.use_attn_reduce_scatter_for_moe:
         return
     # Dense FlashComm SP reuses the upstream SP-MoE layer contract: the flag

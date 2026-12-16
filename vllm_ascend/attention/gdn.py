@@ -589,7 +589,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         use_combined_scatter = (
             pcp_group is not None
             and metadata is not None
-            and not self.out_proj.reduce_results
+            and (not self.out_proj.reduce_results or getattr(self, "gather_pcp_output", False))
+            and getattr(metadata, "pcp_scatter_idx", None) is not None
             and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
@@ -677,7 +678,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            if use_combined_scatter:
+            if use_combined_scatter and not getattr(self, "gather_pcp_output", False):
                 assert metadata is not None
                 scattered_core_attn_out = torch.empty(
                     (
@@ -747,6 +748,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             out, _ = self.out_proj(core_attn_out)
             if pcp_group is not None:
                 out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+        if use_combined_scatter and getattr(self, "gather_pcp_output", False):
+            out = self.out_proj.tp_group.all_gather(out, dim=0)
         if output is not None:
             output[: out.shape[0]] = out
         return out
