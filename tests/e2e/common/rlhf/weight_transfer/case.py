@@ -20,6 +20,7 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     expand_fused_expert_params,
     expand_minimax_m3_params,
     kimi_k3_parameter_shapes,
+    kimi_k31_checkpoint_name,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -71,6 +72,8 @@ class WeightUpdateModelCase:
 
     # Enumerate checkpoint shapes without importing training kernels.
     checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
+
+    max_model_len: int = 1024
 
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
@@ -401,6 +404,45 @@ KIMI_K3_CASE = WeightUpdateModelCase(
 )
 
 
+_KIMI_K31_MODEL = "moonshotai/Kimi-K3.1-Pro"
+KIMI_K31_CASE = replace(
+    KIMI_K3_CASE,
+    id="kimi-k3.1-pro-kda-dsa",
+    model=_KIMI_K31_MODEL,
+    checkpoint_name_map=kimi_k31_checkpoint_name,
+    hf_overrides={
+        "quantization_config": None,
+        "text_config": {
+            **KIMI_K3_CASE.hf_overrides["text_config"],
+            "dsa_config": {
+                "dsa_layers": [4],
+                "index_topk": 2048,
+                "index_head_dim": 128,
+                "index_num_heads": 32,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+            },
+        },
+    },
+    # Exceed the DSA indexer's 2048-token selection budget.
+    prompts=(*KIMI_K3_CASE.prompts, tuple(range(1000, 1000 + 2112))),
+    max_model_len=2304,
+    extra_server_args=(
+        *KIMI_K3_CASE.extra_server_args,
+        "--language-model-only",
+        # Load the custom config from the model repo for both servers.
+        "--hf-config-path",
+        _KIMI_K31_MODEL,
+        "--max-num-seqs",
+        "1",
+        "--kv-cache-memory-bytes",
+        str(256 * 2**20),
+    ),
+)
+
+
 # Bound KV allocation to leave room for the sparse-attention graph workspace.
 MINIMAX_M3_KV_CACHE_BYTES = 128 * 2**20
 
@@ -486,6 +528,7 @@ MODEL_CASES = (
     *DEEPSEEK_V41_CASES,
     *GLM_CASES,
     KIMI_K3_CASE,
+    KIMI_K31_CASE,
     MINIMAX_M3_CASE,
     MINIMAX_M31_FLASH_CASE,
 )
