@@ -635,7 +635,7 @@ presets:
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L944-L1306
       revision: a201a3291b3fb925d58f099c480f2f969a763f9a
     runbook: >-
-      Use two dedicated sixteen-device nodes with `fastokens>=0.3.6` in both containers. The native DP supervisor starts
+      Use two dedicated sixteen-device nodes with `fastokens>=0.3.5` in both containers. The native DP supervisor starts
       four Prefill endpoints on ports 7100–7103 with PCP4 or sixteen on
       ports 7100–7115 with [DP16](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#923-a3-prefill-dp16).
       Decode uses ports 7100–7115 in both cases. The runtime must include PCP-aware DP supervisor device
@@ -1197,7 +1197,7 @@ presets:
         devices: [/dev/loop0]
         note: >-
           Set the local W4A8 checkpoint path and writable configuration directory on both hosts.
-          Install memfabric-hybrid and memcache-hybrid from the linked backend guide and fastokens>=0.3.6 in each container.
+          Install memfabric-hybrid and memcache-hybrid from the linked backend guide and fastokens>=0.3.5 in each container.
           The device_sdma transport requires LingQu Computing Network 1.5 or later.
         host_prep: |
           test -d "${MODEL_PATH}" || { echo "Missing mounted model directory" >&2; exit 1; }
