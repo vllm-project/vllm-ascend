@@ -409,12 +409,15 @@ that includes that change to get the optimization with the same serving flags.
     #### 950DT DP8 Prefill and DP8 Decode
 
     Use two eight-NPU servers for 1P1D. Both roles use DP8/TP1/EP8, with
-    one API endpoint per DP rank.
+    one vLLM API server (one API port) per DP rank.
 
     | Role | DP / TP / EP | API ports | DP RPC port | KV handshake ports |
     | ---- | ------------ | --------- | ----------- | ------------------ |
     | Prefill | 8 / 1 / 8 | 7100-7107 | 12321 | 26010-26017 |
     | Decode | 8 / 1 / 8 | 7100-7107 | 12321 | 27010-27017 |
+
+    Each API port is the HTTP port of one DP rank's vLLM API server; the
+    endpoint URL is `http://<node-ip>:<api-port>`.
 
     Use the 950DT runtime from [Section 4.1](#41-docker-image-installation)
     on both nodes. Prefill requires native SWA bounded replay with the PD connector.
@@ -429,7 +432,7 @@ that includes that change to get the optimization with the same serving flags.
     `combine_quant_mode: 4` and the recompute scheduler. The examples use the
     950DT defaults for CPU binding, DSA overlap, and Decode Engram overlap.
 
-    Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.5`.
+    Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.6`.
     `--renderer-num-workers 4` starts four input-rendering workers per API
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
@@ -1351,7 +1354,7 @@ that includes that change to get the optimization with the same serving flags.
       default is 30 minutes.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
-      containers must include `fastokens>=0.3.5`.
+      containers must include `fastokens>=0.3.6`.
     - `--enable-eplb` enables expert parallel load balancing on Prefill.
       `--eplb-config` configures the following parameters:
 
@@ -1395,8 +1398,15 @@ that includes that change to get the optimization with the same serving flags.
       and allows graph execution for the DSpark draft model as well.
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
       Engram table in host memory and lets local DP ranks share the host-memory
-      allocation. `dp_shared_memory` is required on A3 because the model's 24
-      Engram heads cannot be evenly divided across 16 logical devices. Both A3
+      allocation. `dp_shared_memory` is required on A3 when `cpu_offload` is
+      enabled and either the DP or PCP size exceeds 1. Under MRV2, dummy DP
+      ranks skip Engram hash computation. If the tables were sharded across
+      DP ranks, even dummy ranks would have to participate in each lookup
+      collective. Sharing the host tables across local DP and PCP ranks avoids
+      per-step lookup collectives and redundant host-side copies. In this
+      Prefill configuration (DP4/PCP4/TP1), the 24 hash columns per Engram
+      layer (8 each for 2-, 3-, and 4-grams) also cannot be evenly distributed
+      across 16 ranks. Both A3
       containers use `--ipc=host` so the local DP ranks can share the allocation.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
       Decode path while Prefill remains outside the captured graph.
@@ -1454,11 +1464,11 @@ that includes that change to get the optimization with the same serving flags.
     role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one
     logical device. Both layouts consume all 8 logical devices on their
     server. Mooncake transfers KV cache from the Prefill engines to the
-    Decode engines.
+    Decode engines. Each DP rank exposes its own API port.
 
     Example IP mapping used below:
 
-    | Role | Server | Local DP ranks | Devices per rank | Engine ports |
+    | Role | Server | Local DP ranks | Devices per rank | API ports |
     |------|--------|----------------|------------------|--------------|
     | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4 × PP1) | 7100, 7101 |
     | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 (TP1 × PP1) | 7100-7107 |
@@ -1487,7 +1497,8 @@ that includes that change to get the optimization with the same serving flags.
     | `--template`, `--script` | Path to the shell template. Defaults to `./run_dp_template.sh`. |
 
     The launcher passes nine positional arguments to `run_dp_template.sh`:
-    `visible_devices`, `vllm_engine_port`, `dp_size`, `dp_rank`,
+    `visible_devices`, `vllm_engine_port` (the API port of this rank),
+    `dp_size`, `dp_rank`,
     `dp_address`, `dp_rpc_port`, `tp_size`, `pcp_size`, and `pp_size`.
 
     The A2 templates below forward `$9` as `--pipeline-parallel-size` with a
@@ -1696,17 +1707,21 @@ that includes that change to get the optimization with the same serving flags.
     [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
     Configure the proxy with Prefill endpoints `<PREFILL_NODE_IP>:7100` and
     `<PREFILL_NODE_IP>:7101`, and Decode endpoints `<DECODE_NODE_IP>:7100`
-    through `<DECODE_NODE_IP>:7107`. For example, run the load-balancing
-    proxy on the Prefill node:
+    through `<DECODE_NODE_IP>:7107`. Set `PREFILL_NODE_IP` and
+    `DECODE_NODE_IP` to the actual node IP addresses. For example, run the
+    load-balancing proxy on the Prefill node:
 
     ```shell
-    cd <vllm_ascend_repo>/examples/disaggregated_prefill_v1
+    PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+    DECODE_NODE_IP="<DECODE_NODE_IP>"
+
+    cd "<vllm_ascend_repo>/examples/disaggregated_prefill_v1"
 
     python3 load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 2999 \
-        --prefiller-hosts <PREFILL_NODE_IP> <PREFILL_NODE_IP> \
+        --prefiller-hosts "$PREFILL_NODE_IP" "$PREFILL_NODE_IP" \
         --prefiller-ports 7100 7101 \
-        --decoder-hosts <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> \
+        --decoder-hosts "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
@@ -2198,7 +2213,7 @@ Select the tab for the target hardware.
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
     Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
-    include `fastokens>=0.3.5`.
+    include `fastokens>=0.3.6`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 

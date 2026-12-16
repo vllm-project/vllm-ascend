@@ -32,8 +32,8 @@ from vllm_ascend.platform import (
     _normalize_mistral_large4_kv_cache_dtype,
     _normalize_sleep_backend,
     _setup_compile_backend,
+    _validate_adaptive_verification_config,
     _validate_deepseek_v4_tp_config,
-    _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
     _validate_initial_dcp_kv_interleave,
@@ -117,7 +117,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
         SimpleNamespace(block_size=768, prefix_cacheable=True),
         SimpleNamespace(block_size=384, prefix_cacheable=True),
     ]
-    groups = [SimpleNamespace(kv_cache_spec=layout) for layout in layouts] if vllm_version_is("0.34.0") else layouts
+    groups = layouts
     local_groups = [groups[1]]
     with (
         patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
@@ -269,12 +269,8 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     )
     assert config.cache_config.block_size == 64
     layout = SimpleNamespace(block_size=768, prefix_cacheable=True)
-    if vllm_version_is("0.34.0"):
-        groups = [SimpleNamespace(kv_cache_spec=layout)]
-        grouping_method = "paired_sfa_cache_groups"
-    else:
-        groups = [layout]
-        grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
+    groups = [layout]
+    grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
         patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),
@@ -399,34 +395,26 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     assert config.use_sequence_parallel_moe is expected
 
 
-@pytest.mark.parametrize("method", ["dspark", "mtp"])
-@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2), (2, 2)])
-def test_validate_v41_adaptive_rejects_cp(method, pcp_size, dcp_size):
+@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
+def test_validate_adaptive_rejects_cp(pcp_size, dcp_size):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(method=method, enable_adaptive_verification=True),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41")),
+        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size),
     )
-    with pytest.raises(ValueError, match=rf"V4.1 adaptive verification.*PCP={pcp_size}, DCP={dcp_size}") as exc:
-        _validate_deepseek_v41_adaptive_config(config)
+    with pytest.raises(ValueError, match=rf"Adaptive verification.*PCP={pcp_size}, DCP={dcp_size}") as exc:
+        _validate_adaptive_verification_config(config)
     assert "enable_adaptive_verification=false" in str(exc.value)
     assert "--prefill-context-parallel-size 1" in str(exc.value)
     assert "--decode-context-parallel-size 1" in str(exc.value)
 
 
-@pytest.mark.parametrize("mode", ["plain", "fixed", "other_model", "cp_disabled"])
-def test_validate_v41_adaptive_preserves_other_configs(mode):
+@pytest.mark.parametrize("adaptive,cp_size", [(None, 2), (False, 2), (True, 1)])
+def test_validate_adaptive_preserves_other_configs(adaptive, cp_size):
     config = SimpleNamespace(
-        speculative_config=None if mode == "plain" else SimpleNamespace(enable_adaptive_verification=mode != "fixed"),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="qwen3" if mode == "other_model" else "deepseek_v41")
-        ),
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1 if mode == "cp_disabled" else 2,
-            decode_context_parallel_size=1 if mode == "cp_disabled" else 2,
-        ),
+        speculative_config=None if adaptive is None else SimpleNamespace(enable_adaptive_verification=adaptive),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=cp_size, decode_context_parallel_size=cp_size),
     )
-    _validate_deepseek_v41_adaptive_config(config)
+    _validate_adaptive_verification_config(config)
 
 
 @pytest.mark.parametrize(
@@ -507,7 +495,7 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
     )
     if valid:
         _validate_target_dcp_config(config)
-        _validate_deepseek_v41_adaptive_config(config)
+        _validate_adaptive_verification_config(config)
         _validate_draft_decode_context_parallel_config(config)
     else:
         with pytest.raises(ValueError, match="V4.1 producer DCP requires PP=1"):
@@ -591,7 +579,7 @@ def test_v41_dcp_interleave_checked_after_block_size_refresh(monkeypatch, interl
         return
     _validate_initial_dcp_kv_interleave(config)
     layout = SimpleNamespace(block_size=128, prefix_cacheable=True)
-    groups = [SimpleNamespace(kv_cache_spec=layout)] if vllm_version_is("0.34.0") else [layout]
+    groups = [layout]
     adjust_dcp_kv_cache_interleave_size(config, groups)
     assert config.parallel_config.cp_kv_cache_interleave_size == 128
     _validate_initial_dcp_kv_interleave(config)
@@ -711,11 +699,10 @@ def test_qsa_validates_auto_interleave_after_kv_grouping():
     _validate_target_dcp_config(config)
     _validate_initial_dcp_kv_interleave(config)
     assert parallel.cp_kv_cache_interleave_size == 1
-    spec = SimpleNamespace(block_size=126, prefix_cacheable=True)
-    group = SimpleNamespace(kv_cache_spec=spec) if vllm_version_is("0.34.0") else spec
+    group = SimpleNamespace(block_size=126, prefix_cacheable=True)
     with pytest.raises(ValueError, match="divisible by compression ratio"):
         adjust_dcp_kv_cache_interleave_size(config, [group])
-    spec.block_size = 128
+    group.block_size = 128
     adjust_dcp_kv_cache_interleave_size(config, [group])
     assert parallel.cp_kv_cache_interleave_size == 128
 
@@ -1184,7 +1171,7 @@ class TestNPUPlatform(TestBase):
         vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
         dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             _fix_upstream_eplb_config(vllm_config, dynamic_config)
         else:
             with self.assertRaisesRegex(ValueError, "rebalance=True"):

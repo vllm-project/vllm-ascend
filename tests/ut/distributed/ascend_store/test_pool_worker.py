@@ -1695,6 +1695,85 @@ class _SparseSWAHitManager(SlidingWindowManager):
         return tuple([] for _ in kv_cache_group_ids), 0
 
 
+class TestShardedMambaLookup(unittest.TestCase):
+    """Lookup expansion for head-sharded Mamba/KDA under PCP + DCP.
+
+    Each rank writes one (head_or_tp_rank = idx, dcp_rank = idx % dcp_size)
+    coordinate with idx = tp_rank * pcp_size + pcp_rank, so only the diagonal
+    of the head x dcp grid ever exists in the pool. Expanding the full cross
+    product demands phantom keys and fails the all-present hit check even
+    when every written shard is stored (PR 24102 review).
+    """
+
+    @staticmethod
+    def _key_coordinates(key: str) -> tuple[int, int]:
+        head = int(key.split("@head_or_tp_rank:")[1].split("@")[0])
+        dcp = int(key.split("@dcp:")[1].split("@")[0])
+        return head, dcp
+
+    def _make_kda_worker(self, tp_size, pcp_size, dcp_size):
+        worker = make_worker(
+            self,
+            tp_size=tp_size,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+            use_mla=True,
+        )
+        worker.sharded_mamba_group_ids = {0}
+        worker.group_uses_align_state = [False]
+        return worker
+
+    def test_expand_covers_written_diagonal_only(self):
+        # (tp, pcp, dcp, expected (head, dcp) pairs), hand-derived from the
+        # grouping rule; covers the two layouts raised in PR 24102 review.
+        layouts = [
+            (1, 2, 2, {(0, 0), (1, 1)}),
+            (2, 2, 4, {(0, 0), (1, 1), (2, 2), (3, 3)}),
+            (2, 4, 4, {(0, 0), (1, 1), (2, 2), (3, 3), (4, 0), (5, 1), (6, 2), (7, 3)}),
+            (2, 2, 1, {(0, 0), (1, 0), (2, 0), (3, 0)}),
+        ]
+        for tp_size, pcp_size, dcp_size, expected in layouts:
+            with self.subTest(tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size):
+                worker = self._make_kda_worker(tp_size, pcp_size, dcp_size)
+                key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+                expanded = worker._expand_lookup_keys_by_rank([key], 0)
+                self.assertEqual({self._key_coordinates(k) for k in expanded}, expected)
+                self.assertEqual(len(expanded), len(expected))
+
+    def test_lookup_hits_when_all_written_shards_exist(self):
+        # TP2/PCP2/DCP4 Kimi K3: the pool holds exactly the four written
+        # shards. The legacy cross product queried 16 keys, 12 of them
+        # permanently absent, and reported a miss for every block.
+        worker = self._make_kda_worker(2, 2, 4)
+        worker.m_store.exists.side_effect = lambda keys: [
+            int(self._key_coordinates(key)[0] == self._key_coordinates(key)[1]) for key in keys
+        ]
+        # token_len covers two full transfer-granularity blocks (2 x 64).
+        self.assertEqual(worker.lookup_scheduler(128, ["h0", "h1"]), StoreLookupResult(128))
+        queried = worker.m_store.exists.call_args.args[0]
+        self.assertEqual(len(queried), 8)  # 4 written coordinates x 2 blocks
+
+    def test_mla_and_align_state_expansion_unchanged(self):
+        # MLA under DCP: the head field is always 0; expansion stays one key
+        # per dcp shard, exactly like the legacy cross product.
+        worker = make_worker(self, tp_size=2, pcp_size=2, dcp_size=4, use_mla=True)
+        key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(0, 0), (0, 1), (0, 2), (0, 3)},
+        )
+        # Align-state with dcp == pcp: the full tp x dcp grid really is
+        # written, so the legacy expansion was already correct.
+        worker = make_worker(self, tp_size=2, pcp_size=4, dcp_size=4, use_mla=True)
+        worker.group_uses_align_state = [True]
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(head, dcp) for head in range(2) for dcp in range(4)},
+        )
+
+
 class TestKVPoolWorkerHelpers(unittest.TestCase):
     """Test the pure helper methods on KVPoolWorker without full init."""
 
@@ -1808,19 +1887,15 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
     def _make_sparse_swa_coordinator(self):
         import torch
 
-        from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec
+        from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
-        from vllm_ascend.utils import vllm_version_is
 
         spec = SlidingWindowSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=256)
-        if vllm_version_is("0.34.0"):
-            group = KVCacheGroupSpec(["layer.0"], spec)
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            group = KVCacheGroup.from_layers(
-                {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
-            )
+        group = KVCacheGroup.from_layers(
+            {"layer.0": _SparseSWAHitManager.layer_config(spec, sliding_window=spec.sliding_window)}
+        )
 
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
@@ -3407,6 +3482,57 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     np.testing.assert_array_equal(
                         first.shared_block_data.block_gvas_arr, [100] if case == "partial" else [100, 200]
                     )
+
+    def test_pcp_stagger_rotates_only_paired_shared_reads(self):
+        worker = make_worker(
+            self,
+            use_layerwise=True,
+            pcp_size=3,
+            pcp_rank=2,
+            enforce_eager=True,
+            extra_config={"backend": "memcache"},
+        )
+        worker.kv_recv_thread = object.__new__(KVCacheStoreLayerRecvingThread)
+        waiter = MagicMock()
+        self.assertTrue(worker.set_external_slot_release_waiter(waiter))
+        worker.layer_load_tasks = [[LayerTransferTask(i, [])] for i in range(worker.num_layers)]
+        ids = np.array([7, 3, 1, 4, 6])
+        gvas = ids * 100 + 42
+        for leased in (False, True):
+            with self.subTest(leased=leased):
+                worker._uses_scheduler_lease = leased
+                shared = SharedBlockData(ids, gvas, ["r1"], [True], load_keys=["lease"])
+                worker.kv_recv_thread.build_shared_data = MagicMock(return_value=shared)
+                worker._build_shared_load_data()
+
+                worker.kv_recv_thread.build_shared_data.assert_called_once()
+                for tasks in worker.layer_load_tasks:
+                    self.assertIs(tasks[0].shared_block_data, shared)
+                np.testing.assert_array_equal(shared.block_ids_arr, [4, 6, 7, 3, 1])
+                np.testing.assert_array_equal(shared.block_gvas_arr, shared.block_ids_arr * 100 + 42)
+                np.testing.assert_array_equal(ids, [7, 3, 1, 4, 6])
+                self.assertEqual(shared.load_keys, ["lease"])
+        # The receive thread waits at copy time, never during block selection.
+        waiter.assert_not_called()
+
+    def test_pcp_stagger_preserves_unsupported_reads(self):
+        worker = make_worker(self, use_layerwise=True, pcp_size=2, pcp_rank=1, extra_config={"backend": "memcache"})
+        for blocks in ([], [2], [2, 1, 2]):
+            with self.subTest(blocks=blocks):
+                ids = np.array(blocks, dtype=np.int64)
+                gvas = np.arange(len(ids)) + 100
+                shared = SharedBlockData(ids, gvas, ["r1"], [True])
+                worker._stagger_shared_read(shared)
+                self.assertIs(shared.block_ids_arr, ids)
+                self.assertIs(shared.block_gvas_arr, gvas)
+
+    def test_pcp_stagger_skips_rank_zero_and_other_backends(self):
+        for backend, size, rank in [("memcache", 1, 0), ("memcache", 2, 0), ("mooncake", 2, 1)]:
+            with self.subTest(backend=backend, size=size, rank=rank):
+                worker = make_worker(
+                    self, use_layerwise=True, pcp_size=size, pcp_rank=rank, extra_config={"backend": backend}
+                )
+                self.assertFalse(worker._stagger_gva_reads)
 
     def test_shared_load_data_without_reuse_keeps_single_build_per_group(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (

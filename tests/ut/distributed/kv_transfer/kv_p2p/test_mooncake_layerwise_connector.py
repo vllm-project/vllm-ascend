@@ -1422,7 +1422,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
             patch("vllm.v1.worker.gpu.kv_connector.get_forward_context", return_value=SimpleNamespace()),
             patch("torch.npu.Event", side_effect=lambda: MagicMock()),
         ):
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 runner = ActiveKVConnector(self.worker.vllm_config, {})
             else:
                 self.worker.vllm_config.kv_transfer_config.enable_kv_checksum = False
