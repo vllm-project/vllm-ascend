@@ -434,7 +434,9 @@ def test_step_binding_preserves_completion_ownership_and_resets_after_drain(kvpp
         completions[layer].record()
         for event in host_events:
             event.set()
-        LayerwiseKVPoolWorker.prepare_layerwise_step(worker, SimpleNamespace(requests=[], snapshot_batch_id=step))
+        LayerwiseKVPoolWorker.prepare_layerwise_step(
+            worker, SimpleNamespace(requests=[], snapshot_batch_id=step, scheduler_gva_read_lease=None)
+        )
 
         assert worker._layer_load_completions is completions
         assert all(completions[index] is original_completions[index] for index in completions)
@@ -512,7 +514,8 @@ def test_multi_group_completion_waits_for_every_group(block_key, group_ids):
             assert release_second_group.wait(timeout=5)
         return [16]
 
-    def get_gva(gvas, addrs, sizes, direction):
+    def get_gva(gvas, addrs, sizes, direction, *, uses_scheduler_lease):
+        assert not uses_scheduler_lease
         assert gvas.tolist() == [1000 + group_id for group_id in group_ids]
         assert addrs.tolist() == [100 + group_id for group_id in group_ids]
         assert sizes.tolist() == [16] * len(group_ids)
@@ -658,7 +661,7 @@ def test_range_get_orders_completion_before_kvpp_broadcast(asynchronous, kvpp):
     order = []
     receiver._copy_gva_layers = Mock(side_effect=AssertionError("range GET must not use GVA"))
     receiver.external_slot_release_waiter = Mock(side_effect=lambda _layer: order.append("slot"))
-    receiver.m_store.batch_copy_get.side_effect = lambda *_args: order.append("get") or [16, 16]
+    receiver.m_store.batch_copy_get.side_effect = lambda *_args, **_kwargs: order.append("get") or [16, 16]
     completion = Mock() if asynchronous else None
     if completion is not None:
         completion.record.side_effect = lambda: order.append("record")
@@ -1067,7 +1070,7 @@ def test_legacy_and_completion_get_paths(asynchronous, gated):
     receiver.layer_load_finished_events = None if asynchronous else [threading.Event() for _ in range(3)]
     receiver.group_builders[0].build.return_value = LayerBatchReqMeta(req_ids=[], layer_id=0)
     order = []
-    receiver._batch_copy = Mock(side_effect=lambda *_args: order.append("get") or 0)
+    receiver._batch_copy = Mock(side_effect=lambda *_args, **_kwargs: order.append("get") or 0)
     completion = Mock() if asynchronous else None
     if completion is not None:
         completion.record.side_effect = lambda: order.append("record")
@@ -1138,6 +1141,16 @@ def test_external_slot_failure_never_releases_dense_consumer(failure):
     assert receiver.request_queue.unfinished_tasks == 0
 
 
+def test_shared_pool_skips_layerwise_worker_tail_save():
+    connector = AscendStoreConnector.__new__(AscendStoreConnector)
+    connector.use_layerwise = True
+    connector.shared_pool_enabled = True
+    connector.connector_worker = Mock()
+    with patch.object(connector, "has_connector_metadata", return_value=True):
+        connector.submit_early_tail_save()
+    connector.connector_worker.submit_early_tail_save.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", ["stopping", "failed", "queue"])
 def test_unaccepted_layer_load_aborts_before_device_wait(failure):
     receiver = make_receiver()
@@ -1155,6 +1168,7 @@ def test_unaccepted_layer_load_aborts_before_device_wait(failure):
         num_layers=1,
         num_prefetch_layers=0,
         layer_load_tasks=[[Mock()]],
+        _uses_scheduler_lease=False,
         prefetch_layer_map={},
         has_shared_kv=False,
         _layer_load_completions=make_completions(1),
@@ -1186,6 +1200,7 @@ def test_prefetched_layers_have_independent_signals_without_gates():
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.current_layer = 0
     worker.next_layer_to_submit = 0
+    worker._uses_scheduler_lease = True
     worker.num_layers = 3
     worker.num_prefetch_layers = 2
     worker.layer_load_tasks = [[Mock()] for _ in range(3)]
@@ -1199,6 +1214,7 @@ def test_prefetched_layers_have_independent_signals_without_gates():
     submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
     assert [task.layer_id for task in submitted] == [0, 1, 2]
     assert all(task.completion is worker._layer_load_completions[task.layer_id] for task in submitted)
+    assert all(task.uses_scheduler_lease for task in submitted)
     assert len({id(task.completion.done) for task in submitted}) == 3
 
 
@@ -1210,6 +1226,7 @@ def test_device_prefetch_window_follows_completed_attention(monkeypatch, save_ho
         num_layers=6,
         num_prefetch_layers=2,
         layer_load_tasks=[[Mock()] for _ in range(6)],
+        _uses_scheduler_lease=False,
         prefetch_layer_map={},
         has_shared_kv=False,
         _device_prefetch_window=True,
@@ -1247,6 +1264,7 @@ def test_shared_sources_submit_only_registered_layers_with_device_completions():
         hf_config=SimpleNamespace(kv_source_layer_ids=[10, 12, 14]),
         _global_to_local_layer={10: 0, 11: 1, 12: 2, 13: 3, 14: 4},
         layer_load_tasks=[[], [], [Mock()], [], [Mock()]],
+        _uses_scheduler_lease=False,
         prefetch_layer_map={},
         _layer_load_completions=make_completions(5),
         kv_recv_thread=Mock(),

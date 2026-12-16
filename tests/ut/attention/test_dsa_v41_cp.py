@@ -20,10 +20,12 @@ import numpy as np
 import pytest
 import torch
 import vllm.distributed as vllm_distributed
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
+from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder, FlashMLASWAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
@@ -40,6 +42,31 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDy
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 from vllm_ascend.worker.device_metadata import DeviceMetadataExecutor
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+
+@pytest.mark.parametrize("actual,padded", [(4, 4), (3, 4), (0, 4), (0, 0)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_cache_row_gather_keeps_padding_and_restore_order(monkeypatch, actual, padded, strided):
+    rows = torch.arange(actual * 6, dtype=torch.float32).reshape(actual, 6)
+    if strided:
+        rows = rows[:, ::2]
+    restore = torch.arange(padded * 2 - 1, -1, -1)
+    metadata = SimpleNamespace(local_num_tokens_after_padding=padded, hidden_restore_idx=restore)
+    inputs = []
+
+    def gather(value, dim):
+        assert dim == 0 and value.is_contiguous()
+        inputs.append(value)
+        return torch.cat((value, value + 10))
+
+    monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    result = dsa_v41_cp.AscendDSAV41PCPImpl._gather_cache_rows(rows, metadata)
+    reference = rows.new_zeros((padded, rows.shape[1]))
+    reference[:actual].copy_(rows)
+    expected = torch.cat((reference, reference + 10)).index_select(0, restore)
+    assert torch.equal(result, expected)
+    if actual == padded and rows.is_contiguous() and actual:
+        assert inputs[0].data_ptr() == rows.data_ptr()
 
 
 @pytest.mark.parametrize("pcp", [False, True])
@@ -159,6 +186,51 @@ def test_local_compressor_boundaries_preserve_request_tails_and_predecessors(wor
                 assert int(gathered[predecessor]) == row - 1
             else:
                 assert predecessor == -1
+
+
+@pytest.mark.parametrize(
+    "dcp,segments",
+    [
+        (1, [[(0, 2)], [(2, 4), (4, 6)]]),
+        (2, [[(0, 2), (5, 6)], [(2, 4), (4, 5)]]),
+        (2, [[(0, 3), (8, 9)], [(3, 6), (6, 8)]]),
+    ],
+)
+def test_c2_indices_follow_runtime_tail_ownership(dcp, segments):
+    length = max(end for rank in segments for _, end in rank)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=length,
+        num_scheduled_tokens=np.array([length]),
+        query_start_loc_np=np.array([0, length]),
+        is_prefilling_np=np.array([True]),
+    )
+    metadata, sent = [], []
+    for rank, chunks in enumerate(segments):
+        rows = torch.tensor([row for start, end in chunks for row in range(start, end)], dtype=torch.long)
+        plan = dsa_v41_cp.build_v41_pcp_c2_metadata(
+            batch,
+            2,
+            rank,
+            torch.device("cpu"),
+            decode_sharded=True,
+            dcp_world_size=dcp,
+            min_send_rows=0,
+            num_local_reqs=len(chunks),
+            num_ring_rows=0,
+            buffers=None,
+            buffer_capacity=0,
+        )
+        payload = torch.full_like(plan.send_token_indices, -1)
+        payload[plan.send_valid_mask] = rows[plan.send_token_indices[plan.send_valid_mask]]
+        sent.append(payload)
+        metadata.append(plan)
+
+    gathered = torch.cat(sent)
+    for plan, chunks in zip(metadata, segments):
+        assert gathered[plan.ring_source_row_indices].tolist() == list(range(length))
+        predecessors = [int(gathered[i]) if i >= 0 else -1 for i in plan.prev_token_row_indices]
+        assert predecessors == [start - 1 for start, _ in chunks]
 
 
 @pytest.mark.parametrize("world", [2, 4, 8])
@@ -365,7 +437,7 @@ def builders(monkeypatch):
     for module in (dsa_v41, dsa_v41_cp):
         monkeypatch.setattr(module, "get_full_cos_and_sin_dsa_for_layer", lambda name: (full_cos, full_sin))
 
-    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False):
+    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False, role="kv_producer"):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -374,6 +446,22 @@ def builders(monkeypatch):
                 pcp_shard_decode_requests=decode_sharded,
             ),
             scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, max_num_batched_tokens=64),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                        {
+                            "kv_connector": "AscendStoreConnector",
+                            "kv_role": role,
+                            "kv_connector_extra_config": {"use_layerwise": True},
+                        },
+                    ],
+                },
+            )
+            if role
+            else None,
             speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
@@ -381,13 +469,14 @@ def builders(monkeypatch):
             ),
             cache_config=SimpleNamespace(block_size=8),
             model_config=SimpleNamespace(
+                architecture="DeepseekV41ForCausalLM",
                 hf_text_config=SimpleNamespace(
                     sliding_window=4,
                     num_attention_heads=2,
                     head_dim=2,
                     qk_rope_head_dim=2,
                     index_topk=3,
-                )
+                ),
             ),
         )
         common = dict(block_size=8, num_kv_heads=1, head_size=2, dtype=torch.float32)
@@ -474,7 +563,10 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         [start + length for start, length in zip(computed, lengths)] + [0] * (global_reqs - num_reqs), dtype=torch.int32
     )
     padded_positions = torch.cat([positions, torch.zeros(global_padded - num_tokens, dtype=torch.int64)])
-    tables = torch.tensor([[2 + 2 * req, 3 + 2 * req] for req in range(global_reqs)], dtype=torch.int32)
+    if scenario == "dummy":
+        tables = torch.zeros((global_reqs, 2), dtype=torch.int32)
+    else:
+        tables = torch.tensor([[2 + 2 * req, 3 + 2 * req] for req in range(global_reqs)], dtype=torch.int32)
     slots = torch.cat(
         [
             16 * (req + 1) + torch.arange(start, start + length)
@@ -513,7 +605,7 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         gathered_slots[peer, : len(ids)] = slots[ids]
     context = AscendPCPAttentionContext(
         global_batch=global_batch,
-        global_block_tables=(tables, tables + 16),
+        global_block_tables=(tables, tables if scenario == "dummy" else tables + 16),
         global_slot_mappings=torch.stack([global_slots, torch.where(global_slots >= 0, global_slots + 128, -1)]),
         hidden_restore_idx=restore,
     )
@@ -846,9 +938,48 @@ class TestPCPMetadata:
             assert swa_builder._a5_smla_metadata.data_ptr() == address
             assert torch.count_nonzero(swa_builder._global_builder._a5_smla_metadata) == 0
 
-    def test_rejects_unsupported_context(self, builders):
-        with pytest.raises(NotImplementedError, match="DCP=1"):
-            builders(dcp=2)
+    @pytest.mark.parametrize("rank", [0, 1])
+    @pytest.mark.parametrize("dcp", [2, 4])
+    def test_dcp_gathers_global_pages_for_local_fragments(self, builders, rank, dcp, monkeypatch):
+        build_layout = Mock(wraps=dsa_v41_cp.DCPReadLayout.build)
+        monkeypatch.setattr(dsa_v41_cp.DCPReadLayout, "build", build_layout)
+        owners = builders(rank=rank, dcp=dcp)
+        batch = _batch(2, rank, "prefill")
+        rows = (0, 0, 1, 1)
+        batch.context = replace(batch.context, local_to_global_req_indices=rows)
+        planes = _build_planes(owners, batch)
+        sharded = [plane for plane in planes.values() if getattr(plane, "dcp_read_layout", None) is not None]
+        assert sharded
+        assert build_layout.call_count == len(sharded)
+        for plane, call in zip(sharded, build_layout.call_args_list):
+            # C2 compresses cache lengths, but DCP stripes the original sequence.
+            _, lengths, max_length, block_size, world_size = call.args
+            torch.testing.assert_close(lengths, plane.global_metadata.seq_lens)
+            assert max_length == int(lengths.max())
+            assert block_size == plane.logical_block_size
+            assert world_size == dcp
+            layout = plane.dcp_read_layout
+            global_layout = plane.global_metadata.dcp_read_layout
+            assert layout.local_page_ids is global_layout.local_page_ids
+            torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
+
+    @pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both"])
+    def test_replicated_pcp_keeps_ordinary_metadata(self, builders, role):
+        for builder in builders(dcp=1, role=role).values():
+            assert builder.dcp_size == 1
+
+    def test_dcp_without_pcp_keeps_ordinary_read_metadata(self, builders):
+        common = _batch(2, 0, "decode").local
+        common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
+        for owner in builders(world=1, max_seqs=common.num_reqs).values():
+            config = owner.vllm_config
+            config.parallel_config.decode_context_parallel_size = 2
+            builder = dsa_v41.AscendDSAV41MetadataBuilder(
+                owner.kv_cache_spec, owner.layer_names, config, torch.device("cpu")
+            )
+            builder.prepare_source_rope()
+            metadata = builder.build(0, common)
+            assert metadata.dcp_read_layout is None
 
     def test_builds_ordinary_metadata_without_pcp_context(self, builders):
         # A replicated draft decode builds through PCP builders without a
@@ -1683,6 +1814,40 @@ def test_a5_async_plans_use_real_lengths_and_first_consumption_order(builders, m
         if addresses is not None:
             assert current == addresses
         addresses = current
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch, draft):
+    fixture = builders(max_seqs=4)["swa"]
+    config = fixture.vllm_config
+    config.attention_config = SimpleNamespace(backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41)
+    config.model_config.hf_text_config.compress_ratios = [0, 2, 1]
+    cls = FlashMLADraftMetadataBuilder if draft else FlashMLASWAMetadataBuilder
+    builder = cls(fixture.kv_cache_spec, fixture.layer_names, config, torch.device("cpu"))
+    builder._uses_a5_packed_cache = True
+    builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
+    build_rows = Mock()
+    monkeypatch.setattr(builder, "_build_flashmla_decode_rows", build_rows)
+    monkeypatch.setattr(
+        dsa_v41,
+        "build_dspark_swa_indices",
+        lambda *args, **kwargs: (
+            torch.zeros((args[6], 1, 4), dtype=torch.int32),
+            torch.full((args[6], 1), 4, dtype=torch.int32),
+        ),
+    )
+
+    common = _batch(2, 0, "decode").local.replace(causal=not draft, pcp_context=None)
+    with builder.defer_device_metadata(in_graph=True):
+        result = builder.build(0, common, full_graph_mode=True)
+    assert result.a5_smla_plans is None
+    assert result.smla_metadata is None
+    assert not builder.take_device_metadata_tasks()
+    assert result.flat_slot_mapping is not None
+    build_rows.assert_called_once()
+    assert build_rows.call_args.args == (result,)
+    assert build_rows.call_args.kwargs["full_graph"] is True
 
 
 @pytest.mark.parametrize("in_graph", [False, True])

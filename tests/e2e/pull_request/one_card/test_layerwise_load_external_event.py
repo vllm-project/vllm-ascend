@@ -335,7 +335,8 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue, buffers: in
     worker.process_layer_data = prepare
     step = 0
 
-    def get(gvas, _addrs, _sizes, direction):
+    def get(gvas, _addrs, _sizes, direction, *, uses_scheduler_lease):
+        assert not uses_scheduler_lease
         assert direction == 1
         layer = int(gvas[0])
         kv = slots[layer % buffers]
@@ -379,7 +380,9 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue, buffers: in
             later_get.clear()
             next_load_started.clear()
             next_load_finished.clear()
-            worker.prepare_layerwise_step(SimpleNamespace(requests=[], snapshot_batch_id=str(step)))
+            worker.prepare_layerwise_step(
+                SimpleNamespace(requests=[], snapshot_batch_id=str(step), scheduler_gva_read_lease=None)
+            )
             with ThreadPoolExecutor(max_workers=1) as controller:
                 release_future = controller.submit(release_first_save)
                 try:

@@ -28,6 +28,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerRangeReqMeta,
     LayerTransferTask,
     SharedBlockData,
+    StoreLayerLoadTask,
+    StoreLayerTask,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
@@ -37,6 +39,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
 )
 
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
+
+
+def submit_layer_load_window(current, depth, layer_count, next_layer, submit):
+    stop = min(current + depth + 1, layer_count)
+    while next_layer < stop and submit(next_layer):
+        next_layer += 1
+    return next_layer
 
 
 def _build_range_debug_payload(
@@ -559,15 +568,17 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         self._active_put_keys: set[str] | None = None
         self._group_put_keys: dict[int, set[str] | None] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
-        if group_builders is not None:
+        if group_builders:
             self.layer_batch_builder = group_builders[0]
-        else:
+        elif group_builders is None:
             self.layer_batch_builder = LayerBatchBuilder(
                 token_database,
                 page_size_bytes,
                 num_layers,
                 group_id=0,
             )
+        # An explicitly empty builder list is for StoreLayerTask: its ranges
+        # are already planned and must not be reinterpreted by a legacy layout.
 
     def delete_finished_stored_request(self, req_id: str):
         with self.done_task_lock:
@@ -693,8 +704,19 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             self.request_queue.task_done()
 
     def _handle_request(  # type: ignore[override]
-        self, request: list[LayerTransferTask] | _LayerRevokeTask
+        self, request: list[LayerTransferTask] | _LayerRevokeTask | StoreLayerTask
     ):
+        if isinstance(request, StoreLayerTask):
+            try:
+                request.ready.synchronize()
+                request.io.copy_save_layer(request.sessions, request.owners, self._send_layer_vectors)
+            except Exception as error:
+                # Publish failure before task_done wakes a draining caller.
+                self._fatal_error = error
+                raise
+            finally:
+                self.request_queue.task_done()
+            return
         if isinstance(request, _LayerRevokeTask):
             try:
                 self._revoke_range_keys(list(request.keys))
@@ -734,6 +756,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             self.layer_save_finished_events[layer_id].set()
             request.clear()
             self.request_queue.task_done()
+
+    def _send_layer_vectors(self, gvas, addresses, sizes):
+        return self._batch_copy(gvas, addresses, sizes, 0)
 
     def _copy_gva_layers(self, transfer_tasks: list[LayerTransferTask]) -> bool:
         if self.save_disabled.is_set():
@@ -846,9 +871,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._async_load_error: Exception | None = None
         self._previous_load_reset: torch.npu.Event | None = None
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
-        if group_builders is not None:
+        if group_builders:
             self.layer_batch_builder = group_builders[0]
-        else:
+        elif group_builders is None:
             self.layer_batch_builder = LayerBatchBuilder(
                 token_database,
                 page_size_bytes,
@@ -996,16 +1021,31 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
         return loaded
 
-    def _discard_stopped_request(self, request_data: LayerLoadTask) -> None:
+    def _discard_stopped_request(self, request_data: LayerLoadTask | StoreLayerLoadTask) -> None:
         super()._discard_stopped_request(request_data)
         # Normal shutdown drains all device waits before stopping this thread.
         # A concurrent submission may already have a consumer waiting on it.
-        if request_data.completion is not None:
+        if isinstance(request_data, LayerLoadTask) and request_data.completion is not None:
             abort_npu_load_protocol(f"discarding queued load at layer {request_data.layer_id}")
 
     def _handle_request(  # type: ignore[override]
-        self, data: LayerLoadTask
+        self, data: LayerLoadTask | StoreLayerLoadTask
     ):
+        if isinstance(data, StoreLayerLoadTask):
+            try:
+                if data.ready is not None:
+                    data.ready.synchronize()
+                with data.copy_lock:
+                    for session in data.sessions:
+                        data.io.copy(session, data.owners)
+            except Exception as exc:
+                self._fatal_error = exc
+                raise
+            finally:
+                assert self.layer_load_finished_events is not None
+                self.layer_load_finished_events[data.layer_id].set()
+                self.request_queue.task_done()
+            return
         if data.completion is not None:
             self._handle_npu_load_request(data)
             return
@@ -1161,7 +1201,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy(gvas_array, addr_array, size_array, 1)
+        res = self._batch_copy(gvas_array, addr_array, size_array, 1, uses_scheduler_lease=data.uses_scheduler_lease)
         if layer_id <= 2 or res != 0:
             logger.debug(
                 "load_thread: layer=%d groups=%d blocks=%d res=%d",

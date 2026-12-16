@@ -13,20 +13,16 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from heapq import heapify, heappop, heappush
 from multiprocessing.connection import Connection
-from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.distributed import get_eplb_group
-from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
-from vllm_ascend.utils import vllm_version_is
-
-if TYPE_CHECKING or not vllm_version_is("0.34.0"):
-    from vllm.distributed.eplb.policy import EplbStats
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
 _PLANNER_THREAD_ENV = {
@@ -99,7 +95,7 @@ class _PlacementDecision:
     undo_state: _PlacementUndoState | None = None
 
 
-_ReplicaSearchState = tuple[np.ndarray, int]
+_ReplicaSearchState = tuple[npt.NDArray[np.int64], int]
 # (replica counts, unallocated extra slots)
 _VARIANCE_ROUNDOFF_SAFETY_FACTOR = 8
 
@@ -225,7 +221,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Plan from upstream EPLB stats or Ascend's prepared load samples."""
-        if not vllm_version_is("0.34.0") and isinstance(stats, EplbStats):
+        if isinstance(stats, EplbStats):
             if old_global_expert_indices is None:
                 assert num_replicas is None or isinstance(num_replicas, torch.Tensor)
                 old_global_expert_indices = num_replicas
@@ -267,7 +263,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if rank_node_ids is None:
             if num_ranks % num_nodes:
                 raise ValueError("STAIR cannot infer topology with unequal ranks per node")
-            node_ids = np.arange(num_ranks, dtype=np.int64) // (num_ranks // num_nodes)
+            node_ids: np.ndarray = np.arange(num_ranks, dtype=np.int64) // (num_ranks // num_nodes)
         else:
             node_ids = np.asarray(rank_node_ids)
             if node_ids.shape != (num_ranks,) or not np.issubdtype(node_ids.dtype, np.integer) or np.any(node_ids < 0):
@@ -302,7 +298,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if num_samples < 1 or max_bins < 1:
             raise ValueError("load binning requires samples and a positive bin limit")
         num_bins = min(num_samples, max_bins)
-        boundaries = np.arange(num_bins + 1) * num_samples // num_bins
+        boundaries: npt.NDArray[np.intp] = np.arange(num_bins + 1) * num_samples // num_bins
         return boundaries, np.diff(boundaries).astype(np.int64)
 
     def prepare_local_load_stats(self, load_samples: torch.Tensor) -> PreparedLoadStats:
@@ -781,7 +777,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
             for dst_rank, slot in np.argwhere(incoming_mask)
         ]
         if rank_transfer_limit == -1 and cross_node_transfer_limit == -1:
-            source_usage = np.zeros(len(compact_node_ids), dtype=np.int64)
+            source_usage: npt.NDArray[np.int64] = np.zeros(len(compact_node_ids), dtype=np.int64)
             for dst_rank, slot, expert in demands:
                 dst_node = compact_node_ids[dst_rank]
                 candidates = expert_sources[expert]
@@ -806,8 +802,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
             return None
 
         source_usage = np.zeros(current_placement.shape[0], dtype=np.int64)
-        cross_out = np.zeros(len(unique_nodes), dtype=np.int64)
-        cross_in = np.zeros(len(unique_nodes), dtype=np.int64)
+        cross_out: npt.NDArray[np.int64] = np.zeros(len(unique_nodes), dtype=np.int64)
+        cross_in: npt.NDArray[np.int64] = np.zeros(len(unique_nodes), dtype=np.int64)
         max_cross_transfers = min(len(demands), len(unique_nodes) * cross_node_transfer_limit)
         candidates_by_demand = [
             sorted(
@@ -995,16 +991,16 @@ class StairEplbPolicy(AbstractEplbPolicy):
         current_has_expert[np.arange(num_ranks)[:, None], current_placement] = True
         placed_has_expert = np.zeros((num_ranks, num_experts), dtype=bool)
         incoming_demands: list[tuple[int, int]] = []
-        incoming_counts = np.zeros(num_ranks, dtype=np.int64)
+        incoming_counts: npt.NDArray[np.int64] = np.zeros(num_ranks, dtype=np.int64)
         if migration_feasibility_cache is None:
             migration_feasibility_cache = {(): True}
 
         slots_per_rank = total_slots // num_ranks
-        placement = np.full((num_ranks, slots_per_rank), -1, dtype=np.int64)
-        rank_sizes = np.zeros(num_ranks, dtype=np.int64)
-        rank_means = np.zeros(num_ranks, dtype=np.float64)
-        rank_variances = np.zeros(num_ranks, dtype=np.float64)
-        rank_variance_scales = np.zeros(num_ranks, dtype=np.float64)
+        placement: npt.NDArray[np.int64] = np.full((num_ranks, slots_per_rank), -1, dtype=np.int64)
+        rank_sizes: npt.NDArray[np.int64] = np.zeros(num_ranks, dtype=np.int64)
+        rank_means: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
+        rank_variances: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
+        rank_variance_scales: npt.NDArray[np.float64] = np.zeros(num_ranks, dtype=np.float64)
         scaled_variances = variances / replicas**2
         scaled_covariance = 2 * covariance / (replicas[:, None] * replicas[None, :])
         slot_ids = np.arange(slots_per_rank)

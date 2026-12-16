@@ -37,7 +37,7 @@ def make_state(rows, drafts, prefilling):
 
 def make_graph(model, *, width=6):
     graph = object.__new__(ModelCudaGraphManager)
-    graph.model_runner = SimpleNamespace(model=model)
+    graph.model_runner = SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False))
     captured = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL, num_tokens=2 * width, num_reqs=2, uniform_token_count=width
     )
@@ -184,7 +184,7 @@ def test_pool_dispatch_forwards_lora_query_bound_and_microbatches(max_query_len,
 def test_existing_batch_hook_resets_stale_pool_for_real_and_dummy_steps():
     manager, model = make_manager()
     pool = manager.dspark_expert_pool
-    runner = SimpleNamespace(model=model)
+    runner = SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False))
     for state, want_prefill in (
         (make_state([6], [5], [False]), False),
         (None, True),
@@ -214,7 +214,9 @@ def test_pool_batch_hook_preserves_prefill_prefetch_drain(state, want_prefill, w
     full_pool.inflight = True
     manager.dspark_expert_pool.active = True
 
-    expert_offload.prepare_batch(SimpleNamespace(model=model), state)
+    expert_offload.prepare_batch(
+        SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False)), state
+    )
 
     assert manager.has_prefill is want_prefill
     assert full_pool.has_prefill is want_prefill
@@ -224,7 +226,9 @@ def test_pool_batch_hook_preserves_prefill_prefetch_drain(state, want_prefill, w
     assert manager.verify_graph_eligible is want_eligible
 
     # Repeating the step must not synchronize an already drained prefetch.
-    expert_offload.prepare_batch(SimpleNamespace(model=model), state)
+    expert_offload.prepare_batch(
+        SimpleNamespace(model=model, model_state=SimpleNamespace(kvpp_is_dummy_run=False)), state
+    )
     assert synchronizations == ([] if want_prefill else ["drain"])
 
 

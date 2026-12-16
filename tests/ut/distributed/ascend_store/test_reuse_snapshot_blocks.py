@@ -23,7 +23,7 @@ class Store:
         self.queries = []
         self.missing_info = None
 
-    def batch_alloc(self, keys, sizes, ttl):
+    def batch_alloc(self, keys, sizes, ttl, session_ids=None):
         for key in keys:
             self.data.setdefault(key, len(self.data) + 100)
         return [self.data[key] for key in keys]
@@ -84,6 +84,8 @@ def set_rotating_window(w, spec):
 
 
 def reset(w):
+    w._scheduler_gva_read_lease = None
+    w._uses_scheduler_lease = False
     w._step_load_keys = set()
     w._masked_runs_cache = {}
     w.layer_save_tasks, w.layer_load_tasks = [[], []], [[], []]
@@ -194,7 +196,7 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
         w, SlidingWindowSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, sliding_window=9)
     )
     del w._compute_reachable_load_masks  # Exercise the worker's actual continuation path.
-    public = np.zeros(34, dtype=bool)
+    public: np.ndarray = np.zeros(34, dtype=bool)
     public[[3, 8]] = True
     ids = np.arange(1, 35)
     ids[[8, 28]] = 0
