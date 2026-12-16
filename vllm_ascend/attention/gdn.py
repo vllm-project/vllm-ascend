@@ -577,21 +577,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
     ):
-        return AscendGatedDeltaNetAttention._forward_impl(self, hidden_states, output)
+        return AscendGatedDeltaNetAttention.forward_with_projection(self, hidden_states, output)
 
-    def _forward_impl(
+    def forward_with_projection(
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
         *,
         projected_qkvz: torch.Tensor | None = None,
     ):
-        """
-        Forward pass with three parts:
-        1. Input projection
-        2. Core attention (custom op)
-        3. Output projection
-        """
+        """Qwen GDN can reuse QKVZ from AGMM while BA still needs the gathered hidden states."""
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.

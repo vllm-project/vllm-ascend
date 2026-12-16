@@ -58,6 +58,7 @@ def _qkvz_weight(proj) -> torch.Tensor | None:
         or proj.bias is not None
         or getattr(proj, "gather_output", False)
         or getattr(proj, "custom_op", None) is not None
+        or "forward" in vars(proj)
         or proj._forward_hooks
         or proj._forward_pre_hooks
         or torch.nn.modules.module._global_forward_hooks
@@ -74,9 +75,8 @@ def try_gdn_agmm(layer, shard: torch.Tensor, num_tokens: int) -> tuple[torch.Ten
         num_tokens != QWEN_SP_PREFILL_TOKENS
         or shard.shape != (QWEN_SP_PREFILL_TOKENS // QWEN_SP_TP_SIZE, _HIDDEN_SIZE)
         or shard.dtype != torch.bfloat16
-        # The preprojected path calls the GDN implementation directly.
+        # A pre-hook may replace hidden states after QKVZ has already been computed.
         or "forward" in vars(layer)
-        or layer._forward_hooks
         or layer._forward_pre_hooks
         or not is_forward_context_available()
     ):
@@ -99,10 +99,10 @@ def try_gdn_agmm(layer, shard: torch.Tensor, num_tokens: int) -> tuple[torch.Ten
     group = get_tp_group()
     if group.world_size != QWEN_SP_TP_SIZE:
         return None
-    if not hasattr(layer, "_agmm_hcom"):
-        backend = group.device_group._get_backend(torch.device("npu"))
-        layer._agmm_hcom = backend.get_hccl_comm_name(group.rank_in_group)
+    # Recovery may rebuild HCCL communicators without replacing the layer.
+    backend = group.device_group._get_backend(torch.device("npu"))
+    hcom = backend.get_hccl_comm_name(group.rank_in_group)
     projected, gathered = torch_npu.npu_all_gather_base_mm(
-        shard.contiguous(), weight.t(), layer._agmm_hcom, group.world_size, gather_output=True, comm_mode="ccu"
+        shard.contiguous(), weight.t(), hcom, group.world_size, gather_output=True, comm_mode="ccu"
     )
     return gathered, projected

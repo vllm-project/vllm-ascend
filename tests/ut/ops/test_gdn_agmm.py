@@ -42,7 +42,7 @@ def case(monkeypatch):
     shard = torch.empty(2048, 4096, device="meta", dtype=torch.bfloat16)
     op = Mock(return_value=(object(), object()))
     monkeypatch.setattr(gdn_agmm.torch_npu, "npu_all_gather_base_mm", op, raising=False)
-    return SimpleNamespace(layer=layer, shard=shard, op=op, meta=meta, context=context, profile=profile)
+    return SimpleNamespace(layer=layer, shard=shard, op=op, meta=meta, context=context, profile=profile, group=group)
 
 
 @pytest.mark.parametrize("has_gather_output", [True, False])
@@ -57,6 +57,14 @@ def test_gathered_input_and_projection_order(case, has_gather_output):
     assert args[1]._base is case.layer.in_proj_qkvz.weight
     assert args[2:] == ("tp", 8)
     assert kwargs == {"gather_output": True, "comm_mode": "ccu"}
+
+
+def test_communicator_is_refreshed_after_recovery(case):
+    backend = case.group.device_group._get_backend.return_value
+    backend.get_hccl_comm_name.side_effect = ["tp", "rebuilt"]
+    for name in ("tp", "rebuilt"):
+        gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384)
+        assert case.op.call_args.args[2] == name
 
 
 def test_plain_linear_falls_back(case):
@@ -96,7 +104,9 @@ def test_static_eligibility(case, reason, monkeypatch):
     assert not gdn_agmm.supports_gdn_agmm(case.layer, config)
 
 
-@pytest.mark.parametrize("reason", ["profile", "mixed", "spec", "quant", "layout", "hook", "override"])
+@pytest.mark.parametrize(
+    "reason", ["profile", "mixed", "spec", "quant", "layout", "hook", "override", "projection_override"]
+)
 def test_fallback_precedes_collective(case, reason, monkeypatch):
     if reason == "profile":
         case.context.attn_metadata = None
@@ -112,15 +122,19 @@ def test_fallback_precedes_collective(case, reason, monkeypatch):
         case.layer.register_forward_pre_hook(Mock())
     elif reason == "override":
         case.layer.forward = Mock()
+    elif reason == "projection_override":
+        case.layer.in_proj_qkvz.forward = Mock()
     assert gdn_agmm.try_gdn_agmm(case.layer, case.shard, 16384) is None
     case.op.assert_not_called()
 
 
 def test_decoder_reuses_gathered_input(case, monkeypatch):
     class Attention(torch.nn.Module):
-        forward = gdn.AscendGatedDeltaNetAttention.forward
+        forward = gdn.AscendGatedDeltaNetAttention.forward_with_projection
 
     attn = Attention()
+    hook = Mock(return_value=None)
+    attn.register_forward_hook(hook)
     attn.prefix = "gdn"
     attn.gqa_interleaved_layout = False
     attn.use_packed_gdn = True
@@ -151,6 +165,7 @@ def test_decoder_reuses_gathered_input(case, monkeypatch):
     case.op.return_value = projected, gathered
     patch_qwen3_5._qwen3_5_decoder_layer_init_with_dense_sp(layer, case.layer.vllm_config, "linear_attention")
     patch_qwen3_5.AscendQwen3_5DecoderLayer.forward(layer, case.shard, None, torch.arange(16384))
+    hook.assert_called_once()
     gather.assert_not_called()
     attn.in_proj_ba.assert_called_once_with(gathered)
     assert core.call_args.args[0] is projected

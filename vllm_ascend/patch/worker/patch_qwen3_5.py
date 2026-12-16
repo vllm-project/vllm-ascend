@@ -24,7 +24,6 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
@@ -253,9 +252,7 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 
         if fused_input is not None:
             # BA consumes the gathered input. Release both buffers before the MLP.
-            hidden_states = AscendGatedDeltaNetAttention._forward_impl(
-                self.linear_attn, fused_input[0], projected_qkvz=fused_input[1]
-            )
+            hidden_states = self.linear_attn(hidden_states=fused_input[0], projected_qkvz=fused_input[1])
             del fused_input
         elif is_gdn:
             hidden_states = self.linear_attn(hidden_states=hidden_states)
@@ -315,14 +312,9 @@ _MMRS_WEIGHT_SHAPE = (4096, 1024)
 
 
 class _QwenAttentionMMRS(SequenceParallelMMReduceScatterOp):
-    def _can_fuse(self, x: torch.Tensor) -> bool:
-        if not super()._can_fuse(x):
-            return False
+    def _is_pure_prefill(self, metadata) -> bool:
         # GDN counts speculative rows separately from ordinary decode rows.
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, dict):
-            metadata = metadata.get(self.attention_layer_name)
-        return not getattr(metadata, "num_spec_decodes", 0)
+        return super()._is_pure_prefill(metadata) and not getattr(metadata, "num_spec_decodes", 0)
 
 
 def _install_attention_mmrs(layer, config: VllmConfig) -> bool:
@@ -379,7 +371,7 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
     self._use_gdn_agmm = (
         layer_type == "linear_attention"
         and (self.use_attn_reduce_scatter_for_moe or dense_sp)
-        and getattr(type(self.linear_attn), "forward", None) is AscendGatedDeltaNetAttention.forward
+        and getattr(type(self.linear_attn), "forward", None) is AscendGatedDeltaNetAttention.forward_with_projection
         and supports_gdn_agmm(self.linear_attn, vllm_config)
     )
     if not dense_sp or self.use_attn_reduce_scatter_for_moe:
@@ -528,6 +520,6 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
         initialize_gdn_checkpoints(self)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
-    _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
+    _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward_with_projection
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels
