@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -95,6 +96,55 @@ def test_metric_summary_reads_nested_lm_eval_result(tmp_path):
 def test_metric_summary_requires_result_json(tmp_path):
     with pytest.raises(FileNotFoundError):
         evaluator.metric_summary(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "metric,value",
+    [
+        ("strict-match", None),
+        ("flexible-extract", None),
+        ("strict-match", True),
+        ("strict-match", "0.96"),
+        ("flexible-extract", float("nan")),
+        ("strict-match", float("inf")),
+        ("strict-match", -0.1),
+        ("flexible-extract", 1.1),
+    ],
+)
+def test_metric_summary_requires_valid_accuracies(tmp_path, metric, value):
+    scores = {"exact_match,strict-match": 0.9, "exact_match,flexible-extract": 0.95}
+    if value is None:
+        del scores[f"exact_match,{metric}"]
+    else:
+        scores[f"exact_match,{metric}"] = value
+    (tmp_path / "results.json").write_text(json.dumps({"results": {"gsm8k": scores}}))
+    with pytest.raises(ValueError, match=metric):
+        evaluator.metric_summary(tmp_path)
+
+
+def test_reused_output_never_reports_a_previous_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["eval", "--model", "glm52", "--output", str(tmp_path)])
+    monkeypatch.setattr(evaluator.socket, "socket", MagicMock())
+    monkeypatch.setattr(evaluator.subprocess, "Popen", MagicMock())
+    monkeypatch.setattr(evaluator, "wait_ready", MagicMock())
+
+    def run_eval(command, **kwargs):
+        output = Path(command[command.index("--output_path") + 1])
+        scores = {"exact_match,strict-match": 0, "exact_match,flexible-extract": 1.0}
+        (output / "results.json").write_text(json.dumps({"results": {"gsm8k": scores}}))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(evaluator.subprocess, "run", run_eval)
+    evaluator.main()
+    report = tmp_path / "run.json"
+    first = json.loads(report.read_text())
+    assert first["completed"] and first["metrics"]["strict_match_stderr"] is None
+
+    monkeypatch.setattr(evaluator.subprocess, "run", MagicMock(return_value=SimpleNamespace(returncode=0)))
+    with pytest.raises(FileNotFoundError):
+        evaluator.main()
+    assert Path(first["result_file"]).is_file()
+    assert not json.loads(report.read_text())["completed"]
 
 
 def test_report_write_failure_still_stops_owned_server(monkeypatch):

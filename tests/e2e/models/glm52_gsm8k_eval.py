@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -69,7 +70,7 @@ def server_command(args):
     ]
 
 
-def eval_command(args):
+def eval_command(args, output=None):
     model_args = ",".join(
         (
             "model=glm52",
@@ -97,7 +98,7 @@ def eval_command(args):
         "--num_fewshot",
         str(args.num_fewshot),
         "--output_path",
-        str(args.output),
+        str(args.output if output is None else output),
         "--log_samples",
         "--seed",
         "42",
@@ -134,9 +135,13 @@ def metric_summary(output):
         raise FileNotFoundError(f"No lm-eval result JSON under {output}")
     result_path = result_files[-1]
     results = json.loads(result_path.read_text())["results"]["gsm8k"]
+    for metric in ("exact_match,strict-match", "exact_match,flexible-extract"):
+        score = results.get(metric)
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
+            raise ValueError(f"Missing or invalid GSM8K {metric} in {result_path}: {score!r}")
     return result_path, {
-        "strict_match": results.get("exact_match,strict-match"),
-        "flexible_extract": results.get("exact_match,flexible-extract"),
+        "strict_match": results["exact_match,strict-match"],
+        "flexible_extract": results["exact_match,flexible-extract"],
         "strict_match_stderr": results.get("exact_match_stderr,strict-match"),
         "flexible_extract_stderr": results.get("exact_match_stderr,flexible-extract"),
     }
@@ -190,7 +195,9 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=True)
     command = server_command(args)
-    lm_eval_command = eval_command(args)
+    # Keep results for each invocation separate even if --output is reused.
+    eval_output = Path(tempfile.mkdtemp(prefix="lm-eval-", dir=args.output))
+    lm_eval_command = eval_command(args, eval_output)
     report = {
         "model": args.model,
         "tp": args.tp,
@@ -230,7 +237,7 @@ def main():
             report["lm_eval_returncode"] = eval_process.returncode
             if eval_process.returncode != 0:
                 raise RuntimeError(f"lm-eval failed with status {eval_process.returncode}")
-            result_path, metrics = metric_summary(args.output)
+            result_path, metrics = metric_summary(eval_output)
             report["result_file"] = str(result_path)
             report["metrics"] = metrics
             report["completed"] = True
