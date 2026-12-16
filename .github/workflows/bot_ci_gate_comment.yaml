@@ -498,29 +498,38 @@ jobs:
               )
           approval_failures = read_detail("approval_failures.txt")
           if approval_failures:
-              # Group files by required owner set so reviewers see who is needed at a glance.
-              owner_counts = {}
-              marker_sep = ": waiting for approval from one of: "
+              # Group files by (status, reviewer set) so both pending change
+              # requests and missing approvals are visible at a glance.
+              approval_groups = {}
+              changes_sep = ": changes requested by "
+              waiting_sep = ": waiting for approval from one of: "
               for line in approval_failures:
-                  if marker_sep in line:
-                      _, owners = line.split(marker_sep, 1)
-                      owners = owners.strip()
+                  if changes_sep in line:
+                      rest = line.split(changes_sep, 1)[1]
+                      reviewers = rest.split(";", 1)[0].strip()
+                      key = (0, "❌ Changes requested", reviewers)
+                  elif waiting_sep in line:
+                      reviewers = line.split(waiting_sep, 1)[1].strip()
+                      key = (1, "⏳ Waiting for approval", reviewers)
                   else:
-                      owners = "See file details"
-                  owner_counts[owners] = owner_counts.get(owners, 0) + 1
+                      key = (2, "⚠️ Action required", "See file details")
+                  approval_groups[key] = approval_groups.get(key, 0) + 1
               rows = "\n".join(
-                  f"| {owners} | {count} file{'s' if count != 1 else ''} |"
-                  for owners, count in sorted(owner_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                  f"| {status} | {reviewers} | {count} file{'s' if count != 1 else ''} |"
+                  for (_, status, reviewers), count in sorted(
+                      approval_groups.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][2])
+                  )
               )
               body += (
-                  "\n\n**Missing owner approvals** (every changed file needs one approval from its CODEOWNERS):\n\n"
-                  "| Required Reviewer(s) | Files |\n"
-                  "|---|---|\n"
+                  "\n\n**Owner approval status** (every changed file needs owner approval "
+                  "and no unresolved change requests):\n\n"
+                  "| Status | Reviewer(s) | Files |\n"
+                  "|---|---|---|\n"
                   f"{rows}"
               )
               items = [f"- {line}" for line in approval_failures]
               body += render_collapsible(
-                  f"View all {len(items)} file{'s' if len(items) != 1 else ''} missing owner approvals",
+                  f"View all {len(items)} file{'s' if len(items) != 1 else ''} requiring owner review",
                   items,
               )
           self_owned = read_detail("self_owned_files.txt")
