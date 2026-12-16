@@ -157,7 +157,6 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
-from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
 from vllm_ascend.worker.v2.utils import (
@@ -308,7 +307,7 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
-        tree_shape = TreeShape.from_config(self.vllm_config)
+        tree_shape = AscendTreeSpecManager.resolve_shape(self.vllm_config)
         if tree_shape is not None:
             # Only tree speculation needs wider draft storage and per-request tree state.
             del self.req_states
@@ -321,7 +320,7 @@ class NPUModelRunner(GPUModelRunner):
                 device=self.device,
                 tree_shape=tree_shape,
             )
-        self.tree_spec_manager = AscendTreeSpecManager(self, tree_shape) if tree_shape is not None else None
+        self.tree_spec_manager = AscendTreeSpecManager.maybe_create(self, tree_shape)
 
         self.speculator: Any
         if self.speculator is not None:
@@ -339,7 +338,7 @@ class NPUModelRunner(GPUModelRunner):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
             use_upstream_inputs=getattr(state_cls, "use_upstream_inputs", False),
-            tree_enabled=tree_shape is not None,
+            tree_enabled=self.tree_spec_manager is not None,
         )
 
         # Pinned D2H staging for corrected device state after spec rejection.
@@ -356,8 +355,8 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
         verification_width = vllm_config.num_spec_tokens_for_verification
         self.decode_query_len = (
-            tree_shape.target_verification_width
-            if tree_shape is not None
+            self.tree_spec_manager.shape.target_verification_width
+            if self.tree_spec_manager is not None
             else verification_width + state_cls.num_new_sampled_tokens_per_step
         )
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.

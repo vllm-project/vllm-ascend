@@ -520,7 +520,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
         from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch, GDNTreePagePointers
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
-        from vllm_ascend.ascend_config import get_tree_spec_config
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
         conv_width = None
         for cache_group in attn_groups:
@@ -551,7 +551,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
 
         with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
         if with_row_mask is None:
-            from vllm_ascend.ascend_config import gdn_tree_recoverssm_enabled
+            from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
 
             with_row_mask = self._tree_recoverssm_row_mask = gdn_tree_recoverssm_enabled(
                 self.vllm_config

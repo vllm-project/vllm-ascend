@@ -8,7 +8,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
-from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
 
 class TreeScheduler(Scheduler):

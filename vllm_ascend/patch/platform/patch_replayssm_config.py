@@ -8,7 +8,7 @@ from functools import wraps
 from pydantic.dataclasses import rebuild_dataclass
 from vllm.config import VllmConfig
 
-from vllm_ascend.ascend_config import get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.models.glm5next.recoverssm_config import is_glm_recoverssm_model, validate_glm_recoverssm
 from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
