@@ -465,6 +465,9 @@ msgstr "响应中应列出已配置的模型名称。启动后，请使用[第 6
 msgid "### 5.2 Basic PD Separation Deployment"
 msgstr "### 5.2 基础 PD 分离部署"
 
+msgid "When using ModelScope, leave `VLLM_USE_FASTOKENS` unset. If you do not use ModelScope, add `export VLLM_USE_FASTOKENS=1` before `vllm serve` in the Prefill shell only."
+msgstr "使用 ModelScope 时，请勿设置 `VLLM_USE_FASTOKENS`。如果不使用 ModelScope，仅在 Prefill 端的终端中，在 `vllm serve` 前添加 `export VLLM_USE_FASTOKENS=1`。"
+
 msgid ""
 "Prepare the runtime from Section 4 and follow the [Mooncake installation "
 "guide](../features/pd_disaggregation_mooncake_single_node.md#install-"
