@@ -38,9 +38,9 @@ import torch
 
 from vllm_ascend.distributed.eplb.lplb import planner as planner_mod
 from vllm_ascend.distributed.eplb.lplb import tables
-from vllm_ascend.distributed.eplb.lplb.npu_solve import build_matrix_plan
-from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
-from vllm_ascend.distributed.eplb.lplb.tables import (
+from vllm_ascend.distributed.eplb.lplb import build_matrix_plan
+from vllm_ascend.distributed.eplb.lplb import LplbPlanner
+from vllm_ascend.distributed.eplb.lplb import (
     build_layer_tables,
     orient_edges,
     reduce_to_mappable,

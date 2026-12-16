@@ -289,7 +289,7 @@ def refresh_model_routing_tables(
             layer_state.refresh_expert_replica_routing_table()
     # LPLB: rebuild the per-layer routing tables on the same placement
     # refresh event (heat=None = no heat-guided edge extraction).
-    from vllm_ascend.distributed.eplb.lplb.planner import get_lplb_planner
+    from vllm_ascend.distributed.eplb.lplb import get_lplb_planner
 
     planner = get_lplb_planner()
     if planner is not None:

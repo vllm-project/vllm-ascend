@@ -230,7 +230,7 @@ class AscendEPLBController(EPLBController):
         if not get_ascend_config().eplb_config.enable_lplb:
             return
         from vllm_ascend.distributed.eplb.eplb_state import _LplbMainLayerView
-        from vllm_ascend.distributed.eplb.lplb.planner import init_lplb_planner
+        from vllm_ascend.distributed.eplb.lplb import init_lplb_planner
 
         moe_model = _unwrap_moe(model)
         layers = list(getattr(moe_model, "moe_layers", ()) or ())

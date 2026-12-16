@@ -33,7 +33,7 @@ import unittest
 
 import torch
 
-from vllm_ascend.distributed.eplb.lplb.tables import build_layer_tables
+from vllm_ascend.distributed.eplb.lplb import build_layer_tables
 
 G, N, SLOTS = 8, 16, 5  # 8 ranks x 5 slots = 40 physical, 16 logical experts
 

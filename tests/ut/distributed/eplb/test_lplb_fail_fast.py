@@ -31,7 +31,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from vllm_ascend.distributed.eplb.lplb import planner as planner_mod
-from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
+from vllm_ascend.distributed.eplb.lplb import LplbPlanner
 
 
 def _cfg(**overrides) -> SimpleNamespace:

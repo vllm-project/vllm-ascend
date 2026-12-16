@@ -14,7 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""LPLB planner: routing-time split of duplicated-expert traffic.
+"""LPLB: routing-time load balancing for duplicated experts.
 
 Per layer per step the router's logical expert ids are rewritten right
 before the ``log2phy`` static lookup:
@@ -27,8 +27,8 @@ Two solver arms, selected once at startup (``lplb_route_solver``):
 - ``"lp"``: the LP interior-point route kernel over the dup=2 edge view.
   Requires the layer's placement to admit the kernel topology (EP size
   in {8, 16}, orientable edge graph); the plan is built from the
-  virtual-topology views and the LP coefficient plan of
-  ``npu_solve.py``.
+  virtual-topology views and the LP coefficient plan built in
+  this module.
 - ``"relief"``: the multi-replica integer move-half kernel over
   arbitrary K in [1, ``lplb_max_dup``] placements; the plan is built
   straight from the placement CSR (``relief.build_relief_plan_multi``),
@@ -47,32 +47,879 @@ Host-side cost discipline: the hot path does no device-to-host sync
 per-call wall-clock timing is two perf_counter calls).
 """
 
+
 import contextlib
 import threading
 import time
+from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
-from vllm.logger import logger
 
+from vllm.logger import logger
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
-from vllm_ascend.distributed.eplb.lplb.npu_solve import (
-    _KERNEL_GEOMETRY,
-    NpuMapView,
-    NpuSolveView,
-    build_map_view,
-    build_matrix_plan,
-    build_npu_view,
-    build_relief_plan_multi,
-    kernel_available,
-)
-from vllm_ascend.distributed.eplb.lplb.tables import (
-    FALLBACK_RATIO,
-    LayerTables,
-    build_layer_tables,
-    reduce_to_mappable,
-    slots_per_rank_of,
-)
+
+
+# Neutral split weight used whenever the solver does not decide otherwise
+# (mirrored by the NPU kernels as the tok==0 fallback).
+FALLBACK_RATIO = 0.5
+
+
+@dataclass
+class LayerTables:
+    """All static tables of one layer.  Rebuilt rarely, read often."""
+
+    n_logical: int
+    ep_size: int
+    n_edges: int
+    n_fixed: int  # single-instance (fixed) experts
+    n_out_of_scope: int  # experts with >= 3 instances (edge-view scope)
+
+    # Routing tables, [n_logical]
+    edge_of_expert: torch.Tensor  # expert -> edge id; -1 when out of scope
+    phy_orig: torch.Tensor  # global physical id of the origin slot (rank * slots_per_rank + slot)
+    phy_copy: torch.Tensor  # global physical id of the copy slot
+    log2phy_static: torch.Tensor  # static binding of out-of-scope experts (the layer log2phy)
+
+    # Edge view (two-instance experts)
+    edge_expert: torch.Tensor  # [E] int64 logical expert id of edge e
+    edge_origin_rank: torch.Tensor  # [E] int64 rank hosting the origin instance
+    edge_host_rank: torch.Tensor  # [E] int64 rank hosting the copy instance
+    f_mat: torch.Tensor  # [R, n_logical] float32 fixed-load matrix (fixed + out-of-scope share)
+    in_scope: torch.Tensor  # [n_logical] bool, edge-view scope mask
+
+    # Multi-replica groups (relief view): an independent CSR over all
+    # physical instances of every expert, built directly from the placement
+    # and not from the two-instance edge machinery.
+    replica_start: torch.Tensor  # [n_logical+1] int32 CSR offsets; T = replica_start[-1]
+    replica_rank: torch.Tensor  # [T] int32 owning rank of each instance, ascending physical id per expert
+    replica_phy: torch.Tensor  # [T] int32 global physical id of each instance
+    group_of_expert: torch.Tensor  # [n_logical] int32; >= 2 instances -> group id, -1 = static
+    max_k: int  # max instance count over all experts
+    n_replica_groups: int  # number of experts with >= 2 instances
+    n_out_of_scope_relief: int  # experts with more instances than the relief cap
+
+    def to_device(self, device: torch.device) -> "LayerTables":
+        moved = {}
+        for name, value in vars(self).items():
+            moved[name] = value.to(device) if torch.is_tensor(value) else value
+        return LayerTables(**moved)
+
+
+def slots_per_rank_of(global_expert_map: torch.Tensor) -> int:
+    """Number of slots per rank, read off row 0 of the *unreduced* map.
+
+    Only pass a placement map from before any edge dropping: after
+    ``reduce_to_mappable`` erases cells of rank 0, counting row 0
+    under-reports, and every derived global physical id
+    (rank * slots_per_rank + slot) would be wrong.
+    """
+    return int((global_expert_map[0] != -1).sum().item())
+
+
+def build_layer_tables(
+    global_expert_map: torch.Tensor,
+    log2phy_static: torch.Tensor,
+    slots_per_rank: int | None = None,
+    relief_max_dup: int = 4,
+    l2p_full: torch.Tensor | None = None,
+) -> LayerTables:
+    """Build the per-layer tables from a per-layer global placement map.
+
+    Args:
+        global_expert_map: [ep_size, n_logical] int; values are the local
+            slot of the logical expert on that rank, -1 when not placed
+            (the ``init_eplb_config`` global_expert_map, or a map reduced
+            by ``reduce_to_mappable``).
+        log2phy_static: [n_logical] int32; this rank's static binding (the
+            current log2phy of the layer).  Out-of-scope experts are bound
+            through it so LPLB never changes their behaviour.
+        slots_per_rank: slots per rank, taken from the *unreduced* map
+            (``slots_per_rank_of``).  Must be given explicitly when the
+            map passed in has already been reduced: the default inference
+            under-reports after rank-0 cells were erased.
+        relief_max_dup: instance cap for the relief out-of-scope metric
+            (default 4).  Only affects ``n_out_of_scope_relief``; the CSR
+            always records the placement truth (downgrading over-cap groups
+            is done by the planner when it builds the relief plan).
+        l2p_full: [n_logical, K_max] int ``logical_to_physical_map`` truth
+            (-1 padded).  Preferred source for the multi-replica CSR: the
+            [R, E] placement map is single-valued per (rank, expert) and
+            cannot express two slots of one expert on the same rank (with
+            duplicates the rank-0 row under-counts and every physical id
+            goes wrong).  When given, the CSR / max_k / group counts are
+            all built from it; otherwise the code falls back to the
+            [R, E] de-duplicated view.  The edge view and f_mat always use
+            the [R, E] map.
+    """
+    global_expert_map = global_expert_map.to(torch.int64).cpu()
+    log2phy_static = log2phy_static.to(torch.int32).cpu()
+    ep_size, n_logical = global_expert_map.shape
+    truth_pairs: list[list[tuple[int, int]]] | None = None
+    if l2p_full is not None:
+        # slots_per_rank must be explicit here: the inference under-counts
+        # when rank 0 hosts duplicate slots, which is exactly the case
+        # that makes l2p_full necessary in the first place.
+        if slots_per_rank is None:
+            raise ValueError(
+                "l2p_full requires explicit slots_per_rank (inference under-counts when rank 0 hosts duplicate slots)"
+            )
+        l2p_cpu = l2p_full.to(torch.int64).cpu()
+        if l2p_cpu.ndim != 2 or l2p_cpu.shape[0] != n_logical:
+            raise ValueError(f"l2p_full shape {tuple(l2p_cpu.shape)} incompatible with n_logical={n_logical}")
+        truth_pairs = []
+        for e in range(n_logical):
+            phys = sorted(int(v) for v in l2p_cpu[e].tolist() if v >= 0)
+            truth_pairs.append([(phy, phy // slots_per_rank) for phy in phys])
+    if slots_per_rank is None:
+        slots_per_rank = slots_per_rank_of(global_expert_map)
+
+    placed = global_expert_map != -1  # [R, n_logical]
+    ndup = placed.sum(dim=0)  # [n_logical]
+
+    edge_expert: list[int] = []
+    edge_origin_rank: list[int] = []
+    edge_host_rank: list[int] = []
+    phy_orig = torch.zeros(n_logical, dtype=torch.int32)
+    phy_copy = torch.zeros(n_logical, dtype=torch.int32)
+    f_mat = torch.zeros(ep_size, n_logical, dtype=torch.float32)
+    n_fixed = 0
+    n_out_of_scope = 0
+    # Multi-replica CSR: instances ascending by physical id within each
+    # expert (canonical, independent of the edge view).  Experts with no
+    # instance (which should not happen) get a single entry pointing at
+    # their static binding so the CSR still covers every expert.
+    replica_start = [0]
+    replica_rank: list[int] = []
+    replica_phy: list[int] = []
+    group_of_expert = torch.full((n_logical,), -1, dtype=torch.int32)
+    n_replica_groups = 0
+    n_out_of_scope_relief = 0
+    max_k = 0
+
+    for e in range(n_logical):
+        n = int(ndup[e].item())
+        if truth_pairs is not None:
+            # relief CSR from the l2p truth (includes same-rank duplicate
+            # slots); empty groups fall back to the static binding
+            pairs = truth_pairs[e]
+            if not pairs:
+                static_phy = int(log2phy_static[e].item())
+                pairs = [(static_phy, static_phy // slots_per_rank)]
+        elif n >= 1:
+            rs = placed[:, e].nonzero(as_tuple=True)[0]
+            sl = global_expert_map[rs, e]
+            pairs = sorted(
+                zip(
+                    (rs.to(torch.int64) * slots_per_rank + sl).tolist(),
+                    rs.tolist(),
+                )
+            )
+        else:
+            static_phy = int(log2phy_static[e].item())
+            pairs = [(static_phy, static_phy // slots_per_rank)]
+        replica_phy.extend(phy for phy, _ in pairs)
+        replica_rank.extend(rank for _, rank in pairs)
+        replica_start.append(replica_start[-1] + len(pairs))
+        max_k = max(max_k, len(pairs))
+        if len(pairs) >= 2:
+            group_of_expert[e] = n_replica_groups
+            n_replica_groups += 1
+            if len(pairs) > relief_max_dup:
+                n_out_of_scope_relief += 1
+        if n == 2:
+            ranks = placed[:, e].nonzero(as_tuple=True)[0]
+            slots = global_expert_map[ranks, e]
+            phys = ranks.to(torch.int32) * slots_per_rank + slots.to(torch.int32)
+            # Convention: the smaller global physical id is the origin.
+            if int(phys[0]) <= int(phys[1]):
+                orig_i, copy_i = 0, 1
+            else:
+                orig_i, copy_i = 1, 0
+            edge_expert.append(e)
+            edge_origin_rank.append(int(ranks[orig_i]))
+            edge_host_rank.append(int(ranks[copy_i]))
+            phy_orig[e] = phys[orig_i]
+            phy_copy[e] = phys[copy_i]
+        elif n == 1:
+            r = int(placed[:, e].nonzero(as_tuple=True)[0].item())
+            f_mat[r, e] = 1.0
+            n_fixed += 1
+        elif n >= 3:
+            # Out of scope: instances share the load evenly under static
+            # binding (only affects the solver's fixed-load constants)
+            ranks = placed[:, e].nonzero(as_tuple=True)[0]
+            f_mat[ranks, e] = 1.0 / n
+            n_out_of_scope += 1
+        # n == 0: unplaced expert, should not happen (worker placement
+        # check would have flagged it); ignored.
+
+    n_edges = len(edge_expert)
+
+    edge_of_expert = torch.full((n_logical,), -1, dtype=torch.int32)
+    if n_edges > 0:
+        edge_of_expert[torch.tensor(edge_expert, dtype=torch.int64)] = torch.arange(n_edges, dtype=torch.int32)
+
+    return LayerTables(
+        n_logical=n_logical,
+        ep_size=ep_size,
+        n_edges=n_edges,
+        n_fixed=n_fixed,
+        n_out_of_scope=n_out_of_scope,
+        edge_of_expert=edge_of_expert,
+        phy_orig=phy_orig,
+        phy_copy=phy_copy,
+        log2phy_static=log2phy_static,
+        edge_expert=torch.tensor(edge_expert, dtype=torch.int64),
+        edge_origin_rank=torch.tensor(edge_origin_rank, dtype=torch.int64),
+        edge_host_rank=torch.tensor(edge_host_rank, dtype=torch.int64),
+        f_mat=f_mat,
+        in_scope=edge_of_expert >= 0,
+        replica_start=torch.tensor(replica_start, dtype=torch.int32),
+        replica_rank=torch.tensor(replica_rank, dtype=torch.int32),
+        replica_phy=torch.tensor(replica_phy, dtype=torch.int32),
+        group_of_expert=group_of_expert,
+        max_k=max_k,
+        n_replica_groups=n_replica_groups,
+        n_out_of_scope_relief=n_out_of_scope_relief,
+    )
+
+
+# Kernel contract: every column of ``r2o`` is a full permutation, i.e. a
+# one-side degree of at most MAX_SIDE_DEG in the (origin rank x copy rank)
+# bipartite graph.  Orientation is a free variable (the solver is symmetric
+# in origin/copy), so an orientation exists iff the undirected graph is
+# balance-orientable.
+# One-side degree cap of an orientable edge set (kernel instantiates D=2).
+MAX_SIDE_DEG = 2
+# Edge count below which orientation is solved by exhaustive search (2^E
+# cost); above it a memoized exact search takes over.
+_EXHAUSTIVE_MAX_EDGES = 12
+
+
+def edge_pairs_of_layer(
+    dep_layer: torch.Tensor,
+    n_logical: int,
+) -> tuple[list[tuple[int, int, int]], torch.Tensor]:
+    """Extract the in-scope edges of one layer (rank pairs of ndup==2 experts).
+
+    Args:
+        dep_layer: [G, S] int deployment table of logical expert ids.
+        n_logical: total number of logical experts.
+
+    Returns:
+        edges: [(expert, r_a, r_b)] with unordered r_a < r_b, ascending by
+            expert id (deterministic);
+        ndup: [n_logical] int64 instance count per logical expert.
+    """
+    flat = dep_layer.reshape(-1).to(torch.int64)
+    ranks = torch.arange(dep_layer.shape[0], dtype=torch.int64).repeat_interleave(dep_layer.shape[1])
+    ndup = torch.bincount(flat, minlength=n_logical)
+    edges: list[tuple[int, int, int]] = []
+    for e in range(n_logical):
+        if int(ndup[e]) != 2:
+            continue
+        rs = ranks[flat == e]
+        a, b = int(rs[0]), int(rs[1])
+        edges.append((e, min(a, b), max(a, b)))
+    return edges, ndup
+
+
+def _side_degrees(pairs: list[tuple[int, int]], flips: list[int], ep_size: int) -> tuple[list[int], list[int]]:
+    """(out_deg, in_deg) after orientation; flip=1 swaps the edge (r_b is origin)."""
+    out_deg = [0] * ep_size
+    in_deg = [0] * ep_size
+    for (a, b), f in zip(pairs, flips):
+        o, c = (b, a) if f else (a, b)
+        out_deg[o] += 1
+        in_deg[c] += 1
+    return out_deg, in_deg
+
+
+def _deg_cost(out_deg: list[int], in_deg: list[int]) -> tuple[int, int]:
+    """(max one-side degree, total violation); feasible iff max degree <= MAX_SIDE_DEG."""
+    mx = max(max(out_deg), max(in_deg), 0)
+    viol = sum(max(0, d - MAX_SIDE_DEG) for d in out_deg + in_deg)
+    return mx, viol
+
+
+def _orient_search(pairs: list[tuple[int, int]], ep_size: int) -> tuple[int, ...] | None:
+    """Exact orientation by memoized DFS; each edge tries 'keep' then 'flip'.
+
+    The state is (edge index, remaining out-degree, remaining in-degree);
+    a failed state is never expanded again, bounding the state count by
+    prod(processed edges + 1) <= 3^ep_size.  Each step prunes first: a rank
+    whose remaining incident edges exceed its remaining total budget makes
+    the branch unsolvable.  'Keep' is tried first, so the first solution
+    found is the lexicographically smallest feasible orientation.
+    """
+    n = len(pairs)
+    # Remaining incidence: after processing the first k edges, how many
+    # edges are still attached to each rank.
+    degree_left = [0] * ep_size
+    for a, b in pairs:
+        degree_left[a] += 1
+        degree_left[b] += 1
+    degree_at = [tuple(degree_left)]
+    for a, b in pairs:
+        degree_left[a] -= 1
+        degree_left[b] -= 1
+        degree_at.append(tuple(degree_left))
+    failed: set[tuple] = set()
+
+    def search(k: int, out_left: tuple[int, ...], in_left: tuple[int, ...]) -> tuple[int, ...] | None:
+        if k == n:
+            return ()
+        state = (k, out_left, in_left)
+        if state in failed:
+            return None
+        a, b = pairs[k]
+        left = degree_at[k + 1]
+        for flip in (0, 1):
+            origin, copy = (b, a) if flip else (a, b)
+            if not (out_left[origin] and in_left[copy]):
+                continue
+            next_out = list(out_left)
+            next_in = list(in_left)
+            next_out[origin] -= 1
+            next_in[copy] -= 1
+            if left[origin] > next_out[origin] + next_in[origin]:
+                continue
+            if left[copy] > next_out[copy] + next_in[copy]:
+                continue
+            rest = search(k + 1, tuple(next_out), tuple(next_in))
+            if rest is not None:
+                return (flip,) + rest
+        failed.add(state)
+        return None
+
+    return search(0, (MAX_SIDE_DEG,) * ep_size, (MAX_SIDE_DEG,) * ep_size)
+
+
+def orient_edges(pairs: list[tuple[int, int]], ep_size: int) -> list[int] | None:
+    """Find an orientation with one-side degree <= MAX_SIDE_DEG; None if infeasible.
+
+    Returns ``flips``: flips[k] = 1 means edge k is swapped (r_b becomes the
+    origin side).  E <= 12 is solved exhaustively (2^E); larger edge sets go
+    through the memoized exact search.  Among multiple feasible exhaustive
+    solutions the one with the smallest max degree, then smallest violation,
+    then lexicographically smallest is chosen; the search branch returns the
+    lexicographically smallest.  Both are deterministic, so all ranks
+    (running under AllGather-equal inputs) agree.
+    """
+    n = len(pairs)
+    if n == 0:
+        return []
+    if n <= _EXHAUSTIVE_MAX_EDGES:
+        best: tuple[int, int, int] | None = None
+        best_mask = 0
+        for mask in range(1 << n):
+            flips = [(mask >> k) & 1 for k in range(n)]
+            out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
+            mx, viol = _deg_cost(out_deg, in_deg)
+            key = (mx, viol, mask)
+            if best is None or key < best:
+                best = key
+                best_mask = mask
+        flips = [(best_mask >> k) & 1 for k in range(n)]
+        out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
+        if _deg_cost(out_deg, in_deg)[0] <= MAX_SIDE_DEG:
+            return flips
+        return None
+    flips = _orient_search(pairs, ep_size)
+    return list(flips) if flips is not None else None
+
+
+def layer_mappable(dep_layer: torch.Tensor, n_logical: int, ep_size: int) -> bool:
+    """Whether the layer placement is mappable by the kernels (after orientation)."""
+    edges, _ = edge_pairs_of_layer(dep_layer, n_logical)
+    pairs = [(a, b) for _, a, b in edges]
+    return orient_edges(pairs, ep_size) is not None
+
+
+
+def reduce_to_mappable(
+    global_expert_map: torch.Tensor,
+    log2phy_static: torch.Tensor,
+    heat: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int, int]:
+    """Extract a legal edge subset: drop cold edges by heat until orientable.
+
+    Free-form EPLB placements can exceed the kernel contract (one-side
+    degree <= 2), which would make whole layers unmappable; the relaxation
+    keeps only the hot, orientable subset (measured on real placement
+    tables: 98.2-98.8% of the riding load retained, everything dropped is
+    cold).  A dropped edge is a dead copy: the deployment is untouched, its
+    traffic keeps the static binding.
+
+    Args:
+        global_expert_map: [ep_size, n_logical], values = local slot, -1
+            when unplaced (same format as ``build_layer_tables``; not
+            modified).
+        log2phy_static: [n_logical] logical -> global physical id static
+            binding (the routing baseline of the dead-copy semantics: keep
+            the statically bound side, erase the other).
+        heat: [>= n_logical] numeric vector of per-expert heat (EPLB
+            aggregate statistics, identical on all ranks); None means
+            uniform weights (maximizes retained edge count).
+
+    Returns:
+        (reduced_map, n_dropped, n_total_edges): reduced_map is a modified
+        clone of [ep_size, n_logical]; the caller feeds it to
+        ``build_layer_tables`` instead of the original.
+    """
+    m = global_expert_map.to(torch.int64).cpu().clone()
+    ep_size, n_logical = m.shape
+    log2phy = log2phy_static.to(torch.int64).cpu()
+    slots_per_rank = slots_per_rank_of(global_expert_map)
+    weight = heat.detach().cpu().float().flatten()[:n_logical] if heat is not None else torch.ones(n_logical)
+
+    def pair_list() -> list[tuple[int, int, int]]:
+        placed = m != -1
+        ndup = placed.sum(dim=0)
+        out: list[tuple[int, int, int]] = []
+        for e in range(n_logical):
+            if int(ndup[e].item()) != 2:
+                continue
+            rs = placed[:, e].nonzero(as_tuple=True)[0].tolist()
+            out.append((e, min(rs), max(rs)))
+        return out
+
+    def erase_non_static(e: int, a: int, b: int) -> bool:
+        """Erase e's non-static side; no-op (False) when the static binding is
+        on neither side (pathological placement)."""
+        static_phy = int(log2phy[e].item())
+        phy_a = a * slots_per_rank + int(m[a, e].item())
+        phy_b = b * slots_per_rank + int(m[b, e].item())
+        if static_phy == phy_a and static_phy != phy_b:
+            m[b, e] = -1
+        elif static_phy == phy_b and static_phy != phy_a:
+            m[a, e] = -1
+        else:
+            return False
+        return True
+
+    pairs = pair_list()
+    n_total = len(pairs)
+    n_dropped = 0
+    while pairs:
+        pair_only = [(a, b) for _, a, b in pairs]
+        if orient_edges(pair_only, ep_size) is not None:
+            break
+        # Drop the coldest edge on the most congested rank (ties by expert
+        # id; deterministic).
+        deg = [0] * ep_size
+        for _, a, b in pairs:
+            deg[a] += 1
+            deg[b] += 1
+        worst = max(range(ep_size), key=lambda r: deg[r])
+        cands = sorted(
+            (p for p in pairs if worst in (p[1], p[2])),
+            key=lambda p: (float(weight[p[0]].item()), p[0]),
+        )
+        erased = next((p for p in cands if erase_non_static(*p)), None)
+        if erased is None:
+            # Congested rank has no safely droppable edge: globally coldest
+            # fallback.
+            cands = sorted(pairs, key=lambda p: (float(weight[p[0]].item()), p[0]))
+            erased = next((p for p in cands if erase_non_static(*p)), None)
+        if erased is None:
+            break  # everything pathological: give up, caller falls back to static binding
+        n_dropped += 1
+        pairs = pair_list()
+    return m, n_dropped, n_total
+
+# Kernel geometry table: each entry maps a world size to the kernel
+# instantiation (GROUP_SIZE, N_LOGICAL).  The plugin TORCH_CHECK guards the
+# geometry; a mismatching layer simply falls back to static binding.
+_KERNEL_GEOMETRY = {
+    8: dict(n_logical=256, dup=2),
+    16: dict(n_logical=512, dup=2),
+}
+_MAP_DUP = 2  # the map kernel is only instantiated with D=2 (dup=1 views pad an identity column)
+_MAX_DUP = 2  # maximum edge degree the adapter supports (kernel r2o one-side degree cap)
+
+
+@dataclass
+class NpuSolveView:
+    """Per-layer virtual topology view (built on the host, moved on use)."""
+
+    dup: int  # D
+    r2o: torch.Tensor  # [G, D] int32
+    phy2log: torch.Tensor  # [G * n_phy] int32
+    ratio_idx: torch.Tensor  # [E] int64: position of each edge's origin ratio in the flattened probs
+    flip: torch.Tensor  # [E] bool: True = view origin is the tables-side copy (flip back when reading ratios)
+    edge_o: torch.Tensor  # [E] int64: oriented per-edge view origin rank (host bookkeeping)
+    edge_c: torch.Tensor  # [E] int64: oriented per-edge view copy rank
+    edge_color: torch.Tensor  # [E] int64: per-edge color d
+    wk_idx: torch.Tensor  # [M] int64: fill position of each workload entry (virtual logical id)
+    wk_src: torch.Tensor  # [M] int64: the real logical expert id it comes from
+    wk_scale: torch.Tensor  # [M] float32: 1.0 or 1/ndup (out-of-scope share)
+
+    def to_device(self, device: torch.device) -> "NpuSolveView":
+        moved = {name: value.to(device) if torch.is_tensor(value) else value for name, value in vars(self).items()}
+        return NpuSolveView(**moved)
+
+
+@dataclass
+class NpuMapView:
+    """Virtual deployment view of the map kernel (geometry contract in the module docstring)."""
+
+    log2fake: torch.Tensor  # [n_logical] int64: real logical id -> fake id l
+    phy2log: torch.Tensor  # [G * 34] int32: virtual deployment (home slot identity, 255 elsewhere)
+    o2r: torch.Tensor  # [G, 2] int32: origin rank -> copy rank (per-column permutation)
+    ow_idx: torch.Tensor  # [E] int64: position of each edge ratio in the flattened o_weight[G*2]
+    out_translate: torch.Tensor  # [G * 34] int64: fake physical slot -> real global physical id
+
+    def to_device(self, device: torch.device) -> "NpuMapView":
+        moved = {name: value.to(device) if torch.is_tensor(value) else value for name, value in vars(self).items()}
+        return NpuMapView(**moved)
+
+
+def _edge_coloring(origins: list[int], copies: list[int]) -> list[int] | None:
+    """2-color the edge bipartite graph (alternating along paths/cycles).
+
+    Returns None when the max degree exceeds 2 (the layer falls back to
+    static binding).
+    """
+    n = len(origins)
+    if n == 0:
+        return []
+    deg: dict[int, int] = {}
+    for o, c in zip(origins, copies):
+        deg[("l", o)] = deg.get(("l", o), 0) + 1
+        deg[("r", c)] = deg.get(("r", c), 0) + 1
+        if deg[("l", o)] > _MAX_DUP or deg[("r", c)] > _MAX_DUP:
+            return None
+    # Every connected component is a path or an even cycle: walk the
+    # component and color alternately.
+    adj: dict[tuple[str, int], list[int]] = {}
+    for k in range(n):
+        adj.setdefault(("l", origins[k]), []).append(k)
+        adj.setdefault(("r", copies[k]), []).append(k)
+    color = [-1] * n
+    for start in range(n):
+        if color[start] != -1:
+            continue
+        color[start] = 0
+        stack = [start]
+        while stack:
+            k = stack.pop()
+            for node in (("l", origins[k]), ("r", copies[k])):
+                for nxt in adj[node]:
+                    if color[nxt] == -1:
+                        color[nxt] = 1 - color[k]
+                        stack.append(nxt)
+    return color
+
+
+def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
+    """Build the virtual topology view of one layer; None when unmappable.
+
+    Requires a host-side LayerTables (the direct output of
+    ``build_layer_tables``).  Edge orientation is optimized by
+    ``orient_edges``: flipped edges use the tables-side copy as the view
+    origin, and the planner flips ratios back when reading them
+    (ratio_real = flip ? 1 - p : p).
+    """
+    geom = _KERNEL_GEOMETRY.get(tables.ep_size)
+    if geom is None:
+        return None
+    G = tables.ep_size
+    n_log = geom["n_logical"]
+    local = n_log // G
+    null_expert = n_log - 1
+    n_edges = tables.n_edges
+    origins = tables.edge_origin_rank.tolist()
+    copies = tables.edge_host_rank.tolist()
+    pairs = list(zip(origins, copies))
+    flips = orient_edges(pairs, G)
+    if flips is None:
+        return None
+    # Orientation: swap (origin, copy) of the view where flipped.
+    origins = [c if f else o for (o, c), f in zip(pairs, flips)]
+    copies = [o if f else c for (o, c), f in zip(pairs, flips)]
+    colors = _edge_coloring(origins, copies)
+    if colors is None:
+        return None
+    dup = max(colors) + 1 if colors else 1
+
+    # r2o: real edges fill their column; each column is completed into a
+    # full permutation (padding pairs are dummy edges with workload 0).
+    r2o = torch.full((G, dup), -1, dtype=torch.int32)
+    for d in range(dup):
+        used_c = {copies[k] for k in range(n_edges) if colors[k] == d}
+        used_o = {origins[k] for k in range(n_edges) if colors[k] == d}
+        for k in range(n_edges):
+            if colors[k] == d:
+                r2o[copies[k], d] = origins[k]
+        free_c = [c for c in range(G) if c not in used_c]
+        free_o = [o for o in range(G) if o not in used_o]
+        for c, o in zip(free_c, free_o):
+            r2o[c, d] = o
+    if int(r2o.min()) < 0:  # cannot trigger given the degree checks; defensive
+        return None
+
+    n_phy = local + dup
+    phy2log = torch.full((G * n_phy,), null_expert, dtype=torch.int32)
+    wk_idx: list[int] = []
+    wk_src: list[int] = []
+    wk_scale: list[float] = []
+    ratio_idx: list[int] = []
+
+    # In-scope edges: the origin takes virtual logical slot d (v = o*32+d),
+    # the copy takes copy-slot d.
+    for k in range(n_edges):
+        o, c, d = origins[k], copies[k], colors[k]
+        vid = o * local + d
+        phy2log[o * n_phy + d] = vid
+        phy2log[c * n_phy + local + d] = vid
+        wk_idx.append(vid)
+        wk_src.append(int(tables.edge_expert[k]))
+        wk_scale.append(1.0)
+        ratio_idx.append(o * dup + d)
+
+    # Fixed load (nonzero f_mat entries): single-instance experts with
+    # share=1.0, out-of-scope experts with their 1/ndup share; every
+    # carrying rank takes one fixed slot (v = r*32 + slot), matching the
+    # f_mat semantics of the solver.
+    fixed_ptr = [dup] * G
+    f_nonzero = (tables.f_mat != 0).nonzero()
+    for r64, e64 in f_nonzero.tolist():
+        slot = fixed_ptr[r64]
+        if slot >= local:
+            return None  # fixed-slot overflow (pathological placement): static fallback
+        fixed_ptr[r64] += 1
+        vid = r64 * local + slot
+        phy2log[r64 * n_phy + slot] = vid
+        wk_idx.append(vid)
+        wk_src.append(e64)
+        wk_scale.append(float(tables.f_mat[r64, e64]))
+
+    # Value-domain assertions (host, once): the plugin hot path does no
+    # per-call device-to-host validation, so build-time guarantees are
+    # what keeps the kernel indexing safe.
+    assert int(r2o.min()) >= 0 and int(r2o.max()) < G, "r2o values must be in [0, group_size)"
+    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, f"phy2log values must be in [0, {n_log})"
+
+    return NpuSolveView(
+        dup=dup,
+        r2o=r2o,
+        phy2log=phy2log,
+        ratio_idx=torch.tensor(ratio_idx, dtype=torch.int64),
+        flip=torch.tensor(flips, dtype=torch.bool),
+        edge_o=torch.tensor(origins, dtype=torch.int64),
+        edge_c=torch.tensor(copies, dtype=torch.int64),
+        edge_color=torch.tensor(colors, dtype=torch.int64),
+        wk_idx=torch.tensor(wk_idx, dtype=torch.int64),
+        wk_src=torch.tensor(wk_src, dtype=torch.int64),
+        wk_scale=torch.tensor(wk_scale, dtype=torch.float32),
+    )
+
+
+def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None:
+    """Derive the map_idx virtual deployment from the solve view.
+
+    Layout conventions (aligned with the kernel arithmetic; n_local is 34
+    for EP8 and 18 for EP16):
+    - in-scope edge k (oriented origin rank o, copy rank c, color d, from
+      the solve view bookkeeping): fake logical id l = o*32+d, origin
+      slot = home(l) = o*34+d, copy slot = c*34+32+d;
+    - out-of-scope / single-instance experts: free-pool ids with l%32 >= 2
+      (avoiding the balancing slots [0, 2) prevents the kernel from
+      splitting a non-in-scope expert), origin slot = home(l);
+    - unused slots get phy2log = 255 (_NULL_EXPERT), a zero-load dummy.
+    A dup==1 solve view is padded with a second identity-permutation
+    column to satisfy the map kernel's D=2 instantiation.
+    """
+    geom = _KERNEL_GEOMETRY.get(tables.ep_size)
+    if geom is None:
+        return None
+    G = tables.ep_size
+    n_log = geom["n_logical"]
+    local = n_log // G
+    null_expert = n_log - 1
+    n_edges = tables.n_edges
+    origins = view.edge_o.tolist()
+    copies = view.edge_c.tolist()
+    colors = view.edge_color.tolist()
+    flips = view.flip.tolist()
+    dup = view.dup
+
+    # Fake id assignment: in-scope edges take l = o*32+d (uniqueness of
+    # (o, d) is guaranteed by the coloring).
+    edge_fake = [o * local + d for o, d in zip(origins, colors)]
+    if len(set(edge_fake)) != n_edges:
+        return None
+    used = set(edge_fake)
+    n_logical = tables.n_logical
+    edge_experts = set(tables.edge_expert.tolist())
+    # Free pool: l%32 >= 2 (avoiding the balancing slots 0/1 of every
+    # rank prevents accidental splitting).
+    pool = [fake for fake in range(n_log) if fake % local >= _MAP_DUP and fake not in used]
+    free_experts = [e for e in range(n_logical) if e not in edge_experts]
+    if len(free_experts) > len(pool):
+        return None
+    log2fake = torch.full((n_logical,), -1, dtype=torch.int64)
+    for k, e in enumerate(tables.edge_expert.tolist()):
+        log2fake[e] = edge_fake[k]
+    for e, fake in zip(free_experts, pool):
+        log2fake[e] = fake
+
+    # Virtual deployment phy2log: home slot identity (the kernel locates
+    # the origin slot arithmetically from l), 255 elsewhere.
+    n_local = local + _MAP_DUP
+    phy2log = torch.full((G * n_local,), null_expert, dtype=torch.int32)
+    for fake in edge_fake + pool[: len(free_experts)]:
+        phy2log[(fake // local) * n_local + fake % local] = fake
+
+    # o2r = inverse permutation of each r2o column (a dup==1 view is
+    # padded with a second identity permutation first -- the map kernel is
+    # only instantiated at D=2 and that column is all-dummy; inverting
+    # after padding keeps every column a true permutation).
+    if dup < _MAP_DUP:
+        r2o_full = torch.cat([view.r2o, torch.arange(G, dtype=torch.int32).unsqueeze(1)], dim=1)
+    else:
+        r2o_full = view.r2o
+    o2r = r2o_full.argsort(dim=0).to(torch.int32).contiguous()
+
+    # o_weight fill positions and the output translation table.
+    ow_idx = torch.tensor([o * _MAP_DUP + d for o, d in zip(origins, colors)], dtype=torch.int64)
+    out_translate = torch.zeros(G * n_local, dtype=torch.int64)
+    for k, e in enumerate(tables.edge_expert.tolist()):
+        c, d, f = copies[k], colors[k], flips[k]
+        phy_view_orig = int(tables.phy_copy[e] if f else tables.phy_orig[e])
+        phy_view_copy = int(tables.phy_orig[e] if f else tables.phy_copy[e])
+        fake = edge_fake[k]
+        out_translate[(fake // local) * n_local + fake % local] = phy_view_orig
+        out_translate[c * n_local + local + d] = phy_view_copy
+    for e, fake in zip(free_experts, pool):
+        out_translate[(fake // local) * n_local + fake % local] = int(tables.log2phy_static[e])
+
+    # Value-domain assertions (host, once; same rationale as the solve view).
+    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, f"map phy2log values must be in [0, {n_log})"
+    assert int(o2r.min()) >= 0 and int(o2r.max()) < G, "o2r values must be in [0, group_size)"
+
+    return NpuMapView(
+        log2fake=log2fake,
+        phy2log=phy2log,
+        o2r=o2r.contiguous(),
+        ow_idx=ow_idx,
+        out_translate=out_translate,
+    )
+
+
+# Layer-invariant LP coefficient plan for the lp route kernel: the plan path
+# evaluates the split-weight LP directly on device from a flat int32 plan --
+# the per-edge copy-column permutation (``copy_edges``, ordered as the
+# original scalar row-sum walked them) followed by the constraint matrix
+# template (rank balance rows, edge sum-to-one rows, Big-M column), each
+# padded to 8-column alignment.  Built once per placement change from the
+# solve view's ``r2o``.
+def build_matrix_plan(replica_to_origin: torch.Tensor) -> torch.Tensor:
+    """Build the flat int32 plan of the route kernel from ``r2o`` [G, D]."""
+    group, duplicates = replica_to_origin.shape
+    edges = group * duplicates
+    columns = 2 * edges + group + 2
+    stride = ((columns + 7) // 8) * 8
+    template = torch.zeros((group + edges, stride), dtype=torch.float32)
+    for rank in range(group):
+        template[rank, 2 * edges + rank] = 1
+        template[rank, 2 * edges + group] = -1
+    for edge in range(edges):
+        template[group + edge, edge] = 1
+        template[group + edge, edges + edge] = 1
+        template[group + edge, columns - 1] = -1
+
+    # Order variable columns as in the original scalar row sum.
+    lanes = torch.arange(duplicates, dtype=torch.int32)
+    copy_edges = (replica_to_origin.cpu().int() * duplicates + lanes).sort(dim=1).values
+    offset = ((edges + 7) // 8) * 8
+    plan = torch.zeros(offset + template.numel(), dtype=torch.int32)
+    plan[:edges].copy_(copy_edges.flatten())
+    plan[offset:].copy_(template.flatten().view(torch.int32))
+    return plan
+
+
+# Placement-time plan construction for the NPU multi-replica Relief solver
+# (arXiv 2611.11402): pure integer move-half steps replace the LP
+# interior-point formulation -- for a sender/receiver replica pair,
+# ``amount = min(|L[a] - L[b]| >> 1, mass[sender])`` is moved only when
+# > 1, keeping ``sum(mass) == tok`` by construction.  ``moves`` is the fixed
+# pairwise list the kernel iterates serially (expert order); the arithmetic
+# itself lives in ``csrc/kernels/lplb_relief_kernel.cpp``.
+def build_relief_plan_multi(
+    rank_lists, phy_lists, ep_size: int, max_dup: int = 4
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Build the multi-replica Relief plan straight from a placement.
+
+    Args:
+        rank_lists / phy_lists: per logical expert, the ranks and physical
+            expert ids hosting its replicas (at least one entry each).
+        ep_size: EP world size (rank bounds check).
+        max_dup: instance cap, at most 4 (the kernel's hard limit; the
+            planner degrades larger groups to static binding before calling
+            this, so a group larger than max_dup raises).
+
+    Returns:
+        (plan, table, n_weights) where
+          plan  int32 flat = replica_start[E+1] | replica_rank[T]
+                           | replica_slot[T] | move_a[M] | move_b[M]
+                           (T = entries; K=1 entries carry slot = -1)
+          table int32 [8, E] = rows phy_0..phy_3 | wslot_0..wslot_2 | K
+                               (-1 padding)
+          n_weights = number of allocated weight slots
+                      (== sum of K over the K >= 2 groups)
+    """
+    experts = len(rank_lists)
+    if len(phy_lists) != experts or experts == 0 or ep_size <= 0 or not 1 <= max_dup <= 4:
+        raise ValueError("expected matching rank/phy lists over a non-empty EP group")
+    start = [0]
+    ranks = []
+    slots = []
+    pairs = []
+    table = [[-1] * experts for _ in range(8)]
+    n_weights = 0
+    for e in range(experts):
+        group = sorted(zip((int(v) for v in phy_lists[e]), (int(v) for v in rank_lists[e])))
+        k = len(group)
+        if not 1 <= k <= max_dup:
+            raise ValueError("replica count per expert must be in [1, max_dup]")
+        if len({phy for phy, _ in group}) != k or len({rank for _, rank in group}) != k:
+            raise ValueError("replica ids and ranks must be unique within an expert")
+        base = start[-1]
+        for j, (phy, rank) in enumerate(group):
+            if not 0 <= rank < ep_size:
+                raise ValueError("replica rank outside the EP group")
+            ranks.append(rank)
+            table[j][e] = phy
+            if k >= 2:
+                slots.append(n_weights)
+                table[4 + j][e] = n_weights if j < k - 1 else -1
+                n_weights += 1
+            else:
+                slots.append(-1)
+        table[7][e] = k
+        start.append(base + k)
+        for a in range(base, base + k - 1):
+            for b in range(a + 1, base + k):
+                pairs.append((a, b))
+    words = start + ranks + slots + [a for a, _ in pairs] + [b for _, b in pairs]
+    return torch.tensor(words, dtype=torch.int32), torch.tensor(table, dtype=torch.int32), n_weights
+
+
+def kernel_available() -> bool:
+    """Whether the in-tree LPLB operators are registered.
+
+    The ``torch.ops._C_ascend.lplb_*`` operators exist once the extension
+    is loaded on a supported SoC; on other SoCs the plugin compiles to
+    nothing and this returns False, in which case the planner keeps every
+    layer on static replica binding.
+    """
+    try:
+        return hasattr(torch.ops._C_ascend, "lplb_solve")
+    except Exception:
+        return False
 
 # Rebuild-cost logging granularity: aggregate over the typical MoE layer
 # count before emitting one line.

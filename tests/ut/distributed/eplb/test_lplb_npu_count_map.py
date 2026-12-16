@@ -32,12 +32,12 @@ import unittest
 
 import torch
 
-from vllm_ascend.distributed.eplb.lplb.npu_solve import (
+from vllm_ascend.distributed.eplb.lplb import (
     build_map_view,
     build_npu_view,
     kernel_available,
 )
-from vllm_ascend.distributed.eplb.lplb.tables import build_layer_tables, orient_edges
+from vllm_ascend.distributed.eplb.lplb import build_layer_tables, orient_edges
 
 EP = 8
 N_SMS = 24
@@ -127,7 +127,7 @@ class TestCountMapKernel(unittest.TestCase):
     def setUp(self):
         if not (torch.npu.is_available() and kernel_available()):
             self.skipTest("requires an NPU and the in-tree lplb operators")
-        from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
+        from vllm_ascend.distributed.eplb.lplb import LplbPlanner
 
         self.device = torch.device("npu:0")
         torch.npu.set_device(self.device)

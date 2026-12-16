@@ -34,7 +34,7 @@ from types import SimpleNamespace
 import torch
 
 from vllm_ascend.ascend_config import EplbConfig
-from vllm_ascend.distributed.eplb.lplb.npu_solve import kernel_available
+from vllm_ascend.distributed.eplb.lplb import kernel_available
 
 G_RING, N_RING, SLOTS_RING, N_REPLICA_RING = 8, 128, 18, 16
 
@@ -86,7 +86,7 @@ class TestReliefRedirect(unittest.TestCase):
     def setUp(self):
         if not (torch.npu.is_available() and kernel_available()):
             self.skipTest("requires an NPU and the in-tree lplb operators")
-        from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
+        from vllm_ascend.distributed.eplb.lplb import LplbPlanner
 
         torch.manual_seed(20261130)
         self.device = torch.device("npu:0")
@@ -169,7 +169,7 @@ class TestReliefRedirect(unittest.TestCase):
     def test_gj_arm_still_routes_this_placement(self):
         # the same ring placement is also served by the lp arm (K=2
         # everywhere): both arms must land on real instances
-        from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
+        from vllm_ascend.distributed.eplb.lplb import LplbPlanner
 
         cfg = SimpleNamespace(lplb_min_tokens=0, lplb_debug=False, lplb_route_solver="lp")
         planner = LplbPlanner(cfg)

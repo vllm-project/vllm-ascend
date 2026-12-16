@@ -33,8 +33,8 @@ from types import SimpleNamespace
 
 import torch
 
-from vllm_ascend.distributed.eplb.lplb.planner import LplbPlanner
-from vllm_ascend.distributed.eplb.lplb.tables import FALLBACK_RATIO
+from vllm_ascend.distributed.eplb.lplb import LplbPlanner
+from vllm_ascend.distributed.eplb.lplb import FALLBACK_RATIO
 
 
 def _placement_to_global_map(rank_slots, n_logical):
