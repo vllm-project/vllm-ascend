@@ -18,6 +18,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 
 @dataclass
 class YuanrongConfig:
+    host: str
+    port: int
     client: dict[str, Any] = field(repr=False)
 
     @staticmethod
@@ -26,17 +28,16 @@ class YuanrongConfig:
             config = json.load(f)
         if not isinstance(config, dict):
             raise ValueError(f"Invalid JSON content in {file_path}, expected a dictionary/object.")
-        if not config:
-            raise ValueError(f"Expected client parameters at the top level of {file_path}.")
-
-        # Split the Worker address into the SDK's host and port arguments.
-        if "worker_addr" in config:
-            try:
-                host, port = split_host_port(config.pop("worker_addr"))
-                config.update(host=host, port=int(port))
-            except (AttributeError, TypeError, ValueError) as exc:
-                raise ValueError("Invalid worker_addr in yuanrong config, expected '<host>:<port>'.") from exc
-        return YuanrongConfig(client=config)
+        if "host" in config or "port" in config:
+            raise ValueError("Use worker_addr in yuanrong config, not separate host or port fields.")
+        worker_addr = config.pop("worker_addr", None)
+        if not isinstance(worker_addr, str) or not worker_addr:
+            raise ValueError("Missing or invalid worker_addr in yuanrong config, expected '<host>:<port>'.")
+        try:
+            host, port = split_host_port(worker_addr)
+            return YuanrongConfig(host=host, port=int(port), client=config)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid worker_addr in yuanrong config, expected '<host>:<port>'.") from exc
 
     @staticmethod
     def load_from_env() -> "YuanrongConfig":
@@ -59,7 +60,6 @@ class YuanrongBackend(Backend):
     ):
         # Whole-block lookups run on the worker. The scheduler needs neither an SDK client nor an NPU context.
         self.device_id: int | None = None
-        self._buffers_registered = False
         if not enable_data_plane:
             return
         if lazy_init:
@@ -96,7 +96,7 @@ class YuanrongBackend(Backend):
             client["data_placement_policy"] = DataPlacementPolicy[policy_name]
         # Transfer threads must bind the worker's actual NPU, not its local rank.
         self.device_id = torch.npu.current_device()
-        self.store = HeteroClient(**client)
+        self.store = HeteroClient(config.host, config.port, **client)
         self.store.init()
 
     def set_device(self):
@@ -112,11 +112,10 @@ class YuanrongBackend(Backend):
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
             raise ValueError("Yuanrong does not support Host pool buffers")
-        if not buffers or self.store is None or self._buffers_registered:
+        if not buffers or self.store is None:
             return
-        # The SDK skips registration when the bound Worker's transport does not require it.
+        # The SDK decides which ranges need registration for each batch.
         self.store.pre_register_device_memory(*buffer_arrays(buffers))
-        self._buffers_registered = True
 
     def exists(self, keys: list[str]) -> list[int]:
         if not keys:

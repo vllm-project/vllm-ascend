@@ -16,7 +16,7 @@ import json
 import sys
 from enum import Enum
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -176,12 +176,13 @@ def hetero_client(tmp_path, monkeypatch):
         "yr.datasystem.kv_client",
         SimpleNamespace(DataPlacementPolicy=_Placement, SetParam=SimpleNamespace, ExistenceOpt=SimpleNamespace(NX=1)),
     )
+    monkeypatch.setattr(yuanrong_backend, "split_host_port", lambda addr: addr.rsplit(":", 1))
     monkeypatch.setattr(yuanrong_backend.torch, "npu", MagicMock())
     return client
 
 
 def _write_config(tmp_path, **overrides):
-    config = {"host": "127.0.0.1", "port": 31501, **overrides}
+    config = {"worker_addr": "127.0.0.1:31501", **overrides}
     (tmp_path / "yuanrong.json").write_text(json.dumps(config))
 
 
@@ -196,8 +197,8 @@ def test_backend_forwards_client_options(tmp_path, hetero_client):
     )
     backend = YuanrongBackend(MagicMock())
     hetero_client.assert_called_once_with(
-        host="127.0.0.1",
-        port=31501,
+        "127.0.0.1",
+        31501,
         tenant_id="test-tenant",
         connect_timeout_ms=12000,
         req_timeout_ms=8000,
@@ -221,9 +222,20 @@ def test_backend_rejects_invalid_policy(tmp_path, hetero_client, value):
     hetero_client.assert_not_called()
 
 
-def test_backend_rejects_empty_config_before_sdk_init(tmp_path, hetero_client):
-    (tmp_path / "yuanrong.json").write_text("{}")
-    with pytest.raises(ValueError, match="client parameters"):
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"tenant_id": "test-tenant"},
+        {"worker_addr": "invalid"},
+        {"host": "127.0.0.1", "port": 31501},
+        {"worker_addr": "127.0.0.1:31501", "host": "other"},
+        {"worker_addr": "127.0.0.1:31501", "port": 31502},
+    ],
+)
+def test_backend_requires_worker_addr_as_only_address(tmp_path, hetero_client, config):
+    (tmp_path / "yuanrong.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="worker_addr"):
         YuanrongBackend(MagicMock())
     hetero_client.assert_not_called()
 
@@ -231,9 +243,14 @@ def test_backend_rejects_empty_config_before_sdk_init(tmp_path, hetero_client):
 def test_worker_delegates_registration_to_sdk(tmp_path, hetero_client):
     _write_config(tmp_path)
     backend = YuanrongBackend(MagicMock())
-    hetero_client.assert_called_once_with(host="127.0.0.1", port=31501, enable_local_cache=False)
+    hetero_client.assert_called_once_with("127.0.0.1", 31501, enable_local_cache=False)
     backend.register_buffer([])
     buffers = [BufferDescriptor(address=100, size_bytes=200), BufferDescriptor(address=300, size_bytes=400)]
     backend.register_buffer(buffers)
     backend.register_buffer(buffers)
-    backend.store.pre_register_device_memory.assert_called_once_with([100, 300], [200, 400])
+    backend.register_buffer([BufferDescriptor(address=500, size_bytes=600)])
+    assert backend.store.pre_register_device_memory.call_args_list == [
+        call([100, 300], [200, 400]),
+        call([100, 300], [200, 400]),
+        call([500], [600]),
+    ]

@@ -562,21 +562,15 @@ class TestYuanrongConfig(unittest.TestCase):
         )
         with patch.object(sys.modules[YuanrongConfig.__module__], "split_host_port", return_value=("host", 1234)):
             cfg = YuanrongConfig.from_file(path)
+        self.assertEqual((cfg.host, cfg.port), ("host", 1234))
         self.assertEqual(
             cfg.client,
             {
-                "host": "host",
-                "port": 1234,
                 "tenant_id": "test-tenant",
                 "connect_timeout_ms": 12000,
                 "req_timeout_ms": 8000,
             },
         )
-
-    def test_from_file_defaults(self):
-        path = self._write_config(host="h", port=1)
-        cfg = YuanrongConfig.from_file(path)
-        self.assertEqual(cfg.client, {"host": "h", "port": 1})
 
 
 # =========================================================================
@@ -1662,7 +1656,6 @@ class TestYuanrongBackendMethods(unittest.TestCase):
             backend.store.mset_d2h_from_multi_buffers.return_value = None
             backend.store.batch_is_exist.return_value = [1, 0]
             backend._ds_set_param = MagicMock()
-            backend._buffers_registered = False
             backend.rank = 0
             return backend
 
