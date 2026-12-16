@@ -10,6 +10,8 @@ from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, i
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.utils import vllm_version_is
+
 
 def create_head_parallel_group() -> GroupCoordinator:
     """Create the model-owned PCP x TP group in the same order on every rank."""
@@ -80,7 +82,8 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
         # #66784 moves padding ownership to the merged layer, but this class
         # bypasses MergedColumnParallelLinear.__init__ (see below), so it must
         # append and zero the padding rows on every supported vLLM revision.
-        # Recover the padding budget when the wrapper stored it on the instance.
+        # v0.34.0's upstream wrapper consumes the keyword before super() and
+        # only stashes it on the instance, so recover the budget from there.
         padding_size = padding_size or getattr(self, "padding_size", 0)
         self.padding_size = padding_size
         self.output_sizes = output_sizes.copy()
@@ -98,8 +101,14 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
             for param in (self.weight, self.bias):
                 if param is None:
                     continue
-                self._zero_output_padding(param)
-                set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True})
+                if vllm_version_is("0.34.0"):
+                    # The release wrapper records its own load-completion attribute.
+                    param.data[-padding_size:].zero_()
+                else:
+                    self._zero_output_padding(param)
+                    set_weight_attrs(
+                        param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True}
+                    )
 
 
 class HeadParallelRowLinear(RowParallelLinear):

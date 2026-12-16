@@ -99,7 +99,12 @@ def chunk_gated_delta_rule_fwd(
     if chunk_indices_chunk64_host is None and chunk_indices_chunk64 is not None:
         chunk_indices_chunk64_host = tuple(chunk_indices_chunk64.flatten().tolist())
     if checkpoint_output is not None or use_triton_recurrence:
-        if get_pcp_group().world_size != 1:
+        if get_pcp_group().world_size != 1 and not (
+            use_triton_recurrence
+            and getattr(prebuilt_meta, "head_sharded_pcp", False)
+            and checkpoint_output is None
+            and checkpoint_offsets is None
+        ):
             raise ValueError("GDN internal checkpoints require PCP=1")
         # Keep FP32 snapshots of the recurrence before each 64-token chunk.
         # The AscendC H output is BF16 and cannot represent an FP32 SSM cache.
