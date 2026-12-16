@@ -2778,7 +2778,7 @@ curl http://{ip}:{port}/v1/chat/completions \
     "messages": [
       {
         "role": "user",
-        "content": "Answer the following multiple choice question. The last line of your response should be of the following format: 'Answer: LETTER' (without quotes) where LETTER is one of ABCD. Think step by step before answering.\n\nA student regrets that he fell asleep during a lecture in electrochemistry, facing the following incomplete statement in a test:\nThermodynamically, oxygen is a …oxidant in basic solutions. Kinetically, oxygen reacts …in acidic solutions.\nWhich combination of weaker/stronger and faster/slower is correct?\n\nA) weaker —faster\nB) stronger —faster\nC) weaker - slower\nD) stronger —slower"
+        "content": "Answer the following multiple choice question. The last line of your response should be of the following format: 'Answer: LETTER' (without quotes) where LETTER is one of ABCD. Think step by step before answering.\n\nA student regrets that he fell asleep during a lecture in electrochemistry, facing the following incomplete statement in a test:\nThermodynamically, oxygen is a …oxidant in basic solutions. Kinetically, oxygen reacts …in acidic solutions.\nWhich combination of weaker/stronger and faster/slower is correct?\n\nA) weaker - faster\nB) stronger - faster\nC) weaker - slower\nD) stronger - slower"
       }
     ],
     "max_tokens": 8000,
@@ -2874,13 +2874,15 @@ curl http://{ip}:{port}/v1/chat/completions \
         ]
       }
     ],
-    "max_tokens": 512,
+    "max_tokens": 4096,
     "temperature": 0
   }
   EOF
   ```
 
   Expected result: HTTP 200 response with a JSON body containing non-empty `choices` and generated text that describes the image and video separately and explains whether they are related.
+
+  Reasoning tokens count toward `max_tokens`. If `choices[0].finish_reason` is `"length"` and `choices[0].message.content` is empty or `null`, increase `max_tokens` within the model's context limit and retry.
 
 ## 7 Accuracy Evaluation
 
