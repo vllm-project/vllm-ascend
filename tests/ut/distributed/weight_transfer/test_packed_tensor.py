@@ -28,7 +28,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -135,6 +135,7 @@ def _stub_torch_npu():
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(torch, "empty", _fake_empty),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
+            patch.object(torch.accelerator, "device_index", side_effect=lambda index: nullcontext()),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
             patch.object(torch, "Event", MagicMock()),
             patch.object(torch.Tensor, "record_stream", return_value=None),
