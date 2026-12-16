@@ -1,0 +1,49 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, vllm-ascend team
+# This file is distributed under the same license as the vllm-ascend package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: vllm-ascend\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-11-14 08:25+0000\n"
+"PO-Revision-Date: 2026-11-14 08:25+0000\n"
+"Last-Translator: \n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"Generated-By: detect_po_changes.py\n"
+
+msgid "# KV Trace"
+msgstr "# KV Trace"
+
+msgid "KV Trace checks the KV-cache addresses used by Model Runner V2. Enable it when\ninvestigating stale addresses or conflicting access to cache blocks."
+msgstr "KV Trace 检查 Model Runner V2 使用的 KV 缓存地址。排查过期地址或缓存块访问冲突时可启用此功能。"
+
+msgid "## Enable KV Trace"
+msgstr "## 启用 KV Trace"
+
+msgid "KV Trace is disabled by default. This example logs violations while serving."
+msgstr "KV Trace 默认关闭。下例在服务运行期间记录违规访问。"
+
+msgid "Set `action` to `raise` to fail an execution that reports a violation before\nreturning its result. The default action is `log`. Set `slot` to `false` to\ndisable write checks while keeping read checks."
+msgstr "将 `action` 设置为 `raise` 后，检测到违规的执行会在返回结果前报错。默认操作为 `log`。将 `slot` 设置为 `false` 可关闭写入检查并保留读取检查。"
+
+msgid "## Interpret violations"
+msgstr "## 解读违规日志"
+
+msgid "Dummy execution checks the native and backend-provided write slots for\n  addresses outside padding or the reserved scratch block. Where the metadata\n  exposes a paged read range, dummy reads may only use the null block."
+msgstr "Dummy 执行检查原生和后端提供的写入槽位，确保地址只指向填充位或预留的临时块。元数据公开分页读取范围时，dummy 仅可读取空块。"
+
+msgid "Request execution checks the visible block table and token write slots\n  against the scheduler's request-to-block bindings where the native paging\n  coordinates can be compared. A write conflicts if another request reads or\n  writes the same slot. Shared prefix reads are allowed."
+msgstr "正常请求执行时，若原生分页坐标可比较，则按调度器的请求与块绑定关系检查可见块表和 token 写入槽位。如果另一请求读写同一槽位，写入即发生冲突。请求可共享前缀读取。"
+
+msgid "Search the worker log for `kv_trace.violation`. Each message identifies the\nexecution phase, data-parallel rank, cache group, layer, and failed read or write\ncheck. Request violations include the request ID when known."
+msgstr "在 worker 日志中搜索 `kv_trace.violation`。每条消息会列出执行阶段、数据并行 rank、缓存组、层和失败的读写检查。可确定请求 ID 时，日志会同时记录该 ID。"
+
+msgid "These checks use address metadata and do not inspect KV tensor contents. The\nnormal-request comparison requires a full-history paged cache and matching\nrequest rows. Profiling, opaque address layouts, and request projections\nwithout matching scheduler coordinates are outside this comparison. Enabling\nKV Trace can synchronize copies of address metadata to the host."
+msgstr "检查使用地址元数据。正常请求的比较要求完整历史分页缓存和对应的请求行。性能分析、未公开地址的布局和无法与调度器坐标对齐的请求投影不在此比较范围内。启用 KV Trace 可能同步复制地址元数据到主机。"
