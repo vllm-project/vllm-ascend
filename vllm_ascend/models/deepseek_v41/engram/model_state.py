@@ -20,6 +20,7 @@
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
@@ -87,7 +88,7 @@ class EngramModelState(AscendModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._replay_start_np: npt.NDArray[np.int32] = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
         # requests. Only the gathered replay metadata uses that local layout.
         max_num_local_reqs = self.max_num_reqs
@@ -118,9 +119,12 @@ class EngramModelState(AscendModelState):
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
         if self.decoder_replay_state is not None:
             params = new_req_data.sampling_params
-            self.decoder_replay_state.keeps_rows[req_index] = params is not None and (
-                params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
-            )
+            aux_output_config = getattr(getattr(self, "vllm_config", None), "aux_output_config", None)
+            self.decoder_replay_state.keeps_rows[req_index] = (
+                params is not None
+                and (params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None)
+            ) or bool(getattr(aux_output_config, "enable_return_routed_experts", False))
+            self.decoder_replay_state.has_mm_req[req_index] = bool(getattr(new_req_data, "mm_features", None))
 
     def finish_execution(self, *, failed: bool) -> None:
         # Engram owns its lookup buffers and events. Keep their retirement

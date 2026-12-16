@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config import get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -561,7 +562,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 input_batch.idx_mapping[: input_batch.num_reqs]
             ]
 
-            num_decode_draft_tokens_np = np.full(num_reqs, -1, dtype=np.int32)
+            num_decode_draft_tokens_np: npt.NDArray[np.int32] = np.full(num_reqs, -1, dtype=np.int32)
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
             if num_draft_tokens_per_req is None:
                 num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)

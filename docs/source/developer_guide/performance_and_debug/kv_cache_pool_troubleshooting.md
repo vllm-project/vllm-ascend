@@ -261,7 +261,7 @@ Run these checks when `vllm serve` exits before it prints `Application startup c
 
 2. **Container mounts by hardware**:
     - **All hardware**: Mount `/usr/local/Ascend/driver`, `/usr/local/sbin/npu-smi`, `/etc/hccn.conf`, and `/usr/local/dcmi`.
-    - **950PR and 950DT Products (A5)**: Also mount `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`. Disable custom-op signature checks if the HDK release requires it. See [KV Cache Pool (Ascend Store)](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for mount commands.
+    - **950PR/950DT Products (A5)**: Also mount `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`. Disable custom-op signature checks if the HDK release requires it. See [KV Cache Pool (Ascend Store)](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) for mount commands.
 
 3. **Shared library paths (`LD_LIBRARY_PATH`)**:
     - **Route A**: Run `python3 -c "import memcache_hybrid, memfabric_hybrid; print(memcache_hybrid.__file__, memfabric_hybrid.__file__)"`. Keep only `memcache_hybrid/lib` and `memfabric_hybrid/lib` from that exact Python environment in `LD_LIBRARY_PATH`.
@@ -350,7 +350,7 @@ Host memory errors and NPU HBM errors often share similar messages. Use this tab
 
 #### Hardware Differences
 
-| Item | Atlas A2 (Ascend 910B) | Atlas A3 (Ascend 910C) | 950PR and 950DT Products (A5) |
+| Item | Atlas A2 (Ascend 910B) | Atlas A3 (Ascend 910C) | 950PR/950DT Products (A5) |
 | :--- | :--- | :--- | :--- |
 | **Data Fabric** | Intra-node and inter-node RoCE (`HCCL_INTRA_ROCE_ENABLE=1` for intra-node) | Intra-SuperPoD HCCS (`SDMA` / `FabricMem`), inter-SuperPoD RoCE | Unified Bus (`UB_CTP`, `UB_MEM`, `UB_RTP`), UBoE, and Host RoCE |
 | **MemCache Protocol (`ock.mmc.local_service.protocol`)** | `device_rdma` (do not use `device_sdma`), `host_rdma`, or `host_tcp` | `device_sdma` (intra-SuperPoD HCCS), `device_rdma`, or `host_rdma` | `device_urma` (UB), `device_uboe` (UBoE), `host_rdma`, or `host_tcp` |
@@ -712,7 +712,7 @@ for i in {0..7}; do hccn_tool -i "$i" -tls -g | grep switch; done
 for i in {0..7}; do hccn_tool -i "$i" -pfc -g; done
 hccn_tool -i 0 -ping -g address <peer_ip>
 
-# --- 950PR and 950DT Products (A5) UB Check ---
+# --- 950PR/950DT Products (A5) UB Check ---
 # For A5 mode-first hccn_tool syntax, see the HIXL Troubleshooting Handbook linked in Section 3.4.
 urma_admin show                                          # List UB devices, EIDs, and ACTIVE link state
 
