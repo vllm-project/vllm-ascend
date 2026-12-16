@@ -228,7 +228,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.hidden_states = None
         self.aux_hidden_states: list[torch.Tensor] = []
         self.intermediate_tensors = None
-        self.intermediate_tensor_rows.clear()
+        if hasattr(self, "intermediate_tensor_rows"):
+            self.intermediate_tensor_rows.clear()
 
 
 class ModelWithContext(nn.Module):

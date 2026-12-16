@@ -1692,7 +1692,9 @@ class NPUWorker(GPUWorker):
             include_target=parsed_include_target,
             include_speculator=parsed_include_speculator,
         )
-        if parsed_include_target and (parsed_include_speculator or not result["pool_isolated"]):
+        spec_state = get_runner_aclgraph_state(runner)["speculator"]
+        has_live_speculator = any(info["captured_graphs"] > 0 for info in spec_state.values())
+        if parsed_include_target and (parsed_include_speculator or not has_live_speculator):
             self.npugraph_memory_bytes = int(result["graph_memory_bytes"])
         return result
 
