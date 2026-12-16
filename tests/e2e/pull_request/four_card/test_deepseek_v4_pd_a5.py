@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """V4 Flash A5 PCP2/EP2 prefill -> DP2/EP2 decode, following GLM PR #22314.
 
-Use the complete cached 0731 checkpoint, without changing its layer count.
-This is functional P/D coverage; four-card memory fit needs hardware CI.
+Use a prebuilt eight-layer 0731 checkpoint to limit memory use during DSpark
+startup. Keep all three draft blocks for functional P/D and graph coverage.
 """
 
+import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,25 +27,66 @@ from tests.e2e.pull_request.four_card.test_glm5_3_flash_pd import (
     resolve_flash_pd_resources as resolve_flash_pd_resources,
 )
 
-MODEL_PATH = Path("/root/.cache/modelscope/hub/models/deepseek-ai/DeepSeek-V4-Flash-0731")
+MODEL_PATH = Path("/root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Flash-0731-8L-DSpark")
 MODEL_NAME = "deepseek-v4-pd-test"
 OUTPUT_TOKENS = 16
 DRAFT_TOKENS = 5
+SOURCE_LAYERS = (0, 1, 2, 3, 4, 40, 41, 42)
 
 
 def check_checkpoint(model):
-    """Require real indexed model/draft weights before HIXL discovery starts."""
-    for name in ("config.json", "model.safetensors.index.json", "tokenizer.json"):
-        assert (model / name).is_file(), f"Missing V4 Flash checkpoint file: {model / name}; sync the A5 cache"
-    config = json.loads((model / "config.json").read_text())
-    config = config.get("text_config", config)
-    assert config["model_type"] == "deepseek_v4", config["model_type"]
-    index = json.loads((model / "model.safetensors.index.json").read_text())
-    assert index["weight_map"] and index["metadata"]["total_size"] > 0
-    assert any("mtp" in name.split(".") for name in index["weight_map"]), "DSpark draft weights are required"
-    for shard in set(index["weight_map"].values()):
+    """Check the offline crop before HIXL discovery without reading 39 GiB of weights."""
+    for name in ("config.json", "model.safetensors.index.json", "tokenizer.json", "reduction_manifest.json"):
+        path = model / name
+        assert path.is_file() and path.stat().st_size, f"Missing {path}. Sync the prebuilt 8L DSpark cache on A5."
+
+    manifest = json.loads((model / "reduction_manifest.json").read_bytes())
+    assert manifest["source_model"] == "deepseek-ai/DeepSeek-V4-Flash-0731"
+    assert manifest["source_layers"] == list(SOURCE_LAYERS)
+
+    config = json.loads((model / "config.json").read_bytes())
+    # Source layers 40-42 become 5-7. The last three ratios belong to mtp.0-2,
+    # whose on-disk keys and draft depth are independent of the NextN count.
+    expected = {
+        "model_type": "deepseek_v4",
+        "num_hidden_layers": len(SOURCE_LAYERS),
+        "num_hash_layers": 3,
+        "num_nextn_predict_layers": 1,
+        "n_routed_experts": 256,
+        "n_shared_experts": 1,
+        "hidden_size": 4096,
+        "vocab_size": 129280,
+        "compress_ratios": [0, 0, 4, 128, 4, 4, 128, 4, 0, 0, 0],
+        "dspark_target_layer_ids": [5, 6, 7],
+        "dspark_block_size": DRAFT_TOKENS,
+        "dspark_markov_rank": 256,
+        "expert_dtype": "fp4",
+        "quantization_config": {
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "quant_method": "fp8",
+            "scale_fmt": "ue8m0",
+            "weight_block_size": [128, 128],
+        },
+    }
+    for key, value in expected.items():
+        assert config.get(key) == value, f"Unexpected 8L checkpoint {key}: {config.get(key)}"
+    assert config.get("n_mtp_layers", config.get("dspark_num_mtp_layers", 3)) == 3
+
+    raw_index = (model / "model.safetensors.index.json").read_bytes()
+    assert hashlib.sha256(raw_index).hexdigest() == manifest["index_sha256"], "8L checkpoint index checksum mismatch"
+    index = json.loads(raw_index)
+    weights = index["weight_map"]
+    assert index["metadata"]["total_size"] == 41_616_332_016
+    assert len(weights) == 17_283
+    assert {int(k.split(".")[1]) for k in weights if k.startswith("layers.")} == set(range(len(SOURCE_LAYERS)))
+    assert {int(k.split(".")[1]) for k in weights if k.startswith("mtp.")} == {0, 1, 2}
+    assert sum(k.startswith("mtp.") for k in weights) == 4_705
+    sizes = manifest["shard_sizes"]
+    assert len(sizes) == 13 and set(sizes) == set(weights.values())
+    for shard, size in sizes.items():
         path = model / shard
-        assert path.is_file() and path.stat().st_size > 0, f"Missing or empty checkpoint shard: {path}"
+        assert path.is_file() and path.stat().st_size == size > 0, f"Missing or wrong-sized checkpoint shard: {path}"
     return config["vocab_size"]
 
 
@@ -167,6 +209,7 @@ def check_workers(url, producer, discovery, resources, eager, prefix_caching):
         assert worker["role"] == ("kv_producer" if producer else "kv_consumer")
         assert worker["quantization"] == "deepseek_v4_fp8" and worker["kv_dtype"] == "fp8"
         assert worker["has_speculator"] and worker["spec_method"] == "dspark"
+        assert worker["num_hidden_layers"] == len(SOURCE_LAYERS), worker
         assert worker["draft_tokens"] == DRAFT_TOKENS
         assert worker["prefix_caching"] == prefix_caching
         assert worker["graph_mode"] == ("NONE" if producer or eager else "FULL_DECODE_ONLY")
@@ -191,7 +234,7 @@ def check_drafts(url):
 
 
 @pytest.mark.parametrize("eager,prefix_caching", [(True, False), (False, True)], ids=["eager", "graph-prefix"])
-@pytest.mark.e2e_model("deepseek-ai/DeepSeek-V4-Flash-0731")
+@pytest.mark.e2e_model("vllm-ascend/DeepSeek-V4-Flash-0731-8L-DSpark")
 @pytest.mark.e2e_coverage(
     arch="moe",
     feature="dspark,aclgraph,chunked_prefill,prefix_caching,logprobs,mixed_lengths",

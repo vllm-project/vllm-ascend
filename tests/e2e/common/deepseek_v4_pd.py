@@ -33,6 +33,7 @@ class DeepSeekV4PDWorker:
                 "dp_rank": get_dp_group().rank_in_group,
                 "connector": config.kv_transfer_config.kv_connector,
                 "role": config.kv_transfer_config.kv_role,
+                "num_hidden_layers": config.model_config.hf_text_config.num_hidden_layers,
                 "quantization": config.model_config.quantization,
                 "kv_dtype": config.cache_config.cache_dtype,
                 "has_speculator": self.model_runner.speculator is not None,
