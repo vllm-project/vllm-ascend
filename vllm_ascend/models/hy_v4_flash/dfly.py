@@ -22,7 +22,9 @@ from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.hy_v4_flash.dfly_attention import FP8, DFlyAttention, get_mxfp8_scale_alg
+from vllm_ascend.models.hy_v4_flash.dfly_mla_prolog import DFlyMlaProlog, PrologInputs
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
@@ -31,6 +33,7 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput
 
 CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
 MODEL_PREFIX = "dfly"
+logger = init_logger_ascend(__name__)
 
 
 def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a: RMSNorm, norm_b: RMSNorm) -> torch.Tensor:
@@ -100,14 +103,18 @@ class DFlyLayer(nn.Module):
         )
 
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor | None
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        prolog_inputs: PrologInputs | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = _draft_add_rms_norm(hidden_states, residual, self.input_layernorm)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        hidden_states = self.self_attn(positions, hidden_states, prolog_inputs)
         hidden_states, residual = _draft_add_rms_norm(hidden_states, residual, self.post_attention_layernorm)
         return self.mlp(hidden_states), residual
 
@@ -127,6 +134,7 @@ class DFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
 
 
 class FlashDFlyDraft(nn.Module):
+    _use_mla_prolog = False
     fall_back_to_pt_during_load = False
     allow_patterns_overrides = ["*.safetensors"]
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
@@ -157,6 +165,21 @@ class FlashDFlyDraft(nn.Module):
     def bind_lm_head(self, head: nn.Module) -> None:
         self._lm_head = ref(head)
 
+    def process_weights_after_loading(self) -> None:
+        # The loader finalizes child modules first, including the cached K/V projections.
+        if not is_950() or self._vllm_config.kv_transfer_config is not None:
+            return
+        if not all(DFlyMlaProlog.supports(layer.self_attn) for layer in self.layers):
+            return
+        for layer in self.layers:
+            attn = layer.self_attn
+            if attn.mla_prolog is None:
+                attn.mla_prolog = DFlyMlaProlog(attn)
+            else:
+                attn.mla_prolog.reload_weights(attn)
+        self._use_mla_prolog = True
+        logger.info_once("Using BF16 MLA Prolog V3 with shared rotary inputs for HY4 DFly.")
+
     @contextmanager
     def use_attention_metadata(self, metadata: dict) -> Iterator[None]:
         contexts = [(layer.self_attn, layer.self_attn.context) for layer in self.layers]
@@ -176,8 +199,13 @@ class FlashDFlyDraft(nn.Module):
 
     def forward(self, embeddings: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         hidden, residual = embeddings, None
+        layer_kwargs = {}
+        if self._use_mla_prolog:
+            # All layers share positions and draft-local slot order for this forward.
+            rotary_emb = self.layers[0].self_attn.rotary_emb
+            layer_kwargs["prolog_inputs"] = PrologInputs.prepare(rotary_emb, embeddings, positions)
         for layer in self.layers:
-            hidden, residual = layer(positions, hidden, residual)
+            hidden, residual = layer(positions, hidden, residual, **layer_kwargs)
         return _draft_add_rms_norm(hidden, residual, self.norm)[0]
 
     is_unused_checkpoint_weight = staticmethod(HYV4DFlyForCausalLM.is_unused_checkpoint_weight)

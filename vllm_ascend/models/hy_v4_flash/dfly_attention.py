@@ -19,6 +19,7 @@ from vllm.triton_utils import HAS_TRITON, triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
+from vllm_ascend.models.hy_v4_flash.dfly_mla_prolog import DFlyMlaProlog, PrologInputs
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.hy_v4_flash.compact_draft_c8_rows import compact_draft_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
@@ -171,6 +172,7 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         if self.fuse_output_gate:
             register_flash_attention_gate_warmup(vllm_config.model_config.dtype, self.local_heads * self.v_dim)
         self.target_attention: ref[DFlyTargetAttention] | None = None
+        self.mla_prolog: DFlyMlaProlog | None = None
         self.context: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.post_proj_norm = RMSNorm(hidden, config.rms_norm_eps) if config.attn_post_proj_norm is not False else None
 
@@ -195,15 +197,28 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
             return self.q_b_proj(PreparedLinearInput(quantized, scale, query.dtype))[0]
         return self.q_b_proj(norm(query))[0]
 
-    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _project_qkv(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         query = self._project_query(hidden_states).view(-1, self.local_heads, self.nope_dim + self.rope_dim)
         latent, rope = self.kv_a_proj_with_mqa(hidden_states)[0].split((self.latent_dim, self.rope_dim), -1)
         latent = self.kv_a_layernorm(latent)
         q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
         q_rope, k_rope = self.rotary_emb(positions, q_rope.flatten(1).contiguous(), rope.contiguous())
         q_rope = q_rope.view(-1, self.local_heads, self.rope_dim)
+        return q_nope, q_rope, latent, k_rope
+
+    def forward(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor, prolog_inputs: PrologInputs | None = None
+    ) -> torch.Tensor:
+        absorbed = False
+        if prolog_inputs is not None and self.mla_prolog is not None and self.context is not None:
+            q_nope, q_rope, latent, k_rope = self.mla_prolog(self, hidden_states, prolog_inputs, self.context[0])
+            absorbed = True
+        else:
+            q_nope, q_rope, latent, k_rope = self._project_qkv(positions, hidden_states)
         output = hidden_states.new_zeros((hidden_states.shape[0], self.local_heads * self.v_dim))
-        self._forward_paged(q_nope, q_rope, latent, k_rope, output)
+        self._forward_paged(q_nope, q_rope, latent, k_rope, output, absorbed=absorbed)
         gate = self.linear_gate(hidden_states)[0]
         if self.fuse_output_gate and output.device.type == "npu":
             # output is fresh local storage; the public fusion preserves the
@@ -233,7 +248,14 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         self.target_attention = ref(source)
 
     def _forward_paged(
-        self, q_nope: torch.Tensor, q_pe: torch.Tensor, kv_c: torch.Tensor, k_pe: torch.Tensor, out: torch.Tensor
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        absorbed: bool = False,
     ) -> torch.Tensor:
         if self.context is None:
             return out
@@ -242,7 +264,13 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         assert source is not None
         cache = source.kv_cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
-        query, wv = self._absorb_query(q_nope, q_pe)
+        if absorbed:
+            # Prolog already applied the key projection to the non-rotary query.
+            query = torch.cat((q_nope, q_pe), dim=-1)
+            wv = self._decode_value_projection
+            assert wv is not None
+        else:
+            query, wv = self._absorb_query(q_nope, q_pe)
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         share_history = (
             is_950()
