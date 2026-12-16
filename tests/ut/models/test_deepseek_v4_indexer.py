@@ -366,11 +366,7 @@ class TestIndexerForward:
                 "vllm_ascend.models.deepseek_v4.indexer._is_w8a8_dynamic",
                 return_value=False,
             ),
-            patch.object(
-                torch.ops._C_ascend,
-                "inplace_partial_rotary_mul",
-                create=True,
-            ),
+            patch.object(DeviceOperator, "apply_partial_rotary_inplace") as rotary,
         ):
             actual = indexer(
                 layer_name="layer",
@@ -387,6 +383,9 @@ class TestIndexerForward:
             )
 
         assert actual is topk_indices
+        rotary.assert_called_once()
+        assert rotary.call_args.args[0].shape == (2, indexer.n_heads, indexer.head_dim)
+        assert rotary.call_args.kwargs == {"start": indexer.head_dim - indexer.rope_head_dim, "end": indexer.head_dim}
         indexer.compressor.assert_not_called()
         indexer.ops.quantize_update_cache_and_select_topk.assert_not_called()
         indexer.ops.quantize_query.assert_called_once()

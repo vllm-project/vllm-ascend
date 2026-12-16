@@ -1784,26 +1784,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_npu(
     return run_hc_pre_fusion(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps);
 }
 
-void inplace_partial_rotary_mul_npu(at::Tensor & x, const at::Tensor &r1, const at::Tensor &r2, c10::string_view rotary_mode, at::IntArrayRef partial_slice, bool negate_sin)
-{
-    constexpr int BSND_DIM_NUM = 4;
-    static const std::unordered_map<std::string, int> mode_map = {
-        {"half", 0},
-        {"interleave", 1},
-        {"quarter", 2},
-        {"interleave-half", 3}
-    };
-    std::string rotary_mode_str = std::string(rotary_mode);
-    auto it = mode_map.find(rotary_mode_str);
-    if (it == mode_map.end())
-    {
-        return;
-    }
-    auto origin_dim_num = x.dim();
-    TORCH_CHECK(origin_dim_num == BSND_DIM_NUM, "Input tensor x's dim num should be 4, actual ", origin_dim_num, ".");
-    EXEC_NPU_CMD(aclnnInplacePartialRotaryMul, x, r1, r2, it->second, partial_slice, negate_sin);
-}
-
 std::tuple<at::Tensor, at::Tensor> npu_rms_norm_dynamic_quant_npu(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -3527,13 +3507,6 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         ") -> (Tensor y, Tensor post, Tensor comb_frag, Tensor pre)"
         );
     ops.impl("npu_hc_pre_v3", torch::kPrivateUse1, &vllm_ascend::npu_hc_pre_v3_npu);
-
-    ops.def(
-        "inplace_partial_rotary_mul("
-            "Tensor(a!) x, Tensor r1, Tensor r2, str rotary_mode, int[] partial_slice, bool negate_sin=False"
-        ") -> ()"
-    );
-    ops.impl("inplace_partial_rotary_mul", torch::kPrivateUse1, &vllm_ascend::inplace_partial_rotary_mul_npu);
 
     ops.def(
         "npu_rms_norm_dynamic_quant("

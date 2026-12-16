@@ -145,11 +145,12 @@ def test_preprocess_equivalence_and_stream_dependencies(
 
         return apply
 
-    def rope(value, cos, sin, **kwargs):
+    def rope(value, cos, sin, *, start, end, inverse=False):
         trace.append((active, "rope", "apply"))
-        start, end = kwargs["partial_slice"]
-        assert value.shape[0] == cos.shape[0] == sin.shape[0]
-        value[..., start:end].mul_(cos).add_(sin)
+        assert value.ndim == 3 and value.shape[0] == cos.shape[0] == sin.shape[0]
+        assert not inverse
+        value[..., start:end].mul_(cos.squeeze(1)).add_(sin.squeeze(1))
+        return value
 
     def scatter(cache, slots, values):
         trace.append((active, "cache", "scatter"))
@@ -175,7 +176,7 @@ def test_preprocess_equivalence_and_stream_dependencies(
         lambda value, weight, bias=None: matmul(value, weight, bias=bias),
         raising=False,
     )
-    monkeypatch.setattr(torch.ops._C_ascend, "inplace_partial_rotary_mul", rope, raising=False)
+    monkeypatch.setattr(dsa_v41.DeviceOperator, "apply_partial_rotary_inplace", rope)
     torch.manual_seed(7)
     qa, qb = Linear(8, 6), Linear(6, 8)
     kv = Linear(8, 4, quantized=quantized_kv, communicates=communication)
@@ -236,9 +237,9 @@ def test_preprocess_equivalence_and_stream_dependencies(
 
     expected_qr = attn.q_norm(qa(hidden))
     expected_q = qb(expected_qr).unflatten(-1, (2, 4))
-    rope(expected_q.unsqueeze(1), cos, sin, partial_slice=[2, 4])
+    rope(expected_q, cos, sin, start=2, end=4)
     expected_kv = attn.kv_norm(kv(hidden)).view(-1, 1, 4)
-    rope(expected_kv.unsqueeze(1), cos, sin, partial_slice=[2, 4])
+    rope(expected_kv, cos, sin, start=2, end=4)
     scatter(cache, slots, expected_kv.squeeze(1))
     expected_cache = cache.clone()
     cache.zero_()

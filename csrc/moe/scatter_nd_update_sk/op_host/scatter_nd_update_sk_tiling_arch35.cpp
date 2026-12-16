@@ -22,7 +22,7 @@
 using namespace AscendC;
 namespace optiling {
 
-// host 侧数学工具（vllm-ascend 无共享 Ops::Base 数学库，参考 inplace_partial_rotary_mul 做法）
+// host 侧数学工具（vllm-ascend 无共享 Ops::Base 数学库）
 template <typename T, typename U>
 static inline auto SkCeilDiv(T a, U b) -> decltype(a / b)
 {
