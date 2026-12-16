@@ -15,6 +15,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_ascend.attention.attention_v1 import AscendCommonAttentionMetadata
+from vllm_ascend.attention.context_parallel.pcp_compression import build_compact_compression_layout
 from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolBackend,
     AscendIndexerKPoolMetadataBuilder,
@@ -413,8 +414,8 @@ def test_indexer_metadata_preserves_raw_request_boundaries(keypool_kernels):
 
 
 @pytest.mark.parametrize("capture", [False, True])
-@pytest.mark.parametrize("invalid", [None, "group", "layout", "capacity"])
-def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, invalid):
+@pytest.mark.parametrize("invalid,capacity", [(None, 4), (None, 7), ("group", 4), ("layout", 4), ("capacity", 4)])
+def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, invalid, capacity, monkeypatch):
     """Keep one global CANN write request for two PCP-local query chunks."""
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=128),
@@ -459,6 +460,8 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
         global_batch=SimpleNamespace(
             num_reqs=1,
             num_tokens=8,
+            num_scheduled_tokens=np.array([8]),
+            num_computed_prefill_tokens_np=np.array([0]),
             query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
             query_start_loc_np=np.array([0, 8], dtype=np.int32),
             seq_lens=torch.tensor([8], dtype=torch.int32),
@@ -469,7 +472,7 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
         global_block_tables=(torch.tensor([[5, 6]], dtype=torch.int32),),
         global_slot_mappings=global_slots.unsqueeze(0),
         hidden_restore_idx=restore,
-        padded_gather_idx=torch.arange(8),
+        padded_gather_idx=restore.argsort(),
         local_num_tokens=4,
     )
 
@@ -520,7 +523,7 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
     tail_builder = AscendIndexerKPoolTailMetadataBuilder(
         AscendIndexerKPoolTailSpec(
             block_size=4,
-            ring_capacity=4,
+            ring_capacity=capacity,
             sliding_window=4,
             compress_ratio=4,
             num_kv_heads=1,
@@ -538,6 +541,51 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
     assert tail_common.num_reqs == 1
     assert tail_common.query_start_loc.tolist() == [0, 8]
     torch.testing.assert_close(tail_common.slot_mapping, global_slots)
+
+    # Fill the mocked kernels' outputs for rank 0's two segments [0,1] and [6,7].
+    metadata.start_pos.copy_(torch.tensor([0, 6]))
+    write.query_start_loc.copy_(global_common.query_start_loc)
+    write.start_pos.zero_()
+    write.positions.copy_(global_positions)
+    write.slot_mapping.copy_(format_indexer_kpool_slot_mapping(global_slots, global_positions, 128, 4))
+    retained = torch.arange(1, 8).view(1, 7) if capacity == 7 else None
+    writes = torch.tensor([[41, 42, 43, 44, 45, 46, 40]]) if capacity == 7 else torch.full((1, 4), -1)
+    inputs = SimpleNamespace(page_rows=8, retained_indices=retained, write_indices=writes)
+    tail_metadata.cann_inputs = inputs
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+    monkeypatch.setattr("vllm_ascend.attention.indexer_kpool.get_pcp_group", lambda: group)
+    layers = {"layer.indexer.k_cache": metadata, "layer.indexer.tail_cache": tail_metadata}
+    builder.prepare_step_metadata(layers, ["layer.indexer.k_cache"], 4, set())
+    plan = metadata.pcp_compression
+    if capture:
+        assert plan is None
+        return
+    assert metadata.pooled_slot_mapping.view(2, -1)[:, 0].tolist() == [161, 160]
+    assert inputs.write_indices.flatten().tolist() == writes.flatten().tolist()
+    if capacity == 7:
+        # The rollback window wraps at row 7, before the physical page padding.
+        assert plan.exchange.ring_source_row_indices.tolist() == restore[1:].tolist()
+        assert inputs.history_indices[1].tolist() == [44, 45, 46, 40]
+    else:
+        # Rank 1 sends [4,5], needed both for the second segment and the tail.
+        assert plan.predecessors.tolist() == [[-1] * 4, [4, 5, -1, -1]]
+        assert inputs.history_indices.tolist() == [[40, 41, 42, 43]] * 2
+
+
+def test_pcp_kpool_counts_replicated_and_evicted_pools_before_selecting_writer():
+    # Both ranks run the decode first. Rank 1 also emits an evicted pool before its live one.
+    positions = torch.tensor([3, *range(16)])
+    slots = format_indexer_kpool_slot_mapping(torch.tensor([131, *range(16)]), positions, 128, 4)
+    slots[8] = -1
+    context = SimpleNamespace(
+        global_batch=SimpleNamespace(num_reqs=2),
+        local_num_tokens=9,
+        padded_gather_idx=torch.tensor([0, *range(1, 5), *range(13, 17), 0, *range(5, 13)]),
+        hidden_restore_idx=torch.tensor([*range(5), *range(10, 18), *range(5, 9)]),
+    )
+    group = SimpleNamespace(world_size=2, rank_in_group=1)
+    layout = build_compact_compression_layout(group, context, slots, 4, 9, positions=positions)
+    assert layout.source_row_map[slots >= 0].tolist() == [0, 1, layout.rows_per_rank + 2, 2]
 
 
 @pytest.mark.parametrize(

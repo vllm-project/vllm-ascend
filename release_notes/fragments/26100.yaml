@@ -1,0 +1,7 @@
+pr: 26100
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash prefill with context parallelism now exchanges compressed
+      keys and boundary rows across NPUs, avoiding a full hidden-state exchange
+      for the indexer. Existing PCP configurations use this path automatically.

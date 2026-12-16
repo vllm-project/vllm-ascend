@@ -440,6 +440,7 @@ def test_backend_uses_normalized_q_c_and_separate_tail_metadata(
 ) -> None:
     backend = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
     nn.Module.__init__(backend)
+    backend.pcp_enabled = pcp
     backend.kpool_int8 = False
     backend.n_head = 2
     backend.head_dim = 2
@@ -675,20 +676,14 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         op._pack_keypool_indices.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("pcp_local_token_count", "query_tokens", "actual_tokens"), [(2, 0, 0), (2, 2, 2), (4, 2, 2), (4, 4, 0)]
-)
-@pytest.mark.parametrize("prefetch", [False, True])
-@pytest.mark.parametrize("compute_topk", [False, True])
-def test_backend_restores_pcp_keys_before_kpool_cache_write(
-    monkeypatch, pcp_local_token_count, query_tokens, actual_tokens, prefetch, compute_topk
-) -> None:
+def _pcp_backend():
     backend = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
     nn.Module.__init__(backend)
+    backend.pcp_enabled = True
     backend.kpool_int8 = False
     backend.n_head = 2
     backend.head_dim = 2
-    backend.topk_tokens = 2
+    backend.topk_tokens = 4
     backend.index_kpool = 4
     backend.wq_b = _Projection()
     backend.wk_weights_proj = nn.Linear(3, 4, bias=False)
@@ -707,6 +702,60 @@ def test_backend_restores_pcp_keys_before_kpool_cache_write(
     backend.softmax_scale = 0.5
     backend._head_weight_f32 = None
     backend._kg_weight = None
+    return backend
+
+
+@pytest.mark.parametrize("actual", [0, 1])
+def test_pcp_prefill_exchanges_boundaries_and_writes_cache_without_topk(monkeypatch, actual):
+    backend = _pcp_backend()
+    metadata = _indexer_metadata(1)
+    metadata.num_actual_tokens = actual
+    metadata.pcp_local_token_count = 1
+    metadata.pcp_hidden_restore_indices = torch.arange(1 + actual)
+    metadata.query_start_loc = torch.tensor([0, actual])
+    metadata.start_pos = torch.tensor([3 if actual else 0])
+    metadata.pool_tail = torch.tensor([0])
+    metadata.pooled_slot_mapping = torch.tensor([-1, 0] if actual else [0, -1])
+    exchange = SimpleNamespace(
+        send_token_indices=torch.tensor([0]),
+        send_valid_mask=torch.tensor([bool(actual)]),
+        ring_source_row_indices=torch.arange(1 + actual),
+    )
+    prev = torch.tensor([[-1, -1, 0, -1]]) if actual else torch.full((1, 4), -1)
+    metadata.pcp_compression = backend_module.KPoolPCPCompression(exchange, prev, 1)
+    tail = _tail_metadata()
+    tail.cann_inputs = SimpleNamespace(page_rows=4, history_indices=torch.arange(4), retained_indices=None)
+    context = SimpleNamespace(attn_metadata={"indexer.tail": tail})
+    monkeypatch.setattr(backend_module, "get_forward_context", lambda: context)
+    peer = torch.arange(4, dtype=torch.float32).view(1, 4)
+    group = SimpleNamespace(all_gather=lambda rows, dim: torch.cat((torch.ones_like(rows), rows)))
+    monkeypatch.setattr(backend_module, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(backend_module, "all_gather_async", lambda rows, group: (torch.cat((peer, rows)), None))
+    backend._prepare_keypool_state = cann_keypool.prepare_keypool_state
+    backend.tail_cache.kv_cache.fill_(7)
+    backend._key_pool = MagicMock(return_value=torch.full((1, 2), 2.0))
+    backend._write_keypool_caches = MagicMock()
+    hidden = torch.ones(1, 3)
+    backend(hidden, None, hidden, metadata, compute_topk=False)
+    assert backend._key_pool.call_count == actual
+    if actual:
+        state = backend._key_pool.call_args.args[4]
+        torch.testing.assert_close(state[1, :2], torch.full((2, 4), 7.0))
+        torch.testing.assert_close(state[1, 2], peer[0])
+    key, gate, pooled = backend._write_keypool_caches.call_args.args[2:5]
+    torch.testing.assert_close(torch.cat((key, gate), dim=1)[:1], peer)
+    assert pooled.tolist() == [[1, 1], [2 * actual] * 2]
+
+
+@pytest.mark.parametrize(
+    ("pcp_local_token_count", "query_tokens", "actual_tokens"), [(2, 0, 0), (2, 2, 2), (4, 2, 2), (4, 4, 0)]
+)
+@pytest.mark.parametrize("prefetch", [False, True])
+@pytest.mark.parametrize("compute_topk", [False, True])
+def test_backend_restores_pcp_keys_before_kpool_cache_write(
+    monkeypatch, pcp_local_token_count, query_tokens, actual_tokens, prefetch, compute_topk
+) -> None:
+    backend = _pcp_backend()
     recorder = _RecordingKPool()
     backend._forward_cann = recorder.forward
     tail_metadata = _tail_metadata()
@@ -817,7 +866,9 @@ def test_pending_gather_retains_contiguous_send_until_wait(monkeypatch):
 
     monkeypatch.setattr(backend_module, "all_gather_async", launch)
     backend = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
-    metadata = SimpleNamespace(pcp_hidden_restore_indices=torch.arange(8), pcp_local_token_count=4)
+    metadata = _indexer_metadata(4)
+    metadata.pcp_hidden_restore_indices = torch.arange(8)
+    metadata.pcp_local_token_count = 4
     finish = backend.prepare_pcp_hidden(value, metadata)
     assert callable(finish)
     torch.testing.assert_close(finish(), torch.cat((value, value)))
