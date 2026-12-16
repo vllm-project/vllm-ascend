@@ -42,6 +42,7 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -149,8 +150,12 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
 
 
 def model_supports_dcp(model_config: Any) -> bool:
-    """Whether the model enables MLA or uses Ascend SFA attention."""
-    return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)
+    """Whether the model's attention backend supports DCP."""
+    return (
+        getattr(model_config, "use_mla", False)
+        or model_uses_sfa_sparse(model_config)
+        or get_producer_dcp_validator(model_config) is not None
+    )
 
 
 def extract_dsv4_layer_index(config: Any, layer_name: str) -> int:
@@ -941,22 +946,12 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
-def scheduler_collects_stats(scheduler: object) -> bool:
-    """Read the stats flag shared by the scheduler and its KV cache manager."""
-    name = "log_stats" if vllm_version_is("0.34.0") else "collect_stats"
-    return bool(getattr(scheduler, name))
-
-
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
-    if vllm_version_is("0.34.0"):
-        return config.use_eagle()
     return config.uses_target_hidden_states
 
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
-    if vllm_version_is("0.34.0"):
-        return cache_config.mamba_cache_mode
     return "align" if cache_config.enable_prefix_caching else "none"
 
 
@@ -1547,7 +1542,7 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """Maximal decode token count, pure arithmetic over config.
 
     The formula lives in exactly one place; it is evaluated once via
-    set_potential_max_tokens (model runner __init__) and then reused everywhere
+    set_potential_max_tokens (worker initialization) and then reused everywhere
     via get_potential_max_tokens. Cheap (no select_moe_comm_method).
     """
     compilation_config = vllm_config.compilation_config
@@ -1580,14 +1575,14 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     return potential_max_tokens
 
 
-# potential_max_tokens is computed once in the model runner __init__ and reused by
+# potential_max_tokens is computed once during worker initialization and reused by
 # both the skip-allreduce decision and the o_proj static-exchange buffer sizing, so
 # neither path recomputes it.
 _potential_max_tokens: int | None = None
 
 
 def set_potential_max_tokens(vllm_config) -> None:
-    """Compute and cache potential_max_tokens once (called from model runner __init__)."""
+    """Compute and cache potential_max_tokens once during worker initialization."""
     global _potential_max_tokens
     if _potential_max_tokens is not None:
         return
@@ -1595,7 +1590,7 @@ def set_potential_max_tokens(vllm_config) -> None:
 
 
 def get_potential_max_tokens() -> int:
-    # Set once in NPUModelRunner.__init__ before any caller reads it.
+    # Set in NPUWorker.__init__ before the model runner is constructed.
     assert _potential_max_tokens is not None
     return _potential_max_tokens
 
@@ -1636,10 +1631,12 @@ def should_skip_allreduce_across_dp_group(
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.draft_model_config is not None
         and vllm_config.parallel_config.data_parallel_size > 1
-        and vllm_config.parallel_config.enable_expert_parallel
-        and is_drafter_moe_model(vllm_config)
     ):
-        return False
+        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
+            return False
+        # DFly also needs the group vote when only the embedding is sharded.
+        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
+            return False
 
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
@@ -2119,7 +2116,7 @@ def get_compressed_pos_and_indices(
 
         # Note(qcs): some models use compress_ratio=0 as non-compression tag.
         if compress_ratio > 1:
-            compressed_historical_len = num_computed_tokens // compress_ratio
+            compressed_historical_len: np.ndarray = num_computed_tokens // compress_ratio
             compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
         else:
             compressed_historical_len = num_computed_tokens
@@ -2135,7 +2132,7 @@ def get_compressed_pos_and_indices(
             pos_starts - prefix_offsets, num_new_compressed_pos
         )
 
-        req_indices_compressed = np.repeat(arrange_np, num_new_compressed_pos)
+        req_indices_compressed: np.ndarray = np.repeat(arrange_np, num_new_compressed_pos)
         req_indices_compressed_list.append(req_indices_compressed)
         positions_compressed_list.append(compressed_pos_ids)
         num_scheduled_tokens_compressed_list.append(num_new_compressed_pos)

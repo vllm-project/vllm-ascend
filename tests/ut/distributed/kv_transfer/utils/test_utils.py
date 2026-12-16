@@ -156,7 +156,7 @@ class TestUint64TransferArrays(unittest.TestCase):
         self.assertEqual((from_list.dtype, [int(x) for x in from_list]), (np.uint64, [(1 << 63) + 7, 42]))
         self.assertEqual(as_uint64_transfer_array([]).size, 0)
 
-        bad_inputs = (
+        bad_inputs: tuple[object, ...] = (
             [1, -1],
             [1 << 64],
             [True],

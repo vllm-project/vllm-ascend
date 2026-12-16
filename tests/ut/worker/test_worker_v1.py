@@ -28,7 +28,7 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
 from vllm_ascend.worker import worker as worker_module
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
@@ -359,7 +359,10 @@ class TestNPUWorker(TestBase):
         mock_ops,
         mock_adapt_patch,
     ):
-        """NPUWorker init maps cache_dtype; default fp16 and custom float32."""
+        """Worker initialization sets cache dtype and decode capacity before runner construction."""
+        self.vllm_config_mock.is_mm_encoder_only = False
+        self.vllm_config_mock.scheduler_config = SimpleNamespace(max_num_seqs=128)
+        self.vllm_config_mock.compilation_config.cudagraph_capture_sizes = []
         cases = (
             # (cache_dtype_str, str_to_torch_map, expected_dtype, enable_sleep_mode)
             (None, {"fp16": torch.float16}, torch.float16, False),
@@ -394,7 +397,10 @@ class TestNPUWorker(TestBase):
 
                 from vllm_ascend.worker.worker import NPUWorker
 
-                with patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", dtype_map or {}):
+                with (
+                    patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", dtype_map or {}),
+                    patch("vllm_ascend.utils._potential_max_tokens", None),
+                ):
                     worker = NPUWorker(
                         vllm_config=self.vllm_config_mock,
                         local_rank=self.local_rank,
@@ -402,6 +408,7 @@ class TestNPUWorker(TestBase):
                         distributed_init_method=self.distributed_init_method,
                         is_driver_worker=self.is_driver_worker,
                     )
+                    self.assertEqual(get_potential_max_tokens(), 128)
 
                 self.assertEqual(worker.cache_dtype, expected_dtype)
                 mock_adapt_patch.assert_called()
@@ -1080,7 +1087,7 @@ class TestNPUWorker(TestBase):
             # non_kv = 1000 + (9000-0) + 500 = 10500; upstream no longer clamps to 0
             ("negative_result", 1000, 9000, 9000, 0.8, 8500, 2000, int(8000 - 10500)),
             # AOT compilation resets the raw peak on main, but the tracker retains the earlier peak.
-            ("pre_compile_peak", 1000, 3200, 2000, 0.8, 8000, 6500, 4500 if vllm_version_is("0.34.0") else 3300),
+            ("pre_compile_peak", 1000, 3200, 2000, 0.8, 8000, 6500, 4500 if vllm_version_is("0.35.0") else 3300),
         )
         for name, non_torch, tracked_peak, raw_peak, gpu_util, init_free, after_free, expected in cases:
             with self.subTest(case=name):
@@ -1120,7 +1127,7 @@ class TestNPUWorker(TestBase):
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
-                self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.34.0") else tracked_peak)
+                self.assertEqual(worker.peak_activation_memory, raw_peak if vllm_version_is("0.35.0") else tracked_peak)
                 self.assertEqual(result, expected)
                 worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
 
@@ -1352,7 +1359,7 @@ class TestNPUWorker(TestBase):
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
             mock_allocator.get_current_usage.assert_called_once()
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
                 mock_context.__enter__.assert_called_once()
                 worker.model_runner.load_model.assert_called_once_with()
@@ -1690,10 +1697,7 @@ class TestNPUWorker(TestBase):
             worker.model_runner._init_kv_zero_meta.assert_called_once_with()
 
     @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
-    @patch("vllm_ascend.worker.worker.allows_dcp_kv_interleave_auto_resolution", return_value=False)
-    def test_initialize_from_config_syncs_kv_cache_layout_to_draft_copies(
-        self, mock_allow_dcp_auto, mock_ensure_kv_transfer
-    ):
+    def test_initialize_from_config_syncs_kv_cache_layout_to_draft_copies(self, mock_ensure_kv_transfer):
         """Detached draft CacheConfig copies receive the worker's resolved layout."""
         import vllm.envs as envs_vllm
 
@@ -1775,11 +1779,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
         return worker
 
     def _model_refresh_hook(self, worker):
-        # The inherited finish hook refreshes the model runner after the base
-        # weights land: the release install resets LoRA state, vLLM main
-        # notifies the runner that the target weights were replaced.
-        if vllm_version_is("0.34.0"):
-            return worker.model_runner.reset_lora_state
         return worker.model_runner.on_target_weights_replaced
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
@@ -1934,8 +1933,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_failed_finish_can_recover(self, mock_get_ascend_config):
-        from vllm.v1.worker import gpu_worker
-
         mock_get_ascend_config.return_value.weight_nz_mode = 0
         for mode in ("layerwise", "direct"):
             with self.subTest(mode=mode), patch.dict("os.environ", {"VLLM_RELOAD_MODE": mode}):
@@ -1950,12 +1947,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
                 refresh.assert_not_called()
                 # vLLM #68041 ends a failed update session in either reload mode.
-                if not vllm_version_is("0.34.0") or (mode == "direct" and hasattr(gpu_worker, "direct_reload_enabled")):
-                    self.assertFalse(worker._weight_update_active)
-                    self.assertTrue(worker.has_incomplete_weight_update())
-                    worker.start_weight_update()
-                else:
-                    self.assertTrue(worker._weight_update_active)
+                self.assertFalse(worker._weight_update_active)
+                self.assertTrue(worker.has_incomplete_weight_update())
+                worker.start_weight_update()
                 worker.finish_weight_update()
                 self.assertFalse(worker._weight_update_active)
                 refresh.assert_called_once_with()

@@ -625,7 +625,7 @@ class Glm5NextVideoProcessor(BaseVideoProcessor):
         return_tensors: str | TensorType | None = None,
         **kwargs,
     ) -> BatchFeature:
-        patch_expand_factor = self.patch_expand_factor
+        patch_expand_factor = patch_expand_factor if patch_expand_factor is not None else self.patch_expand_factor
         patch_size = patch_size if patch_size is not None else self.patch_size
         temporal_patch_size = temporal_patch_size if temporal_patch_size is not None else self.temporal_patch_size
         merge_size = merge_size if merge_size is not None else self.merge_size
