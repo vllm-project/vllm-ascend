@@ -9,7 +9,7 @@ from vllm.utils.system_utils import set_env_var
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from vllm_ascend.device.device_config import is_950
 
-MODEL = "intuit/Inkling-2-Mini"
+MODEL = "thinkingmachines/Inkling-2-Mini"
 
 
 @pytest.mark.e2e_model(MODEL)
