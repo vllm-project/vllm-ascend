@@ -522,15 +522,21 @@ class NPUModelRunner(GPUModelRunner):
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
 
+    def _zero_null_block(self) -> None:
+        # Dummy GDN state writes can alias the reserved attention block.
+        if self.kv_block_zeroer is not None:
+            self.kv_block_zeroer.zero_block_ids([0])
+
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
         offload_manager = getattr(self, "sparse_kv_offload_manager", None)
         excluded_cache_components = (
             offload_manager.get_topk_cache_components() if offload_manager is not None else set()
         )
+        all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         self.kv_block_zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+            attn_groups_iter=(g for groups in all_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
@@ -903,8 +909,12 @@ class NPUModelRunner(GPUModelRunner):
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
-            return super().capture_model(profile_only=profile_only)
+                size = super().capture_model()
+            else:
+                size = super().capture_model(profile_only=profile_only)
+        if not profile_only:
+            self._zero_null_block()
+        return size
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -1592,6 +1602,8 @@ class NPUModelRunner(GPUModelRunner):
         # step (v1 parity: v1 finalizes with dump=False at the end of
         # _dummy_run).
         self._finalize_dump_data(dump=False)
+        if not is_profile and not torch.npu.is_current_stream_capturing():
+            self._zero_null_block()
         return output
 
     def initialize_spec_cpu_length_sync(self) -> None:
