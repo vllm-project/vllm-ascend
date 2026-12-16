@@ -15,26 +15,6 @@ from .qsa_cache import _page_major_index_cache, _supports_direct_group_pages, _s
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch, SparseDecodeInputs
 
 
-def _has_exact_decode_rows(batch):
-    return batch.num_reqs == batch.num_tokens == batch.num_tokens_after_padding
-
-
-def _native_single_ids(token, history, constants, eos, heads):
-    """Hash one host token with the same signed wraparound as torch.int64."""
-    multipliers, sizes, offsets = constants
-    value = int(token) * multipliers[0]
-    crossed = False
-    ids = []
-    for shift, prev in enumerate(reversed(history), 1):
-        crossed |= prev == eos
-        value ^= (eos if crossed else prev) * multipliers[shift]
-        signed = ((value + (1 << 63)) & ((1 << 64) - 1)) - (1 << 63)
-        start = (shift - 1) * heads
-        ids.extend(signed % sizes[i] + offsets[i] for i in range(start, min(start + heads, len(sizes))))
-    assert len(ids) == len(sizes)
-    return torch.tensor([ids], dtype=torch.int64, device="cpu")
-
-
 class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybridModelState):
     """Prepare stable Decode inputs before ACLGraph replay."""
 
@@ -44,11 +24,6 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         if not self._decode_graph:
             return
         self._use_native_qsa_decode = use_native_qsa_decode(vllm_config)
-        self._native_single_replay = (
-            vllm_config.scheduler_config.max_num_seqs == 1
-            and not vllm_config.num_speculative_tokens
-            and self._use_native_qsa_decode
-        )
         budget = vllm_config.model_config.hf_text_config.indexer_budget
         self._graph_arange = torch.arange(budget, device=device, dtype=torch.int64)
         max_requests = vllm_config.scheduler_config.max_num_seqs
@@ -77,19 +52,11 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 self._graph_ple_layers.append(layer)
         self._ple_hash_constants_cpu = {}
 
-    @property
-    def native_single_replay(self) -> bool:
-        return getattr(self, "_native_single_replay", False)
+    supports_decode_input_reuse = True
 
     @property
     def requires_exact_qsa_graph(self) -> bool:
         return getattr(self, "_requires_exact_qsa_graph", False)
-
-    def native_replay_length(self, request_id, slot: int) -> int | None:
-        cache = getattr(self, "_native_decode_cache", None)
-        if cache is not None and cache[0][:2] == (request_id, slot):
-            return cache[1]
-        return None
 
     def _init_long_qsa_graph_inputs(self) -> None:
         # vLLM may reduce max_model_len after measuring KV cache capacity.
@@ -293,22 +260,36 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         active = self._decode_graph and (cudagraph_mode == CUDAGraphMode.FULL or capture)
         if active:
             self._validate_shared_qsa_cache_groups(kv_cache_config)
+        # Dummy runs bypass the runner's input builder. They can use the
+        # captured page layout, but must never publish real request history.
+        replay = active and not capture
+        dummy = getattr(batch, "is_dummy", False)
+        exact_decode = replay and not dummy and getattr(batch, "is_exact_full_decode", False)
+        use_replay_layout = exact_decode
+        if replay and dummy and getattr(batch, "block_tables_np", None) is not None:
+            use_replay_layout = (
+                not self.vllm_config.num_speculative_tokens
+                and batch.pcp is None
+                and 0 < batch.num_reqs == batch.num_reqs_after_padding
+                and batch.num_reqs == batch.num_tokens == batch.num_tokens_after_padding
+                and not batch.is_prefilling_np.any()
+            )
+        single_step = (
+            exact_decode
+            and ubatch_idx == 0
+            and not self.mamba_prefix_caching
+            and getattr(self, "recoverssm", None) is None
+        )
+        batch.can_defer_ple_history = single_step
         replay_tables = None
         # Single-query native FULL replay reads the captured long QSA buffers.
         # Keep normal indexer metadata for capture, eager, and mixed batches.
         if (
-            active
-            and not capture
+            use_replay_layout
             and get_ascend_config().enable_native_sparse_attention
             and self._graph_long_qsa is not None
             and self._graph_qsa_layers
-            and _has_exact_decode_rows(batch)
-            and batch.num_reqs > 0
             and getattr(batch, "block_tables_np", None) is not None
-            and batch.num_reqs_after_padding == batch.num_reqs
-            and not batch.is_prefilling_np.any()
-            and batch.pcp is None
-            and not self.vllm_config.num_speculative_tokens
         ):
             layout = self._native_replay_layout(attn_groups)
             if layout is not None and all(batch.block_tables_np[i] is not None for i in layout[1:]):
@@ -322,22 +303,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         replay_key = None
         if (
             replay_tables is not None
-            and ubatch_idx == 0
-            and not getattr(batch, "is_dummy", False)
-            and not self.mamba_prefix_caching
-            and not getattr(self, "prefix_caching", False)
+            and single_step
             and all(table is not None for table in batch.block_tables_np)
-            and getattr(self, "recoverssm", None) is None
             and np.all(batch.seq_lens_np[: batch.num_reqs] > 1)
         ):
             n = batch.num_reqs
-            seqs = tuple(map(int, batch.seq_lens_np[:n]))
-            # Keep the singleton key format used by the input-batch fast path.
-            seq = seqs[0] if n == 1 else seqs
-            prev_seq = seq - 1 if n == 1 else tuple(x - 1 for x in seqs)
+            seq = tuple(map(int, batch.seq_lens_np[:n]))
+            prev_seq = tuple(x - 1 for x in seq)
             replay_key = (
-                batch.req_ids[0] if n == 1 else tuple(batch.req_ids[:n]),
-                int(batch.idx_mapping_np[0]) if n == 1 else tuple(map(int, batch.idx_mapping_np[:n])),
+                tuple(batch.req_ids[:n]),
+                tuple(map(int, batch.idx_mapping_np[:n])),
                 id(kv_cache_config),
                 id(attn_groups),
                 tuple(table[:n].tobytes() for table in batch.block_tables_np),
@@ -517,12 +492,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
 
     def defer_sampled_history(self, batch, sampled_ids, can_sample, states):
         if (
-            not self.requires_exact_qsa_graph
-            or getattr(self, "_native_decode_cache", None) is None
-            or not self._graph_ple_layers
-            or not _has_exact_decode_rows(batch)
-            or not 0 < batch.num_reqs <= 32
-            or batch.is_prefilling_np.any()
+            not getattr(self, "_graph_ple_layers", None)
+            or not batch.can_defer_ple_history
             or not can_sample.all()
             or sampled_ids.shape != (batch.num_reqs, 1)
         ):
@@ -532,7 +503,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         ids = sampled_ids.detach()
         staging = getattr(self, "_host_sample_staging", None)
         if staging is None or staging.dtype != ids.dtype:
-            staging = torch.empty((32, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
+            capacity = self.vllm_config.scheduler_config.max_num_seqs
+            staging = torch.empty((capacity, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
             self._host_sample_staging = staging
         host = staging[: ids.shape[0]]
         host.copy_(ids, non_blocking=True)
@@ -577,14 +549,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             return
         layers = getattr(self, "_graph_ple_layers", ())
         if (
-            not layers
-            or not self.requires_exact_qsa_graph
-            or not get_ascend_config().enable_native_sparse_attention
-            or self.vllm_config.num_speculative_tokens
-            or batch.pcp is not None
-            or not _has_exact_decode_rows(batch)
-            or batch.is_prefilling_np.any()
-            or getattr(batch, "is_dummy", False)
+            not getattr(batch, "is_exact_full_decode", False)
+            or not layers
             or len(self._ple_hash_constants_cpu) != len(layers)
         ):
             return
@@ -601,44 +567,19 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             self._decode_ple_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen4-ple")
         self._pending_decode_ple = (batch, self._decode_ple_pool.submit(self._lookup_decode_ple, tokens, history))
 
-    def _get_native_ple_constants(self, layer):
-        if not hasattr(self, "_native_constants"):
-            self._native_constants = {}
-        if layer not in self._native_constants:
-            self._native_constants[layer] = tuple(x.tolist() for x in self._ple_hash_constants_cpu[layer])
-        return self._native_constants[layer]
-
     @torch.inference_mode()
     def _lookup_decode_ple(self, tokens, history):
-        from .ple import ple_ngram_ids
+        from .ple import ple_decode_ngram_ids
 
         rows = []
-        # Preserve the original tensor hash and staging for multi-tile replay.
-        single_tile = len(tokens) <= 32
-        if single_tile:
-            token_list = tokens.tolist()
-            history_list = history.tolist()
-        else:
-            starts = torch.arange(len(tokens) + 1, device="cpu")
         for layer in self._graph_ple_layers:
-            if single_tile:
-                constants = self._get_native_ple_constants(layer)
-                ids = torch.cat(
-                    [
-                        _native_single_ids(t, h, constants, layer.eos_token_id, layer.heads_per_ngram)
-                        for t, h in zip(token_list, history_list)
-                    ]
-                )
-            else:
-                ids = ple_ngram_ids(
-                    tokens,
-                    starts,
-                    history,
-                    *self._ple_hash_constants_cpu[layer],
-                    layer.eos_token_id,
-                    layer.heads_per_ngram,
-                    return_cpu=True,
-                )
+            ids = ple_decode_ngram_ids(
+                tokens,
+                history,
+                *self._ple_hash_constants_cpu[layer],
+                layer.eos_token_id,
+                layer.heads_per_ngram,
+            )
             embedding = layer.ngram_embedding
             shard = embedding.shard_indices
             rows.append(
@@ -646,17 +587,10 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     ids, shard.org_vocab_start_index, shard.org_vocab_end_index, embedding._cpu_lookup_dtype
                 )
             )
-        if (
-            single_tile
-            and len(tokens) > 1
-            and rows
-            and all(row.shape == rows[0].shape and row.dtype == rows[0].dtype for row in rows)
-            and self.ngram_context.device.type == "npu"
-        ):
-            packed = torch.empty((len(rows), *rows[0].shape), dtype=rows[0].dtype, pin_memory=True, device="cpu")
-            torch.stack(rows, out=packed)
-            return packed.unbind(0)
-        return rows
+        # Pin each layer in the worker while the runner prepares attention.
+        if self.ngram_context.device.type != "npu":
+            return rows
+        return [row.pin_memory() for row in rows]
 
     def _prepare_ngram_context(self, input_batch, req_states):
         if input_batch.pcp is not None:
@@ -669,7 +603,6 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         if (
             pending is not None
             and pending[0] is input_batch
-            and num_reqs <= 32
             and getattr(self, "_native_decode_cache", None) is not None
             and not getattr(self, "_remote_ple_layers", ())
             and all(layer.ngram_embedding.use_310p_graph_rows for layer in self._graph_ple_layers)
@@ -684,18 +617,6 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         # host. Read the same snapshot as input preparation, before replay.
         requests = input_batch.idx_mapping_np[:num_reqs]
         starts = input_batch.num_computed_tokens_np[:num_reqs]
-        if (
-            num_reqs == 1
-            and getattr(self, "_native_decode_cache", None) is not None
-            and starts[0] >= self.ngram_context_len
-        ):
-            end = int(starts[0])
-            history = req_states.all_token_ids.cpu[int(requests[0]), end - self.ngram_context_len : end].view(1, -1)
-            self._ple_history_cpu = history
-            snapshot = torch.empty_like(history, device="cpu", pin_memory=context.device.type == "npu")
-            snapshot.copy_(history)
-            context[:1].copy_(snapshot, non_blocking=context.device.type == "npu")
-            return context
         offsets = np.arange(-self.ngram_context_len, 0)
         indices = starts[:, None] + offsets
         history = req_states.all_token_ids.cpu[requests[:, None], np.maximum(indices, 0)]
@@ -723,7 +644,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             ):
                 for layer, values in zip(self._graph_ple_layers, rows, strict=True):
                     target = layer.ngram_embedding.graph_rows_310p[: values.shape[0]]
-                    target.copy_(values if values.is_pinned() else values.pin_memory(), non_blocking=True)
+                    target.copy_(values, non_blocking=True)
                 return inputs
         hash_inputs = (
             input_batch.input_ids[: input_batch.num_tokens_after_padding],
@@ -733,7 +654,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         for layer in getattr(self, "_graph_ple_layers", ()):
             embedding = layer.ngram_embedding
             if embedding.use_310p_graph_rows:
-                from .ple import ple_ngram_ids
+                from .ple import ple_decode_ngram_ids, ple_ngram_ids
 
                 if layer not in self._ple_hash_constants_cpu:
                     # These checkpoint buffers are immutable during inference.
@@ -741,19 +662,12 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                         value.to("cpu", copy=True)
                         for value in (layer.layer_multipliers, layer.ngram_heads_vocab_sizes, layer.ngram_heads_offsets)
                     )
-                if (
-                    getattr(self, "_native_decode_cache", None) is not None
-                    and self._ple_history_cpu is not None
-                    and input_batch.num_reqs == 1
-                    and _has_exact_decode_rows(input_batch)
-                    and not input_batch.is_prefilling_np.any()
-                    and not getattr(input_batch, "is_dummy", False)
-                ):
-                    constants = self._get_native_ple_constants(layer)
-                    ids = _native_single_ids(
-                        req_states.last_sampled_tokens_cpu[int(input_batch.idx_mapping_np[0]), 0].item(),
-                        self._ple_history_cpu[0].tolist(),
-                        constants,
+                if getattr(input_batch, "is_exact_full_decode", False) and self._ple_history_cpu is not None:
+                    slots = input_batch.idx_mapping_np[: input_batch.num_reqs]
+                    ids = ple_decode_ngram_ids(
+                        req_states.last_sampled_tokens_cpu[slots, 0],
+                        self._ple_history_cpu,
+                        *self._ple_hash_constants_cpu[layer],
                         layer.eos_token_id,
                         layer.heads_per_ngram,
                     )
@@ -764,7 +678,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     and not getattr(input_batch, "is_dummy", False)
                     and not self.vllm_config.num_speculative_tokens
                     and input_batch.num_reqs == input_batch.num_tokens
-                    and not input_batch.is_prefilling_np.any()
+                    and not input_batch.has_prefill
                     and self._ple_history_cpu is not None
                 ):
                     # The sampler has already committed these IDs to the CPU

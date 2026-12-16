@@ -5,6 +5,7 @@
 
 import math
 
+import numpy as np
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
@@ -14,6 +15,55 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 
 from vllm_ascend.models.qwen4_exp.ops import grouped_gemma_rmsnorm
+
+
+def _hash_row(token, history, constants, eos, heads):
+    """Match signed int64 overflow before taking each head's remainder."""
+    multipliers, sizes, offsets = constants
+    value = token * multipliers[0]
+    crossed = False
+    ids = []
+    for shift, prev in enumerate(reversed(history), 1):
+        crossed |= prev == eos
+        value ^= (eos if crossed else prev) * multipliers[shift]
+        signed = ((value + (1 << 63)) & ((1 << 64) - 1)) - (1 << 63)
+        start = (shift - 1) * heads
+        ids.extend(signed % sizes[i] + offsets[i] for i in range(start, min(start + heads, len(sizes))))
+    return ids
+
+
+def ple_decode_ngram_ids(
+    tokens: torch.Tensor,
+    history: torch.Tensor,
+    multipliers: torch.Tensor,
+    sizes: torch.Tensor,
+    offsets: torch.Tensor,
+    eos_token_id: int,
+    heads_per_ngram: int,
+) -> torch.Tensor:
+    """Hash one CPU token per request, with history ordered oldest first."""
+    # On 310P hosts Python wins for tiny batches, NumPy from about six rows.
+    if 0 < len(tokens) <= 5:
+        constants = (multipliers.tolist(), sizes.tolist(), offsets.tolist())
+        rows = [
+            _hash_row(token, past, constants, eos_token_id, heads_per_ngram)
+            for token, past in zip(tokens.tolist(), history.tolist(), strict=True)
+        ]
+        return torch.tensor(rows, dtype=torch.int64, device="cpu")
+
+    sizes_np = sizes.numpy()
+    factors = multipliers.numpy()
+    # Multiplication in signed int64 must wrap before the per-head remainder.
+    value = tokens.numpy().astype(np.int64, copy=False) * factors[0]
+    ids = np.empty((len(tokens), len(sizes_np)), dtype=np.int64)
+    crossed = np.zeros(len(tokens), dtype=bool)
+    for shift, prev in enumerate(history.numpy().T[::-1], 1):
+        crossed |= prev == eos_token_id
+        value ^= np.where(crossed, eos_token_id, prev).astype(np.int64, copy=False) * factors[shift]
+        columns = slice((shift - 1) * heads_per_ngram, shift * heads_per_ngram)
+        np.remainder(value[:, None], sizes_np[columns], out=ids[:, columns])
+    ids += offsets.numpy()
+    return torch.from_numpy(ids)
 
 
 def ple_ngram_ids(

@@ -49,6 +49,8 @@ class PLECheckpoint310(PLECheckpoint):
 
     def lookup_native_batch(self, ids, vocab_start, vocab_end, dtype):
         """Gather CPU Decode rows while preserving checkpoint BF16 bits."""
+        if ids.ndim == 2 and ids.shape[0] == 1:
+            return self.lookup_native_row(ids[0].tolist(), vocab_start, vocab_end, dtype)
         flat = ids.numpy().reshape(-1)
         bits = np.zeros((flat.size, self.width), dtype=np.int16)
         start, end = max(vocab_start, 0), min(vocab_end, self.rows)
@@ -117,10 +119,7 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     def stage_310p_graph_rows(self, ids: torch.Tensor, *, non_blocking: bool = False) -> None:
         shard = self.shard_indices
         args = (shard.org_vocab_start_index, shard.org_vocab_end_index, self._cpu_lookup_dtype)
-        if non_blocking and ids.device.type == "cpu" and ids.ndim == 2 and ids.shape[0] == 1:
-            rows = self._cpu_checkpoint.lookup_native_row(ids[0].tolist(), *args)
-        else:
-            rows = self._cpu_checkpoint.lookup_cpu(ids, *args)
+        rows = self._cpu_checkpoint.lookup_cpu(ids, *args)
         target = self.graph_rows_310p[: rows.shape[0]]
         if non_blocking and target.device.type == "npu":
             target.copy_(rows.pin_memory(), non_blocking=True)

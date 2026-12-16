@@ -1045,49 +1045,103 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         runner._adjust_kernel_block_sizes(config)
 
 
-def test_native_decode_batch_reuse_refreshes_dynamic_inputs():
-    previous = SimpleNamespace(
-        req_ids=["r"],
-        idx_mapping_np=np.array([0]),
-        prefill_len_np=np.array([4]),
-        num_computed_tokens_np=np.array([4]),
-        input_ids=torch.zeros(1, dtype=torch.int32),
-        positions=torch.zeros(1, dtype=torch.long),
-        seq_lens=torch.zeros(1, dtype=torch.int32),
-        block_tables_np=(np.array([[3]]),),
+@pytest.mark.parametrize("n", [1, 4, 32, 33, 64])
+def test_decode_input_reuse_refreshes_rows_and_rejects_stale_layout(n):
+    slots = np.arange(n, 0, -1, dtype=np.int32)
+    req_ids = [str(slot) for slot in slots]
+    positions = np.arange(n + 1, dtype=np.int32) + 10
+    lengths = torch.zeros(n, dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=n,
+        req_ids=req_ids,
+        idx_mapping_np=slots.copy(),
+        idx_mapping=torch.from_numpy(slots.copy()),
+        prefill_len_np=np.full(n, 4),
+        num_computed_tokens_np=positions[slots],
+        input_ids=torch.zeros(n, dtype=torch.int32),
+        positions=torch.zeros(n, dtype=torch.long),
+        seq_lens=torch.zeros_like(lengths),
+        block_tables_np=None,
+        can_defer_ple_history=False,
     )
-    lengths = torch.zeros(1, dtype=torch.int32)
+    states = SimpleNamespace(
+        req_id_to_index=dict(zip(req_ids, slots, strict=True)),
+        num_computed_tokens_np=positions,
+        num_computed_prefill_tokens=np.full(n + 1, 4),
+        prefill_len=SimpleNamespace(np=np.full(n + 1, 4)),
+        last_sampled_tokens=torch.arange(n + 1).view(-1, 1),
+    )
     runner = SimpleNamespace(
-        _native_single_batch=previous,
-        speculator=None,
-        cache_config=SimpleNamespace(enable_prefix_caching=False),
-        model_state=SimpleNamespace(native_replay_length=lambda req, slot: 5 if (req, slot) == ("r", 0) else None),
-        req_states=SimpleNamespace(
-            req_id_to_index={"r": 0},
-            num_computed_tokens_np=np.array([5]),
-            prefill_len=SimpleNamespace(np=np.array([4])),
-            last_sampled_tokens=torch.tensor([[71]]),
-        ),
-        input_buffers=SimpleNamespace(seq_lens_cpu=lengths, seq_lens_np=lengths.numpy()),
-        positions_cpu=torch.zeros(1, dtype=torch.long),
+        req_states=states,
+        input_buffers=SimpleNamespace(seq_lens_cpu=lengths),
+        positions_cpu=torch.zeros(n, dtype=torch.long),
         model_config=SimpleNamespace(uses_mrope=True),
     )
-    desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
+    cache = model_runner_module.DecodeInputCache.from_batch(batch)
+    batch.block_tables_np = (np.ones((n, 1)),)
+    batch.can_defer_ple_history = True
+    for _ in range(3):
+        positions += 1
+        lengths.numpy()[:] = positions[slots] + 1
+        states.last_sampled_tokens += 100
+        current = cache.advance(req_ids, states)
+        assert current is not batch and current.block_tables_np is None
+        assert not current.can_defer_ple_history
+        NPUModelRunner310V2._refresh_decode_inputs(runner, current)
+        assert current.positions.tolist() == positions[slots].tolist()
+        assert torch.equal(current.seq_lens, lengths)
+        assert torch.equal(current.seq_lens_cpu_upper_bound, lengths)
+        assert torch.equal(current.input_ids, states.last_sampled_tokens[slots, 0])
+    assert cache.advance(req_ids, states) is None
+    positions += 1
+    assert cache.advance(req_ids[:-1], states) is None
+    if n > 1:
+        assert cache.advance(req_ids[::-1], states) is None
+    states.req_id_to_index[req_ids[-1]] = 0
+    assert cache.advance(req_ids, states) is None
+    states.req_id_to_index[req_ids[-1]] = slots[-1]
+    states.num_computed_prefill_tokens[slots[-1]] = 3
+    assert cache.advance(req_ids, states) is None
+    states.num_computed_prefill_tokens[slots[-1]] = 4
+    batch.idx_mapping_np[0] = 0
+    assert cache.advance(req_ids, states) is None
+
+
+def test_decode_input_reuse_requires_exact_full_decode():
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(num_speculative_tokens=0),
+        speculator=None,
+        pcp_manager=None,
+        pp_handler=None,
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        model_state=SimpleNamespace(supports_decode_input_reuse=True),
+    )
+    desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL, num_tokens=4, num_reqs=4)
     scheduler = SimpleNamespace(
-        total_num_scheduled_tokens=1,
+        total_num_scheduled_tokens=4,
         scheduled_spec_decode_tokens={},
         has_structured_output_requests=False,
         scheduled_new_reqs=[],
     )
-    reuse = NPUModelRunner310V2._reuse_native_decode_inputs
-    current = reuse(runner, scheduler, desc, ["r"])
-    assert current is not previous and current.block_tables_np is None
-    assert (current.positions.item(), current.seq_lens.item(), current.input_ids.item()) == (5, 6, 71)
-    assert current.seq_lens_cpu_upper_bound.item() == 6
-    assert current.num_computed_tokens_np.tolist() == [5]
-    assert previous.num_computed_tokens_np.tolist() == [4]
-    runner.req_states.num_computed_tokens_np[0] = 3
-    assert reuse(runner, scheduler, desc, ["r"]) is None
-    assert runner._native_single_batch is None
-    runner._native_single_batch = previous
-    assert reuse(runner, scheduler, desc, ["other"]) is None
+
+    def eligible():
+        return NPUModelRunner310V2._is_exact_decode_schedule(
+            runner, scheduler, desc, 4
+        ) and NPUModelRunner310V2._can_cache_decode_inputs(runner, scheduler)
+
+    assert eligible()
+    for obj, name, value in (
+        (desc, "cg_mode", model_runner_module.CUDAGraphMode.NONE),
+        (runner.vllm_config, "num_speculative_tokens", 1),
+        (runner, "pcp_manager", Mock()),
+        (desc, "num_tokens", 8),
+        (desc, "num_reqs", 8),
+        (scheduler, "scheduled_new_reqs", ["r"]),
+        (scheduler, "scheduled_spec_decode_tokens", {"r": [2]}),
+        (scheduler, "has_structured_output_requests", True),
+        (runner, "speculator", Mock()),
+        (runner.cache_config, "enable_prefix_caching", True),
+        (runner.model_state, "supports_decode_input_reuse", False),
+    ):
+        with patch.object(obj, name, value):
+            assert not eligible()
