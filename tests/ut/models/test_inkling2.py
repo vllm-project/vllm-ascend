@@ -65,3 +65,22 @@ class TestInkling2(unittest.TestCase):
         for mapping, rows, slots in ((kv, [0, 2], [2, 5]), (conv, [1, 2], [6, 0]), (empty, [], [])):
             self.assertEqual(indices[mapping][0].tolist(), rows)
             self.assertEqual(indices[mapping][1].tolist(), slots)
+
+    def test_piecewise_rebuilds_history_for_same_size_batches(self):
+        from vllm.forward_context import override_forward_context
+
+        from vllm_ascend.models.inkling2.loop import _refresh_requests
+
+        md = SimpleNamespace(
+            slot_mapping=torch.arange(4), actual_seq_lengths_q=[2, 4], seq_lens_list=[2, 7], num_actual_tokens=4
+        )
+        requests, indices = [], torch.empty(4, 3, dtype=torch.long)
+        with override_forward_context(SimpleNamespace(attn_metadata={"kv": md})):
+            _refresh_requests(("kv",), requests, indices)
+            self.assertEqual(indices.tolist(), [[0, 5, 4], [1, 0, 5], [2, 7, 6], [3, 2, 7]])
+            md.actual_seq_lengths_q = [3, 4]
+            md.num_actual_tokens = 3
+            md.seq_lens_list = [6]
+            _refresh_requests(("kv",), requests, indices)
+            self.assertEqual(indices.tolist(), [[0, 5, 4], [1, 0, 5], [2, 1, 0], [0, 0, 0]])
+            self.assertEqual([request[2] for request in requests], [3])
