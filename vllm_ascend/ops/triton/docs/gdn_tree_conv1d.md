@@ -9,14 +9,14 @@
   ```text
   For tap w = 0 .. W - 1 (lag = W - 1 - w):
     if d >= lag:
-      val_w = x[bos + anc[bos + i, d - lag]]
+      val_w = x[bos + ancestors[bos + i, d - lag]]
     else:
       hist_idx = hist_offset[b] + (W - 1) + (d - lag)
       val_w = conv_state[block_id, hist_idx]
   y[bos + i] = act(bias + sum_{w=0}^{W-1} weight[w] * val_w)
   ```
 - **Algorithm flow**:
-  - `gdn_tree_conv1d` (grid `(B, cdiv(D, BLOCK_D))`): Loads `W - 1` committed history rows and weights into registers before any mutation, computes all `query_len` tree outputs using `anc`/`depth`, and writes `[h_1..h_{W-2}, x_0..x_{query_len-1}]` to `conv_state[block, 0 : (W - 2) + query_len]`.
+  - `gdn_tree_conv1d` (grid `(B, cdiv(D, BLOCK_D))`): Loads `W - 1` committed history rows and weights into registers before any mutation, computes all `query_len` tree outputs using `ancestors`/`depth`, and writes `[h_1..h_{W-2}, x_0..x_{query_len-1}]` to `conv_state[block, 0 : (W - 2) + query_len]`.
   - `tree_compact_conv_state` (grid `(cdiv(D, BLOCK_D), B, num_layers)`): Loads all `W - 1` accepted-path history rows into registers before storing back to slots `0 .. W - 2` (in-place safe when `final_state_indices[b] == state_indices[b]`).
 - **Supported modes**: Atlas A2, Atlas A3, and 950PR & 950DT (A5) Products; Eager and `FULL_DECODE_ONLY` ACL graph capture/replay.
 
@@ -30,8 +30,8 @@
 | `bias` | Input (optional) | Per-channel bias `[D]` | Same as `x` | ND |
 | `conv_state_indices` | Input | Per-request conv block IDs `[B]` | `int32` | ND |
 | `query_start_loc` | Input | Cumulative token offsets `[B + 1]` | `int32` | ND |
-| `parent` | Input (optional) | Request-relative DFS parent indices `[T]` (required if `validate=True` or `anc`/`depth` omitted) | `int32` | ND |
-| `anc` | Input (optional) | Precomputed ancestor table `[T, D_MAX]` | `int32` | ND |
+| `parent` | Input (optional) | Request-relative DFS parent indices `[T]` (required if `validate=True` or `ancestors`/`depth` omitted) | `int32` | ND |
+| `ancestors` | Input (optional) | Precomputed ancestor table `[T, D_MAX]` | `int32` | ND |
 | `depth` | Input (optional) | Precomputed node depth `[T]` | `int32` | ND |
 | `hist_offset` | Input (optional) | Per-request starting history offset `[B]` (for mixed stock-to-tree steps) | `int32` | ND |
 | `max_query_len` | Attribute | Maximum tokens per request (`<= T_MAX = 16`) | `int` | Scalar |
@@ -47,7 +47,7 @@
 
 - **Origin**: Built to match the layout of `vllm_ascend/ops/triton/mamba/causal_conv1d.py` (`causal_conv1d_update_varlen`) and `vllm_ascend/ops/triton/mamba/compact_conv_state.py`.
 - **Differences**:
-  - Replaces sequential `i - 1, i - 2, i - 3` taps with tree-ancestor indexing via `anc` and `depth`.
+  - Replaces sequential `i - 1, i - 2, i - 3` taps with tree-ancestor indexing via `ancestors` and `depth`.
   - Adds `hist_offset` for mixed prefill+decode step transitions.
   - Compacts arbitrary accepted tree paths in-place across all layers in 1 Triton launch.
 

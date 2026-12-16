@@ -74,7 +74,7 @@ def greedy_accept_tree_device(
     target_argmax: torch.Tensor,
     query_start_loc: torch.Tensor,
     *,
-    anc: torch.Tensor | None = None,
+    ancestors: torch.Tensor | None = None,
     depth: torch.Tensor | None = None,
     t_max: int = T_MAX,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -82,7 +82,7 @@ def greedy_accept_tree_device(
 
     Matches ``greedy_accept_tree`` bit-for-bit on chains, arbitrary DFS trees,
     ragged batches, and empty requests. Passing precomputed device tensors
-    ``anc`` (``[T, D_MAX]``) and ``depth`` (``[T]``) avoids all host syncs.
+    ``ancestors`` (``[T, D_MAX]``) and ``depth`` (``[T]``) avoids all host syncs.
     """
     device = draft_tokens.device
     rows = query_start_loc.numel() - 1
@@ -92,14 +92,14 @@ def greedy_accept_tree_device(
             torch.empty((0,), dtype=torch.int32, device=device),
             torch.empty((0,), dtype=target_argmax.dtype, device=device),
         )
-    if anc is None or depth is None:
+    if ancestors is None or depth is None:
         if device.type != "cpu":
             raise ValueError(
-                "anc and depth must be provided for non-CPU devices to avoid "
+                "ancestors and depth must be provided for non-CPU devices to avoid "
                 "host-device synchronization in the hot path."
             )
-        anc, depth = ancestor_table(parent.cpu(), query_start_loc.cpu(), max_depth=D_MAX)
-        anc, depth = anc.to(device=device), depth.to(device=device)
+        ancestors, depth = ancestor_table(parent.cpu(), query_start_loc.cpu(), max_depth=D_MAX)
+        ancestors, depth = ancestors.to(device=device), depth.to(device=device)
 
     bos = query_start_loc[:-1].to(torch.long)  # [B]
     q_len = (query_start_loc[1:] - query_start_loc[:-1]).to(torch.long)  # [B]
@@ -118,7 +118,7 @@ def greedy_accept_tree_device(
     draft_pad = draft_tokens[flat_idx]  # [B, T_MAX]
     tgt_pad = target_argmax[flat_idx]  # [B, T_MAX]
     parent_pad = parent[flat_idx].to(torch.long).clamp(min=0, max=t_max - 1)  # [B, T_MAX]
-    anc_pad = anc[flat_idx]  # [B, T_MAX, D_MAX]
+    ancestors_pad = ancestors[flat_idx]  # [B, T_MAX, D_MAX]
     depth_pad = depth[flat_idx].to(torch.long)  # [B, T_MAX]
 
     tgt_at_parent = tgt_pad.gather(1, parent_pad)  # [B, T_MAX]
@@ -126,9 +126,9 @@ def greedy_accept_tree_device(
     edge_ok = valid & (is_root | (draft_pad == tgt_at_parent))  # [B, T_MAX]
 
     # A node is accepted iff every ancestor along its root-to-node path is valid.
-    anc_clamped = anc_pad.clamp(min=0, max=t_max - 1).to(torch.long)
-    path_ok = edge_ok.gather(1, anc_clamped.view(rows, t_max * D_MAX)).view(rows, t_max, D_MAX)
-    node_accepted = valid & (path_ok | (anc_pad < 0)).all(dim=-1)  # [B, T_MAX]
+    ancestors_clamped = ancestors_pad.clamp(min=0, max=t_max - 1).to(torch.long)
+    path_ok = edge_ok.gather(1, ancestors_clamped.view(rows, t_max * D_MAX)).view(rows, t_max, D_MAX)
+    node_accepted = valid & (path_ok | (ancestors_pad < 0)).all(dim=-1)  # [B, T_MAX]
 
     # Maximize depth, breaking ties by earliest DFS index.
     score = torch.where(
@@ -146,8 +146,8 @@ def greedy_accept_tree_device(
         torch.zeros(rows, dtype=torch.int32, device=device),
     )
 
-    best_anc = anc_pad.gather(1, best_node[:, None, None].expand(rows, 1, D_MAX)).squeeze(1)
-    accepted_pos = torch.where(has_any[:, None], best_anc, torch.full_like(best_anc, -1))
+    best_ancestors = ancestors_pad.gather(1, best_node[:, None, None].expand(rows, 1, D_MAX)).squeeze(1)
+    accepted_pos = torch.where(has_any[:, None], best_ancestors, torch.full_like(best_ancestors, -1))
 
     best_bonus = tgt_pad.gather(1, best_node[:, None]).squeeze(1)
     bonus = torch.where(has_any, best_bonus, torch.zeros_like(best_bonus))

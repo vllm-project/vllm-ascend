@@ -78,7 +78,7 @@ def _gdn_tree_verify_kernel(
     state_indices_ptr,
     replay_indices_ptr,
     parent_ptr,
-    anc_ptr,
+    ancestors_ptr,
     depth_ptr,
     out_ptr,
     null_block_id,
@@ -187,7 +187,7 @@ def _gdn_tree_verify_kernel(
                 )
                 parent_depth = tl.load(depth_ptr + bos + parent)
                 for d in range(parent_depth + 1):
-                    j = tl.load(anc_ptr + (bos + parent) * DMAX + d).to(tl.int64)
+                    j = tl.load(ancestors_ptr + (bos + parent) * DMAX + d).to(tl.int64)
                     kj = tl.load(k_start + j * stride_k_token, mask_k, qk_other).to(tl.float32)
                     if USE_QK_L2NORM:
                         kj = kj * tl.rsqrt(tl.sum(kj * kj, axis=0) + 1e-6)
@@ -412,8 +412,9 @@ def _gdn_comb_fast_kernel(
             mask_v,
             0.0 if mask_v is not None else None,
         ).to(tl.float32)
-        decay = _gate_decay(a_ptr, dt_bias, neg_A, token, pid_h, stride_a_token, stride_a_head,
-                            softplus_beta, softplus_threshold)
+        decay = _gate_decay(
+            a_ptr, dt_bias, neg_A, token, pid_h, stride_a_token, stride_a_head, softplus_beta, softplus_threshold
+        )
         beta = tl.sigmoid(tl.load(b_ptr + token * stride_b_token + pid_h * stride_b_head).to(tl.float32))
         if USE_QK_L2NORM:
             q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6)
@@ -427,10 +428,7 @@ def _gdn_comb_fast_kernel(
         tl.store(out_ptr + token * stride_out_token + pid_h * stride_out_head + offs_v, out, mask_v)
 
         record_ptr = (
-            replay_ptr
-            + replay_idx * stride_replay_block
-            + pid_h * stride_replay_head
-            + t * stride_replay_position
+            replay_ptr + replay_idx * stride_replay_block + pid_h * stride_replay_head + t * stride_replay_position
         )
         tl.store(record_ptr + offs_v * stride_replay_dim, correction, mask_v)
         if pid_v == 0:
@@ -463,7 +461,7 @@ def gdn_tree_verify(
     softplus_threshold: float = 20.0,
     use_qk_l2norm_in_kernel: bool = True,
     out: torch.Tensor | None = None,
-    anc: torch.Tensor | None = None,
+    ancestors: torch.Tensor | None = None,
     depth: torch.Tensor | None = None,
     replay_indices: torch.Tensor | None = None,
     sched_tok: torch.Tensor | None = None,
@@ -472,7 +470,7 @@ def gdn_tree_verify(
 ) -> torch.Tensor:
     """Verify ragged GDN draft trees and emit compact replay records.
 
-    In serving, build ``anc`` and ``depth`` once per step via
+    In serving, build ``ancestors`` and ``depth`` once per step via
     ``ancestor_table`` (moved to the device) and pass them with
     ``validate=False`` so no host synchronization occurs per GDN layer and the
     call remains ACL-graph capturable.
@@ -515,15 +513,15 @@ def gdn_tree_verify(
         raise ValueError("GDN tree verify needs one parent index per token")
     if spec_query_len > T_MAX:
         raise ValueError(f"GDN tree verify supports at most {T_MAX} tokens per request")
-    if validate or anc is None or depth is None:
+    if validate or ancestors is None or depth is None:
         parent_cpu, qsl_cpu = parent.cpu(), query_start_loc.cpu()
         if validate:
             validate_tree(parent_cpu, qsl_cpu, t_max=spec_query_len)
-        if anc is None or depth is None:
-            anc, depth = ancestor_table(parent_cpu, qsl_cpu, max_depth=D_MAX)
-    if anc.shape != (tokens, D_MAX) or depth.shape != (tokens,):
-        raise ValueError("GDN tree verify anc/depth must be [T, D_MAX] and [T]")
-    anc = anc.to(device=q.device, dtype=torch.int32)
+        if ancestors is None or depth is None:
+            ancestors, depth = ancestor_table(parent_cpu, qsl_cpu, max_depth=D_MAX)
+    if ancestors.shape != (tokens, D_MAX) or depth.shape != (tokens,):
+        raise ValueError("GDN tree verify ancestors/depth must be [T, D_MAX] and [T]")
+    ancestors = ancestors.to(device=q.device, dtype=torch.int32)
     depth = depth.to(device=q.device, dtype=torch.int32)
     parent = parent.to(device=q.device, dtype=torch.int32)
     if scale is None:
@@ -598,7 +596,7 @@ def gdn_tree_verify(
             state_indices_ptr=state_indices,
             replay_indices_ptr=replay_indices,
             parent_ptr=parent,
-            anc_ptr=anc,
+            ancestors_ptr=ancestors,
             depth_ptr=depth,
             out_ptr=out,
             null_block_id=0,
