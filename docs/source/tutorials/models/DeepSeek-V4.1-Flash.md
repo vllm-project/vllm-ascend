@@ -1328,7 +1328,7 @@ that includes that change to get the optimization with the same serving flags.
       graph preparation.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
-      containers must include `fastokens>=0.3.6`.
+      containers must include `fastokens>=0.3.5`.
     - `--enable-eplb` enables expert parallel load balancing on Prefill.
       `--eplb-config` configures the following parameters:
 
@@ -2176,7 +2176,7 @@ Select the tab for the target hardware.
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
     Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
-    include `fastokens>=0.3.6`.
+    include `fastokens>=0.3.5`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 
