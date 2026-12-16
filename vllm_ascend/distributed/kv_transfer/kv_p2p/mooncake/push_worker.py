@@ -636,6 +636,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             return (0, 0, 1) if local_group == owner else None
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
             raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__}")
+        # Sliding-window suffix alignment does not intersect DCP stripes.
+        if isinstance(spec, SlidingWindowSpec) and (local_dcp_size > 1 or remote_dcp_size > 1):
+            raise ValueError("Push DCP does not support cache spec SlidingWindowSpec")
         # TP partitions heads. Within a fixed TP rank, PCP peers are either
         # replicas or the sequence shards of one complete DCP group.
         if local_dcp_size not in (1, self.pcp_size) or remote_dcp_size not in (1, remote.pcp_size):
