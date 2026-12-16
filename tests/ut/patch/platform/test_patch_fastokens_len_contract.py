@@ -19,14 +19,11 @@ def patch_module():
     from transformers import TokenizersBackend
 
     original = TokenizersBackend.__len__
-    spec = importlib.util.spec_from_file_location(
-        "patch_fastokens_len_contract_under_test", _PATCH
-    )
+    spec = importlib.util.spec_from_file_location("patch_fastokens_len_contract_under_test", _PATCH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     yield module
     TokenizersBackend.__len__ = original
-    module._reachable_cache.clear()
 
 
 class _ToyBackend:
@@ -68,45 +65,66 @@ def _make_shim(backend, base, reported):
     return cls(backend)
 
 
-def _patched_len(patch_module, shim):
-    return patch_module._fastokens_len(SimpleNamespace(_tokenizer=shim))
+def _patched_len(shim):
+    """Call the currently installed patched __len__ against a fake self."""
+    from transformers import TokenizersBackend
+
+    return TokenizersBackend.__len__(SimpleNamespace(_tokenizer=shim))
 
 
 def test_len_contract_counts_only_reachable_ids(patch_module):
     """base=10, added ids 10 and 11 reachable, 12 unreachable: the shim
     reports 13, the restored contract reports base + reachable = 12."""
     shim = _make_shim(_ToyBackend(), base=10, reported=13)
-    assert _patched_len(patch_module, shim) == 12
+    assert _patched_len(shim) == 12
 
 
 def test_reported_not_above_base_returns_reported(patch_module):
     shim = _make_shim(_ToyBackend(), base=10, reported=10)
-    assert _patched_len(patch_module, shim) == 10
+    assert _patched_len(shim) == 10
 
 
-def test_native_backend_passthrough(patch_module, monkeypatch):
+def test_native_backend_passthrough(patch_module):
+    """A non-fastokens backend must reach the original transformers
+    implementation, i.e. len() is its get_vocab_size(with_added_tokens=True)."""
+
     class NativeBackend:
         __module__ = "tokenizers.tokenizer"
 
-    calls = []
-    monkeypatch.setattr(patch_module, "_orig_len", lambda self: calls.append(self) or "orig")
-    native_self = SimpleNamespace(_tokenizer=NativeBackend())
-    assert patch_module._fastokens_len(native_self) == "orig"
-    assert calls == [native_self]
+        def get_vocab_size(self, with_added_tokens=True):
+            return 777
+
+    assert _patched_len(NativeBackend()) == 777
 
 
-def test_missing_tokenizer_attribute_passthrough(patch_module, monkeypatch):
-    monkeypatch.setattr(patch_module, "_orig_len", lambda self: "orig")
-    assert patch_module._fastokens_len(SimpleNamespace()) == "orig"
+def test_shim_without_id_to_token_passthrough(patch_module):
+    """A fastokens-module backend lacking id_to_token is not probed; the
+    original implementation runs instead."""
+
+    class BrokenShim:
+        __module__ = "fastokens._native"
+
+        def get_vocab_size(self, with_added_tokens=True):
+            return 999
+
+    assert _patched_len(BrokenShim()) == 999
+
+
+def test_missing_tokenizer_attribute_hits_original(patch_module):
+    """No ``_tokenizer`` attribute: the original implementation runs and
+    raises, exactly as the unpatched transformers would."""
+    from transformers import TokenizersBackend
+
+    with pytest.raises(AttributeError):
+        TokenizersBackend.__len__(SimpleNamespace())
 
 
 def test_probe_cached_per_shape(patch_module):
     shim = _make_shim(_ToyBackend(), base=10, reported=13)
-    patch_module._reachable_cache.clear()
-    _patched_len(patch_module, shim)
+    _patched_len(shim)
     probes_after_first = shim.probes
     assert probes_after_first > 0
-    _patched_len(patch_module, shim)
+    _patched_len(shim)
     assert shim.probes == probes_after_first
 
 

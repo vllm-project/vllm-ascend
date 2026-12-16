@@ -39,57 +39,57 @@ identical when fastokens is not installed or not enabled.
 """
 
 import logging
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
-_orig_len: Any = None
-# (base_vocab, reported_len) -> reachable added-token count. The probe
-# walks the reported-but-unreachable id range once per tokenizer shape.
-_reachable_cache: dict[tuple[int, int], int] = {}
-
-
-def _fastokens_len(self) -> int:
-    inner = getattr(self, "_tokenizer", None)
-    if (
-        inner is None
-        or not type(inner).__module__.startswith("fastokens")
-        or not hasattr(inner, "get_vocab_size")
-    ):
-        # Native tokenizers backend (or anything we do not recognize):
-        # keep the transformers implementation untouched.
-        return _orig_len(self)
-
-    base = inner.get_vocab_size(with_added_tokens=False)
-    reported = inner.get_vocab_size(with_added_tokens=True)
-    if reported <= base:
-        return reported
-
-    cache_key = (base, reported)
-    if cache_key not in _reachable_cache:
-        reachable = sum(
-            1
-            for token_id in range(base, reported)
-            if inner.id_to_token(token_id) is not None
-        )
-        _reachable_cache[cache_key] = reachable
-        logger.info(
-            "fastokens shim reports len=%d with %d unreachable trailing "
-            "ids; restoring the transformers len() contract to %d",
-            reported,
-            reported - base - reachable,
-            base + reachable,
-        )
-    return base + _reachable_cache[cache_key]
-
 
 def apply_fastokens_len_contract_patch() -> None:
-    global _orig_len
+    """Patch ``TokenizersBackend.__len__`` once per process. The original
+    implementation and the per-shape probe cache live in this closure, so
+    the patch introduces no module-level mutable globals."""
     from transformers import TokenizersBackend
 
     if getattr(TokenizersBackend.__len__, "_fastokens_len_contract", False):
         return
-    _orig_len = TokenizersBackend.__len__
+
+    orig_len = TokenizersBackend.__len__
+    # (base_vocab, reported_len) -> reachable added-token count. The probe
+    # walks the reported-but-unreachable id range once per tokenizer shape.
+    reachable_cache: dict[tuple[int, int], int] = {}
+
+    def _fastokens_len(self) -> int:
+        inner = getattr(self, "_tokenizer", None)
+        if inner is None:
+            return orig_len(self)
+
+        # ``__module__`` can be missing or None on C-extension and
+        # dynamically generated types; guard instead of indexing it.
+        module = getattr(type(inner), "__module__", None) or ""
+        if (
+            not module.startswith("fastokens")
+            or not hasattr(inner, "get_vocab_size")
+            or not hasattr(inner, "id_to_token")
+        ):
+            return orig_len(self)
+
+        base = inner.get_vocab_size(with_added_tokens=False)
+        reported = inner.get_vocab_size(with_added_tokens=True)
+        if reported <= base:
+            return reported
+
+        cache_key = (base, reported)
+        if cache_key not in reachable_cache:
+            reachable = sum(1 for token_id in range(base, reported) if inner.id_to_token(token_id) is not None)
+            reachable_cache[cache_key] = reachable
+            logger.info(
+                "fastokens shim reports len=%d with %d unreachable trailing "
+                "ids; restoring the transformers len() contract to %d",
+                reported,
+                reported - base - reachable,
+                base + reachable,
+            )
+        return base + reachable_cache[cache_key]
+
     _fastokens_len._fastokens_len_contract = True
     TokenizersBackend.__len__ = _fastokens_len
     logger.info("Applied fastokens len() contract patch.")
