@@ -26,6 +26,14 @@ def make_backend(store, staging=None):
     return backend
 
 
+@pytest.mark.parametrize("operation", ["put", "get"])
+def test_ordinary_backend_does_not_swallow_missing_store(operation):
+    backend = make_backend(None)
+    backend._lazy_init = False
+    with pytest.raises(AssertionError):
+        getattr(backend, operation)(["key"], [[100]], [[8]])
+
+
 def test_backend_recovery_releases_non_staged_store():
     sdk = Mock()
     sdk.close.return_value = 0
@@ -210,6 +218,26 @@ def test_confirmed_put_failure_allows_retry(registered):
     sdk.batch_put_from_multi_buffers.side_effect = [[-600], [0]]
     for expected in [False, True]:
         assert bulk.put(["key"], [[ctypes.addressof(host)]], [[8]], None) == [expected]
+
+
+@pytest.mark.parametrize("operation", ["put", "get"])
+@pytest.mark.parametrize("short_list", ["keys", "addrs", "sizes"])
+def test_host_batch_length_mismatch_precedes_copy_and_submit(registered, monkeypatch, operation, short_list):
+    bulk, sdk, host, _ = registered
+    ptr = ctypes.addressof(host)
+    # Two keys require separate batches. Validate both before submitting the first.
+    args = {"keys": ["a", "b"], "addrs": [[ptr], [ptr + 16]], "sizes": [[16], [16]]}
+    args[short_list].pop()
+    copy_key = Mock()
+    monkeypatch.setattr(bulk, "_copy_key", copy_key)
+    with pytest.raises(ValueError):
+        if operation == "put":
+            bulk.put(**args, config=None)
+        else:
+            bulk.get(**args)
+    copy_key.assert_not_called()
+    sdk.batch_put_from_multi_buffers.assert_not_called()
+    sdk.batch_get_into_multi_buffers.assert_not_called()
 
 
 def test_unknown_memory_location_rejected_before_copy_or_sdk(registered, monkeypatch):

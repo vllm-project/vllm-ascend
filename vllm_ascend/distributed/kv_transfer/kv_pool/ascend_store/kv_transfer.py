@@ -773,16 +773,22 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
             boundary_values[key] = (group, addrs, sizes)
-        # Ordinary pools use one batch. HiSparse needs separate Host and Device PUTs.
         keys = list(boundary_values)
-        batches: dict[MemoryLocation | None, list[str]] = {}
-        for index in self._get_missing_indices(keys):
-            key = keys[index]
-            group, _, _ = boundary_values[key]
-            location = None
-            if self.host_memory_group_ids:
+        missing_indices = self._get_missing_indices(keys)
+        if not missing_indices:
+            return True
+
+        batches: dict[MemoryLocation | None, list[str]]
+        if not self.host_memory_group_ids:
+            batches = {None: [keys[index] for index in missing_indices]}
+        else:
+            # Each PUT takes one memory location, even when a boundary spans both.
+            batches = {}
+            for index in missing_indices:
+                key = keys[index]
+                group, _, _ = boundary_values[key]
                 location = MemoryLocation.HOST if group in self.host_memory_group_ids else MemoryLocation.DEVICE
-            batches.setdefault(location, []).append(key)
+                batches.setdefault(location, []).append(key)
 
         for location, batch_keys in batches.items():
             batch_addrs = []

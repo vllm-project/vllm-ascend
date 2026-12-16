@@ -3,6 +3,7 @@ import functools
 import json
 import os
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -28,7 +29,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     set_scheduler_device,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import MooncakeHostStaging
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import (
+    MooncakeHostStaging,
+    normalize_get_results,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -857,29 +861,26 @@ class MooncakeBackend(Backend):
         # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; mooncake placement is governed by its own replicate config.
         staging = self._host_staging
-        if staging is None:
-            if memory_location is MemoryLocation.HOST:
+        if memory_location is MemoryLocation.HOST:
+            if staging is None:
                 raise RuntimeError("Mooncake Host buffers have not been registered")
-            return self._put_device(keys, addrs, sizes)
-
-        with staging.send_lock:
-            if not staging.ready:
-                return False
-            if memory_location is MemoryLocation.HOST:
+            with staging.send_lock:
+                if not staging.ready:
+                    return False
                 return staging.put(keys, addrs, sizes, self._build_replicate_config())
-            if memory_location is MemoryLocation.DEVICE:
-                return self._put_device(keys, addrs, sizes)
+        if staging is not None and memory_location is not MemoryLocation.DEVICE:
             raise ValueError(f"Unsupported Mooncake PUT memory location: {memory_location!r}")
 
-    def _put_device(
-        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
-    ) -> list[bool] | bool:
-        self.ensure_initialized()
-        assert self.store is not None
+        if staging is None:
+            self.ensure_initialized()
+            assert self.store is not None
         try:
-            config = self._build_replicate_config()
-            _emit_whole_key_debug_event("put", len(keys))
-            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
+            with staging.send_lock if staging is not None else nullcontext():
+                if staging is not None and not staging.ready:
+                    return False
+                config = self._build_replicate_config()
+                _emit_whole_key_debug_event("put", len(keys))
+                res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
             failed_codes = [int(value) for value in res if value < 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -916,24 +917,17 @@ class MooncakeBackend(Backend):
         memory_location: MemoryLocation | None = None,
     ):
         staging = self._host_staging
-        if staging is None:
-            if memory_location is MemoryLocation.HOST:
+        if memory_location is MemoryLocation.HOST:
+            if staging is None:
                 raise RuntimeError("Mooncake Host buffers have not been registered")
-            return self._get_device(keys, addrs, sizes)
-
-        with staging.recv_lock:
-            if not staging.ready:
-                return None
-            if memory_location is MemoryLocation.HOST:
+            with staging.recv_lock:
+                if not staging.ready:
+                    return None
                 return staging.get(keys, addrs, sizes)
-            if memory_location is MemoryLocation.DEVICE:
-                return self._get_device(keys, addrs, sizes)
+        if staging is not None and memory_location is not MemoryLocation.DEVICE:
             raise ValueError(f"Unsupported Mooncake GET memory location: {memory_location!r}")
 
-    def _get_device(
-        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
-    ) -> list[int] | None:
-        if self._lazy_init and not self._store_initialized:
+        if staging is None and self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
                 "call put() first to trigger initialization.",
@@ -942,16 +936,20 @@ class MooncakeBackend(Backend):
             )
             logger.debug("Failed to get key details. keys=%s", keys)
             return
-        assert self.store is not None
+        if staging is None:
+            assert self.store is not None
         logger.debug(
             "MooncakeBackend.get enter keys=%d sample_keys=%s",
             len(keys),
             keys[:3],
         )
         try:
-            _emit_whole_key_debug_event("get", len(keys))
-            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-            res_list = list(res)
+            with staging.recv_lock if staging is not None else nullcontext():
+                if staging is not None and not staging.ready:
+                    return None
+                _emit_whole_key_debug_event("get", len(keys))
+                res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+                res_list = list(res)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))
@@ -963,9 +961,9 @@ class MooncakeBackend(Backend):
                     error_codes,
                 )
                 logger.debug("Failed to get key details. keys=%s, result=%s", keys, res_list)
-            if self._host_staging is not None:
+            if staging is not None:
                 # Validate Indexer bytes before normalizing successful reads to zero.
-                return self._host_staging.get_statuses(res_list, sizes)
+                return normalize_get_results(res_list, sizes)
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0

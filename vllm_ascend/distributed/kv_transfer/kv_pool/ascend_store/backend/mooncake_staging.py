@@ -27,7 +27,21 @@ _UNCONFIRMED_TRANSFER_CODES = frozenset({-800, -1})
 _SPAN_START = itemgetter(0)
 
 
-class _HostStaging:
+def normalize_get_results(byte_counts: list[int], sizes: list[list[int]]) -> list[int]:
+    """Preserve SDK errors and accept only complete reads for each KV key."""
+    statuses = []
+    for bytes_read, part_sizes in zip(byte_counts, sizes, strict=True):
+        if bytes_read < 0:
+            statuses.append(bytes_read)
+        elif bytes_read == sum(part_sizes):
+            statuses.append(0)
+        else:
+            # A short read would publish incomplete KV data.
+            statuses.append(-1)
+    return statuses
+
+
+class _StagingBuffer:
     def __init__(self) -> None:
         self.buffer = mmap.mmap(-1, _HOST_STAGING_BYTES)
         self.base = ctypes.addressof(ctypes.c_ubyte.from_buffer(self.buffer))
@@ -45,9 +59,9 @@ class MooncakeHostStaging:
         self.recv_lock = threading.Lock()
         self._host_spans: list[tuple[int, int]] = []
         self._registered: list[int] = []
-        self._send = _HostStaging()
+        self._send = _StagingBuffer()
         try:
-            self._recv = _HostStaging()
+            self._recv = _StagingBuffer()
         except Exception:
             self._send.buffer.close()
             raise
@@ -86,10 +100,8 @@ class MooncakeHostStaging:
         sizes: list[list[int]],
         config: Any,
     ) -> list[bool]:
-        if not len(keys) == len(addrs) == len(sizes):
-            raise ValueError("Mooncake bulk PUT requires one buffer list per key")
         result = []
-        for batch, staged in self._iter_host_staging_batches(addrs, sizes, self._send):
+        for batch, staged in self._iter_host_staging_batches(keys, addrs, sizes, self._send):
             lengths = sizes[batch]
             for dst, src, parts in zip(staged, addrs[batch], lengths, strict=True):
                 self._copy_key(dst, src, parts)
@@ -105,44 +117,28 @@ class MooncakeHostStaging:
         addrs: list[list[int]],
         sizes: list[list[int]],
     ) -> list[int]:
-        if not len(keys) == len(addrs) == len(sizes):
-            raise ValueError("Mooncake bulk GET requires one buffer list per key")
         results = []
-        for batch, staged in self._iter_host_staging_batches(addrs, sizes, self._recv):
+        for batch, staged in self._iter_host_staging_batches(keys, addrs, sizes, self._recv):
             lengths = sizes[batch]
             counts = self._transfer_batch(
                 "Mooncake bulk GET", keys[batch], self.store.batch_get_into_multi_buffers, staged, lengths
             )
-            codes = self.get_statuses(counts, lengths)
+            codes = normalize_get_results(counts, lengths)
             for dst, src, parts, code in zip(addrs[batch], staged, lengths, codes, strict=True):
                 if code == 0:
                     self._copy_key(dst, src, parts)
             results.extend(codes)
         return results
 
-    @staticmethod
-    def get_statuses(byte_counts: list[int], sizes: list[list[int]]) -> list[int]:
-        """Preserve SDK errors and accept only complete reads for each KV key."""
-        statuses = []
-        for bytes_read, part_sizes in zip(byte_counts, sizes, strict=True):
-            if bytes_read < 0:
-                statuses.append(bytes_read)
-            elif bytes_read == sum(part_sizes):
-                statuses.append(0)
-            else:
-                # A short read would publish incomplete KV data.
-                statuses.append(-1)
-        return statuses
-
     def _iter_host_staging_batches(
-        self, addrs: list[list[int]], sizes: list[list[int]], staging: _HostStaging
+        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], staging: _StagingBuffer
     ) -> Iterator[tuple[slice, list[list[int]]]]:
         """Yield batch slices and their staging addresses."""
         # Validate all pointers before copying. Each key fits into an empty buffer,
         # so crossing the limit always flushes a nonempty batch.
         key_sizes = [
             self._validate_host_key(key_addrs, part_sizes)
-            for key_addrs, part_sizes in zip(addrs, sizes, strict=True)
+            for _, key_addrs, part_sizes in zip(keys, addrs, sizes, strict=True)
         ]
         begin = 0
         cursor = staging.base
@@ -154,9 +150,9 @@ class MooncakeHostStaging:
                 cursor = staging.base
                 staged = []
             # The last cumulative address is the start of the next key.
-            spans = list(accumulate(parts, initial=cursor))
-            cursor = spans.pop()
-            staged.append(spans)
+            part_addrs = list(accumulate(parts, initial=cursor))
+            cursor = part_addrs.pop()
+            staged.append(part_addrs)
         if staged:
             yield slice(begin, len(sizes)), staged
 
