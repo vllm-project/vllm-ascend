@@ -184,6 +184,10 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         with (
             patch(f"{module}.get_pp_group", return_value=pp),
             patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
+            patch(
+                "vllm.model_executor.model_loader.utils.get_model_cls",
+                return_value=SimpleNamespace(has_own_embed_tokens=False),
+            ),
             patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
             patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
             patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
@@ -236,12 +240,9 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                     )
                     if not group.is_last_rank:
                         incoming = PPHandler.relay_aux_hidden_states(handler, incoming, output)
-                    elif hasattr(PPHandler, "add_upstream_aux_hidden_states"):
+                    else:
                         # vLLM main merges the earlier stages' slots in the runner.
                         return PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
-                    else:
-                        # v0.34.0 already collects them through the model's forward.
-                        return output
 
         expected = run((0, 6))
         for cuts in ((0, 2, 4, 6), (0, 0, 3, 6), (0, 3, 6, 6)):

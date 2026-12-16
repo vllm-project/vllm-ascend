@@ -1,0 +1,7 @@
+pr: 25938
+entries:
+  - category: bugfix
+    text: 'Ascend process groups now honor `--cpu-distributed-timeout-seconds`. Previously the
+      option had no effect on the CPU group default timeout, so a weight load that made ranks wait longer than that
+      failed with "Timed out waiting 1800000ms for recv operation to complete". Deployments that load weights from slow
+      storage should set the option above their longest weight-loading time.'

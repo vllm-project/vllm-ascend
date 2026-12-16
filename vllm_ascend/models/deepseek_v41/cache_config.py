@@ -6,11 +6,13 @@ from dataclasses import replace
 from itertools import chain, zip_longest
 
 import torch
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheTensor,
 )
 
@@ -28,10 +30,6 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 STATE_RING_ROWS = 32
 
@@ -48,6 +46,22 @@ FLASHMLA_LONG_BYTES = 288
 def uses_a5_packed_cache() -> bool:
     """Select the V4.1 cache ABI from the detected hardware profile."""
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
+
+
+def validate_topology(parallel: ParallelConfig) -> None:
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("V4.1 producer DCP requires PP=1.")
+
+
+def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:
+    """V4.1 relies on the platform's whole-block check after block-size resolution."""
+
+
+def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
+    if not uses_a5_packed_cache():
+        raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
+    if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+        raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
 
 
 def make_swa_cache_spec(
@@ -145,7 +159,7 @@ def is_deepseek_v41_cache(specs_or_groups):
     else:
         specs = []
         for item in specs_or_groups:
-            if not vllm_version_is("0.34.0") and isinstance(item, KVCacheGroup):
+            if isinstance(item, KVCacheGroup):
                 specs.extend(item.kv_cache_specs.values())
                 continue
             spec = getattr(item, "kv_cache_spec", item)
@@ -276,7 +290,7 @@ def make_cache_groups(grouped_specs):
 def _specs_from_groups(groups):
     specs = {}
     for group in groups:
-        if not vllm_version_is("0.34.0") and not isinstance(group, KVCacheGroupSpec):
+        if not isinstance(group, KVCacheGroupSpec):
             specs.update(group.kv_cache_specs)
             continue
         for name in group.layer_names:

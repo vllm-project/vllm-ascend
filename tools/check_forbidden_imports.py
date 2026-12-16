@@ -65,6 +65,9 @@ CHECK_IMPORTS = {
             # Nightly/weekly matrix resolution runs in minimal CPU jobs that
             # install only PyYAML, before project dependencies (incl. regex).
             ".github/workflows/scripts/resolve_nightly_tests.py",
+            # The nightly result label bot runs on a stock runner Python with
+            # no third-party packages installed.
+            ".github/workflows/scripts/nightly_result_label.py",
             # Artifact naming also runs in minimal CPU jobs without regex installed.
             "tools/profiling/__init__.py",
         },

@@ -40,7 +40,6 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     register_all_kvcache_specs,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
     record_attention_load_kv,
@@ -129,7 +128,7 @@ class MemoryStore:
 def aligned_tensor(shape):
     alignment = 2 * 1024 * 1024
     size = int(np.prod(shape)) * 4
-    backing = np.zeros(size + alignment, dtype=np.uint8)
+    backing: np.ndarray = np.zeros(size + alignment, dtype=np.uint8)
     offset = -backing.ctypes.data % alignment
     return torch.from_numpy(backing[offset : offset + size]).view(torch.float32).view(shape)
 
@@ -149,7 +148,7 @@ def wait_until(predicate, pool):
 
 
 @pytest.fixture
-def memory_store(monkeypatch, tmp_path):
+def memory_store(monkeypatch, tmp_path, single_rank_pool_worker):
     store = MemoryStore()
     monkeypatch.setitem(
         sys.modules,
@@ -163,11 +162,6 @@ def memory_store(monkeypatch, tmp_path):
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0")
     monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "{}")
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     return store

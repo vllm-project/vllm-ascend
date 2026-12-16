@@ -83,7 +83,6 @@ def test_runner_parent_can_construct_upstream_dspark_with_physical_dcp(monkeypat
         raise DraftBaseReached
 
     monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace())
-    monkeypatch.setattr(model_runner, "set_potential_max_tokens", lambda config: None)
     monkeypatch.setattr(model_runner, "resolve_spec_pp_support", lambda config: None)
     monkeypatch.setattr(model_runner, "torch_cuda_wrapper", nullcontext)
     monkeypatch.setattr(model_runner.GPUModelRunner, "__init__", construct_upstream_draft)

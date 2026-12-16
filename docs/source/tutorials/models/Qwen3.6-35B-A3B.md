@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.6-35B-A3B is a sparse MoE model in the Qwen3.6 family, with 35B total parameters and about 3B activated parameters per token. It uses the hybrid attention architecture used by Qwen3.5-style models, and is suitable for long-context online serving on Ascend hardware.
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-The `Qwen3.6-35B-A3B` model has been supported since vLLM-Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM-Ascend `v0.30.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
+The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM Ascend `v0.30.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
 
 ## 2 Supported Features
 
@@ -44,7 +44,7 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 === "950DT Products"
 
@@ -122,7 +122,7 @@ Refer to [using docker](../../getting_started/installation.md#installation-prebu
     -it $IMAGE bash
     ```
 
-After entering the container, verify that vLLM and vLLM-Ascend can be imported:
+After entering the container, verify that vLLM and vLLM Ascend can be imported:
 
 ```shell
 python -c "import vllm, vllm_ascend; print('vllm and vllm_ascend are ready')"
@@ -130,11 +130,11 @@ python -c "import vllm, vllm_ascend; print('vllm and vllm_ascend are ready')"
 
 ### 4.2 Source Code Installation
 
-You can also build and install `vllm-ascend` from source. Refer to [set up using python](../../getting_started/installation.md#installation-existing-cann-install).
+You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
 
 !!! note
 
-    For Atlas 300I Duo, source installation may pull in `triton` and `triton-ascend`. Uninstall them before running vLLM-Ascend on Atlas 300I Duo:
+    For Atlas 300I Duo, source installation may pull in `triton` and `triton-ascend`. Uninstall them before running vLLM Ascend on Atlas 300I Duo:
 
     ```bash
     pip uninstall -y triton-ascend triton
@@ -227,7 +227,10 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
     sysctl -w vm.swappiness=0
     sysctl -w kernel.numa_balancing=0
-    sysctl kernel.sched_migration_cost_ns=50000
+    # Apply this optional tuning when the kernel exposes a writable setting.
+    if [ -w /proc/sys/kernel/sched_migration_cost_ns ]; then
+      sysctl -w kernel.sched_migration_cost_ns=50000 || true
+    fi
 
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
@@ -327,9 +330,9 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 | Prefill | 0 | 1 | 1 | 30060 | 55440 |
 | Decode | 1 | 1 | 1 | 30050 | 56460 |
 
-The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM-Ascend version on both sides and keep their KV transfer topology settings consistent.
+The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM Ascend version on both sides and keep their KV transfer topology settings consistent.
 
-Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
 ```bash
 -v /path/to/vllm-ascend:/workspace/vllm-ascend \
@@ -369,7 +372,12 @@ export HCCL_EXEC_TIMEOUT=204
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+   [ ! -d "$mooncake_dir" ]; then
+  printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+  exit 1
+fi
+export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
@@ -420,7 +428,7 @@ bash run_p.sh
 
 When the Prefill service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
-```text
+```output
 INFO:     Started server process [1817626]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -460,7 +468,12 @@ export HCCL_EXEC_TIMEOUT=204
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
-export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+   [ ! -d "$mooncake_dir" ]; then
+  printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+  exit 1
+fi
+export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
@@ -511,7 +524,7 @@ bash run_d.sh
 
 When the Decode service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
-```text
+```output
 INFO:     Started server process [1817724]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -570,9 +583,9 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     | Prefill | 4,5 | 2 | 1 | 30060 | 55440 |
     | Decode | 6,7 | 2 | 1 | 30050 | 56460 |
 
-    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM-Ascend, CANN, and Mooncake versions on both sides.
+    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
 
-    Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+    Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
     ```bash
     -v /path/to/vllm-ascend:/workspace/vllm-ascend \
@@ -617,7 +630,12 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
-    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+       [ ! -d "$mooncake_dir" ]; then
+      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+      exit 1
+    fi
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
       --host "$local_ip" \
@@ -639,7 +657,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --additional-config '{
         "enable_cpu_binding": true,
         "enable_fused_mc2": 0,
-        "enable_flashcomm1": true,
+        "enable_flashcomm1": false,
         "multistream_overlap_shared_expert": true,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
@@ -670,7 +688,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     If the Prefill service starts successfully, information similar to the following example is displayed (the process ID varies):
 
-    ```text
+    ```output
     INFO:     Started server process [44611]
     INFO:     Waiting for application startup.
     INFO:     Application startup complete.
@@ -720,7 +738,12 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
-    export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+       [ ! -d "$mooncake_dir" ]; then
+      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+      exit 1
+    fi
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
       --host "$local_ip" \
@@ -742,7 +765,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --additional-config '{
         "enable_cpu_binding": true,
         "enable_fused_mc2": 0,
-        "enable_flashcomm1": true,
+        "enable_flashcomm1": false,
         "multistream_overlap_shared_expert": true,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
@@ -773,7 +796,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     If the Decode service starts successfully, information similar to the following example is displayed (the process ID varies):
 
-    ```text
+    ```output
     INFO:     Started server process [44612]
     INFO:     Waiting for application startup.
     INFO:     Application startup complete.
@@ -824,7 +847,8 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     - Both services use `--served-model-name qwen3.6`, matching the request and evaluation examples in Sections 6 and 7.2. They use `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`, consistent with Sections 5.1 and 9.3.
     - P and D each use DP=1 and TP=2, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP2` and `decode: DP1/TP2`. P is the `kv_producer`; D is the `kv_consumer`.
-    - Both use `--max-num-batched-tokens 16384` as a starting point inherited from the colocated configuration, not a measured PD optimum. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
+    - Both use `--max-num-batched-tokens 16384` as an initial PD setting. The A2/A3 colocated example in Section 5.1 uses `4096`. Both PD services enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
+    - Both disable FlashComm1. FlashComm1 sequence parallelism for this MoE model requires TP greater than 1, PP=1, and expert parallelism. These PD services run with TP=2 and leave expert parallelism disabled.
     - Both use Model Runner V2 and MTP. Both retain the colocated `FULL_AND_PIECEWISE` mode with `enable_npugraph_ex=true` and the hybrid KV cache manager enabled.
 
     Profiling is optional. To collect traces, export `VLLM_SERVER_DEV_MODE=1` and add `--profiler-config` to the relevant service command with a writable, service-specific `torch_profiler_dir`. Mount that output directory into the container. Validate this example on A3 hardware before relying on it; no PD performance result is implied by the starting parameters.
@@ -1207,10 +1231,14 @@ to download [AI-ModelScope/MMMU](https://modelscope.cn/datasets/AI-ModelScope/MM
 
 Refer to [Using lm_eval](../../developer_guide/evaluation/using_lm_eval.md) for installation and usage details. When using online serving, set `base_url` to the endpoint started in [Section 5](#5-online-service-deployment).
 
+Set `model` to the server's `--served-model-name`. Set `TOKENIZER_PATH` to the directory on the machine running `lm_eval` that contains the tokenizer files for the served checkpoint from Section 3.1. For example, when running in the A3 PD container from Section 5.3, use `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
+
 ```shell
+TOKENIZER_PATH="/path/to/local/checkpoint"
+
 lm_eval \
   --model local-completions \
-  --model_args model=qwen3.6,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True \
+  --model_args "model=qwen3.6,tokenizer=${TOKENIZER_PATH},tokenizer_backend=huggingface,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
   --tasks gsm8k \
   --output_path ./
 ```
@@ -1284,7 +1312,7 @@ By default, prefix caching matches whole blocks only, so a shared prefix aligned
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### 10.1 Why does the service report OOM during startup or soon after accepting requests?
 
@@ -1302,6 +1330,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable prefix caching for repeated-prefix workloads. For random benchmark datasets or memory-constrained long-context workloads, compare with `--no-enable-prefix-caching`.
 
-### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

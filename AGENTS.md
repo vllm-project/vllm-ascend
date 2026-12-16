@@ -39,6 +39,8 @@ Read linked documentation when it applies to the current task, using the relevan
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
     - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
+    - [Pull Request Title Format](#pull-request-title-format)
+    - [Pull Request Template](#pull-request-template)
 - [Quick Start for Contributors](#quick-start-for-contributors)
 - [References](#references)
 
@@ -96,8 +98,8 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](doc
 
 **Adding a test file — update the CI metadata in the same PR:**
 
-- Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/scripts/estimated_times.yaml`](.github/workflows/scripts/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
-- A test that only runs on A5 (Ascend 950) needs two entries in [`.github/workflows/scripts/test_config.yaml`](.github/workflows/scripts/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
+- Every new file under `tests/e2e/pull_request/` needs one line under `estimated_times:` in [`.github/workflows/configs/estimated_times.yaml`](.github/workflows/configs/estimated_times.yaml). The value is seconds and a rough estimate is fine: CI replaces it with the measured time. Without the entry, the `select-tests` job fails its configuration check.
+- A test that only runs on A5 (Ascend 950) needs two entries in [`.github/workflows/configs/test_config.yaml`](.github/workflows/configs/test_config.yaml), because the directory defaults route `one_card` to A2 and `two_card`/`four_card` to A3:
     - a `runner_mapping` rule for the file with `default: a5-4`, with a comment stating why it needs A5. Without it the test is scheduled on the wrong hardware.
     - the file path appended to `curated_tests.a5`, so that it is part of the A5 suite.
 - A new file under `tests/ut/` needs no entry anywhere.
@@ -150,7 +152,7 @@ CI also runs mypy on Python 3.10, 3.11 and 3.12. `bash format.sh ci` does not ru
 
 ### Naming Conventions
 
-- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `ACLGraphManager`)
+- **Classes**: `PascalCase` (e.g., `NPUModelRunner`, `AclGraphManager`)
 - **Functions/Methods**: `snake_case` (e.g., `forward_pass`, `compute_attention`)
 - **Constants**: `ALL_UPPER_CASE`
 - **Variables**: `snake_case` (e.g., `token_ids`, `sequence_lengths`)
@@ -284,7 +286,7 @@ they need to do anything.
 **Write a fragment for**: new models, hardware, or operators; new features; changes to
 user-facing APIs, parameters, environment variables, or configuration; breaking changes,
 deprecations, and default behavior changes; dependency and toolchain updates (CANN,
-torch_npu, triton-ascend, vLLM alignment); performance improvements; and bug fixes users
+TorchNPU, Triton-Ascend, vLLM alignment); performance improvements; and bug fixes users
 could have hit (hangs, OOM, wrong outputs, broken metrics).
 
 **Do not write a fragment for**: internal refactors, code moves, logging and typing

@@ -263,6 +263,8 @@ def test_unsupported_configurations_fall_back(selection, fault):
 
 @pytest.fixture
 def fa3(monkeypatch):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
     # Contract tests must stay on CPU even when torch_npu is installed.
     if hasattr(torch, "npu"):
         monkeypatch.setattr(torch.npu, "is_available", lambda: False)
@@ -280,6 +282,7 @@ def fa3(monkeypatch):
         "torch": torch,
         "dataclass": dataclass,
         "field": field,
+        "KVCacheLayout": KVCacheLayout,
         "AttentionBackend": Base,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": Base,
