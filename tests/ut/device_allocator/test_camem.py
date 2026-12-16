@@ -14,6 +14,7 @@
 #
 
 import gc
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -564,11 +565,12 @@ class TestCaMem(PytestBase):
 
         for module, name, original in originals:
             assert getattr(module, name) is original
-        assert getattr(allocator, "_empty_cache_guard_depth", 0) == 0
+        assert getattr(allocator, "_active_pool_contexts", []) == []
 
     def test_use_memory_pool_guard_survives_out_of_order_nesting(self):
         allocator = CaMemAllocator.get_instance()
         originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+        base_tag = allocator.current_tag
         pool = MagicMock()
         pool.snapshot.return_value = []
         mock_ctx = MagicMock()
@@ -581,14 +583,45 @@ class TestCaMem(PytestBase):
             outer.__enter__()
             inner.__enter__()
             try:
-                # Leave the outer context first: the real empty_cache must stay suppressed.
+                # Leave the outer context first: the inner one is still active,
+                # so the real empty_cache and the inner tag must both survive.
                 outer.__exit__(None, None, None)
+                assert allocator.current_tag == "inner"
                 for module, name, original in originals:
                     assert getattr(module, name) is not original
             finally:
                 inner.__exit__(None, None, None)
             for module, name, original in originals:
                 assert getattr(module, name) is original
+            assert allocator.current_tag == base_tag
+
+    def test_use_memory_pool_concurrent_contexts_restore_state(self):
+        allocator = CaMemAllocator.get_instance()
+        originals = [(m, n, getattr(m, n)) for m, n in allocator._empty_cache_targets()]
+        base_tag = allocator.current_tag
+        pool = MagicMock()
+        pool.snapshot.return_value = []
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__.return_value = (pool, "allocator")
+        mock_ctx.__exit__.return_value = None
+        both_entered = threading.Barrier(2, timeout=10)
+
+        def run(tag):
+            with allocator.use_memory_pool(tag=tag):
+                both_entered.wait()
+
+        with patch("vllm_ascend.device_allocator.camem.use_memory_pool_with_allocator", return_value=mock_ctx):
+            threads = [threading.Thread(target=run, args=(tag,)) for tag in ("t1", "t2")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15)
+
+        assert all(not thread.is_alive() for thread in threads)
+        for module, name, original in originals:
+            assert getattr(module, name) is original
+        assert allocator.current_tag == base_tag
+        assert getattr(allocator, "_active_pool_contexts", []) == []
 
     def test_use_memory_pool_keeps_all_pools_per_tag(self, monkeypatch):
         allocator = CaMemAllocator.get_instance()

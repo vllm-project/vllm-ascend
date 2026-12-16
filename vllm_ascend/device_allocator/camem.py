@@ -20,6 +20,7 @@ import atexit
 import gc
 import mmap
 import os
+import threading
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
 
@@ -67,6 +68,9 @@ def _noop_empty_cache(*args, **kwargs) -> None:
 
 # Marks tensors registered with aclrtHostRegisterV2; is_pinned() does not cover them.
 _PINNED_HOST_BACKUP_ATTR = "_camem_host_registered"
+
+# Serializes pool context bookkeeping (active tags and empty_cache hook state).
+_POOL_CONTEXT_LOCK = threading.Lock()
 
 
 def get_pluggable_allocator(
@@ -308,9 +312,7 @@ class CaMemAllocator(CuMemAllocator):
 
         assert isinstance(tag, str)
 
-        old_tag = self.current_tag
-        self._enter_empty_cache_guard()
-        self.current_tag = tag
+        old_tag, token = self._enter_pool_context(tag)
         try:
             if tag != old_tag:
                 # Older pools of this tag are never reused, so trim them.
@@ -325,29 +327,47 @@ class CaMemAllocator(CuMemAllocator):
                 # empty_cache(); trim the pool explicitly.
                 self._trim(data[0])
         finally:
-            self._exit_empty_cache_guard()
-            self.current_tag = old_tag
+            self._exit_pool_context(token)
 
-    def _enter_empty_cache_guard(self) -> None:
-        """Make empty_cache() a no-op while any pool context is open.
+    def _enter_pool_context(self, tag: str) -> tuple[str, object]:
+        """Register an open pool context and return (previous tag, token).
 
-        The guard is reference-counted: a nested or out-of-order context exit
-        must not restore the real empty_cache() while another pool is still
-        active.
+        Pool contexts are tracked as a stack: ``current_tag`` always points at
+        the most recently entered context that is still open, even when exits
+        are not LIFO, and empty_cache() stays a no-op until the last one exits.
+        The lock keeps these invariants for concurrent callers.
         """
-        depth = getattr(self, "_empty_cache_guard_depth", 0)
-        if depth == 0:
-            self._empty_cache_originals = {
-                (id(module), name): (module, name, getattr(module, name))
-                for module, name in self._empty_cache_targets()
-            }
-            for module, name in self._empty_cache_targets():
-                setattr(module, name, _noop_empty_cache)
-        self._empty_cache_guard_depth = depth + 1
+        with _POOL_CONTEXT_LOCK:
+            previous_tag = self.current_tag
+            active = getattr(self, "_active_pool_contexts", None)
+            if active is None:
+                active = self._active_pool_contexts = []
+            if not active:
+                self._pool_base_tag = previous_tag
+                self._empty_cache_originals = {
+                    (id(module), name): (module, name, getattr(module, name))
+                    for module, name in self._empty_cache_targets()
+                }
+                for module, name in self._empty_cache_targets():
+                    setattr(module, name, _noop_empty_cache)
+            token = object()
+            active.append((token, tag))
+            self.current_tag = tag
+            return previous_tag, token
 
-    def _exit_empty_cache_guard(self) -> None:
-        self._empty_cache_guard_depth -= 1
-        if self._empty_cache_guard_depth == 0:
+    def _exit_pool_context(self, token: object) -> None:
+        with _POOL_CONTEXT_LOCK:
+            active = getattr(self, "_active_pool_contexts", [])
+            for index, (entry_token, _tag) in enumerate(active):
+                if entry_token is token:
+                    active.pop(index)
+                    break
+            else:
+                return
+            if active:
+                self.current_tag = active[-1][1]
+                return
+            self.current_tag = getattr(self, "_pool_base_tag", self.current_tag)
             for module, name, original in self._empty_cache_originals.values():
                 setattr(module, name, original)
             self._empty_cache_originals = {}
