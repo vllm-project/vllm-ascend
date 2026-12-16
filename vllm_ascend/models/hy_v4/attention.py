@@ -29,6 +29,29 @@ from vllm.models.hy_v4.nvidia.attention import sparse_layer_ids
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 
 
+def _get_text_rope(vllm_config: VllmConfig, head_size: int, rope_parameters: dict) -> nn.Module:
+    """Bound text positions to the serving window and share derived MLA tables."""
+    max_position = vllm_config.model_config.max_model_len + vllm_config.num_lookahead_tokens
+    rotary_emb = get_rope(
+        head_size,
+        max_position=max_position,
+        rope_parameters=rope_parameters,
+        is_neox_style=False,
+        # This adapter is text-only: all three M-RoPE axes equal token positions.
+        mrope_positions_factor=1,
+    )
+    if getattr(rotary_emb, "mrope_section", None):
+        # Import lazily to avoid the model/Ascend rotary-op import cycle.
+        from vllm_ascend.ops.rotary_embedding import _record_cos_and_sin_cache
+
+        if not hasattr(rotary_emb, "_ascend_mrope_cos"):
+            cos, sin = rotary_emb.cos_sin_cache.chunk(2, dim=-1)
+            rotary_emb.register_buffer("_ascend_mrope_cos", cos.repeat(1, 2), persistent=False)
+            rotary_emb.register_buffer("_ascend_mrope_sin", sin.repeat(1, 2), persistent=False)
+        _record_cos_and_sin_cache(rotary_emb._ascend_mrope_cos, rotary_emb._ascend_mrope_sin)
+    return rotary_emb
+
+
 class Indexer(UpstreamIndexer):
     """Preserve HY4's non-rotary/rotary tail and interleaved RoPE layout."""
 
@@ -168,12 +191,7 @@ class HYV4MLAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
-        self.rotary_emb = get_rope(
-            qk_rope_head_dim,
-            max_position=max_position_embeddings,
-            rope_parameters=config.rope_parameters,
-            is_neox_style=False,
-        )
+        self.rotary_emb = _get_text_rope(vllm_config, qk_rope_head_dim, config.rope_parameters)
         self.indexer_rope_emb: nn.Module | None
         self.indexer: Indexer | None
         if self.create_indexer:
@@ -182,12 +200,7 @@ class HYV4MLAAttention(nn.Module):
             # (is_neox_style=False) like the main attention path. Using NeoX
             # here loses the relative-position dependence and corrupts the DSA
             # top-k selection.
-            self.indexer_rope_emb = get_rope(
-                qk_rope_head_dim,
-                max_position=max_position_embeddings,
-                rope_parameters=config.rope_parameters,
-                is_neox_style=False,
-            )
+            self.indexer_rope_emb = _get_text_rope(vllm_config, qk_rope_head_dim, config.rope_parameters)
             # The indexer projects its queries from the MLA q_lora activations,
             # so a sparse layer requires a query down-projection.
             assert q_lora_rank is not None, "HYV4 sparse attention requires q_lora_rank to be set"
@@ -233,14 +246,6 @@ class HYV4MLAAttention(nn.Module):
         if config.learnable_sink:
             self.learnable_sink_param = make_attention_sink(self.num_local_heads, torch.float32)
             torch.nn.init.constant_(self.learnable_sink_param, getattr(config, "learnable_sink_init", 0.0))
-        if getattr(self.rotary_emb, "mrope_section", None):
-            # The image records full-width interleaved cos/sin for the NPU prolog.
-            from vllm_ascend.ops.rotary_embedding import _record_cos_and_sin_cache
-
-            cos, sin = self.rotary_emb.cos_sin_cache.chunk(2, dim=-1)
-            self.rotary_emb.register_buffer("_ascend_mrope_cos", cos.repeat(1, 2), persistent=False)
-            self.rotary_emb.register_buffer("_ascend_mrope_sin", sin.repeat(1, 2), persistent=False)
-            _record_cos_and_sin_cache(self.rotary_emb._ascend_mrope_cos, self.rotary_emb._ascend_mrope_sin)
         gate = self.linear_gate
         if gate is not None and config.gating_type == "headwise":
             gate = HeadwiseGate(gate, self.v_head_dim)

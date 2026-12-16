@@ -222,6 +222,9 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    # Only HY4 DFly installs a private causal query block on its shared readers.
+    dfly_query_width = 0
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -506,6 +509,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The native NoPE path uses the layer's normalization implementation.
             latent = self.kv_a_layernorm(values)
             rope = values[:, self.kv_lora_rank :]
+        if self.dfly_query_width:
+            if values.dtype != torch.bfloat16:
+                raise ValueError("HY4 DFly HiSparse requires BF16 KV projections")
+            # The caller prepared Host slots, not new Resident slots. Keep
+            # these projections local until this layer packs its SFA inputs.
+            return rope, latent
         cache = self.hisparse_cache
         destination, mapping, num_rows = hisparse_write_target(cache, attn_metadata, num_tokens, slots.numel())
         num_valid_rows = getattr(attn_metadata, "hisparse_num_valid_write_rows", attn_metadata.query_start_loc[-1:])
@@ -598,6 +607,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        query_block=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -628,6 +638,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             valid_lengths = valid.sum(dim=-1, dtype=torch.int32)
             selected_latent, selected_rope = latent[:count], rope[:count]
             pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
+            if query_block is not None:
+                valid_lengths = query_block.append(start, valid_lengths, selected_latent, selected_rope)
+                valid = indices.view(1, -1) < valid_lengths[:, None]
             selected_indices = torch.where(valid[:, None, :], indices, -1)
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=query[start:end],
@@ -759,6 +772,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
+        query_block = None
+        if self.dfly_query_width:
+            from vllm_ascend.models.hy_v4.dfly_indices import DFlyQueryBlock
+
+            if metadata.num_prefills or metadata.num_decode_tokens != metadata.num_reqs * self.dfly_query_width:
+                raise ValueError("HY4 DFly HiSparse expects a uniform draft decode batch")
+            # _exec_kv_local just filled this layer's BF16 preprocessing buffers.
+            latent, rope, _ = self._kv_workspace(torch.bfloat16)
+            query_block = DFlyQueryBlock(
+                self.dfly_query_width, logical[: metadata.num_decode_tokens], metadata.positions, latent, rope
+            )
+            logical = query_block.history
         if metadata.num_prefills:
             assert metadata.prefill_valid_token_mask is not None
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
@@ -798,6 +823,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     physical,
                     indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
                     lengths=lengths,
+                    query_block=query_block,
                 )
             )
         if metadata.num_prefills:

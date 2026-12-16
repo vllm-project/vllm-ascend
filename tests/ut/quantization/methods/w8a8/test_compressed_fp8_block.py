@@ -84,6 +84,53 @@ class TestCompressedBlockFp8(TestBase):
             with self.assertRaisesRegex(NotImplementedError, "group-128"):
                 config.get_quant_method(layer, "model.layers.1.self_attn.o_proj")
 
+    def test_hy4_dfly_native_fp8_replicated_tail_keeps_all_scale_rows(self):
+        from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+        from vllm_ascend.models.hy_v4.dfly_model import HYV4DFlyForCausalLM, HYV4DFlyQuantizationConfig
+
+        data = recipe()
+        data["config_groups"]["block_fp8_w8a8"]["targets"] = [
+            r"re:model\.dfly_layers\.\d+\.self_attn\.q_a_proj$",
+            r"re:model\.dfly_layers\.\d+\.self_attn\.kv_a_proj_with_mqa$",
+        ]
+        source = AscendCompressedTensorsConfig.from_config(data)
+        source.packed_modules_mapping = HYV4DFlyForCausalLM.packed_modules_mapping.copy()
+        config = HYV4DFlyQuantizationConfig.for_model(source, "dfly.model")
+        self.assertEqual(config.weight_block_size, [128, 128])
+        self.assertIsNone(getattr(source, "weight_block_size", None))
+        layer = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
+        nn.Module.__init__(layer)
+        layer.prefix = "dfly.model.layers.0.self_attn.fused_qkv_a_proj"
+        layer.quant_config = config
+        layer.tp_size = 1  # disable_tp=True inside TP8
+        layer.output_sizes = layer.output_partition_sizes = [2048, 576]
+        layer.allow_fp8_block_shape_mismatch = False
+        layer._maybe_allow_fp8_block_shape_mismatch()
+        self.assertTrue(layer.allow_fp8_block_shape_mismatch)
+        runtime = create_mock_vllm_config()
+        runtime.parallel_config.enable_eplb = False
+        with (
+            patch(f"{FP8}._require_fp8_weight_matmul"),
+            patch(f"{FP8}.get_ascend_config", return_value=SimpleNamespace(fp8_mode="native", enable_fused_mc2=0)),
+            patch(f"{FP8}.get_current_vllm_config", return_value=runtime),
+            patch(f"{BLOCK}.get_current_vllm_config", return_value=runtime),
+        ):
+            method = config.get_quant_method(layer, layer.prefix)
+        assert method is not None
+        scheme = method.quant_method
+        self.assertIsInstance(scheme, CompressedNativeFp8BlockLinear)
+        scheme.validate_weight_shapes(layer, 6144, 2624, 6144, [2048, 576])
+        scales = scheme.get_pergroup_param(6144, 2624, torch.bfloat16)["weight_scale"]
+        self.assertEqual(scales.shape, (16 + 5, 48))
+        for tp, logical, local in [(1, [576, 2048], [576, 2048]), (8, [16384, 4608], [2048, 576])]:
+            layer.tp_size, layer.output_sizes = tp, logical
+            with self.assertRaisesRegex(ValueError, "576 elements"):
+                scheme.validate_weight_shapes(layer, 6144, sum(logical), 6144, local)
+        data["config_groups"]["conflicting"] = {"weights": {"block_structure": [64, 128]}}
+        with self.assertRaisesRegex(ValueError, "128x128"):
+            HYV4DFlyQuantizationConfig.for_model(source, "dfly.model")
+
     def test_checkpoint_scale_names_preserve_fp8_bytes_and_multipliers(self):
         with patch(f"{BLOCK}.get_current_vllm_config", return_value=create_mock_vllm_config()):
             linear = CompressedNativeFp8BlockLinear((128, 128))

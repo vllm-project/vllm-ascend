@@ -5,7 +5,8 @@ from transformers import PreTrainedConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
 
-def _validate_block_fp8_config(config: object) -> None:
+def _validate_block_fp8_config(config: object) -> list[int]:
+    """Return the shared weight geometry only after checking every quantization group."""
     error = (
         "HYV4 DFly requires compressed-tensors W8A8 FP8 with 128x128 weight "
         "blocks, dynamic group-128 activations and no checkpoint kv_cache_scheme"
@@ -20,11 +21,12 @@ def _validate_block_fp8_config(config: object) -> None:
     groups = config.get("config_groups")
     if not isinstance(groups, dict) or not groups:
         raise ValueError(error)
+    block_shape = [128, 128]
     expected_weight = dict(
         num_bits=8,
         type="float",
         strategy="block",
-        block_structure=[128, 128],
+        block_structure=block_shape,
         symmetric=True,
         dynamic=False,
     )
@@ -50,6 +52,7 @@ def _validate_block_fp8_config(config: object) -> None:
             or group.get("format") not in (None, "float-quantized")
         ):
             raise ValueError(error)
+    return block_shape
 
 
 def derive_dfly_config(hf_config: PreTrainedConfig, *, target_config: PreTrainedConfig) -> PreTrainedConfig:

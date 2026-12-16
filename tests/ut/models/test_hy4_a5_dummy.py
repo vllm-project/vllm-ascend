@@ -14,6 +14,110 @@ from vllm_ascend.ops.attention_sink import apply_attention_sink
 
 
 class TestFormalHy4Config(TestCase):
+    def test_text_rope_cache_covers_serving_and_lookahead_without_layer_copies(self):
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.model_executor.layers.rotary_embedding import get_rope
+
+        from vllm_ascend.models.hy_v4.attention import _get_text_rope
+
+        parameters = {"rope_type": "default", "mrope_interleaved": True, "mrope_section": [12, 10, 10]}
+        original = deepcopy(parameters)
+        with set_current_vllm_config(VllmConfig()):
+            reference = get_rope(64, 8200, is_neox_style=False, rope_parameters=parameters, mrope_positions_factor=1)
+            for lookahead in (0, 4):
+                with self.subTest(lookahead=lookahead):
+                    config = SimpleNamespace(
+                        model_config=SimpleNamespace(max_model_len=4096),
+                        num_lookahead_tokens=lookahead,
+                    )
+                    rope = _get_text_rope(config, 64, parameters)
+                    rows = 4096 + lookahead
+                    self.assertEqual(rope.cos_sin_cache.shape, (rows, 64))
+                    torch.testing.assert_close(rope.cos_sin_cache, reference.cos_sin_cache[:rows])
+                    cos, sin = rope.cos_sin_cache.chunk(2, dim=-1)
+                    torch.testing.assert_close(rope._ascend_mrope_cos, cos.repeat(1, 2))
+                    torch.testing.assert_close(rope._ascend_mrope_sin, sin.repeat(1, 2))
+                    shared_cos, shared_sin = rope._ascend_mrope_cos, rope._ascend_mrope_sin
+                    again = _get_text_rope(config, 64, parameters)
+                    self.assertIs(again, rope)
+                    self.assertIs(again._ascend_mrope_cos, shared_cos)
+                    self.assertIs(again._ascend_mrope_sin, shared_sin)
+                    self.assertEqual(rope.state_dict(), {})
+            self.assertEqual(parameters, original)
+
+    def test_inherited_ihc_forward_keeps_full_token_rows(self):
+        from vllm.models.hy_v4.nvidia import hc
+        from vllm.models.hy_v4.nvidia import model as upstream
+
+        from vllm_ascend.models.hy_v4 import model as adapter
+
+        class Attention(torch.nn.Module):
+            rotary_emb = SimpleNamespace()
+
+            def forward(self, positions, hidden_states):
+                return hidden_states
+
+        class Projection(torch.nn.Linear):
+            def __init__(self, input_size, output_size, **kwargs):
+                super().__init__(input_size, output_size, bias=False)
+
+            def forward(self, x):
+                return super().forward(x), None
+
+        text = HYV4Config(
+            num_hidden_layers=1,
+            hidden_size=16,
+            vocab_size=32,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=2,
+            enable_ihc=True,
+            mlp_layer_types=["dense"],
+            layer_types=["deepseek_sparse_attention"],
+            indexer_types=["full"],
+            index_topk=4,
+        )
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=text),
+            cache_config=None,
+            quant_config=None,
+            speculative_config=None,
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
+            parallel_config=SimpleNamespace(eplb_config=SimpleNamespace(num_redundant_experts=0)),
+        )
+        pp = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1, rank_in_group=0)
+        with (
+            patch.object(adapter, "get_pp_group", return_value=pp),
+            patch.object(upstream, "get_pp_group", return_value=pp),
+            patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
+            patch.object(adapter, "current_platform", device_type="cpu"),
+            patch.object(adapter, "pp_topk_buffers", return_value={}),
+            patch.object(adapter, "VocabParallelEmbedding", torch.nn.Embedding),
+            patch.object(adapter, "HYV4MLAAttention", return_value=Attention()),
+            patch.object(adapter, "HYV4FeedForward", return_value=torch.nn.Identity()),
+            patch.object(adapter, "RMSNorm", torch.nn.RMSNorm),
+            patch.object(hc, "ReplicatedLinear", Projection),
+            torch.inference_mode(),
+        ):
+            model = adapter.HYV4Model(vllm_config=config, prefix="model")
+            self.assertFalse(model.dfly_enabled)
+            self.assertFalse(model.ihc_sequence_parallel)
+            self.assertFalse(model.uses_fused_ihc())
+            self.assertIsNone(model.layers[0].ihc_mlp_boundary)
+            self.assertFalse(model.layers[0].defer_reduction)
+            for count in (1, 1024):
+                positions = torch.arange(count)
+                output = model(positions % text.vocab_size, positions)
+                self.assertEqual(output.shape, (count, text.hidden_size))
+                self.assertTrue(torch.isfinite(output).all())
+
+            # The target must preserve the draft rejection sentinel in the input batch.
+            config.speculative_config = SimpleNamespace(method="hy4_dfly")
+            target = adapter.HYV4Model(vllm_config=config, prefix="model")
+            ids = torch.tensor([-1, 2])
+            torch.testing.assert_close(target.embed_input_ids(ids), target.embed_tokens(torch.tensor([0, 2])))
+            torch.testing.assert_close(ids, torch.tensor([-1, 2]))
+
     def test_text_only_mrope_satisfies_the_model_runner_v2_contract(self):
         from vllm.model_executor.models.interfaces import SupportsMRoPE
         from vllm.multimodal.inputs import MultiModalFeatureSpec

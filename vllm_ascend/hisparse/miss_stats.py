@@ -28,6 +28,7 @@ class GroupInfo:
     tail_start: int
     tail_stop: int
     rows_capacity: int
+    history_only: bool = False
 
 
 class NativeSnapshots:
@@ -65,7 +66,7 @@ class NativeSnapshots:
         self.errors[index, :rows].copy_(workspace.errors[:rows, 0])
         self.valid_rows[index].copy_(arguments["num_valid_rows"].reshape(1))
         # A tiny raw boundary view permits OFFLINE validation/counting of the
-        # full history prefix and DFly's causal suffix, without copying TopK.
+        # full history prefix without copying the entire TopK tensor.
         self.tail[index, :rows].copy_(arguments["global_indices"][:, self.info.tail_start : self.info.tail_stop])
         self.calls.append({"step": step, "rows": rows})
 
@@ -117,10 +118,17 @@ def _groups(runner: Any) -> list[tuple[GroupInfo, Any]]:
         role = "draft" if layer.is_draft_layer else "main"
         base = root.dfly_target_index_topk if role == "draft" else prefix
         width = ops.workspace.max_topk
-        stop = min(width, base + query_width + 1) if role == "draft" else width
-        if width < base or (role == "main" and width != base) or stop <= base - 1:
+        # Private DFly KV bypasses the resolver. Keep just the last history
+        # column and the padding sentinel. Old inline drafts include a suffix.
+        history_only = role == "draft" and bool(getattr(getattr(layer, "impl", None), "dfly_query_width", 0))
+        if history_only:
+            base += getattr(root, "dfly_context_local_window", None) or 0
+            stop = base + 1
+        else:
+            stop = min(width, base + query_width + 1) if role == "draft" else width
+        if width < base or stop > width or (role == "main" and width != base) or stop <= base - 1:
             raise ValueError("Unexpected Hy4 TopK geometry for miss capture")
-        groups.append((GroupInfo(name, role, width, base, base - 1, stop, ops.workspace.max_rows), ops))
+        groups.append((GroupInfo(name, role, width, base, base - 1, stop, ops.workspace.max_rows, history_only), ops))
     if not groups:
         raise ValueError("No initialized HiSparse resolver groups found")
     return groups

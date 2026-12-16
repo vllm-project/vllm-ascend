@@ -53,6 +53,9 @@ class HYV4DecoderLayer(UpstreamDecoderLayer):
         self.hidden_size = config.hidden_size
         self.config = config
         self.enable_ihc = getattr(config, "enable_ihc", False)
+        # Ascend attention and FFN layers already reduce their TP outputs.
+        self.defer_reduction = False
+        self.ihc_attn_boundary = self.ihc_mlp_boundary = None
         layer_idx = int(prefix.split(".")[-1])
         self.layer_idx = layer_idx
 
@@ -95,11 +98,12 @@ class HYV4DecoderLayer(UpstreamDecoderLayer):
 class HYV4Model(UpstreamModel):
     """Ascend construction with upstream execution methods."""
 
+    supports_ihc_sequence_parallel = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         """Construct the upstream decoder tree with the Ascend attention factory.
 
-        Forward, expert metadata updates and weight mapping remain inherited;
-        only construction is adapted because v0.34 has no decoder factory hook.
+        Forward, expert metadata updates and weight mapping remain inherited.
         """
         nn.Module.__init__(self)
 
@@ -111,6 +115,8 @@ class HYV4Model(UpstreamModel):
         self.num_redundant_experts = eplb_config.num_redundant_experts
         self.device = current_platform.device_type
         self.vocab_size = config.vocab_size
+        spec = vllm_config.speculative_config
+        self.dfly_enabled = spec is not None and spec.method in ("dfly", "hy4_dfly")
         self.is_sparse = hasattr(config, "index_topk")
         if self.is_sparse:
             self.topk_indices_buffer = torch.empty(
@@ -124,6 +130,7 @@ class HYV4Model(UpstreamModel):
         self.config = config
         self.quant_config = quant_config
         self.enable_ihc = getattr(config, "enable_ihc", False)
+        self.ihc_sequence_parallel = False
 
         if get_pp_group().is_first_rank or (self.config.tie_word_embeddings and get_pp_group().is_last_rank):
             self.embed_tokens = VocabParallelEmbedding(

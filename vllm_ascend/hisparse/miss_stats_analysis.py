@@ -3,7 +3,7 @@
 """Offline-only sums and ratios for raw Hy4 HiSparse swap snapshots.
 
 No accelerator imports. The denominator requires Hy4's full valid TopK prefix
-contract; a tiny copied boundary validates it and DFly's compact causal suffix.
+contract. Private DFly query KV never enters the residency resolver.
 Short/partial TopK yields counts with an unavailable ratio, never a fabricated 0.
 """
 
@@ -19,11 +19,15 @@ from typing import Any
 def _references(info: dict[str, Any], tail: list[int], ordinal: int) -> int | None:
     if not tail or len(tail) != info["tail_stop"] - info["tail_start"]:
         raise ValueError("Missing TopK boundary metadata")
+    if info.get("history_only", False):
+        if info["role"] != "draft" or len(tail) != 2 or tail[1] != -1:
+            raise ValueError("Unexpected private DFly history boundary")
+        return info["reference_prefix"] if tail[0] >= 0 else None
     if tail[0] < 0:
         return None
     if info["role"] == "main":
         return info["reference_prefix"]
-    # DFly compacts valid indices before padding. The recorded window covers
+    # Legacy captures included local KV. The recorded window covers
     # its last history entry, every possible causal query KV, and a sentinel.
     width = info["tail_stop"] - info["reference_prefix"] - 1
     if width < 1 or tail[-1] != -1:

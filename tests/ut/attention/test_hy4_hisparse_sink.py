@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -40,3 +41,35 @@ class TestHY4HiSparseSink(TestCase):
         expected = torch.full_like(query, 0.5)
         expected[1].zero_()
         torch.testing.assert_close(actual, expected)
+
+    def test_dfly_rejected_suffix_never_scatters_over_target_or_submits_mirror(self):
+        from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+
+        impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+        impl.dfly_query_width = 4
+        impl.enable_sparse_sfa_c8 = False
+        impl.kv_lora_rank, impl.qk_rope_head_dim = 2, 1
+        impl.kv_a_layernorm = Mock()
+        # Target verified 124..127. Rejecting two starts DFly at 126,
+        # crossing a page. Its inherited target slots still point at 124..127.
+        target_slots = torch.arange(124, 128)
+        impl.hisparse_cache = Mock()
+        impl.hisparse_cache.write_target.return_value = (torch.empty(2, 128, 3), target_slots, 4)
+        metadata = SimpleNamespace(query_start_loc=torch.tensor([0, 4]))
+        local = (torch.empty(4, 2, dtype=torch.bfloat16), torch.empty(4, 1, dtype=torch.bfloat16), torch.arange(4))
+        values = torch.arange(12).view(4, 3).bfloat16()
+
+        def preprocess(x, cos, sin, caches, slots, metadata):
+            caches[0].copy_(x[:, :2])
+            caches[1].copy_(x[:, 2:])
+
+        with (
+            patch.object(impl, "_kv_workspace", return_value=local),
+            patch.object(AscendSFAImpl, "_exec_kv_local", side_effect=preprocess),
+            patch("vllm_ascend.hisparse.cache_ops.scatter_packed_kv") as scatter,
+        ):
+            rope, latent = impl._exec_kv_local(values, None, None, (), torch.arange(126, 130), metadata)
+        torch.testing.assert_close(torch.cat([latent, rope], dim=-1), values)
+        impl.hisparse_cache.write_target.assert_not_called()
+        impl.hisparse_cache.finish_kv_update.assert_not_called()
+        scatter.assert_not_called()

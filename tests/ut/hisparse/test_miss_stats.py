@@ -211,6 +211,34 @@ class TestMissSnapshots(TestCase):
             empty = worker.hisparse_miss_end("empty")
             self.assertIsNone(analyze([Path(empty["manifest"])])["host_swap_in_ratio"])
 
+    def test_private_dfly_kv_is_excluded_from_resolver_references(self):
+        worker = Worker()
+        runner = worker.model_runner
+        runner.compilation_config.static_forward_context["draft"].impl = SimpleNamespace(dfly_query_width=2)
+        original_inputs = runner.inputs
+
+        def history_only(draft):
+            args = original_inputs(draft)
+            if draft:
+                args["global_indices"][:, 2:] = -1
+                args["planned"].copy_(torch.tensor([2, 0], dtype=torch.int32))
+            return args
+
+        with TemporaryDirectory() as directory, patch.object(runner, "inputs", side_effect=history_only):
+            worker.hisparse_miss_begin("private", directory, 4)
+            runner.execute_model(None)
+            runner.sample_tokens()
+            result = worker.hisparse_miss_end("private")
+            summary = analyze([Path(result["manifest"])], decode_requests=1)
+            self.assertEqual(summary["swap_count"], 3)
+            self.assertEqual(summary["topk_references"], 6)
+            self.assertAlmostEqual(summary["host_swap_in_ratio"], 3 / 6)
+        manifest, rows = example()
+        manifest["groups"][1].update(history_only=True, tail_stop=3)
+        rows[1]["topk_tail"] = [[1, -1], [1, 2]]
+        with self.assertRaisesRegex(ValueError, "private DFly"):
+            summarize_rank(manifest, rows, 1)
+
     def test_offline_mixed_batch_masking_and_native_union_count_attribution(self):
         manifest, records = example()
         result = summarize_rank(manifest, records, 1)

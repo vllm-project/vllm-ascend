@@ -44,3 +44,50 @@ def compact_sparse_indices(rows: torch.Tensor) -> None:
     # Encode logical slot zero as one to distinguish it from padding.
     packed.scatter_add_(-1, destinations.clamp_min(0), torch.where(valid, rows + 1, 0))
     rows.copy_(packed.sub_(1))
+
+
+class DFlyQueryBlock:
+    """Keep one layer's speculative KV in the existing, private SFA workspace.
+
+    The target owns the Resident write slots. Only history goes through the
+    shared HiSparse resolver. Append local rows after it compacts history so
+    eviction and Host mirroring never see the anchor or mask projections.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        logical: torch.Tensor,
+        positions: torch.Tensor,
+        latent: torch.Tensor,
+        rope: torch.Tensor,
+    ) -> None:
+        count = logical.shape[0]
+        if count % width or count > positions.numel():
+            raise ValueError("DFly needs complete, request-major query blocks")
+        self.width = width
+        self.latent = latent.view(-1, latent.shape[-1])[:count]
+        self.rope = rope.view(-1, rope.shape[-1])[:count]
+        # build_reuse_indices packs every active row, including its own anchor.
+        # Use the first position of each block, never the last verified token.
+        anchors = positions[:count:width].view(-1, 1, 1)
+        blocks = logical.view(-1, width, logical.shape[1])
+        self.history = blocks.masked_fill(blocks >= anchors, -1).view_as(logical)
+        self.active = logical[:, 0] >= 0
+
+    def append(
+        self, start: int, history_lengths: torch.Tensor, latent_out: torch.Tensor, rope_out: torch.Tensor
+    ) -> torch.Tensor:
+        """Append the causal prefix, even if an SFA chunk splits a request."""
+        count = history_lengths.shape[0]
+        rows = torch.arange(start, start + count, device=history_lengths.device)
+        offsets = torch.arange(self.width, device=rows.device)
+        local = rows % self.width
+        sources = (rows - local)[:, None] + offsets
+        lengths = torch.where(self.active[start : start + count], local + 1, 0)
+        valid = offsets < lengths[:, None]
+        columns = history_lengths.long()[:, None] + offsets
+        for out, values in ((latent_out, self.latent), (rope_out, self.rope)):
+            selected = values[sources].masked_fill(~valid[:, :, None], 0)
+            out.view(count, -1, values.shape[-1]).scatter_(1, columns[:, :, None].expand_as(selected), selected)
+        return history_lengths + lengths.to(history_lengths.dtype)

@@ -1,7 +1,7 @@
 # Hy4 FP8 A5 dummy 适配草稿
 
 本适配面向正式 `tencent/Hy4-FP8` 的纯文本 dummy bring-up。
-目前只完成代码迁移和 CPU 检查，尚未验证 NPU 启动、请求、显存或数值精度。
+DFly + HiSparse 组合已通过 CPU 回归，仍需在 A5 验证启动、请求和显存峰值。
 `--load-format dummy` 生成随机参数，不能用于验证回答质量或真实权重映射。
 
 ## 参考版本与实现
@@ -31,8 +31,8 @@ compressed-tensors 的 `weight_scale` 名称接入主线 native block FP8 路径
 | MRV2 纯文本 M-RoPE 接口 | CPU 检查通过；三轴位置相同，delta 为 0 |
 | FP8 配方选择、scale 名称及布局 | CPU 检查通过；真实加载未验证 |
 | sink 数学语义与分组布局 | CPU 检查通过 |
-| 纯文本 dummy、eager、BF16/FP16 KV | 首轮上卡目标，尚未执行 |
-| TP8×DP1+EP8 | 当前基础目标；显存、通信及请求均未实测 |
+| 纯文本 dummy、eager、BF16/FP16 KV | 组合验证使用 BF16 KV |
+| TP8×DP1+EP8 | 组合验证目标，显存及通信仍待实测 |
 | PP、PCP、DCP | 当前要求均为 1 |
 | ACLGraph、动态 EPLB | 当前入口拒绝，待后续扩展 |
 | MTP / DFly | 镜像 DFly 已迁移到 MRV2；TP8、BF16 KV、eager；CPU 检查，上卡待验证 |
@@ -53,7 +53,7 @@ TP4×DP2 约 96.63 GiB、TP8×DP1 约 92.80 GiB。
 
 ## 算子核查
 
-已通过源码和目标环境动态库符号检查以下基础路径；未在 NPU 上执行算子。
+以下为源码和目标环境动态库符号检查结果。DFly 组合未在 NPU 上执行。
 
 | 功能 | 现有实现 |
 | --- | --- |
@@ -67,21 +67,18 @@ TP4×DP2 约 96.63 GiB、TP8×DP1 约 92.80 GiB。
 目前未发现必须新写底层算子的缺口。符号存在不代表 Hy4 的 shape、dtype、
 版本组合已通过：仍须检查 indexer、吸收后 MLA、FP8 GMM 的实际执行。
 
-## 后续上卡命令草案
+## 组合验证命令
 
-以下命令尚未执行；本轮按用户要求不使用卡。
-先在具备匹配 CANN、TorchNPU、自定义算子的 A5 环境安装本分支，保持已有 transformers 版本。
-不要直接把源码 editable 安装到参考镜像而保留不匹配的旧 vLLM。
-
-模型目录只需非权重文件；182 的目录为 `/mnt/data/models/Hy4-FP8`，
-挂载到容器 `/models/Hy4-FP8`。
-已核验 49 个仓库文件约 25.2 MiB，无 245 个 safetensors 权重分片。
-`model.safetensors.index.json` 是索引，不是权重数据。
+请在独立的 A5 测试环境使用本分支和上述 vLLM 版本，检查 CANN、TorchNPU 和自定义算子版本。
+以下示例使用本地模型目录，保留配置、分词器等非权重文件即可。请按实际路径修改。
+使用相同参数做两次独立启动。先去掉 `--speculative-config` 一行验证 HiSparse 基线，
+再加回这一行验证 DFly。运行前按下文核对主机内存和设备容量。
 
 ```bash
-cd /workspace
 vllm serve /models/Hy4-FP8 \
+  --host 127.0.0.1 \
   --served-model-name hy4-dummy \
+  --quantization compressed-tensors \
   --load-format dummy \
   --dtype bfloat16 \
   --enforce-eager \
@@ -94,11 +91,17 @@ vllm serve /models/Hy4-FP8 \
   --distributed-executor-backend mp \
   --kv-cache-dtype auto \
   --block-size 128 \
-  --kv-cache-memory-bytes 2147483648 \
+  --gpu-memory-utilization 0.90 \
+  --enable-chunked-prefill \
+  --no-enable-prefix-caching \
+  --seed 1024 \
+  --offload-backend prefetch \
+  --offload-group-size 5 --offload-num-in-group 1 --offload-prefetch-step 1 \
+  --offload-params mlp.experts \
   --attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true,"device_buffer_size":16384}}' \
   --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":1,"transfer_backend":"native"}}' \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-  --additional-config '{"fp8_mode":"native","enable_fused_mc2":0,"enable_flashcomm1":false}' \
+  --additional-config '{"fp8_mode":"native","enable_fused_mc2":0,"enable_flashcomm1":false,"weight_nz_mode":0}' \
   --port 8000
 ```
 
@@ -109,8 +112,12 @@ vllm serve /models/Hy4-FP8 \
 curl --fail http://127.0.0.1:8000/v1/models
 curl --fail http://127.0.0.1:8000/v1/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"hy4-dummy","prompt":"你好","max_tokens":8,"temperature":0}'
+  -d '{"model":"hy4-dummy","prompt":"你好","max_tokens":8,"temperature":0,"ignore_eos":true}'
 ```
+
+确认组合启动时日志显示 `hy4_dfly`，请求完成且生成 8 个 token。
+再用超过 512 个 token 的输入检查分块 prefill 到 decode 的切换，输入与输出之和需在 4096 以内。
+记录投机步数、草稿 token 数和接受数。随机权重的接受率不能用来判断模型效果。
 
 ## 无卡检查
 
@@ -119,6 +126,7 @@ curl --fail http://127.0.0.1:8000/v1/completions \
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS= python3 -m pytest -q \
   tests/ut/models/test_hy4_a5_dummy.py \
+  tests/ut/hisparse/test_miss_stats.py \
   tests/ut/models/test_hy4_dfly.py \
   tests/ut/attention/test_hy4_hisparse_sink.py \
   tests/ut/attention/test_kimi_hisparse_sfa.py \
@@ -132,31 +140,15 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 VLLM_PLUGINS= python3 -m pytest -q \
 DFly 回归覆盖真实 `ModelConfig` / `SpeculativeConfig` 的配置构造和 MRV2 factory，
 目标 top-k 的逐层快照、accepted anchor、causal block、逐步 hidden correction 和修正后的 logits。
 HiSparse 回归覆盖分块 sink、空行清零和已有混合 prefill/decode 路径。
-另已用实际模型目录校验所有 49 个文件 SHA256，
-并成功读取配置、tokenizer。未进行完整模型构造、HTTP、NPU 或真实权重测试。
-目前不能宣布完整模型适配通过，也不填写准确率或性能数据。
+组合回归覆盖 FP8 尾块、拒绝后的锚点、跨行分块、无效行、目标写入隔离及原生计数。
+这些检查无法代替真实设备上的请求和算子测试。
 
-## 恢复原脚本功能的剩余工作
+## 专家权重预取
 
-主线 MRV2 已有 `AscendPrefetchOffloader`，模型的 `make_layers` 也经过 offloader。
-可先研究只卸载 `mlp.experts`，保留注意力权重常驻；先验证 FP8 权重转置、scale 别名、
-CPU 存储同步和静态缓冲绑定，再测试 H2D、首请求和显存峰值。
-候选参数如下，尚未上卡验证：
-
-```bash
---offload-backend prefetch \
---offload-group-size 16 \
---offload-num-in-group 1 \
---offload-prefetch-step 1 \
---offload-params mlp.experts
-```
-
-按 78 层选择每组最后一层，会卸载 4 层专家（15、31、47、63）。
-仅原始 FP8 专家权重需约 36 GiB 主机内存；单预取缓冲需每 rank 约 1.125 GiB。
-若将 group size 改为 4，则卸载 19 层，原始主机专家权重约 171 GiB。
-当前 NPU 容器的主机内存限额为 64 GiB，不满足后一方案的预算；
-较轻的 36 GiB 方案仍须核实随机初始化的临时 FP16 张量、锁页及 8 个 worker 的 CPU 内存峰值。
-不能把 HiSparse 的 KV host pool 当作这部分权重内存。
+示例中的 `--offload-group-size 5` 每组卸载一层 `mlp.experts`。按 78 层计算，
+15 层原始 FP8 专家权重约占全机 135 GiB 主机内存。还需预留 scale、锁页、初始化峰值、
+HiSparse host pool 和各 worker 开销。每个 rank 的单层预取缓冲约为 1.125 GiB。
+预取会在每次前向时搬运专家权重，须与 HiSparse 的历史 KV 调入分开测量。
 
 ## HiSparse 与 DFly 的组合约束
 
@@ -169,7 +161,13 @@ block input preparation、metadata、lookahead 和采样缓存；没有改动 mo
 每层 draft 的 KV reader 指向根配置指定的 target layer；Core HiSparse 负责绑定相同的
 Resident/Hot/Host 页面与 owner residency map。每个 draft layer 保留独立的 top-k workspace。
 快照在指定 target attention 执行后保存，避免后续层覆盖目标共享 scratch。
-DFly 不重新计算 context KV，仅写 lookahead 中的 anchor/mask block。
+DFly 的历史 TopK 通过 HiSparse resolver 读取。anchor 和 mask 对应的 KV 放在当前层的私有工作区，
+在历史行压紧后按因果顺序拼入 SFA 输入。它们不进入目标层的 Resident 页面或 Host 镜像。
+DFly 保留独立的 slot mapping，目标层的地址不会被拒绝的草稿覆盖。
+每个 owner 和 reader 都要求独立的 index group，且设备缓存步幅、KV 行宽和数据类型一致。
+
+DFly 量化配置单独暴露 128×128 权重块尺寸。复制的 Q-A 与 KV-A 投影拼接后为
+`[2048, 576]`，最后 64 行使用一个部分块，总计 21 行 scale。内部边界和分片尾块仍须对齐。
 
 三个 speculative tokens 加一个 anchor：`2048 + 4` 对齐到 128 后为 2176。
 HiSparse buffer 需要至少 `4 * 2176 = 8704`；示例使用 16384，保证 target/reader 几何一致。
@@ -186,14 +184,9 @@ HiSparse 的 16384 行 Hot payload 约 1.371 GiB/rank，另有 Resident、resolv
 这些均是静态计数，不能替代实际 allocator 峰值。
 
 当前 native host pool 是各 rank 私有，TP8 的完整历史 MLA 约需 44.2 GiB 主机内存。
-给每 rank 6 GiB pool 将预留全机 48 GiB；加 group16 的原始专家卸载约 36 GiB，
-已超过当前容器 64 GiB 限额。不能直接把示例的 host_pool_gib 改成 64：TP8 私有 pool 会预留约 512 GiB。
-
-4k 示例的 1 GiB host pool 和 2 GiB device KV pool 也不是 66k 配置。
-要尝试 66k，先增加容器主机内存并重算权重卸载、DFly 参数、KV/工作区与初始化峰值；
-如采用 group8，原始专家卸载约 81 GiB，外加 48 GiB host pool，仍不含其他 CPU 开销。
-可以按 256 GiB 容器内存做候选预算，但这不是已验证的最低配额。
-本轮没有修改用户容器资源，没有运行长请求，无法承诺 TP8 下的 66k 容量。
+每 rank 分配 6 GiB 共预留 48 GiB，加上示例的专家权重约为 183 GiB，尚未包含其他开销。
+4k 示例的 1 GiB host pool 不适用于这个长度。请重新核算 DFly、KV、工作区和初始化峰值。
+长上下文容量尚未实测。
 
 ## 可选的原生 swap-count 采集
 
@@ -244,7 +237,8 @@ python -m vllm_ascend.hisparse.miss_stats_analysis \
 
 分子为原生去重 union 的 Host 搬入行数，分母为 query KV 引用数，先汇总再相除。
 DFly 的 2176 列含 padding，不能直接当作分母，也不乘共享层数或 draft token 数。
-离线脚本按当前 Hy4 完整有效历史前缀及 DFly 紧凑 causal 后缀约定校验边界；
+新采集的 DFly reader 标记为 `history_only`，分母仅统计送入 resolver 的历史引用。
+本地 anchor 和 mask KV 不参与换入或分母计算。离线分析保留对旧版含 causal 后缀数据的兼容。
 历史不足完整 TopK 时保留 swap-count，比例标为不可用。该比率不等同于独立 Hot miss 概率。
 `load_format` 随数据导出，dummy 结果不能代表真实权重下的 miss 率。
 本次没有加入 Resident 分类、压测控制器、自动停止或图模式采集。

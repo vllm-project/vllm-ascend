@@ -9,7 +9,7 @@ import torch
 
 from vllm_ascend.models.hy_v4.config import HYV4VLConfig
 from vllm_ascend.models.hy_v4.dfly_config import HYV4DFlySpeculatorConfig, derive_dfly_config
-from vllm_ascend.models.hy_v4.dfly_indices import build_reuse_indices
+from vllm_ascend.models.hy_v4.dfly_indices import DFlyQueryBlock, build_reuse_indices
 from vllm_ascend.worker.v2.spec_decode.hy4_dfly import AscendHY4DFlySpeculator
 
 
@@ -76,10 +76,72 @@ class TestHY4DFly(TestCase):
         self.assertEqual(spec.model.model.topk_indices[1, 0, :3].tolist(), [3, 4, 7])
         self.assertTrue(torch.all(spec.model.model.topk_indices[:, :, -1] == -1))
 
+    def test_hisparse_query_block_keeps_history_and_local_rows_in_causal_order(self):
+        width = 4
+        anchors = torch.tensor([126, 255, 4094])
+        positions = (anchors[:, None] + torch.arange(width)).flatten()
+        snapshots = torch.tensor([[0, 2, 2, -1, 127], [128, 129, 255, -1, -1], [1, 2, 3, 4, 5]], dtype=torch.int32)
+        logical = torch.full((12, 128), -1, dtype=torch.int32)
+        build_reuse_indices(snapshots, anchors, width, 0, torch.tensor([True, True, False]), logical)
+        kv = torch.arange(12 * 3).view(12, 3).bfloat16()
+        block = DFlyQueryBlock(width, logical, positions, kv[:, :2].contiguous(), kv[:, 2:].contiguous())
+        # A chunk starting part-way through a request can include other requests.
+        for start, end in [(0, 3), (3, 9), (9, 12)]:
+            history = block.history[start:end]
+            lengths = (history >= 0).sum(1, dtype=torch.int32)
+            latent = torch.full((end - start, 128, 1, 2), -1, dtype=kv.dtype)
+            rope = torch.full((end - start, 128, 1, 1), -1, dtype=kv.dtype)
+            total = block.append(start, lengths, latent, rope)
+            for row in range(start, end):
+                i = row - start
+                req, offset = divmod(row, width)
+                expected = [[0, 2, 2], [128, 129], []][req]
+                self.assertEqual(history[i][history[i] >= 0].tolist(), expected)
+                local = 0 if req == 2 else offset + 1
+                self.assertEqual(int(total[i]), len(expected) + local)
+                selected = torch.cat([latent[i], rope[i]], dim=-1).squeeze(1)
+                torch.testing.assert_close(selected[len(expected) : total[i]], kv[req * width : req * width + local])
+
+    def test_dfly_masks_incomplete_and_inactive_requests_without_reading_other_rows(self):
+        spec = AscendHY4DFlySpeculator.__new__(AscendHY4DFlySpeculator)
+        spec.num_query_per_req = 4
+        spec.max_model_len_gpu = torch.tensor(4096)
+        spec._dfly_num_sampled = torch.tensor([1, 4, 0, 1])
+        spec.hidden_states = torch.arange(32).reshape(16, 2).float()
+        positions = (torch.tensor([4092, 4093, 254, 128])[:, None] + torch.arange(4)).flatten().clamp_max(4095)
+        spec.input_buffers = SimpleNamespace(positions=positions, is_padding=torch.zeros(16, dtype=torch.bool))
+        spec.model = SimpleNamespace(
+            config=SimpleNamespace(target_index_layer=[61], context_local_window=None),
+            model=SimpleNamespace(topk_indices=torch.full((1, 16, 128), 999, dtype=torch.int32)),
+        )
+        spec._target_snapshots = {61: torch.arange(16, dtype=torch.int32).view(-1, 1)}
+        # Three rejected drafts leave the anchor. Four would leave no row in this request.
+        spec.prepare_context_anchor(4, torch.tensor([0, 4, 8, 12, 16]), torch.tensor([3, 0, 0, 4]))
+        self.assertEqual(spec.model.model.topk_indices[0, 3, :5].tolist(), [0, 4092, 4093, 4094, 4095])
+        self.assertTrue(spec.model.model.topk_indices[0, 4:].eq(-1).all())
+        self.assertTrue(spec.model.anchor_hidden[1:].eq(0).all())
+        self.assertEqual(spec.input_buffers.is_padding.tolist(), [False] * 4 + [True] * 12)
+
+    def test_hisparse_draft_slots_are_private_but_page_tables_stay_live(self):
+        from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+
+        spec = AscendHY4DFlySpeculator.__new__(AscendHY4DFlySpeculator)
+        spec.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
+        target = SimpleNamespace(slot_mappings=torch.arange(12).view(3, 4), input_block_tables=[torch.zeros(2)])
+        spec.block_tables = target
+        with patch.object(AscendDFlashSpeculator, "set_attn"):
+            spec.set_attn()
+        self.assertTrue(spec.block_tables.slot_mappings.eq(-1).all())
+        spec.block_tables.slot_mappings[0].fill_(42)
+        self.assertEqual(target.slot_mappings[0].tolist(), [0, 1, 2, 3])
+        self.assertIs(spec.block_tables.input_block_tables, target.input_block_tables)
+
     def test_conditional_head_samples_and_caches_corrected_hidden_states_in_order(self):
         spec = AscendHY4DFlySpeculator.__new__(AscendHY4DFlySpeculator)
         spec.num_speculative_steps, spec.num_query_per_req = 2, 3
-        spec.input_buffers = SimpleNamespace(input_ids=torch.tensor([10, 0, 0, 20, 0, 0]))
+        spec.input_buffers = SimpleNamespace(
+            input_ids=torch.tensor([10, 0, 0, 20, 0, 0]), is_padding=torch.zeros(6, dtype=torch.bool)
+        )
         spec.sample_indices = torch.tensor([1, 2, 4, 5])
         spec.sample_pos = torch.tensor([4, 5, 9, 10])
         spec.sample_idx_mapping = torch.tensor([0, 0, 1, 1])

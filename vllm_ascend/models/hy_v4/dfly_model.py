@@ -26,7 +26,7 @@ from vllm_ascend.quantization.configs.compressed_tensors_config import (
     AscendCompressedTensorsConfig as CompressedTensorsConfig,
 )
 
-from .dfly_config import HYV4DFlySpeculatorConfig
+from .dfly_config import HYV4DFlySpeculatorConfig, _validate_block_fp8_config
 from .model import HYV4DecoderLayer
 
 
@@ -34,13 +34,19 @@ class HYV4DFlyQuantizationConfig(CompressedTensorsConfig):
     """Match draft linears against their checkpoint paths, without rewriting regexes."""
 
     model_prefix: str
+    weight_block_size: list[int]
 
     @classmethod
     def for_model(cls, source: CompressedTensorsConfig, model_prefix: str) -> "HYV4DFlyQuantizationConfig":
         if source.quant_description is None:
             raise ValueError("DFly requires serialized compressed-tensors metadata")
+        block_shape = _validate_block_fp8_config(source.quant_description)
         config = cls.from_config(deepcopy(source.quant_description))
         assert isinstance(config, cls)
+        # ColumnParallelLinear reads this before allocating scales. Native FP8
+        # still rejects interior or sharded partial tiles. Only the replicated
+        # KV-A tail of the fused Q-A/KV-A projection needs the allowance.
+        config.weight_block_size = block_shape
         config.model_prefix = f"{model_prefix}."
         config.packed_modules_mapping = source.packed_modules_mapping.copy()
         return config
