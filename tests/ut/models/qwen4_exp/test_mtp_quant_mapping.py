@@ -34,6 +34,7 @@ def _make_long_context_config(
         max_model_len=draft_max_position_embeddings,
     )
     vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=draft_model_config,
         speculative_config=SimpleNamespace(
             target_model_config=target_model_config,
@@ -146,6 +147,7 @@ def test_draft_config_remaps_modelslim_description(monkeypatch) -> None:
         )
     )
     target_config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(mtp_num_hidden_layers=1),
         ),
@@ -191,10 +193,11 @@ def test_position_cache_is_aligned_before_upstream_draft_config(monkeypatch) -> 
     assert actual is draft_config
 
 
-def test_text_target_strips_mrope_from_mtp_draft() -> None:
+def test_text_target_preserves_mtp_rope(monkeypatch) -> None:
     target_model_config = _rope_model_config(uses_mrope=False)
     draft_model_config = _rope_model_config(uses_mrope=True)
     config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=target_model_config,
         speculative_config=SimpleNamespace(
             target_model_config=target_model_config,
@@ -202,15 +205,23 @@ def test_text_target_strips_mrope_from_mtp_draft() -> None:
         ),
     )
 
-    mtp._align_draft_rope_with_target(config)
+    draft_model_config.architectures = ["Qwen4ExpMTP"]
+    target_model_config.max_model_len = 4096
+    upstream_config = SimpleNamespace(quant_config=None)
+    monkeypatch.setattr(mtp, "_upstream_make_draft_vllm_config", lambda *_: upstream_config)
+    assert mtp._make_draft_vllm_config(config, 48, 1) is upstream_config
 
-    assert draft_model_config.hf_text_config.rope_parameters == {}
+    assert draft_model_config.hf_text_config.rope_parameters == {
+        "mrope_section": [24, 20, 20],
+        "mrope_interleaved": True,
+    }
 
 
-def test_mrope_target_preserves_mrope_on_mtp_draft() -> None:
+def test_mrope_target_preserves_mrope_on_mtp_draft(monkeypatch) -> None:
     target_model_config = _rope_model_config(uses_mrope=True)
     draft_model_config = _rope_model_config(uses_mrope=True)
     config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=target_model_config,
         speculative_config=SimpleNamespace(
             target_model_config=target_model_config,
@@ -218,7 +229,11 @@ def test_mrope_target_preserves_mrope_on_mtp_draft() -> None:
         ),
     )
 
-    mtp._align_draft_rope_with_target(config)
+    draft_model_config.architectures = ["Qwen4ExpMTP"]
+    target_model_config.max_model_len = 4096
+    upstream_config = SimpleNamespace(quant_config=None)
+    monkeypatch.setattr(mtp, "_upstream_make_draft_vllm_config", lambda *_: upstream_config)
+    assert mtp._make_draft_vllm_config(config, 48, 1) is upstream_config
 
     assert draft_model_config.hf_text_config.rope_parameters == {
         "mrope_section": [24, 20, 20],

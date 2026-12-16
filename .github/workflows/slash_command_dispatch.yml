@@ -90,6 +90,11 @@ jobs:
                 "issue_type": "pull-request"
               },
               {
+                "command": "main2main",
+                "permission": "none",
+                "issue_type": "pull-request"
+              },
+              {
                 "command": "wait-feedback",
                 "permission": "none",
                 "issue_type": "issue"
