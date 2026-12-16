@@ -266,7 +266,7 @@ jobs:
           ALL_ARGS=$(echo "$ALL_ARGS" | xargs)
           if [ -z "$ALL_ARGS" ]; then
             gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-              -f body="$(printf -- '---\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · `/ci %s` missing test names\n> Please specify test names, e.g. `/ci %s all` or `/ci %s test_custom_op`.' "$COMMAND" "$COMMAND" "$COMMAND")" \
+              -f body="$(printf -- "---\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci %s\` missing test names\n> Please specify test names, e.g. \`/ci %s all\` or \`/ci %s test_custom_op\`." "$COMMAND" "$COMMAND" "$COMMAND")" \
               --silent
             exit 1
           fi
@@ -523,7 +523,7 @@ jobs:
 
           if [ -z "$TEST_CASES" ]; then
             gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-              -f body="$(printf -- '---\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · `/ci %s` missing test names\n> Please specify test names, e.g. `/ci %s all` or `/ci %s test_custom_op`.' "$COMMAND" "$COMMAND" "$COMMAND")" \
+              -f body="$(printf -- "---\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci %s\` missing test names\n> Please specify test names, e.g. \`/ci %s all\` or \`/ci %s test_custom_op\`." "$COMMAND" "$COMMAND" "$COMMAND")" \
               --silent
             exit 1
           fi
@@ -591,7 +591,7 @@ jobs:
                     ;;
                   *)
                     gh api "repos/${REPO}/issues/${ISSUE_NUMBER}/comments" \
-                      -f body="$(printf -- '---\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · `/ci presmoke` invalid chip\n> Accepts chip names only: `a2`, `a3`, `310p`, `a5` (or `all`). Got: `%s`.' "$CHIP")" \
+                      -f body="$(printf -- "---\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/ci presmoke\` invalid chip\n> Accepts chip names only: \`a2\`, \`a3\`, \`310p\`, \`a5\` (or \`all\`). Got: \`%s\`." "$CHIP")" \
                       --silent
                     exit 1
                     ;;
