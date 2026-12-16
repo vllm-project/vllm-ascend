@@ -409,6 +409,13 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
         local_contribution = expected * (gathered // layer.num_embeddings_per_partition == layer.tp_rank).unsqueeze(-1)
         tp_contribution = expected * (gathered // (8 // tp_size) == tp_rank).unsqueeze(-1)
         events = []
+        embedding = layer.quant_method.embedding
+        lookup_output = None
+
+        def capture_embedding(*args):
+            nonlocal lookup_output
+            lookup_output = embedding(*args)
+            return lookup_output
 
         def all_gather(input_, dim):
             events.append("gather")
@@ -419,6 +426,7 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
         def reduce_scatter(input_, dim):
             events.append("scatter")
             assert dim == 0
+            assert lookup_output is not None and input_.data_ptr() == lookup_output.data_ptr()
             torch.testing.assert_close(input_, local_contribution)
             return tp_contribution.reshape(2, span, 2)[rank].clone()
 
@@ -431,7 +439,8 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
         monkeypatch.setattr(layer.token_exchange_group, "all_gather", all_gather, raising=False)
         monkeypatch.setattr(layer.token_exchange_group, "reduce_scatter", reduce_scatter, raising=False)
         monkeypatch.setattr(torch.ops.vllm, "all_reduce", all_reduce)
-        output = layer(ids[rank])
+        with patch.object(layer.quant_method, "embedding", capture_embedding):
+            output = layer(ids[rank])
         torch.testing.assert_close(output, weight[ids[rank]])
         assert events == ["gather", "scatter"] + (["reduce"] if tp_size > 1 else [])
 
@@ -478,7 +487,7 @@ def test_embedding_exchange_compilation(monkeypatch, mode):
     layer, weight = _exchange_embedding(monkeypatch, mode)
     monkeypatch.setattr(layer.token_exchange_group, "all_gather", lambda x, dim: x.repeat(2), raising=False)
     monkeypatch.setattr(
-        layer.token_exchange_group, "reduce_scatter", lambda x, dim: x[: x.shape[0] // 2], raising=False
+        layer.token_exchange_group, "reduce_scatter", lambda x, dim: x[: x.shape[0] // 2].clone(), raising=False
     )
     graphs = []
 
@@ -500,9 +509,13 @@ def test_embedding_exchange_compilation(monkeypatch, mode):
             torch.testing.assert_close(output, expected)
     assert graphs
     for graph in graphs:
-        targets = {node.target for node in graph.graph.nodes}
-        assert torch.ops.aten.where.self in targets
-        assert targets.isdisjoint(
+        targets = [node.target for node in graph.graph.nodes]
+        # The mock ReduceScatter slices the masked rows and clones its result.
+        lookup = targets.index(torch.ops.aten.embedding.default)
+        scatter = targets.index(torch.ops.aten.slice.Tensor, lookup)
+        masking = set(targets[lookup + 1 : scatter])
+        assert torch.ops.aten.where.self in masking
+        assert masking.isdisjoint(
             {torch.ops.aten.masked_fill.Scalar, torch.ops.aten.clone.default, torch.ops.aten.copy_.default}
         )
     assert all("slice_scatter" not in str(node.target) for graph in graphs for node in graph.graph.nodes)
