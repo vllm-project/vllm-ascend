@@ -128,9 +128,14 @@
 #       - targets: ["127.0.0.1:9000"]
 #         labels: {role: proxy}
 #
-# Remember to scrape the backends and the hardware as well: each `vllm serve`
-# exposes its own `vllm:*` metrics on /metrics, and on Ascend NPU metrics come
-# from npu-exporter (port 8082) on every node.
+# The response also merges the `vllm:*` metrics of every registered prefiller
+# and decoder (relabelled with `role` and `instance`) so Prometheus does not need
+# to know how many backend instances exist or where they are. The merge is
+# refreshed in the background every `--metrics-scrape-interval` seconds (default
+# 5, 0 disables it). Hardware and runtime namespaces such as `npu_*`, `node_*`,
+# `process_*` and `python_*` are dropped before merging; see
+# `--metrics-exclude-prefix`. NPU metrics still come from npu-exporter (port
+# 8082) on every node.
 #
 # Notes:
 # - You can scale the number of prefiller and decoder servers as needed.
@@ -149,6 +154,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import math
 import os
 import select
 import socket
@@ -170,6 +176,7 @@ import regex as re
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client.parser import text_string_to_metric_families
 from uvicorn.supervisors import Multiprocess
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
@@ -473,7 +480,12 @@ def _format_labels(labels: dict[str, str]) -> str:
 
 
 def _format_value(value: float) -> str:
-    return repr(float(value))
+    value = float(value)
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "+Inf" if value > 0 else "-Inf"
+    return repr(value)
 
 
 def render_metrics(snapshot: dict[str, Any]) -> bytes:
@@ -538,7 +550,282 @@ def render_metrics(snapshot: dict[str, Any]) -> bytes:
         lines.append(f"{name}_sum {_format_value(state['total'])}")
         lines.append(f"{name}_count {_format_value(state['observations'])}")
 
+    backend = snapshot.get("backend_metrics")
+    if backend is not None:
+        emit(
+            "pd_proxy_backend_up",
+            "1 when the last background scrape of this backend's /metrics succeeded.",
+            "gauge",
+            [
+                ({"role": role, "instance": instance}, value)
+                for (role, instance), value in sorted((backend.get("up") or {}).items())
+            ],
+        )
+        emit(
+            "pd_proxy_backend_scrape_timestamp_seconds",
+            "Unix time when the last backend metrics scrape round finished (0 before the first round).",
+            "gauge",
+            [({}, float(backend.get("timestamp") or 0.0))],
+        )
+        emit(
+            "pd_proxy_backend_scrape_seconds",
+            "Duration of the last backend metrics scrape round.",
+            "gauge",
+            [({}, float(backend.get("scrape_seconds") or 0.0))],
+        )
+        backend_text = (backend.get("text") or "").strip()
+        if backend_text:
+            lines.append(backend_text)
+
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+# Hardware and runtime namespaces are deliberately not re-exported by the proxy.
+# npu_/node_/dcgm_/dcmi_/container_/machine_ come from hardware exporters rather
+# than vllm serve; process_/python_ are prometheus_client's per-process default
+# collectors and only add duplicate series once merged across backends; pd_proxy_
+# belongs to the proxy itself.
+DEFAULT_METRICS_EXCLUDE_PREFIXES: tuple[str, ...] = (
+    "npu_",
+    "node_",
+    "dcgm_",
+    "dcmi_",
+    "container_",
+    "machine_",
+    "process_",
+    "python_",
+    # The proxy's own namespace; a backend must never collide with it inside the
+    # same exposition (duplicate HELP/TYPE would fail the whole scrape).
+    "pd_proxy_",
+)
+MAX_BACKEND_SCRAPE_CONCURRENCY = 16
+_TYPED_METRIC_FAMILIES = frozenset({"counter", "gauge", "histogram", "summary", "untyped"})
+
+
+def _backend_metrics_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
+
+
+def _escape_help_text(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def _with_backend_identity_labels(labels: dict[str, str], role: str, instance: str) -> dict[str, str]:
+    """Attach proxy-assigned ``role``/``instance`` labels to a backend sample.
+
+    ``instance`` is what keeps two backends distinguishable after their series
+    are merged into a single scrape target. A backend that already emits either
+    name keeps its value under ``exported_<label>``, following Prometheus'
+    honor_labels convention.
+    """
+    identity = {"role": role, "instance": instance}
+    relabelled = {f"exported_{key}" if key in identity else key: value for key, value in labels.items()}
+    relabelled.update(identity)
+    return relabelled
+
+
+async def fetch_backend_metrics(
+    client: httpx.AsyncClient,
+    role: str,
+    host: str,
+    port: int,
+    timeout: float,
+) -> dict[str, Any]:
+    """GET one backend's ``/metrics``; never raises so one failure cannot sink a round."""
+    instance = instance_label(host, port)
+    try:
+        response = await client.get(
+            f"{build_server_url(host, port)}/metrics",
+            headers=_backend_metrics_headers(),
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return {"role": role, "instance": instance, "ok": True, "text": response.text}
+    except Exception as exc:  # noqa: BLE001 - one broken backend must not break the whole round
+        logger.warning("Scraping /metrics from %s (%s) failed: %s", instance, role, exc)
+        return {"role": role, "instance": instance, "ok": False, "text": "", "error": str(exc)}
+
+
+async def scrape_backend_metrics(
+    targets: list[tuple[str, str, int]],
+    *,
+    timeout: float = 3.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch ``/metrics`` from every target with bounded concurrency.
+
+    Uses its own short-lived client rather than the data-plane ``WorkerRuntime``
+    clients: those are bound to ``/v1`` and shared with inference requests, while
+    a scrape must neither disturb nor be blocked by them.
+    """
+    if not targets:
+        return []
+    concurrency = max(1, min(MAX_BACKEND_SCRAPE_CONCURRENCY, len(targets)))
+    limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
+    semaphore = asyncio.Semaphore(concurrency)
+    async with httpx.AsyncClient(limits=limits, transport=transport) as client:
+
+        async def bounded(role: str, host: str, port: int) -> dict[str, Any]:
+            async with semaphore:
+                return await fetch_backend_metrics(client, role, host, port, timeout)
+
+        return list(await asyncio.gather(*(bounded(role, host, port) for role, host, port in targets)))
+
+
+def _normalize_family_type(metric_type: str) -> str:
+    return metric_type if metric_type in _TYPED_METRIC_FAMILIES else "untyped"
+
+
+def _metric_is_excluded(name: str, exclude_prefixes: tuple[str, ...]) -> bool:
+    # ``*_created`` samples carry backend wall-clock creation times that are
+    # meaningless once several backends are merged; the parser exposes them as
+    # their own untyped families.
+    return name.endswith("_created") or name.startswith(exclude_prefixes)
+
+
+def merge_backend_metrics(
+    results: list[dict[str, Any]],
+    *,
+    exclude_prefixes: tuple[str, ...] = DEFAULT_METRICS_EXCLUDE_PREFIXES,
+) -> dict[str, Any]:
+    """Merge scraped backend expositions into one relabelled, Prometheus-valid slice.
+
+    Series stay per backend (``instance`` label) instead of being summed here:
+    Prometheus aggregates at query time, so no per-instance attribution is lost.
+    HELP/TYPE metadata is preserved so histogram and counter semantics survive
+    the round trip.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    seen: dict[str, set[tuple[str, tuple[tuple[str, str], ...]]]] = {}
+    up: dict[tuple[str, str], float] = {}
+    failed: list[str] = []
+
+    for result in results:
+        role, instance = result["role"], result["instance"]
+        up[(role, instance)] = 0.0
+        if not result["ok"]:
+            failed.append(f"{role}:{instance}")
+            continue
+        try:
+            families = list(text_string_to_metric_families(result["text"]))
+        except ValueError as exc:
+            logger.warning("Malformed /metrics exposition from %s (%s): %s", instance, role, exc)
+            failed.append(f"{role}:{instance}")
+            continue
+        up[(role, instance)] = 1.0
+        for family in families:
+            if _metric_is_excluded(family.name, exclude_prefixes):
+                continue
+            metric_type = _normalize_family_type(family.type)
+            existing = merged.get(family.name)
+            if existing is None:
+                existing = {
+                    "name": family.name,
+                    "help": family.documentation,
+                    "type": metric_type,
+                    "samples": [],
+                }
+                merged[family.name] = existing
+            elif existing["type"] != metric_type:
+                logger.warning(
+                    "Dropping %s from %s (%s): type %s conflicts with %s",
+                    family.name,
+                    instance,
+                    role,
+                    metric_type,
+                    existing["type"],
+                )
+                continue
+            for sample in family.samples:
+                if sample.name.endswith("_created"):
+                    continue
+                labels = _with_backend_identity_labels(sample.labels, role, instance)
+                dedupe_key = (sample.name, tuple(sorted(labels.items())))
+                family_seen = seen.setdefault(family.name, set())
+                if dedupe_key in family_seen:
+                    logger.warning("Dropping duplicate sample %s from %s (%s)", sample.name, instance, role)
+                    continue
+                family_seen.add(dedupe_key)
+                existing["samples"].append((sample.name, labels, float(sample.value)))
+
+    return {
+        "families": [merged[name] for name in sorted(merged) if merged[name]["samples"]],
+        "up": up,
+        "failed": failed,
+    }
+
+
+def render_backend_families(families: list[dict[str, Any]]) -> str:
+    """Serialize merged backend families back to the Prometheus text format."""
+    lines: list[str] = []
+    for family in families:
+        help_text = _escape_help_text(family["help"])
+        if help_text:
+            lines.append(f"# HELP {family['name']} {help_text}")
+        lines.append(f"# TYPE {family['name']} {family['type']}")
+        for sample_name, labels, value in family["samples"]:
+            lines.append(f"{sample_name}{_format_labels(labels)} {_format_value(value)}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+async def collect_backend_metrics(
+    scheduler: "SharedProxyScheduler",
+    *,
+    timeout: float,
+    exclude_prefixes: tuple[str, ...],
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Scrape every registered backend once and return a payload for ``set_backend_metrics``."""
+    snapshot = scheduler.get_snapshot()
+    targets = [("prefill", server["host"], server["port"]) for server in snapshot["prefill_instances"]]
+    targets += [("decode", server["host"], server["port"]) for server in snapshot["decode_instances"]]
+    results = await scrape_backend_metrics(targets, timeout=timeout, transport=transport)
+    payload = merge_backend_metrics(results, exclude_prefixes=exclude_prefixes)
+    payload["text"] = render_backend_families(payload.pop("families"))
+    return payload
+
+
+class BackendMetricsPoller:
+    """Background job that merges every backend's ``/metrics`` into one exposition.
+
+    Runs in the process that owns ``SharedProxyScheduler`` (the parent when
+    ``--workers > 1``, otherwise the single worker), so the fan-out stays one
+    round per ``--metrics-scrape-interval`` regardless of the worker count or how
+    many Prometheus servers scrape the proxy. Workers only read the published
+    payload through ``metrics_snapshot``; they never talk to backends for metrics.
+    """
+
+    def __init__(self, scheduler: "SharedProxyScheduler", args: argparse.Namespace) -> None:
+        self.scheduler = scheduler
+        self.interval = float(args.metrics_scrape_interval)
+        self.timeout = float(args.metrics_scrape_timeout)
+        self.exclude_prefixes = (
+            tuple(args.metrics_exclude_prefix)
+            if args.metrics_exclude_prefix is not None
+            else DEFAULT_METRICS_EXCLUDE_PREFIXES
+        )
+        self.thread = threading.Thread(target=self._run, name="pd-proxy-backend-metrics", daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        while True:
+            started = time.monotonic()
+            try:
+                payload = asyncio.run(self.scrape_once())
+            except Exception:
+                logger.exception("Backend metrics scrape round failed")
+            else:
+                payload["scrape_seconds"] = time.monotonic() - started
+                payload["timestamp"] = time.time()
+                self.scheduler.set_backend_metrics(payload)
+            time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
+
+    async def scrape_once(self) -> dict[str, Any]:
+        return await collect_backend_metrics(
+            self.scheduler,
+            timeout=self.timeout,
+            exclude_prefixes=self.exclude_prefixes,
+        )
 
 
 def setup_logging(log_level: str) -> None:
@@ -625,6 +912,8 @@ class SharedProxyScheduler:
         }
         self._ordinal = 0
         self.metrics = ProxyMetrics()
+        # Last merged backend /metrics payload, filled by BackendMetricsPoller.
+        self._backend_metrics: dict[str, Any] | None = None
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -723,12 +1012,17 @@ class SharedProxyScheduler:
                 "request_num": self.request_num,
             }
 
+    def set_backend_metrics(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._backend_metrics = payload
+
     def metrics_snapshot(self) -> dict[str, Any]:
         """Picklable view of scheduling state plus proxy metrics, for /metrics."""
         with self._lock:
             snapshot: dict[str, Any] = {
                 "inflight_requests": self.request_num,
                 "waiting_instances": len(self.waiting_nodes),
+                "backend_metrics": self._backend_metrics,
                 "instances": [
                     {
                         "role": role.value,
@@ -1115,6 +1409,33 @@ def parse_args() -> argparse.Namespace:
         help="Check interval (seconds) for waiting nodes to be started",
     )
     parser.add_argument(
+        "--metrics-scrape-interval",
+        type=float,
+        default=5.0,
+        help=(
+            "Seconds between background scrapes of every backend's /metrics merged into this proxy's /metrics. "
+            "Set to 0 to disable backend aggregation and expose proxy-only series."
+        ),
+    )
+    parser.add_argument(
+        "--metrics-scrape-timeout",
+        type=float,
+        default=3.0,
+        help="Per-backend timeout in seconds for the background /metrics scrape.",
+    )
+    parser.add_argument(
+        "--metrics-exclude-prefix",
+        type=str,
+        nargs="*",
+        default=None,
+        metavar="PREFIX",
+        help=(
+            "Metric name prefixes dropped from merged backend metrics. "
+            f"Defaults to: {', '.join(DEFAULT_METRICS_EXCLUDE_PREFIXES)}. "
+            "Pass the flag with no value to keep every backend metric."
+        ),
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=4,
@@ -1162,6 +1483,8 @@ def bootstrap_parent_process(args: argparse.Namespace) -> None:
 
     shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
     NodeListener(shared_scheduler)
+    if args.metrics_scrape_interval > 0:
+        BackendMetricsPoller(shared_scheduler, args)
 
     authkey = os.urandom(16)
     manager = SchedulerManager(address=("127.0.0.1", 0), authkey=authkey)
@@ -1178,6 +1501,8 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
         return shared_scheduler
     shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
     NodeListener(shared_scheduler)
+    if args.metrics_scrape_interval > 0:
+        BackendMetricsPoller(shared_scheduler, args)
     return shared_scheduler
 
 
