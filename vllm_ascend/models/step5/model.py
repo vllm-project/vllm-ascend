@@ -56,7 +56,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
-    make_empty_intermediate_tensors_factory,
     maybe_prefix,
 )
 from vllm.models.step5.common.config import (  # type: ignore[import-not-found]
@@ -1237,8 +1236,16 @@ class AscendStep5Model(Step5Model):
         else:
             self.norm = PPMissingLayer()
 
-        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states"], config.hidden_size
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        # Keep the residual stream in FP32 across pipeline stages when enabled.
+        # Retain full batch_size rows because AscendStep5Model gathers before
+        # sending and shards on entry under sequence parallelism.
+        if self.fp32_residual_connection:
+            dtype = torch.float32
+        return IntermediateTensors(
+            {"hidden_states": torch.zeros((batch_size, self.config.hidden_size), dtype=dtype, device=device)}
         )
 
     def forward(

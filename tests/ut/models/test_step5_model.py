@@ -21,6 +21,7 @@ from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
     AscendStep5ForCausalLM,
+    AscendStep5Model,
     AscendStep5MoE,
     AscendStep5RMSNorm,
     _kv_cache_torch_dtype,
@@ -516,3 +517,36 @@ def test_update_physical_experts_metadata_updates_moe_layers():
         assert moe.n_local_physical_experts == 16
         assert moe.n_redundant_experts == 4
         moe.experts.update_expert_map.assert_called_once_with()
+
+
+# ---------------------------------------------------------------------------
+# AscendStep5Model.make_empty_intermediate_tensors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fp32_residual_connection", "expected_dtype"),
+    [
+        (True, torch.float32),
+        (False, torch.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("use_sequence_parallel", [False, True])
+def test_step5_make_empty_intermediate_tensors_preserves_residual_dtype_and_full_rows(
+    fp32_residual_connection, expected_dtype, use_sequence_parallel
+):
+    model = object.__new__(AscendStep5Model)
+    model.config = SimpleNamespace(hidden_size=16)
+    model.fp32_residual_connection = fp32_residual_connection
+    model.use_sequence_parallel = use_sequence_parallel
+
+    intermediate = model.make_empty_intermediate_tensors(
+        batch_size=6,
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+    )
+
+    assert set(intermediate.tensors.keys()) == {"hidden_states"}
+    hidden_states = intermediate["hidden_states"]
+    assert hidden_states.dtype == expected_dtype
+    assert hidden_states.shape == (6, 16)

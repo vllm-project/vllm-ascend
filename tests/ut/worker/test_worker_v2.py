@@ -307,6 +307,158 @@ class TestNPUWorkerV2(TestBase):
             )
             self.assertIsNone(result)
 
+    @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
+    @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    def test_load_model_records_and_clears_pp_recv_specs(self, _mock_shared_tp, _mock_has_ec_transfer):
+        """load_model records persistent PP buffer specs on non-first ranks and clears them otherwise."""
+        worker = self._make_worker_for_lifecycle_test()
+        worker.model_runner.intermediate_tensors = IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(4, 8, dtype=torch.bfloat16),
+                "residual": torch.zeros(4, 8, dtype=torch.float32),
+            }
+        )
+        worker.model_runner.pp_handler = SimpleNamespace(sequence_parallel=frozenset({"hidden_states"}))
+
+        worker.load_model()
+
+        self.assertIsNotNone(worker._pp_recv_specs)
+        self.assertEqual(set(worker._pp_recv_specs.keys()), {"hidden_states", "residual"})
+
+        # First PP rank / PP=1 has no persistent intermediate buffers.
+        worker.model_runner.intermediate_tensors = None
+        worker.load_model()
+        self.assertIsNone(worker._pp_recv_specs)
+
+    def test_build_pp_recv_specs_dispatches_by_vllm_version(self):
+        """_build_pp_recv_specs uses row_specs on v0.35.0 and intermediate_tensor_specs on main."""
+        from vllm_ascend.worker import worker as worker_module
+
+        persistent = IntermediateTensors({"hidden_states": torch.zeros(4, 8, dtype=torch.bfloat16)})
+        runner = SimpleNamespace(
+            intermediate_tensors=persistent,
+            pp_handler=SimpleNamespace(sequence_parallel=frozenset({"hidden_states"})),
+        )
+
+        with (
+            patch.object(worker_module, "vllm_version_is", return_value=True),
+            patch.object(
+                worker_module.pp_transport,
+                "row_specs",
+                return_value={"hidden_states": (torch.bfloat16, (8,))},
+                create=True,
+            ) as mock_row_specs,
+        ):
+            specs = worker_module._build_pp_recv_specs(runner)
+
+        mock_row_specs.assert_called_once_with(persistent.tensors)
+        self.assertEqual(specs, {"hidden_states": (torch.bfloat16, (8,))})
+
+        sentinel_specs = {"hidden_states": SimpleNamespace(dtype=torch.bfloat16, row_shape=(8,))}
+        with (
+            patch.object(worker_module, "vllm_version_is", return_value=False),
+            patch.object(
+                worker_module.pp_transport,
+                "intermediate_tensor_specs",
+                return_value=sentinel_specs,
+                create=True,
+            ) as mock_intermediate_specs,
+        ):
+            specs = worker_module._build_pp_recv_specs(runner)
+
+        mock_intermediate_specs.assert_called_once_with(persistent, frozenset({"hidden_states"}))
+        self.assertIs(specs, sentinel_specs)
+        self.assertIsNone(worker_module._build_pp_recv_specs(SimpleNamespace(intermediate_tensors=None)))
+
+    @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
+    @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
+    @patch("vllm_ascend.worker.worker.get_pp_group")
+    @patch("vllm_ascend.worker.worker.get_tp_group")
+    def test_execute_model_validates_pp_intermediate_tensors_every_step(
+        self,
+        _mock_get_tp_group,
+        mock_get_pp_group,
+        _mock_enable_sp,
+        mock_get_ascend_config,
+        _mock_shared_tp,
+        _mock_has_ec_transfer,
+    ):
+        """PP receive checks exact keys, dtypes and trailing shapes after postprocess on every step."""
+        mock_get_ascend_config.return_value = SimpleNamespace(msmonitor_use_daemon=False)
+
+        worker = self._make_worker_for_lifecycle_test()
+        worker.log_memory_stats = MagicMock()
+        worker.vllm_config.parallel_config = SimpleNamespace(distributed_executor_backend="ray")
+        worker.profiler = None
+        worker._pp_send_work = []
+        worker.model_runner.is_pooling_model = False
+        worker.model_runner.intermediate_tensors = IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(4, 8, dtype=torch.bfloat16),
+                "residual": torch.zeros(4, 8, dtype=torch.bfloat16),
+            }
+        )
+        worker.model_runner.pp_handler = SimpleNamespace(sequence_parallel=frozenset())
+        worker.load_model()
+
+        mock_pp_group = MagicMock()
+        mock_pp_group.is_first_rank = False
+        mock_pp_group.is_last_rank = True
+        mock_get_pp_group.return_value = mock_pp_group
+
+        copied_steps: list[int] = []
+
+        def fake_runner_execute(_scheduler_output, intermediate_tensors):
+            # Trigger lazy AsyncIntermediateTensors wait/postprocess before copy_.
+            received = intermediate_tensors.tensors
+            copied_steps.append(received["hidden_states"].shape[0])
+            return None
+
+        worker.model_runner.execute_model.side_effect = fake_runner_execute
+        scheduler_output = SimpleNamespace(total_num_scheduled_tokens=2)
+
+        # Step 1: postprocess reshapes a sharded 1D slice into (2, 8) before validation runs.
+        step1_tensors = {
+            "hidden_states": torch.zeros(16, dtype=torch.bfloat16),
+            "residual": torch.zeros(2, 8, dtype=torch.bfloat16),
+        }
+
+        def all_gather_reshape():
+            step1_tensors["hidden_states"] = step1_tensors["hidden_states"].reshape(2, 8)
+
+        mock_pp_group.irecv_tensor_dict.return_value = (step1_tensors, [], [all_gather_reshape])
+        worker.execute_model(scheduler_output)
+        self.assertEqual(copied_steps, [2])
+
+        # Step 2: check still enforces on subsequent steps (not first-step-only).
+        mismatch_cases = {
+            "dtype_mismatch": {
+                "hidden_states": torch.zeros(2, 8, dtype=torch.bfloat16),
+                "residual": torch.zeros(2, 8, dtype=torch.float32),
+            },
+            "missing_key": {
+                "hidden_states": torch.zeros(2, 8, dtype=torch.bfloat16),
+            },
+            "extra_key": {
+                "hidden_states": torch.zeros(2, 8, dtype=torch.bfloat16),
+                "residual": torch.zeros(2, 8, dtype=torch.bfloat16),
+                "extra": torch.zeros(2, 8, dtype=torch.bfloat16),
+            },
+            "trailing_shape_mismatch": {
+                "hidden_states": torch.zeros(2, 1, 8, dtype=torch.bfloat16),
+                "residual": torch.zeros(2, 8, dtype=torch.bfloat16),
+            },
+        }
+        for case_name, bad_tensors in mismatch_cases.items():
+            with self.subTest(case=case_name):
+                copied_before = len(copied_steps)
+                mock_pp_group.irecv_tensor_dict.return_value = (bad_tensors, [], [])
+                with self.assertRaisesRegex(RuntimeError, "PP intermediate tensors"):
+                    worker.execute_model(scheduler_output)
+                self.assertEqual(len(copied_steps), copied_before)
+
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")
     def test_execute_model_pooling_uses_pool_output(self, mock_get_pp_group, mock_get_ascend_config):

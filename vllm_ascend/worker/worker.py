@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from threading import RLock
 from types import NoneType
 from typing import TYPE_CHECKING, Any
@@ -37,7 +38,12 @@ from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
-from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
+from vllm.distributed import (
+    ensure_model_parallel_initialized,
+    get_pcp_group,
+    init_distributed_environment,
+    pp_transport,
+)
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
     ensure_ec_transfer_shutdown,
@@ -145,6 +151,21 @@ if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
 else:
     from vllm.distributed.pp_transport import AsyncIntermediateTensors
+
+
+def _build_pp_recv_specs(model_runner: Any) -> dict[str, Any] | None:
+    """Build expected PP intermediate-tensor specs from persistent buffers."""
+    persistent = getattr(model_runner, "intermediate_tensors", None)
+    if not isinstance(persistent, IntermediateTensors):
+        return None
+    if vllm_version_is("0.35.0"):
+        return pp_transport.row_specs(persistent.tensors)  # type: ignore[attr-defined]
+    pp_handler = getattr(model_runner, "pp_handler", None)
+    return pp_transport.intermediate_tensor_specs(
+        persistent,
+        getattr(pp_handler, "sequence_parallel", frozenset()),
+    )
+
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -306,6 +327,8 @@ class NPUWorker(GPUWorker):
 
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
         self._pp_send_work: list[Handle] = []
+        # Expected intermediate-tensor specs for non-first PP ranks, checked on every receive.
+        self._pp_recv_specs: dict[str, Any] | None = None
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -1035,6 +1058,10 @@ class NPUWorker(GPUWorker):
                 all_gather_group=all_gather_group
             )
             assert tensor_dict is not None
+            if (recv_specs := getattr(self, "_pp_recv_specs", None)) is not None:
+                # After the postprocessing that all-gathers and reshapes the tensors.
+                comm_postprocess = list(comm_postprocess) if comm_postprocess is not None else []
+                comm_postprocess.append(partial(pp_transport.check_intermediate_tensors, tensor_dict, recv_specs))
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
                 comm_handles=comm_handles,
@@ -1104,6 +1131,8 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+
+        self._pp_recv_specs = _build_pp_recv_specs(self.model_runner)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
