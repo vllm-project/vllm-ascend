@@ -641,6 +641,11 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
         assert manager._decode_partition_plan is None
         assert manager._decode_owner_ranks is None
         context = manager.build_attention_context()
+        assert context.segments_by_rank is not None
+        assert [[segment.global_batch_req_idx for segment in segments] for segments in context.segments_by_rank] == [
+            [0, 1],
+            [2, 3],
+        ]
         assert int(context.gathered_kv_write_mask.sum()) == batch.num_tokens
         locals_by_rank.append(local.input_ids.clone())
     with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
@@ -1297,6 +1302,7 @@ def test_hisparse_sharded_dummy_preserves_local_request_states(query_len):
     assert context.local_request_state_indices is dummy.idx_mapping
     assert context.global_batch.num_reqs == 4
     assert context.local_num_tokens == 2 * query_len
+    assert context.segments_by_rank is None
 
 
 def test_sharded_dummy_and_replay_share_the_restore_buffer():

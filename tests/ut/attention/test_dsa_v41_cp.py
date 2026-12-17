@@ -22,6 +22,7 @@ import torch
 import vllm.distributed as vllm_distributed
 from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.gpu.pcp_manager import RankSegment
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
@@ -270,6 +271,28 @@ def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len
         assert metadata.ring_request_indices.tolist() == [0] + [1] * query_len
         assert metadata.ring_token_offsets.tolist() == [0] + list(range(query_len))
     np.testing.assert_array_equal(batch.is_prefilling_np, [False, True])
+
+
+def test_c2_metadata_reuses_load_balanced_segments():
+    """C2 must follow decode owners [0, 1, 1] instead of round-robin [0, 1, 0]."""
+    batch = SimpleNamespace(is_dummy=False, num_reqs=3, num_tokens=3, query_start_loc_np=np.arange(4))
+    segments = [
+        [RankSegment(0, slice(0, 1), slice(0, 1))],
+        [RankSegment(1, slice(1, 2), slice(0, 1)), RankSegment(2, slice(2, 3), slice(1, 2))],
+    ]
+    plans = [_c2_metadata(batch, segments, rank) for rank in range(2)]
+    assert [int(plan.send_valid_mask.sum()) for plan in plans] == [1, 2]
+    sent_rows = []
+    for plan, rows in zip(plans, ([0], [1, 2])):
+        payload = torch.full_like(plan.send_token_indices, -1)
+        payload[plan.send_valid_mask] = torch.tensor(rows)[plan.send_token_indices[plan.send_valid_mask]]
+        sent_rows.append(payload)
+    gathered = torch.cat(sent_rows)
+    for plan in plans:
+        assert gathered[plan.ring_source_row_indices].tolist() == [0, 1, 2]
+        assert plan.ring_request_indices.tolist() == [0, 1, 2]
+    assert plans[0].prev_token_row_indices.tolist() == [-1]
+    assert plans[1].prev_token_row_indices.tolist() == [-1, -1]
 
 
 # Scheduler token IDs owned by each rank, in DualChunkSwap order. Repeated
