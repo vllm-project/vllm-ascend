@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
+from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
 from vllm_ascend.models.mistral_large5.config import NanoConfig
 from vllm_ascend.models.mistral_large5.gdp_metadata import NanoGDPMetadataBuilder
@@ -30,7 +31,7 @@ class TestMistral5Nano(unittest.TestCase):
             hf_text_config=text,
             hf_config=SimpleNamespace(quantization_config=quant),
             model_arch_config=SimpleNamespace(quantization_config=quant),
-            enforce_eager=True,
+            enforce_eager=False,
             dtype=torch.bfloat16,
             multimodal_config=SimpleNamespace(language_model_only=True),
             quantization=None,
@@ -45,6 +46,40 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertIsNone(model.model_arch_config.quantization_config)
         self.assertFalse(hasattr(model.hf_config, "quantization_config"))
         self.assertFalse(hasattr(text, "quantization_config"))
+
+    def test_nano_decode_graph_is_opt_in(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            compilation_config=CompilationConfig(),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=False, cache_dtype="auto", mamba_cache_dtype="auto", mamba_ssm_cache_dtype="auto"
+            ),
+            speculative_config=None,
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=4,
+                enable_expert_parallel=False,
+                data_parallel_size=1,
+                pipeline_parallel_size=1,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+            ),
+        )
+        compilation = config.compilation_config
+        NanoConfig.verify_and_update_config(config)
+        self.assertEqual(compilation.cudagraph_mode, CUDAGraphMode.NONE)
+        compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        NanoConfig.verify_and_update_config(config)
+        self.assertEqual(compilation.mode, CompilationMode.NONE)
+        self.assertEqual(compilation.cudagraph_mode, CUDAGraphMode.FULL_DECODE_ONLY)
+        for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
+                compilation.cudagraph_mode = mode
+                NanoConfig.verify_and_update_config(config)
+        # --enforce-eager takes precedence even when a graph mode was supplied.
+        config.model_config.enforce_eager = True
+        config.cache_config.mamba_ssm_cache_dtype = "auto"
+        NanoConfig.verify_and_update_config(config)
+        self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
 
     def test_prefill_chunks_follow_householder_steps_per_request(self):
         builder = object.__new__(NanoGDPMetadataBuilder)

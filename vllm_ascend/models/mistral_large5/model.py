@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Mistral 5 Nano text decoder for the BF16 eager path."""
+"""Mistral 5 Nano BF16 text decoder."""
 
 import torch
 from torch import nn

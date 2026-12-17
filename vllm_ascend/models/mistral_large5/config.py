@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
+from vllm.config import CompilationMode, CUDAGraphMode
+from vllm.config.utils import is_runtime_default
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 
@@ -9,8 +11,8 @@ class NanoConfig(VerifyAndUpdateConfig):
         config = model_config.hf_text_config
         if (config.hidden_size, config.moe_latent_size, config.linear_num_householder) != (3072, 768, 3):
             raise ValueError("Ascend Mistral 5 currently supports the Nano preview checkpoint only")
-        if not model_config.enforce_eager or model_config.dtype != torch.bfloat16:
-            raise ValueError("Mistral 5 Nano requires --enforce-eager --dtype bfloat16")
+        if model_config.dtype != torch.bfloat16:
+            raise ValueError("Mistral 5 Nano requires --dtype bfloat16")
         mm = model_config.multimodal_config
         if mm is not None and not mm.language_model_only:
             raise ValueError("Mistral 5 Nano requires --language-model-only")
@@ -54,7 +56,17 @@ class NanoConfig(VerifyAndUpdateConfig):
             or parallel.decode_context_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
         ):
-            raise ValueError("Nano eager execution supports tensor parallelism only")
+            raise ValueError("Nano supports tensor parallelism only")
+        # vLLM resolves --enforce-eager after this hook. Keep decode graphs opt-in.
+        if not vllm_config.model_config.enforce_eager:
+            compilation = vllm_config.compilation_config
+            if compilation.mode:
+                raise ValueError("Nano requires compilation mode NONE")
+            compilation.mode = CompilationMode.NONE
+            if is_runtime_default(compilation.cudagraph_mode):
+                compilation.cudagraph_mode = CUDAGraphMode.NONE
+            if compilation.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+                raise ValueError("Nano supports eager execution or FULL_DECODE_ONLY ACLGraph")
         cache.mamba_ssm_cache_dtype = "float32"
         # vLLM runs the shared hybrid cache hook after this model-specific hook.
 
