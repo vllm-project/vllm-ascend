@@ -1,0 +1,7 @@
+pr: 23279
+entries:
+  - category: performance
+    text: >-
+      Reduce auxiliary-state communication for DeepSeek V4.1 DSpark
+      speculative decoding with prefill context parallelism, without
+      requiring additional user configuration.

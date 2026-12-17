@@ -17,11 +17,106 @@ from vllm_ascend.models import register_model
 from vllm_ascend.models.quarot_utils import process_weight
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
+from vllm_ascend.worker.v2.spec_decode.dspark.aux_states import ProjectedDraftAuxStates
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import (
     AscendDSparkSpeculator,
 )
 
 _HIDDEN = 8
+
+
+@pytest.mark.parametrize(
+    ("projection_supported", "context_kv_only"),
+    [(False, False), (True, True)],
+    ids=["unsupported-projection", "context-kv-only"],
+)
+def test_pcp_aux_projection_preserves_staging_on_fallback(projection_supported, context_kv_only):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = context_kv_only
+    spec.model = SimpleNamespace(supports_pcp_local_aux_projection=projection_supported)
+    staging = torch.empty(4, 6)
+    spec._aux_staging = staging
+
+    assert not spec.configure_pcp_aux_projection()
+    assert not spec._pcp_aux_projection_enabled
+    assert spec._aux_staging is staging
+
+
+def test_pcp_aux_projection_graph_forward_reads_current_projected_states():
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.vllm_config = SimpleNamespace(quant_config=object())
+    spec.context_kv_only = False
+    spec.model = SimpleNamespace(
+        supports_pcp_local_aux_projection=True,
+        combine_hidden_states=MagicMock(side_effect=AssertionError("projected features must not be combined twice")),
+    )
+    spec.hidden_states = torch.full((4, 2), float("nan"))
+    spec._aux_staging = torch.empty(4, 6)
+    spec._num_rejected = None
+    spec._num_graph_context_tokens = lambda _: 4
+    spec.target_input_buffers = SimpleNamespace(query_start_loc=torch.tensor([0, 3]))
+    spec.prepare_context_anchor = MagicMock()
+    stored = []
+    spec._precompute_context_kv = lambda start, end: stored.append(spec.hidden_states[start:end].clone())
+    assert spec.configure_pcp_aux_projection()
+
+    # Exercise the real graph-forward preparation twice with different inputs.
+    # This checks the captured branch contract, not device graph capture itself.
+    for value in (1.0, 2.0):
+        context = torch.full((3, 2), value)
+        spec._store_hidden_states(3, torch.empty_like(context), ProjectedDraftAuxStates(context), 4)
+        spec._prepare_graph_forward(1, None)
+        torch.testing.assert_close(stored[-1][:3], context)
+        torch.testing.assert_close(stored[-1][3:], torch.zeros(1, 2))
+    spec.model.combine_hidden_states.assert_not_called()
+    assert spec.prepare_context_anchor.call_count == 2
+
+
+def test_pcp_aux_projection_uses_draft_dtype(monkeypatch):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.vllm_config = SimpleNamespace()
+    spec.context_kv_only = False
+    spec.dtype = torch.bfloat16
+    spec.hidden_states = torch.empty(4, 2, dtype=spec.dtype)
+    spec._aux_staging = None
+
+    def combine(states):
+        assert states.dtype == spec.dtype
+        return states[:, :2] + states[:, 2:]
+
+    spec.model = SimpleNamespace(
+        supports_pcp_local_aux_projection=True,
+        model=SimpleNamespace(target_layer_ids=[0, 1]),
+        combine_hidden_states=combine,
+    )
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    monkeypatch.setattr(dspark_module, "set_current_vllm_config", lambda _: nullcontext())
+    assert spec.configure_pcp_aux_projection()
+    raw = [torch.full((4, 2), value, dtype=torch.float32) for value in (1.25, 2.5)]
+
+    projected = spec.project_pcp_aux_states(raw)
+    expected = raw[0].to(spec.dtype) + raw[1].to(spec.dtype)
+    torch.testing.assert_close(projected, expected)
+    assert projected.is_contiguous()
+
+
+def test_pcp_aux_projection_raw_singleton_uses_original_store():
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = False
+    spec.dtype = torch.float32
+    spec.hidden_states = torch.full((4, 2), float("nan"))
+    spec._aux_staging = None
+    spec.model = SimpleNamespace(
+        supports_pcp_local_aux_projection=True,
+        combine_hidden_states=MagicMock(side_effect=lambda raw: raw * 2),
+    )
+    assert spec.configure_pcp_aux_projection()
+    raw = torch.arange(6, dtype=spec.dtype).reshape(3, 2)
+
+    # A plain singleton list is raw aux, not the projected-state carrier.
+    spec._store_hidden_states(3, torch.empty_like(raw), [raw])
+    torch.testing.assert_close(spec.hidden_states[:3], raw * 2)
+    spec.model.combine_hidden_states.assert_called_once()
 
 
 def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
