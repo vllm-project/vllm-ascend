@@ -66,6 +66,10 @@ TITLES = {
     },
     "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
     "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/editing_agent_instructions.md": {
+        "en": "Editing agent instructions",
+        "zh": "编辑智能体指令",
+    },
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
     "developer_guide/contribution/nightly_ci_test.md": {
         "en": "Nightly and weekly CI tests",

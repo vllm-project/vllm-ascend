@@ -362,6 +362,7 @@ nav:
         - developer_guide/contribution/triton_operators.md
         - developer_guide/contribution/contributing_tilelang_operators.md
         - developer_guide/contribution/doc_writing.md
+        - developer_guide/contribution/editing_agent_instructions.md
         - developer_guide/contribution/dependency_version_management.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md

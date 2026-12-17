@@ -20,6 +20,7 @@ This page is the starting point. It shows where each kind of work is documented 
 | Add support for a model | The [model adapter skill](https://github.com/vllm-project/vllm-ascend/tree/main/.agents/skills/vllm-ascend-model-adapter). The model registry is [`vllm_ascend/models/__init__.py`](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/models/__init__.py). |
 | Change a vLLM behavior from the plugin | [Patch](../Design_Documents/patch.md) |
 | Write or fix documentation | [Writing documentation](./doc_writing.md) |
+| Add or change coding agent instructions or skills | [Editing agent instructions](./editing_agent_instructions.md) |
 | Change a dependency version | [Dependency version management](./dependency_version_management.md) |
 
 ## The life of a pull request
@@ -40,7 +41,7 @@ Every pull request goes through the same stages. The bots and the maintainers do
 
 ## Using an AI coding agent
 
-[`AGENTS.md`](https://github.com/vllm-project/vllm-ascend/blob/main/AGENTS.md) at the repository root is the instruction file for AI coding agents. It holds the rules an agent needs before it opens a pull request: the checklist, how to register a new test, how to decide on a release note, and the conventions that CI enforces. They are the same rules as on these pages.
+Start with the [root `AGENTS.md`](https://github.com/vllm-project/vllm-ascend/blob/main/AGENTS.md). It contains the project-wide rules and links to the guides for each task. Follow the instructions for every area your change affects, even if you only edit a caller in another directory.
 
 When you contribute with an agent, you are still the author of the pull request. Read the diff, run the checks, and report only the tests that were actually run.
 

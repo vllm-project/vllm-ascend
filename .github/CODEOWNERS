@@ -34,6 +34,11 @@
 /CLAUDE.md @MrZ20
 /GEMINI.md @MrZ20
 /.github/copilot-instructions.md @MrZ20
+# Module guides in directories without a directory-wide owner
+/vllm_ascend/AGENTS.md @wangxiyuan
+/vllm_ascend/CLAUDE.md @wangxiyuan
+/vllm_ascend/worker/AGENTS.md @wangxiyuan
+/vllm_ascend/worker/CLAUDE.md @wangxiyuan
 
 # AI review
 /.github/agent-review/ @wangxiyuan
@@ -53,6 +58,7 @@
 /.github/agent-review/L2/replay-ssm/ @drslark @ShyRa1n @Biuapha @lijiahang226
 /.github/agent-review/L2/triton/ @ShyRa1n
 /.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
+/.github/agent-review/L2/agent-instructions/ @MrZ20
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
