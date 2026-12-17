@@ -442,13 +442,14 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     @staticmethod
     def make_cache_config(num_groups):
         return SimpleNamespace(
+            pipeline_stages=(),
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     [f"model.layers.{group}.kv"],
                     FullAttentionSpec(block_size=16 * (group + 1), num_kv_heads=1, head_size=1, dtype="uint8"),
                 )
                 for group in range(num_groups)
-            ]
+            ],
         )
 
     def test_pp_pcp_namespace_uses_upstream_stage_ranks(self):
@@ -534,7 +535,8 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     def test_mooncake_rejects_empty_pp_groups_at_binding(self):
         cache = self.make_cache_config(2)
         cache.kv_cache_groups[1].layer_names.clear()
-        with self.assertRaisesRegex(ValueError, "empty groups"):
+        cache.pp_group_owner_stages = {}
+        with self.assertRaisesRegex(ValueError, "known PP owner"):
             MooncakeBackend.bind_layerwise_keys(
                 vllm_config=self.make_config(2),
                 kv_cache_config=cache,

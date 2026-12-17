@@ -2,7 +2,7 @@
 
 In an inference service process, it is sometimes necessary to monitor the internal execution flow of the inference service framework to identify performance issues. By collecting start and end timestamps of key processes, identifying key functions or iterations, recording critical events, and gathering various types of information, performance bottlenecks can be quickly located.
 
-This guide will walk you through the process of collecting performance data from the vLLM-Ascend service framework and operators. It covers the complete workflow from preparation, collection, analysis, to visualization, helping you quickly get started with performance collection tools.
+This guide will walk you through the process of collecting performance data from the vLLM Ascend service framework and operators. It covers the complete workflow from preparation, collection, analysis, to visualization, helping you quickly get started with performance collection tools.
 
 Two performance collection solutions are provided below: Ascend PyTorch Profiler and MS Service Profiler. You can choose the appropriate tool for performance analysis and troubleshooting based on your actual requirements.  
 
@@ -29,7 +29,7 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 !!! note
 
-    Profiling adds overhead to the inference service. In vLLM Ascend inference, the profiling collection threads compete with the inference threads for CPU cores, and the end-to-end performance can drop by more than 10% while collection is active. If this happens, prefer MSProf dynamic profiling in attach mode: start the service as usual, attach `msprof` to an NPU worker process, and control collection with the `start` and `stop` commands from the interactive prompt, so that the collection runs from outside the service process.
+    Profiling adds overhead to the inference service. In vLLM Ascend inference, the profiling collection threads compete with the inference threads for CPU cores, and the end-to-end performance can drop by more than 10% while collection is active. If this happens, prefer msProf dynamic profiling in attach mode: start the service as usual, attach `msprof` to an NPU worker process, and control collection with the `start` and `stop` commands from the interactive prompt, so that the collection runs from outside the service process.
 
     ```bash
     # Set this before starting the service, so that the process can be attached later.
@@ -78,7 +78,7 @@ python3 -m vllm.entrypoints.openai.api_server \
 --max-model-len 256
 ```
 
-> Note: **January 19, 2026: The vLLM mainline has deprecated the VLLM_TORCH_PROFILER_DIR environment variable.** [Related PR](https://github.com/vllm-project/vllm-ascend/pull/5928) When using the vLLM-Ascend mainline code to collect profiler data, remember to use the `--profiler-config` (online) parameter or the `profiler_config` (offline) parameter.
+> Note: **January 19, 2026: The vLLM mainline has deprecated the VLLM_TORCH_PROFILER_DIR environment variable.** [Related PR](https://github.com/vllm-project/vllm-ascend/pull/5928) When using the vLLM Ascend mainline code to collect profiler data, remember to use the `--profiler-config` (online) parameter or the `profiler_config` (offline) parameter.
 
 ### 2. Start Collection
 

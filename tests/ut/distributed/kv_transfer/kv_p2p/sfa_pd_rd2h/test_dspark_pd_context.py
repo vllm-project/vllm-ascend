@@ -81,10 +81,6 @@ def test_scheduler_does_not_require_dspark_groups_on_legacy_paths(method):
 
 
 def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-    from vllm_ascend.core import kv_cache_config_builder
-
     host_spec = AscendMLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
@@ -98,47 +94,40 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )
-    if vllm_version_is("0.34.0"):
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr(
-                kv_cache_config_builder.DefaultKVCacheConfigBuilder,
-                "get_kv_cache_config_from_groups",
-                lambda *a, **k: config,
-            )
-            monkeypatch.setattr(kv_cache_config_builder, "is_deepseek_v41_cache", lambda *a, **k: False)
-            monkeypatch.setattr(kv_cache_config_builder, "_get_glm5_next_cache_layout", lambda *a, **k: None)
-            monkeypatch.setattr(kv_cache_config_builder, "_is_deepseek_v4_groups", lambda *a, **k: False)
-            physical = kv_cache_config_builder.get_ascend_kv_cache_config_from_groups(
-                vllm_config, config.kv_cache_groups, 1
-            )
-        assert physical.kv_cache_groups[0].kv_cache_spec is uniform
-    else:
-        from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        from tests.ut.kvpp_utils import make_layer_cache_configs
-        from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
-        layers = make_layer_cache_configs(uniform.kv_cache_specs)
-        group = KVCacheGroup.from_layers(layers)
-        builder = AscendKVCacheConfigBuilder()
-        with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
-            groups = builder.get_kv_cache_groups(vllm_config, layers)
-        with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
-            physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)
-        assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
+    layers = make_layer_cache_configs(uniform.kv_cache_specs)
+    group = KVCacheGroup.from_layers(layers)
+    builder = AscendKVCacheConfigBuilder()
+    with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
+        groups = builder.get_kv_cache_groups(vllm_config, layers)
+    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
+        physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)
+    assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
     assert physical.dspark_context_group_ids == (0,)
     assert physical.dspark_draft_only_group_ids == ()
-    scheduler_config = generate_scheduler_kv_cache_config([physical])
-    scheduler_group = scheduler_config.kv_cache_groups[0]
-    if vllm_version_is("0.34.0"):
-        assert scheduler_group.kv_cache_spec.store_on_host is True
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([physical])
     else:
-        assert scheduler_group.kv_cache_specs["target"].store_on_host is True
-        assert scheduler_group.kv_cache_specs["draft"].store_on_host is False
+        from vllm.v1.engine.core import plan_kv_cache
+
+        # Core constructs a fresh scheduler config without worker-specific attributes.
+        scheduler_plan = replace(physical, kv_cache_tensors=[])
+        with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [physical])):
+            scheduler_config, _ = plan_kv_cache(vllm_config, [{}], [0], scheduler_plan.kv_cache_groups)
+    scheduler_group = scheduler_config.kv_cache_groups[0]
+    assert scheduler_group.kv_cache_specs["target"].store_on_host is True
+    assert scheduler_group.kv_cache_specs["draft"].store_on_host is False
     assert scheduler_config.dspark_context_group_ids == (0,)
     assert scheduler_config.dspark_draft_only_group_ids == ()
     scheduler = _context_scheduler(draft_spec)

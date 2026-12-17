@@ -76,4 +76,12 @@ class FlashPDWorker:
         return {"observer": "MooncakePullRecvingThread._append_mamba_transfer_addresses"}
 
     def flash_pd_records(self):
-        return all_dp_results({"copies": list(self._flash_pd_copies)})
+        from vllm.distributed import get_dp_group
+
+        from tests.e2e.common.glm53flash_pd_checks import write_state_records
+
+        # After generation, one rank can still be running a dummy batch when
+        # another enters this RPC. A nested Gloo gather can block both ranks.
+        rank = get_dp_group().rank_in_group
+        write_state_records(os.environ["ASCEND_PROCESS_LOG_PATH"], rank, self._flash_pd_copies)
+        return {"dp_rank": rank}

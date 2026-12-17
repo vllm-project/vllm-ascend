@@ -99,8 +99,10 @@ def skip_dp_batch_metadata(skip_drafts: bool | None = None):
 def should_skip_dp_replay_sync(vllm_config: VllmConfig) -> bool:
     # Only the producer's context-only draft path has no cross-rank query batch.
     batch = _DP_BATCH_ONLY.get()
+    if batch is None or batch.skip_drafts is not None:
+        return False
     spec = vllm_config.speculative_config
-    return batch is not None and batch.skip_drafts is None and spec is not None and spec.prefill_context_kv_only
+    return spec is not None and spec.prefill_context_kv_only
 
 
 def should_skip_dp_execution_sync() -> bool:
@@ -195,7 +197,6 @@ def set_ascend_forward_context(
     max_tokens_across_pcp: int = 0,
     draft_attn_metadatas=None,
     device_metadata_executor=None,
-    has_sinks=False,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -256,9 +257,6 @@ def set_ascend_forward_context(
         # NOTE: This cannot be set using set_forward_context
         # due to multiple warmups before actual capturing
         forward_context.capturing = False
-
-        # TODO: remove it when fia merge in fiav2
-        forward_context.sinks = has_sinks
 
         # TODO: remove it when torch_npu.npu_mm_reduce_scatter_base supports tp_size >= 16.
         mmrs_fusion = tp_world_size <= 8
@@ -646,7 +644,6 @@ class _ExtraForwardContextProxy:
         "num_accept_tokens",
         "in_profile_run",
         "padded_num_tokens",
-        "sinks",
     )
 
     def check_extra_attr(self, name: str):
@@ -667,8 +664,8 @@ class _ExtraForwardContextProxy:
             layer_name = _MOE_LAYER_NAME.get()
             if layer_name is not None:
                 return ctx.additional_kwargs["draft_moe_comm_types"][layer_name]
-        # Unset known extras default to None so optional flags (e.g. `sinks`)
-        # can be read with truthiness checks before the V2 path populates them.
+        # Unset known extras default to None so optional flags can be read
+        # with truthiness checks before the V2 path populates them.
         return ctx.additional_kwargs.get(name)
 
     def __setattr__(self, name: str, value: Any) -> None:

@@ -9,8 +9,8 @@ One workflow, [`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/
 | Job | What it does |
 | --- | --- |
 | `pre-commit` | Checks the PR title, scans for secrets, runs the lint hooks and mypy, and works out which groups of paths the pull request changed. |
-| `recommend-tests` | Maps the changed lines to the tests that cover them, using the coverage data of earlier runs. |
-| `select-tests` | Turns the recommendation into the list of tests and the runner groups for this run. |
+| `select-tests` | Runs the coverage recommendation pipeline, decides the mode (full suite / smoke pair / recommendation / nothing), and turns the selection into the list of tests and the runner groups for this run. |
+| `precision-test-plug` | Gray-scale shadow run of the tools team's precision-test plugin. Its results are collected for the plugin cutover and are not consumed by the pipeline; failures are tolerated. |
 | `cpu-ut` | Runs the selected unit tests on CPU. |
 | `run-selected-tests` | Runs the selected E2E tests on NPU runners against the verified vLLM main commit. With `main2main` it runs twice, also against the matched release tag. It only runs with `ready-precise` or `main2main`. |
 | `run-selected-tests-upstream` | Runs a selection of the upstream vLLM tests against the verified vLLM main commit. It only runs with `ready-precise`. |
@@ -23,14 +23,15 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 ## Triggers and labels
 
-The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
+The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/ci run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
 
 Which tests run is decided by the labels and by the changed paths.
 
 | Label or change | Selection |
 | --- | --- |
 | `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag. |
-| A change to the test selection or execution pipeline logic, for example `select_tests.py` | The full suite is selected, whether or not a label is set, because a change to the pipeline makes the recommendation unreliable. The E2E tests still wait for a label. |
+| A change that only touches the test selection or execution pipeline logic, for example `select_tests.py` | The smoke pair from `curated_tests.smoke`: one unit test and one E2E test, proving the machinery end to end. The E2E part still waits for a label. |
+| A change that touches both the pipeline and source files, for example `requirements.txt` | The recommendation, with the CPU unit tests forced in as a fallback so the dependency change cannot merge with zero tests run. |
 | `ready-precise`, or no label | The tests that cover the changed lines, and every test file the pull request adds or changes. |
 | `ready-a5` | The curated A5 tests in addition. On its own it does not start the recommended E2E suite. |
 
@@ -58,11 +59,13 @@ With `ready-precise` or no label, CI selects tests in two steps:
 
 The selected unit tests run in `cpu-ut`. The selected E2E tests run only when a label asks for them.
 
+A PR that only changes the test selection or execution pipeline (the `ci_pipeline_logic` paths) runs the smoke pair from `curated_tests.smoke` instead: one unit test and one E2E test that prove the machinery end to end. A PR that also touches source files (for example `requirements.txt`) is recommended tests as usual, and its dependency change additionally forces the CPU unit tests so it can never merge with zero tests run.
+
 Test files that the pull request adds or changes are always selected, even before any coverage mapping exists for them. The mapping matters for later pull requests: a test is recommended for a change when an earlier run has recorded that the test covers those lines.
 
 ## Which runner a test runs on
 
-The rules live in the `runner_mapping` section of [`test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/scripts/test_config.yaml). This is the only copy of them in the documentation. `select_tests.py` applies them in this order:
+The rules live in the `runner_mapping` section of `configs/test_config.yaml`. This is the only copy of them in the documentation. `select_tests.py` applies them in this order:
 
 1. The most specific pattern wins. Patterns are sorted longest first.
 2. A few individual files are pinned to a partition by a pattern of their own, for example A5-only tests to the `a5-4` partition.
@@ -85,7 +88,7 @@ The rules live in the `runner_mapping` section of [`test_config.yaml`](https://g
 
 The `partition` section of the same file maps each partition to the exact runner label and says how many balanced groups it is split into.
 
-`tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
+`tests/e2e/pull_request/eight_card/` holds no test files and has no routing rule. A test placed there is not selected. With `/ci e2e` it is skipped with a warning, and the run fails with `No valid test paths matched` when nothing else is left. Do not place a test there.
 
 To see where a test is routed without opening a pull request:
 
@@ -111,7 +114,7 @@ python3 .github/workflows/scripts/select_tests.py \
 
 - Look at the log group of the failed test in the job log. Each test has its own group.
 - A test that fails on the main branch fails on your pull request for the same reason. Check the recent nightly runs before you debug your change.
-- Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/rerun` to run only the failed jobs again.
+- Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/ci rerun` to run only the failed jobs again.
 - When several pull requests fail in the same shared test, first suspect a recent change on the main branch that the test was rebased on.
 
 **The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`. Ask for it in a comment if nobody has. This only happens when the PR changes non-UT source code; a PR that only changes `tests/ut/` merges without a label.
@@ -133,7 +136,7 @@ Workflows with a native cron trigger:
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
-| `schedule_lint_image_build.yaml` | `workflow_dispatch`, `push` |
+| `schedule_lint_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_stale_manage.yaml` | `issue_comment` |
 
 Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
@@ -159,6 +162,20 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | `schedule_weekly_test_a3_560t.yaml` | - |
 
 `pr_main2main_command.yml` also patrols the open main2main pull requests every two hours. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
+
+### Lightweight CI images
+
+CI helper jobs use
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`
+for test planning, workflow orchestration, PR automation, artifact processing
+and report uploads. The image supports AMD64 and ARM64.
+
+Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
+to `lite-tools`. Wait for the image to sync to SWR before merging changes that
+require new tools. PRs validate both architectures without publishing.
+
+See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
+for pre-commit images and registry credentials.
 
 ### Authoring a workflow
 
