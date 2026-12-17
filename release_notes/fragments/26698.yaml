@@ -2,6 +2,6 @@ pr: 26698
 entries:
   - category: bugfix
     text: >-
-      Users no longer trigger unnecessary AscendStore KV cache PUT requests
-      (or worker termination under Mooncake MemFabric) when pre-save existence
-      checks fail; skipped saves still release pinned NPU blocks.
+      Whole-block AscendStore KV cache saves now skip unnecessary PUT requests
+      when pre-save existence checks fail, while still reporting completion so
+      pinned KV blocks can be released.

@@ -52,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 # isort: on
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend, MmcDirect
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend import YuanrongBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KeyHeadMode,
@@ -1574,7 +1575,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
 
     def test_failed_existence_check_skips_put_and_completes_save(self):
         for mode in ("regular", "boundary", "prefill_pp"):
-            for outcome in ([-900, -900], [0, -900], [0], RuntimeError("rpc fail")):
+            for outcome in ([-900, -900], [0, -900], [0, 2], [0], RuntimeError("rpc fail")):
                 with self.subTest(mode=mode, outcome=outcome):
                     is_pp, is_boundary = mode == "prefill_pp", mode == "boundary"
                     t, store = self._make_thread(
@@ -1614,6 +1615,32 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                     self.assertEqual(t.get_and_clear_finished_requests(), {"r-fail"})
                     self.assertEqual(t.get_kv_events(), [])
                     self.assertEqual(t.request_queue.unfinished_tasks, 0)
+
+    def test_yuanrong_exists_exception_skips_put_and_completes_save(self):
+        backend = YuanrongBackend.__new__(YuanrongBackend)
+        backend.store = MagicMock()
+        backend.store.batch_is_exist.side_effect = RuntimeError("rpc fail")
+        t = KVCacheStoreSendingThread(backend, FakeTokenDatabase(), 16, tp_rank=0, enable_kv_event=True)
+        event, event_id = MagicMock(), uuid4().int
+        req = ReqMeta(
+            "r-yr",
+            token_len_chunk=16,
+            block_ids=[1],
+            block_hashes=[b"h0"],  # type: ignore[arg-type]
+            token_ids=list(range(16)),
+            original_block_size=16,
+            current_event=event,
+            event_id=event_id,
+        )
+        t.add_stored_request(req)
+        t.request_queue.put(req)
+        with self.assertLogs("vllm", level="WARNING"):
+            t._handle_request(req)
+        backend.store.mset_d2h_from_multi_buffers.assert_not_called()
+        event.synchronize.assert_not_called()
+        self.assertEqual(t.get_saved_offset("r-yr"), 0)
+        self.assertEqual(t.get_completed_events(), {event_id: 1})
+        self.assertEqual(t.get_kv_events(), [])
 
     def test_invalid_pp_lookup_logs_without_claiming_a_hit(self):
         t, store = self._make_thread()

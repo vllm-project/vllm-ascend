@@ -464,16 +464,23 @@ class KVTransferThread(threading.Thread):
     def check_keys_exist(self, keys: list[str], req_id: str | None = None) -> list[int] | None:
         """Check per-key existence for save deduplication; return None on errors.
 
-        Backends report 1 for a hit, 0 for a miss, and negative integers for
-        SDK errors. Treat raised exceptions, malformed shapes, and any negative
-        per-key code as an existence-check failure so callers skip optional PUTs
-        instead of mistaking failed keys for cache misses.
+        Backends report 1 for a hit, 0 for a miss, and any other integer code
+        for SDK errors. Treat raised exceptions, malformed shapes, and any
+        per-key code outside ``(0, 1)`` as an existence-check failure so
+        callers skip optional PUTs instead of mistaking failed keys for cache
+        misses.
         """
         if not keys:
             return []
         request_label = req_id or "unknown"
+        exists_for_save = getattr(type(self.m_store), "exists_for_save", None)
+        exists_fn = (
+            self.m_store.exists_for_save
+            if callable(exists_for_save) and exists_for_save is not Backend.exists_for_save
+            else self.m_store.exists
+        )
         try:
-            raw_results = self.m_store.exists(keys)
+            raw_results = exists_fn(keys)
         except Exception as e:
             logger.warning(
                 "KV store existence check failed for request %s: type=%s, error=%s",
@@ -491,7 +498,7 @@ class KVTransferThread(threading.Thread):
                 e,
             )
             return None
-        failed = [result for result in results if result < 0]
+        failed = [result for result in results if result not in (0, 1)]
         if failed:
             logger.warning(
                 "KV store existence check failed for request %s: %d/%d keys failed (codes=%s)",
