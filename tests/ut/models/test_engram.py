@@ -570,7 +570,9 @@ def test_engram_gate_numerical_correctness(dim, hc_mult, num_tokens):
     if num_tokens == 0:
         assert result.numel() == 0
     else:
-        torch.testing.assert_close(result, expected, rtol=1e-2, atol=1e-2)
+        # _engram_gate_reference mirrors engram_gate operation-for-operation in
+        # float32 on the same device, so the results must be bitwise identical.
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("rotation_kind", ["none", "2d", "3d"])
@@ -601,7 +603,7 @@ def test_engram_gate_rotation_forms(rotation_kind):
 
     assert result.shape == hidden.shape
     assert result.dtype == hidden.dtype
-    torch.testing.assert_close(result, expected, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
     # rotation must actually change the output vs the unrotated path
     if rotation_kind != "none":
@@ -628,12 +630,16 @@ def test_engram_gate_token_mask(mask_kind):
     result = engram_gate(hidden, key, value, channel_weight, None, mask, 1e-6)
     expected = _engram_gate_reference(hidden, key, value, channel_weight, None, mask, 1e-6)
 
-    torch.testing.assert_close(result, expected, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
-    # When every token is masked, the gate is fully zeroed and the output
-    # collapses to the residual (hidden) alone.
+    # Masked tokens contribute a zero gate, so their rows collapse to the
+    # residual (hidden) alone — exactly, since the gate is masked to 0 before
+    # the residual add.
     if mask_kind == "all_invalid":
         torch.testing.assert_close(result, hidden, rtol=0, atol=0)
+    elif mask_kind == "partial":
+        torch.testing.assert_close(result[1], hidden[1], rtol=0, atol=0)
+        assert not torch.equal(result[0], hidden[0])
 
 
 def test_loader_applies_mxfp8_checkpoint_scales(tmp_path):
