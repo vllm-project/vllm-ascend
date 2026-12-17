@@ -529,12 +529,33 @@ class _SparsePrefillAttention:
         return selected, context
 
 
-# Amortize per-chunk dispatch when a whole dense slice does not fit.
-_DENSE_PREFILL_QUERY_CHUNK = 64
+# Amortize dispatch on the ordinary eager prefill paths.
+_PREFILL_QUERY_CHUNK = 64
 # Keep 16-query gathers for wider histories to limit temporary KV storage.
 _DENSE_PREFILL_MAX_CHUNK_KEYS = 2048
-# Bound one FP32 score tensor to 64 MiB. Logits and softmax need additional storage.
-_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 16 * 1024 * 1024
+# Budgets apply to individual FP32 tensors. Logits and softmax need additional storage.
+_FP32_ELEMENTS_PER_MIB = 1024 * 1024 // torch.float32.itemsize
+_DENSE_PREFILL_MAX_SCORE_ELEMENTS = 64 * _FP32_ELEMENTS_PER_MIB
+_SPARSE_PREFILL_MAX_GATHER_ELEMENTS = 288 * _FP32_ELEMENTS_PER_MIB
+_SPARSE_PREFILL_MAX_HISTORY_ELEMENTS = 18 * _FP32_ELEMENTS_PER_MIB
+
+
+def _prefill_gather_chunk(max_queries, elements_per_query, max_elements):
+    return max(1, min(max_queries, max_elements // max(1, elements_per_query)))
+
+
+def _sparse_prefill_plan(layer, num_queries, seq_len, *, use_c8_indexer):
+    """Choose the shared history read and the expanded candidate gather independently."""
+    candidates = (layer.indexer.budget + 1) * layer.indexer.ratio
+    # Skip the extra index_select when a full read would fetch as many rows or more.
+    reuse = num_queries * candidates > seq_len and seq_len * layer.kv_width <= _SPARSE_PREFILL_MAX_HISTORY_ELEMENTS
+    # C8 Lightning Indexer dispatch requires a full QUERY_CHUNK tile.
+    if use_c8_indexer:
+        return reuse, QUERY_CHUNK
+    chunk = _prefill_gather_chunk(
+        _PREFILL_QUERY_CHUNK, candidates * layer.kv_width, _SPARSE_PREFILL_MAX_GATHER_ELEMENTS
+    )
+    return reuse, chunk
 
 
 def _use_dense_prefill_gemm(layer, query, kv):
@@ -681,8 +702,12 @@ def _attend_eager(
         use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
         use_c8_indexer = all_prefill and layer.use_c8_prefill_li and is_prefill and may_score_groups
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
-        # Keep fused windows and sparse selection on their existing schedule.
-        # With full recall all chunks read overlapping rows from the same history.
+        # Fused sparse attention reads the packed cache directly. Only the ordinary
+        # gather can consume a shared history after selecting sparse candidates.
+        chunk = 1 if verify else QUERY_CHUNK
+        reuse_sparse = False
+        if is_prefill and may_score_groups and layer.use_fp8_cache and not fuse_sparse_prefill:
+            reuse_sparse, chunk = _sparse_prefill_plan(layer, num_queries, seq_len, use_c8_indexer=use_c8_indexer)
         dense_prefill = (
             is_prefill
             and not may_score_groups
@@ -695,6 +720,7 @@ def _attend_eager(
         if (
             reuse_window
             or dense_prefill
+            or reuse_sparse
             or verify
             and (not may_score_groups or seq_len <= (stop - start) * layer.indexer.ratio * (layer.indexer.budget + 1))
         ):
@@ -787,11 +813,10 @@ def _attend_eager(
                 write_output,
             )
             processed_until = loop_stop
-        chunk = 1 if verify else QUERY_CHUNK
         if dense_prefill:
             max_keys = seq_len if layer.indexer is not None else min(seq_len, layer.window)
             if max_keys <= _DENSE_PREFILL_MAX_CHUNK_KEYS:
-                chunk = _DENSE_PREFILL_QUERY_CHUNK
+                chunk = _PREFILL_QUERY_CHUNK
         early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
         sparse_prefill = None
         if use_cann_sparse:
