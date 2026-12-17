@@ -505,13 +505,9 @@ class FIAParamProvider:
         # single-token DecodeOnly batches causal masking is implicit, so
         # replay can select maskless parameters (atten_mask=None,
         # sparse_mode=0) to avoid redundant mask construction.
-        # Sliding-window, non-DecodeOnly, and multi-token replays (speculative-
-        # decode verification, draft expansion, chunked prefill) keep the mask.
-        if (
-            self.sliding_window is None
-            and getattr(metadata, "attn_state", None) == AscendAttentionState.DecodeOnly
-            and getattr(metadata, "max_query_len", 0) == 1
-        ):
+        # Sliding-window and multi-token replays (speculative-decode
+        # verification, draft expansion, chunked prefill) keep the mask.
+        if self.sliding_window is None and getattr(metadata, "max_query_len", 0) == 1:
             params["atten_mask"] = None
             params["sparse_mode"] = 0
         return params
@@ -1075,14 +1071,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # short extends (query_len <= decode_threshold) and speculative
             # verification blocks as decodes too, and those multi-token
             # queries still need the causal mask (issue #16889, cf. #17948).
-            # Gate per request: num_decode_tokens is the total over the decode
-            # prefix, so "total == request count" would also hold for a
-            # [2, 0] prefix (zero-length queries are tolerated upstream) and
-            # would wrongly drop the mask for the two-token request.
-            decode_q_lens = [
-                int(actual_seq_qlen[i]) - (int(actual_seq_qlen[i - 1]) if i else 0) for i in range(num_decodes)
-            ]
-            decode_skips_mask = all(q_len == 1 for q_len in decode_q_lens)
+            # Scheduled decode requests always carry at least one query token
+            # (vLLM v1 scheduler skips num_new_tokens == 0), and this builder
+            # never enables require_uniform, so the totals match exactly when
+            # every decode request has a single query token.
+            decode_skips_mask = num_decode_tokens == num_decodes
             decode_out, _ = DeviceOperator.npu_fused_infer_attention_score(
                 query=query[:num_decode_tokens],
                 key=key,

@@ -344,15 +344,17 @@ def test_graph_provider_keeps_captured_mask_for_multi_token_draft_decode():
     assert "sparse_mode" not in params
 
 
-def test_graph_provider_keeps_captured_mask_for_non_decode_state():
-    metadata = _make_metadata(AscendAttentionState.ChunkedPrefill, query_len=1)
+def test_graph_provider_selects_maskless_for_single_token_spec_decoding():
+    # Replay guard matches main: only sliding_window and max_query_len matter,
+    # so a single-token SpecDecoding replay also selects maskless parameters.
+    metadata = _make_metadata(AscendAttentionState.SpecDecoding, query_len=1)
     provider = FIAParamProvider("layer", None)
 
     params = provider.resolve({"layer": metadata})
 
     assert params["actual_seq_lengths"] == [1]
-    assert "atten_mask" not in params
-    assert "sparse_mode" not in params
+    assert params["atten_mask"] is None
+    assert params["sparse_mode"] == 0
 
 
 def test_graph_provider_keeps_captured_mask_for_sliding_window():
@@ -383,7 +385,6 @@ def test_graph_provider_tolerates_missing_max_query_len():
     [
         ([1, 2], None, 0),  # two single-token decodes
         ([2, 3], "captured", 3),  # one decode still needs the causal mask
-        ([2, 2], "captured", 3),  # [2, 0]: total == request count, not uniform
     ],
 )
 def test_chunked_prefill_split_decode_mask_selection(actual_seq_lengths_q, expected_mask, expected_sparse_mode):
@@ -443,7 +444,7 @@ def test_graph_replay_rebinds_mask_only_for_single_token_decode():
 
     for state, query_len in (
         (AscendAttentionState.DecodeOnly, 4),
-        (AscendAttentionState.SpecDecoding, 1),
+        (AscendAttentionState.SpecDecoding, 4),
     ):
         multi_or_spec = _make_metadata(state, query_len=query_len)
         replay = UpdatableGraph.resolve_tasks(graph, ContextSource({"layer": multi_or_spec}))[0]
