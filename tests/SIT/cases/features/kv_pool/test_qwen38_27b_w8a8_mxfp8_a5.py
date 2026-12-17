@@ -109,7 +109,14 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
         }
         if use_pool:
             manager = stack.enter_context(_pool_manager(backend, case_name))
-            stack.enter_context(patch.dict(os.environ, manager.server_envs))
+            server_envs = dict(manager.server_envs)
+            # A runner may supply physical endpoint resources. Do not replace
+            # them with auto-discovery, matching test_glm5_3_flash_pd.py.
+            if backend == "memcache" and not any(
+                name in os.environ for name in ("ASCEND_LOCAL_COMM_RES", "ASCEND_GLOBAL_RESOURCE_CONFIG")
+            ):
+                server_envs["ASCEND_LOCAL_COMM_RES"] = '{"version":"1.3"}'
+            stack.enter_context(patch.dict(os.environ, server_envs))
             kwargs["kv_transfer_config"] = {
                 "kv_connector": "AscendStoreConnector",
                 "kv_role": "kv_both",
@@ -146,6 +153,9 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
         # Single-node device_urma peer2net/CLOS route selection hangs the
         # memcache local service on A5; force the on-board full-mesh path.
         "TEST_MF_TRANSPORT_FULL_MESH": "1",
+        # The full-mesh data plane also requires 4K HYBM pages; without this
+        # the memcache local service hangs right after the HYBM GVA precheck.
+        "MF_HYBM_ENABLE_4K_PAGE": "1",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
