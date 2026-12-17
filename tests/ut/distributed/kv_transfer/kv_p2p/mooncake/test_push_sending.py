@@ -405,7 +405,7 @@ def test_gqa_push_covers_each_destination_head_and_block_once(worker, p_tp, p_pc
             rank = (0, d_rank, head)
             params = dict(destination_message(rank), block_ids=(remote_blocks,), num_external_tokens=32)
             meta = source_meta(scheduled=32, prompt=32, target=params).push_send_requests["p-request"]
-            writes = []
+            writes: list[tuple[int, int]] = []
             for tp in range(p_tp):
                 worker.tp_rank = tp
                 for pcp in range(p_pcp):
@@ -450,7 +450,7 @@ def test_gqa_push_replicated_heads_build_each_destination_block_once(worker, pre
 
     for head in range(2):
         rank = (0, 0, head)
-        writes = []
+        writes: list[tuple[int, int]] = []
         for tp in range(4):
             worker.tp_rank = tp
             for pcp in range(2):
