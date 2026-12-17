@@ -306,6 +306,7 @@ def test_native_bf16_loading_preserves_tensor_identity_and_values(adapter_module
     snapshots = {name: tensor.clone() for name, tensor in tensors.items()}
     loaded = dict(adapter_modules.weights.iter_draft_weights(iter(tensors.items()), config))
     assert len(loaded) == 62
+    assert loaded["fc.weight"] is tensors["language_model.model.dspark.fc.weight"]
     assert loaded["norm.weight"] is tensors["language_model.model.dspark.final_norm.weight"]
     assert (
         loaded["layers.0.self_attn.q_proj.weight"]
