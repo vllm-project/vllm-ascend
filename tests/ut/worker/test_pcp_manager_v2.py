@@ -45,7 +45,6 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -54,6 +53,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendP
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
+from vllm_ascend.worker.v2.spec_decode.dspine.speculator import AscendDSpineSpeculator
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import aclgraph as aclgraph_module
@@ -1090,21 +1090,16 @@ def test_request_state_cpu_and_numpy_tokens_share_storage() -> None:
 
 class TestPCPSampling(TestCase):
     def test_restore_across_padding_and_draft_layouts(self):
-        cases = [
+        for padded, speculator_cls, method, strided in (
             (False, None, None, False),
             (True, None, None, True),
             (True, AscendDFlashSpeculator, "dflash", False),
             (True, AscendDFlash2Speculator, "dflash", True),
             (True, AscendDSparkSpeculator, "dspark", True),
+            (True, AscendDSpineSpeculator, "dflash", False),
             (True, AscendEagleSpeculator, "eagle3", True),
             (True, AscendMTPSpeculator, "mtp", False),
-        ]
-        if not vllm_version_is("0.34.0"):
-            from vllm_ascend.worker.v2.spec_decode.dspine.speculator import AscendDSpineSpeculator
-
-            cases.append((True, AscendDSpineSpeculator, "dflash", False))
-
-        for padded, speculator_cls, method, strided in cases:
+        ):
             with self.subTest(padded=padded, speculator=speculator_cls, strided=strided):
                 config = _make_pcp_config(CUDAGraphMode.NONE, pipeline_parallel_size=2)
                 if method:
