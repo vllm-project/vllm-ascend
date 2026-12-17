@@ -657,6 +657,20 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             proc.temporal_patch_size,
         )
 
+    def get_max_image_tokens(self) -> int:
+        # Only the token limit controls image resizing. Keep the pixel budget
+        # used to construct dummy inputs separate from encoder cache sizing.
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        images = kwargs.get("images_kwargs") or {}
+        max_tokens = images.get("max_image_tokens", kwargs.get("max_image_tokens"))
+        if max_tokens is None and kwargs.get("max_pixels") is None:
+            return super().get_max_image_tokens()
+
+        proc = self.get_image_processor()
+        if max_tokens is not None and images.get("do_resize", kwargs.get("do_resize", proc.do_resize)):
+            return int(max_tokens)
+        return proc.max_image_tokens
+
     def _get_image_max_pixels(self) -> int:
         mm_kwargs = self.ctx.get_merged_mm_kwargs({})
         if (override := mm_kwargs.get("max_pixels")) is not None:
