@@ -833,7 +833,8 @@ def test_recompute_redispatches_updated_prompt(monkeypatch):
     [
         (False, True, {"max_completion_tokens": 64}, 20, {"max_completion_tokens": 44}),
         (False, True, {"max_completion_tokens": 8}, 3, {"max_completion_tokens": 5}),
-        (True, True, {"max_tokens": 2, "max_completion_tokens": 8}, 1, {"max_tokens": 2, "max_completion_tokens": 7}),
+        (True, True, {"max_tokens": 2, "max_completion_tokens": 5}, 4, {"max_tokens": 2, "max_completion_tokens": 1}),
+        (True, True, {"max_completion_tokens": 2}, None, {"max_completion_tokens": 1}),
         (
             False,
             True,
@@ -878,9 +879,14 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, limits
                 choice["delta" if stream else "message"] = {"content": text}
             else:
                 choice["text"] = text
-            return {"choices": [choice], "usage": {"completion_tokens": used if first else 1}}
+            usage = {"completion_tokens": used if first else 1} if used is not None else None
+            return {"choices": [choice], "usage": usage}
 
         if stream:
+            if chat:
+                role = {"delta": {"role": "assistant", "content": ""}}
+                usage = {"completion_tokens": 0} if used is not None else None
+                yield proxy.encode_response({"choices": [role], "usage": usage}, True)
             yield proxy.encode_response(event("a" if first else "b"), True)
             yield proxy.encode_response(event("", "recomputed" if first else "stop"), True)
             yield DONE
@@ -920,7 +926,8 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, limits
         assert b'"error"' not in result
         if chat:
             events = [json.loads(frame[6:]) for frame in result.split(b"\n\n") if frame.startswith(b"data: {")]
-            assert [event["choices"][0]["delta"]["content"] for event in events] == ["a", "b", ""]
+            deltas = [event["choices"][0]["delta"] for event in events]
+            assert [delta["content"] for delta in deltas if "role" not in delta] == ["a", "b", ""]
     else:
         choice = json.loads(result)["choices"][0]
         assert (choice["message"]["content"] if chat else choice["text"]) == "ab"

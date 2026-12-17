@@ -806,10 +806,6 @@ async def _handle_completions(api: str, request: Request):
         # Record request info for recompute
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
-        # A streaming frame may carry several tokens (--stream-interval > 1),
-        # while the non-streaming count comes from usage.completion_tokens, so
-        # the unit is spelled out in the log field name.
-        completion_count = "completion_frames" if stream_flag else "completion_tokens"
         messages = req_data.get("messages")
         origin_prompt = messages[0].get("content") if messages else req_data.get("prompt")
         # Match vLLM's chat limit precedence on the initial request and every replay.
@@ -829,6 +825,7 @@ async def _handle_completions(api: str, request: Request):
             retry_count = 0
             retry = True
             completion_tokens = 0
+            completion_count = "completion_tokens"
             # Non-streaming replies are assembled into one document instead of
             # one JSON object per frame, so the accumulated document and whether
             # a frame with choices ever arrived are tracked per decoder attempt.
@@ -843,6 +840,7 @@ async def _handle_completions(api: str, request: Request):
                     received_document = False
                     final_document = None
                     attempt_text_offset = next_logprob_offset
+                    attempt_start_tokens = completion_tokens
                     gen = stream_service_response_with_retry(
                         decoder.client,
                         api,
@@ -903,11 +901,15 @@ async def _handle_completions(api: str, request: Request):
                                         changed = True
 
                             stop_reason = choice.get("stop_reason")
-                            # Only streaming responses can have a separate recompute marker.
-                            if stream_flag:
-                                completion_tokens += int(stop_reason != "recomputed" or bool(content))
-                            else:
+                            if not stream_flag:
                                 completion_tokens += reported_tokens or 0
+                            elif reported_tokens is not None:
+                                # Continuous usage is cumulative within each decoder attempt.
+                                completion_tokens = attempt_start_tokens + reported_tokens
+                            elif content or (not delta.get("role") and stop_reason != "recomputed"):
+                                # Without usage, exclude the opening role and empty recompute marker.
+                                completion_count = "estimated_completion_tokens"
+                                completion_tokens += 1
                             if stop_reason == "recomputed":
                                 if not chat_flag and not isinstance(origin_prompt, str):
                                     raise RecomputeUnsupportedError(
