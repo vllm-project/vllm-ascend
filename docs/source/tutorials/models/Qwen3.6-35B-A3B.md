@@ -432,8 +432,6 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and UB communication resources.
-
 #### 5.2.2 Decode Service
 
 Create `run_d.sh` inside the same 950DT container. Set the same NIC and IP as P. D uses device 1, TP=1, DP=1, and HTTP port `30050`. It is a separate service instance, so no cross-node DP rank or DP RPC port is needed.
