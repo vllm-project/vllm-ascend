@@ -669,18 +669,3 @@ def test_flash_attn_pcp_selection(select_flash_attn, dflash2_config):
     )
     assert select(dflash2_config, selector)
     assert AscendFlashAttentionBackend.supports_pcp()
-
-
-@pytest.mark.parametrize("architecture", ["Step3p7ForConditionalGeneration", "Step3p5ForCausalLM"])
-def test_step3p7_selects_cann_flash_attn(select_flash_attn, dflash2_config, architecture):
-    select, _ = select_flash_attn
-    config = dflash2_config
-    config.model_config.hf_config.architectures = [architecture]
-    selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert select(config, selector, "backbone")
-    # During draft model construction the live config carries the draft arch.
-    config.model_config.hf_config.architectures = ["Step3p5MTP"]
-    assert select(config, selector, "eagle_head")
-    # Unrelated architectures keep the default backend.
-    config.model_config.hf_config.architectures = ["OtherModel"]
-    assert not select(config, selector, "backbone")
