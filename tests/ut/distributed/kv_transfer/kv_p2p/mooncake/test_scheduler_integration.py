@@ -40,7 +40,6 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
-from vllm_ascend.utils import vllm_version_is
 
 # Factory registration names -> registered class, mirroring
 # vllm_ascend/distributed/kv_transfer/__init__.py: both load the same V2
@@ -58,12 +57,7 @@ HIT_BOUNDARY_BLOCKS = 4
 @pytest.fixture(autouse=True)
 def _preserve_global_kv_state():
     """Restore the KVCacheSpec registry and prefix-cache hash state on exit."""
-    if vllm_version_is("0.34.0"):
-        from vllm.v1 import kv_cache_spec_registry
-
-        registries = (kv_cache_spec_registry._REGISTRY_KVCACHESPEC_LIST, kv_cache_spec_registry._REGISTRY_ROLE_MANAGERS)
-    else:
-        registries = (KVCacheSpecRegistry._managers, KVCacheSpecRegistry._uniform_types)
+    registries = (KVCacheSpecRegistry._managers, KVCacheSpecRegistry._uniform_types)
     saved_registries = [registry.copy() for registry in registries]
     none_hash_seed = kv_cache_utils._NONE_HASH_SEED
     none_hash = getattr(kv_cache_utils, "NONE_HASH", None)
@@ -83,12 +77,13 @@ def _preserve_global_kv_state():
 @pytest.mark.parametrize("speculative_method", [None, "mtp", "dspark"])
 def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_connector, block_size, monkeypatch):
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
-    if kv_connector not in KVConnectorFactory._registry:
-        KVConnectorFactory.register_connector(
-            kv_connector,
-            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
-            CONNECTOR_CLASSES[kv_connector],
-        )
+    # Exercise the Ascend implementation even when vLLM has registered the same name.
+    KVConnectorFactory._registry.pop(kv_connector, None)
+    KVConnectorFactory.register_connector(
+        kv_connector,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        CONNECTOR_CLASSES[kv_connector],
+    )
     config = create_vllm_config(
         max_num_batched_tokens=2 * block_size,
         block_size=block_size,

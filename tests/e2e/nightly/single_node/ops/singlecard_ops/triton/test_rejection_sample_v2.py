@@ -516,6 +516,56 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
+@pytest.mark.parametrize("has_draft_logits", [True, False])
+@torch.inference_mode()
+def test_block_entropy_uses_each_prefix_threshold(has_draft_logits):
+    # Both orders give h_2 = 0.5. Only the uniform row's threshold underflows.
+    certain = torch.tensor([0.0, -float("inf")], device="npu")
+    uniform = torch.zeros_like(certain)
+    inputs = _build_rejection_sample_inputs(certain, certain, 2, 1.0, num_trials=64)
+    if not has_draft_logits:
+        inputs["draft_logits_cache"] = None
+    rows = inputs["target_logits"].view(-1, 3, 2)
+    options = dict(num_speculative_steps=2, use_block_verification=True, posterior_threshold=1.0, posterior_alpha=200.0)
+
+    # h_1 = 0 must stay ineligible even when threshold * u rounds to zero.
+    rows[:, 0] = uniform
+    _, block_counts = rejection_sample(**inputs, **options, use_entropy_verify=False)
+    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
+    torch.testing.assert_close(counts, block_counts)
+    assert set(counts.tolist()) == {1, 3}
+    assert (tokens[counts == 1, 0] == 1).all()
+
+    # Move the high entropy to the last draft. The entire prefix now passes.
+    rows[:, 0] = certain
+    rows[:, 1] = uniform
+    tokens, counts = rejection_sample(**inputs, **options, use_entropy_verify=True)
+    assert (counts == 3).all()
+    assert (tokens[:, :2] == 0).all()
+
+
+@torch.inference_mode()
+def test_block_entropy_preserves_prefix_scaled_recovery():
+    draft = torch.tensor([1.0, 0.0, 0.0], device="npu").log()
+    target = torch.tensor([0.5, 0.5, 0.0], device="npu").log()
+    inputs = _build_rejection_sample_inputs(target, draft, 2, 1.0, num_trials=16)
+    inputs["target_logits"][1::3] = torch.tensor([0.0, 0.5, 0.5], device="npu").log()
+    inputs["draft_logits_cache"][:, 1] = torch.tensor([0.7, 0.3, 0.0], device="npu").log()
+    # h_1 = 1/3 exceeds the fixed threshold. At the rejected second token,
+    # only token 2 has positive mass in 0.5 * target - draft.
+    tokens, counts = rejection_sample(
+        **inputs,
+        num_speculative_steps=2,
+        use_block_verification=True,
+        use_entropy_verify=True,
+        posterior_threshold=0.25,
+        posterior_alpha=0.0,
+    )
+    assert (counts == 2).all()
+    assert (tokens[:, 0] == 0).all()
+    assert (tokens[:, 1] == 2).all()
+
+
 def _accepted_prefix(target_probs, draft_probs, draft_tokens, uniforms, *, thresholds=None):
     """Return accepted draft count, excluding the recovery/bonus token.
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Qwen3.8 unified C8 architecture, A5 MXFP8 backend, and A2/A3 INT8 contracts."""
+"""Qwen QSA cache layout, weight loading and dispatch for C4 and C8."""
 
 import ctypes
 from dataclasses import replace
@@ -11,15 +11,18 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 
 from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
+from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
-from vllm_ascend.models.qwen4_exp import qsa, union_layout
+from vllm_ascend.models.qwen4_exp import oscar, qsa, union_layout
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
     QSAKVCacheFormat,
+    QSAMXFP4Spec,
     QSAMXFP8Spec,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
@@ -44,35 +47,66 @@ def test_int8_recipe_is_recognized():
     indexer = resolve_qsa_indexer_format(quant, prefix, main_format=fmt)
     assert fmt is QSAKVCacheFormat.INT8_C8
     assert indexer is QSAIndexerFormat.INT8_DYNAMIC
+    assert fmt.gbsa_metadata == ("qsa_c8_gbsa_metadata", 7)
+    assert indexer.quant_mode == 2
 
 
-def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
+@pytest.mark.parametrize("recipe", [None, "QK_FP8_DYNAMIC", "QK_INT8_DYNAMIC"])
+def test_c4_rejects_missing_or_incompatible_recipes(recipe):
+    prefix = "model.layers.3.self_attn"
+    checkpoint = "model.language_model.layers.3.self_attn"
+    quant = SimpleNamespace(quant_description={})
+    if recipe is not None:
+        quant.quant_description[f"{checkpoint}.quant_type"] = recipe
+        quant.quant_description[f"{checkpoint}.indexer.quant_type"] = recipe
+    with pytest.raises(ValueError, match="QSA MXFP4"):
+        resolve_qsa_kv_cache_format(quant, prefix, effective_cache_dtype="mxfp4")
+
+    quant.quant_description[f"{checkpoint}.quant_type"] = "QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL"
+    fmt = resolve_qsa_kv_cache_format(quant, prefix, effective_cache_dtype="mxfp4")
+    with pytest.raises(ValueError, match="QK_MXFP4_DYNAMIC"):
+        resolve_qsa_indexer_format(quant, prefix, main_format=fmt)
+
+
+def test_c4_skip_layer_bypasses_checkpoint_requirements():
+    prefix = "model.mtp.layers.48.self_attn"
+    cache = SimpleNamespace(kv_cache_dtype_skip_layers=["48"])
+    fmt = resolve_qsa_kv_cache_format(None, prefix, effective_cache_dtype="mxfp4", cache_config=cache)
+    assert fmt is QSAKVCacheFormat.BF16
+    assert resolve_qsa_indexer_format(None, prefix, main_format=fmt, cache_config=cache) is QSAIndexerFormat.BF16
+
+
+def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_size=1, compress_ratio=4):
     prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
+    mxfp = "MXFP4" if cache_dtype == "mxfp4" else "MXFP8"
     quant = SimpleNamespace(
         quant_description={
-            f"{prefix}.quant_type": "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",
-            f"{prefix}.indexer.quant_type": "QK_FP8_DYNAMIC",
+            f"{prefix}.quant_type": f"QK_{mxfp}_DYNAMIC_V_{mxfp}_PER_CHANNEL",
+            f"{prefix}.indexer.quant_type": "QK_MXFP4_DYNAMIC" if cache_dtype == "mxfp4" else "QK_FP8_DYNAMIC",
         }
     )
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
-            cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if cache_dtype == "mxfp8" else []
+            cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if draft else []
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=dcp_size, decode_context_parallel_size=dcp_size),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
     )
 
     def init_indexer(self, **kwargs):
         torch.nn.Module.__init__(self)
         self.index_head_dim = 128
+        self.compress_ratio = compress_ratio
         self.raw_key_cache = SimpleNamespace()
         self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
 
     def init_attention(self, *, prefix, quant_config, **kwargs):
         torch.nn.Module.__init__(self)
+        self.attn_output_gate = False
         self.head_dim = 256
         self.num_kv_heads = heads
+        self.total_num_kv_heads = heads
         self.kv_cache_dtype = "auto"
         self.kv_cache_torch_dtype = torch.bfloat16
         self.attn_backend = qsa.AscendQSABackend
@@ -86,6 +120,36 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
     return layer, config
 
 
+def test_oscar_checkpoint_rotations():
+    # Non-symmetric permutations distinguish the exported weights from their transposes.
+    qk = torch.eye(4)[[2, 0, 3, 1]]
+    vo = torch.eye(4)[[1, 2, 0, 3]]
+    weights = {"q_rot": qk.T, "k_rot": qk.T, "v_rot": vo.T, "o_rot": vo}
+    layer = torch.nn.Module()
+    oscar.register_oscar_rotations(layer, {f"attn.{name}": "FLOAT" for name in weights}, "attn", 4)
+    with pytest.raises(ValueError, match="Missing or non-finite.*q_rot"):
+        oscar.validate_oscar_rotations(layer)
+    layer.load_state_dict(weights)
+    oscar.validate_oscar_rotations(layer)
+    q, k, v = torch.arange(12, dtype=torch.bfloat16).reshape(3, 1, 4)
+    qr, kr, vr = oscar.rotate_oscar_qkv(layer, q, k, v)
+    for actual, original, rotation in ((qr, q, qk), (kr, k, qk), (vr, v, vo)):
+        torch.testing.assert_close(actual, (original.float() @ rotation).bfloat16())
+    oscar.restore_oscar_output_(layer, vr)
+    torch.testing.assert_close(vr, v)
+
+
+@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
+def test_dcp_rejects_separate_mx_scale_caches(monkeypatch, cache_dtype):
+    with pytest.raises(NotImplementedError, match=f"separate {cache_dtype.upper()} K/V scale caches"):
+        _make_qsa(monkeypatch, cache_dtype=cache_dtype, dcp_size=4)
+
+
+def test_dcp_rejects_mismatched_compression_ratio(monkeypatch):
+    with pytest.raises(ValueError, match="compression ratio 4"):
+        _make_qsa(monkeypatch, cache_dtype="auto", dcp_size=4, compress_ratio=8)
+
+
 def test_bf16_qsa_cache_planning(monkeypatch):
     layer, config = _make_qsa(monkeypatch, cache_dtype="auto")
     config.compilation_config = SimpleNamespace(static_forward_context={"target": layer})
@@ -95,25 +159,32 @@ def test_bf16_qsa_cache_planning(monkeypatch):
     assert layer.get_kv_cache_spec(config).dtype == torch.bfloat16
 
 
-def test_qsa_cache_planning_with_bf16_draft(monkeypatch):
-    target, _ = _make_qsa(monkeypatch)
-    draft, config = _make_qsa(monkeypatch, draft=True)
+@pytest.mark.parametrize(
+    "cache_dtype,kv_format,index_fmt,spec,index_bytes",
+    [
+        ("mxfp8", QSAKVCacheFormat.MXFP8_C8, QSAIndexerFormat.FP8_E4M3, QSAMXFP8Spec, 132),
+        ("mxfp4", QSAKVCacheFormat.MXFP4_C4, QSAIndexerFormat.MXFP4, QSAMXFP4Spec, 68),
+    ],
+)
+def test_qsa_cache_planning_with_bf16_draft(monkeypatch, cache_dtype, kv_format, index_fmt, spec, index_bytes):
+    target, _ = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
+    draft, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, draft=True)
     draft.is_draft_layer = True
     config.compilation_config = SimpleNamespace(static_forward_context={"target": target, "draft": draft})
     specs = attn_utils_v2.get_kv_cache_spec(config)
 
-    assert config.cache_config.cache_dtype == "mxfp8"
-    assert target.qsa_kv_format is QSAKVCacheFormat.MXFP8_C8
-    assert target.indexer.qsa_indexer_format is QSAIndexerFormat.FP8_E4M3
-    assert isinstance(specs["target"], QSAMXFP8Spec)
+    assert config.cache_config.cache_dtype == cache_dtype
+    assert target.qsa_kv_format is kv_format
+    assert target.indexer.qsa_indexer_format is index_fmt
+    assert isinstance(specs["target"], spec)
     assert not specs["target"].supports_layerwise_reuse
     cache = target.indexer.compressed_key_cache
-    assert (cache.dtype, cache.head_size) == (torch.uint8, 132)
+    assert (cache.dtype, cache.head_size) == (torch.uint8, index_bytes)
 
     assert draft.qsa_kv_format is QSAKVCacheFormat.BF16
     assert draft.indexer.qsa_indexer_format is QSAIndexerFormat.BF16
     assert specs["draft"].is_draft and specs["draft"].dtype == torch.bfloat16
-    assert not isinstance(specs["draft"], QSAMXFP8Spec)
+    assert not isinstance(specs["draft"], spec)
     cache = draft.indexer.compressed_key_cache
     assert (cache.dtype, cache.head_size) == (torch.bfloat16, 128)
 
@@ -126,21 +197,29 @@ def _three_block_config(groups):
     return config
 
 
-def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
+@pytest.mark.parametrize("cache_dtype,dtype,width", [("mxfp8", torch.float8_e4m3fn, 256), ("mxfp4", torch.uint8, 128)])
+def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtype, width):
     groups = _groups()
-    layer, config = _make_qsa(monkeypatch)
+    layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
     groups[0].kv_cache_spec = layer.get_kv_cache_spec(config)
     groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
     config = _three_block_config(groups)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     for name in groups[0].layer_names:
         k, v, ks, vs = caches[name]
-        assert k.dtype == v.dtype == torch.float8_e4m3fn
+        assert k.dtype == v.dtype == dtype
+        assert k.shape == v.shape == (6, 128, 1, width)
+        assert v.data_ptr() == k.data_ptr() + k[0].numel()
+        assert k[2].data_ptr() - k.data_ptr() == layout.region("r0").block_stride
         assert ks.shape == (6, 128, 1, 8)
         assert vs.shape == (6, 2, 1, 512)
         assert ks.is_contiguous() and vs.is_contiguous()
     name = groups[0].layer_names[0]
     _, receiver, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    # A transfer to QSA pages 4/5 must leave the GDN state in block 0 intact.
+    conv, ssm = receiver[groups[3].layer_names[0]]
+    conv[0].fill_(7)
+    ssm[0].fill_(9)
     for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
         shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_spec, src)
         page_bytes = src[0].numel() * src.element_size()
@@ -166,17 +245,20 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
                 ctypes.memmove(int(dst_addr), int(src_addr), int(length))
         assert torch.all(dst[4:6].view(torch.uint8) == tag)
     assert layout.region("qsa_k_scale").page_size_bytes == 256 * 8
+    assert torch.all(conv[0] == 7) and torch.all(ssm[0] == 9)
 
 
-def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> None:
+@pytest.mark.parametrize("cache_dtype,width", [("mxfp8", 256), ("mxfp4", 128)])
+def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, cache_dtype, width):
     groups = _groups()
-    layer, config = _make_qsa(monkeypatch, heads=2)
+    layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, heads=2)
     main = groups[0]
     bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
     specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_spec(config))
+    assert specs[main.layer_names[0]].state_content_bytes == 2 * (width + 8)
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
-    all_c8 = build_qwen4_kv_cache_layout(groups, num_blocks=3)
-    assert all_c8 is not None
+    all_mxfp = build_qwen4_kv_cache_layout(groups, num_blocks=3)
+    assert all_mxfp is not None
     for name in main.layer_names[1:]:
         specs[name] = bf16
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
@@ -184,10 +266,10 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
     monkeypatch.setattr(config, "kv_cache_layout", "HND", raising=False)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     k, v, ks, vs = caches[main.layer_names[0]]
-    assert k.shape == v.shape == (6, 2, 128, 256)
+    assert k.shape == v.shape == (6, 2, 128, width)
     assert ks.shape == (6, 2, 128, 8)
     assert vs.shape == (6, 2, 2, 512)
-    assert layout.slot_backing_size == all_c8.slot_backing_size
+    assert layout.slot_backing_size == all_mxfp.slot_backing_size
     for name in main.layer_names[1:]:
         key, value = caches[name]
         assert key.shape[2] == value.shape[2] == 128
@@ -198,40 +280,98 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
         _allocate_mrv2_kv_cache(config, monkeypatch)
 
 
+@pytest.mark.parametrize("tp_size,rank,head", [(2, 1, 1), (4, 1, 0), (4, 2, 1)])
+def test_mxfp4_v_scale_validates_global_channels_before_tp(monkeypatch, tp_size, rank, head):
+    from vllm_ascend.quantization.methods.kv_cache import mxfp_c8
+
+    monkeypatch.setattr(mxfp_c8, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(mxfp_c8, "get_tensor_model_parallel_rank", lambda: rank)
+    owner, _ = _make_qsa(monkeypatch, cache_dtype="mxfp4")
+    owner.total_num_kv_heads = 2
+    scale = owner.attn.v_cache_scale
+    channels = (torch.arange(2 * owner.head_dim) % 11 + 120).to(torch.uint8).view(-1, 1)
+    for invalid in (channels.float(), channels[: owner.head_dim], channels[:1]):
+        with pytest.raises(ValueError, match="fa_v.scale"):
+            scale.weight_loader(scale, invalid)
+    scale.weight_loader(scale, channels)
+    torch.testing.assert_close(scale, channels.view(2, -1)[head])
+
+
+@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
+def test_qsa_mx_rejects_invalid_cache_before_rebinding(monkeypatch, cache_dtype):
+    layer, _ = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
+    original = torch.empty(0)
+    layer.kv_cache = original
+    for invalid in (torch.empty(4), (torch.empty(0), torch.empty(0))):
+        with pytest.raises(ValueError, match="K/V and two scale caches"):
+            layer.bind_kv_cache(invalid)
+        assert layer.kv_cache is original
+
+
+def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypatch):
+    layer, _ = _make_qsa(monkeypatch, draft=True, heads=2)
+    block_size, width = 4, layer.num_kv_heads * layer.head_dim
+    # Keep padding between blocks so a contiguous reshape would address the wrong rows.
+    storage = torch.zeros(3, 2 * block_size * width + 16, dtype=torch.bfloat16)
+    cache = storage[:, :-16].view(3, 2, block_size, width)
+    layer.bind_kv_cache(cache)
+    key, value = layer.kv_cache
+    assert key.shape == value.shape == (3, block_size, layer.num_kv_heads, layer.head_dim)
+    key.fill_(1)
+    value.fill_(2)
+    assert torch.all(cache[:, 0] == 1) and torch.all(cache[:, 1] == 2)
+    assert not storage[:, -16:].any()
+
+    views = layer.kv_cache
+    layer.bind_kv_cache(views)
+    assert layer.kv_cache is views
+    layer.hisparse_cache = Mock()
+    layer.bind_kv_cache(cache)
+    assert layer.kv_cache is cache
+
+
 @pytest.mark.parametrize("hnd", [False, True])
-def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
+@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
+def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
-    owner, _ = _make_qsa(monkeypatch, heads=2)
+    owner, _ = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
     with pytest.raises(ValueError, match="static E8M0"):
         owner.process_weights_after_loading()
     scale = owner.attn.v_cache_scale
     channels = (torch.arange(scale.numel()) % 11 + 120).to(torch.uint8)
+    if cache_dtype == "mxfp4":
+        owner._qsa_model_dtype = torch.float16
+    channels[1] = 111  # The reciprocal 2**16 would overflow FP16.
     scale.copy_(channels)
     owner.process_weights_after_loading()
+    assert owner.v_cache_scale_reciprocal[1].float() == 2**16
     cache = torch.zeros(6, 2, 2, 512, dtype=torch.uint8)
-    key = torch.empty((6, 2, 128, 256) if hnd else (6, 128, 2, 256), device="meta")
+    width = 128 if cache_dtype == "mxfp4" else 256
+    shape = (6, 2, 128, width) if hnd else (6, 128, 2, width)
+    key = torch.empty(shape, dtype=owner.kv_cache_torch_dtype, device="meta")
 
     def packed(values):
         paired = values.view(2, owner.head_dim).repeat_interleave(2, dim=-1)
         return paired.unsqueeze(1 if hnd else 0).expand_as(cache)
 
     expected = packed(channels)
-    context = {"gbsa": owner}
-    bind_kv_cache_to_layers({"gbsa": (key, key, torch.empty(1), cache)}, context)
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
-    runner.compilation_config = SimpleNamespace(static_forward_context=context)
-    runner._fill_c8_mxfp_v_scale_caches()
+    alias, _ = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
+    alias.kv_sharing_target_layer_name = "gbsa"
+    context = {"gbsa": owner, "alias": alias}
+    views = (key, key, torch.empty(1), cache)
+    bind_kv_cache_to_layers({"gbsa": views, "alias": views}, context)
+    assert owner.kv_cache is alias.kv_cache is views
+    assert owner.static_kv_cache_components == alias.static_kv_cache_components == (3,)
+    assert not hasattr(alias, "mxfp_v_scale")
     assert torch.equal(cache, expected)
-    assert not runner._c8_mxfp_v_scale_caches[0].refill_on_reuse
+    assert not owner.mxfp_v_scale.shared_pages
     reciprocal = owner.v_cache_scale_reciprocal
     before = reciprocal.clone()
     scale.add_(1)
     scale[0] = 0
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=True)
+    refresh_mxfp_v_scales(context.values(), kv_resident=True)
     assert reciprocal.data_ptr() == owner.v_cache_scale_reciprocal.data_ptr()
     assert reciprocal[0] == 1 and torch.equal(reciprocal[1:], before[1:] / 2)
     updated = channels + 1
@@ -241,49 +381,66 @@ def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     # A weights-only wake must defer page writes until the KV pool is mapped.
     cache.zero_()
     scale.zero_()
-    runner.restore_c8_mxfp_scale_weights()
+    restore_mxfp_v_scales(context.values(), ["weights"])
     assert torch.equal(scale, updated)
     # An explicitly loaded all-zero calibration is valid, unlike discarded memory.
     scale.zero_()
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=False)
+    refresh_mxfp_v_scales(context.values(), kv_resident=False)
     assert torch.all(reciprocal == 1)
     scale.copy_(channels)
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=False)
+    refresh_mxfp_v_scales(context.values(), kv_resident=False)
     assert torch.equal(reciprocal, before)
     assert torch.count_nonzero(cache) == 0
     scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    restore_mxfp_v_scales(context.values(), ["kv_cache"])
+    assert torch.count_nonzero(scale) == 0
     assert torch.equal(cache, expected)
 
 
-def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
+@pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both", None])
+def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cache_dtype, role):
     # The padded table exceeds the page budget, but its active columns fit.
     table = torch.zeros(20, 2048, dtype=torch.int32)
     lengths = torch.full((20,), 131072, dtype=torch.int32)
+    starts = torch.linspace(0, 635, 21, dtype=torch.int32)
     common = SimpleNamespace(
         pcp_context=None,
         is_prefilling=torch.ones(20, dtype=torch.bool),
-        query_start_loc_cpu=torch.linspace(0, 635, 21, dtype=torch.int32),
+        query_start_loc_cpu=starts,
+        query_start_loc=starts,
         num_actual_tokens=635,
         num_reqs=20,
         seq_lens_cpu_upper_bound=lengths,
     )
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
-    layer, config = _make_qsa(monkeypatch)
+    layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
     builder.kv_cache_spec = layer.get_kv_cache_spec(config)
-    builder.vllm_config = SimpleNamespace(
-        attention_config=config.attention_config,
-        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
-    )
+    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnector", kv_role=role) if role else None
+    builder.vllm_config = config
     monkeypatch.setattr(
         qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
         "build",
-        lambda *a, **kw: SimpleNamespace(block_table=table, num_actual_tokens=635),
+        lambda *a, **kw: SimpleNamespace(
+            block_table=table, num_actual_tokens=common.num_actual_tokens, slot_mapping=torch.arange(640)
+        ),
     )
+    if role != "kv_producer":
+        # Mix a single-token prompt tail and longer prefills with one decode row.
+        starts[1], starts[-2] = 1, 634
+        common.is_prefilling[-1] = False
+        meta = builder.build(0, cast(Any, common))
+        assert meta.qsa_request_plan is None
+        assert torch.equal(meta.qsa_request_cu_q, starts)
+        return
     meta = builder.build(0, cast(Any, common))
     assert meta.qsa_step_union_active_cols == 1024
     assert meta.qsa_step_union_superset_ok
-    meta.slot_mapping = torch.arange(635)
+    assert meta.slot_mapping.numel() == 635
+    common.num_actual_tokens = 641
+    with pytest.raises(ValueError, match="slot mapping is shorter"):
+        builder.build(0, cast(Any, common))
+    common.num_actual_tokens = 635
     rows = torch.zeros(635, dtype=torch.int32)
     side = SimpleNamespace(seq_lens=lengths.clone(), logical_positions=rows, token_to_req=rows)
     layer.kv_cache = (torch.empty(1024),)
@@ -336,3 +493,53 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
     assert result is output
     assert torch.equal(output, torch.zeros_like(output))
     quantize.assert_not_called()
+
+
+@pytest.mark.parametrize("hnd", [False, True])
+def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
+    from tests.ut.model_executor.warmup.helpers import make_registry
+    from vllm_ascend.ops.triton.qwen4_exp import union_cache
+
+    heads, dim = 2, 192
+    shape = (heads, 128, dim // 2) if hnd else (128, heads, dim // 2)
+    # K and V are views into differently padded pools.
+    k = torch.empty(2, 2, *shape, dtype=torch.uint8)[:, 0]
+    v = torch.empty(2, 3, *shape, dtype=torch.uint8)[:, 0]
+    restore = union_cache.union_restore
+    registry = make_registry()
+    layers = [SimpleNamespace(index=i, head_dim=dim) for i in range(2)]
+    with registry.activate():
+        for layer in layers:
+            restore.register_warmup(layer, torch.bfloat16)
+    # Cache binding follows construction. Equal layouts should compile only once.
+    for layer in layers:
+        layer.kv_cache = (k, v)
+    kernel = Mock()
+    monkeypatch.setattr(restore, "kernel", kernel)
+    monkeypatch.setattr(union_cache, "_union_grid", lambda tasks: (tasks,))
+    monkeypatch.setattr("vllm.distributed.is_global_first_rank", lambda: False)
+    registry.warmup()
+    kernel.warmup.assert_called_once()
+    args, meta = kernel.warmup.call_args
+    assert (args[0].dtype, args[1].dtype) == (torch.int64, torch.int32)
+    assert (meta["HEADS"], meta["HND"], meta["DIM"]) == (heads, hnd, dim)
+    assert (meta["K_PAGE_STRIDE"], meta["V_PAGE_STRIDE"]) == (k.stride(0), v.stride(0))
+
+
+def test_mxfp4_writers_reject_missing_rows_before_launch():
+    from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import store_mxfp4_indexer_keys, store_qsa_mxfp4_kv
+    from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
+
+    slots = torch.arange(2)
+    keys = torch.empty(1, 32, 1, 64, dtype=torch.uint8)
+    scales = torch.empty(1, 32, 1, 2, 2, dtype=torch.float8_e8m0fnu)
+    with pytest.raises(ValueError, match="one slot per compressed key row"):
+        store_mxfp4_indexer_keys(torch.empty(2, 128), keys, scales, slots[:1])
+
+    row = torch.empty(1, 1, 256)
+    cache = torch.empty(1, 128, 1, 128, dtype=torch.uint8)
+    ks = torch.empty(1, 128, 1, 8, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="K/V row for every slot"):
+        store_qsa_mxfp4_kv(row, row, torch.ones(256), cache, cache, ks, slots, is_hnd=False)
+    with pytest.raises(ValueError, match="K/V row for every destination"):
+        materialize_prepared_pages((cache, cache, ks, ks), (row.expand(2, -1, -1), row), slots[:1], slots)
