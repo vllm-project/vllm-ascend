@@ -44,6 +44,9 @@ from vllm_ascend.ops.triton.fla.utils import (
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
 # Keep this aligned with solve_tril.LARGE_BLOCK_T in ops/triton/fla/solve_tril.py.
@@ -1349,6 +1352,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self._pad_decode_metadata(attn_metadata, graph_request_count)
             non_spec_conv1d_cache_indices = attn_metadata.non_spec_state_indices_tensor
         # Attach once, using the final graph-stable Tensor references.
+        if _QWEN4_RL_ALIGNMENT:
+            if (num_prefills and prefill_query_start_loc is not None and prefill_query_start_loc_cpu is not None
+                    and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")):
+                from q4_recurrent import prefill_layout
+                attn_metadata.q4_recur_layout = prefill_layout(prefill_query_start_loc, int(prefill_query_start_loc_cpu[-1]))
+                from q4_phase_gdn import make_plan, scheduler_spans
+                spans = scheduler_spans.get()
+                if spans is not None:
+                    attn_metadata.q4_phase_plan = make_plan(spans, prefill_query_start_loc_cpu.diff().tolist(),
+                                                            num_decodes, prefill_query_start_loc)
         self._attach_non_spec_prefill_metadata(
             attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
         )

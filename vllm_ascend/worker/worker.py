@@ -139,6 +139,9 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
 else:
@@ -671,6 +674,11 @@ class NPUWorker(GPUWorker):
         # non-expert linears in fp32; A2/A3 keep their default dispatch.
         # Never override an explicit user configuration: apply only when
         # neither cube_math_type nor allow_hf32 has been set.
+        if _QWEN4_RL_ALIGNMENT:
+            import torch_npu as q4n
+            q4n.npu.set_deterministic_level(3)
+            assert q4n._C._npu_get_deterministic_level() == 3 and torch.are_deterministic_algorithms_enabled()
+            print('Q4_LEVEL', __file__, __import__('os').getpid(), torch.npu.current_device(), q4n._C._npu_get_deterministic_level(), flush=True)
         if is_950() and torch.npu.matmul.cube_math_type is None and not torch.npu.matmul.allow_hf32:
             # KEEP_DTYPE selects the cube implementation for fp32/ND matmul
             # while keeping fp32 inputs (no hf32 downcast).

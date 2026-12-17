@@ -13,6 +13,11 @@ import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
+if _QWEN4_RL_ALIGNMENT:
+    import q4_capped_textgr
 from vllm.logger import logger
 from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
@@ -287,19 +292,27 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             w_down = down.weight.detach()
             w_gate = None
-        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
-            hidden_states.unsqueeze(0),
-            w_down,
-            self.input_mix_weight_up.weight.detach(),
-            w_gate=w_gate,
-            channels=self.hc_count,
-            gamma=self._textgr_gamma,
-            eps=self.config.rms_norm_eps,
-            need_backward=False,
-        )
-        mixed = outputs[0]
-        injection = outputs[1].squeeze(0) if self.use_combine else None
-        return hidden_states, mixed.squeeze(0), injection
+        if _QWEN4_RL_ALIGNMENT:
+            mixed, inject = torch.ops.q4_a5.textgr_capped(
+                hidden_states, w_down, self.input_mix_weight_up.weight.detach(), w_gate,
+                self._textgr_gamma, self.hc_count, self.config.rms_norm_eps, 128,
+            )
+            injection = inject if self.use_combine else None
+            return hidden_states, mixed, injection
+        else:
+            outputs = torch.ops.cann_ops_transformer.text_gated_residual(
+                hidden_states.unsqueeze(0),
+                w_down,
+                self.input_mix_weight_up.weight.detach(),
+                w_gate=w_gate,
+                channels=self.hc_count,
+                gamma=self._textgr_gamma,
+                eps=self.config.rms_norm_eps,
+                need_backward=False,
+            )
+            mixed = outputs[0]
+            injection = outputs[1].squeeze(0) if self.use_combine else None
+            return hidden_states, mixed.squeeze(0), injection
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
