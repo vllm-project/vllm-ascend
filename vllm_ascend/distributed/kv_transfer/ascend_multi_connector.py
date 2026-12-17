@@ -40,6 +40,31 @@ if TYPE_CHECKING:
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
 
+def _is_hisparse_decode_writeback(transfer, children, parallel) -> bool:
+    """Keep Pull as the only external loader. Store observes completed Decode blocks."""
+    if transfer.kv_role != "kv_consumer" or any(child.get("kv_role") != "kv_consumer" for child in children):
+        return False
+    if [child.get("kv_connector") for child in children] != [
+        "HiSparseConnector",
+        "MooncakeConnectorV2",
+        "AscendStoreConnector",
+    ]:
+        return False
+    pd = children[1].get("kv_connector_extra_config") or {}
+    store = children[2].get("kv_connector_extra_config") or {}
+    return (
+        pd.get("transfer_backend") == "memfabric"
+        and not pd.get("use_layerwise", False)
+        and store.get("backend") == "mooncake_memfabric"
+        and store.get("save_decode_cache") is True
+        and not store.get("enable_lookup", False)
+        and "store_tp_size" not in store
+        and parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+    )
+
+
 class AscendMultiConnector(MultiConnector, SupportsHMA):
     _async_restore_source: "HiSparseConnector | None" = None
 
@@ -136,13 +161,19 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
-        if colocated_pair <= names:
+        self._hisparse_decode_writeback = False
+        if colocated_pair <= names and _is_hisparse_decode_writeback(transfer, children, vllm_config.parallel_config):
+            shared_host = getattr(kv_cache_config, "hisparse_shared_host_pool", False)
+            if vllm_config.speculative_config is not None or shared_host:
+                raise ValueError("HiSparse Decode writeback requires private Host pages and no draft model.")
+            self._hisparse_decode_writeback = True
+        elif colocated_pair <= names:
             # Both children share the local Host Source and Indexer import path.
             # Reject other transfer topologies before creating any child.
             if transfer.kv_role != "kv_both" or any(child.get("kv_role") != "kv_both" for child in children):
                 raise ValueError(
                     "HiSparse with AscendStore requires kv_role='kv_both' on MultiConnector and all children. "
-                    "PD disaggregation is unsupported."
+                    "PD disaggregation is unsupported outside the MemFabric Pull writeback topology."
                 )
             if names != colocated_pair:
                 raise ValueError(
@@ -315,6 +346,13 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             provider.wait_for_layer_reuse(layer_idx)
 
     def shutdown(self) -> None:
+        if self._hisparse_decode_writeback:
+            source, pull, store = self._connectors
+            # Both transports reference the same pages. Keep the owner live on either shutdown failure.
+            pull.shutdown()
+            store.shutdown()
+            source.shutdown()
+            return
         if self._hisparse_store_shutdown_order is not None:
             store_index, hisparse_index = self._hisparse_store_shutdown_order
             # Join the Store's transfers before freeing HiSparse Host memory.
