@@ -12,13 +12,23 @@ pytest.importorskip(
     reason="HY4 Flash requires the paired vLLM main revision",
 )
 
+from vllm.utils.mem_constants import MiB_bytes  # noqa: E402
+
 from vllm_ascend.models.hy_v4_flash import attention  # noqa: E402
 from vllm_ascend.models.hy_v4_flash import attention_backend as backend  # noqa: E402
+
+# Keep the reference workload independent of the backend's tuning constants.
+_GROUP_SIZE = 4
+_RECALL_GROUPS = 512  # Includes the query's own group.
+_RECALL_KEYS = _GROUP_SIZE * _RECALL_GROUPS
+_FIRST_SPARSE_LENGTH = _RECALL_KEYS + 1
+_HISTORY_LIMIT = 8192  # Rows in the shared history at the standard HY4 KV width.
+_PREFIX = 7
 
 
 def _layer(indexed=True):
     return SimpleNamespace(
-        indexer=SimpleNamespace(ratio=4, budget=511) if indexed else None,
+        indexer=SimpleNamespace(ratio=_GROUP_SIZE, budget=_RECALL_GROUPS - 1) if indexed else None,
         window=5,
         scale=0.5,
         kv_width=4,
@@ -53,14 +63,17 @@ def _reference(layer, query, history):
     return torch.stack(rows).to(query.dtype)
 
 
-def _run(layer, n, *, prefix=7, verify=False, reuse_output=False):
+def _run(layer, n, *, prefix=_PREFIX, verify=False, reuse_output=False):
     rng = torch.Generator().manual_seed(42)
-    query = torch.randn(n, 2, 4, generator=rng).bfloat16()
-    history = torch.randn(n + prefix, 4, generator=rng)
+    heads = layer.learnable_sink_param.numel()
+    block_size = 64
+    query = torch.randn(n, heads, layer.kv_width, generator=rng).bfloat16()
+    history = torch.randn(n + prefix, layer.kv_width, generator=rng)
+    num_blocks = (len(history) + block_size - 1) // block_size
     meta = backend.FlashAttentionMetadata(
         query_start_loc=(0, n),
         seq_lens=(len(history),),
-        block_table=torch.arange((len(history) + 63) // 64, dtype=torch.int32)[None, :],
+        block_table=torch.arange(num_blocks, dtype=torch.int32)[None, :],
         slot_mapping=torch.arange(prefix, prefix + n),
         prefill_reqs=(not verify,),
         precise_decode_reqs=(verify,),
@@ -73,75 +86,83 @@ def _run(layer, n, *, prefix=7, verify=False, reuse_output=False):
         cache = torch.zeros_like(history, dtype=torch.uint8)
         # Stand in for the packed reader and let _attend_decoded compute QK on CPU.
         layer.ops = SimpleNamespace(gather_c8_qk=Mock(side_effect=lambda *args: (None, history[args[-1].clamp_min(0)])))
-    wv = torch.eye(2, dtype=query.dtype).repeat(2, 1, 1)
-    out = torch.empty(n, 2, 2, dtype=query.dtype)
+    wv = torch.eye(layer.latent_dim, dtype=query.dtype).repeat(heads, 1, 1)
+    out = torch.empty(n, heads, layer.latent_dim, dtype=query.dtype)
     result = backend._attend_eager(
-        layer, meta, cache, 64, query, query, torch.arange(n), query, wv, out, reuse_output=reuse_output
+        layer, meta, cache, block_size, query, query, torch.arange(n), query, wv, out, reuse_output=reuse_output
     )
     torch.testing.assert_close(result, _reference(layer, query, history), atol=1e-3, rtol=1e-2)
-    return [call.args[0].shape[0] for call in layer._attend_decoded.call_args_list]
+    return [len(call.args[0]) for call in layer._attend_decoded.call_args_list]
 
 
-@pytest.mark.parametrize("indexed, n, fallback", [(True, 65, [64, 1]), (False, 129, [128, 1])])
+@pytest.mark.parametrize("indexed, chunk", [(True, 64), (False, 128)])
 @pytest.mark.parametrize("gemm", [True, False])
-def test_dense_prefill_reuses_history(indexed, n, fallback, gemm):
+def test_dense_prefill_reuses_history(indexed, chunk, gemm):
     layer = _layer(indexed)
+    n = chunk + 1
+    seq_len = _PREFIX + n
     if indexed:
-        layer.topk_snapshot = torch.full((n, n + 7), -1, dtype=torch.long)
+        layer.topk_snapshot = torch.full((n, seq_len), -1, dtype=torch.long)
     # Force the NPU-only path on CPU, or exercise the fallback and its tail.
     with patch.object(backend, "_use_dense_prefill_gemm", return_value=gemm):
         chunks = _run(layer, n, reuse_output=gemm)
-    assert chunks == ([] if gemm else fallback)
+    assert chunks == ([] if gemm else [chunk, 1])
     layer._gather_attention_rows.assert_called_once()
     if indexed:
-        positions = torch.arange(n + 7).expand(n, -1)
-        expected = positions.masked_fill(positions > torch.arange(7, n + 7)[:, None], -1)
+        positions = torch.arange(seq_len).expand(n, -1)
+        expected = positions.masked_fill(positions > torch.arange(_PREFIX, seq_len)[:, None], -1)
         torch.testing.assert_close(layer.topk_snapshot, expected)
 
 
 def test_window_prefill_limits_chunk_gather():
     layer = _layer(indexed=False)
-    n, prefix = 33, 7
+    chunk = 32
+    n = chunk + 1
     layer.topk_snapshot = torch.full((n, layer.window), -1, dtype=torch.long)
-    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_ELEMENTS", 32 * layer.window * layer.kv_width):
-        assert _run(layer, n, prefix=prefix) == [32, 1]
-    expected = torch.arange(prefix, prefix + n)[:, None] + torch.arange(1 - layer.window, 1)
+    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_ELEMENTS", chunk * layer.window * layer.kv_width):
+        assert _run(layer, n) == [chunk, 1]
+    expected = torch.arange(_PREFIX, _PREFIX + n)[:, None] + torch.arange(1 - layer.window, 1)
     torch.testing.assert_close(layer.topk_snapshot, expected)
 
 
 def test_dense_prefill_leaves_other_paths_alone():
     layer = _layer()
+    verify_queries = 6
+    fallback = [16, 16, 1]
     with patch.object(backend, "_use_dense_prefill_gemm") as choose:
         assert _run(layer, 16) == [16]
-        assert _run(layer, 6, verify=True) == [1] * 6
+        assert _run(layer, verify_queries, verify=True) == [1] * verify_queries
         layer.use_fp8_cache = False
-        assert _run(layer, 33) == [16, 16, 1]
+        assert _run(layer, sum(fallback)) == fallback
         choose.assert_not_called()
-    assert layer._gather_attention_rows.call_count == 3
+    assert layer._gather_attention_rows.call_count == len(fallback)
 
 
 def test_wide_dense_prefill_limits_chunk_gather():
     layer = _layer()
-    layer.indexer.budget = 1024
-    # More than 2048 keys still fit this custom indexer's full-recall budget.
-    assert _run(layer, 33, prefix=2016) == [16, 16, 1]
+    # The custom indexer recalls the whole history even past the normal limit.
+    layer.indexer.budget = 2 * _RECALL_GROUPS
+    fallback = [16, 16, 1]
+    n = sum(fallback)
+    assert _run(layer, n, prefix=_FIRST_SPARSE_LENGTH - n) == fallback
     layer._gather_attention_rows.assert_called_once()
 
 
 @pytest.mark.parametrize(
-    "n, seq_len, fused, chunks, reads, first_key",
+    "seq_len, fused, chunks, reads, first_key",
     [
-        (65, 2049, False, [64, 1], [(2049,)], 4),
-        (2, 8192, False, [2], [(2, 2048)], 6144),
-        (4, 8192, False, [4], [(4, 2048)], 6144),
-        (33, 2049, True, [16, 16, 1], [], 4),
+        (_FIRST_SPARSE_LENGTH, False, [64, 1], [(_FIRST_SPARSE_LENGTH,)], _GROUP_SIZE),
+        (_HISTORY_LIMIT, False, [2], [(2, _RECALL_KEYS)], _HISTORY_LIMIT - _RECALL_KEYS),
+        (_HISTORY_LIMIT, False, [4], [(4, _RECALL_KEYS)], _HISTORY_LIMIT - _RECALL_KEYS),
+        (_FIRST_SPARSE_LENGTH, True, [16, 16, 1], [], _GROUP_SIZE),
     ],
 )
-def test_sparse_prefill_reads(n, seq_len, fused, chunks, reads, first_key):
+def test_sparse_prefill_reads(seq_len, fused, chunks, reads, first_key):
     layer = _layer()
+    n = sum(chunks)
     layer.fuse_c8_qk = fused
     layer.incremental_index_pool = False
-    layer.topk_snapshot = torch.full((n, 2048), -1, dtype=torch.long)
+    layer.topk_snapshot = torch.full((n, _RECALL_KEYS), -1, dtype=torch.long)
     # Positive unit queries and increasing keys give a deterministic sparse top-k.
     layer.indexer.encode_queries = lambda *args: (torch.ones(n, 1, 1), torch.ones(n, 1))
     layer._read_index_rows = lambda *args: (torch.arange(seq_len).float()[:, None], torch.arange(seq_len))
@@ -154,25 +175,36 @@ def test_sparse_prefill_reads(n, seq_len, fused, chunks, reads, first_key):
 
 def test_sparse_prefill_limits():
     layer = _layer()
-    layer.kv_width = 576
+    latent_dim, rope_dim = 512, 64
+    layer.kv_width = latent_dim + rope_dim
+    chunk = 64
     plan = backend._sparse_prefill_plan
-    assert plan(layer, 64, 8192, use_c8_indexer=False) == (True, 64)
-    assert plan(layer, 64, 8193, use_c8_indexer=False) == (False, 64)
-    assert plan(layer, 64, 8192, use_c8_indexer=True) == (True, 16)
+    assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk)
+    assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, chunk)
+    assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=True) == (True, 16)
     # Twice as many candidates must halve the chunk even with a shared history.
-    layer.indexer.budget = 1023
-    assert plan(layer, 64, 8192, use_c8_indexer=False) == (True, 32)
-    assert plan(layer, 64, 8193, use_c8_indexer=False) == (False, 32)
+    layer.indexer.budget = 2 * _RECALL_GROUPS - 1
+    assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk // 2)
+    assert plan(layer, chunk, _HISTORY_LIMIT + 1, use_c8_indexer=False) == (False, chunk // 2)
 
 
-def test_dense_prefill_gemm_limits():
+@pytest.mark.parametrize("num_queries, local_heads", [(1024, 8), (512, 4)])
+def test_dense_prefill_gemm_limits(num_queries, local_heads):
     layer = _layer()
-    query = SimpleNamespace(device=torch.device("meta"), dtype=torch.bfloat16, shape=(1024, 8, 4))
-    kv = torch.empty(2049, 4, device="meta")
+    # Test the score limit independently of the indexed fallback's key limit.
+    score_budget_bytes = 64 * MiB_bytes
+    max_keys = score_budget_bytes // (torch.float32.itemsize * num_queries * local_heads)
+    query_shape = (num_queries, local_heads, layer.kv_width)
+    query = SimpleNamespace(device=torch.device("meta"), dtype=torch.bfloat16, shape=query_shape)
+    kv = torch.empty(max_keys + 1, layer.kv_width, device="meta")
     assert not backend._use_dense_prefill_gemm(layer, query, kv[:-1])
     query.device = SimpleNamespace(type="npu")
     assert backend._use_dense_prefill_gemm(layer, query, kv[:-1])
     assert not backend._use_dense_prefill_gemm(layer, query, kv)
+    assert not backend._use_dense_prefill_gemm(layer, query, kv[:-1].unsqueeze(0))
+    assert not backend._use_dense_prefill_gemm(layer, query, kv[:-1, :-1])
+    with patch.object(query, "shape", (num_queries, local_heads)):
+        assert not backend._use_dense_prefill_gemm(layer, query, kv[:-1])
     layer.indexer = None
-    layer.topk_snapshot = torch.empty(1024, 5, device="meta")
+    layer.topk_snapshot = torch.empty(num_queries, layer.window, device="meta")
     assert not backend._use_dense_prefill_gemm(layer, query, kv[:-1])
