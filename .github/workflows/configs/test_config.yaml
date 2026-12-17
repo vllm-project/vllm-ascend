@@ -56,7 +56,6 @@ curated_tests:
   # selection and runner_mapping. Keep it only for manual local runs
   # (select_tests.py --curated a5).
   a5:
-    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_deepseek_v4_ipc.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
@@ -144,7 +143,7 @@ runner_mapping:
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
     default: a5-4
   # BF16 DeepSeek-V4 Direct Reload is validated on the Ascend 950.
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_deepseek_v4_ipc\.py$:
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc\.py$:
     default: a5-4
   # The A5 AllGather EPLB regression in this file requires Ascend 950.
   tests/e2e/pull_request/four_card/test_data_parallel_tp2\.py$:

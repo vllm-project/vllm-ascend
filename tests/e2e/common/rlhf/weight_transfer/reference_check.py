@@ -8,15 +8,12 @@ import hashlib
 import json
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import pytest
 import torch
 from PIL import Image
-from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_free_device_memory
@@ -127,64 +124,11 @@ def reference_serve_args(
     ]
 
 
-@dataclass
-class TokenLogprobsSignature:
-    generation: list
-    weights: list
-
-    def matches(self, other):
-        return self.same_generation(other) and self.weights == other.weights
-
-    def same_generation(self, other):
-        for (tokens, scores), (expected_tokens, expected_scores) in zip(self.generation, other.generation, strict=True):
-            if tokens != expected_tokens or any(
-                step != pytest.approx(expected, abs=1e-4, rel=0)
-                for step, expected in zip(scores, expected_scores, strict=True)
-            ):
-                return False
-        return True
-
-
-def observe_deepseek_v4_reload(server, case: WeightUpdateModelCase, tp_size: int) -> TokenLogprobsSignature:
-    result = []
-    for prompt in case.prompts:
-        choice = post_control(
-            server,
-            "v1/completions",
-            json={
-                "model": case.model,
-                "prompt": prompt,
-                "temperature": 0,
-                "max_tokens": 8,
-                "ignore_eos": True,
-                "logprobs": 5,
-                "return_token_ids": True,
-                "return_tokens_as_token_ids": True,
-            },
-        ).json()["choices"][0]
-        tokens, scores = choice["token_ids"], choice["logprobs"]["top_logprobs"]
-        assert len(tokens) == len(scores) == 8 and all(len(step) >= 5 for step in scores)
-        result.append((tokens, scores))
-    ranks = post_control(server, "collective_rpc", json={"method": "dsv4_weight_signature"}).json()["results"]
-    assert [entry["rank"] for entry in ranks] == list(range(tp_size))
-    layer_count = case.hf_overrides["num_hidden_layers"]
-    for entry in ranks:
-        assert all(len(entry[key]) == layer_count for key in ("wo_a", "sinks", "experts")), entry
-    return TokenLogprobsSignature(result, ranks)
-
-
-def server_signature(server, case, tp_size):
-    if case.observe_reload:
-        return case.observe_reload(server, case, tp_size)
-    return generation_signature(server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt)
-
-
-ServerSignature = list[tuple[str, tuple[float, ...]]] | TokenLogprobsSignature
-
-
 # Reuse a startup reference only for the same model, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
-_REFERENCE_SIGNATURES: dict[tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], ServerSignature] = {}
+_REFERENCE_SIGNATURES: dict[
+    tuple[str, int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
+] = {}
 
 
 def reference_signature(
@@ -198,7 +142,7 @@ def reference_signature(
     env_dict: dict[str, str] | None = None,
     payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
-) -> ServerSignature:
+) -> list[tuple[str, tuple[float, ...]]]:
     """Signature of a server that loaded the payload at normal startup.
 
     This is the correctness oracle and it never runs the live-update path, so a
@@ -236,7 +180,9 @@ def reference_signature(
             env_dict=env_dict,
         ) as server,
     ):
-        signature = server_signature(server, case, tensor_parallel_size)
+        signature = generation_signature(
+            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
+        )
 
     _REFERENCE_SIGNATURES[cache_key] = signature
     return signature
@@ -354,7 +300,9 @@ def weight_transfer_servers(
         server_port=port,
         env_dict=env_dict,
     ) as server:
-        dummy_signature = server_signature(server, case, tensor_parallel_size)
+        dummy_signature = generation_signature(
+            server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
+        )
         yield server, reference, dummy_signature
 
 
@@ -530,50 +478,6 @@ class WeightUpdateTestWorkerExtension:
                         f"Draft {label} no longer shares storage with the target"
                     )
         return result
-
-
-def _digest(tensor):
-    raw = tensor.detach().cpu().contiguous().view(torch.uint8).numpy()
-    return hashlib.sha256(raw).hexdigest()
-
-
-class DeepSeekV4ReloadProbe:
-    if TYPE_CHECKING:
-        model_runner: Any
-
-    def dsv4_weight_signature(self):
-        weights = {}
-        sinks = {}
-        experts = {}
-        for name, param in self.model_runner.model.named_parameters():
-            if name.endswith(".self_attn.wo_a.weight"):
-                weights[name] = (_digest(param), list(param.shape), list(param.stride()))
-            elif name.endswith(".attn_sink"):
-                sinks[name] = _digest(param)
-            elif name.endswith(".w2_weight"):
-                # Probe one routed expert per layer without copying all expert weights to the host.
-                experts[name] = _digest(param[0])
-        return {"rank": get_tensor_model_parallel_rank(), "wo_a": weights, "sinks": sinks, "experts": experts}
-
-    def start_packed_ipc_capture(self):
-        from vllm_ascend.distributed.weight_transfer import npu_ipc_engine
-
-        if hasattr(self, "_packed_chunks"):
-            self._packed_chunks = 0
-            return
-
-        self._packed_chunks = 0
-        consume = npu_ipc_engine.packed_npu_ipc_consumer
-
-        def record_chunk(*args, **kwargs):
-            weights = consume(*args, **kwargs)
-            self._packed_chunks += 1
-            return weights
-
-        npu_ipc_engine.packed_npu_ipc_consumer = record_chunk
-
-    def packed_ipc_chunks(self):
-        return self._packed_chunks
 
 
 def snapshot_weight_update_models(server):

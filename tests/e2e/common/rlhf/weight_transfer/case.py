@@ -71,8 +71,6 @@ class WeightUpdateModelCase:
 
     # Enumerate checkpoint shapes without importing training kernels.
     checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
-    # Optional model-specific measurements for direct reload.
-    observe_reload: Callable | None = None
 
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
@@ -244,40 +242,10 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     # the real safetensors header of ``experts.0.w1.weight`` == [2048, 4096].
     expert_intermediate_size=2048,
     extra_server_args=("--tokenizer-mode", "deepseek_v4"),
-    skip_reason=(
-        "DeepSeek-V4-Flash is skipped in both lanes for now: its reload needs "
-        "the attention-sink fix that lives in #16355, and the two-card HCCL "
-        "lane has an open problem with the model as well"
-    ),
 )
 
 
 DEEPSEEK_CASES = (DEEPSEEK_V4_CASE,)
-
-
-def deepseek_v4_direct_case() -> WeightUpdateModelCase:
-    # Import here because both helpers import the model cases.
-    from tests.e2e.common.rlhf.weight_transfer.reference_check import (
-        DeepSeekV4ReloadProbe,
-        observe_deepseek_v4_reload,
-    )
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import make_deepseek_v4_direct_weight_source
-
-    base = DEEPSEEK_V4_CASE
-    args = (
-        *base.extra_server_args,
-        "--no-enable-prefix-caching",
-        "--worker-extension-cls",
-        f"{DeepSeekV4ReloadProbe.__module__}.{DeepSeekV4ReloadProbe.__qualname__}",
-    )
-    return replace(
-        base,
-        id="deepseek-v4-direct-graph",
-        skip_reason=None,
-        extra_server_args=args,
-        observe_reload=observe_deepseek_v4_reload,
-        weight_source_factory=make_deepseek_v4_direct_weight_source,
-    )
 
 
 def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
