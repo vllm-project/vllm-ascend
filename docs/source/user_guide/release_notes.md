@@ -4,15 +4,15 @@
 
 This is the first release candidate of vLLM Ascend v0.35.0, aligned with upstream vLLM v0.35.0. The verified stack moves to PyTorch 2.13 / torch_npu 2.13.0.post1 with CANN 9.3.0. The release is model-driven on 950DT (A5) products: **DeepSeek-V4.1-Flash** gains the largest set of inference optimizations, **Hy4-Flash** and **Qwen4-35B-A3B** are added as supported models, and **Qwen3.8-Flash-Next** and **MiniMax-M3.1-Flash** get new KV cache and sparse-attention capabilities. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.35.0rc/) to get started.
 
-### Model Support
+The table below describes the model and hardware scope of this release. Features are hardware- and deployment-specific; follow the linked model guide for checkpoint selection and supported combinations.
 
-| Model | Hardware | Weight format |
+| Model | Hardware | Release Scope |
 | --- | --- | --- |
-| [DeepSeek-V4.1-Flash](../tutorials/models/DeepSeek-V4.1-Flash.md) | 950DT Products (A5) | W4A8, W8A8, MXFP8 |
-| [Hy4-Flash](../tutorials/models/HY4-Flash.md) | 950DT Products (A5) | Block-FP8, ModelSlim W4A8, W4A4 |
-| [Qwen4-35B-A3B](../tutorials/models/Qwen4-35B-A3B.md) | 950DT Products (A5) | W4A8, W4A8-MXFP |
-| [Qwen3.8-Flash-Next](../tutorials/models/Qwen3.8-Flash-Next.md) | 950DT Products (A5) | W8A8, W4A8, MXFP8 KV cache |
-| [MiniMax-M3.1-Flash](../tutorials/models/MiniMax-M3.1-Flash.md) | 950DT Products (A5) | W4A4, W8A8, MXFP8 |
+| [DeepSeek-V4.1-Flash](../tutorials/models/DeepSeek-V4.1-Flash.md) | A2 Products, A3 Products, 950DT Products | W4A8 / W8A8 on A2/A3 and MXFP on 950DT; native FlashMLA attention on 950DT, optimized DSpark speculative decoding, up to 1M-token context, layerwise KV pooling with PCP/DCP, and P/D disaggregation. |
+| [Hy4-Flash](../tutorials/models/HY4-Flash.md) | 950DT Products | Validated on 950DT only; A2 and A3 are not yet validated. Block-FP8 or ModelSlim W4A8 / W4A4 text execution with BF16 KV cache and Model Runner V2, FP8 KV for decode, five-token DFly speculative decoding, pull-mode P/D serving, and BF16 / FP8 / groupwise INT8 Engram tables with CPU offload. |
+| [Qwen4-35B-A3B](../tutorials/models/Qwen4-35B-A3B.md) | A2 Products, A3 Products, 950DT Products | W4A8 on A2/A3 and W4A8-MXFP on 950DT; native chat rendering, reasoning and tool parsing, 1M-token context, MTP, INT8 C8 KV cache with P/D transfer, and colocated and P/D deployments. |
+| [Qwen3.8-Flash-Next](../tutorials/models/Qwen3.8-Flash-Next.md) | A2 Products, A3 Products, 950DT Products | W8A8 on A3 and W4A8 on A2/A3, W4A8-MXFP on 950DT; QSA and GDN attention, MTP speculative decoding, MXFP8 KV cache, PCP cache sharding for long-context prefill, and layerwise KV pooling with pipeline parallelism. |
+| [MiniMax-M3.1-Flash](../tutorials/models/MiniMax-M3.1-Flash.md) | A2 Products, A3 Products, 950DT Products | W4A8 on A2/A3 and W4A4 / W8A8-MXFP8 on 950DT; sparse attention with indexer page sharding across TP ranks, DSpark speculative decoding, 1M-token context, colocated and P/D deployments, and KV Cache Pool. |
 
 ### Highlights
 
