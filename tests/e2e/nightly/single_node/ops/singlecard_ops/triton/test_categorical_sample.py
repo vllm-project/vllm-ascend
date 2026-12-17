@@ -1003,9 +1003,7 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
         (151936, 1, False, False),  # Unsupported hardware always uses two kernels.
     ],
 )
-def test_categorical_sample_fused_dispatch(
-    monkeypatch, vocab_size, num_tokens, capability_enabled, expect_fused
-):
+def test_categorical_sample_fused_dispatch(monkeypatch, vocab_size, num_tokens, capability_enabled, expect_fused):
     """Launch counting pins the hardware and vocabulary dispatch conditions.
 
     Vocabularies within the padded-block bound compile the fused kernel with
@@ -1153,11 +1151,14 @@ def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path)
     )
     support = {0, 896, 897, 898}
     for round_idx in range(num_rounds):
-        pos = torch.arange(
-            num_tokens,
-            dtype=torch.int64,
-            device=DEVICE,
-        ) + round_idx * num_tokens
+        pos = (
+            torch.arange(
+                num_tokens,
+                dtype=torch.int64,
+                device=DEVICE,
+            )
+            + round_idx * num_tokens
+        )
         sampled = _sample(
             logits,
             expanded_idx_mapping,
@@ -1173,6 +1174,5 @@ def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path)
             f"rows {out_of_vocab[:8].tolist()}, ids {sampled_cpu[out_of_vocab[:8]].tolist()}"
         )
         assert set(sampled_cpu.tolist()).issubset(support), (
-            f"out-of-support ids in {path} round {round_idx}: "
-            f"{set(sampled_cpu.tolist()) - support}"
+            f"out-of-support ids in {path} round {round_idx}: {set(sampled_cpu.tolist()) - support}"
         )
