@@ -482,7 +482,10 @@ def build_router(store: Store):
         try:
             parsed = parse_add_seed_headers(request.headers)
         except HeaderError as err:
-            return Response(content=str(err), status_code=status.HTTP_400_BAD_REQUEST)
+            # Do not echo the exception text to the client; it carries no value
+            # for the caller and avoids exposing internal parsing detail.
+            print(f"rejecting request with invalid headers: {err}")
+            return Response(content="invalid or missing headers", status_code=status.HTTP_400_BAD_REQUEST)
 
         store.add_seed(
             seed_key=parsed.seed_key,
@@ -500,7 +503,10 @@ def build_router(store: Store):
         try:
             parsed = parse_get_seed_headers(request.headers)
         except HeaderError as err:
-            return Response(content=str(err), status_code=status.HTTP_400_BAD_REQUEST)
+            # Do not echo the exception text to the client; it carries no value
+            # for the caller and avoids exposing internal parsing detail.
+            print(f"rejecting request with invalid headers: {err}")
+            return Response(content="invalid or missing headers", status_code=status.HTTP_400_BAD_REQUEST)
 
         result = store.get_seed(seed_key=parsed.seed_key)
         if result is None:
@@ -520,7 +526,10 @@ def build_router(store: Store):
         try:
             parsed = parse_put_seed_headers(request.headers)
         except HeaderError as err:
-            return Response(content=str(err), status_code=status.HTTP_400_BAD_REQUEST)
+            # Do not echo the exception text to the client; it carries no value
+            # for the caller and avoids exposing internal parsing detail.
+            print(f"rejecting request with invalid headers: {err}")
+            return Response(content="invalid or missing headers", status_code=status.HTTP_400_BAD_REQUEST)
         renewed = store.renew_lease(
             seed_ip=parsed.seed_ip,
             seed_port=parsed.seed_port,
@@ -534,7 +543,10 @@ def build_router(store: Store):
         try:
             parsed = parse_put_seed_headers(request.headers)
         except HeaderError as err:
-            return Response(content=str(err), status_code=status.HTTP_400_BAD_REQUEST)
+            # Do not echo the exception text to the client; it carries no value
+            # for the caller and avoids exposing internal parsing detail.
+            print(f"rejecting request with invalid headers: {err}")
+            return Response(content="invalid or missing headers", status_code=status.HTTP_400_BAD_REQUEST)
 
         released = store.put_seed(
             seed_ip=parsed.seed_ip,
@@ -552,7 +564,10 @@ def build_router(store: Store):
         try:
             parsed = parse_remove_seed_headers(request.headers)
         except HeaderError as err:
-            return Response(content=str(err), status_code=status.HTTP_400_BAD_REQUEST)
+            # Do not echo the exception text to the client; it carries no value
+            # for the caller and avoids exposing internal parsing detail.
+            print(f"rejecting request with invalid headers: {err}")
+            return Response(content="invalid or missing headers", status_code=status.HTTP_400_BAD_REQUEST)
 
         result = store.remove_seed(
             seed_key=parsed.seed_key,

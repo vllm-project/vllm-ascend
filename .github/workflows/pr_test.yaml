@@ -367,87 +367,6 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 .github/workflows/scripts/run_mypy_parallel.py
 
-  precision-test-plug:
-    # The precision-test plug validates plugin calls and gray-scale
-    # recommendation. It runs in its OWN job because the third-party action
-    # registers ::add-mask:: entries that make the runner drop any job
-    # output containing 'coverage' for the rest of that job - inside
-    # select-tests it silently emptied ut_test_groups (the whole CPU UT
-    # selection) and killed the cpu-ut matrix. Isolated here, its masks die
-    # with this job; the step is continue-on-error and nothing consumes its
-    # outputs.
-    needs:
-      - pre-commit
-    if: >-
-      ${{
-        !cancelled() &&
-        needs.pre-commit.result == 'success' &&
-        needs.pre-commit.outputs.has_main2main != 'true' &&
-        !(needs.pre-commit.outputs.ci_pipeline_logic == 'true' &&
-          needs.pre-commit.outputs.src != 'true') &&
-        (
-          needs.pre-commit.outputs.has_ready_precise == 'true' ||
-          needs.pre-commit.outputs.has_no_run_label == 'true'
-        )
-      }}
-    continue-on-error: true
-    permissions:
-      contents: read
-      pull-requests: read
-    runs-on: linux-amd64-cpu-2-hk
-    container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - name: Checkout vllm-ascend scripts
-        uses: actions/checkout@v7
-        with:
-          sparse-checkout: |
-            .github/workflows/scripts
-          sparse-checkout-cone-mode: false
-
-      - name: Download test case map and coverage package
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          OBS="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test"
-          suffix=""
-          pointer_code=$(curl -sSL --retry 3 --retry-delay 5 \
-            -o coverage_release_branch.txt -w "%{http_code}" \
-            "${OBS}/coverage_release_branch.txt" || echo "000")
-          if [ "${pointer_code}" = "200" ] && [ -s coverage_release_branch.txt ]; then
-            release_branch=$(tr -d '[:space:]' < coverage_release_branch.txt)
-            if [ "${BASE_REF}" = "${release_branch}" ] \
-              && [[ "${release_branch}" =~ ^releases/(v[0-9][0-9A-Za-z._-]*)$ ]]; then
-              suffix="${BASH_REMATCH[1]}"
-            fi
-          fi
-          if [ -n "${suffix}" ]; then
-            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
-              "${OBS}/test_case_map-${suffix}.json" -o test_case_map.json
-            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
-              "${OBS}/coverage-${suffix}.tar" -o coverage.tar
-          else
-            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
-              "${OBS}/test_case_map.json" -o test_case_map.json
-            curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
-              "${OBS}/coverage.tar" -o coverage.tar
-          fi
-          tar xf coverage.tar vllm-ascend/covstub
-          test -d vllm-ascend/covstub
-
-      - name: Recommend tests for current PR with plug
-        uses: lb-actions/precision-test@v1.1.4
-        with:
-          operator-repo-root: ${{ github.workspace }}
-          repo: vllm_ascend
-          github-pr: ${{ github.repository }}#${{ github.event.pull_request.number }}
-          source-dir: ./vllm-ascend/covstub
-          map-file: test_case_map.json
-
   codeql:
     # Shift-left CodeQL scanning in parallel with pre-commit (PR #26298).
     # Language detection runs inside prepare (0 extra codeql-detect job);
@@ -458,9 +377,7 @@ jobs:
       security-events: read
     env:
       CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
-    needs: [check-revert-waiver]
-    # Mirrors the pre-commit job's condition: unrelated labels skip CI; an
-    # ineligible or failed waiver falls back to regular CI.
+    needs: [prepare]
     if: >-
       ${{
         !cancelled() &&
@@ -475,13 +392,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Mirror the languages analyzed by the default setup's main scans.
-        include:
-          - language: python
-          - language: actions
-          - language: javascript-typescript
-          - language: cpp
-            build-mode: none
+        include: ${{ fromJSON(needs.prepare.outputs.codeql_matrix) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -519,10 +430,10 @@ jobs:
         run: |
           gate=base-scripts/.github/workflows/scripts/codeql_gate.py
           if [ -f "$gate" ]; then
-            python3 "$gate" sarif-results --all
+            python3 "$gate" sarif-results
           else
             echo "::notice::No codeql_gate.py on the base commit; running the PR copy for this run."
-            python3 .github/workflows/scripts/codeql_gate.py sarif-results --all
+            python3 .github/workflows/scripts/codeql_gate.py sarif-results
           fi
 
       - name: Upload CodeQL SARIF results
