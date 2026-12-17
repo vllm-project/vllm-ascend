@@ -472,6 +472,7 @@ def test_trim_threshold_gate_excludes_data_parallelism(dp_size, expected):
 
     assert layers.trim_threshold == expected
 
+
 @pytest.mark.parametrize("num_late_aux", [0, 3])
 def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
     written: list[list[int]] = []
@@ -494,3 +495,17 @@ def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux
     assert out_mix.shape == pre_mix.shape and out_mix.count_nonzero() == 0
     assert len(late_aux) == num_late_aux
     assert all(t.shape == (4, 3) and t.count_nonzero() == 0 for t in late_aux)
+
+
+def test_capture_inner_cudagraphs_needs_a_replay_state():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    assert AscendModelState.capture_inner_cudagraphs(SimpleNamespace(), None, None, None, None, None) is None
+
+
+def test_capture_inner_cudagraphs_skips_without_trim_threshold():
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    state = SimpleNamespace(decoder_replay_state=SimpleNamespace(layers=SimpleNamespace(trim_threshold=None)))
+
+    assert AscendModelState.capture_inner_cudagraphs(state, None, None, None, None, None) is None

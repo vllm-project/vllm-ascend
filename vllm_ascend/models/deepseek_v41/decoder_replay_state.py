@@ -31,8 +31,8 @@ from vllm_ascend.utils import shared_expert_dp_enabled, should_skip_allreduce_ac
 from vllm_ascend.worker.device_metadata import DeviceMetadataTask
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
-from .decoder_replay_layers import AscendDecoderReplayLayers
 from .decoder_replay_aclgraph import replay_bucket
+from .decoder_replay_layers import AscendDecoderReplayLayers
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -443,7 +443,6 @@ class DecoderReplayState:
             needs_tp_pad = bool(getattr(self.config.parallel_config, "use_sequence_parallel_moe", False))
         return round_up(num_tokens, tp_size) if needs_tp_pad else num_tokens
 
-
     def prepare_capture(self, inputs: DecoderReplayInputs, bucket: int) -> None:
         """Prepare the replay batch a capture graph is recorded for.
 
@@ -451,12 +450,14 @@ class DecoderReplayState:
         from the bucket's static buffers, so the metadata is built at that width.
         """
         self.layers.rows = None
+        self.layers.skip_decoder = False
         self.layers.context_factory = None
         self.layers.num_padded_rows = None
         self.layers.run_graph = None
         self.replay_pcp_context = None
         self.dp_tokens = None
         self.metadata = {}
+        self._has_floor_metadata = False
         if self.slots is None:
             self._initialize(inputs)
         plan = self._build_replay_plan(inputs)
@@ -473,9 +474,7 @@ class DecoderReplayState:
         self.layers.rows = self.rows[: self.num_actual_tokens]
         self.layers.num_actual_rows = self.num_actual_tokens
         self.layers.num_padded_rows = bucket
-        self.layers.context_factory = partial(
-            self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
-        )
+        self.layers.context_factory = partial(self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
 
     def _build_replay_plan(self, inputs: DecoderReplayInputs) -> _DecoderReplayPlan:
         batch = inputs.batch
@@ -613,9 +612,7 @@ class DecoderReplayState:
         if self.layers.run_graph is not None:
             # The graph replay is dispatched by its batch descriptor's token
             # count, so the replay context carries the bucket width and mode.
-            self.layers.context_factory = partial(
-                self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
-            )
+            self.layers.context_factory = partial(self.forward_context, cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
         else:
             self.layers.context_factory = self.forward_context
 

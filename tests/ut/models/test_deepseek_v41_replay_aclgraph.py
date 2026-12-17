@@ -184,3 +184,126 @@ def test_runner_falls_back_when_no_bucket_holds_the_rows():
     )
 
     assert result is None
+
+
+def _manager_config(dtype=None):
+    from types import SimpleNamespace
+
+    import torch
+
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(hc_mult=2, hidden_size=3),
+            dtype=dtype or torch.float32,
+        )
+    )
+
+
+def test_graph_manager_builds_buffers_per_bucket(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
+    from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
+
+    wrapped = {}
+
+    class FakeWrapper:
+        def __init__(self, runnable, vllm_config):
+            wrapped["runnable"] = runnable
+            wrapped["config"] = vllm_config
+
+    monkeypatch.setattr(breakable_mod, "BreakableACLGraphWrapper", FakeWrapper)
+    layers = SimpleNamespace(window=2, run_layers=lambda *states: states)
+
+    manager = acl_mod.DecoderReplayAclGraphManager(
+        _manager_config(), torch.device("cpu"), layers, [4, 8], ids_dtype=torch.int32
+    )
+
+    assert sorted(manager.buffers) == [4, 8]
+    assert manager.buffers[4].bucket == 4
+    assert manager.buffers[8].bucket == 8
+    assert wrapped["runnable"] is layers.run_layers
+    assert isinstance(manager.breakable, FakeWrapper)
+
+
+def test_graph_manager_run_replays_the_bucket_and_slices_rows(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
+    from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
+
+    calls = []
+
+    class FakeWrapper:
+        def __init__(self, runnable, vllm_config):
+            pass
+
+        def __call__(self, *inputs):
+            calls.append([t.shape[0] for t in inputs])
+            return inputs[0].clone(), inputs[1].clone()
+
+    monkeypatch.setattr(breakable_mod, "BreakableACLGraphWrapper", FakeWrapper)
+    layers = SimpleNamespace(window=2, run_layers=lambda *states: states)
+    manager = acl_mod.DecoderReplayAclGraphManager(
+        _manager_config(), torch.device("cpu"), layers, [4, 8], ids_dtype=torch.int32
+    )
+
+    hidden = torch.arange(6 * 2 * 3, dtype=torch.float32).reshape(6, 2, 3)
+    pre_mix = torch.arange(6 * 2, dtype=torch.float32).reshape(6, 2)
+    positions = torch.arange(6, dtype=torch.int64)
+    input_ids = torch.arange(100, 106, dtype=torch.int32)
+    rows = torch.tensor([4, 5, 0])
+
+    outputs = manager.run(rows, hidden, pre_mix, positions, input_ids)
+
+    # The graph always reads the whole bucket, not only this step's rows.
+    assert calls == [[4, 4, 4, 4]]
+    assert [out.shape[0] for out in outputs] == [3, 3]
+    torch.testing.assert_close(outputs[0], hidden[rows])
+    assert not manager.buffers[4].hidden_states[3:].count_nonzero()
+
+
+def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+
+    import torch
+    import vllm.distributed.parallel_state as parallel_state
+
+    import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
+    from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
+
+    calls = []
+
+    class FakeWrapper:
+        def __init__(self, runnable, vllm_config):
+            pass
+
+        def __call__(self, *inputs):
+            calls.append([t.shape[0] for t in inputs])
+
+    @contextlib.contextmanager
+    def fake_graph_capture(device, stream=None):
+        yield SimpleNamespace(stream=None)
+
+    monkeypatch.setattr(breakable_mod, "BreakableACLGraphWrapper", FakeWrapper)
+    monkeypatch.setattr(parallel_state, "graph_capture", fake_graph_capture)
+    layers = SimpleNamespace(window=2, run_layers=lambda *states: states)
+    manager = acl_mod.DecoderReplayAclGraphManager(
+        _manager_config(), torch.device("cpu"), layers, [4, 8], ids_dtype=torch.int32
+    )
+    prepared = []
+
+    @contextlib.contextmanager
+    def prepare(bucket):
+        prepared.append(bucket)
+        yield
+
+    manager.capture(prepare)
+
+    assert prepared == [4, 8]
+    assert calls == [[4, 4, 4, 4], [8, 8, 8, 8]]

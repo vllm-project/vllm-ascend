@@ -704,3 +704,20 @@ def test_request_reuse_refreshes_prompt_scoring_retention(state, monkeypatch, re
     model_state.add_request(1, req_data)
     assert state.keeps_rows[1] == keeps_rows
     assert model_state._replay_start_np[1] == 7
+
+
+def test_prepare_capture_builds_the_bucket_context(state):
+    from functools import partial
+
+    from vllm.config import CUDAGraphMode
+
+    state.prepare_capture(inputs(), 8)
+
+    assert state.num_actual_tokens == 5
+    assert state.num_tokens == 8
+    assert state.layers.rows is not None and state.layers.rows.shape[0] == 5
+    assert state.layers.num_actual_rows == 5
+    assert state.layers.num_padded_rows == 8
+    assert isinstance(state.layers.context_factory, partial)
+    assert state.layers.context_factory.func == state.forward_context
+    assert state.layers.context_factory.keywords == {"cudagraph_runtime_mode": CUDAGraphMode.PIECEWISE}
