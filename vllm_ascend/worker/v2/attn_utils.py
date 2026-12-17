@@ -1694,11 +1694,6 @@ def _can_use_unified_kv_cache(
         for name in group.layer_names
     ):
         return False
-    if (
-        model_type in ("qwen3_5_text", "qwen3_5_moe_text")
-        and vllm_config.parallel_config.prefill_context_parallel_size > 1
-    ):
-        return False
     return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
 
 

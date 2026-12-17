@@ -3452,13 +3452,13 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
     "model_type,pcp_size,dcp_size,use_fa3,expected",
     [
         ("qwen3_5_text", 1, 1, False, True),
-        ("qwen3_5_text", 2, 1, False, False),
+        ("qwen3_5_text", 2, 1, False, True),
         ("qwen3_5_text", 1, 2, False, True),
         ("qwen3_5_text", 1, 1, True, False),
         ("qwen3_5_moe_text", 1, 1, True, False),
     ],
 )
-def test_qwen_allocator_falls_back_for_pcp_or_fa3(monkeypatch, model_type, pcp_size, dcp_size, use_fa3, expected):
+def test_qwen_allocator_checks_backend_capability(monkeypatch, model_type, pcp_size, dcp_size, use_fa3, expected):
     backend = AscendAttentionBackend
     if use_fa3:
         # Only the optional NPU operator is unavailable on CPU.
@@ -3478,7 +3478,7 @@ def test_qwen_allocator_falls_back_for_pcp_or_fa3(monkeypatch, model_type, pcp_s
     get_layers = MagicMock()
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", get_layers)
 
-    # Platform validation handles DCP before allocation.
+    # Context-parallel compatibility is validated before allocation.
     assert attn_utils._can_use_unified_kv_cache(config, cache_config, KVCacheLayout.LBNHC, attn_groups) is expected
     get_layers.assert_not_called()
 
