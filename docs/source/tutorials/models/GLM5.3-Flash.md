@@ -1673,11 +1673,10 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ```
 
     Use the same `PYTHONHASHSEED` and Memcache service endpoints on both nodes.
-    Memcache uses `device_sdma` over HCCS for pool access. For Prefill-to-Decode
-    transfer, MemFabric uses `device_rdma`. Both nodes need working device RoCE
-    ports. Check `ASCEND_GLOBAL_RESOURCE_CONFIG` on both nodes before reusing
-    the [A3 series PD scripts](#glm53-flash-5-3-a3), which assume RoCE ports
-    are down.
+    Keep the `hccs:device` setting in `ASCEND_GLOBAL_RESOURCE_CONFIG` from the
+    [A3 series PD scripts](#glm53-flash-5-3-a3) on both nodes. MemFabric uses
+    `sdma` for Prefill-to-Decode transfers, and Memcache uses `device_sdma`
+    for pool access. Both use HCCS.
 
     ##### Update the Prefill and Decode Connectors
 
@@ -1713,7 +1712,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
               "kv_port": "30000",
               "kv_connector_extra_config": {
                 "transfer_backend": "memfabric",
-                "memfabric_transfer_protocol": "device_rdma",
+                "memfabric_transfer_protocol": "sdma",
                 "prefill": {
                   "dp_size": 1,
                   "tp_size": 1,
@@ -1759,7 +1758,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
               "kv_port": "36580",
               "kv_connector_extra_config": {
                 "transfer_backend": "memfabric",
-                "memfabric_transfer_protocol": "device_rdma",
+                "memfabric_transfer_protocol": "sdma",
                 "prefill": {
                   "dp_size": 1,
                   "tp_size": 1,
