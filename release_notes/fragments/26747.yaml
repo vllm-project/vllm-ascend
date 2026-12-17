@@ -1,0 +1,6 @@
+pr: 26747
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a compilation failure on Ascend 950 when decode context parallelism
+      remaps 64-bit sparse attention indices.
