@@ -36,6 +36,8 @@ class RequestTransferState:
     load_block_keys: list[str | None] = field(default_factory=list)
     load_key_block_offset: int = 0
     load_last_block_key: str | None = None
+    # Token counts for request-private Mooncake transfer rows.
+    range_tokens: dict[str, int] | None = None
     store_masks: tuple[Sequence[bool] | None, ...] | None = None
     load_masks: tuple[Sequence[bool] | None, ...] | None = None
     # Lazy list source for scheduler-built state. The np conversion is

@@ -58,6 +58,7 @@ class LayerwiseReuseLayout:
 
 
 LAYERWISE_REUSE_BACKING_BYTES = "_layerwise_reuse_backing_bytes"
+LAYERWISE_REUSE_STORE_ONLY_PREFIX = "_layerwise_reuse_store_only_prefix"
 _LAYERWISE_REUSE_LAYOUT = "_layerwise_reuse_layout"
 
 

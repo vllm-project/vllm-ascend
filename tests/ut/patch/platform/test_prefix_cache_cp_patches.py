@@ -45,6 +45,9 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    LAYERWISE_REUSE_STORE_ONLY_PREFIX,
+)
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -1396,25 +1399,20 @@ def test_get_effective_block_size(
     assert _native_manager(group, dcp, spec.block_size * dcp, enable_caching).block_size == expected
 
 
-def test_get_kv_cache_coordinator_delegates_single_group(monkeypatch) -> None:
-    sentinel = object()
+@pytest.mark.parametrize("store_only_prefix", [False, True])
+def test_get_kv_cache_coordinator_controls_single_group_prefix_caching(store_only_prefix) -> None:
     kv_cache_config = _make_hybrid_kv_cache_config(full_block_size=16, mamba_block_size=16)
     single_group_config = KVCacheConfig(
         num_blocks=kv_cache_config.num_blocks,
         kv_cache_tensors=kv_cache_config.kv_cache_tensors[:1],
         kv_cache_groups=kv_cache_config.kv_cache_groups[:1],
     )
-
-    def _fake_orig(*args, **kwargs):
-        return sentinel
-
-    monkeypatch.setattr(
-        "vllm.v1.core.kv_cache_coordinator.UnitaryKVCacheCoordinator",
-        _fake_orig,
+    single_group_config.kv_transfer_config = SimpleNamespace(
+        kv_connector_extra_config={LAYERWISE_REUSE_STORE_ONLY_PREFIX: store_only_prefix}
     )
 
     coordinator = get_kv_cache_coordinator(
-        single_group_config,
+        generate_scheduler_kv_cache_config([single_group_config]),
         max_model_len=1024,
         max_in_flight_tokens=1024,
         enable_caching=True,
@@ -1423,7 +1421,8 @@ def test_get_kv_cache_coordinator_delegates_single_group(monkeypatch) -> None:
         hash_block_size=16,
     )
 
-    assert coordinator is sentinel
+    (manager,) = coordinator.single_type_managers
+    assert manager.enable_caching == (not store_only_prefix)
 
 
 def test_get_kv_cache_coordinator_delegates_hybrid_without_caching(monkeypatch) -> None:

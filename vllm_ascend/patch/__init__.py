@@ -295,6 +295,18 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#   1. `vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator`
+#    Why:
+#       GLM DSA Prefill with Mooncake can overwrite shared Main KV in HBM
+#       while its block IDs are still live.
+#    How:
+#       Disable local prefix lookups and publication when the cache planner
+#       marks the shared-buffer configuration. Mooncake resolves prefix hits.
+#    Related PR:
+#       The Store-specific policy is currently local to Ascend.
+#    Future Plan:
+#       Remove this override when upstream can disable local prefix caching
+#       for a connector while keeping external prefix lookups enabled.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

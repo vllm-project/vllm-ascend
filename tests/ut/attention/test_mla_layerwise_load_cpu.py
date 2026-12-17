@@ -302,6 +302,7 @@ def test_ascend_store_saves_only_at_layer_end(block_key_hybrid, can_put, use_lay
         num_layers=2,
         use_block_key_layerwise=True,
         block_key_hybrid=block_key_hybrid,
+        layerwise_offload=False,
         _attention_saved_layers=set(),
         _extract_physical_layer_index=Mock(return_value=0),
         dflash_draft_layer_indices=frozenset({0}) if draft_layer else frozenset(),
