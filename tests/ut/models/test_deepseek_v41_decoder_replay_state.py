@@ -479,6 +479,17 @@ def test_graph_step_clears_previous_replay(state, mode):
     state._gather.assert_not_called()
 
 
+@pytest.mark.parametrize(("mode", "prepares"), [(CUDAGraphMode.FULL, False), (CUDAGraphMode.PIECEWISE, True)])
+def test_only_piecewise_prepares_the_replay_batch_at_the_trim_threshold(state, mode, prepares):
+    state.layers.trim_threshold = 8
+
+    state.prepare(inputs(), mode)
+
+    # FULL graphs keep the whole batch; only a wide enough PIECEWISE graph
+    # breaks out to the replay batch.
+    assert state._gather.called is prepares
+
+
 @pytest.mark.parametrize("capture,profile", [(True, False), (False, True)])
 def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, profile):
     monkeypatch.setattr(replay_mod, "get_mrv2_in_profile_run", lambda: profile)

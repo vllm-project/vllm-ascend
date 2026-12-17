@@ -356,7 +356,7 @@ class DecoderReplayState:
         # here, exactly as an eager step does; other graph modes keep the whole
         # batch and must not prepare one.
         breaks_out = (
-            mode != CUDAGraphMode.NONE
+            mode == CUDAGraphMode.PIECEWISE
             and self.layers.trim_threshold is not None
             and inputs.batch.num_tokens_after_padding >= self.layers.trim_threshold
         )
