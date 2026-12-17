@@ -6,33 +6,23 @@
 
 from __future__ import annotations
 
-import importlib
-import os
 from typing import Any
 
 import torch
 import torch_npu
+from vllm.logger import logger
 
 from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
 from vllm_ascend.quantization.quant_type import QuantType
 
-_CUSTOM_OP_LOAD_TRIED = False
-
-
 def _has_tp_fused_mlp_op() -> bool:
-    global _CUSTOM_OP_LOAD_TRIED
     ns = getattr(torch.ops, "_C_ascend", None)
     if ns is not None and hasattr(ns, "npu_tp_moe_fused_mlp"):
         return True
-    if not _CUSTOM_OP_LOAD_TRIED and not torch.compiler.is_compiling():
-        _CUSTOM_OP_LOAD_TRIED = True
-        try:
-            from vllm_ascend.utils import bootstrap_custom_op_env
+    if not torch.compiler.is_compiling():
+        from vllm_ascend.utils import enable_custom_op
 
-            bootstrap_custom_op_env()
-            importlib.import_module("vllm_ascend.vllm_ascend_C")
-        except Exception:
-            return False
+        enable_custom_op()
         ns = getattr(torch.ops, "_C_ascend", None)
         return ns is not None and hasattr(ns, "npu_tp_moe_fused_mlp")
     return False
@@ -49,13 +39,10 @@ _MAX_SINGLE_ROW_START = 65535
 # Persistent per-device workspace (pre-allocated at weight-loading time so
 # ACLGraph capture never captures workspace creation or meta_buf zeroing).
 _WORKSPACES: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-_LOGGED_TRANSFORM: set[tuple[int, int]] = set()
 _LOGGED_RUN: set[tuple[int, int, str]] = set()
 
 
 def is_tp_fused_mlp_enabled() -> bool:
-    if os.environ.get("VLLM_ASCEND_DISABLE_TP_FUSED_MLP", "0") == "1":
-        return False
     if not is_dsv41_model():
         return False
     return _has_tp_fused_mlp_op()
@@ -82,9 +69,6 @@ def _check_vllm_config_eligible() -> bool:
     return True
 
 
-_LOGGED_ALLOW_UNPADDED = False
-
-
 def can_allow_unpadded_tp_fused_mlp_for_layer(
     layer: torch.nn.Module,
     quant_type: QuantType,
@@ -92,7 +76,6 @@ def can_allow_unpadded_tp_fused_mlp_for_layer(
 ) -> bool:
     """Return True when W4A8-MXFP4 shape validation may allow unpadded I=288
     because DSV4.1 tp_moe_fused_mlp will handle this layer."""
-    global _LOGGED_ALLOW_UNPADDED
     if not is_tp_fused_mlp_enabled() or quant_type != QuantType.W4A8MXFP:
         return False
     if intermediate_size_per_partition != _SUPPORTED_INTER:
@@ -117,16 +100,15 @@ def can_allow_unpadded_tp_fused_mlp_for_layer(
         return False
     if not _check_vllm_config_eligible():
         return False
-    ok = True
-    if ok and not _LOGGED_ALLOW_UNPADDED:
-        _LOGGED_ALLOW_UNPADDED = True
-        print(
-            f"[TP_FUSED_MLP] Allowing unpadded W4A8-MXFP4 I={intermediate_size_per_partition} "
-            f"(H={hidden_size}, E={getattr(moe_config, 'num_experts', 0)}, "
-            f"tp={getattr(moe_parallel_config, 'tp_size', 1)}, ep={getattr(moe_parallel_config, 'ep_size', 1)})",
-            flush=True,
-        )
-    return ok
+    logger.info_once(
+        "[TP_FUSED_MLP] Allowing unpadded W4A8-MXFP4 I=%d (H=%d, E=%d, tp=%d, ep=%d)",
+        intermediate_size_per_partition,
+        hidden_size,
+        getattr(moe_config, "num_experts", 0),
+        getattr(moe_parallel_config, "tp_size", 1),
+        getattr(moe_parallel_config, "ep_size", 1),
+    )
+    return True
 
 
 def can_use_tp_fused_mlp_for_layer(layer: torch.nn.Module, quant_type: QuantType) -> bool:
@@ -290,14 +272,14 @@ def prepare_tp_fused_mlp_weights(layer: torch.nn.Module) -> None:
     # Pre-allocate persistent per-device workspace now (outside ACLGraph capture).
     _ensure_workspace(w13_nz.device)
 
-    key = (E, I)
-    if key not in _LOGGED_TRANSFORM:
-        _LOGGED_TRANSFORM.add(key)
-        print(
-            f"[TP_FUSED_MLP] TRANSFORMED E={E} H={H} I={I} "
-            f"w13_mib={w13_nz.nbytes / (1024 * 1024):.2f} w2_mib={w2_nz.nbytes / (1024 * 1024):.2f}",
-            flush=True,
-        )
+    logger.info_once(
+        "[TP_FUSED_MLP] TRANSFORMED E=%d H=%d I=%d w13_mib=%.2f w2_mib=%.2f",
+        E,
+        H,
+        I,
+        w13_nz.nbytes / (1024 * 1024),
+        w2_nz.nbytes / (1024 * 1024),
+    )
 
 
 def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
@@ -359,9 +341,13 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
         key = (E, I, "single")
         if key not in _LOGGED_RUN:
             _LOGGED_RUN.add(key)
-            print(
-                f"[TP_FUSED_MLP] ENABLED E={E} H={H} I={I} N={N} clamp={clamp_val} mode=single",
-                flush=True,
+            logger.info(
+                "[TP_FUSED_MLP] ENABLED E=%d H=%d I=%d N=%d clamp=%s mode=single",
+                E,
+                H,
+                I,
+                N,
+                clamp_val,
             )
         return output
 
@@ -438,8 +424,12 @@ def run_tp_fused_mlp(mlp_compute_input: Any) -> torch.Tensor:
     key = (E, I, "chunked")
     if key not in _LOGGED_RUN:
         _LOGGED_RUN.add(key)
-        print(
-            f"[TP_FUSED_MLP] ENABLED E={E} H={H} I={I} N={N} clamp={clamp_val} mode=chunked",
-            flush=True,
+        logger.info(
+            "[TP_FUSED_MLP] ENABLED E=%d H=%d I=%d N=%d clamp=%s mode=chunked",
+            E,
+            H,
+            I,
+            N,
+            clamp_val,
         )
     return output

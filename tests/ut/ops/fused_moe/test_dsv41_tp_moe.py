@@ -192,7 +192,6 @@ def test_resolve_uneven_dp_splits_guards(monkeypatch):
     extra_ctx = SimpleNamespace(in_profile_run=False, capturing=False, max_tokens_across_dp=4096)
     fwd_ctx = SimpleNamespace(dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor(splits_uneven)))
 
-    monkeypatch.setattr(pf_mod, "_DISABLE_UNEVEN_DP_PREFILL", False)
     monkeypatch.setattr(pf_mod, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(pf_mod, "_EXTRA_CTX", extra_ctx)
     monkeypatch.setattr(pf_mod, "get_forward_context", lambda: fwd_ctx)
@@ -211,16 +210,13 @@ def test_resolve_uneven_dp_splits_guards(monkeypatch):
     assert pf._resolve_uneven_dp_splits(x_heavy) is None
     monkeypatch.setattr(pf_mod, "is_forward_context_available", lambda: True)
 
-    # Profile run / capturing / disabled flag
+    # Profile run / capturing
     extra_ctx.in_profile_run = True
     assert pf._resolve_uneven_dp_splits(x_heavy) is None
     extra_ctx.in_profile_run = False
     extra_ctx.capturing = True
     assert pf._resolve_uneven_dp_splits(x_heavy) is None
     extra_ctx.capturing = False
-    monkeypatch.setattr(pf_mod, "_DISABLE_UNEVEN_DP_PREFILL", True)
-    assert pf._resolve_uneven_dp_splits(x_heavy) is None
-    monkeypatch.setattr(pf_mod, "_DISABLE_UNEVEN_DP_PREFILL", False)
 
     # Decode (max_tok <= 64) must stay on fixed/SHMEM paths
     fwd_ctx.dp_metadata.num_tokens_across_dp_cpu = torch.tensor([1, 1, 1, 1, 1, 1, 6, 1])
@@ -381,7 +377,6 @@ def test_prepare_packed_ag_router_and_milestones_reuses_shared_quant(monkeypatch
 def test_should_use_async_shared_add_in_symm_rs_guards(monkeypatch):
     from vllm_ascend.ops.fused_moe import symm_comm as sc_mod
 
-    monkeypatch.setattr(sc_mod, "_DISABLE_SYMM_ASYNC_SHARED_ADD", False)
     monkeypatch.setattr(sc_mod, "is_dsv41_model", lambda: True)
     monkeypatch.setattr(sc_mod, "_has_rs_op", lambda: True)
     monkeypatch.setattr(sc_mod, "_has_sdma_signal_op", lambda: True)
@@ -393,7 +388,7 @@ def test_should_use_async_shared_add_in_symm_rs_guards(monkeypatch):
     assert sc_mod.should_use_async_shared_add_in_symm_rs(True) is False
 
     monkeypatch.setattr(sc_mod, "is_dsv41_model", lambda: True)
-    monkeypatch.setattr(sc_mod, "_DISABLE_SYMM_ASYNC_SHARED_ADD", True)
+    monkeypatch.setattr(sc_mod, "_has_sdma_signal_op", lambda: False)
     assert sc_mod.should_use_async_shared_add_in_symm_rs(True) is False
 
 
@@ -493,7 +488,6 @@ def test_can_use_packed_mxfp8_allgather_unlocks_symm_ag_dispatch_above_512_pairs
     from vllm_ascend.ops.triton import moe_init_routing_triton as tr_mod
     from vllm_ascend.quantization.quant_type import QuantType
 
-    monkeypatch.setattr(tr_mod, "_DISABLE_PACKED_MXFP8_ALLGATHER", False)
     monkeypatch.setattr(tr_mod, "is_dsv41_model", lambda: True)
 
     router = AscendFusedTopKRouter.__new__(AscendFusedTopKRouter)
@@ -568,3 +562,129 @@ def test_can_use_packed_mxfp8_allgather_unlocks_symm_ag_dispatch_above_512_pairs
         )
         is False
     )
+
+
+def test_symm_comm_and_tp_megamoe_delegate_enable_custom_op(monkeypatch):
+    from vllm_ascend import utils as asc_utils
+    from vllm_ascend.ops.fused_moe import symm_comm as sc_mod
+    from vllm_ascend.ops.fused_moe import tp_megamoe as tp_mod
+
+    calls = []
+    monkeypatch.setattr(asc_utils, "enable_custom_op", lambda: calls.append("enable") or False)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+
+    fake_ops = SimpleNamespace(_C_ascend=SimpleNamespace())
+    monkeypatch.setattr(sc_mod.torch, "ops", fake_ops)
+    monkeypatch.setattr(tp_mod.torch, "ops", fake_ops)
+
+    assert sc_mod._has_ag_dispatch_op() is False
+    assert tp_mod._has_tp_fused_mlp_op() is False
+    assert calls == ["enable", "enable"]
+
+
+def test_prepare_mega_gate_image_mask_and_symm_forwarding(monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import model as dsv41_model
+    from vllm_ascend.ops.fused_moe import fused_moe as fm_mod
+    from vllm_ascend.ops.fused_moe import symm_comm as sc_mod
+    from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
+        DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
+        deepseek_v4_image_token_mask,
+    )
+
+    cfg = SimpleNamespace(vision_n_layers=1, image_sentinel_base_id=DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
+    input_ids = torch.tensor([10, DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID, 20, DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID + 1])
+
+    monkeypatch.setattr(dsv41_model, "is_deepgemm_mega_moe_requested", lambda: False)
+    monkeypatch.setattr(sc_mod, "has_active_symm_ag_dispatch", lambda: False)
+    assert dsv41_model.prepare_mega_gate_image_mask(input_ids, cfg) is None
+
+    monkeypatch.setattr(sc_mod, "has_active_symm_ag_dispatch", lambda: True)
+    mask = dsv41_model.prepare_mega_gate_image_mask(input_ids, cfg)
+    expected = deepseek_v4_image_token_mask(input_ids, DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
+    assert mask is not None and torch.equal(mask, expected)
+
+    # DeepseekV41MoE.forward forwards image_token_mask to self.experts when provided
+    moe = dsv41_model.DeepseekV41MoE.__new__(dsv41_model.DeepseekV41MoE)
+    torch.nn.Module.__init__(moe)
+    moe.is_sequence_parallel = False
+    moe.tp_size = 1
+    moe.shared_experts = None
+    moe.routed_scaling_factor = 1.0
+    received = {}
+
+    class FakeExperts:
+        is_internal_router = True
+
+        def __call__(self, *, hidden_states, router_logits, input_ids=None, **kwargs):
+            received.clear()
+            received.update(kwargs)
+            return hidden_states
+
+    moe.experts = FakeExperts()
+    x = torch.zeros((4, 8), dtype=torch.bfloat16)
+    moe.forward(x, input_ids=input_ids, image_token_mask=mask)
+    assert received.get("image_token_mask") is mask
+    moe.forward(x, input_ids=input_ids)
+    assert "image_token_mask" not in received
+
+    # _ascend_moe_forward_symm_combined and its fake_impl propagate image_token_mask
+    fwd_kwargs = {}
+
+    class FakeLayer:
+        def _forward_impl(self, h, r, s, ids, *, image_token_mask=None, allow_symm_fused_shared=False):
+            fwd_kwargs["image_token_mask"] = image_token_mask
+            fwd_kwargs["allow_symm_fused_shared"] = allow_symm_fused_shared
+            return None, h
+
+    monkeypatch.setattr(fm_mod, "_resolve_layer_name", lambda name: name)
+    monkeypatch.setattr(fm_mod, "get_layer_from_name", lambda name: FakeLayer())
+    out = fm_mod._ascend_moe_forward_symm_combined(x, x, None, input_ids, "layer0", 0, mask)
+    assert out is x
+    assert fwd_kwargs == {"image_token_mask": mask, "allow_symm_fused_shared": True}
+    fake_out = fm_mod._ascend_moe_forward_symm_combined_fake(x, x, None, input_ids, "layer0", 0, mask)
+    assert fake_out.shape == x.shape and fake_out.dtype == x.dtype
+
+
+def test_symm_unpermute_rs_async_shared_reserves_aiv_blocks(monkeypatch):
+    from vllm_ascend.ops.fused_moe import symm_comm as sc_mod
+
+    captured = []
+
+    def fake_op(*args):
+        captured.append(args)
+        return torch.zeros((4, 64), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(
+        sc_mod.torch,
+        "ops",
+        SimpleNamespace(_C_ascend=SimpleNamespace(npu_symm_unpermute_rs_add=fake_op)),
+    )
+    ctx = sc_mod.SymmCommContext(
+        rank_idx=0,
+        num_ranks=8,
+        max_m_pad=64,
+        hidden=64,
+        top_k=6,
+        handle=None,
+        ag_disp_peer_ptrs=None,
+        rs_peer_ptrs=[100 + i for i in range(8)],
+    )
+    permuted = torch.zeros((32 * 6, 64), dtype=torch.bfloat16)
+    indices = torch.arange(32 * 6, dtype=torch.int32)
+    probs = torch.ones((32, 6), dtype=torch.bfloat16)
+    shared_out = torch.zeros((4, 64), dtype=torch.bfloat16)
+    flag = torch.zeros(16, dtype=torch.int64)
+
+    sc_mod.symm_unpermute_reduce_scatter(
+        ctx,
+        permuted,
+        indices,
+        probs,
+        m_pad=4,
+        m_loc=4,
+        shared_out=shared_out,
+        shared_ready_flag=flag,
+    )
+    assert len(captured) == 1
+    assert captured[0][10] == 56
+    assert captured[0][11] is flag

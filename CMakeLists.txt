@@ -285,32 +285,6 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
-if(SOC_VERSION MATCHES "ascend950" AND EXISTS "${ASCEND_HOME_PATH}/include/hccl/hccl_res.h")
-  find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" REQUIRED)
-  pybind11_add_module(_symm_buffer_ext ${CMAKE_CURRENT_SOURCE_DIR}/csrc/symm_buffer/symm_buffer_ext.cpp)
-  target_include_directories(_symm_buffer_ext PRIVATE
-    ${pybind11_INCLUDE_DIRS}
-    ${PYTHON_INCLUDE_PATH}
-    ${TORCH_INCLUDE_DIRS}
-    ${TORCH_NPU_PATH}/include
-    ${ASCEND_HOME_PATH}/include
-  )
-  target_link_directories(_symm_buffer_ext PRIVATE
-    ${TORCH_LIBRARY_DIRS}
-    ${TORCH_NPU_PATH}/lib/
-    ${ASCEND_HOME_PATH}/lib64
-  )
-  target_link_libraries(_symm_buffer_ext PRIVATE
-    ${TORCH_LIBRARIES}
-    ${TORCH_PYTHON_LIBRARY}
-    torch_npu
-    ascendcl
-    hccl
-  )
-  add_dependencies(vllm_ascend_C _symm_buffer_ext)
-  install(TARGETS _symm_buffer_ext DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
-endif()
-
 if(SOC_VERSION MATCHES "ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

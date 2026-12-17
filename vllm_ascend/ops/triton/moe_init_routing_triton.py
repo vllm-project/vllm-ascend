@@ -11,17 +11,14 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
 import torch_npu
 import triton
 import triton.language as tl
+from vllm.logger import logger
 
-_DISABLE_FAST_INIT_ROUTING = os.environ.get("VLLM_ASCEND_DISABLE_FAST_INIT_ROUTING", "0") == "1"
-_DISABLE_PACKED_MXFP8_ALLGATHER = os.environ.get("VLLM_ASCEND_DISABLE_PACKED_MXFP8_ALLGATHER", "0") == "1"
-_DISABLE_FAST_UNPERMUTE = os.environ.get("VLLM_ASCEND_DISABLE_FAST_UNPERMUTE", "0") == "1"
 _DSV41_MODEL_CACHE: tuple[int, bool] | None = None
 _DSV41_MODEL_FLAG: bool = False
 
@@ -135,7 +132,7 @@ def can_use_fast_moe_init_routing_mxfp8(
     quant_mode: int,
     act_quant_type: torch.dtype | None,
 ) -> bool:
-    if _DISABLE_FAST_INIT_ROUTING or not is_dsv41_model():
+    if not is_dsv41_model():
         return False
     if not expert_tokens_num_flag or expert_tokens_num_type != 1:
         return False
@@ -240,7 +237,7 @@ def can_use_packed_mxfp8_allgather(
     in_profile_run: bool,
 ) -> bool:
     """Return True when CASE=M DP-AllGather can use bf16_mega_gate + packed MXFP8 AG."""
-    if _DISABLE_PACKED_MXFP8_ALLGATHER or in_profile_run or not is_dsv41_model():
+    if in_profile_run or not is_dsv41_model():
         return False
     if gate is None or routed_experts is None:
         return False
@@ -325,10 +322,12 @@ def can_use_packed_mxfp8_allgather(
     )
     if ok and not getattr(can_use_packed_mxfp8_allgather, "_logged_hit", False):
         can_use_packed_mxfp8_allgather._logged_hit = True
-        print(
-            f"[PACKED_MXFP8_ALLGATHER] ENABLED M_loc={M_loc} max_dp={max_tokens_across_dp} "
-            f"dp={moe_config.dp_size} bias_vl={bias_vl is not None}",
-            flush=True,
+        logger.info(
+            "[PACKED_MXFP8_ALLGATHER] ENABLED M_loc=%d max_dp=%d dp=%d bias_vl=%s",
+            M_loc,
+            max_tokens_across_dp,
+            moe_config.dp_size,
+            bias_vl is not None,
         )
     return ok
 
@@ -361,7 +360,7 @@ def can_use_fast_moe_unpermute(
     sorted_indices: torch.Tensor,
     probs: torch.Tensor | None,
 ) -> bool:
-    if _DISABLE_FAST_UNPERMUTE or probs is None or not is_dsv41_model():
+    if probs is None or not is_dsv41_model():
         return False
     if (
         permuted_tokens.ndim != 2
@@ -381,7 +380,7 @@ def can_use_fast_moe_unpermute(
     ok = (H % 2560 == 0) or (H % 1280 == 0)
     if ok and not getattr(can_use_fast_moe_unpermute, "_logged_hit", False):
         can_use_fast_moe_unpermute._logged_hit = True
-        print(f"[FAST_UNPERMUTE] ENABLED M={M} K={K} H={H}", flush=True)
+        logger.info("[FAST_UNPERMUTE] ENABLED M=%d K=%d H=%d", M, K, H)
     return ok
 
 

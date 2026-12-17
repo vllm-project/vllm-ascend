@@ -10,28 +10,18 @@
 #   - `torch.ops._C_ascend.npu_symm_unpermute_rs_add`
 #
 # Strictly gated to DeepSeek-V4.1 + EP=0 + DP in [2, 8] + non-SP + PCP=1.
-# Disable toggles:
-#   - VLLM_ASCEND_DISABLE_SYMM_COMM=1         (disables all P3 kernels)
-#   - VLLM_ASCEND_DISABLE_SYMM_AG=1           (disables P3-2 symm_ag_dispatch)
-#   - VLLM_ASCEND_DISABLE_SYMM_AG_DISPATCH=1  (disables P3-2 symm_ag_dispatch)
-#   - VLLM_ASCEND_DISABLE_SYMM_RS=1           (disables P3-1 only)
-#   - VLLM_ASCEND_DISABLE_SYMM_FUSED_SHARED=1 (disables early S135 + P3-1 fused_shared)
 
 from __future__ import annotations
 
-import importlib
-import logging
-import os
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch_npu
+from vllm.logger import logger
 
 from vllm_ascend.ops.triton.moe_init_routing_triton import is_dsv41_model
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_M_PAD = 64
 _MAX_SYMM_RANKS = 8
@@ -43,22 +33,10 @@ _L2_SECTOR_BYTES = 128
 _AG_DISP_DATA_OFFSET = 34816  # 2048 + 32768 (local meta cache)
 _RS_DATA_OFFSET = 2048
 
-_DISABLE_SYMM_COMM = os.environ.get("VLLM_ASCEND_DISABLE_SYMM_COMM", "0") == "1"
-_DISABLE_SYMM_AG = _DISABLE_SYMM_COMM or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_AG", "0") == "1"
-_DISABLE_SYMM_AG_DISPATCH = (
-    _DISABLE_SYMM_AG or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_AG_DISPATCH", "0") == "1"
-)
-_DISABLE_SYMM_RS = _DISABLE_SYMM_COMM or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_RS", "0") == "1"
-_DISABLE_SYMM_FUSED_SHARED = (
-    _DISABLE_SYMM_RS or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_FUSED_SHARED", "0") == "1"
-)
-_DISABLE_SYMM_ASYNC_SHARED_ADD = (
-    _DISABLE_SYMM_FUSED_SHARED or os.environ.get("VLLM_ASCEND_DISABLE_SYMM_ASYNC_SHARED_ADD", "0") == "1"
-)
-
 _LOGGED_AG_DISP_HIT: bool = False
 _LOGGED_RS_HIT: bool = False
 _LOGGED_RS_ASYNC_SHARED_HIT: bool = False
+_HAS_ACTIVE_SYMM_AG_DISPATCH: bool = False
 _SDMA_SIGNAL_ONE_CACHE: dict[int, torch.Tensor] = {}
 
 
@@ -107,21 +85,12 @@ def _get_symm_rs_buffer_bytes(
     return _RS_DATA_OFFSET + 2 * slot_bytes
 
 
-_CUSTOM_OP_LOAD_TRIED = False
-
-
 def _ensure_custom_op_loaded() -> None:
-    global _CUSTOM_OP_LOAD_TRIED
-    if _CUSTOM_OP_LOAD_TRIED or torch.compiler.is_compiling():
+    if torch.compiler.is_compiling():
         return
-    _CUSTOM_OP_LOAD_TRIED = True
-    try:
-        from vllm_ascend.utils import bootstrap_custom_op_env
+    from vllm_ascend.utils import enable_custom_op
 
-        bootstrap_custom_op_env()
-        importlib.import_module("vllm_ascend.vllm_ascend_C")
-    except Exception:
-        pass
+    enable_custom_op()
 
 
 def _has_ag_dispatch_op() -> bool:
@@ -186,8 +155,7 @@ def ensure_symm_comm_initialized(
     Must be called during model construction (before ACLGraph capture) in
     lockstep across all DP ranks. Returns None on ineligible configs or errors.
     """
-    if _DISABLE_SYMM_AG_DISPATCH and _DISABLE_SYMM_RS:
-        return None
+    global _HAS_ACTIVE_SYMM_AG_DISPATCH
     hidden = int(getattr(moe_config, "hidden_dim", 0))
     top_k = int(getattr(moe_config, "experts_per_token", 0))
     if not _is_static_topology_eligible(moe_config, hidden=hidden, top_k=top_k):
@@ -205,21 +173,21 @@ def ensure_symm_comm_initialized(
 
     key = (max_m_pad, hidden, top_k)
     if key in cache:
-        return cache[key]
+        cached = cache[key]
+        if cached is not None and cached.ag_disp_peer_ptrs is not None:
+            _HAS_ACTIVE_SYMM_AG_DISPATCH = True
+        return cached
 
-    has_ag_disp = (not _DISABLE_SYMM_AG_DISPATCH) and _has_ag_dispatch_op()
-    has_rs = (not _DISABLE_SYMM_RS) and _has_rs_op()
+    has_ag_disp = _has_ag_dispatch_op()
+    has_rs = _has_rs_op()
     if not has_ag_disp and not has_rs:
         cache[key] = None
         return None
 
     try:
-        try:
-            from vllm_ascend import _symm_buffer_ext as _symm_buf_mod
-        except Exception:
-            from vllm_ascend.third_party.deepgemm import load_deepgemm
+        from vllm_ascend.third_party.deepgemm import load_deepgemm
 
-            _symm_buf_mod = load_deepgemm()._C
+        _symm_buf_mod = load_deepgemm()._C
 
         rank_idx = int(device_group.rank())
         num_ranks = int(device_group.size())
@@ -260,11 +228,18 @@ def ensure_symm_comm_initialized(
             rs_peer_ptrs=[p + ag_aligned for p in base_ptrs],
         )
         cache[key] = ctx
-        print(
-            f"[SYMM_COMM] INITIALIZED rank={rank_idx}/{num_ranks} max_m_pad={max_m_pad} "
-            f"H={hidden} K={top_k} total_mib={total_bytes / (1024 * 1024):.2f} "
-            f"ag_dispatch={has_ag_disp} rs={has_rs}",
-            flush=True,
+        if ctx.ag_disp_peer_ptrs is not None:
+            _HAS_ACTIVE_SYMM_AG_DISPATCH = True
+        logger.info(
+            "[SYMM_COMM] INITIALIZED rank=%d/%d max_m_pad=%d H=%d K=%d total_mib=%.2f ag_dispatch=%s rs=%s",
+            rank_idx,
+            num_ranks,
+            max_m_pad,
+            hidden,
+            top_k,
+            total_bytes / (1024 * 1024),
+            has_ag_disp,
+            has_rs,
         )
         return ctx
     except Exception as exc:
@@ -294,6 +269,11 @@ def _lookup_symm_comm(
     return cache.get((max_m_pad, hidden_dim, top_k))
 
 
+def has_active_symm_ag_dispatch() -> bool:
+    """Return True when DSV4.1 symm_ag_dispatch is active for the worker."""
+    return _HAS_ACTIVE_SYMM_AG_DISPATCH and is_dsv41_model()
+
+
 def get_symm_comm_for_ag_dispatch(
     moe_config: Any,
     *,
@@ -302,7 +282,7 @@ def get_symm_comm_for_ag_dispatch(
     num_experts: int,
     m_pad: int,
 ) -> SymmCommContext | None:
-    if _DISABLE_SYMM_AG_DISPATCH or num_experts <= 0 or num_experts > _MAX_SYMM_EXPERTS:
+    if num_experts <= 0 or num_experts > _MAX_SYMM_EXPERTS:
         return None
     ctx = _lookup_symm_comm(moe_config, hidden_dim=hidden_dim, top_k=top_k, m_pad=m_pad)
     if ctx is None or ctx.ag_disp_peer_ptrs is None or not _has_ag_dispatch_op():
@@ -313,7 +293,7 @@ def get_symm_comm_for_ag_dispatch(
 
 
 def is_symm_fused_shared_enabled() -> bool:
-    if _DISABLE_SYMM_FUSED_SHARED or not is_dsv41_model():
+    if not is_dsv41_model():
         return False
     return _has_rs_op()
 
@@ -322,7 +302,7 @@ def should_use_async_shared_add_in_symm_rs(tp_fused_mlp_active: bool) -> bool:
     """Whether P3-1 should launch concurrently with Shared down QBM and poll a
     0-AIV SDMA ready flag in Phase 3 to fuse ``+ shared_out`` without a tail Add.
     """
-    if not tp_fused_mlp_active or _DISABLE_SYMM_ASYNC_SHARED_ADD:
+    if not tp_fused_mlp_active:
         return False
     if not is_dsv41_model():
         return False
@@ -351,8 +331,6 @@ def get_symm_comm_for_rs(
     top_k: int,
     m_pad: int,
 ) -> SymmCommContext | None:
-    if _DISABLE_SYMM_RS:
-        return None
     ctx = _lookup_symm_comm(moe_config, hidden_dim=hidden_dim, top_k=top_k, m_pad=m_pad)
     if ctx is None or not _has_rs_op():
         return None
@@ -405,10 +383,15 @@ def symm_ag_dispatch(
     )
     if not _LOGGED_AG_DISP_HIT:
         _LOGGED_AG_DISP_HIT = True
-        print(
-            f"[SYMM_AG_DISPATCH] ENABLED rank={ctx.rank_idx}/{ctx.num_ranks} "
-            f"m_loc={hidden_states.shape[0]} m_pad={m_pad} H={ctx.hidden} K={ctx.top_k} E={num_experts}",
-            flush=True,
+        logger.info(
+            "[SYMM_AG_DISPATCH] ENABLED rank=%d/%d m_loc=%d m_pad=%d H=%d K=%d E=%d",
+            ctx.rank_idx,
+            ctx.num_ranks,
+            hidden_states.shape[0],
+            m_pad,
+            ctx.hidden,
+            ctx.top_k,
+            num_experts,
         )
     return sorted_x, expanded_row_idx, expert_tokens, dyn_scale, topk_weights_bf16
 
@@ -447,7 +430,7 @@ def symm_unpermute_reduce_scatter(
             m_pad,
             m_loc,
             ctx.max_m_pad,
-            64,
+            56,
             shared_ready_flag,
         )
     else:
@@ -471,10 +454,15 @@ def symm_unpermute_reduce_scatter(
             _LOGGED_RS_ASYNC_SHARED_HIT = True
         else:
             _LOGGED_RS_HIT = True
-        print(
-            f"[SYMM_UNPERMUTE_RS] ENABLED rank={ctx.rank_idx}/{ctx.num_ranks} "
-            f"m_loc={m_loc} m_pad={m_pad} H={ctx.hidden} K={ctx.top_k} "
-            f"fused_shared={fused_shared} async_shared={async_shared}",
-            flush=True,
+        logger.info(
+            "[SYMM_UNPERMUTE_RS] ENABLED rank=%d/%d m_loc=%d m_pad=%d H=%d K=%d fused_shared=%s async_shared=%s",
+            ctx.rank_idx,
+            ctx.num_ranks,
+            m_loc,
+            m_pad,
+            ctx.hidden,
+            ctx.top_k,
+            fused_shared,
+            async_shared,
         )
     return output

@@ -14,7 +14,6 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
-import os
 from abc import ABC, abstractmethod
 
 import torch
@@ -30,6 +29,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -47,7 +47,6 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
 
-_DISABLE_UNEVEN_DP_PREFILL = os.environ.get("VLLM_ASCEND_DISABLE_UNEVEN_DP_PREFILL", "0") == "1"
 _LOGGED_UNEVEN_DP_PREFILL = False
 
 
@@ -503,14 +502,15 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
 
     def _resolve_uneven_dp_splits(self, hidden_states: torch.Tensor) -> tuple[list[int], int] | None:
         """Return (splits, local_offset) for DSV4.1 Eager Prefill uneven DP gather."""
-        if _DISABLE_UNEVEN_DP_PREFILL or self.flat_ep:
+        if self.flat_ep:
             return None
+        tp_group = getattr(self.moe_config, "tp_group", None)
         if (
-            self.moe_config.dp_size <= 1
-            or self.moe_config.ep_size != 1
-            or self.moe_config.pcp_size > 1
-            or self.moe_config.is_sequence_parallel
-            or self.moe_config.tp_group.world_size != 1
+            getattr(self.moe_config, "dp_size", 1) <= 1
+            or getattr(self.moe_config, "ep_size", 0) != 1
+            or getattr(self.moe_config, "pcp_size", 1) > 1
+            or getattr(self.moe_config, "is_sequence_parallel", False)
+            or getattr(tp_group, "world_size", 0) != 1
         ):
             return None
         if not is_forward_context_available():
@@ -689,10 +689,13 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 router_logits = _uneven_dp_all_gather(router_logits, splits, dp_group)
                 if not _LOGGED_UNEVEN_DP_PREFILL:
                     _LOGGED_UNEVEN_DP_PREFILL = True
-                    print(
-                        f"[UNEVEN_DP_PREFILL] ENABLED rank={dp_group.rank_in_group}/{dp_group.world_size} "
-                        f"splits={splits} total={sum(splits)} padded={max(splits) * dp_group.world_size}",
-                        flush=True,
+                    logger.info(
+                        "[UNEVEN_DP_PREFILL] ENABLED rank=%d/%d splits=%s total=%d padded=%d",
+                        dp_group.rank_in_group,
+                        dp_group.world_size,
+                        splits,
+                        sum(splits),
+                        max(splits) * dp_group.world_size,
                     )
             else:
                 max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp

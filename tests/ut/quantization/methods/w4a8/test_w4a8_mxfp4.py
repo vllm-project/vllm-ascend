@@ -219,14 +219,14 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
             self.scheme.validate_weight_shapes(_make_layer(num_experts=384), 288)
             self.scheme.validate_weight_shapes(_make_layer(num_experts=128), 288)
 
-            # SiTU, EP>1, unsupported width, EPLB, or env opt-out must still reject.
+            # SiTU, EP>1, unsupported width, EPLB, or unavailable op must still reject.
             with self.assertRaises(ValueError):
                 self.scheme.validate_weight_shapes(_make_layer(activation=MoEActivation.SITU), 288)
             with self.assertRaises(ValueError):
                 self.scheme.validate_weight_shapes(_make_layer(ep_size=8, tp_size=1), 288)
             with self.assertRaises(ValueError):
                 self.scheme.validate_weight_shapes(_make_layer(), 296)
-            with patch.dict("os.environ", {"VLLM_ASCEND_DISABLE_TP_FUSED_MLP": "1"}):
+            with patch("vllm_ascend.ops.fused_moe.tp_megamoe._has_tp_fused_mlp_op", return_value=False):
                 with self.assertRaises(ValueError):
                     self.scheme.validate_weight_shapes(_make_layer(), 288)
 

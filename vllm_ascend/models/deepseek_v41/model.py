@@ -422,6 +422,7 @@ class DeepseekV41MoE(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         already_sequence_parallel: bool = False,
+        image_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -434,10 +435,12 @@ class DeepseekV41MoE(nn.Module):
 
         # An internal router applies the gate inside the MoE runner.
         router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
+        experts_kwargs = {"image_token_mask": image_token_mask} if image_token_mask is not None else {}
         fused_moe_out = self.experts(
             hidden_states=hidden_states,
             router_logits=router_logits,
             input_ids=input_ids,
+            **experts_kwargs,
         )
 
         fused_moe_out_is_tuple = isinstance(fused_moe_out, tuple)
@@ -1140,8 +1143,13 @@ class DecoderMHCState:
 
 
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
-    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
+    if input_ids is None or not getattr(config, "vision_n_layers", 0):
         return None
+    if not is_deepgemm_mega_moe_requested():
+        from vllm_ascend.ops.fused_moe.symm_comm import has_active_symm_ag_dispatch
+
+        if not has_active_symm_ag_dispatch():
+            return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
@@ -1343,7 +1351,15 @@ class DeepseekV41DecoderLayer(nn.Module):
                 residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre
             )
             x = norm(x)
-        x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
+        if image_token_mask is not None:
+            x = self.mlp(
+                x,
+                input_ids=input_ids,
+                already_sequence_parallel=self.use_sequence_parallel,
+                image_token_mask=image_token_mask,
+            )
+        else:
+            x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_attention_input(self, hidden_states, pre_mix):

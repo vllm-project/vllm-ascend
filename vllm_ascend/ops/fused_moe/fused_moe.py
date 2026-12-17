@@ -27,7 +27,8 @@ from vllm.distributed import (
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import ForwardContext, get_forward_context, is_forward_context_available
+from vllm.forward_context import ForwardContext, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
@@ -109,6 +110,7 @@ def _ascend_moe_forward_symm_combined(
     input_ids: torch.Tensor | None,
     layer_name: _layer_name_type,
     hidden_dim_unpadded: int,
+    image_token_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """DSV4.1 symm_comm custom op that fuses shared+routed combine inside the op.
 
@@ -125,6 +127,7 @@ def _ascend_moe_forward_symm_combined(
         router_logits,
         shared_experts_input,
         input_ids,
+        image_token_mask=image_token_mask,
         allow_symm_fused_shared=True,
     )
     if shared_out is not None:
@@ -139,8 +142,9 @@ def _ascend_moe_forward_symm_combined_fake(
     input_ids: torch.Tensor | None,
     layer_name: object,
     hidden_dim_unpadded: int,
+    image_token_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    del router_logits, shared_experts_input, input_ids, layer_name
+    del router_logits, shared_experts_input, input_ids, layer_name, image_token_mask
     if hidden_dim_unpadded > 0:
         return hidden_states.new_empty((*hidden_states.shape[:-1], hidden_dim_unpadded))
     return torch.empty_like(hidden_states)
@@ -398,19 +402,25 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         layer_name = self._encode_layer_name()
         if prequantized_mx is None:
-            forward_entry = (
-                torch.ops.vllm.ascend_moe_forward_symm_combined
-                if allow_symm_fused_shared
-                else self._forward_entry
-            )
-            result = forward_entry(
-                hidden_states,
-                router_logits,
-                shared_experts_input,
-                input_ids,
-                layer_name,
-                hidden_dim_unpadded,
-            )
+            if allow_symm_fused_shared:
+                result = torch.ops.vllm.ascend_moe_forward_symm_combined(
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids,
+                    layer_name,
+                    hidden_dim_unpadded,
+                    image_token_mask,
+                )
+            else:
+                result = self._forward_entry(
+                    hidden_states,
+                    router_logits,
+                    shared_experts_input,
+                    input_ids,
+                    layer_name,
+                    hidden_dim_unpadded,
+                )
         else:
             # The enclosing mHC+MoE custom op already owns these scratch
             # views. Keep them within that op instead of exposing them in FX.
@@ -891,20 +901,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 if image_token_mask is not None:
                     mask = image_token_mask[: shared_hidden_states.shape[0]]
                 else:
-                    from vllm_ascend.ops.fused_moe.router.fused_topk_router import DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
+                    from vllm_ascend.ops.fused_moe.router.fused_topk_router import deepseek_v4_image_token_mask
 
                     assert input_ids is not None
-                    m_loc = shared_hidden_states.shape[0]
-                    lo = router.image_sentinel_lo
-                    mask_cache = get_forward_context().additional_kwargs.setdefault(
-                        "_packed_mxfp8_image_token_mask_cache", {}
+                    mask = deepseek_v4_image_token_mask(
+                        input_ids[: shared_hidden_states.shape[0]],
+                        router.image_sentinel_lo,
                     )
-                    cache_key = (id(input_ids), m_loc, lo)
-                    mask = mask_cache.get(cache_key)
-                    if mask is None:
-                        ids_slice = input_ids[:m_loc]
-                        mask = (ids_slice >= lo) & (ids_slice < lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT)
-                        mask_cache[cache_key] = mask
                 image_bias = bias_vl
             else:
                 mask = None
@@ -982,10 +985,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 AscendMoERunner._prepare_packed_ag_router_and_milestones, "_logged_shared_quant_reuse", False
             ):
                 AscendMoERunner._prepare_packed_ag_router_and_milestones._logged_shared_quant_reuse = True
-                print(
-                    f"[PACKED_MXFP8_SHARED_QUANT_REUSE] ENABLED shape={tuple(shared_prequantized_mx[0].shape)} "
-                    f"src={type(gate_up_in).__name__}",
-                    flush=True,
+                logger.info(
+                    "[PACKED_MXFP8_SHARED_QUANT_REUSE] ENABLED shape=%s src=%s",
+                    tuple(shared_prequantized_mx[0].shape),
+                    type(gate_up_in).__name__,
                 )
         shared_experts = self.ascend_shared_experts
         assert shared_experts is not None
