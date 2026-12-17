@@ -3,7 +3,7 @@
 """A3 Step5 INT8 producers against CPU math and native DynamicQuant.
 
 Norm/RoPE and summary aggregation use independent CPU math. Quantization
-uses CANN DynamicQuant as its exact oracle, as required by the DSV4 ABI:
+uses CANN DynamicQuant as its exact oracle for in-range scales:
 CPU FP32 division can differ at half-way boundaries from Ascend lowering.
 Query integers/scales are exact. Uniform-weight summaries are exact;
 nonuniform-weight summaries allow at most one integer code and require 99%
@@ -17,6 +17,7 @@ import torch_npu
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.step5.ops.indexer_region_score import indexer_score_topk
 from vllm_ascend.ops.triton.step5.indexer_qkz_norm_rope import fused_indexer_qkz_norm_rope
 from vllm_ascend.ops.triton.step5.quantization import quantize_step5_indexer_query
 from vllm_ascend.ops.triton.step5.summary_update import (
@@ -67,6 +68,80 @@ def test_query_dynamic_quant(shape, dtype):
 def test_query_rejects_fp32():
     with pytest.raises(TypeError, match="BF16 or FP16"):
         quantize_step5_indexer_query(torch.zeros((1, 1, PROXY), dtype=torch.float32))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_query_scale_limits(dtype):
+    # Independent codes at the FP16 scale floor, including a partial final block.
+    query = torch.zeros((1, 17, PROXY), dtype=dtype)
+    codes = torch.zeros_like(query, dtype=torch.int8)
+    scales = torch.zeros((1, 17), dtype=torch.float16)
+    query[0, 1, :2] = torch.tensor([127.0, -1.0]) * 2**-24
+    query[0, 16, :2] = torch.tensor([2.0**-19, -(2.0**-20)])
+    codes[0, 1, :2] = torch.tensor([127, -1])
+    codes[0, 16, :2] = torch.tensor([32, -16])
+    scales[0, [1, 16]] = 2**-24
+    if dtype == torch.bfloat16:
+        # The unbounded reciprocal overflows FP32 even though this input is finite.
+        query[0, 2, 0] = 2**-125
+        scales[0, 2] = 2**-24
+        query[0, 3, :2] = torch.tensor([1.0, -1.0]) * torch.finfo(dtype).max
+        codes[0, 3, :2] = torch.tensor([127, -127])
+        scales[0, 3] = 65504.0
+    actual, actual_scales = quantize_step5_indexer_query(query.npu())
+    torch.testing.assert_close(actual.cpu(), codes, rtol=0, atol=0)
+    torch.testing.assert_close(actual_scales.cpu(), scales, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "competitor,peak,detail,expected_codes,expected_scale",
+    [
+        (32768.0, 2.0**24, 65536.0, (127, 1), 65504.0),
+        (0.0, 0.0, 2.0**-19, (0, 32), 2.0**-24),
+    ],
+)
+def test_extreme_summary_scale_topk(competitor, peak, detail, expected_codes, expected_scale):
+    # Close two regions with constant keys and uniform weights. Only the second
+    # coordinate contributes to the score. Clipping the stored scale alone
+    # loses this coordinate in the large row and selects the wrong region.
+    keys = torch.zeros((2, PROXY), dtype=torch.bfloat16)
+    keys[:, :2] = torch.tensor([[0.0, competitor], [peak, detail]])
+    ring = torch.zeros((2, CAPACITY, 2 * PROXY), dtype=keys.dtype)
+    ring[:, :, :PROXY] = keys[:, None, :]
+    slots = torch.tensor([REGION - 1, 2 * REGION - 1], dtype=torch.int64).npu()
+    bases = torch.tensor([0, CAPACITY], dtype=torch.int64).npu()
+    backing = torch.zeros((1, REGIONS_PER_PAGE, REGION_BYTES), dtype=torch.uint8, device="npu")
+    mean = backing[..., :PROXY].view(torch.int8)
+    scales = backing[..., PROXY:].view(torch.float16)[..., :1]
+    update_decode(
+        keys.npu(),
+        torch.zeros_like(keys).npu(),
+        slots,
+        slots,
+        bases,
+        mean,
+        ring.flatten(0, 1).npu(),
+        CAPACITY,
+        mean_scale=scales,
+    )
+    assert mean[0, 1, :2].cpu().tolist() == list(expected_codes)
+    assert scales[0, 1, 0].cpu().item() == expected_scale
+
+    query = torch.zeros((1, 1, PROXY), dtype=keys.dtype)
+    query[0, 0, 1] = 1.0
+    q, q_scale = quantize_step5_indexer_query(query.npu())
+    ids = indexer_score_topk(
+        q.unsqueeze(1),
+        q_scale.unsqueeze(1).float(),
+        mean.unsqueeze(2),
+        block_table=torch.tensor([[0]], dtype=torch.int32).npu(),
+        cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32).npu(),
+        actual_kv_lengths=torch.tensor([2 * REGION + 1], dtype=torch.int32).npu(),
+        max_region_len=REGIONS_PER_PAGE,
+        topk=1,
+        summary_scale=scales,
+    )
+    assert ids.cpu().tolist() == [[1]]
 
 
 def test_query_rounding_uses_fp32_factor_and_ties_to_even():

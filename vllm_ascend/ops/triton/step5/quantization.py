@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Step5 per-row INT8 quantization with the DSV4 DynamicQuant scale rule.
+"""Step5 per-row INT8 quantization with bounded FP16 scales.
 
-Quantization multiplies by an FP32 127 / absmax factor, matching Ascend
-DynamicQuant's arithmetic order. The dequantization scale absmax * (1/127)
-is stored as FP16 only afterwards. All-zero rows produce zero integers and
+Within the FP16 scale range, quantization multiplies by an FP32 127 / absmax
+factor, matching Ascend DynamicQuant's arithmetic order. Only the stored
+scale is rounded to FP16. All-zero rows produce zero integers and
 a zero scale. Dividing by a separately rounded absmax / 127 can change
 integer results at half-way boundaries, even if both intermediates are FP32.
 """
@@ -18,14 +18,19 @@ SCALE_ROWS_PER_BLOCK = 16  # Sixteen FP16 scales own one complete 32-byte block.
 
 @triton.jit
 def dynamic_quantize_int8(value, AXIS: tl.constexpr):
-    """Return INT8 values and the unrounded FP32 dequantization scale."""
+    """Use one bounded row maximum for the FP32 multiplier and the stored scale."""
     value = value.to(tl.float32)
     absolute_maximum = tl.max(tl.abs(value), axis=AXIS)
-    factor = tl.div_rn(127.0, tl.where(absolute_maximum > 0, absolute_maximum, 1.0))
+    # Bound the divisor before division. Clipping only the stored scale would
+    # give the INT8 codes and their dequantization scale different units.
+    MIN_SCALE: tl.constexpr = 2.0**-24  # Smallest positive FP16 subnormal.
+    MAX_SCALE: tl.constexpr = 65504.0
+    bounded_maximum = tl.minimum(tl.maximum(absolute_maximum, 127.0 * MIN_SCALE), 127.0 * MAX_SCALE)
+    factor = tl.div_rn(127.0, bounded_maximum)
     normalized = value * tl.expand_dims(factor, AXIS)
-    quantized = tl.extra.cann.libdevice.nearbyint(normalized)
-    quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
-    scale = absolute_maximum * (1.0 / 127.0)
+    normalized = tl.minimum(tl.maximum(normalized, -127.0), 127.0)
+    quantized = tl.extra.cann.libdevice.nearbyint(normalized).to(tl.int8)
+    scale = tl.where(absolute_maximum > 0, bounded_maximum * (1.0 / 127.0), 0.0)
     return quantized, scale
 
 

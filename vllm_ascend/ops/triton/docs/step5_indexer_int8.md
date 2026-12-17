@@ -12,20 +12,26 @@ Summaries retain the existing FP32 aggregation followed by BF16 rounding;
 each completed region supplies one 256-element vector. K/Z and the open
 region ring retain their existing dtypes.
 
-For each vector `x`, use the DeepSeek V4 DynamicQuant convention:
+For each finite vector `x`, use the DeepSeek V4 DynamicQuant arithmetic
+order with a bounded maximum for FP16 scale storage:
 
 ```text
 amax = max(abs(float32(x)))
-factor = 127.0 / (amax if amax > 0 else 1.0)
-q = clamp(round_to_nearest_even(float32(x) * factor), -127, 127)
-stored_scale = float16(amax * (1.0 / 127.0))
+bounded = clamp(amax, 127.0 * 2**-24, 127.0 * 65504.0)
+factor = 127.0 / bounded
+q = round_to_nearest_even(clamp(float32(x) * factor, -127, 127))
+stored_scale = float16(bounded * (1.0 / 127.0)) if amax > 0 else 0
 ```
 
 Both integers and stored scale are zero for an all-zero vector. Integer
 rounding uses the FP32 multiplier before the scale is stored. This is
 different from the V4.1 query helper that rounds its scale before division.
-Inputs must be finite and their scale representable in FP16; this path does
-not introduce saturation or nonfinite recovery rules beyond the reference.
+The lower bound keeps the reciprocal finite and the smallest positive
+scale at the FP16 subnormal value `2**-24`. The upper bound keeps the stored
+scale finite. Both bounds apply before computing the INT8 codes so the codes
+and scales use the same range. Very small values can still round to zero,
+and large values can saturate at ±127. Either can change region rankings.
+The bounds apply to the quantizer input after normalization or aggregation.
 INT8 is a new quantization scheme, not a bit-equivalent encoding of FP8.
 
 `quantize_step5_indexer_query(query)` accepts BF16/FP16
@@ -88,8 +94,9 @@ on the host. Graph replay uses a static bound and device-side masking.
 
 ## Validation
 
-The single-card tests cover query quantization, summary writes, region
-selection and replay with changed inputs. Run them on A3 with:
+The single-card tests compare in-range quantization with CANN DynamicQuant,
+check extreme rows against explicit codes and scales, and feed completed
+summaries to TopK. They also cover graph replay with changed inputs. Run on A3 with:
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_int8_quantization.py
