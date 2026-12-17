@@ -136,8 +136,9 @@ def test_core_pool_plan_selects_memfabric_allocator(
     import vllm.config as core_config
     import vllm.distributed as distributed
     from vllm.v1.hisparse import layout, runtime
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
@@ -157,6 +158,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
             "kv_connector_extra_config": {"backend": "memcache", "load_async": True},
         }
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
+    config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
     config.model_config = NS(max_model_len=128)
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
@@ -164,7 +166,10 @@ def test_core_pool_plan_selects_memfabric_allocator(
     assert not private_backend.supports_shared_host_pool
     alignment = runtime.SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     page_bytes = alignment + alignment // 2
-    source_group = NS(host_resident=True, kv_cache_spec=NS(page_size_bytes=page_bytes, block_size=128))
+    source_spec = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=1, dtype=torch.int8, page_size_padded=page_bytes
+    )
+    source_group = KVCacheGroupSpec(["source"], source_spec, host_resident=True)
     with host_pool.plan_shared_host_pool(config.kv_transfer_config):
         plan = layout.create_hisparse_layout(config, [source_group], host_budget=7 * alignment)
     assert core_hisparse_backend.get_hisparse_backend() is private_backend

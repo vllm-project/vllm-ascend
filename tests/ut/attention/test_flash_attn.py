@@ -12,7 +12,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import AttentionSelectorConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_ascend.attention import fa_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -21,11 +20,13 @@ from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionImpl,
     AscendFlashAttentionMetadataBuilder,
 )
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
-def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE):
+def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1):
     layers = {f"draft.{i}": SimpleNamespace(impl=impl) for i, impl in enumerate(impls)}
     first = impls[0]
     kv_spec = FullAttentionSpec(
@@ -37,8 +38,11 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE):
         config = SimpleNamespace(
             compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
             scheduler_config=SimpleNamespace(max_num_seqs=4),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
         )
-        return AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
+        builder = AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
+        builder.use_pcp = False
+        return builder
 
 
 @pytest.mark.parametrize("head_size,padding", [(128, None), (256, None), (192, None), (192, 64), (192, 1048576)])
@@ -138,6 +142,7 @@ def test_flash_attn_192_preserves_scale_and_output_buffer(monkeypatch):
 def test_flash_attn_192_cache_spec_integration(monkeypatch, backend):
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
+    layer.layer_name = "attention"
     layer.attn_type = AttentionType.DECODER
     layer.attn_backend = backend
     layer.is_draft_layer = True
@@ -200,7 +205,10 @@ def make_impl(query, *, num_kv_heads=1, window=None, layout="PA_BBND", sinks=Non
     impl = AscendFlashAttentionImpl.__new__(AscendFlashAttentionImpl)
     impl.num_heads, impl.num_kv_heads, impl.head_size = query.shape[1], num_kv_heads, query.shape[-1]
     impl.scale, impl.sliding_window = query.shape[-1] ** -0.5, window
-    impl.use_bnsd_kv_cache, impl.sinks = layout == "PA_BNBD", sinks
+    impl.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_layout="LBHNC" if layout == "PA_BNBD" else "LBNHC")
+    )
+    impl.sinks = sinks
     impl.key_cache = impl.value_cache = None
     return impl
 
@@ -230,24 +238,31 @@ def select_flash_attn(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "architecture,head_size,enforce_eager",
+    "architecture,head_size,enforce_eager,capability",
     [
-        ("MiniMaxM3SparseForCausalLM", 128, False),
-        ("MiniMaxM3SparseForConditionalGeneration", 128, False),
-        ("GlmMoeDsaForCausalLM", 128, False),
-        ("GlmMoeDsaForCausalLM", 192, True),
-        ("GlmMoeDsaForCausalLM", 256, False),
+        ("MiniMaxM3SparseForCausalLM", 128, False, False),
+        ("MiniMaxM3SparseForConditionalGeneration", 128, False, False),
+        ("GlmMoeDsaForCausalLM", 128, False, False),
+        ("GlmMoeDsaForCausalLM", 192, True, False),
+        ("GlmMoeDsaForCausalLM", 256, False, False),
+        ("KimiK31ForConditionalGeneration", 64, False, True),
+        ("KimiK31ForConditionalGeneration", 64, True, True),
+        ("OtherCapableTarget", 64, False, True),
     ],
 )
 def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
-    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size
+    select_flash_attn, dflash2_config, architecture, enforce_eager, head_size, capability
 ):
     select, _ = select_flash_attn
     config = dflash2_config
     spec = config.speculative_config
     spec.method = "dspark"
     spec.enforce_eager = enforce_eager
-    spec.target_model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture]))
+    if capability:
+        config.parallel_config.decode_context_parallel_size = 8
+    spec.target_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=[architecture], supports_dspark_device_length_flash_attn=capability)
+    )
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=head_size, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
 
@@ -258,8 +273,22 @@ def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
     spec.draft_model_config.architectures = ["DFlash2DraftModel"]
     assert not select(config, selector, "dspark_head")
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
-    spec.target_model_config.hf_config.architectures = ["OtherModel"]
+    spec.target_model_config.hf_config = SimpleNamespace(architectures=["OtherModel"])
     assert not select(config, selector, "dspark_head")
+
+
+@pytest.mark.parametrize("capability", [False, None])
+def test_dspark_requires_target_capability(select_flash_attn, dflash2_config, capability):
+    select, _ = select_flash_attn
+    spec = dflash2_config.speculative_config
+    spec.method = "dspark"
+    target = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+    if capability is not None:
+        target.supports_dspark_device_length_flash_attn = capability
+    spec.target_model_config = SimpleNamespace(hf_config=target)
+    spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
+    selector = AttentionSelectorConfig(head_size=64, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    assert not select(dflash2_config, selector, "dspark_head")
 
 
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])
@@ -306,6 +335,17 @@ def test_flash_attn_selection_is_independent_of_draft_sampling(select_flash_attn
     assert select(dflash2_config, selector)
 
 
+@pytest.mark.parametrize("tag", ["backbone", "eagle_head", "dflash_head", "dspark_head"])
+def test_qwen3_selects_cann_flash_attn_with_pcp(select_flash_attn, dflash2_config, tag):
+    select, _ = select_flash_attn
+    dflash2_config.model_config.hf_config.architectures = ["Qwen3ForCausalLM"]
+    selector = AttentionSelectorConfig(
+        head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
+    )
+    assert select(dflash2_config, selector, tag)
+    assert not select(dflash2_config, selector._replace(use_dcp=True), tag)
+
+
 FA3 = "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
@@ -315,7 +355,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
-        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FIA),
+        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
     ],
@@ -368,7 +408,6 @@ def test_other_target_architectures_retain_legacy_backend(select_flash_attn, dfl
     [
         ("use_mla", True),
         ("use_sparse", True),
-        ("use_pcp", True),
         ("use_dcp", True),
         ("use_compress", True),
         ("use_mm_prefix", True),
@@ -474,9 +513,17 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
             result = builder.build_for_cudagraph_capture(common)
         else:
             result = builder.build(common_prefix_len=0, common_attn_metadata=common, fast_build=True)
-    assert ops.flash_attn_metadata.call_count == (0 if for_capture else 1)
+    assert ops.flash_attn_metadata.call_count == 1
     assert result.block_tables.shape == (2, 2)
     assert result.slot_mapping.shape == (12,)
+    builder.use_pcp, builder.pcp_size = True, 2
+    common.pcp_context = object()
+    builder._split_decodes_and_prefills = Mock(return_value=(1, 1, 6, 6))
+    pcp = builder.build_for_cudagraph_capture(common) if for_capture else builder.build(0, common)
+    assert pcp.slot_mapping is common.slot_mapping
+    assert pcp.pcp_local_num_input_tokens == 12
+    assert pcp.uses_pcp_sharded_layout and pcp.num_decode_tokens == 6
+    assert pcp.seq_lens_gpu.data_ptr() == common.seq_lens.data_ptr()
     torch.testing.assert_close(result.seq_lens_gpu, common.seq_lens[:2])
     torch.testing.assert_close(result.query_start_loc_gpu, common.query_start_loc[:3])
     assert result.seq_lens_gpu.data_ptr() == common.seq_lens.data_ptr()
@@ -508,7 +555,8 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
     metadata.num_actual_tokens = query.shape[0]
-    builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL)
+    builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL, pcp_size=2)
+    assert ops.flash_attn_metadata.call_args.kwargs["seqused_kv"].numel() == 9
     assert builder.plan_buffer.numel() == 32
     plan_address = builder.plan_buffer.data_ptr()
     for boundaries, lengths in (
@@ -518,9 +566,13 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
         metadata.query_start_loc_gpu.copy_(torch.tensor(boundaries, dtype=torch.int32))
         metadata.seq_lens_gpu.copy_(torch.tensor(lengths, dtype=torch.int32))
         builder.update_draft_decode_metadata(metadata)
-        plan, _ = metadata.flash_attn_plan
+        plan, attrs = metadata.flash_attn_plan
         assert plan.shape == (16,)
+        assert attrs["cu_seqlens_q"].data_ptr() == builder.cu_seqlens_q.data_ptr()
+        assert attrs["seqused_kv"].data_ptr() == builder.seqused_kv.data_ptr()
         assert plan.data_ptr() == plan_address
+        for tensor in (attrs["cu_seqlens_q"], attrs["seqused_kv"]):
+            assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
         torch.testing.assert_close(plan, torch.full((16,), lengths[0], dtype=torch.int32))
     other_builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL)
     assert other_builder.plan_buffer.data_ptr() != plan_address
@@ -549,11 +601,10 @@ def test_flash_attn_rejects_mixed_windows_in_one_attention_group(monkeypatch):
         (AscendAttentionBackend, True, 1024, 2, "surplus"),
     ],
 )
-def test_only_undersized_draft_swa_pages_drop_inherited_padding(
-    monkeypatch, backend, is_draft, window, num_kv_heads, padding_kind
-):
+def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft, window, num_kv_heads, padding_kind):
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
+    layer.layer_name = "attention"
     layer.attn_type = AttentionType.DECODER
     layer.attn_backend = backend
     layer.is_draft_layer = is_draft
@@ -568,20 +619,31 @@ def test_only_undersized_draft_swa_pages_drop_inherited_padding(
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=AttentionConfig(),
-        cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=padding),
+        cache_config=SimpleNamespace(
+            cache_dtype="fp8", block_size=128, skip_page_size_padded=padding, mamba_page_size_padded=None
+        ),
+        speculative_config=None,
     )
-    original = layer.get_kv_cache_spec(config)
+    getter_name = "get_kv_cache_config"
+    getter = getattr(layer, getter_name)
+    allocation = getter(config)
+    original = allocation.spec
+    upstream_drops_padding = not vllm_version_is("0.35.0") and is_draft and window is not None
+    if upstream_drops_padding:
+        assert original.page_size_padded is None
     incompatible = window is not None and padding_kind == "undersized"
-    if incompatible:
+    if incompatible and not upstream_drops_padding:
         with pytest.raises(AssertionError):
             _ = original.page_size_bytes
-    get_spec = Mock(wraps=layer.get_kv_cache_spec)
-    monkeypatch.setattr(layer, "get_kv_cache_spec", get_spec)
+    get_spec = Mock(wraps=getter)
+    monkeypatch.setattr(layer, getter_name, get_spec)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
 
-    spec = attn_utils.get_kv_cache_spec(config)["draft.attn"]
+    layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
+    spec = layer_cache.spec
+    assert layer_cache.is_draft is is_draft
 
-    recover = incompatible and is_draft
+    recover = incompatible and is_draft and not upstream_drops_padding
     if incompatible and not is_draft:
         with pytest.raises(AssertionError):
             _ = spec.page_size_bytes
@@ -589,9 +651,6 @@ def test_only_undersized_draft_swa_pages_drop_inherited_padding(
         expected_padding = None if recover else original.page_size_padded
         assert spec.page_size_bytes == (expected_padding or natural_page)
         assert spec.page_size_padded == expected_padding
-    # Both supported versions propagate the draft marker.
-    if hasattr(original, "is_draft"):
-        assert spec.is_draft is is_draft
     assert config.cache_config.skip_page_size_padded == padding
     assert get_spec.call_count == (2 if recover else 1)
     assert get_spec.call_args_list[0].args[0] is config
@@ -600,3 +659,13 @@ def test_only_undersized_draft_swa_pages_drop_inherited_padding(
         assert layer_config is not config
         assert layer_config.cache_config is not config.cache_config
         assert layer_config.cache_config.skip_page_size_padded is None
+
+
+def test_flash_attn_pcp_selection(select_flash_attn, dflash2_config):
+    select, _ = select_flash_attn
+    dflash2_config.parallel_config.prefill_context_parallel_size = 2
+    selector = AttentionSelectorConfig(
+        head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", use_pcp=True
+    )
+    assert select(dflash2_config, selector)
+    assert AscendFlashAttentionBackend.supports_pcp()

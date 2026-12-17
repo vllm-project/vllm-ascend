@@ -26,9 +26,30 @@ from vllm_ascend.attention.gdn_attn_builder import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.triton.mamba import causal_conv1d
 
 
-@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec"])
+@pytest.mark.parametrize("release,pdl_keyword", [(True, "launch_pdl"), (False, "PDL_SUPPORTED")])
+def test_varlen_conv_disables_cuda_pdl_on_both_vllm_lanes(monkeypatch, release, pdl_keyword):
+    launch = Mock()
+    monkeypatch.setattr(causal_conv1d, "vllm_version_is", lambda version: release)
+    monkeypatch.setattr(causal_conv1d, "_causal_conv1d_update_kernel", {(1, 1): launch})
+
+    causal_conv1d.causal_conv1d_update_varlen(
+        torch.empty((1, 4)),
+        torch.empty((1, 1, 4)),
+        torch.empty((2, 4)),
+        conv_state_indices=torch.tensor([0]),
+        num_accepted_tokens=torch.tensor([1]),
+        query_start_loc=torch.tensor([0, 1]),
+        max_query_len=1,
+    )
+
+    options = launch.call_args.kwargs
+    assert {key: options[key] for key in ("launch_pdl", "PDL_SUPPORTED") if key in options} == {pdl_keyword: False}
+
+
+@pytest.mark.parametrize("batch_kind", ["prefill", "mixed", "spec", "spec_recover"])
 @pytest.mark.parametrize("backend", ["a5", "a2", "a3", "missing_fla", "other_device", "fp16"])
 def test_chunk32_raw_beta_routing(batch_kind, backend):
     """A5 FLA uses raw beta; other paths keep processed beta, including mixed/spec tokens."""
@@ -36,18 +57,31 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     layer.dt_bias.fill_(1.75)
     layer.A_log.fill_(0.5)
     metadata = _make_mixed_metadata()
-    total = 5 if batch_kind == "spec" else 3
-    prefill_tokens = torch.tensor([1, 2] if batch_kind == "mixed" else list(range(total)))
+    use_recovery = batch_kind == "spec_recover"
+    if use_recovery:
+        layer.use_gdn_recoverssm = True
+        layer.num_spec = 1
+        layer.kv_cache = (*layer.kv_cache, torch.empty(1))
+    total = 5 if batch_kind in ("spec", "spec_recover") else 3
+    if batch_kind == "mixed" and backend == "fp16":
+        total = 4097
+        metadata.prefill_query_start_loc[-1] = total - 1
+        metadata.non_spec_query_start_loc[-1] = total
+        metadata.non_spec_prefill_metadata.causal_conv1d.query_start_loc[-1] = total
+        metadata.non_spec_decode_metadata.causal_conv1d.query_start_loc[-1] = total
+    prefill_tokens = torch.arange(1 if batch_kind == "mixed" else 0, total)
     decode_tokens = torch.tensor([0]) if batch_kind == "mixed" else None
     if batch_kind != "mixed":
         metadata.num_decodes = metadata.num_decode_tokens = 0
-        if batch_kind == "spec":
+        if batch_kind in ("spec", "spec_recover"):
             decode_tokens = torch.tensor([0, 2])
             prefill_tokens = torch.tensor([1, 3, 4])
             metadata.spec_sequence_masks = torch.tensor([True, False])
             metadata.spec_token_indx = decode_tokens
             metadata.non_spec_token_indx = prefill_tokens
             metadata.spec_state_indices_tensor = torch.tensor([0, 0], dtype=torch.int32)
+            if use_recovery:
+                metadata.spec_state_indices_tensor = metadata.spec_state_indices_tensor.unsqueeze(0)
             metadata.num_spec_decodes = 1
             metadata.num_spec_decode_tokens = 2
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
@@ -75,11 +109,17 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     expected_g = -layer.A_log.exp() * torch.nn.functional.softplus(a[:total].float() + layer.dt_bias)
     expected_beta = b[:total].float().sigmoid().to(dtype)
 
-    def gating(A_log, gate_a, gate_b, dt_bias):
-        torch.testing.assert_close(gate_a, a[:total])
-        torch.testing.assert_close(gate_b, b[:total])
+    def gating(
+        A_log,
+        gate_a,
+        gate_b,
+        dt_bias,
+        output_raw_beta=False,
+    ):
         assert dt_bias is layer.dt_bias
-        return expected_g.unsqueeze(0), expected_beta.unsqueeze(0)
+        gate_g = -A_log.exp() * torch.nn.functional.softplus(gate_a.float() + dt_bias)
+        gate_beta = gate_b if output_raw_beta else gate_b.float().sigmoid().to(gate_b.dtype)
+        return gate_g.unsqueeze(0), gate_beta.unsqueeze(0)
 
     def prefill(**kwargs):
         return kwargs["v"].clone(), kwargs["initial_state"].clone()
@@ -116,6 +156,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "DeviceOperator.fused_gdn_gating": {"side_effect": gating},
             "DeviceOperator.fla_gdn_prefill": {"side_effect": prefill},
             "chunk_gated_delta_rule": {"side_effect": prefill},
+            "gdn_recoverssm_verify": {"side_effect": lambda *args, **kwargs: args[6].clone()},
             "recurrent_gated_delta_rule": {"side_effect": lambda q, k, v, state, **kw: v.clone()},
             "causal_conv1d_fn": {"side_effect": lambda x, *args, **kw: x.clone()},
             "causal_conv1d_update": {"side_effect": lambda x, *args, **kw: x.clone()},
@@ -124,7 +165,6 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
             "scatter_ssm_states_": {},
             "clear_ssm_states": {},
             "wait_for_kv_layer_from_connector": {},
-            "record_attention_compute_start": {},
             "maybe_save_kv_layer_to_connector": {},
         }
         for name, kwargs in replacements.items():
@@ -136,11 +176,33 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     unused = "chunk_gated_delta_rule" if use_fla else "DeviceOperator.fla_gdn_prefill"
     mocks[selected].assert_called_once()
     mocks[unused].assert_not_called()
+    if batch_kind == "mixed":
+        gating_calls = mocks["DeviceOperator.fused_gdn_gating"].call_args_list
+        assert [call.args[1].size(0) for call in gating_calls] == (
+            [total, len(prefill_tokens)] if backend == "a5" else [total]
+        )
+    if use_recovery:
+        gating_calls = mocks["DeviceOperator.fused_gdn_gating"].call_args_list
+        assert [call.kwargs.get("output_raw_beta", False) for call in gating_calls] == (
+            [False, True] if backend == "a5" else [False]
+        )
+        for gate_call in gating_calls:
+            torch.testing.assert_close(gate_call.args[1], a[prefill_tokens])
+            torch.testing.assert_close(gate_call.args[2], b[prefill_tokens])
     call = mocks[selected].call_args.kwargs
-    beta = b[:total] if backend == "a5" else expected_beta
-    torch.testing.assert_close(call["beta"], beta[prefill_tokens].unsqueeze(0))
-    torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
-    if decode_tokens is None:
+    if backend == "a5":
+        torch.testing.assert_close(call["beta"], b[prefill_tokens].unsqueeze(0))
+        torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
+    else:
+        torch.testing.assert_close(call["beta"], expected_beta[prefill_tokens].unsqueeze(0))
+        torch.testing.assert_close(call["g"], expected_g[prefill_tokens].unsqueeze(0))
+    if use_recovery:
+        mocks["recurrent_gated_delta_rule"].assert_not_called()
+        mocks["gdn_recoverssm_verify"].assert_called_once()
+        verify = mocks["gdn_recoverssm_verify"].call_args.args
+        torch.testing.assert_close(verify[1], a[decode_tokens])
+        torch.testing.assert_close(verify[2], b[decode_tokens])
+    elif decode_tokens is None:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
     else:
         mocks["recurrent_gated_delta_rule"].assert_called_once()
@@ -698,7 +760,18 @@ def test_prefill_gathers_only_selected_rows_from_padded_state(padded_state) -> N
 
 
 @pytest.mark.parametrize(
-    "mode", ["decode", "spec", "mixed", "spec_fallback", "spec_eight", "spec_wide", "spec_recover", "decode_no_bias"]
+    "mode",
+    [
+        "decode",
+        "spec",
+        "spec_short_native",
+        "mixed",
+        "spec_fallback",
+        "spec_eight",
+        "spec_wide",
+        "spec_recover",
+        "decode_no_bias",
+    ],
 )
 def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     """Only the native fused kernel may consume raw gates and unnormalized Q/K."""
@@ -721,9 +794,9 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     _pack_conv_weights(layer.conv1d)
     layer.kv_cache = (torch.zeros(4, 1, 384), torch.zeros(4, 1, 128, 128))
     meta = _make_mixed_metadata()
-    tokens = 3 if mode == "mixed" else 2 * query_len if is_spec else 4
+    tokens = 3 if mode in ("mixed", "spec_short_native") else 2 * query_len if is_spec else 4
     if is_spec:
-        layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(tokens, 1, 128, 128))
+        layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(2 * query_len, 1, 128, 128))
     if mode != "mixed":
         meta.num_prefills = meta.num_prefill_tokens = 0
         meta.num_decodes = 4 if mode in ("decode", "decode_no_bias") else 0
@@ -736,12 +809,13 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         meta.spec_state_indices_tensor = torch.arange(2 * query_len, dtype=torch.int32).reshape(2, query_len)
         meta.spec_decode_metadata = GDNSpecDecodeMetadata(
             spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
-                query_start_loc=torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, query_len, tokens], dtype=torch.int32),
                 cache_indices=torch.tensor([0, 1], dtype=torch.int32),
                 num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
             ),
-            actual_seq_lengths=torch.tensor([0, query_len, query_len], dtype=torch.int32),
+            actual_seq_lengths=torch.tensor([0, query_len, tokens - query_len], dtype=torch.int32),
             use_upstream_recurrent=mode == "spec_fallback",
+            use_native_2d_state_indices=mode == "spec_short_native",
         )
     if use_recovery:
         layer.kv_cache = (*layer.kv_cache, torch.empty(1))
@@ -784,7 +858,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         gate = stack.enter_context(
             patch(
                 "vllm_ascend.attention.gdn.DeviceOperator.fused_gdn_gating",
-                side_effect=lambda A, a, b, d: (a.unsqueeze(0).float() + 10, b.unsqueeze(0) + 20),
+                side_effect=lambda A, a, b, d, **kwargs: (a.unsqueeze(0).float() + 10, b.unsqueeze(0) + 20),
             )
         )
         norm = stack.enter_context(
@@ -800,6 +874,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         )
         stack.enter_context(patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=prefill_conv))
         stack.enter_context(patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent))
+        stack.enter_context(patch("vllm_ascend.attention.gdn.uses_tilelang_gdn_recovery", return_value=use_recovery))
         recovery = stack.enter_context(
             patch("vllm_ascend.attention.gdn.gdn_recoverssm_verify", side_effect=lambda *args, **kw: args[6].clone())
         )
@@ -829,8 +904,11 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         torch.testing.assert_close(args[1], a)
         torch.testing.assert_close(args[2], b)
         for tensor in args[4:7]:
-            assert tensor.is_contiguous()
-        torch.testing.assert_close(args[4], packed[:, :128].reshape(1, tokens, 1, 128))
+            assert tensor.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
+            assert tensor.stride(-1) == 1 and tensor.stride(1) == packed.stride(0)
+        assert recovery.call_args.kwargs["out"].data_ptr() == output.data_ptr()
+        for tensor, expected in zip(args[4:7], packed.split(128, dim=-1)):
+            torch.testing.assert_close(tensor, expected.reshape(1, tokens, 1, 128))
         torch.testing.assert_close(output, packed[:, 256:].reshape(tokens, 1, 128))
         return
 
@@ -882,7 +960,10 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     for flag in ("use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel"):
         assert kwargs[flag] is True
     if is_spec:
-        torch.testing.assert_close(kwargs["ssm_state_indices"], torch.arange(tokens, dtype=torch.int32))
+        if mode == "spec_short_native":
+            assert kwargs["ssm_state_indices"] is meta.spec_state_indices_tensor
+        else:
+            torch.testing.assert_close(kwargs["ssm_state_indices"], torch.arange(tokens, dtype=torch.int32))
         torch.testing.assert_close(kwargs["num_accepted_tokens"], torch.tensor([1, 2], dtype=torch.int32))
     if mode == "mixed":
         gate.assert_called_once()

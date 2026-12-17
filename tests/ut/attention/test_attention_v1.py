@@ -4,7 +4,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import EncoderOnlyAttentionSpec, FullAttentionSpec
 
 import vllm_ascend.attention.attention_v1 as attn_module
 from tests.ut.base import TestBase
@@ -18,12 +17,12 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    cache_graph_workspace,
     needs_layer_aware_fia_graph_replay,
     requires_contiguous_pa_kv_cache,
     using_paged_attention,
 )
-from vllm_ascend.device.device_op import A5DeviceAdaptor
+from vllm_ascend.core.kv_cache_compat import EncoderOnlyAttentionSpec, FullAttentionSpec
+from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.utils import AscendDeviceType
@@ -102,24 +101,6 @@ class TestAttentionGraphHelpers(TestBase):
         ):
             self.assertFalse(using_paged_attention(None, config, head_size=512))
 
-    def test_cache_graph_workspace_keeps_first_workspace_by_default(self):
-        graph_params = SimpleNamespace(workspaces={1: torch.empty(4)})
-        candidate_workspace = torch.empty(8)
-
-        result = cache_graph_workspace(graph_params, 1, candidate_workspace, use_max_workspace=False)
-
-        self.assertEqual(result.numel(), 4)
-        self.assertEqual(graph_params.workspaces[1].numel(), 4)
-
-    def test_cache_graph_workspace_updates_to_larger_workspace(self):
-        graph_params = SimpleNamespace(workspaces={1: torch.empty(4)})
-        candidate_workspace = torch.empty(8)
-
-        result = cache_graph_workspace(graph_params, 1, candidate_workspace, use_max_workspace=True)
-
-        self.assertEqual(result.numel(), 8)
-        self.assertEqual(graph_params.workspaces[1].numel(), 8)
-
     def test_large_head_uses_paged_attention_on_a2(self):
         vllm_config = MagicMock()
         vllm_config.speculative_config = None
@@ -151,16 +132,21 @@ class TestAscendAttentionBackend(TestBase):
 
         self.assertFalse(OtherAttentionBackend.supports_pcp())
 
+    def test_get_runtime_shapes_and_dtypes_rejects_subclasses(self):
+        class DerivedAttentionBackend(AscendAttentionBackend):
+            pass
+
+        spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
+        with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime shapes"):
+            DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+
     def test_get_kv_cache_shape(self):
-        with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
+        with (
+            patch("vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=None),
+            patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None),
+        ):
             result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
         self.assertEqual(result, (2, 10, 20, 30, 40))
-
-    def test_get_kv_cache_shape_uses_bnsd_for_hnd_layouts(self):
-        for layout in ("LBHNC", "HND"):
-            with self.subTest(layout=layout), patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout):
-                result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
-            self.assertEqual(result, (2, 10, 30, 20, 40))
 
     def test_swap_blocks(self):
         src_kv_cache = [torch.zeros((10, 20)), torch.zeros((10, 20))]
@@ -297,7 +283,7 @@ def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_
     impl.value_cache = None
     impl.kv_sharing_target_layer_name = None
     impl.is_kv_producer = True
-    impl.use_bnsd_kv_cache = False
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBNHC"))
 
     query = torch.empty((4, 2, 1))
     output = torch.empty((4, 2, 1))
@@ -422,18 +408,24 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.mock_vllm_config = MagicMock()
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
         self.mock_vllm_config.cache_config.cache_dtype = "float16"
+        self.mock_vllm_config.cache_config.kv_cache_layout = None
 
         self.config_patcher = patch(
             "vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=self.mock_vllm_config
+        )
+        self.optional_config_patcher = patch(
+            "vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=self.mock_vllm_config
         )
         self.utils_config_patcher = patch(
             "vllm_ascend.attention.utils.get_current_vllm_config", return_value=self.mock_vllm_config
         )
         self.config_patcher.start()
+        self.optional_config_patcher.start()
         self.utils_config_patcher.start()
         needs_layer_aware_fia_graph_replay.cache_clear()
         self.addCleanup(needs_layer_aware_fia_graph_replay.cache_clear)
         self.addCleanup(self.utils_config_patcher.stop)
+        self.addCleanup(self.optional_config_patcher.stop)
         self.addCleanup(self.config_patcher.stop)
 
         self.impl = AscendAttentionBackendImpl(
@@ -580,13 +572,35 @@ class TestAscendAttentionBackendImpl(TestBase):
                 kv_sharing_target_layer_name=None,
             )
 
-    def test_hnd_layout_is_recorded_during_initialization(self):
-        with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", "HND"):
+    def test_hnd_layout_falls_back_to_env_when_config_layout_unset(self):
+        self.mock_vllm_config.cache_config.kv_cache_layout = None
+        for layout in ("LBHNC", "HND", "BLHNC"):
+            with self.subTest(layout=layout), patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout):
+                impl = AscendAttentionBackendImpl(
+                    num_heads=8,
+                    head_size=64,
+                    scale=1.0,
+                    num_kv_heads=8,
+                    alibi_slopes=None,
+                    sliding_window=None,
+                    kv_cache_dtype="float16",
+                    logits_soft_cap=None,
+                    attn_type=self.attention_type.DECODER,
+                    kv_sharing_target_layer_name=None,
+                )
+                self.assertTrue(impl.use_bnsd_kv_cache)
+                self.assertEqual(
+                    AscendAttentionBackend.get_kv_cache_shape(10, 128, 8, 64),
+                    (2, 10, 8, 128, 64),
+                )
+
+    def test_connector_resolved_hnd_layout_keeps_shape_and_impl_consistent(self):
+        with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
             impl = AscendAttentionBackendImpl(
                 num_heads=8,
                 head_size=64,
                 scale=1.0,
-                num_kv_heads=8,
+                num_kv_heads=4,
                 alibi_slopes=None,
                 sliding_window=None,
                 kv_cache_dtype="float16",
@@ -594,12 +608,24 @@ class TestAscendAttentionBackendImpl(TestBase):
                 attn_type=self.attention_type.DECODER,
                 kv_sharing_target_layer_name=None,
             )
+            # Connector resolution sets cache_config.kv_cache_layout after model
+            # construction while VLLM_KV_CACHE_LAYOUT remains unset.
+            self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
+            self.assertTrue(impl.use_bnsd_kv_cache)
+            self.assertEqual(
+                AscendAttentionBackend.get_kv_cache_shape(10, 128, 4, 64),
+                (2, 10, 4, 128, 64),
+            )
 
-        self.assertEqual(impl.kv_cache_layout, "HND")
-        self.assertTrue(impl.use_bnsd_kv_cache)
+            self.mock_vllm_config.cache_config.kv_cache_layout = "LBNHC"
+            self.assertFalse(impl.use_bnsd_kv_cache)
+            self.assertEqual(
+                AscendAttentionBackend.get_kv_cache_shape(10, 128, 4, 64),
+                (2, 10, 128, 4, 64),
+            )
 
     def test_hnd_reshape_and_cache_passes_bnsd_to_device_operator(self):
-        self.impl.use_bnsd_kv_cache = True
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
         query = torch.empty(2, 8, 64)
         key = torch.randn(2, 8, 64)
         value = torch.randn(2, 8, 64)
@@ -630,7 +656,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertTrue(call_kwargs["use_bnsd"])
 
     def test_hnd_do_kv_cache_update_passes_bnsd_to_device_operator(self):
-        self.impl.use_bnsd_kv_cache = True
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
         self.impl.key_cache = None
         self.impl.value_cache = None
         key = torch.randn(2, 8, 64)
@@ -662,7 +688,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         current_key = torch.empty(1, 8, 64)
         current_value = torch.empty_like(current_key)
 
-        self.impl.use_bnsd_kv_cache = False
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBNHC"
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
         key, value, block_size, _, _ = self.impl._get_fia_params(current_key, current_value, metadata)
@@ -670,7 +696,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertEqual(value.shape, (4, 128, 512))
         self.assertEqual(block_size, 128)
 
-        self.impl.use_bnsd_kv_cache = True
+        self.mock_vllm_config.cache_config.kv_cache_layout = "LBHNC"
         self.impl.key_cache = torch.empty(4, 8, 128, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
         key, value, block_size, _, _ = self.impl._get_fia_params(current_key, current_value, metadata)
@@ -691,7 +717,10 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.attn_mask = None
         mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
 
-        with patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.ones_like(query), None)) as mock_forward:
+        with (
+            patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor),
+            patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.ones_like(query), None)) as mock_forward,
+        ):
             result = self.impl_large_head.forward_impl(query, key, value, (), metadata, output)
 
         mock_forward.assert_called_once()
@@ -717,206 +746,110 @@ class TestAscendAttentionBackendImpl(TestBase):
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("torch_npu.npu_fused_infer_attention_score")
-    def test_decode_fia_skips_attn_mask_and_uses_sparse_mode_zero(self, mock_fia, mock_get_forward_context):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.DecodeOnly
-        metadata.causal = True
-        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
-        metadata.actual_seq_lengths_q = [1, 2]
-        metadata.num_decodes = 2
-        metadata.num_prefills = 0
-        metadata.seq_lens_list = [10, 20]
-        metadata.max_query_len = 1
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
-        mock_fia.return_value = (torch.empty_like(query), None)
+    def test_eager_fia_attn_mask_and_sparse_mode(self, mock_fia, mock_get_forward_context):
+        """Eager FIA drops the mask only for single-token decode batches.
 
-        self.impl.key_cache = torch.empty(4, 128, 8, 64)
-        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
-        self.impl.forward_fused_infer_attention(query, key, value, metadata, output)
+        Multi-token batches labeled DecodeOnly (spec-decode draft/verify) and
+        prefill batches still need the causal mask (sparse_mode=3).
+        """
+        cases = (
+            # (name, attn_state, actual_seq_lengths_q, num_decodes, num_prefills,
+            #  seq_lens_list, max_query_len, expect_mask_is_none, sparse_mode)
+            ("single_token_decode", AscendAttentionState.DecodeOnly, [1, 2], 2, 0, [10, 20], 1, True, 0),
+            ("multi_token_decode", AscendAttentionState.DecodeOnly, [2, 2], 2, 0, [10, 20], 2, False, 3),
+            ("prefill", AscendAttentionState.ChunkedPrefill, [2], 0, 1, [10], None, False, 3),
+        )
+        for name, state, asq, num_decodes, num_prefills, seq_lens, mql, mask_none, sparse_mode in cases:
+            with self.subTest(case=name):
+                query = torch.randn(2, 8, 64)
+                key = torch.randn(2, 8, 64)
+                value = torch.randn(2, 8, 64)
+                output = torch.empty_like(query)
+                metadata = self.attn_metadata
+                metadata.attn_state = state
+                metadata.causal = True
+                metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
+                metadata.actual_seq_lengths_q = asq
+                metadata.num_decodes = num_decodes
+                metadata.num_prefills = num_prefills
+                metadata.seq_lens_list = seq_lens
+                if mql is not None:
+                    metadata.max_query_len = mql
+                else:
+                    # metadata is shared across cases and the class default
+                    # is None, so clear it instead of leaking the previous
+                    # case's value.
+                    metadata.max_query_len = None
+                mock_get_forward_context.return_value = MagicMock(
+                    capturing=False, additional_kwargs={"capturing": False}
+                )
+                mock_fia.return_value = (torch.empty_like(query), None)
 
-        self.assertIsNone(mock_fia.call_args.kwargs["atten_mask"])
-        self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 0)
+                self.impl.key_cache = torch.empty(4, 128, 8, 64)
+                self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+                self.impl.forward_fused_infer_attention(query, key, value, metadata, output)
 
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    @patch("torch_npu.npu_fused_infer_attention_score")
-    def test_multi_token_batch_labeled_decode_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_fia, mock_get_forward_context
-    ):
-        # Multi-token batches labeled DecodeOnly (spec-decode draft/verify)
-        # still need the causal mask.
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.DecodeOnly
-        metadata.causal = True
-        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
-        metadata.actual_seq_lengths_q = [2, 2]
-        metadata.num_decodes = 2
-        metadata.num_prefills = 0
-        metadata.seq_lens_list = [10, 20]
-        metadata.max_query_len = 2
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
-        mock_fia.return_value = (torch.empty_like(query), None)
-
-        self.impl.key_cache = torch.empty(4, 128, 8, 64)
-        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
-        self.impl.forward_fused_infer_attention(query, key, value, metadata, output)
-
-        self.assertIs(mock_fia.call_args.kwargs["atten_mask"], metadata.attn_mask)
-        self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 3)
-
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    @patch("torch_npu.npu_fused_infer_attention_score")
-    def test_prefill_fia_keeps_attn_mask_and_sparse_mode_three(self, mock_fia, mock_get_forward_context):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.ChunkedPrefill
-        metadata.causal = True
-        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
-        metadata.actual_seq_lengths_q = [2]
-        metadata.num_decodes = 0
-        metadata.num_prefills = 1
-        metadata.seq_lens_list = [10]
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
-        mock_fia.return_value = (torch.empty_like(query), None)
-
-        self.impl.key_cache = torch.empty(4, 128, 8, 64)
-        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
-        self.impl.forward_fused_infer_attention(query, key, value, metadata, output)
-
-        self.assertIs(mock_fia.call_args.kwargs["atten_mask"], metadata.attn_mask)
-        self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], 3)
+                if mask_none:
+                    self.assertIsNone(mock_fia.call_args.kwargs["atten_mask"])
+                else:
+                    self.assertIs(mock_fia.call_args.kwargs["atten_mask"], metadata.attn_mask)
+                self.assertEqual(mock_fia.call_args.kwargs["sparse_mode"], sparse_mode)
 
     @patch("vllm_ascend.attention.attention_v1.register_task")
     @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_full_graph_fia_decode_capture_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
+    def test_full_graph_fia_capture_keeps_attn_mask_and_sparse_mode(
+        self, mock_get_forward_context, _, mock_register_task
     ):
-        # FULL-graph capture dummies are always DecodeOnly with one query
-        # token per request (AscendInputBatch.make_dummy), but the captured
-        # graphs also replay multi-token batches (speculative-decode and
-        # adaptive-verification batches, chunked prefill). FIA graph replay
-        # cannot rebind atten_mask/sparse_mode, so capture must keep the
-        # right-aligned causal mask (sparse_mode=3), which is valid for every
-        # replay shape. Skipping the mask at capture corrupts spec-decode
-        # acceptance rates (test_dynamic dspark/dflash, cf. #17948).
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.DecodeOnly
-        metadata.causal = True
-        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
-        metadata.actual_seq_lengths_q = [1, 2]
-        metadata.num_actual_tokens = 2
-        metadata.seq_lens_list = [10, 20]
-        metadata.max_query_len = 1
-        mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={"capturing": True})
+        """FULL-graph capture keeps the causal mask for every replay shape.
 
-        self.impl.key_cache = torch.empty(4, 128, 8, 64)
-        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
-        self.impl.full_graph_fia(query, key, value, metadata, output)
+        Capture dummies are always DecodeOnly with one query token per request
+        (AscendInputBatch.make_dummy), but the captured graphs also replay
+        multi-token batches (speculative-decode and adaptive-verification
+        batches, chunked prefill). FIA graph replay cannot rebind
+        atten_mask/sparse_mode, so capture must keep the right-aligned causal
+        mask (sparse_mode=3), which is valid for every replay shape. Skipping
+        the mask at capture corrupts spec-decode acceptance rates (test_dynamic
+        dspark/dflash, cf. #17948). SWA backends capture with sparse_mode=4.
+        """
+        cases = (
+            # (name, attn_state, batch, mask_size, actual_seq_lengths_q,
+            #  num_actual_tokens, seq_lens_list, max_query_len, impl_attr, sparse_mode)
+            ("decode", AscendAttentionState.DecodeOnly, 2, 4, [1, 2], 2, [10, 20], 1, "impl", 3),
+            ("spec_verify", AscendAttentionState.DecodeOnly, 4, 8, [4], 4, [10], 4, "impl", 3),
+            ("prefill", AscendAttentionState.ChunkedPrefill, 2, 4, [2], 2, [10], None, "impl", 3),
+            ("swa_decode", AscendAttentionState.DecodeOnly, 2, 4, [1, 2], 2, [10, 20], None, "impl_swa", 4),
+        )
+        for name, state, batch, mask_size, asq, num_tokens, seq_lens, mql, impl_attr, sparse_mode in cases:
+            with self.subTest(case=name):
+                query = torch.randn(batch, 8, 64)
+                key = torch.randn(batch, 8, 64)
+                value = torch.randn(batch, 8, 64)
+                output = torch.empty_like(query)
+                metadata = self.attn_metadata
+                metadata.attn_state = state
+                metadata.causal = True
+                metadata.attn_mask = torch.zeros(mask_size, mask_size, dtype=torch.int8)
+                metadata.actual_seq_lengths_q = asq
+                metadata.num_actual_tokens = num_tokens
+                metadata.seq_lens_list = seq_lens
+                if mql is not None:
+                    metadata.max_query_len = mql
+                else:
+                    # metadata is shared across cases and the class default
+                    # is None, so clear it instead of leaking the previous
+                    # case's value.
+                    metadata.max_query_len = None
+                mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={"capturing": True})
 
-        task_kwargs = mock_register_task.call_args[0][1]
-        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
-        self.assertEqual(task_kwargs["sparse_mode"], 3)
+                impl = getattr(self, impl_attr)
+                impl.key_cache = torch.empty(4, 128, 8, 64)
+                impl.value_cache = torch.empty_like(impl.key_cache)
+                impl.full_graph_fia(query, key, value, metadata, output)
 
-    @patch("vllm_ascend.attention.attention_v1.register_task")
-    @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_full_graph_fia_spec_verify_capture_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
-    ):
-        # Spec-decode verify batches replay the same FULL graphs captured
-        # with single-token decode dummies; the multi-token queries need the
-        # right-aligned causal mask, which capture must therefore keep
-        # (cf. PR #17948).
-        query = torch.randn(4, 8, 64)
-        key = torch.randn(4, 8, 64)
-        value = torch.randn(4, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.DecodeOnly
-        metadata.causal = True
-        metadata.attn_mask = torch.zeros(8, 8, dtype=torch.int8)
-        metadata.actual_seq_lengths_q = [4]
-        metadata.num_actual_tokens = 4
-        metadata.seq_lens_list = [10]
-        metadata.max_query_len = 4
-        mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={"capturing": True})
-
-        self.impl.key_cache = torch.empty(4, 128, 8, 64)
-        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
-        self.impl.full_graph_fia(query, key, value, metadata, output)
-
-        task_kwargs = mock_register_task.call_args[0][1]
-        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
-        self.assertEqual(task_kwargs["sparse_mode"], 3)
-
-    @patch("vllm_ascend.attention.attention_v1.register_task")
-    @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_full_graph_fia_prefill_capture_keeps_attn_mask_and_sparse_mode_three(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
-    ):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.ChunkedPrefill
-        metadata.causal = True
-        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
-        metadata.actual_seq_lengths_q = [2]
-        metadata.num_actual_tokens = 2
-        metadata.seq_lens_list = [10]
-        mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={"capturing": True})
-
-        self.impl.key_cache = torch.empty(4, 128, 8, 64)
-        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
-        self.impl.full_graph_fia(query, key, value, metadata, output)
-
-        task_kwargs = mock_register_task.call_args[0][1]
-        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
-        self.assertEqual(task_kwargs["sparse_mode"], 3)
-
-    @patch("vllm_ascend.attention.attention_v1.register_task")
-    @patch("vllm_ascend.attention.attention_v1.get_capture_resource", return_value=MagicMock())
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_full_graph_fia_swa_decode_capture_keeps_attn_mask_and_sparse_mode_four(
-        self, mock_get_forward_context, mock_get_capture_resource, mock_register_task
-    ):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.DecodeOnly
-        metadata.causal = True
-        metadata.attn_mask = torch.zeros(4, 4, dtype=torch.int8)
-        metadata.actual_seq_lengths_q = [1, 2]
-        metadata.num_actual_tokens = 2
-        metadata.seq_lens_list = [10, 20]
-        mock_get_forward_context.return_value = MagicMock(capturing=True, additional_kwargs={"capturing": True})
-
-        self.impl_swa.key_cache = torch.empty(4, 128, 8, 64)
-        self.impl_swa.value_cache = torch.empty_like(self.impl_swa.key_cache)
-        self.impl_swa.full_graph_fia(query, key, value, metadata, output)
-
-        task_kwargs = mock_register_task.call_args[0][1]
-        self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
-        self.assertEqual(task_kwargs["sparse_mode"], 4)
+                task_kwargs = mock_register_task.call_args[0][1]
+                self.assertIs(task_kwargs["atten_mask"], metadata.attn_mask)
+                self.assertEqual(task_kwargs["sparse_mode"], sparse_mode)
 
     @patch("vllm_ascend.attention.attention_v1.using_paged_attention", return_value=True)
     def test_decode_uses_paged_attention(self, mock_using_pa):
@@ -972,90 +905,50 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_fia.assert_called_once()
         self.assertEqual(result[0].shape, query.shape)
 
-    @patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache")
-    def test_kv_sharing_target_skips_cache_write(self, mock_reshape_and_cache):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        kv_cache = (
-            torch.empty(4, 128, 8, 64),
-            torch.empty(4, 128, 8, 64),
-        )
-        output = torch.empty_like(query)
-        metadata = MagicMock()
-        metadata.slot_mapping = torch.arange(2)
-        metadata.num_actual_tokens = 2
-        self.impl_kv_share.is_kv_producer = False
+    def test_kv_sharing_targets_skip_their_cache_write(self):
+        """A KV-consumer layer must not write the producer cache and must
+        alias the incoming key/value/output instead, on both the plain and
+        the C8 (NZ) cache-write paths."""
 
-        returned = self.impl_kv_share.reshape_and_cache(query, key, value, kv_cache, metadata, output)
+        class Case:
+            def __init__(self, impl, method, patch_target):
+                self.impl = impl
+                self.method = method
+                self.patch_target = patch_target
 
-        mock_reshape_and_cache.assert_not_called()
-        self.assertIs(self.impl_kv_share.key_cache, kv_cache[0])
-        self.assertIs(self.impl_kv_share.value_cache, kv_cache[1])
-        self.assertIs(returned[0], query)
-        self.assertIs(returned[1], key)
-        self.assertIs(returned[2], value)
-        self.assertIs(returned[3], output)
+        cases = [
+            Case(
+                self.impl_kv_share,
+                "reshape_and_cache",
+                "vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache",
+            ),
+            Case(self.impl_c8_kv_share, "_reshape_and_cache", "torch_npu.npu_scatter_pa_kv_cache"),
+        ]
+        for case in cases:
+            with self.subTest(method=case.method):
+                query = torch.randn(2, 8, 64)
+                key = torch.randn(2, 8, 64)
+                value = torch.randn(2, 8, 64)
+                kv_cache = (
+                    torch.empty(4, 128, 8, 64),
+                    torch.empty(4, 128, 8, 64),
+                )
+                output = torch.empty_like(query)
+                metadata = MagicMock()
+                metadata.slot_mapping = torch.arange(2)
+                metadata.num_actual_tokens = 2
+                case.impl.is_kv_producer = False
 
-    @patch("vllm_ascend.attention.attention_v1.DeviceOperator.npu_fused_infer_attention_score")
-    def test_kv_sharing_consumer_prefill_reads_producer_cache(self, mock_fia):
-        """A layer without its own K/V reads the producer cache on PrefillNoCache."""
-        query = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = MagicMock()
-        metadata.attn_state = AscendAttentionState.PrefillNoCache
-        metadata.actual_seq_lengths_q = [2]
-        metadata.block_tables = torch.zeros(2, 4, dtype=torch.int32)
-        metadata.seq_lens_list = [3, 5]
-        metadata.causal = True
-        metadata.num_decodes = 0
-        metadata.num_prefills = 0
-        metadata.max_query_len = 2
-        kv_cache = (torch.empty(4, 128, 8, 64), torch.empty(4, 128, 8, 64))
-        mock_fia.return_value = (torch.ones(2, 8, 64), None)
+                with patch(case.patch_target, create=True) as cache_write:
+                    returned = getattr(case.impl, case.method)(query, key, value, kv_cache, metadata, output)
 
-        self.impl_kv_share.use_bnsd_kv_cache = False
-        self.impl_kv_share.key_cache = None
-        self.impl_kv_share.value_cache = None
-
-        with patch.object(attn_module, "_EXTRA_CTX", MagicMock(capturing=False)):
-            self.impl_kv_share.forward_fused_infer_attention(query, None, None, metadata, output, kv_cache)
-
-        mock_fia.assert_called_once()
-        kwargs = mock_fia.call_args.kwargs
-        # Fewer query tokens than cache pages: the producer cache must reach FIA
-        # untrimmed, so `key[:num_tokens]` cannot have run on it.
-        self.assertEqual(kwargs["key"].shape, (4, 128, 512))
-        self.assertEqual(kwargs["value"].shape, (4, 128, 512))
-        self.assertIs(kwargs["block_table"], metadata.block_tables)
-        self.assertEqual(kwargs["actual_seq_lengths_kv"], metadata.seq_lens_list)
-        self.assertEqual(kwargs["block_size"], 128)
-        self.assertFalse(kwargs["is_prefill_no_cache"])
-
-    @patch("torch_npu.npu_scatter_pa_kv_cache", create=True)
-    def test_c8_kv_sharing_target_skips_nz_cache_write(self, mock_scatter_pa_kv_cache):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        kv_cache = (
-            torch.empty(4, 128, 8, 64),
-            torch.empty(4, 128, 8, 64),
-        )
-        output = torch.empty_like(query)
-        metadata = MagicMock()
-        metadata.slot_mapping = torch.arange(2)
-        metadata.num_actual_tokens = 2
-        self.impl_c8_kv_share.is_kv_producer = False
-
-        returned = self.impl_c8_kv_share._reshape_and_cache(query, key, value, kv_cache, metadata, output)
-
-        mock_scatter_pa_kv_cache.assert_not_called()
-        self.assertIs(self.impl_c8_kv_share.key_cache, kv_cache[0])
-        self.assertIs(self.impl_c8_kv_share.value_cache, kv_cache[1])
-        self.assertIs(returned[0], query)
-        self.assertIs(returned[1], key)
-        self.assertIs(returned[2], value)
-        self.assertIs(returned[3], output)
+                cache_write.assert_not_called()
+                self.assertIs(case.impl.key_cache, kv_cache[0])
+                self.assertIs(case.impl.value_cache, kv_cache[1])
+                self.assertIs(returned[0], query)
+                self.assertIs(returned[1], key)
+                self.assertIs(returned[2], value)
+                self.assertIs(returned[3], output)
 
     def test_forward_no_attn_metadata(self):
         """Test forward pass when attn_metadata is None"""

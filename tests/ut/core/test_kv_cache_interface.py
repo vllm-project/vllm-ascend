@@ -8,19 +8,18 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.v1.core.block_pool import BlockPool
-
-# vLLM #61183 moved `is_kv_cache_spec_uniform` to `kv_cache_planning` on main.
-from vllm.v1.core.kv_cache_planning import is_kv_cache_spec_uniform
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    HiddenStateCacheSpec,
-    UniformTypeKVCacheSpecs,
-    compute_layout_strides,
-)
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, compute_layout_strides
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    KVCacheGroupSpec,
+    KVCacheSpecRegistry,
+    UniformTypeKVCacheSpecs,
+    is_kv_cache_spec_uniform,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
@@ -28,11 +27,18 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     declared_kwarg,
     get_kv_cache_compression_ratio,
+    may_override_num_blocks,
     register_ascend_kv_cache_specs,
     resolve_bounded_replay,
     supports_bounded_replay,
     supports_component_major_mla_pd,
 )
+
+
+@pytest.mark.parametrize("override,expected", [(None, 128), (32, 32)])
+def test_may_override_num_blocks(override, expected):
+    config = SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=override))
+    assert may_override_num_blocks(config, 128) == expected
 
 
 def _mla_spec():
@@ -178,7 +184,8 @@ def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zer
     old_blocks = pool.get_new_blocks(pool.get_num_free_blocks())
     old_ids = {block.block_id for block in old_blocks}
     pool.free_blocks(old_blocks)
-    manager = manager_type(merged, pool, False, 0, scheduler_block_size=32, needs_kv_cache_zeroing=zeroing)
+    layout = KVCacheGroupSpec(["state"], merged)
+    manager = manager_type(layout, pool, False, 0, scheduler_block_size=32, needs_kv_cache_zeroing=zeroing)
     blocks = manager.allocate_new_blocks("request", 1, 1)
     assert len(blocks) == 1 and blocks[0].block_id in old_ids
     assert manager.new_block_ids == ([blocks[0].block_id] if ascend and zeroing else [])
@@ -360,52 +367,27 @@ def test_a_baseline_without_the_switch_replays_nothing():
     assert not resolve_bounded_replay(_vllm_config(), _cache_config(swa_bounded_replay=False))
 
 
-def test_the_upstream_switch_is_all_that_is_left():
-    """A V4.1 layer on the V1 runner replays without being asked twice: the
-    scheduler conditions above have already had their say, and there is no
-    capability left for this side to withhold."""
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(), _cache_config())
-
-    warning.assert_not_called()
-
-
-def test_the_v2_runner_keeps_supported_replay_enabled():
-    """Ascend V2 pads replayed writes in its model-state attention setup."""
-    assert resolve_bounded_replay(_vllm_config(), _cache_config())
-
-
-def test_the_v2_runner_does_not_warn():
-    """V2 has its own slot-padding implementation for supported replay."""
-    with patch("vllm.logger.logger.warning_once") as warning:
-        resolve_bounded_replay(_vllm_config(), _cache_config())
-
-    warning.assert_not_called()
-
-
-def test_prefill_context_parallelism_with_prefix_caching_keeps_replay_on():
-    assert resolve_bounded_replay(_vllm_config(pcp_size=2), _cache_config())
-
-
-def test_pcp_without_prefix_caching_keeps_replay_on():
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(pcp_size=4), _cache_config(enable_prefix_caching=False))
-    warning.assert_not_called()
-
-
-def test_pcp_with_dp_keeps_replay_on():
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(pcp_size=4, dp_size=2), _cache_config())
-
-    warning.assert_not_called()
-
-
-def test_a_layer_that_may_replay_warns_about_nothing():
+@pytest.mark.parametrize(
+    ("vllm_kwargs", "cache_kwargs"),
+    [
+        # A V4.1 layer on the V1 runner replays without being asked twice: the
+        # scheduler conditions above have already had their say, and there is no
+        # capability left for this side to withhold. V2 pads replayed writes in
+        # its model-state attention setup.
+        ({}, {}),
+        # Prefill-context parallelism never turns a supported replay off.
+        ({"pcp_size": 2}, {}),
+        ({"pcp_size": 4}, {"enable_prefix_caching": False}),
+        ({"pcp_size": 4, "dp_size": 2}, {}),
+    ],
+    ids=["default", "pcp", "pcp-no-prefix-caching", "pcp-dp"],
+)
+def test_allowed_replay_configurations_stay_enabled_and_silent(vllm_kwargs, cache_kwargs):
     """A layer that is allowed to replay is the quiet case: whatever is said here
     is said about a run that will not replay. Only the conditions that turn the
     switch off speak."""
     with patch("vllm.logger.logger.warning_once") as warning:
-        resolve_bounded_replay(_vllm_config(), _cache_config())
+        assert resolve_bounded_replay(_vllm_config(**vllm_kwargs), _cache_config(**cache_kwargs))
 
     warning.assert_not_called()
 

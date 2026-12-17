@@ -70,6 +70,7 @@ def verify_and_update_config(cls, vllm_config) -> None:
         vllm_config
     )
     logger.debug("Using kv store: %s", using_kv_store_with_hybrid)
+    explicit_mamba_block_size = vllm_config.cache_config.mamba_block_size
     MambaModelConfig.verify_and_update_config(vllm_config)
 
     cache_config = vllm_config.cache_config
@@ -152,28 +153,8 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 "Padding mamba page size by %.2f%% to align the sparse indexer and recurrent-state cache pages.",
                 mamba_padding_pct,
             )
-    # The extract_hidden_states connector (ExampleHiddenStatesConnector) only
-    # manages the dedicated hidden-state cache-only layer; it does not migrate
-    # mamba KV blocks across instances, so it does not require the block-aligned
-    # mamba cache mode. Forcing "align" for it would route hybrid models onto
-    # vLLM's fused GPU postprocess Triton kernel (introduced in vLLM #40172),
-    # which the Ascend Triton backend cannot compile. Leave the mode as vLLM
-    # derived it (e.g. "none" when prefix caching is off) for this case.
-    spec_config = vllm_config.speculative_config
-    is_extract_hidden_states = (
-        spec_config is not None and getattr(spec_config, "method", None) == "extract_hidden_states"
-    )
-    if using_kv_store_with_hybrid and not is_extract_hidden_states:
-        if cache_config.mamba_cache_mode == "none":
-            cache_config.mamba_cache_mode = "align"
-        else:
-            assert cache_config.mamba_cache_mode == "align", (
-                "mamba_cache_mode only support 'align' when kv_transfer enabled now!"
-            )
-    if cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align":
+    if cache_config.enable_prefix_caching and explicit_mamba_block_size is None:
         cache_config.mamba_block_size = cache_config.block_size
-    else:
-        cache_config.mamba_block_size = model_config.max_model_len
 
 
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config

@@ -217,7 +217,8 @@ check_and_config() {
     pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
     pip config set global.trusted-host mirrors.huaweicloud.com
     export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi \
-        https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+        https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+        https://download.pytorch.org/whl/cpu/"
     pip config set global.timeout 120
 }
 
@@ -336,8 +337,6 @@ install_aisbench() {
     pip install -e . \
         -r requirements/api.txt \
         -r requirements/extra.txt
-
-    python3 -m pip cache purge || echo "WARNING: pip cache purge failed, but proceeding..."
 
 }
 

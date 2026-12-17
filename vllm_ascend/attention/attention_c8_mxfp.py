@@ -47,14 +47,12 @@ from vllm_ascend.attention.utils import (
     is_dcp_enabled,
     is_pcp_enabled,
     notify_kv_cache_written,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
-    record_attention_compute_start,
+    wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
@@ -182,7 +180,7 @@ def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim
     return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
 
 
-def mxfp_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget scales through upstream state_content_bytes, preserving real D."""
     k_dim, v_dim = spec.head_size, spec.head_size_v
     if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
@@ -237,7 +235,7 @@ def mxfp_paged_cache_views(
     return tuple(views)
 
 
-def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "FullAttentionSpec", kernel_block_size: int):
+def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "AttentionSpec", kernel_block_size: int):
     """Translate scheduler pages (including padding) into kernel block views."""
     if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
         raise ValueError("MXFP scheduler block must contain a whole number of kernel blocks.")
@@ -306,27 +304,6 @@ def scatter_mxfp_pa_nz_kv_cache(
         slot_mapping=slot_mapping,
         cache_mode="PA_NZ",
     )
-
-
-def fill_mxfp_v_scale_cache(value_scale: torch.Tensor, value_scale_cache: torch.Tensor) -> None:
-    """Broadcast V's static per-channel E8M0 scale over its whole paged cache.
-
-    ``value_scale`` is the checkpoint's flat ``(num_kv_heads * head_dim,)``
-    E8M0 byte vector, ``value_scale_cache`` the PA_NZ 6-D cache
-    ``[num_blocks, num_kv_heads, head_dim // 16, block_size // 64, 16, 2]``.
-    Reshaping the source to ``(num_kv_heads, head_dim // 16, 1, 16, 1)`` lines
-    its channel axis up with the cache's fragment split and lets the block,
-    token-group and even/odd axes broadcast. Head count and V head dim are
-    read from the cache so a model whose V head dim differs from Q/K's stays
-    correct. Fill the whole cache at allocation, then refill only newly
-    assigned physical pages before attention. Hybrid Mamba groups can
-    overwrite these bytes while they own a page; static checkpoint scales
-    do not imply a permanent value in shared backing storage.
-    """
-    num_kv_heads = value_scale_cache.shape[1]
-    v_dim_frags = value_scale_cache.shape[2]
-    v_dim_frag_size = value_scale_cache.shape[4]
-    value_scale_cache.copy_(value_scale.view(num_kv_heads, v_dim_frags, 1, v_dim_frag_size, 1))
 
 
 def mxfp_k_scale_slot_index(
@@ -888,7 +865,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 f"{len(kv_cache) if kv_cache is not None else 0}."
             )
 
-        record_attention_compute_start()
+        wait_for_kv_layer_from_connector(layer.layer_name)
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(
             query[: attn_metadata.num_actual_tokens],

@@ -93,17 +93,6 @@ class TestStairLoadStatistics(unittest.TestCase):
         torch.testing.assert_close(prepared.values[0], samples[:2].sum(dim=0, dtype=samples.dtype))
         torch.testing.assert_close(prepared.values[1], samples[2:].sum(dim=0, dtype=samples.dtype))
 
-    def test_policy_prepares_weighted_load_sums_from_slot_indices(self):
-        policy = StairEplbPolicy(StairConfig(load_window_bins=2))
-        window = torch.arange(28, dtype=torch.int32).reshape(7, 2, 2)
-        slot_indices = torch.tensor([5, 6, 0, 2, 3], dtype=torch.long)
-
-        indexed = policy.prepare_local_load_stats(window, slot_indices=slot_indices)
-        materialized = policy.prepare_local_load_stats(window.index_select(0, slot_indices))
-
-        np.testing.assert_array_equal(indexed.sample_counts, materialized.sample_counts)
-        torch.testing.assert_close(indexed.values, materialized.values)
-
     @patch.object(StairEplbPolicy, "gated_layer_imbalance", return_value=None)
     def test_prepared_bin_sums_are_converted_to_weighted_means(self, gated_layer_imbalance):
         StairEplbPolicy.plan_rebalance(
@@ -462,7 +451,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         current = np.array([[0, 1], [2, 3], [4, 5]])
         target = np.array([[2, 3], [0, 4], [1, 5]])
         expert_sources = [np.flatnonzero(np.any(current == expert, axis=1)).tolist() for expert in range(6)]
-        node_ids = np.zeros(3, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(3, dtype=np.int64)
 
         self.assertIsNone(StairEplbPolicy._migration_sources(current, target, 1, 1, expert_sources, node_ids))
         sources = StairEplbPolicy._migration_sources(current, target, 2, 1, expert_sources, node_ids)
@@ -517,7 +506,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         target[:32] = 0
         target[41] = 1
         expert_sources = [np.where(current == expert)[0].tolist() for expert in range(42)]
-        node_ids = np.zeros(42, dtype=np.int64)
+        node_ids: np.ndarray = np.zeros(42, dtype=np.int64)
         node_ids[41] = 1
 
         sources = StairEplbPolicy._migration_sources(current, target, -1, -1, expert_sources, node_ids)

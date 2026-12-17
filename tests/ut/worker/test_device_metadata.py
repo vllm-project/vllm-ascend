@@ -427,8 +427,8 @@ def state(monkeypatch):
 
 
 def prepare(state, builder, full=False, fail=False):
-    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
-    with state.build(groups, full):
+    group = SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+    with state.build([[SimpleNamespace(metadata_builders=[]), group]], full):
         assert builder.enabled and builder.in_graph == full
         builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
         if fail:
@@ -495,7 +495,7 @@ def test_executor_belongs_to_built_metadata(state):
     resource = SimpleNamespace()
     result = state.run_build(
         lambda **kwargs: {"cache": resource},
-        attn_groups=[[SimpleNamespace(get_metadata_builder=lambda _: builder)]],
+        attn_groups=[[SimpleNamespace(metadata_builders=[builder], get_metadata_builder=lambda _: builder)]],
         full_graph_mode=True,
     )
     assert result["cache"].device_metadata_executor is state.executor
@@ -520,6 +520,7 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
 
     import torch
 
+    from vllm_ascend.utils import vllm_version_is
     from vllm_ascend.worker.v2 import aclgraph_utils
 
     prepare(state, Builder(), full=True)
@@ -528,6 +529,10 @@ def test_capture_preparation_failure_retires_metadata(state, monkeypatch):
     monkeypatch.setattr(aclgraph_utils, "communicator_switch", nullcontext)
 
     def fail(*args, **kwargs):
+        if vllm_version_is("0.35.0"):
+            assert "pp_handler" not in kwargs
+        else:
+            assert kwargs["pp_handler"] is None
         raise ValueError("capture input preparation failed")
 
     monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "capture", fail)
