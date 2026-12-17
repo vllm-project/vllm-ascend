@@ -1,0 +1,5 @@
+pr: 26666
+entries:
+  - category: performance
+    text: Added opt-in `additional_config.enable_prefill_mtp_cache_only` (default `False`) for disaggregated PD serving so pure KV-producer Prefill nodes populate target-dependent AR speculator (e.g., Qwen4Exp MTP) KV caches without running unused draft sampling or autoregressive draft decode steps.
+    hardware: [A2, A3]
