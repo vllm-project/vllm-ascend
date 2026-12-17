@@ -385,10 +385,12 @@ vLLM Ascend revision.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
 
     Prefill enables EPLB with the `stair` policy and 16 redundant experts across
-    the EP group. The `64`-step load window and `128`-step rearrangement interval
+    the EP group. The `100`-step load window and `200`-step rearrangement interval
     suit short benchmarks. For production, use `window_size: 1000` and
     `step_interval: 3000` as described in the
     [EPLB guide](../../user_guide/feature_guide/expert_parallelism_load_balancer.md).
+    When adapting either DP8 template for PCP8, wide EP Decode, or Mooncake Store
+    pooling, omit `--enable-eplb` and `--eplb-config` from Prefill.
 
     `multistream_engram_overlap` uses an auxiliary NPU stream to overlap Engram
     preparation (hash calculation, table lookups, and DP/TP exchanges) with
@@ -700,10 +702,11 @@ vLLM Ascend revision.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
+            "window_size": 100,
+            "step_interval": 200,
             "policy": "stair",
-            "num_redundant_experts": 16
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
         }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
@@ -2010,10 +2013,11 @@ Select the tab for the target hardware.
         --enable-expert-parallel \
         --enable-eplb \
         --eplb-config '{
-            "window_size": 64,
-            "step_interval": 128,
+            "window_size": 100,
+            "step_interval": 200,
             "policy": "stair",
-            "num_redundant_experts": 16
+            "num_redundant_experts": 16,
+            "communicator": "torch_gloo"
         }' \
         --max-model-len 1048576 \
         --max-num-batched-tokens 8192 \
