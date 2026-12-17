@@ -393,34 +393,34 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
 def test_gqa_push_covers_each_destination_head_and_block_once(worker, p_tp, p_pcp, p_dcp, d_dcp):
     # Two global KV heads, one per Decode TP rank. Give each Prefill shard
     # a distinct block table so a wrong source stripe cannot pass by count.
+    layer = "model.layers.0.attn"
     worker.tp_size, worker.pcp_size, worker.dcp_size = p_tp, p_pcp, p_dcp
     worker.kv_cache_specs[0].dcp_sharded = p_dcp > 1
     worker.transfer_metadata.block_shapes[0][0] = (2 // p_tp, 4, 2)
     remote = replace(remote_metadata(pcp_size=d_dcp, tp_size=2, heads=1), dcp_size=d_dcp)
     remote.metadata_by_pp_rank[0].layer_dcp_sizes[0] = d_dcp
+    remote_blocks = tuple(range(11, 11 + 8 // d_dcp))
     for head in range(2):
         for d_rank in range(d_dcp):
+            rank = (0, d_rank, head)
+            params = dict(destination_message(rank), block_ids=(remote_blocks,), num_external_tokens=32)
+            meta = source_meta(scheduled=32, prompt=32, target=params).push_send_requests["p-request"]
             writes = []
             for tp in range(p_tp):
                 worker.tp_rank = tp
                 for pcp in range(p_pcp):
                     worker.pcp_rank, worker.dcp_rank = pcp, pcp % p_dcp
-                    part = worker._compute_transfer_partition("model.layers.0.attn", remote, (0, d_rank, head))
+                    part = worker._compute_transfer_partition(layer, remote, rank)
                     if part is None:
                         continue
                     assert part == (head % (2 // p_tp), 0, 1)
                     assert tp == head // (2 // p_tp)
-                    src, dst = worker.map_push_blocks(
-                        tuple(range(1 + pcp, 9, p_dcp)),
-                        tuple(range(11, 11 + 8 // d_dcp)),
-                        0,
-                        8,
-                        1,
-                        1,
-                        (p_dcp, worker.dcp_rank, 1),
-                        (d_dcp, d_rank, 1),
-                    )
-                    writes.extend(zip(src.tolist(), dst.tolist(), strict=True))
+                    blocks = tuple(range(1 + pcp, 9, p_dcp))
+                    state = push_worker.SendReqInfo("p-request", metadata=replace(meta, local_block_ids=(blocks,)))
+                    state.available_layers[layer] = (32, Event())
+                    dest = push_worker.RemoteReqInfo(params, metadata_future=None)
+                    req, _ = worker._build_layer_transfer_request("d-request", state, dest, layer, remote)
+                    writes.extend(zip(req.local_block_ids.tolist(), req.remote_block_ids.tolist(), strict=True))
             assert sorted(writes) == [(i + 1, 11 + i // d_dcp) for i in range(d_rank, 8, d_dcp)]
 
 
