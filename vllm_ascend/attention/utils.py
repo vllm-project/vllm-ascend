@@ -388,10 +388,9 @@ def is_replicated_draft_model_tag() -> bool:
 def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
     """Whether to enable PCP for the attention layer being constructed.
 
-    DFlash and DSpark are recognized only while their model tag is active.
-    Once the loader restores the backbone tag, later calls (e.g. during
-    metadata builder creation) see only the physical PCP size. Use
-    ``pcp_partitioned`` for the layout of a particular forward pass.
+    DFlash and DSpark set their model tag while loading the draft and
+    creating its metadata builders. Outside those scopes this check sees
+    the physical PCP size. Use ``pcp_partitioned`` for the current batch.
     """
     if vllm_config is None:
         vllm_config = get_current_vllm_config()

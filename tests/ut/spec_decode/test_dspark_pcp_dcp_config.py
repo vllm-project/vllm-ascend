@@ -7,8 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.compilation import backends
 from vllm.compilation.backends import set_model_tag
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.v1.attention import selector as selector_module
 from vllm.v1.attention.selector import AttentionSelectorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
@@ -17,6 +18,8 @@ from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
 from vllm_ascend.patch.worker import patch_dflash_speculator
 from vllm_ascend.worker.v2 import model_runner
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
@@ -86,6 +89,29 @@ def test_replicated_draft_constructor_keeps_physical_pcp_topology(
     if dcp > 1:
         with pytest.raises(ValueError, match="must be divisible"):
             dflash_speculator.replace(config.parallel_config, prefill_context_parallel_size=1)
+
+
+@pytest.mark.parametrize(
+    ("speculator_cls", "tag"), [(AscendDSparkSpeculator, "dspark_head"), (AscendDFlashSpeculator, "dflash_head")]
+)
+def test_set_attn_selects_local_draft_builder_and_restores_target(monkeypatch, speculator_cls, tag):
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=4))
+    speculator = speculator_cls.__new__(speculator_cls)
+    monkeypatch.setattr(speculator_cls, "attn_vllm_config", property(lambda self: config))
+
+    class BuilderSelected(Exception):
+        pass
+
+    def select_builder(self, *args, **kwargs):
+        assert backends.model_tag == tag
+        assert DeepseekV41CacheBackend.get_builder_cls() is AscendDSAV41MetadataBuilder
+        raise BuilderSelected
+
+    monkeypatch.setattr(DraftModelSpeculator, "set_attn", select_builder)
+    with set_current_vllm_config(config):
+        with pytest.raises(BuilderSelected):
+            speculator.set_attn(None, None, None, None, None, kernel_block_sizes=[128])
+        assert DeepseekV41CacheBackend.get_builder_cls() is AscendDSAV41PCPMetadataBuilder
 
 
 def test_runner_parent_constructs_upstream_dspark_with_preserved_pcp_and_dcp(monkeypatch):

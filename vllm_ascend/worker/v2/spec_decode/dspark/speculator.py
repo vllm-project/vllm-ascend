@@ -20,6 +20,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
@@ -231,16 +232,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         target_attn_groups: Any,
         kernel_block_sizes: list[int],
     ) -> None:
-        # Initialize the draft attention backend under the draft attention config.
         with set_current_vllm_config(self.attn_vllm_config):
-            super().set_attn(
-                model_state,
-                kv_cache_config,
-                block_tables,
-                target_input_buffers,
-                target_attn_groups,
-                kernel_block_sizes=kernel_block_sizes,
-            )
+            # Model loading has already restored the backbone tag. Reapply the draft
+            # tag so builder selection accounts for replicated queries even when PCP > 1.
+            with set_model_tag("dspark_head"):
+                super().set_attn(
+                    model_state,
+                    kv_cache_config,
+                    block_tables,
+                    target_input_buffers,
+                    target_attn_groups,
+                    kernel_block_sizes=kernel_block_sizes,
+                )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
             attn_backends: dict[str, type[AttentionBackend]] = {}
