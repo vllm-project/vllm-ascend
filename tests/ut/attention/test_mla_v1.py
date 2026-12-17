@@ -457,27 +457,57 @@ def _make_pcp_metadata(
     )
 
 
-def test_mla_pcp_metadata_keeps_expanded_slot_mapping() -> None:
-    expanded_slots = torch.tensor(
-        [5, 10, 11, -1, -1, 20, 21, -1],
-        dtype=torch.int64,
-    )
-    metadata = _make_pcp_metadata(
-        num_actual_tokens=3,
-        num_decode_tokens=1,
-        attn_state=AscendAttentionState.PrefillCacheHit,
-    )
+@pytest.mark.parametrize(
+    "sharded, mixed, capture, prolog_rows",
+    [(False, True, False, None), (True, True, False, 1), (True, False, True, 4)],
+)
+def test_external_mla_pcp_metadata(sharded, mixed, capture, prolog_rows):
     builder = AscendMLAMetadataBuilder.__new__(AscendMLAMetadataBuilder)
-    builder.pcp_size = 2
-
-    builder._finalize_pcp_metadata(metadata, expanded_slots)
-
-    assert metadata.uses_pcp_sharded_layout
-    assert metadata.slot_mapping is expanded_slots
-    prefill_metadata = metadata.prefill
-    assert prefill_metadata is not None
-    assert prefill_metadata.pcp_local_num_input_tokens == 4
-    assert metadata.attn_state == AscendAttentionState.ChunkedPrefill
+    builder.use_pcp, builder.pcp_size, builder.is_pcp_decode_sharded = True, 2, sharded
+    builder.use_dcp = False
+    builder.reorder_batch_threshold = 1
+    builder.metadata_cls = AscendMLAMetadata
+    builder.build_prefill_metadata = MagicMock(return_value=SimpleNamespace())
+    builder.flashmla_state = MagicMock()
+    flash = builder.flashmla_state.build.return_value
+    flash.slots = torch.tensor([5] if mixed else [5, 10, -1, -1])
+    offsets = torch.tensor([0, 1, 2])
+    lengths = torch.tensor([5, 11])
+    phases = np.array([False, mixed])
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=2,
+        num_input_tokens=4,
+        max_query_len=1,
+        max_seq_len=11,
+        positions=torch.arange(4),
+        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(num_reqs=2, is_prefilling_np=phases)),
+        pcp_cache_group_idx=0,
+        is_prefilling=torch.from_numpy(phases),
+        slot_mapping=torch.tensor([5, 10, -1, -1, -1, 20, -1, -1]),
+        block_table_tensor=torch.tensor([[0], [1]]),
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+        seq_lens=lengths,
+        _seq_lens_cpu=lengths,
+        causal=True,
+        attn_state=AscendAttentionState.PrefillCacheHit if mixed else AscendAttentionState.DecodeOnly,
+    )
+    with patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla", return_value=(1, 2)) as rope:
+        metadata = builder.build_for_cudagraph_capture(common) if capture else builder.build(0, common)
+    assert metadata.uses_pcp_sharded_layout and metadata.slot_mapping is common.slot_mapping
+    assert metadata.external_flashmla is flash
+    assert metadata.pcp_prolog_decode_rows == prolog_rows
+    assert metadata.num_decode_tokens == (1 if mixed else 4)
+    assert builder.flashmla_state.build.call_args.kwargs["retain_for_graph"] is capture
+    if mixed:
+        assert metadata.prefill.pcp_local_num_input_tokens == 4
+        assert metadata.attn_state == AscendAttentionState.ChunkedPrefill
+    if sharded:
+        rope.assert_called_once_with(common.positions, use_cache=not mixed)
+        assert (metadata.pcp_cos, metadata.pcp_sin) == (1, 2)
+    else:
+        rope.assert_not_called()
 
 
 def test_mla_replicated_draft_decode_skips_pcp_kv_gather() -> None:

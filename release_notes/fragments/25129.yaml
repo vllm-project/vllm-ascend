@@ -1,0 +1,5 @@
+pr: 25129
+entries:
+  - category: feature
+    text: Enable prefill context parallelism for supported A3 split-Q MLA attention layers with unquantized KV.
+    hardware: [A3]

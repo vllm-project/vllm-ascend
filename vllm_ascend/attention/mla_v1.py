@@ -608,7 +608,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             # Mixed eager batches retain the original prefill slot slice.
             if not self.num_prefills:
                 self.slot_mapping = flash.slots
-        return self.metadata_cls(
+        metadata = self.metadata_cls(
             num_actual_tokens=self.num_actual_tokens,
             num_input_tokens=common.num_input_tokens,
             num_decodes=self.num_decodes,
@@ -625,6 +625,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             causal=common.causal,
             external_flashmla=flash,
         )
+        self._finalize_pcp_metadata(metadata, common)
+        return metadata
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -723,9 +725,6 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self._pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         if self.flashmla_state is not None:
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
-        pcp_shard_slot_mapping = (
-            common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
-        )
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc = common_attn_metadata.query_start_loc
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -790,35 +789,17 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             seq_lens=self.seq_lens,
             seq_lens_cpu=self.seq_lens,
         )
-        if pcp_shard_slot_mapping is not None:
-            self._finalize_pcp_metadata(metadata, pcp_shard_slot_mapping)
-            if self.is_pcp_decode_sharded:
-                context = common_attn_metadata.pcp_context
-                if context is not None:
-                    batch = context.global_batch
-                    prefilling = apply_prefill_as_decode_mask(
-                        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
-                    )[: batch.num_reqs]
-                    if not prefilling.all():
-                        # Use the global phase so an idle rank participates in the
-                        # same gather as the owner. Decode graphs include padding.
-                        metadata.pcp_prolog_decode_rows = (
-                            metadata.num_decode_tokens
-                            if prefilling.any() or metadata.num_prefills
-                            else pcp_shard_slot_mapping.numel() // self.pcp_size
-                        )
-                # Decode rows lead the local positions, so a decode-only batch
-                # can refresh the graph-stable RoPE buffer that decode uses.
-                metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
-                    common_attn_metadata.positions.long(), use_cache=self.num_prefills == 0
-                )
+        self._finalize_pcp_metadata(metadata, common_attn_metadata)
         return metadata
 
     def _finalize_pcp_metadata(
         self,
         metadata: AscendMLAMetadata,
-        expanded_slot_mapping: torch.Tensor,
+        common: AscendCommonAttentionMetadata,
     ) -> None:
+        if not uses_pcp_sharded_layout(common, self.use_pcp):
+            return
+        expanded_slot_mapping = common.slot_mapping
         if expanded_slot_mapping.numel() % self.pcp_size != 0:
             raise RuntimeError(
                 "PCP slot mapping size must be divisible by the PCP world size: "
@@ -834,6 +815,23 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         metadata.uses_pcp_sharded_layout = True
         metadata.slot_mapping = expanded_slot_mapping
+        if self.is_pcp_decode_sharded:
+            assert common.pcp_context is not None
+            batch = common.pcp_context.global_batch
+            prefilling = apply_prefill_as_decode_mask(
+                batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+            )[: batch.num_reqs]
+            if not prefilling.all():
+                # Use the global phase so an idle rank participates in the
+                # same gather as the owner. Decode graphs include padding.
+                metadata.pcp_prolog_decode_rows = (
+                    metadata.num_decode_tokens if prefilling.any() or metadata.num_prefills else local_num_input_tokens
+                )
+            # Decode rows lead the local positions, so a decode-only batch
+            # can refresh the graph-stable RoPE buffer that decode uses.
+            metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
+                common.positions.long(), use_cache=self.num_prefills == 0
+            )
         if metadata.num_prefills > 0:
             prefill_metadata = metadata.prefill
             assert prefill_metadata is not None
