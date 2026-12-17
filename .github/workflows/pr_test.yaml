@@ -125,7 +125,7 @@ jobs:
       - name: Resolve mode, auth, guards, and pending statuses
         id: resolve
         env:
-          GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GITHUB_TOKEN: ${{ github.event_name == 'pull_request' && '' || secrets.PAT_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
@@ -1173,15 +1173,6 @@ jobs:
               dispatch("pr-ci-a5", "ci-e2e-a5")
           PY
 
-      - name: Checkout evaluator scripts from default branch
-        if: ${{ always() && needs.prepare.outputs.mode != 'basic' }}
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/workflows/scripts
-          fetch-depth: 1
-          path: gate-scripts
-
       - name: Checkout base branch CODEOWNERS
         if: ${{ always() && needs.prepare.outputs.mode != 'basic' }}
         uses: actions/checkout@v7
@@ -1190,6 +1181,15 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github
           fetch-depth: 1
+
+      - name: Checkout evaluator scripts from default branch
+        if: ${{ always() && needs.prepare.outputs.mode != 'basic' }}
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+          fetch-depth: 1
+          path: gate-scripts
 
       - name: Evaluate ci-gate commit status
         if: ${{ always() && needs.prepare.outputs.mode != 'basic' }}

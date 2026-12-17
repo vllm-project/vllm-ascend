@@ -464,7 +464,7 @@ The authoritative decision is made by the gate evaluator (`.github/workflows/scr
 
 ### /ci skip
 
-Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old skip_ci label triggers: the label alone no longer runs or skips anything — the `/ci skip` command turns it into an evaluated waiver, recorded as the required `ci-gate` commit status.
+Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label no longer starts a workflow run, while the waiver itself is derived live from the PR state — revert title, `skip_ci` label applied by a write+ user, and no protected `.github/` path touched — on every gate evaluation. `/ci skip` evaluates it immediately and records the outcome in the required `ci-gate` commit status.
 
 **Usage:**
 

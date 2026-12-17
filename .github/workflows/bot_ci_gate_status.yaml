@@ -127,12 +127,13 @@ jobs:
           PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
           BASE_REF: ${{ steps.inputs.outputs.base_ref }}
         run: |
-          # Fork PR runs list no pull_requests[] in the workflow_run event,
-          # so the PR is resolved from the head branch + SHA (the same
-          # GraphQL lookup refresh_ci_gate.py uses).
+          # Prefer the event-supplied PR number whenever present (avoiding
+          # GraphQL ambiguity on stacked PRs); fall back to GraphQL only when
+          # workflow_run.pull_requests is empty (fork PRs).
           export PYTHONPATH="$GITHUB_WORKSPACE/gate-scripts/.github/workflows/scripts"
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import os
+          import sys
 
           import ci_gate_status as cgs
 
@@ -142,9 +143,16 @@ jobs:
           pr_number = os.environ.get("PR_NUMBER") or ""
           base_ref = os.environ.get("BASE_REF") or ""
 
-          if pr_number and base_ref:
+          if pr_number:
+              if not base_ref:
+                  pull = cgs.current_pull(repo, token, int(pr_number))
+                  if pull is None:
+                      print(f"::error::Failed to read PR #{pr_number} metadata.", file=sys.stderr)
+                      raise SystemExit(1)
+                  base_ref = (pull.get("base") or {}).get("ref") or ""
               print(f"pr_number={pr_number}")
               print(f"base_ref={base_ref}")
+              print("resolved=true")
           else:
               pull = cgs.resolve_pull(repo, token, head_sha, os.environ.get("HEAD_BRANCH") or "")
               if pull is None:
@@ -154,14 +162,6 @@ jobs:
                   print(f"base_ref={pull['baseRefName']}")
                   print("resolved=true")
           PY
-
-          # A payload naming a PR that no longer matches this head is
-          # ignored: the evaluator re-checks head SHA before writing.
-          if [ -n "$PR_NUMBER" ] && [ -z "$BASE_REF" ]; then
-            PR_DATA=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/${{ github.repository }}/pulls/$PR_NUMBER")
-            echo "base_ref=$(printf '%s' "$PR_DATA" | jq -r '.base.ref // empty')" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Publish ci-basic for a completed basic-mode run
         # The basic mode of pr_test.yaml runs on pull_request events,

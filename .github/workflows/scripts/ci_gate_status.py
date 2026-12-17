@@ -82,6 +82,7 @@ from pathlib import Path
 import pr_ci_prepare
 import revert_waiver
 from ci_gate import NIGHTLY_FAILURE_REASON
+from refresh_ci_gate import resolve_review_pull
 
 API_ROOT = "https://api.github.com"
 GATE_CONTEXT = "ci-gate"
@@ -232,9 +233,10 @@ def build_verdict(gate: GateInput) -> GateVerdict:
 
     # CODEOWNERS verdict: reported once the lightweight tier is green, so a
     # lint failure is not drowned in the same rerun cycle (PR #22133). A
-    # verified waiver never reaches here (it exits above).
+    # verified waiver skips CODEOWNERS so no problem lines leak under a
+    # waived-green TIP report.
     basic_green = (gate.suites.get("ci-basic") or SuiteInput()).state == "success"
-    if not gate.codeowners_ok and basic_green:
+    if not gate.waiver_verified and not gate.codeowners_ok and basic_green:
         reasons.extend(gate.codeowners_reasons)
 
     if gate.waiver_verified and not gate.nightly_failure:
@@ -446,8 +448,6 @@ def attach_suite_results(
 
 def resolve_pull(repo: str, token: str, sha: str, head_branch: str) -> dict | None:
     """The unique open PR for this head SHA (fork PRs included)."""
-    from refresh_ci_gate import resolve_review_pull  # local import: reused, not duplicated
-
     try:
         return resolve_review_pull(repo, token, sha, head_branch)
     except (OSError, ValueError) as error:
@@ -566,6 +566,8 @@ def render_report(verdict: GateVerdict, gate: GateInput, target_url: str) -> str
         rows.append("| revert waiver | verified |")
     if gate.nightly_failure:
         rows.append("| nightly-failure label | set |")
+    if gate.nightly_check_failed:
+        rows.append("| nightly-failure label | read failed (gate failed open) |")
     lines.extend(rows)
     lines.append(">")
     if verdict.reasons:
@@ -665,9 +667,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             pr_number = pull["number"]
         return gather_and_evaluate(repo, pr_number, args.head_sha, target_url, token)
-    except Exception as error:  # noqa: BLE001 - a broken evaluation must show as a red run
+    except Exception as error:  # noqa: BLE001 - exit 2 distinguishes crash from failure verdict (exit 1)
         print(f"::error::ci-gate evaluation failed: {type(error).__name__}: {error}")
-        return 1
+        return 2
 
 
 if __name__ == "__main__":

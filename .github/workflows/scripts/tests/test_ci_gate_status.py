@@ -191,8 +191,17 @@ class TestWaiverVerdicts:
         assert verdict.reasons[0] == cgs.NIGHTLY_FAILURE_REASON
 
     def test_verified_waiver_skips_the_codeowners_gate(self):
-        verdict = cgs.build_verdict(self.waiver_gate(codeowners_ok=False, codeowners_reasons=["approval missing"]))
+        # Even when ci-basic is green, a verified waiver must not leak CODEOWNERS
+        # reasons into the verdict or report.
+        verdict = cgs.build_verdict(
+            self.waiver_gate(
+                suites=green({}, ["ci-basic"]),
+                codeowners_ok=False,
+                codeowners_reasons=["approval missing"],
+            )
+        )
         assert verdict.state == "success"
+        assert verdict.reasons == []
 
     def test_ineligible_label_fails_even_when_suites_are_green(self):
         verdict = cgs.build_verdict(
@@ -254,6 +263,7 @@ class TestHelpers:
         assert cgs.gate_owns_pr({}, set()) is False
         assert cgs.gate_owns_pr({}, {"skip_ci"}) is True
         assert cgs.gate_owns_pr({"ci-basic": suite("failure")}, set()) is True
+        assert cgs.gate_owns_pr({"ci-e2e-main2main": suite("pending")}, set()) is True
 
     def test_long_description_is_truncated_with_ellipsis(self):
         suites = green({}, ["ci-basic"])
@@ -262,9 +272,6 @@ class TestHelpers:
         verdict = cgs.build_verdict(gate)
         assert len(verdict.description) <= cgs.STATUS_DESCRIPTION_LIMIT
         assert verdict.description.endswith("...")
-
-    def test_gate_state_round_trip(self):
-        assert cgs.gate_owns_pr({"ci-e2e-main2main": suite("pending")}, set()) is True
 
 
 class TestVerifyWaiver:
@@ -455,3 +462,15 @@ class TestReport:
         report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
         assert "> [!NOTE]" in report
         assert "`ci-basic` | pending" in report
+
+    def test_failed_nightly_label_read_is_surfaced_in_report(self):
+        gate = cgs.GateInput(
+            labels=set(),
+            suites=green({}, ["ci-basic"]),
+            context_facts=source_facts(non_ut_src="false", src="false"),
+            nightly_check_failed=True,
+        )
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "success"
+        report = cgs.render_report(verdict, gate, "u")
+        assert "read failed (gate failed open)" in report

@@ -434,6 +434,8 @@ def nudge_gate(repo: str, token: str, pull: dict) -> str | None:
                 print("dispatched ci-gate-evaluate for the commit-status gate.")
                 return None
             return f"dispatching ci-gate-evaluate returned HTTP {dispatch_status}"
+        if flow_status != 404:
+            return f"checking gate generation on {base_ref} returned HTTP {flow_status}"
 
     status, runs_data, _ = github(f"/repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token)
     if status != 200:

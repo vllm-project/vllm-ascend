@@ -27,6 +27,10 @@ on:
   repository_dispatch:
     types: [ignore-owner-command, ignore-owner-clear-command]
 
+concurrency:
+  group: ignore-owner-pr-${{ github.event.client_payload.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
 defaults:
   run:
     shell: bash -el {0}
@@ -76,18 +80,38 @@ jobs:
           ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
         run: |
-          ROLE_NAME=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$REPO/collaborators/$ACTOR/permission" | jq -r '.role_name // empty')
-          case "$ROLE_NAME" in
-            write|maintain|admin)
-              echo "User $ACTOR has $ROLE_NAME role, authorized."
-              echo "authorized=true" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "::error::User $ACTOR does not have write+ permission (role: $ROLE_NAME)."
-              echo "authorized=false" >> "$GITHUB_OUTPUT"
-              ;;
-          esac
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          repo = os.environ["REPO"]
+          actor = os.environ["ACTOR"]
+          token = os.environ["GITHUB_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/collaborators/{actor}/permission",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print(f"::error::Failed to query permission for {actor}: {exc}", file=sys.stderr)
+              print("authorized=false")
+              raise SystemExit(0)
+          role = data.get("role_name") or ""
+          legacy = data.get("permission") or ""
+          if role in ("write", "maintain", "admin") or legacy in ("write", "admin"):
+              print(f"User {actor} authorized (role_name={role}, permission={legacy}).", file=sys.stderr)
+              print("authorized=true")
+          else:
+              print(
+                  f"::error::User {actor} does not have write+ permission (role={role}, permission={legacy}).",
+                  file=sys.stderr,
+              )
+              print("authorized=false")
+          PY
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.authorized == 'false'
@@ -118,20 +142,14 @@ jobs:
             "https://api.github.com/repos/${{ github.repository }}/contents/.github/workflows/bot_ci_gate_status.yaml?ref=$BASE_REF")
           if [ "$CODE" = "200" ]; then
             echo "kind=status" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$CODE" = "404" ]; then
             echo "kind=legacy" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Checking gate generation on $BASE_REF returned HTTP $CODE."
+            exit 1
           fi
 
       # ---------- Commit-status gate (main & new branches): evaluate in place ----------
-      - name: Checkout gate scripts from default branch
-        if: steps.flow.outputs.kind == 'status'
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/workflows/scripts
-          fetch-depth: 1
-          path: gate-scripts
-
       - name: Checkout base branch CODEOWNERS
         if: steps.flow.outputs.kind == 'status'
         uses: actions/checkout@v7
@@ -140,6 +158,15 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github
           fetch-depth: 1
+
+      - name: Checkout gate scripts from default branch
+        if: steps.flow.outputs.kind == 'status'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+          fetch-depth: 1
+          path: gate-scripts
 
       - name: Evaluate ci-gate commit status in place
         id: status-eval
@@ -156,10 +183,19 @@ jobs:
           COVERAGE_ERRORS_OUT: ${{ runner.temp }}/coverage_errors.txt
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/gate-scripts/.github/workflows/scripts"
+          # Exit 0 = success/pending, exit 1 = written failure verdict,
+          # exit >= 2 = evaluator crashed before writing status.
+          set +e
           python3 gate-scripts/.github/workflows/scripts/ci_gate_status.py \
             --pr "$PR_NUMBER" \
             --head-sha "$HEAD_SHA" \
-            --target-url "$TARGET_URL" || true
+            --target-url "$TARGET_URL"
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then
+            echo "::error::ci_gate_status.py crashed with exit code $RC."
+            exit "$RC"
+          fi
           echo "evaluated=true" >> "$GITHUB_OUTPUT"
 
       - name: Comment status-gate evaluation on PR

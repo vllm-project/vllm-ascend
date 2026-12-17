@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import urllib.error
 from typing import Any
 from unittest import mock
 
@@ -285,35 +286,49 @@ def test_handle_event_posts_deprecation_notice_for_legacy_alias() -> None:
     )
 
 
-def test_handle_event_routes_ci_run_by_base_branch_gate() -> None:
-    import urllib.error
+@pytest.mark.parametrize(
+    ("base_ref", "has_status_gate", "expected_event"),
+    [
+        ("main", True, "pr-ci-run"),
+        ("main", False, "run-command"),
+        ("releases/v0.34.0", True, "pr-ci-run"),
+        ("releases/v0.34.0", False, "run-command"),
+    ],
+)
+def test_handle_event_routes_ci_run_by_base_branch_gate(
+    base_ref: str,
+    has_status_gate: bool,
+    expected_event: str,
+) -> None:
+    dispatched: list[str] = []
 
-    def run_for_base(base_ref: str, has_status_gate: bool) -> str:
-        dispatched: list[str] = []
+    def fake_request(
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if method == "GET" and "/pulls/42" in url:
+            pr = _make_pr([])
+            pr["base"]["ref"] = base_ref
+            return pr
+        if method == "GET" and "bot_ci_gate_status.yaml" in url:
+            if has_status_gate:
+                return {"name": "bot_ci_gate_status.yaml"}
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
+        if method == "POST" and url.endswith("/dispatches"):
+            assert payload is not None
+            dispatched.append(payload["event_type"])
+        return None
 
-        def fake_request(
-            method: str,
-            url: str,
-            token: str,
-            payload: dict[str, Any] | None = None,
-        ) -> dict[str, Any] | None:
-            if method == "GET" and "/pulls/42" in url:
-                pr = _make_pr([])
-                pr["base"]["ref"] = base_ref
-                return pr
-            if method == "GET" and "bot_ci_gate_status.yaml" in url:
-                if has_status_gate:
-                    return {"name": "bot_ci_gate_status.yaml"}
-                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
-            if method == "POST" and url.endswith("/dispatches"):
-                assert payload is not None
-                dispatched.append(payload["event_type"])
-            return None
+    with mock.patch.object(cr, "github_request", side_effect=fake_request):
+        cr.handle_event(_make_event("/ci run", is_pr=True), "o/r", "t", "rt")
+    assert dispatched == [expected_event]
 
-        with mock.patch.object(cr, "github_request", side_effect=fake_request):
-            cr.handle_event(_make_event("/ci run", is_pr=True), "o/r", "t", "rt")
-        assert len(dispatched) == 1
-        return dispatched[0]
 
-    assert run_for_base("main", True) == "pr-ci-run"
-    assert run_for_base("releases/v0.34.0", False) == "run-command"
+def test_uses_commit_status_gate_reraises_non_404_http_error() -> None:
+    def boom(method: str, url: str, token: str, payload: dict[str, Any] | None = None) -> None:
+        raise urllib.error.HTTPError(url, 500, "Server Error", {}, None)  # type: ignore[arg-type]
+
+    with mock.patch.object(cr, "github_request", side_effect=boom), pytest.raises(urllib.error.HTTPError):
+        cr.uses_commit_status_gate("o/r", "main", "tok")

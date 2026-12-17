@@ -124,6 +124,7 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         ".github/workflows/scripts/command_router.py",
         ".github/workflows/scripts/ci_gate_status.py",
         ".github/workflows/scripts/ci_gate.py",
+        ".github/workflows/scripts/codeql_gate.py",
         ".github/workflows/scripts/selection_mode.py",
         ".github/workflows/scripts/resolve_vllm_refs.py",
         ".github/workflows/configs/test_config.yaml",
@@ -393,6 +394,22 @@ def is_run_in_flight(repo: str, run_id: int | None, current_run_id: int, token: 
     return data.get("status") != "completed"
 
 
+def has_in_flight_basic_run(repo: str, head_sha: str, current_run_id: int, token: str) -> bool:
+    """Return True if a pull_request (basic mode) run of pr_test.yaml is active on head_sha."""
+    code, data = gh_request(f"{API_ROOT}/repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token)
+    if code != 200 or not isinstance(data, dict):
+        return False
+    for run in data.get("workflow_runs") or []:
+        if (
+            run.get("path") == ".github/workflows/pr_test.yaml"
+            and run.get("event") == "pull_request"
+            and run.get("status") != "completed"
+            and int(run.get("id") or 0) != current_run_id
+        ):
+            return True
+    return False
+
+
 def write_pending_status(repo: str, sha: str, context: str, target_url: str, token: str) -> None:
     code, _ = gh_request(
         f"{API_ROOT}/repos/{repo}/statuses/{sha}",
@@ -620,11 +637,15 @@ def cmd_resolve(output_path: str) -> int:
         emit_outputs(base_out, output_path)
         return 0
 
-    # e2e mode: check active pending runs via each status's target_url run_id.
+    # e2e mode: check active pending runs via each status's target_url run_id,
+    # plus any in-flight pull_request (basic mode) run on head_sha (which has
+    # no pending status because fork pull_request runs have no secrets).
     active_contexts: set[str] = set()
     for ctx, (st, url) in suites.items():
         if st == "pending" and is_run_in_flight(repo, extract_run_id(url), run_id, token):
             active_contexts.add(ctx)
+    if "ci-basic" not in active_contexts and has_in_flight_basic_run(repo, head_sha, run_id, token):
+        active_contexts.add("ci-basic")
 
     guard = classify_e2e_guard(
         suites,

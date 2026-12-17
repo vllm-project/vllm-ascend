@@ -9,7 +9,8 @@ the CI maintainers (see CODEOWNERS). Entries cite stable IDs (`L2-ci#slug`).
   minimize runner and container creation/teardown overhead. Merge sequential lightweight
   orchestration steps (context resolution, path/language detection, comment replies, in-place
   gate evaluation) and mutually exclusive mode jobs instead of splitting them across separate
-  jobs, and omit `container:` on jobs that only need host stdlib/CLI tools.
+  jobs, and omit `container:` on jobs that only need host stdlib/CLI tools (the explicit
+  exception to `L2-ci#container-contract`: name the host tools the job relies on).
 - `L2-ci#skip-by-default-and-gate-triggers` [Default: MUST-FIX]: Do not run jobs by default when
   they are not needed; conserve runner capacity through explicit, controlled triggers (slash
   commands such as `/ci run`, `/ci e2e`, `/image build`, `/review` paired with passive
