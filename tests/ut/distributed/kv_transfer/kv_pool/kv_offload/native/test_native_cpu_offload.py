@@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_co
     AscendOffloadingConnectorWorker,
     _canonicalize_split_cache,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _make_config(extra_config: dict[str, object]) -> OffloadingConfig:
@@ -96,6 +97,21 @@ def test_npu_offloading_spec_loads_through_vllm_factory() -> None:
     )
 
     assert spec_cls is NPUOffloadingSpec
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Main validates offloading options before spec construction")
+def test_npu_tiering_validates_shared_mmap_option() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
+
+    options = {
+        "spec_name": "NPUTieringOffloadingSpec",
+        "spec_module_path": "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "pin_shared_mmap": True,
+        "secondary_tiers": [],
+    }
+    validate_extra_config(_make_config(options))
+    with pytest.raises(ValueError, match="pin_shared_typo"):
+        validate_extra_config(_make_config({**options, "pin_shared_typo": True}))
 
 
 def test_npu_worker_reuses_upstream_worker_protocol() -> None:

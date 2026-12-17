@@ -515,7 +515,7 @@ def test_sfa_backend_selects_dcp_subclass_and_layout_specific_builder(pcp_size, 
     with (
         patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=config),
         patch("vllm_ascend.attention.sfa_v1.get_ascend_config") as ascend_config,
-        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp_replicated_indexer", return_value=dcp_enabled),
+        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp", return_value=dcp_enabled),
     ):
         ascend_config.return_value.sparse_kv_offload_config.enabled = False
         assert AscendSFABackend.get_impl_cls() is (AscendSFADCPImpl if dcp_enabled else AscendSFAImpl)
@@ -608,7 +608,9 @@ def test_sfa_dcp_compact_kv_table_uses_dcp_rank_order(with_global_view) -> None:
             global_dcp_num_blocks=torch.tensor([1, 1], dtype=torch.int32),
         )
     else:
-        valid_block_ids, block_table = builder._build_compact_kv_gather_metadata(dcp_block_table)
+        valid_block_ids, block_table = builder._build_compact_kv_gather_metadata(
+            dcp_block_table, seq_lens=torch.tensor([2048])
+        )
 
     torch.testing.assert_close(
         valid_block_ids,
@@ -735,6 +737,7 @@ def test_sfa_pcp_dcp_empty_local_prefill_uses_global_kv_view(global_has_prefill:
     if global_has_prefill:
         builder._build_compact_kv_gather_metadata.assert_called_once_with(
             local_block_table,
+            seq_lens=common.seq_lens,
             global_dcp_block_table=global_block_table,
             global_dcp_num_blocks=block_counts,
         )
@@ -1493,6 +1496,7 @@ def test_sfa_dcp_builder_sizes_replicated_view_from_padded_block_table() -> None
     def fake_base_init(self, *args, **kwargs) -> None:
         self.dcp_size = 2
         self.kernel_block_size = 128
+        self.nope = False
 
     kv_cache_spec = SimpleNamespace(block_size=128)
     for pcp_size, expected_num_reqs in ((1, 5), (2, 9)):
@@ -1560,6 +1564,44 @@ def test_sfa_dcp_local_sequence_lengths_follow_interleave_layout() -> None:
     torch.testing.assert_close(rank1, torch.tensor([0, 0, 0, 1, 4, 4, 4], dtype=torch.int32))
 
 
+@pytest.mark.parametrize("rank", [0, 7])
+@pytest.mark.parametrize(("seq_len", "live_pages"), [(128, 1), (8 * 1152 + 1, 10)])
+def test_sfa_dcp_prefill_gathers_only_live_kernel_pages(rank, seq_len, live_pages):
+    builder = _make_builder(rank)
+    builder.use_pcp, builder.use_dcp = False, True
+    builder.dcp_size, builder.decode_threshold = 8, 1
+    builder.kernel_block_size, builder.cp_kv_cache_interleave_size = 128, 1152
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048, index_kpool=4)),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=8),
+        kv_transfer_config=None,
+    )
+    # A shorter request reuses a row containing 11 physical pages of 9 kernel pages each.
+    builder.max_local_block_table_cols = 11 * 9
+    builder.arange_buffer = torch.arange(99 * 8, dtype=torch.int32)
+    builder.dcp_local_seq_lens_buf = torch.empty(1, dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=1,
+        max_query_len=128,
+        num_actual_tokens=128,
+        num_input_tokens=128,
+        query_start_loc_cpu=torch.tensor([0, 128], dtype=torch.int32),
+        is_prefilling=torch.tensor([True]),
+        slot_mapping=torch.arange(128),
+        block_table_tensor=torch.arange(9, 108, dtype=torch.int32).view(1, -1),
+        seq_lens=torch.tensor([seq_len], dtype=torch.int32),
+        dcp_local_seq_lens=None,
+    )
+    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.seq_lens = common.seq_lens
+    context = builder._build_with_metadata_view(common, lambda: metadata).dcp_context
+    assert context.kv_gather_block_ids.tolist() == list(range(9, 9 + live_pages))
+    assert context.kv_gather_block_table[0, (seq_len - 1) // 128].item() == live_pages - 1
+    if seq_len == 8 * 1152 + 1:
+        # Each of the first two ranks contributes nine consecutive subpages in the first stripe.
+        assert context.kv_gather_block_table[0, :18].tolist() == [*range(9), *range(10, 19)]
+
+
 def test_sfa_dcp_builds_replicated_block_table_view() -> None:
     builder = _make_builder()
     local_block_table = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
@@ -1574,6 +1616,71 @@ def test_sfa_dcp_builds_replicated_block_table_view() -> None:
         replicated,
         torch.tensor([[20, 21, 22, 23, 24, 25, 26, 27]], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize(
+    ("has_kpool", "use_pcp", "use_connector", "expect_replicated"),
+    [
+        (True, False, False, False),
+        (False, False, False, True),
+        (True, True, False, True),
+        (True, False, True, True),
+    ],
+    ids=["standalone-kpool", "replicated-indexer", "pcp-kpool", "connector-kpool"],
+)
+def test_sfa_dcp_metadata_keeps_standalone_kpool_addresses_local(has_kpool, use_pcp, use_connector, expect_replicated):
+    builder = _make_builder()
+    builder.use_pcp = use_pcp
+    builder.use_dcp = True
+    builder.decode_threshold = 1
+    builder.dcp_local_seq_lens_buf = torch.empty(2, dtype=torch.int32)
+    text_config = SimpleNamespace(index_topk=2048)
+    if has_kpool:
+        text_config.index_kpool = 4
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text_config),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=False) if use_connector else None,
+    )
+    original_table = torch.tensor([[8, 9, 0], [12, 13, 0]], dtype=torch.int32)
+    local_table = original_table[:, :2]
+    slots = torch.tensor([32, -1])
+    replicated_table = torch.tensor([[8, 8, 9, 9], [12, 12, 13, 13]], dtype=torch.int32)
+    replicated_slots = torch.tensor([32, 33])
+    common = SimpleNamespace(
+        max_query_len=1,
+        num_reqs=2,
+        num_actual_tokens=2,
+        num_input_tokens=2,
+        query_start_loc_cpu=torch.tensor([0, 1, 2], dtype=torch.int32),
+        is_prefilling=torch.zeros(2, dtype=torch.bool),
+        slot_mapping=slots,
+        block_table_tensor=original_table,
+        seq_lens=torch.tensor([8, 12], dtype=torch.int32),
+        dcp_local_seq_lens=torch.tensor([4, 8], dtype=torch.int32),
+    )
+
+    def build_metadata():
+        metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+        metadata.block_table = common.block_table_tensor
+        metadata.slot_mapping = common.slot_mapping
+        return metadata
+
+    with (
+        patch.object(builder, "_get_dcp_local_block_table", return_value=local_table),
+        patch.object(builder, "_build_block_table_replicated_view", return_value=replicated_table) as build_table,
+        patch.object(builder, "_build_slot_mapping_replicated_view", return_value=replicated_slots) as build_slots,
+    ):
+        metadata = builder._build_with_metadata_view(common, build_metadata)
+
+    assert metadata.block_table is (replicated_table if expect_replicated else local_table)
+    assert metadata.slot_mapping is (replicated_slots if expect_replicated else slots)
+    assert build_table.call_count == build_slots.call_count == int(expect_replicated)
+    assert metadata.dcp_context.block_table is local_table
+    assert metadata.dcp_context.slot_mapping is slots
+    torch.testing.assert_close(metadata.dcp_context.seq_lens, common.dcp_local_seq_lens)
+    assert common.block_table_tensor is original_table
+    assert common.slot_mapping is slots
 
 
 @pytest.mark.parametrize(
@@ -2209,7 +2316,7 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
         patch("vllm_ascend.attention.context_parallel.common_cp.get_tp_group", return_value=tp_group),
         patch("vllm_ascend.attention.context_parallel.common_cp.get_dcp_group", return_value=dcp_group),
         patch("vllm_ascend.attention.context_parallel.sfa_cp.get_pcp_group", return_value=pcp_group),
-        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp_replicated_indexer", return_value=dcp_size > 1),
+        patch("vllm_ascend.attention.sfa_v1.enable_sfa_dcp", return_value=dcp_size > 1),
         patch.object(
             _PCPOProjLinearMethod, "prepare_layer_for_parallel_weight_load", return_value=WeightSwitchLoadState(4, 2)
         ) as prepare,

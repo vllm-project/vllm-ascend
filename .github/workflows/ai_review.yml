@@ -1,30 +1,13 @@
 name: AI Review
 on:
-  pull_request_target:
-    types: [labeled, unlabeled, synchronize]
-  issue_comment:
-    types: [created]
+  repository_dispatch:
+    types: [review-command]
 
 permissions:
   contents: read
 
 jobs:
   authorize:
-    if: >-
-      (
-        github.event_name == 'pull_request_target' &&
-        (
-          (github.event.action == 'synchronize' &&
-            contains(github.event.pull_request.labels.*.name, 'ai-review')) ||
-          ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-            github.event.label.name == 'ai-review')
-        )
-      ) ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request != null &&
-        startsWith(github.event.comment.body, '/ai-review')
-      )
     runs-on: linux-amd64-cpu-2-hk
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
@@ -51,11 +34,11 @@ jobs:
     runs-on: linux-amd64-cpu-2-hk
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
-    # Lightweight actions (push, unlabel, quota reset, waive, clean) finish in authorize.
+    # The waive, clean and stop commands finish in authorize.
     # AI review runs execute one at a time per PR.
     # Keep one pending job; a later queued job replaces it without canceling the running job.
     concurrency:
-      group: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: ai-review-${{ github.event.client_payload.pull_request.number }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
