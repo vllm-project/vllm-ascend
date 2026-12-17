@@ -17,34 +17,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from functools import lru_cache
-
 import torch
 from vllm.triton_utils import tl, triton
-
-
-@triton.jit
-def _mean_row(row_ptr, stride, N, BLOCK_SIZE: tl.constexpr):
-    acc = 0.0
-    for start in range(0, N, BLOCK_SIZE):
-        offsets = start + tl.arange(0, BLOCK_SIZE)
-        vals = tl.load(row_ptr + offsets * stride, mask=offsets < N, other=0.0).to(tl.float32)
-        acc += tl.sum(vals, axis=0)
-    return acc / N
-
-
-@triton.jit(do_not_specialize=["N"], do_not_specialize_on_alignment=["x", "out", "N"])
-def _mean_last_dim_kernel(x, out, N):
-    row = tl.program_id(0)
-    tl.store(out + row, _mean_row(x + row * N, 1, N, 1024))
-
-
-@lru_cache(maxsize=64)
-def _last_dim_kernel(device: torch.device, input_dtype: torch.dtype, output_dtype: torch.dtype):
-    # The grid determines the row count. N is a runtime int32 and neither
-    # pointer has alignment requirements, so the same binary handles all rows.
-    with torch.npu.device(device):
-        return _mean_last_dim_kernel.warmup(input_dtype, output_dtype, 1024, grid=(1,))
 
 
 @triton.jit
@@ -75,8 +49,20 @@ def mean_kernel(
     # Bounds check
     if m_idx >= M or k_idx >= K:
         return
-    row_ptr = input_ptr + m_idx * input_stride0 + k_idx * input_stride2
-    mean_val = _mean_row(row_ptr, input_stride1, N, BLOCK_SIZE)
+    # Accumulate sum across reduction dimension
+    acc = 0.0
+    for n_start in range(0, N, BLOCK_SIZE):
+        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
+        mask = n_offsets < N
+
+        # Calculate input indices
+        input_idx = m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
+        # Load and accumulate
+        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0).to(tl.float32)
+        acc += tl.sum(vals, axis=0)
+
+    # Compute mean and store
+    mean_val = acc / N
     output_idx = m_idx * output_stride0 + k_idx * output_stride1
     tl.store(output_ptr + output_idx, mean_val)
 
@@ -114,13 +100,6 @@ def mean_dim(
     # Convert non-floating-point inputs to target dtype; floating-point inputs are promoted in-kernel
     if input_.dtype != dtype and not input_.is_floating_point():
         input_ = input_.to(dtype)
-
-    if dim == input_.ndim - 1 and input_.is_contiguous() and 0 < input_.numel() < 2**31:
-        shape = input_.shape
-        output = input_.new_empty((*shape[:-1], 1) if keepdim else shape[:-1], dtype=dtype)
-        kernel = _last_dim_kernel(input_.device, input_.dtype, dtype)
-        kernel[(output.numel(), 1, 1)](input_, output, shape[-1])
-        return output
 
     # Get input shape and strides
     shape = list(input_.shape)
@@ -188,9 +167,6 @@ def mean_batch_invariant(
         # Calling torch.mean here would dispatch back to this function.
         out = input_.new_empty(0, dtype=output_dtype)
         return torch.ops.aten.mean.out(input_, dim, keepdim, dtype=dtype, out=out)
-
-    if dim and len(dim) == 1 and dim[0] in (-1, input_.ndim - 1):
-        return mean_dim(input_, -1, keepdim=keepdim, dtype=output_dtype)
 
     dims = []
     for d in dim or range(input_.ndim):

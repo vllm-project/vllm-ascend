@@ -456,8 +456,7 @@ def test_mean_batch_invariant_batch_size():
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_mean_last_dim_batch_invariance(dtype):
-    # Change both grid and row width with the same compiled kernel. Offset the
-    # base pointer by one element to exercise unaligned contiguous views.
+    # Compare a row alone and in a batch using unaligned contiguous views.
     torch.manual_seed(SEED)
     for width in (1, 1025, 4096):
         storage = torch.randn(7 * width + 1, dtype=torch.float32).to(device=DEVICE, dtype=dtype)

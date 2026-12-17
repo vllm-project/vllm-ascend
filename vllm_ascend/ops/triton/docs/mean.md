@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/batch_invariant/mean.py` — `mean_kernel`, `_mean_last_dim_kernel`, single-axis wrapper `mean_dim`, dispatch wrapper `mean_batch_invariant`
+- **Location**: `vllm_ascend/ops/triton/batch_invariant/mean.py` — `mean_kernel`, single-axis wrapper `mean_dim`, dispatch wrapper `mean_batch_invariant`
 - **Function**: Batch-invariant mean along a single dimension: reduces the input viewed as `(M, N, K)` over the middle (reduced) dimension `N` with a running scalar accumulator. Part of the batch-invariant Triton family adapted from vllm for NPU.
 - **Formula** (per output element, computed independently):
     - `out[m, k] = (1 / N) · Σ_n x[m, n, k]` where the input is reshaped to `(M, N, K)` with `N` the reduced dimension (`M`/`K` are the products of the dims before/after it).
@@ -12,11 +12,7 @@
   3. Divide by `N` and store the single output element.
 - **Supported modes**: Atlas A2 and Atlas A3. With Triton available, batch-invariant mode registers `mean_batch_invariant` for `aten::mean.dim` on NPU.
 
-### Contiguous last-axis reductions
-
-For contiguous inputs with fewer than 2³¹ elements, the last-axis kernel reads one row per program and writes directly into the final output. Both kernels use the same fp32 reduction in `_mean_row`. The grid determines how many rows to process and never changes the summation order within a row.
-
-The first call compiles the kernel for the current NPU and input/output dtype pair. The cached kernel takes the row width as a runtime int32 and makes no pointer alignment assumptions. It receives fresh tensors and uses the current stream on every launch. Other layouts use the strided kernel.
+All supported single-axis reductions use `mean_kernel`, including contiguous last-axis inputs where `K = 1`.
 
 ## Parameters
 
@@ -51,7 +47,7 @@ The test guards the single-axis wrapper against `torch.mean` on fp32 CPU, across
 
 `test_mean_batch_invariant_single_dim_dtype` checks that `mean_dim` and `mean_batch_invariant` both preserve the fp32 result of averaging 2048 and 2050 when `dtype` is omitted.
 
-`test_mean_batch_invariant_dispatch` enables batch-invariant mode in a fresh process, checks that `torch.mean` reaches the registered implementation, and verifies that eight fp16 values of 10000 produce a mean of 10000. Batch-size tests compare the same sample alone and in a larger batch, including unaligned contiguous views and widths spanning multiple blocks. A strided view checks the general path.
+`test_mean_batch_invariant_dispatch` enables batch-invariant mode in a fresh process, checks that `torch.mean` reaches the registered implementation, and verifies that eight fp16 values of 10000 produce a mean of 10000. Batch-size tests compare the same sample alone and in a larger batch, including unaligned contiguous views and widths spanning multiple blocks. The same kernel also handles strided views.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k test_mean
