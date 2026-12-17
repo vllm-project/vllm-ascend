@@ -1,0 +1,5 @@
+pr: 26880
+entries:
+  - category: bugfix
+    text: >-
+      Treat null dump.manual_dump as disabled in RuntimeGuard instead of armed.
