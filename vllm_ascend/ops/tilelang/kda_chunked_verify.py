@@ -196,13 +196,15 @@ class GLMParallelVerify:
     def register_warmup(self, bounded: bool) -> None:
         if self.kernel is None:
             return
-        # GLM projects q/k/v/gate separately. The window-strided index view
-        # covers eager/spec metadata variants.
+        # GLM projects q/k/v/gate in one GEMM, so q, k and v reach us as packed
+        # slices of one buffer; keep the unpacked layout warm for other callers.
+        # The window-strided index view covers eager/spec metadata variants.
         self.kernel.register_warmup(
             tuple(
-                VerifyCompileKey(batch, False, stride, self.heads * HEAD_DIM, bounded)
+                VerifyCompileKey(batch, packed, stride, self.heads * HEAD_DIM, bounded)
                 for batch in range(1, self.capacity + 1)
                 for stride in (1, self.window)
+                for packed in (True, False)
             )
         )
 
