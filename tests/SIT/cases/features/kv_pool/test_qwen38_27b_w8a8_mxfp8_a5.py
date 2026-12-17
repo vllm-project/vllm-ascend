@@ -143,6 +143,9 @@ def _qwen_leg(backend: str, use_pool: bool, case_name: str):
         "PYTHONHASHSEED": "0",
         "HCCL_BUFFSIZE": "512",
         "OMP_NUM_THREADS": "1",
+        # Single-node device_urma peer2net/CLOS route selection hangs the
+        # memcache local service on A5; force the on-board full-mesh path.
+        "TEST_MF_TRANSPORT_FULL_MESH": "1",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
