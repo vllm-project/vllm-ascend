@@ -446,7 +446,7 @@ class NPUModelRunner(GPUModelRunner):
                 if getattr(layer, "recoverssm_records", None) is not None
             ]
             if layers:
-                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import prepare_kda_verify
+                from vllm_ascend.ops.tilelang.kda.verify import prepare_kda_verify
 
                 # Parent loading has finished its model-memory measurement. Count
                 # newly reserved persistent storage before activation profiling.
@@ -681,7 +681,7 @@ class NPUModelRunner(GPUModelRunner):
             if HAS_TILELANG and any(
                 getattr(layer, "recoverssm_records", None) is not None for layer in layers.values()
             ):
-                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
+                from vllm_ascend.ops.tilelang.kda.verify import register_kda_verify
 
                 register_kda_verify(
                     layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)

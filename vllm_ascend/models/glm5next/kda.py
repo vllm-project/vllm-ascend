@@ -44,7 +44,7 @@ from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 
 if HAS_TILELANG:
-    from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify
+    from vllm_ascend.ops.tilelang.kda.verify import kda_recoverssm_verify
 else:
     from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 

@@ -12,7 +12,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
 if TYPE_CHECKING:
-    from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+    from vllm_ascend.ops.kda_recoverssm import KDARecoverSSMCommitContext
 
 HEAD_DIM = 128
 WINDOW = 6
@@ -32,7 +32,7 @@ class CommitLayout:
     pages: int
 
 
-class CommitKernel(AscendTileLangJitKernel[int]):
+class CommitKernel(AscendTileLangJitKernel[CommitLayout]):
     """Recover ordinary accepted prefixes for all GLM layers in one launch."""
 
     def __init__(self, layout: CommitLayout):
@@ -45,14 +45,14 @@ class CommitKernel(AscendTileLangJitKernel[int]):
     def warmup_inputs(self, compile_key):
         return {}
 
-    def compile(self, key: int) -> None:
+    def compile(self, key: CommitLayout) -> None:
         if key in self._compiled_cache:
             return
         import tilelang
 
         self._check_device()
         self._compiled_cache[key] = tilelang.compile(
-            _make_commit(self.layout, key),
+            _make_commit(key),
             target="ascend",
             execution_backend="tvm_ffi",
             pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False},
@@ -73,13 +73,12 @@ class CommitKernel(AscendTileLangJitKernel[int]):
         )
 
     def __call__(self, context: "KDARecoverSSMCommitContext", indices: torch.Tensor, lengths: torch.Tensor) -> bool:
-        if indices.dtype != torch.int32 or indices.ndim != 1 or indices.stride(0) not in (1, WINDOW):
+        if indices.dtype != torch.int32 or indices.ndim != 1 or indices.stride(0) <= 0:
             return False
         self._check_device()
-        stride = indices.stride(0)
-        if stride not in self._compiled_cache and torch.npu.is_current_stream_capturing():
+        if self.layout not in self._compiled_cache and torch.npu.is_current_stream_capturing():
             return False
-        executor = self._get_or_compile(stride)
+        executor = self._get_or_compile(self.layout)
         batch = indices.shape[0]
         executor(
             context.state_base_addrs,
@@ -94,13 +93,14 @@ class CommitKernel(AscendTileLangJitKernel[int]):
         return True
 
 
-def _make_commit(layout: CommitLayout, index_stride: int):
+def _make_commit(layout: CommitLayout):
     import tilelang.ascend.language as T
 
     heads, cores = layout.heads, layout.cores
     pages, capacity = layout.pages, layout.capacity
     layers = T.dynamic("layers")
     batch = T.dynamic("batch")
+    index_stride = T.dynamic("index_stride")
     tasks = layers * batch * heads
     # A singleton leading request dimension is folded into a slice by the MTE planner.
     record_shape = (capacity * heads, WINDOW, HEAD_DIM)

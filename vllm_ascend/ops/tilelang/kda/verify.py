@@ -15,12 +15,12 @@ from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.kda_recoverssm import TILELANG_COMMIT_ATTRIBUTE
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
-from vllm_ascend.ops.tilelang.kda_commit import WINDOW as GLM_WINDOW
-from vllm_ascend.ops.tilelang.kda_commit import CommitKernel, CommitLayout
-from vllm_ascend.ops.triton.kda.recoverssm import TILELANG_COMMIT_ATTRIBUTE
+from vllm_ascend.ops.tilelang.kda.commit import WINDOW as GLM_WINDOW
+from vllm_ascend.ops.tilelang.kda.commit import CommitKernel, CommitLayout
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify as _fallback_verify
 
 if TYPE_CHECKING:
@@ -53,11 +53,9 @@ class VerifyLayout:
 
 @dataclass(frozen=True)
 class VerifyCompileKey:
-    """Only modes and strides that change the generated program belong here."""
+    """Modes that change the Verify program for a bound layout."""
 
     packed: bool
-    index_stride: int
-    gate_stride: int
     bounded: bool
 
 
@@ -90,8 +88,6 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 use_lower_bound=key.bounded,
                 num_cube_cores=layout.cube_cores,
                 packed_qkv=key.packed,
-                index_stride=key.index_stride,
-                gate_token_stride=key.gate_stride,
                 fp32_records=layout.record_dtype == torch.float32,
             )
             self._compiled_cache[key] = tilelang.compile(
@@ -205,11 +201,7 @@ class KDAParallelVerify:
     def register_warmup(self, bounded: bool) -> None:
         if self.kernel is None:
             return
-        # Convolution produces packed QKV and staged state rows have one column.
-        # The window-strided view also covers eager/spec metadata variants.
-        self.kernel.register_warmup(
-            tuple(VerifyCompileKey(True, stride, self.heads * HEAD_DIM, bounded) for stride in (1, self.window))
-        )
+        self.kernel.register_warmup((VerifyCompileKey(packed=True, bounded=bounded),))
 
     def __call__(
         self,
@@ -239,7 +231,7 @@ class KDAParallelVerify:
             return None
         batch, tokens = indices.shape[0], q.shape[1]
         packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(packed, indices.stride(0), raw_g.stride(1), lower_bound is not None)
+        key = VerifyCompileKey(packed=packed, bounded=lower_bound is not None)
         executor = kernel.executor(key)
         if executor is None:
             return None
@@ -327,6 +319,8 @@ class KDAParallelVerify:
             return False
         if starts.dtype != torch.int32 or starts.stride(0) != 1 or indices.dtype != torch.int32:
             return False
+        if indices.stride(0) <= 0 or raw_g.stride(1) < heads * HEAD_DIM:
+            return False
         if beta.stride(2) != 1 or beta.stride(1) < heads:
             return False
         if self.record_dtype == torch.bfloat16 and beta.stride(1) != heads:
@@ -406,7 +400,11 @@ def prepare_kda_verify(layers: Sequence[object]) -> None:
     The correction tensor owns the prepared object for its lifetime. Runtime
     only reads this private attribute; tensor values and layout are unchanged.
     """
-    if not (HAS_TILELANG and is_950() and find_spec("tilelang.ascend") is not None):
+    if not (
+        HAS_TILELANG
+        and get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG)
+        and find_spec("tilelang.ascend") is not None
+    ):
         return
     for layer in layers:
         records = getattr(layer, "recoverssm_records", None)
@@ -461,7 +459,7 @@ def register_kda_verify(layers: Mapping[str, Any], *, warmup: bool = True) -> No
             if layout not in commits:
                 commits[layout] = CommitKernel(layout)
                 if warmup:
-                    commits[layout].register_warmup((1, owner.window))
+                    commits[layout].register_warmup((layout,))
             setattr(correction, TILELANG_COMMIT_ATTRIBUTE, commits[layout])
 
 
@@ -800,8 +798,6 @@ def _make_kda_verify_kernel(
     use_lower_bound: bool,
     num_cube_cores: int,
     packed_qkv: bool = False,
-    index_stride: int = 1,
-    gate_token_stride: int = 0,
     fp32_records: bool = False,
 ):
     import tilelang.ascend.language as T
@@ -929,7 +925,6 @@ def _make_kda_verify_kernel(
     PREPROCESS_SOURCE = _make_preprocess_source(window_size, use_lower_bound)
     GRAM_SOURCE = _make_gram_source(window_size)
     source = ""
-    gate_token_stride = gate_token_stride or num_heads * HEAD_DIM
     source = source + _source_function(
         "kda_pack_records",
         PACK_SOURCE,
@@ -978,6 +973,8 @@ def _make_kda_verify_kernel(
             ],
         )
     total_tokens = T.dynamic("total_tokens")
+    index_stride = T.dynamic("index_stride")
+    gate_token_stride = T.dynamic("gate_token_stride")
     # GLM uses a merged projection in pure decode and gathered rows in mixed batches.
     beta_stride = T.dynamic("beta_stride") if fp32_records else num_heads
     scratch_shape = (num_heads,) if fp32_records else (actual_aic * 2, 2, PROBE_ROWS, HEAD_DIM)

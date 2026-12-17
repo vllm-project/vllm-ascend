@@ -14,7 +14,7 @@ from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_m
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as kda_verify
+from vllm_ascend.ops.tilelang.kda import verify as kda_verify
 
 pytestmark = [
     pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950"),
@@ -190,8 +190,8 @@ def test_warmed_multilayer_graph_replay(window, heads, second_batch, worker_work
     registry.warmup()
     owner = cases[0].owner
     assert owner.kernel is cases[1].owner.kernel
-    key = kda_verify.VerifyCompileKey(True, window, heads * HEAD_DIM, True)
-    assert len(owner.kernel._compiled_cache) == 2
+    key = kda_verify.VerifyCompileKey(packed=True, bounded=True)
+    assert list(owner.kernel._compiled_cache) == [key]
     executor = Mock(wraps=owner.kernel.executor)
     unexpected = Mock(side_effect=AssertionError("Capture must reuse startup executors"))
     monkeypatch.setattr(owner.kernel, "executor", executor)

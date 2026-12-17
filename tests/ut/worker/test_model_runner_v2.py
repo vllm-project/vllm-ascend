@@ -953,7 +953,7 @@ def test_load_model_starts_dump_before_capture_in_graph_mode(load_dummy_weights,
     with (
         patch.object(GPUModelRunner, "load_model") as parent_load_model,
         patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
-        patch("vllm_ascend.ops.tilelang.kimi.kda_recoverssm.prepare_kda_verify") as prepare_verify,
+        patch("vllm_ascend.ops.tilelang.kda.verify.prepare_kda_verify") as prepare_verify,
         patch.object(torch.npu, "memory_allocated", side_effect=[100, 148]) as memory_allocated,
         patch("vllm_ascend.worker.v2.model_runner.get_pd_dspark_aux_layer_ids", return_value=aux_layers),
         patch("vllm_ascend.model_executor.warmup.nz_warmup.start_nz_warm_thread") as start_nz,
@@ -1893,9 +1893,7 @@ def test_initialize_kv_cache_registers_kda_verify_after_binding(warmup_enabled, 
             "vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy",
             side_effect=lambda *_args: order.append("state_copy"),
         ),
-        patch(
-            "vllm_ascend.ops.tilelang.kimi.kda_recoverssm.register_kda_verify", side_effect=register
-        ) as register_verify,
+        patch("vllm_ascend.ops.tilelang.kda.verify.register_kda_verify", side_effect=register) as register_verify,
         patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
         patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
     ):

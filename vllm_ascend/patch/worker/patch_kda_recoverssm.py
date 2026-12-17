@@ -10,6 +10,6 @@ def patch_kda_recoverssm(vllm_config):
 
     import vllm.models.kimi_k3.nvidia.ops.recoverssm as recoverssm
 
-    from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
+    from vllm_ascend.ops.kda_recoverssm import KDARecoverSSMCommitContext
 
     recoverssm.KDARecoverSSMCommitContext = KDARecoverSSMCommitContext
