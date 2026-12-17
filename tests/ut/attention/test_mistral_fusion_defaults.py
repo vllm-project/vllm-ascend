@@ -165,8 +165,9 @@ def test_indexer_preserves_native_order_and_weights(monkeypatch, allow_fusion):
 
     query = torch.ones(3, 32, 128)
     weights = torch.randn(3, 160)[:, 128:]
-    logs = torch.arange(3, dtype=torch.float32)
-    ssmax = (logs, torch.ones(32), torch.full((32,), 2.0))
+    log_positions = torch.arange(3, dtype=torch.float32)
+    scale_weight = torch.ones(32)
+    scale_bias = torch.full((32,), 2.0)
     kernel = Mock(return_value=None)
     monkeypatch.setattr(device_op, "HAS_TRITON", True)
     monkeypatch.setattr(indexer_q, "try_fused_indexer_query", kernel)
@@ -174,10 +175,18 @@ def test_indexer_preserves_native_order_and_weights(monkeypatch, allow_fusion):
     monkeypatch.setattr(rotary_embedding, "rope_forward_triton_siso", lambda q, *a, **kw: q + 1, raising=False)
     cos = torch.ones(3, 1, 1, 64)
     actual, actual_weights = device_op.A5DeviceAdaptor.mistral_indexer_query(
-        query, weights, cos, torch.zeros_like(cos), ssmax, rope_dim=64, allow_fusion=allow_fusion
+        query,
+        weights,
+        log_positions,
+        scale_weight,
+        scale_bias,
+        cos,
+        torch.zeros_like(cos),
+        rope_dim=64,
+        allow_fusion=allow_fusion,
     )
     assert kernel.called == allow_fusion
-    torch.testing.assert_close(actual, query * (logs[:, None, None] + 2) + 1)
+    torch.testing.assert_close(actual, query * (log_positions[:, None, None] + 2) + 1)
     assert actual_weights is weights
 
 
@@ -190,9 +199,20 @@ def test_decode_token_limit_uses_native_rope(monkeypatch, tokens):
     sin = torch.zeros_like(cos)
     if tokens == 17:
         query = torch.ones(tokens, 1, 128, dtype=cos.dtype)
-        ssmax = (torch.ones(tokens), torch.ones(1), torch.ones(1))
+        log_positions = torch.ones(tokens)
+        weight = torch.ones(1)
+        bias = torch.ones(1)
         content, rope = device_op.A5DeviceAdaptor.mistral_mla_query(
-            query, cos, sin, ssmax, nope_dim=64, rope_dim=64, use_rope=True, decode_only=True
+            query,
+            log_positions,
+            weight,
+            bias,
+            cos,
+            sin,
+            qk_nope_head_dim=64,
+            qk_rope_head_dim=64,
+            use_rope=True,
+            decode_only=True,
         )
         torch.testing.assert_close(content, torch.full_like(content, 2))
         torch.testing.assert_close(rope, torch.full_like(rope, 6))
@@ -211,7 +231,7 @@ def test_decode_token_limit_uses_native_rope(monkeypatch, tokens):
             "mistral_mla_query",
             "mla_q",
             "try_ssmax_split_rope",
-            dict(nope_dim=64, rope_dim=64, use_rope=True, decode_only=True),
+            dict(qk_nope_head_dim=64, qk_rope_head_dim=64, use_rope=True, decode_only=True),
         ),
         (
             "mistral_mla_key_rope",
@@ -225,11 +245,13 @@ def test_decode_token_limit_uses_native_rope(monkeypatch, tokens):
 def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, kwargs):
     query = torch.ones(2, 32, 128)
     table = torch.ones(2, 1, 1, 64)
-    ssmax = (torch.zeros(2), torch.ones(32), torch.ones(32))
+    log_positions = torch.zeros(2)
+    weight = torch.ones(32)
+    bias = torch.ones(32)
     args = {
-        "mla_q": (query, table, table, ssmax),
+        "mla_q": (query, log_positions, weight, bias, table, table),
         "mla_k_rope": (torch.ones(2, 1, 1, 576), table, table),
-        "indexer_q": (query, torch.ones(2, 32), table, table, ssmax),
+        "indexer_q": (query, torch.ones(2, 32), log_positions, weight, bias, table, table),
     }[module]
     for adaptor in (device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor):
         with pytest.raises(NotImplementedError, match="requires an Ascend 950"):

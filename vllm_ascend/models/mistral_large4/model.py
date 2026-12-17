@@ -331,7 +331,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
         use_rope = self.spec.use_rope
         q = projected_query.view(-1, self.num_local_heads, self.qk_head_dim)
         ssmax = self.ssmax
-        ssmax_inputs = None
+        log_positions = None
         if ssmax is not None:
             log_positions = self._query_log_positions
             if log_positions is None:
@@ -344,15 +344,16 @@ class AscendMistralMLAAttention(MistralMLAAttention):
                 )
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
-            ssmax_inputs = (log_positions, ssmax.s, ssmax.b)
 
         return DeviceOperator.mistral_mla_query(
             q,
+            log_positions,
+            ssmax.s if ssmax is not None else None,
+            ssmax.b if ssmax is not None else None,
             cos,
             sin,
-            ssmax_inputs,
-            nope_dim=self.qk_nope_head_dim,
-            rope_dim=self.qk_rope_head_dim,
+            qk_nope_head_dim=self.qk_nope_head_dim,
+            qk_rope_head_dim=self.qk_rope_head_dim,
             use_rope=use_rope,
             decode_only=decode_only,
         )
@@ -522,14 +523,15 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         weights: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
-        ssmax = self.ssmax
-        ssmax_inputs = None if ssmax is None else (self._step_log_positions(q.shape[0]), ssmax.s, ssmax.b)
+        log_positions = self._step_log_positions(q.shape[0]) if self.ssmax is not None else None
         return DeviceOperator.mistral_indexer_query(
             q,
             weights,
+            log_positions,
+            self.ssmax.s if self.ssmax is not None else None,
+            self.ssmax.b if self.ssmax is not None else None,
             cos,
             sin,
-            ssmax_inputs,
             rope_dim=self.qk_rope_head_dim,
             allow_fusion=self._enable_indexer_query_fusion,
         )

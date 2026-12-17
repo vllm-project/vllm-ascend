@@ -2474,15 +2474,16 @@ def custom_kv_rmsnorm_rope(
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in, gamma, epsilon=epsilon)
 
-    if not qk_rope_head_dim or not use_rope:
-        k_rope = rope_in
-    elif use_mistral_k_rope:
-        assert cos is not None and sin is not None
-        k_rope = DeviceOperator.mistral_mla_key_rope(
-            kv, cos, sin, kv_lora_rank=kv_lora_rank, cache_dtype=dst_type, full_decode=full_decode
-        )
+    if qk_rope_head_dim and use_rope:
+        if use_mistral_k_rope:
+            assert cos is not None and sin is not None
+            k_rope = DeviceOperator.mistral_mla_key_rope(
+                kv, cos, sin, kv_lora_rank=kv_lora_rank, cache_dtype=dst_type, full_decode=full_decode
+            )
+        else:
+            k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin)
     else:
-        k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin)
+        k_rope = rope_in
 
     prefix_shape = k_nope.shape[:-1]
     # npu_rms_norm returns a contiguous tensor, so the explicit
