@@ -22,7 +22,7 @@ class AscendErgoAttention(ErgoAttention):
         q = self.q_norm(q.reshape(-1, self.wqkv.num_heads, self.head_dim).float())
         k = self.k_norm(k.reshape(-1, self.wqkv.num_kv_heads, self.head_dim).float())
         if self.rotary_emb is not None:
-            q, k = self.rotary_emb.forward_native(positions, q, k)
+            q, k = self.rotary_emb(positions, q, k)
         q = q.flatten(1).to(qkv.dtype)
         k = k.flatten(1).to(qkv.dtype)
         output, _ = self.wo(self.attn(q, k, v.contiguous()))
