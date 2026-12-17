@@ -31,6 +31,7 @@ The following hardware and software stack is validated together for this release
     | Runtime environment | Python | `{{ release_image_python_version }}` | Python version used by the validated release image |
     | Host enablement | Ascend HDK | `{{ release_hdk_version_a2_a3_300i_200i }}` | Driver and firmware for A2, A3, Atlas 300I Duo, and Atlas 200I Pro |
     | ^^ | ^^ | `{{ release_hdk_version_a5 }}` | Driver and firmware for Atlas 850E and Atlas 650E |
+    | Host enablement | Ascend Docker Runtime | `{{ release_adr_version }}` | Mounts the host NPU devices and driver paths into containers; used by the two container-based paths |
     | Ascend runtime | CANN Toolkit + Ops | `{{ release_cann_version }}` | Ascend user-space runtime, including the CANN Toolkit and hardware-specific Ops packages |
     | Ascend runtime | NNAL | `{{ release_nnal_version }}` | Provides `libatb.so` and ATB runtime capabilities |
     | Framework | PyTorch | `{{ release_pytorch_version }}` | Tensor framework used by vLLM |
@@ -140,7 +141,7 @@ The container commands in this guide assume Ascend Docker Runtime **26.3.0 or la
 
 To mount an extra host path, create a lowercase `.list` file in `/etc/ascend-docker-runtime.d/`, one path per line, and name it in `ASCEND_RUNTIME_MOUNTS` for the containers that need it, for example `-e ASCEND_RUNTIME_MOUNTS=mylist,base`: that variable replaces the default list, so include `base`; otherwise the container loses the driver libraries and `npu-smi`. The default lists mount `/usr/local/bin/npu-smi`; on a product that installs `npu-smi` under `/usr/local/sbin`, such as Atlas 200I Pro, mount that path explicitly as the tutorial commands do.
 
-If the container exits during startup with a GLIBC version error, the host GLIBC is newer than the one in the image. See [Why does the container fail to start with a GLIBC version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
+If the container exits during startup with a Glibc version error, the host Glibc is newer than the one in the image. See [Why does the container fail to start with a Glibc version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
 
 {% include "getting_started/installation/prebuilt_image.inc.md" %}
 

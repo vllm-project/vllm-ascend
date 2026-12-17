@@ -68,7 +68,6 @@ Select an image based on your machine type and start the docker container on you
         --net=host \
         --shm-size=1g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /etc/hixlep/:/etc/hixlep/ \
         -v /root/.cache:/root/.cache \
         -v /usr/local/sbin:/usr/local/sbin \
@@ -179,7 +178,7 @@ Before starting the service:
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
-    
+
     vllm serve $MODEL_PATH \
         --host 0.0.0.0 \
         --port 8000 \
@@ -215,7 +214,7 @@ Before starting the service:
         - (1) If the input length of a request is greater than `--max-num-batched-tokens`, it will be divided into multiple rounds of computation according to `--max-num-batched-tokens`.
         - (2) Decode requests are prioritized for scheduling, and prefill requests are scheduled only if there is available capacity.
         - Generally, if `--max-num-batched-tokens` is set to a larger value, the overall latency will be lower, but the pressure on HBM memory (activation value usage) will be greater.
-    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv_cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv_cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv_cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
+    - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv_cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv_cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
     - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
     - `--kv-cache-dtype mxfp8` enables the C8 (MXFP8 KV cache) and is required by the `Qwen3.8-27B-w8a8c8-mxfp8` weights. It stores the KV cache of the full-attention layers as FP8 (E4M3) with E8M0 scales, and runs the full-attention layers on the dedicated QFA (quant flash attention) kernel. The W8A8C8 weights bring performance gains in long-sequence scenarios. With this option, `--block-size` must be a multiple of `512` (it defaults to `512` if unset).
     - For short-sequence scenarios (e.g., 16k input length), the W8A8 weights (e.g., `Qwen3.8-27B-w8a8-mxfp8`) are recommended instead. When serving a W8A8 weight, remove `--kv-cache-dtype mxfp8` from the startup command. Note that C8 quantization is only supported on 950PR&950DT Products.
@@ -225,7 +224,7 @@ Before starting the service:
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
         - `"cudagraph_capture_sizes"`: specifies the batch size tiers at which graphs are captured. The default value is `[1, 2, 4, 8, 16, 24, 32, 40,..., --max-num-seqs]`. In the graph mode, the batch size of each captured graph is fixed, and an actual batch size between two adjacent capture sizes is automatically padded up to the next capture size. Currently, the default setting is recommended. Only in some scenarios is it necessary to set this separately to achieve optimal performance.
-    - `--allowed-local-media-path` allows the API server to read local images or videos from the specified directory when processing multimodal inputs. In this example, `/` whitelists the entire file system. This is security-sensitive and should only be enabled in trusted environments.
+    - `--allowed-local-media-path` allows the API server to read local images or videos from the specified directory when processing multimodal inputs. In this example, `/` allowlists the entire file system. This is security-sensitive and should only be enabled in trusted environments.
     - `--mm-processor-cache-gb` sets the size (in GiB) of the multimodal processor cache, which is used to avoid re-processing past multimodal inputs. The cache is duplicated in each API server process and engine core process, so the total host memory usage is the cache size multiplied by the number of these processes. A value of `0` disables this cache completely.
     - `--mm-encoder-tp-mode` indicates how to optimize multimodal encoder inference using tensor parallelism (TP). `data` splits the batched encoder input data across TP ranks while each rank hosts the full encoder weights, and is recommended when multimodal inputs are used. The default mode `weights` splits the encoder weights across TP ranks instead.
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
@@ -370,7 +369,7 @@ Before starting the service:
 
         ```bash
         #!/bin/sh
-        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8) or a local directory path
+        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.8-27B-w8a8-310p) or a local directory path
         export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8-310p
         export VLLM_USE_MODELSCOPE=True
 
@@ -394,7 +393,7 @@ Before starting the service:
     Key Parameter Descriptions:
 
     - `--tensor-parallel-size` sets the tensor parallel size. Choose **TP=2** or **TP=4** according to the available devices.
-    - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. Configure it based on the actual workload and available memory; `Qwen3.8-27B` supports up to 262144.
+    - `--max-model-len` represents the context length, which is the maximum value of the input plus output for a single request. Configure it based on the actual workload and available memory; `Qwen3.8-27B` supports up to 262144 tokens.
     - `--max-num-seqs` indicates the maximum number of concurrent requests.
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Configure this value according to the actual device memory; setting it too high may cause OOM. The default value is `0.9`.
     - `--mamba-ssm-cache-dtype` sets the data type of the Mamba SSM cache. On Atlas 300I Duo, only `float16` is supported.
@@ -605,7 +604,7 @@ The P:D group ratio and the parameter values in the two scripts should be adapte
 - On Prefill, `--max-num-batched-tokens` should be no smaller than the effective uncached input length (within the HBM activation budget), so a prompt is prefilled in a single chunk instead of being split into multiple rounds. The example uses `66000` for a 64K-token 0%-cache-hit input budget; scale it down when prefix caching absorbs most of the input, because a cold request of the full length can transiently exceed the activation budget and cause OOM.
 - `--max-num-seqs` on Prefill bounds concurrent prefill batches per group. Keep it small for long-input workloads so each chunk gets the full HBM activation budget; larger values are reasonable for short inputs.
 - Qwen3.8-27B is a hybrid-attention model: only 16 of 64 layers use full attention, and the other 48 Gated DeltaNet layers carry a recurrent state. To enable prefix caching in PD mode, replace `--no-enable-prefix-caching` with `--enable-prefix-caching` on P and D, and keep the choice identical on both roles; the recurrent-state cache is aligned with the KV blocks automatically, no extra flag is needed.
-- The FLA AscendC prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
+- The FLA Ascend C prefill kernel for the linear-attention layers is enabled automatically on hardware profiles that support it, so no extra configuration is needed for prefill throughput.
 - `HCCL_OP_EXPANSION_MODE="AIV"` is set only on Decode. Do not export it (directly or through a shared terminal) when launching Prefill; long-input prefill slows down with AIV.
 - Keep `--served-model-name`, the checkpoint, and the MTP `method`/`num_speculative_tokens` identical on P and D; change them only together.
 - On Decode, the `cudagraph_capture_sizes` are coupled to MTP: with `num_speculative_tokens = N`, each capture size must be a multiple of `N + 1` (the example uses `4`-multiples for `num_speculative_tokens = 3`). If you change `num_speculative_tokens` or disable MTP, regenerate the list accordingly (e.g., `N = 4` → `5, 10, 15, ...`); otherwise the actual decode batch size cannot hit a captured graph, aclgraph silently falls back to eager, and TPOT degrades.
@@ -620,6 +619,14 @@ This example deploys **4P1D on one 950-series host** with the `Qwen3.8-27B-w8a8c
 | ------------- | ---- | -- | -- | --------- | ---------------- | ----------- |
 | Prefill P1-P4 | 0-3 | 1 | 1 | 9090/9092/9094/9096 | 58010/58020/58030/58040 | 3/4/5/6 |
 | Decode D | 4 | 1 | 1 | 10000 | 58080 | 2 |
+
+**Key Parameter Descriptions:**
+
+- `--async-scheduling` enables asynchronous scheduling to overlap CPU scheduling work with model execution.
+- `--distributed-executor-backend mp` uses multiprocessing on each node for the local workers.
+- `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled, which manages the Gated DeltaNet recurrent state and the full-attention KV cache in one place for this hybrid-attention model.
+- `ASCEND_LOCAL_COMM_RES` selects the local communication resource layout of the 950-series fabric; both roles pin version `1.3` in the validated image — keep the version exactly as shown when changing images.
+- `HCCL_OP_EXPANSION_MODE="AI_CPU"` routes small HCCL collectives to the AI CPU cores; the A2/A3 examples in section 5.1 use AIV for the same purpose instead.
 
 #### 5.3.1 Prefill Node
 
@@ -884,7 +891,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -894,7 +901,7 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 >
 > **Atlas 300I Duo**: Currently only the TP scenario is supported. Choose **TP=2** or **TP=4** according to the available devices. With **TP=4**, `--max-model-len` can support **128k** and **256k** long-sequence scenarios.
 >
-> **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96 GB HBM per NPU on 950DT Products, 128 GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144** in the same TP=1 + DP=8 layout.
+> **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96GB HBM per NPU on 950DT Products, 128GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144 tokens** in the same TP=1 + DP=8 layout.
 
 ### 9.2 Tuning Guidelines {: #92-tuning-guidelines }
 
@@ -922,8 +929,8 @@ The following optimizations are enabled by default and require no additional con
 | Optimization Technique | Technical Principle | Performance Benefit |
 | --- | --- | --- |
 | Chunked Prefill | The vLLM V1 scheduler splits long prefill inputs into chunks, with each step processing at most `--max-num-batched-tokens` tokens. | Reduces per-step memory peaks, enabling larger batch sizes and higher throughput. |
-| Full Decode ACL Graph | Captures and replays the entire decode graph at once using `--compilation-config '"cudagraph_mode":"FULL_DECODE_ONLY"'`. | Reduces per-step operator dispatch overhead, stabilizing decode latency. |
-| CPU Binding | Binds worker threads to dedicated CPU cores via `--additional-config '"enable_cpu_binding":true'`. | Reduces CPU scheduling jitter and stabilizes decode latency. |
+| Full Decode ACL Graph | Captures and replays the entire decode graph at once using `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`. | Reduces per-step operator dispatch overhead, stabilizing decode latency. |
+| CPU Binding | Binds worker threads to dedicated CPU cores via `--additional-config '{"enable_cpu_binding":true}'`. | Reduces CPU scheduling jitter and stabilizes decode latency. |
 | Prefix Cache | Reuses cached KV state for repeated prefixes (e.g., shared system prompts, few-shot examples), avoiding redundant prefill computation. | Avoids redundant prefill for repeated prefixes; the benefit depends on the prefix cache hit rate. |
 
 ##### Optimizations That Require Explicit Enabling
@@ -936,6 +943,6 @@ The following optimizations are enabled by default and require no additional con
 
 For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

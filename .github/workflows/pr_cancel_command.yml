@@ -35,18 +35,7 @@ jobs:
   cancel:
     name: Force-cancel CI runs
     runs-on: linux-amd64-cpu-2-hk
-    container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Check user authorization
         id: auth
         env:
@@ -55,22 +44,38 @@ jobs:
           PR_AUTHOR: ${{ github.event.client_payload.pull_request.user.login }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
         run: |
-          if [ "$ACTOR" = "$PR_AUTHOR" ]; then
-            echo "User $ACTOR is the PR author, authorized."
-            echo "authorized=true" >> "$GITHUB_OUTPUT"
-          else
-            ROLE_NAME=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-              "https://api.github.com/repos/$REPO/collaborators/$ACTOR/permission" | jq -r '.role_name // empty')
-            case "$ROLE_NAME" in
-              triage|write|maintain|admin)
-                echo "authorized=true" >> "$GITHUB_OUTPUT"
-                ;;
-              *)
-                echo "::error::User $ACTOR is not the PR author and does not have triage+ permission."
-                echo "authorized=false" >> "$GITHUB_OUTPUT"
-                ;;
-            esac
-          fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          actor = os.environ["ACTOR"]
+          if actor == os.environ["PR_AUTHOR"]:
+              print(f"User {actor} is the PR author, authorized.", file=sys.stderr)
+              print("authorized=true")
+              raise SystemExit(0)
+          repo = os.environ["REPO"]
+          token = os.environ["GITHUB_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/collaborators/{actor}/permission",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print(f"::error::Failed to query permission for {actor}: {exc}", file=sys.stderr)
+              print("authorized=false")
+              raise SystemExit(0)
+          role = data.get("role_name") or ""
+          legacy = data.get("permission") or ""
+          if role in ("triage", "write", "maintain", "admin") or legacy in ("write", "admin"):
+              print("authorized=true")
+          else:
+              print(f"::error::User {actor} is not the PR author and does not have triage+ permission.", file=sys.stderr)
+              print("authorized=false")
+          PY
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.authorized == 'false'
@@ -80,7 +85,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: cancel command failed: you do not have permission. Only the PR author or users with triage+ permission can trigger /cancel.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci cancel` permission denied
+            > Only the PR author or users with triage+ permission can trigger `/ci cancel`.
           reactions: confused
 
       - name: Fail if unauthorized
@@ -92,30 +100,89 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
           PR_SHA: ${{ github.event.client_payload.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
           SELF_RUN_ID: ${{ github.run_id }}
         run: |
+          # Collect active runs matching head_sha (pull_request + legacy 0.34),
+          # active dispatched PR CI runs pointed to by pending suite statuses,
+          # AND queued/in-progress dispatched PR CI child suites for this PR
+          # (matched by display_title suffix `· PR #<number>` before target_url exists).
+          CANDIDATE_RUNS=$(python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
 
-          # Get all workflow runs for this SHA, sorted by newest first.
-          RUNS=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$REPO/actions/runs?head_sha=$PR_SHA&per_page=100&sort=created&direction=desc" \
-            | tr -d '\000-\010\013\014\016-\037')
-          TOTAL=$(echo "$RUNS" | jq '.total_count // 0')
-          if [ "$TOTAL" = "0" ]; then
-            {
-              echo "cancel_count=0"
-              echo "comment_body<<CMTEOF"
-              echo "[Bot]: cancel completed. No workflow runs found for this commit."
-              echo "CMTEOF"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          repo = os.environ["REPO"]
+          sha = os.environ["PR_SHA"]
+          pr_number = os.environ["PR_NUMBER"]
+          token = os.environ["GITHUB_TOKEN"]
+          self_id = int(os.environ["SELF_RUN_ID"])
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+          }
 
-          # Force-cancel only active (non-completed) runs, skipping this workflow itself.
-          CANDIDATE_RUNS=$(echo "$RUNS" | jq -r '
-            [.workflow_runs[] | select(.status != "completed") | {id: .id}] |
-            map(select(.id != ($self_run_id | tonumber))) |
-            .[] | "\(.id)"' --arg self_run_id "$SELF_RUN_ID")
+          def get_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          active_ids = set()
+          runs_data = get_json(
+              f"https://api.github.com/repos/{repo}/actions/runs?head_sha={sha}&per_page=100&sort=created&direction=desc"
+          )
+          for run in (runs_data or {}).get("workflow_runs", []):
+              rid = int(run["id"])
+              if rid != self_id and run.get("status") != "completed":
+                  active_ids.add(rid)
+
+          pr_suffix = f"· PR #{pr_number}"
+          for status_filter in ("queued", "in_progress"):
+              try:
+                  disp = get_json(
+                      f"https://api.github.com/repos/{repo}/actions/workflows/pr_test.yaml/runs"
+                      f"?event=repository_dispatch&status={status_filter}&per_page=100"
+                  )
+              except Exception:
+                  continue
+              for run in (disp or {}).get("workflow_runs", []):
+                  rid = int(run["id"])
+                  title = run.get("display_title") or ""
+                  if rid != self_id and title.endswith(pr_suffix):
+                      active_ids.add(rid)
+
+          suite_contexts = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+          combined = get_json(f"https://api.github.com/repos/{repo}/commits/{sha}/status?per_page=100")
+          statuses = (combined or {}).get("statuses", []) if isinstance(combined, dict) else []
+          seen_ctx = set()
+          for st in statuses or []:
+              ctx = st.get("context", "")
+              if ctx not in suite_contexts or ctx in seen_ctx:
+                  continue
+              seen_ctx.add(ctx)
+              if st.get("state") != "pending":
+                  continue
+              url = st.get("target_url") or ""
+              if "/actions/runs/" not in url:
+                  continue
+              tail = url.rsplit("/actions/runs/", 1)[-1].split("/", 1)[0].split("?", 1)[0]
+              if not tail.isdigit():
+                  continue
+              rid = int(tail)
+              if rid == self_id or rid in active_ids:
+                  continue
+              try:
+                  run = get_json(f"https://api.github.com/repos/{repo}/actions/runs/{rid}")
+              except Exception:
+                  continue
+              if run.get("status") != "completed":
+                  active_ids.add(rid)
+
+          for rid in sorted(active_ids, reverse=True):
+              print(rid)
+          PY
+          )
 
           CANCELLED=""
           FAILED=""
@@ -129,35 +196,35 @@ jobs:
               "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/force-cancel")
             if [ "$HTTP_CODE" = "202" ]; then
               echo "  -> Success."
-              CANCELLED="${CANCELLED}"$'\n'"https://github.com/$REPO/actions/runs/$RUN_ID"
+              CANCELLED="${CANCELLED}"$'\n'"> - https://github.com/$REPO/actions/runs/$RUN_ID"
               CANCEL_COUNT=$((CANCEL_COUNT + 1))
             elif [ "$HTTP_CODE" = "409" ] || [ "$HTTP_CODE" = "410" ]; then
               echo "  -> Already in terminal state (HTTP $HTTP_CODE), skipping."
             else
               echo "  -> Failed (HTTP $HTTP_CODE)."
-              FAILED="${FAILED}"$'\n'"https://github.com/$REPO/actions/runs/$RUN_ID: API returned HTTP $HTTP_CODE"
+              FAILED="${FAILED}"$'\n'"> - https://github.com/$REPO/actions/runs/$RUN_ID: API returned HTTP $HTTP_CODE"
             fi
           done <<< "$CANDIDATE_RUNS"
 
           # Build comment body
           {
             echo "comment_body<<CMTEOF"
-            if [ -n "$CANCELLED" ]; then
-              echo "[Bot]: successfully force-cancelled the following runs:"
-              echo ""
-              echo "$CANCELLED"
-              echo ""
-            fi
-            if [ -n "$FAILED" ]; then
-              if [ -z "$CANCELLED" ]; then
-                echo "[Bot]: cancel failed."
-                echo ""
+            echo "***"
+            if [ -n "$CANCELLED" ] && [ -z "$FAILED" ]; then
+              echo "> [!TIP]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci cancel\` completed"
+              echo "> Force-cancelled the following runs:${CANCELLED}"
+            elif [ -n "$FAILED" ]; then
+              echo "> [!CAUTION]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci cancel\` finished with errors"
+              if [ -n "$CANCELLED" ]; then
+                echo "> **Cancelled:**${CANCELLED}"
               fi
-              echo "**Failed to cancel:**$FAILED"
-              echo ""
-            fi
-            if [ -z "$CANCELLED" ] && [ -z "$FAILED" ]; then
-              echo "[Bot]: cancel completed. No running workflow runs found for this commit."
+              echo "> **Failed to cancel:**${FAILED}"
+            else
+              echo "> [!NOTE]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci cancel\` completed"
+              echo "> No running workflow runs found for this commit."
             fi
             echo "CMTEOF"
           } >> "$GITHUB_OUTPUT"

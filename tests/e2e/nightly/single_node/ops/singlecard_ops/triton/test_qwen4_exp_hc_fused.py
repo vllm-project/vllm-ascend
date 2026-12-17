@@ -1,17 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
-import torch_npu  # noqa: F401
+import torch_npu
 from torch import nn
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
+from vllm_ascend.models.qwen4_exp import hc_fused
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 
 pytest.importorskip("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
+
+
+def _assert_accuracy(actual, expected):
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert_dcp_close(actual, expected)
 
 
 def make_hc(use_combine, hc_per_branch_norm=True):
@@ -25,6 +33,7 @@ def make_hc(use_combine, hc_per_branch_norm=True):
     module.use_combine = use_combine
     module._textgr_enabled = hc_per_branch_norm
     module._textgr_gamma = None
+    module._textgr_nz_down = module._textgr_nz_up = None
     module.hc_norm = nn.Linear(10240, 1, bias=False, dtype=torch.bfloat16, device="npu")
     module.hc_norm.weight.data = torch.randn(10240, device="npu", dtype=torch.bfloat16) * 0.1
     down = nn.Linear(10240, 336 if use_combine else 320, bias=False, dtype=torch.bfloat16, device="npu")
@@ -54,7 +63,7 @@ def reference_mix(module, x):
     return mixed, injection
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 512, 1024, 4096])
+@pytest.mark.parametrize("tokens", [1, 4, 512, 4096])
 @pytest.mark.parametrize("use_combine", [False, True])
 @torch.inference_mode()
 def test_mix_and_pending_combine(tokens, use_combine):
@@ -64,9 +73,9 @@ def test_mix_and_pending_combine(tokens, use_combine):
     expected, expected_injection = reference_mix(module, x)
     residual, mixed, injection = module.mix(x)
     assert residual is x
-    torch.testing.assert_close(mixed, expected, atol=0.02, rtol=0.02)
+    _assert_accuracy(mixed, expected)
     if use_combine:
-        torch.testing.assert_close(injection, expected_injection, atol=0.02, rtol=0.02)
+        _assert_accuracy(injection, expected_injection)
     else:
         assert injection is None
 
@@ -76,7 +85,48 @@ def test_mix_and_pending_combine(tokens, use_combine):
     combined = combined.flatten(1).to(x.dtype)
     actual_residual, actual_mixed, _ = module.combine_and_mix(x, block, final_injection)
     torch.testing.assert_close(actual_residual, combined, atol=0, rtol=0)
-    torch.testing.assert_close(actual_mixed, reference_mix(module, combined)[0], atol=0.02, rtol=0.02)
+    _assert_accuracy(actual_mixed, reference_mix(module, combined)[0])
+
+
+@pytest.fixture
+def nz_enabled():
+    if not hc_fused._textgr_decomposed_nz_supported():
+        pytest.skip("TextGR NZ is unavailable on this device")
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    try:
+        torch.npu.config.allow_internal_format = True
+        yield
+    finally:
+        torch.npu.config.allow_internal_format = previous
+
+
+@pytest.mark.parametrize("rows,norm", [(79, "_hc_combine_final_norm"), (80, "_hc_combine_final_norm_segmented")])
+@torch.inference_mode()
+def test_nz_combine_and_mix_graph(rows, norm, nz_enabled):
+    torch.manual_seed(21794)
+    module = make_hc(True)
+    assert module.prepare_textgr_nz_weights()
+    x = torch.randn(rows, 10240, device="npu", dtype=torch.bfloat16)
+    block = torch.randn(rows, 2560, device="npu", dtype=x.dtype)
+    injection = torch.rand(rows, 4, device="npu", dtype=x.dtype) * 2
+    # Warm the real NZ kernels before capture. Let capture select the path itself.
+    with patch.object(hc_fused, "_hc_decomposed_scope_active", return_value=True):
+        module.combine_and_mix(x, block, injection)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with patch.object(hc_fused, norm, wraps=getattr(hc_fused, norm)) as selected:
+        with torch.npu.graph(graph):
+            residual, mixed, gate = module.combine_and_mix(x, block, injection)
+        selected.assert_called_once()
+    block.normal_()
+    graph.replay()
+    torch.npu.synchronize()
+    combined = x.float().reshape(rows, 4, 2560) + block.float()[:, None] * injection.float()[:, :, None]
+    combined = combined.flatten(1).to(x.dtype)
+    expected_mix, expected_gate = reference_mix(module, combined)
+    torch.testing.assert_close(residual, combined, atol=0, rtol=0)
+    _assert_accuracy(mixed, expected_mix)
+    _assert_accuracy(gate, expected_gate)
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 7])

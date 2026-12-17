@@ -1,0 +1,9 @@
+pr: 26025
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 native MXFP8 Engram tables on Ascend A5 (TP=1, PCP=1,
+      DP>1 with shared CPU offload and no shared pool or sleep mode) now
+      automatically use DeepEP shared host storage with NPU-sharded scales
+      when supported by the installed `deep_ep` wheel, falling back to
+      native HostRegister UVA otherwise.

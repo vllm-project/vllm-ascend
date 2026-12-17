@@ -28,9 +28,10 @@
 #   completion trigger in GitHub Actions, so run completion is the earliest
 #   point a fork comment can be posted.
 #   NOTE: for fork PRs the workflow_run payload carries an empty
-#   pull_requests[] array, so the PR number is not read from the payload -
-#   it travels in the pr-context artifact uploaded by the E2E run's
-#   upload-pr-context job (pr_test.yaml).
+#   pull_requests[] array. The comment target is aligned three ways before
+#   posting: the pr-context artifact value, the triggering run's head
+#   (SHA, branch name and head repository from the workflow_run event),
+#   and the live pull request state must all describe the same open PR.
 #
 # SECURITY: this workflow never checks out or executes the fork's code. It
 # only downloads the diff-coverage markdown produced by the trusted
@@ -45,7 +46,8 @@ name: Post Coverage Comment
 on:
   workflow_run:
     workflows:
-      - E2E
+      - E2E # pr_test.yaml on frozen release branches, the old flow
+      - PR CI # pr_test.yaml on main, the merged flow (all modes)
     types:
       - completed
 
@@ -106,17 +108,65 @@ jobs:
       - name: Resolve PR number
         if: ${{ steps.resolve-run.outputs.run_id != '' }}
         id: resolve-pr-number
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TRIGGER_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          TRIGGER_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          TRIGGER_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
         run: |
-          # workflow_run.pull_requests is empty for fork PRs, so the PR
-          # number comes from the pr-context artifact. Its absence also
-          # proves this run is not a pull_request run - do not comment.
-          if [ -f ./pr-context/pr_context.json ]; then
-            pr_number=$(python3 -c "import json; print(json.load(open('./pr-context/pr_context.json'))['pr_number'])")
-            echo "pr_number=${pr_number}" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::pr-context artifact not found; nothing to post"
-            echo "pr_number=" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          def emit(pr):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"pr_number={pr}\n")
+
+          def skip(message):
+              print(f"::warning::{message} nothing to post")
+              emit("")
+              sys.exit(0)
+
+          # The pr-context artifact comes from the PR-side run, so its PR
+          # number is data, not fact. Align three ways before posting: the
+          # artifact value, the triggering run's head (SHA, branch name and
+          # head repository from the workflow_run event), and the live pull
+          # request state must all describe the same open pull request.
+          try:
+              with open("./pr-context/pr_context.json", encoding="utf-8") as f:
+                  shipped = json.load(f).get("pr_number")
+          except (OSError, ValueError):
+              shipped = None
+          if not isinstance(shipped, int) or isinstance(shipped, bool) or shipped <= 0:
+              skip("pr-context artifact has no usable PR number;")
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{shipped}",
+              headers={
+                  "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  pull = json.load(response)
+          except (urllib.error.URLError, OSError, ValueError) as error:
+              skip(f"cannot read the live pull request ({type(error).__name__});")
+          if pull.get("state") != "open":
+              skip("the pull request is not open;")
+          head = pull.get("head") or {}
+          if head.get("sha") != os.environ.get("TRIGGER_HEAD_SHA"):
+              skip("the pull request head does not match the triggering run;")
+          if head.get("ref") != os.environ.get("TRIGGER_HEAD_BRANCH"):
+              skip("the pull request branch does not match the triggering run;")
+          repo_id = os.environ.get("TRIGGER_HEAD_REPO_ID")
+          if repo_id and str((head.get("repo") or {}).get("id")) != repo_id:
+              skip("the pull request head repository does not match the triggering run;")
+          emit(shipped)
+          PY
 
       - name: Download diff coverage report
         if: ${{ steps.resolve-run.outputs.run_id != '' }}

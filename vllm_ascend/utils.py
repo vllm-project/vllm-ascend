@@ -26,6 +26,7 @@ import os
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,7 +41,8 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -67,6 +69,11 @@ REGISTERED_ASCEND_OPS = {}
 
 ACL_FORMAT_FRACTAL_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
+
+# Physical KV rows per page accepted by the bundled DeepGEMM paged MQA kernels.
+MQA_PAGE_ROWS = (64, 128)
+_SPARSE_MQA_MAX_TOKENS = 16384
+_C1_MAX_CANDIDATE_BLOCKS = 4096  # TileLang candidate_compact_lengths
 
 _CUSTOM_OP_ENABLED = None
 _DEVICE_PRINT_OP_REGISTERED = False
@@ -143,8 +150,12 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
 
 
 def model_supports_dcp(model_config: Any) -> bool:
-    """Whether the model enables MLA or uses Ascend SFA attention."""
-    return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)
+    """Whether the model's attention backend supports DCP."""
+    return (
+        getattr(model_config, "use_mla", False)
+        or model_uses_sfa_sparse(model_config)
+        or get_producer_dcp_validator(model_config) is not None
+    )
 
 
 def extract_dsv4_layer_index(config: Any, layer_name: str) -> int:
@@ -244,6 +255,108 @@ def normalize_deepseek_v41_config(hf_config: Any) -> Any:
     return hf_config
 
 
+def supports_mqa_heads(heads: int, *, dense: bool) -> bool:
+    max_heads = 64 if dense else 32
+    return 4 <= heads <= max_heads and heads % 4 == 0
+
+
+def get_config_value(config: Any, name: str, default: Any = None) -> Any:
+    """Read one field from either an HF config object or a raw config dict."""
+    if isinstance(config, dict):
+        return config.get(name, default)
+    return getattr(config, name, default)
+
+
+@functools.cache
+def _supports_deepselect_outputs(index_topk: int, candidate_blocks: int) -> bool:
+    try:
+        from deep_select import get_stride_requirement, topk  # type: ignore[import-not-found]
+
+        if not callable(topk) or not callable(get_stride_requirement):
+            return False
+        _, alignment = get_stride_requirement()
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning("DeepSelect is unavailable. Using the QLI indexer. %s", exc)
+        return False
+
+    # Both shared outputs have contiguous int32 rows. DeepSelect specifies strides in bytes.
+    return all(width * torch.int32.itemsize % alignment == 0 for width in (index_topk, candidate_blocks))
+
+
+def _has_deepgemm_mqa() -> bool:
+    """Check for the dependencies and paged MQA APIs used by the V4.1 indexer."""
+    from vllm_ascend.ops.tilelang import HAS_TILELANG
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    if not HAS_TILELANG or find_spec("tile_kernels") is None:
+        return False
+
+    try:
+        module = load_deepgemm()
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+    # The C1 dense producer and sparse consumers share the same indexer path.
+    return all(
+        callable(getattr(module, op, None))
+        for op in (
+            "get_paged_mqa_logits_metadata",
+            "fp8_fp4_paged_mqa_logits",
+            "get_paged_sparse_mqa_logits_metadata",
+            "fp8_fp4_paged_sparse_mqa_logits",
+        )
+    )
+
+
+def use_deepselect_indexer(vllm_config: VllmConfig | None) -> bool:
+    """Select the V4.1 MQA backend for index selection and metadata preparation."""
+    # C1 candidate plans are local to a worker and are not carried by PP transport.
+    # Under CP, local SWA write slots can be absent or mark live queries as padding.
+    if (
+        vllm_config is None
+        or vllm_config.parallel_config.pipeline_parallel_size != 1
+        or vllm_config.parallel_config.prefill_context_parallel_size != 1
+        or vllm_config.parallel_config.decode_context_parallel_size != 1
+        or vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
+    ):
+        return False
+
+    model_config = vllm_config.model_config
+    text_config = model_config.hf_text_config
+    max_context = model_config.max_model_len
+    topk = int(get_config_value(text_config, "index_topk"))
+    ratios = get_config_value(text_config, "compress_ratios")[: get_config_value(text_config, "num_hidden_layers")]
+    sources = get_config_value(text_config, "index_source_layer_ids")
+    candidate_source = get_config_value(text_config, "candidate_source_layer_id")
+    index_layers = {i: ratios[i] for i in sources if 0 <= i < len(ratios) and ratios[i] in (1, 2)}
+    # Only the C1 candidate producer uses dense MQA. C2 always uses dense MQA.
+    uses_sparse_mqa = any(ratio == 1 and layer != candidate_source for layer, ratio in index_layers.items())
+    heads = int(get_config_value(text_config, "index_n_heads"))
+    if not index_layers or not supports_mqa_heads(heads, dense=not uses_sparse_mqa):
+        return False
+
+    page_tokens = vllm_config.cache_config.block_size
+    index_ratios = set(index_layers.values())
+    if any(page_tokens % ratio or page_tokens // ratio not in MQA_PAGE_ROWS for ratio in index_ratios):
+        return False
+    # Use the same backend for query metadata, the producer and all consumers.
+    blocks = 0
+    if 1 in index_ratios:
+        block_size = int(get_config_value(text_config, "candidate_block_size"))
+        blocks = int(get_config_value(text_config, "candidate_topk_blocks"))
+        candidate_tokens = blocks * block_size
+        if (
+            block_size not in (8, 16)
+            or not 0 < blocks <= _C1_MAX_CANDIDATE_BLOCKS
+            or not 0 < topk <= candidate_tokens <= max_context
+            or (uses_sparse_mqa and (candidate_tokens > _SPARSE_MQA_MAX_TOKENS or blocks % (page_tokens // block_size)))
+        ):
+            return False
+    if 2 in index_ratios and max_context // 2 < topk:
+        return False
+    return _has_deepgemm_mqa() and _supports_deepselect_outputs(topk, blocks)
+
+
 def model_uses_kimi_kda(model_config: Any | None) -> bool:
     text = getattr(model_config, "hf_text_config", None)
     return getattr(text, "model_type", None) in ("kimi_linear", "kimi_k31") and bool(
@@ -261,12 +374,12 @@ def model_uses_kpool_indexer(model_config: Any | None) -> bool:
     return any(hasattr(getattr(model_config, attr, None), "index_kpool") for attr in ("hf_text_config", "hf_config"))
 
 
-def model_uses_sfa_sparse(model_config: Any | None) -> bool:
+def model_uses_sfa_sparse(model_config: Any | None, *, include_kpool: bool = False) -> bool:
     hf_text_config = getattr(model_config, "hf_text_config", None)
     hf_config = getattr(model_config, "hf_config", None)
     if hf_text_config is None:
         return False
-    if model_uses_kpool_indexer(model_config):
+    if not include_kpool and model_uses_kpool_indexer(model_config):
         return False
     return (
         hasattr(hf_text_config, "index_topk")
@@ -285,14 +398,23 @@ def should_reuse_topk(config: Any, layer_id: int) -> bool:
     return 0 <= layer_id < len(index_topk_pattern) and index_topk_pattern[layer_id] == "S"
 
 
+def enable_sfa_dcp(vllm_config: VllmConfig) -> bool:
+    """Select DCP for the main SFA cache independently of the indexer layout."""
+    return vllm_config.parallel_config.decode_context_parallel_size > 1 and model_uses_sfa_sparse(
+        vllm_config.model_config, include_kpool=True
+    )
+
+
 def enable_sfa_dcp_replicated_indexer(vllm_config: VllmConfig | None = None) -> bool:
     if vllm_config is None:
-        from vllm.config import get_current_vllm_config
+        from vllm.config import get_current_vllm_config_or_none
 
-        vllm_config = get_current_vllm_config()
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return False
 
     parallel_config = vllm_config.parallel_config
-    return model_uses_sfa_sparse(vllm_config.model_config) and parallel_config.decode_context_parallel_size > 1
+    return parallel_config.decode_context_parallel_size > 1 and model_uses_sfa_sparse(vllm_config.model_config)
 
 
 def enable_sfa_dcp_sharded_indexer(vllm_config: VllmConfig | None = None) -> bool:
@@ -658,6 +780,11 @@ def enable_custom_op():
         # isort: on
         _CUSTOM_OP_ENABLED = True
     except ImportError as e:
+        # A CPU-only environment (CPU UTs, a wheel imported without an NPU
+        # present) never has the compiled extension, and that is expected:
+        # report it at debug level there instead of warning on every import.
+        npu_available = hasattr(torch, "npu") and hasattr(torch.npu, "is_available") and torch.npu.is_available()
+        level = logger.warning if npu_available else logger.debug
         # Prefer the extension's rpath for vendor op_api loading. Only fall back
         # to mutating LD_LIBRARY_PATH when the import proves it is still needed.
         if (not torch.compiler.is_compiling()) and "libcust_opapi.so" in str(e):
@@ -669,14 +796,14 @@ def enable_custom_op():
                 _CUSTOM_OP_ENABLED = True
             except ImportError:
                 _CUSTOM_OP_ENABLED = False
-                logger.warning(
+                level(
                     "Failed to register custom ops, all custom ops will be disabled. "
                     "The custom ops library might not be installed or the environment is not configured correctly. "
                     "Please check the custom ops installation and environment variables."
                 )
         else:
             _CUSTOM_OP_ENABLED = False
-            logger.warning(
+            level(
                 "Failed to register custom ops, all custom ops will be disabled. "
                 "error=%s. "
                 "The custom ops library might not be installed or the environment is not configured correctly. "
@@ -828,22 +955,12 @@ def vllm_version_is(target_vllm_version: str):
         )
 
 
-def scheduler_collects_stats(scheduler: object) -> bool:
-    """Read the stats flag shared by the scheduler and its KV cache manager."""
-    name = "log_stats" if vllm_version_is("0.34.0") else "collect_stats"
-    return bool(getattr(scheduler, name))
-
-
 def speculator_uses_target_hidden_states(config: SpeculativeConfig) -> bool:
-    if vllm_version_is("0.34.0"):
-        return config.use_eagle()
     return config.uses_target_hidden_states
 
 
 def get_mamba_cache_mode(cache_config: CacheConfig) -> str:
     """Expose the legacy mode to Ascend layout consumers."""
-    if vllm_version_is("0.34.0"):
-        return cache_config.mamba_cache_mode
     return "align" if cache_config.enable_prefix_caching else "none"
 
 
@@ -1434,7 +1551,7 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """Maximal decode token count, pure arithmetic over config.
 
     The formula lives in exactly one place; it is evaluated once via
-    set_potential_max_tokens (model runner __init__) and then reused everywhere
+    set_potential_max_tokens (worker initialization) and then reused everywhere
     via get_potential_max_tokens. Cheap (no select_moe_comm_method).
     """
     compilation_config = vllm_config.compilation_config
@@ -1467,14 +1584,14 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     return potential_max_tokens
 
 
-# potential_max_tokens is computed once in the model runner __init__ and reused by
+# potential_max_tokens is computed once during worker initialization and reused by
 # both the skip-allreduce decision and the o_proj static-exchange buffer sizing, so
 # neither path recomputes it.
 _potential_max_tokens: int | None = None
 
 
 def set_potential_max_tokens(vllm_config) -> None:
-    """Compute and cache potential_max_tokens once (called from model runner __init__)."""
+    """Compute and cache potential_max_tokens once during worker initialization."""
     global _potential_max_tokens
     if _potential_max_tokens is not None:
         return
@@ -1482,22 +1599,42 @@ def set_potential_max_tokens(vllm_config) -> None:
 
 
 def get_potential_max_tokens() -> int:
-    # Set once in NPUModelRunner.__init__ before any caller reads it.
+    # Set in NPUWorker.__init__ before the model runner is constructed.
     assert _potential_max_tokens is not None
     return _potential_max_tokens
 
 
-def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_model: bool = False) -> bool:
+def is_decoder_append_prefill_scheduler(scheduler_cls: str | type | None) -> bool:
+    if isinstance(scheduler_cls, type):
+        scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__name__}"
+    return scheduler_cls in {
+        "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillScheduler",
+        "vllm_ascend.core.decoder_append_prefill_scheduler.AsyncDecoderAppendPrefillScheduler",
+        "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillRecomputeScheduler",
+        "vllm_ascend.core.decoder_append_prefill_scheduler.AsyncDecoderAppendPrefillRecomputeScheduler",
+    }
+
+
+def should_skip_allreduce_across_dp_group(
+    vllm_config: VllmConfig, is_draft_model: bool = False, *, includes_draft_vote: bool = False
+) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
-    Skipping is applicable for all dense models and for moe models only on ranks
+    ``is_draft_model`` selects the model whose MoE communication policy is
+    queried: False for the target, True for the drafter. ``includes_draft_vote``
+    indicates whether the DP metadata being reduced carries the upstream
+    ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
+    respectively: the target step decides whether all ranks can skip the
+    subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
+    MC2 capacity selection and decoder replay do not carry it.
+
+    Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
     that act as KV consumers. We skip the DP all-reduce when either:
-    - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
-    - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
+    - Prefill and decode both use MC2 (or FUSED_MC2) with a shared graph mode, or
+    - Decode uses MC2 (or FUSED_MC2) and Recompute runs without decoder append-prefill.
 
     Skipping means each rank may have a different number of tokens, so MC2 needs
-    a non-zero global_bs and must NOT receive mc2_mask. CANN MegaMoe requires
-    uniform token counts across ranks, so its FUSED_MC2 path cannot skip.
+    a non-zero global_bs and must NOT receive mc2_mask.
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
@@ -1507,12 +1644,22 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
+    # MRV2 target dispatch carries upstream's skip_drafts vote in the DP
+    # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
+    if (
+        includes_draft_vote
+        and vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.draft_model_config is not None
+        and vllm_config.parallel_config.data_parallel_size > 1
+    ):
+        if vllm_config.parallel_config.enable_expert_parallel and is_drafter_moe_model(vllm_config):
+            return False
+        # DFly also needs the group vote when only the embedding is sharded.
+        if vllm_config.speculative_config.method == "dfly" and embedding_tp_enable():
+            return False
+
     ascend_config = get_ascend_config()
-    # 1. When mc2_comm_alg == "hierarchy", dispatch/combine op don't support dynamic bs;
-    # 2. When use mega_moe, op don't support dynamic global_bs;
-    # we need to do allreduce and pad token across dp every step.
-    # TODO(zzzzwwjj): remove it when op can support dynamic bs.
-    if ascend_config.get_mc2_comm_alg() == "hierarchy" or is_mega_moe_supported():
+    if ascend_config.get_mc2_comm_alg() == "hierarchy":
         return False
 
     # For dense models, since we don't actually need dp communication, we simply skip it.
@@ -1539,14 +1686,16 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         return False
 
-    from vllm_ascend.ascend_forward_context import select_moe_comm_method, use_cann_megamoe
+    from vllm_ascend.ascend_forward_context import select_draft_moe_comm_routes, select_moe_comm_method
     from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
 
-    if use_cann_megamoe(vllm_config):
-        return False
+    mc2_methods = {MoECommType.MC2, MoECommType.FUSED_MC2}
 
     def needs_mc2(n: int) -> bool:
-        return select_moe_comm_method(n, vllm_config) in {MoECommType.MC2, MoECommType.FUSED_MC2}
+        if is_draft_model:
+            default_route, layer_routes = select_draft_moe_comm_routes(n, vllm_config)
+            return all(route in mc2_methods for route in (layer_routes.values() if layer_routes else (default_route,)))
+        return select_moe_comm_method(n, vllm_config) in mc2_methods
 
     scheduler_config = vllm_config.scheduler_config
     # potential_max_tokens is read from the set/get global (computed once in init).
@@ -1558,7 +1707,14 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens)
     uniform_cudagraph_mode = not vllm_config.compilation_config.cudagraph_mode.separate_routine()
     chunked_prefill_can_skip = prefill_must_use_mc2 and uniform_cudagraph_mode
-    return decode_can_skip and (chunked_prefill_can_skip or ascend_config.scheduler_config.recompute_scheduler_enable)
+    # Append-prefill can put a long local prefill on one EP rank while a peer
+    # runs a dummy decode. Recompute alone cannot guarantee matching collectives.
+    recompute_decode_only = (
+        ascend_config.scheduler_config.recompute_scheduler_enable
+        and not getattr(ascend_config.scheduler_config, "decoder_append_prefill_enable", False)
+        and not is_decoder_append_prefill_scheduler(getattr(scheduler_config, "scheduler_cls", None))
+    )
+    return decode_can_skip and (chunked_prefill_can_skip or recompute_decode_only)
 
 
 def has_layer_idx(model_instance: torch.nn.Module) -> bool:
@@ -1987,7 +2143,7 @@ def get_compressed_pos_and_indices(
 
         # Note(qcs): some models use compress_ratio=0 as non-compression tag.
         if compress_ratio > 1:
-            compressed_historical_len = num_computed_tokens // compress_ratio
+            compressed_historical_len: np.ndarray = num_computed_tokens // compress_ratio
             compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
         else:
             compressed_historical_len = num_computed_tokens
@@ -2003,7 +2159,7 @@ def get_compressed_pos_and_indices(
             pos_starts - prefix_offsets, num_new_compressed_pos
         )
 
-        req_indices_compressed = np.repeat(arrange_np, num_new_compressed_pos)
+        req_indices_compressed: np.ndarray = np.repeat(arrange_np, num_new_compressed_pos)
         req_indices_compressed_list.append(req_indices_compressed)
         positions_compressed_list.append(compressed_pos_ids)
         num_scheduled_tokens_compressed_list.append(num_new_compressed_pos)
@@ -2114,21 +2270,6 @@ def get_rotation_matrix(rotation_path: Path | None) -> torch.Tensor:
             rotation_path,
         )
         raise e
-
-
-def use_updatable_graph(
-    attn_backend,
-) -> bool:
-    if attn_backend is None:
-        return False
-
-    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-
-    if issubclass(attn_backend, AscendAttentionBackend):
-        return True
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
-
-    return issubclass(attn_backend, AscendMLABackend)
 
 
 def _is_glm_model(model_config) -> bool:
