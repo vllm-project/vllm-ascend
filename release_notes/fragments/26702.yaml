@@ -1,0 +1,4 @@
+pr: 26702
+entries:
+  - category: bugfix
+    text: Fixed an off-by-one rounding error in Qwen4 QSA INT8 key cache writes on Ascend A3 that could change generated tokens during prefill and decode.
