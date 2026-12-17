@@ -3,7 +3,7 @@
 """Shared similarity metadata server, normally embedded in the DP0 scheduler.
 
 Optional external mode can still run a separately managed server:
-python -m vllm_ascend.distributed.ec_transfer.similarity_index_service \
+python -m vllm_ascend.distributed.ec_transfer.similarity.similarity_index_service \
     --endpoint tcp://127.0.0.1:5558 --namespace my-model
 """
 
@@ -20,10 +20,10 @@ from typing import Any
 import msgpack  # type: ignore[import-untyped]
 import zmq
 
-from vllm_ascend.distributed.ec_transfer.cache_statistics import CacheStatistics, CacheStatisticsSnapshot
-from vllm_ascend.distributed.ec_transfer.phash_index import PHASH_NUM_BANDS
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import SimilarityCacheConfig
-from vllm_ascend.distributed.ec_transfer.similarity_index import (
+from .cache_statistics import CacheStatistics, CacheStatisticsSnapshot
+from .phash_index import PHASH_NUM_BANDS
+from .similarity_cache_config import SimilarityCacheConfig
+from .similarity_index import (
     LocalSimilarityIndex,
     SimilarityCacheItem,
     SimilarityIndex,

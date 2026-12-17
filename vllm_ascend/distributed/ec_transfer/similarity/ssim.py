@@ -21,7 +21,7 @@ from functools import lru_cache
 import torch
 import torch.nn.functional as F
 
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import DEFAULT_DATA_RANGE as DEFAULT_DATA_RANGE
+from .similarity_cache_config import DEFAULT_DATA_RANGE as DEFAULT_DATA_RANGE
 
 _SSIM_K1 = 0.01
 _SSIM_K2 = 0.03

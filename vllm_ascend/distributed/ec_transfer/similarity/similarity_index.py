@@ -11,13 +11,13 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Protocol
 
-from vllm_ascend.distributed.ec_transfer.cache_statistics import (
+from .cache_statistics import (
     CacheStatistics,
     CacheStatisticsAccumulator,
     CacheStatisticsSnapshot,
 )
-from vllm_ascend.distributed.ec_transfer.phash_index import PHASH_BITS, bands, hamming
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import SimilarityCacheConfig
+from .phash_index import PHASH_BITS, bands, hamming
+from .similarity_cache_config import SimilarityCacheConfig
 
 
 def sort_similarity_scores(scores: dict[str, float]) -> OrderedDict[str, float]:

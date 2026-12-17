@@ -7,7 +7,12 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.ec_transfer import ec_memcache_connector as connector_module
-from vllm_ascend.distributed.ec_transfer.cache_statistics import CacheStatistics
+from vllm_ascend.distributed.ec_transfer.cache_matcher import (
+    _CACHE_MATCHER_FACTORIES,
+    CacheMatcher,
+    build_cache_matcher,
+    register_cache_matcher,
+)
 from vllm_ascend.distributed.ec_transfer.ec_memcache_connector import (
     DEFAULT_RECV_BUFFER_TOKENS,
     MIN_RECV_BUFFER_TOKENS,
@@ -15,13 +20,14 @@ from vllm_ascend.distributed.ec_transfer.ec_memcache_connector import (
     ECMemcacheConnectorMetadata,
     _get_recv_buffer_tokens,
 )
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import (
+from vllm_ascend.distributed.ec_transfer.similarity.cache_statistics import CacheStatistics
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import (
     DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     MAX_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     SimilarityCacheConfig,
 )
-from vllm_ascend.distributed.ec_transfer.similarity_index import LocalSimilarityIndex
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import LocalSimilarityIndex
 
 
 def _make_connector(capacity_tokens: int = 8, hidden_dim: int = 4) -> ECMemcacheConnector:
@@ -149,9 +155,6 @@ def test_similarity_cache_config_uses_default_resized_recv_buffer_size() -> None
     ("settings", "message"),
     [
         ({"enabled": "true"}, "enabled must be a boolean"),
-        ({"matcher": "phash"}, "matcher must be one of"),
-        ({"matcher": "ssim"}, "matcher must be one of"),
-        ({"matcher": "unknown"}, "matcher must be one of"),
         ({"max_hamming": -1}, "max_hamming must be between"),
         ({"max_hamming": 4}, "max_hamming must be between"),
         ({"max_hamming": 5}, "max_hamming must be between"),
@@ -187,6 +190,36 @@ def test_similarity_cache_config_rejects_invalid_settings(settings: dict, messag
 
     with pytest.raises(ValueError, match=message):
         SimilarityCacheConfig.from_vllm_config(vllm_config)
+
+
+def test_similarity_cache_config_accepts_custom_matcher_name() -> None:
+    vllm_config = MagicMock()
+    vllm_config.ec_transfer_config.get_from_extra_config.return_value = {
+        "enabled": True,
+        "matcher": "my_matcher",
+    }
+
+    config = SimilarityCacheConfig.from_vllm_config(vllm_config)
+
+    assert config.matcher == "my_matcher"
+
+
+def test_build_cache_matcher_rejects_unregistered_name() -> None:
+    config = SimilarityCacheConfig(enabled=True, matcher="does_not_exist")
+
+    with pytest.raises(ValueError, match="unknown cache matcher.*does_not_exist"):
+        build_cache_matcher(MagicMock(), config, merge_size=2, model_id="model")
+
+
+def test_register_cache_matcher_builds_custom_matcher() -> None:
+    custom = MagicMock(spec=CacheMatcher)
+    register_cache_matcher("custom_test_matcher", lambda *args, **kwargs: custom)
+    try:
+        config = SimilarityCacheConfig(enabled=True, matcher="custom_test_matcher")
+
+        assert build_cache_matcher(MagicMock(), config, merge_size=2, model_id="model") is custom
+    finally:
+        _CACHE_MATCHER_FACTORIES.pop("custom_test_matcher", None)
 
 
 def test_start_load_caches_reads_store_keys_and_injects_request_keys() -> None:
@@ -231,7 +264,7 @@ def _make_scheduler_connector() -> ECMemcacheConnector:
 
 def test_update_state_after_alloc_uses_cached_ssim_match() -> None:
     connector = _make_scheduler_connector()
-    connector._cache_matcher.get_cached_similarity_match.return_value = "candidate"
+    connector._cache_matcher.get_cached_match.return_value = "candidate"
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
 
     connector.update_state_after_alloc(request, 0)
@@ -239,13 +272,13 @@ def test_update_state_after_alloc_uses_cached_ssim_match() -> None:
     assert connector._mm_hashes_need_loads == {"query"}
     assert connector._mm_hash_to_store_key == {"query": "candidate"}
     assert connector._similarity_hit_count == 1
-    connector._cache_matcher.get_cached_phash.assert_not_called()
-    connector._cache_matcher.persist_missed_resized_tensor.assert_not_called()
+    connector._cache_matcher.find_match.assert_not_called()
+    connector._cache_matcher.persist_miss.assert_not_called()
 
 
 def test_shared_index_outage_falls_back_to_embedding_save() -> None:
     connector = _make_scheduler_connector()
-    connector._cache_matcher.get_cached_similarity_match.side_effect = connector_module.SimilarityIndexUnavailable()
+    connector._cache_matcher.get_cached_match.side_effect = connector_module.SimilarityIndexUnavailable()
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
     connector.update_state_after_alloc(request, 0)
     assert connector._mm_hashes_need_saves == {"query"}
@@ -255,8 +288,8 @@ def test_shared_index_outage_falls_back_to_embedding_save() -> None:
 
 def test_shared_index_configuration_error_is_not_hidden() -> None:
     connector = _make_scheduler_connector()
-    connector._cache_matcher.get_cached_similarity_match.side_effect = (
-        connector_module.SimilarityIndexConfigurationError("mismatch")
+    connector._cache_matcher.get_cached_match.side_effect = connector_module.SimilarityIndexConfigurationError(
+        "mismatch"
     )
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
     with pytest.raises(connector_module.SimilarityIndexConfigurationError, match="mismatch"):
@@ -265,33 +298,27 @@ def test_shared_index_configuration_error_is_not_hidden() -> None:
 
 
 @pytest.mark.parametrize(
-    ("image_phash", "resized_mm_hashes", "match_result", "expected_reason"),
+    ("match_result", "expected_reason"),
     [
-        (None, None, None, "phash_unavailable"),
-        (123, None, None, "no_hamming_candidate"),
-        (123, ["resized_candidate"], RuntimeError("backend failed"), "similarity_match_exception"),
-        (123, ["resized_candidate"], None, "ssim_threshold_not_met"),
+        (None, "no_match"),
+        (RuntimeError("backend failed"), "similarity_match_exception"),
     ],
 )
 def test_update_state_after_alloc_records_similarity_miss(
-    image_phash: int | None,
-    resized_mm_hashes: list[str] | None,
-    match_result: str | Exception | None,
+    match_result: str | None | Exception,
     expected_reason: str,
 ) -> None:
     connector = _make_scheduler_connector()
     matcher = connector._cache_matcher
-    matcher.get_cached_similarity_match.return_value = None
-    matcher.get_cached_phash.return_value = image_phash
-    matcher.find_resized_mm_hashes_by_hamming.return_value = resized_mm_hashes
+    matcher.get_cached_match.return_value = None
     if isinstance(match_result, Exception):
-        matcher.find_and_cache_matched_ssim.side_effect = match_result
+        matcher.find_match.side_effect = match_result
     else:
-        matcher.find_and_cache_matched_ssim.return_value = match_result
+        matcher.find_match.return_value = match_result
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
 
     operation_order: list[str] = []
-    matcher.persist_missed_resized_tensor.side_effect = lambda *_: operation_order.append("persist")
+    matcher.persist_miss.side_effect = lambda *_: operation_order.append("persist")
     original_record_miss = connector._record_similarity_miss
 
     def record_miss(mm_hash: str, **kwargs):
@@ -302,7 +329,7 @@ def test_update_state_after_alloc_records_similarity_miss(
         connector.update_state_after_alloc(request, 0)
 
     record.assert_called_once_with("query", reason=expected_reason, feature="query-data")
-    matcher.persist_missed_resized_tensor.assert_called_once_with("query", "query-data")
+    matcher.persist_miss.assert_called_once_with("query", "query-data")
     assert operation_order == ["persist", "record"]
     assert connector._mm_hashes_need_saves == {"query"}
     assert connector._mm_hashes_need_loads == set()
@@ -319,10 +346,8 @@ def test_update_state_after_alloc_verifies_best_ssim_embedding_exists(
 ) -> None:
     connector = _make_scheduler_connector()
     matcher = connector._cache_matcher
-    matcher.get_cached_similarity_match.return_value = None
-    matcher.get_cached_phash.return_value = 123
-    matcher.find_resized_mm_hashes_by_hamming.return_value = ["resized_candidate"]
-    matcher.find_and_cache_matched_ssim.return_value = "candidate"
+    matcher.get_cached_match.return_value = None
+    matcher.find_match.return_value = "candidate"
     connector._backend.exists.return_value = exists_result
     request = MagicMock(mm_features=[MagicMock(identifier="query", data="query-data")])
 
@@ -357,7 +382,7 @@ def test_ensure_cache_available_skips_similarity_prewarm_when_disabled() -> None
     assert connector.ensure_cache_available(request, 0)
 
     assert connector._mm_hash_hits == {"request-exact"}
-    connector._cache_matcher.batch_ensure_similarity_cache_available.assert_not_called()
+    connector._cache_matcher.ensure_available.assert_not_called()
 
 
 def test_exact_hit_count_is_recorded_when_cache_is_loaded() -> None:
@@ -424,7 +449,7 @@ def test_ensure_cache_available_skips_images_fully_computed_in_earlier_chunks() 
     assert connector.ensure_cache_available(request, 10)
 
     connector._backend.exists.assert_called_once_with(["request-pending"])
-    connector._cache_matcher.batch_ensure_similarity_cache_available.assert_called_once_with(
+    connector._cache_matcher.ensure_available.assert_called_once_with(
         ["request-pending"],
         [pending_feature],
     )
@@ -450,7 +475,7 @@ def test_scheduler_selects_data_client_before_constructing_similarity_matcher() 
     with (
         patch.object(connector_module.MemcacheBackend, "create_scheduler_data_client", return_value=backend) as data,
         patch.object(connector_module.MemcacheBackend, "create_scheduler_client") as metadata,
-        patch.object(connector_module, "PhashSSIMCacheMatcher") as matcher,
+        patch.object(connector_module, "build_cache_matcher") as matcher,
     ):
         connector = ECMemcacheConnector(vllm_config, connector_module.ECConnectorRole.SCHEDULER)
 
@@ -474,7 +499,7 @@ def test_scheduler_keeps_metadata_client_when_similarity_cache_is_disabled() -> 
     with (
         patch.object(connector_module.MemcacheBackend, "create_scheduler_data_client") as data,
         patch.object(connector_module.MemcacheBackend, "create_scheduler_client", return_value=backend) as metadata,
-        patch.object(connector_module, "PhashSSIMCacheMatcher") as matcher,
+        patch.object(connector_module, "build_cache_matcher") as matcher,
     ):
         connector = ECMemcacheConnector(vllm_config, connector_module.ECConnectorRole.SCHEDULER)
 

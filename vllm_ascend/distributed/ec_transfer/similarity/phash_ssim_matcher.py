@@ -12,29 +12,28 @@ import torch
 from vllm.logger import logger
 from vllm.multimodal.inputs import MultiModalKwargsItem
 
-from vllm_ascend.distributed.ec_transfer.memcache_resized_tensor_store import (
-    MemcacheResizedTensorStore,
-)
-from vllm_ascend.distributed.ec_transfer.phash import compute_phash
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import (
-    MAX_SIMILARITY_COMPUTE_WORKERS,
-    PARALLEL_SIMILARITY_COMPUTE_THRESHOLD,
-    SimilarityCacheConfig,
-)
-from vllm_ascend.distributed.ec_transfer.similarity_index import (
-    LocalSimilarityIndex,
-    SimilarityIndex,
-    sort_similarity_scores,
-)
-from vllm_ascend.distributed.ec_transfer.similarity_index import (
-    SimilarityCacheItem as SimilarityCacheItem,
+from vllm_ascend.distributed.ec_transfer.cache_matcher import (
+    CacheMatcher,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
 )
 
+from .memcache_resized_tensor_store import MemcacheResizedTensorStore
+from .phash import compute_phash
+from .similarity_cache_config import (
+    MAX_SIMILARITY_COMPUTE_WORKERS,
+    PARALLEL_SIMILARITY_COMPUTE_THRESHOLD,
+    SimilarityCacheConfig,
+)
+from .similarity_index import (
+    LocalSimilarityIndex,
+    SimilarityIndex,
+    sort_similarity_scores,
+)
 
-class PhashSSIMCacheMatcher:
+
+class PhashSSIMCacheMatcher(CacheMatcher):
     """Recall and verify reusable encoder-cache entries by pixel similarity."""
 
     def __init__(
@@ -42,8 +41,8 @@ class PhashSSIMCacheMatcher:
         backend: MemcacheBackend,
         config: SimilarityCacheConfig,
         *,
+        store: MemcacheResizedTensorStore,
         merge_size: int,
-        model_id: str,
         index: SimilarityIndex | None = None,
     ) -> None:
         if not config.enabled:
@@ -57,12 +56,35 @@ class PhashSSIMCacheMatcher:
             thread_name_prefix="ec-similarity-compute",
         )
         self._index = LocalSimilarityIndex(config) if index is None else index
-        self._tensor_store = MemcacheResizedTensorStore(
-            backend,
-            merge_size,
-            model_id,
-            config.resized_image_recv_buffer_size,
+        self._tensor_store = store
+
+    def get_cached_match(self, mm_hash: str) -> str | None:
+        return self.get_cached_similarity_match(mm_hash)
+
+    def find_match(self, mm_hash: str, current_feature: Any) -> str | None:
+        image_phash = self.get_cached_phash(mm_hash)
+        if image_phash is None:
+            logger.debug("EC similarity match skipped: current=%s reason=phash_unavailable", mm_hash)
+            return None
+        candidate_mm_hashes_by_hamming = self.find_resized_mm_hashes_by_hamming(image_phash)
+        if candidate_mm_hashes_by_hamming is None:
+            logger.debug("EC similarity match skipped: current=%s reason=no_hamming_candidate", mm_hash)
+            return None
+        matched = self.find_and_cache_matched_ssim(
+            mm_hash,
+            current_feature,
+            candidate_mm_hashes_by_hamming,
         )
+        if matched is None:
+            logger.debug("EC similarity match skipped: current=%s reason=ssim_threshold_not_met", mm_hash)
+            return None
+        return matched
+
+    def ensure_available(self, mm_hashes: list[str], features: list[Any]) -> None:
+        self.batch_ensure_similarity_cache_available(mm_hashes, features)
+
+    def persist_miss(self, mm_hash: str, current_feature: Any) -> None:
+        self.persist_missed_resized_tensor(mm_hash, current_feature)
 
     def get_cached_similarity_match(self, mm_hash: str) -> str | None:
         """Return the best qualified cached match with an available embedding."""
@@ -274,15 +296,15 @@ class PhashSSIMCacheMatcher:
                     mm_hash,
                 )
                 return
-        if not self._tensor_store.put(mm_hash, resized_tensor, grid):
-            logger.warning("EC missed resized tensor put failed: mm_hash=%s", mm_hash)
-            return
         resized_key = self._tensor_store.get_resized_key(
             mm_hash,
             grid,
             resized_tensor.shape,
             resized_tensor.dtype,
         )
+        if not self._tensor_store.put(resized_key, resized_tensor):
+            logger.warning("EC missed resized tensor put failed: mm_hash=%s", mm_hash)
+            return
         self._index.batch_register_phashes([(mm_hash, image_phash, resized_key)])
 
     def _collect_candidate_resized_mm_hashes_by_hamming(

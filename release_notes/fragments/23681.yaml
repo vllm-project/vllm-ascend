@@ -11,7 +11,8 @@ entries:
   - category: config
     text: >-
       Added the `ec_connector_extra_config.similarity_cache` block. Matching is
-      tuned with `matcher` (only `phash_ssim`), `max_hamming` (default 3) and
+      tuned with `matcher` (built-in `phash_ssim`; custom matchers can be
+      registered with `register_cache_matcher`), `max_hamming` (default 3) and
       `ssim_threshold` (default 0.99); similarity metadata is bounded by
       `max_capacity` (default 1000000), `eviction_threshold` (default 0.95) and
       `lower_watermark` (default 0.9); resized pixel tensors are loaded through

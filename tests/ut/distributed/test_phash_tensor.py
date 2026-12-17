@@ -8,8 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm_ascend.distributed.ec_transfer.phash import PHASH_NUM_BANDS, _dct_matrix, bands, compute_phash
-from vllm_ascend.distributed.ec_transfer.ssim import _gaussian_kernel, ssim_score
+from vllm_ascend.distributed.ec_transfer.similarity.phash import PHASH_NUM_BANDS, _dct_matrix, bands, compute_phash
+from vllm_ascend.distributed.ec_transfer.similarity.ssim import _gaussian_kernel, ssim_score
 
 
 def _reference_phash(resized: torch.Tensor, grid: tuple[int, int, int]) -> int:

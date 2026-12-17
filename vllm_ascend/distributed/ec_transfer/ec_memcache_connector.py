@@ -56,15 +56,16 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import logger
 
-from vllm_ascend.distributed.ec_transfer.cache_statistics import CacheStatistics
-from vllm_ascend.distributed.ec_transfer.perceptual_ssim_cache_matcher import (
-    PhashSSIMCacheMatcher,
+from vllm_ascend.distributed.ec_transfer.cache_matcher import (
+    CacheMatcher,
+    build_cache_matcher,
 )
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import (
+from vllm_ascend.distributed.ec_transfer.similarity.cache_statistics import CacheStatistics
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import (
     SimilarityCacheConfig,
 )
-from vllm_ascend.distributed.ec_transfer.similarity_index import SimilarityIndex
-from vllm_ascend.distributed.ec_transfer.similarity_index_service import (
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import SimilarityIndex
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_index_service import (
     SimilarityIndexConfigurationError,
     SimilarityIndexUnavailable,
     create_similarity_index,
@@ -131,7 +132,7 @@ class ECMemcacheConnector(ECConnectorBase):
 
         self._model_id: str = model_config.model
         self._similarity_config = SimilarityCacheConfig.from_vllm_config(vllm_config)
-        self._cache_matcher: PhashSSIMCacheMatcher | None = None
+        self._cache_matcher: CacheMatcher | None = None
 
         if role == ECConnectorRole.SCHEDULER:
             # A new connector instance gets a new ID; RPC retries keep this ID.
@@ -163,7 +164,7 @@ class ECMemcacheConnector(ECConnectorBase):
                         )
                 try:
                     self._backend = MemcacheBackend.create_scheduler_data_client(vllm_config.parallel_config)
-                    self._cache_matcher = PhashSSIMCacheMatcher(
+                    self._cache_matcher = build_cache_matcher(
                         self._backend,
                         self._similarity_config,
                         merge_size=merge_size,
@@ -311,64 +312,26 @@ class ECMemcacheConnector(ECConnectorBase):
     def _match_similarity(self, current_image_mm_hash: str, feature: Any) -> None:
         cache_matcher = self._cache_matcher
         assert cache_matcher is not None
-        similar_mm_hash = cache_matcher.get_cached_similarity_match(current_image_mm_hash)
+        similar_mm_hash = cache_matcher.get_cached_match(current_image_mm_hash)
         if similar_mm_hash is not None:
             self._record_similarity_hit(current_image_mm_hash, similar_mm_hash)
             return
 
-        image_phash = cache_matcher.get_cached_phash(current_image_mm_hash)
-        if image_phash is None:
+        matched_mm_hash = cache_matcher.find_match(current_image_mm_hash, feature)
+        if matched_mm_hash is None:
             self._record_similarity_miss(
                 current_image_mm_hash,
-                reason="phash_unavailable",
-                feature=feature,
-            )
-            return
-        candidate_mm_hashes_by_hamming = cache_matcher.find_resized_mm_hashes_by_hamming(
-            image_phash,
-        )
-        if candidate_mm_hashes_by_hamming is None:
-            self._record_similarity_miss(
-                current_image_mm_hash,
-                reason="no_hamming_candidate",
-                feature=feature,
-            )
-            return
-
-        try:
-            ssim_matched_mm_hash = cache_matcher.find_and_cache_matched_ssim(
-                current_image_mm_hash,
-                feature,
-                candidate_mm_hashes_by_hamming,
-            )
-        except SimilarityIndexConfigurationError:
-            raise
-        except Exception:
-            logger.exception(
-                "EC similarity match failed: mm_hash=%s",
-                current_image_mm_hash,
-            )
-            self._record_similarity_miss(
-                current_image_mm_hash,
-                reason="similarity_match_exception",
-                feature=feature,
-            )
-            return
-        if ssim_matched_mm_hash is None:
-            self._record_similarity_miss(
-                current_image_mm_hash,
-                reason="ssim_threshold_not_met",
+                reason="no_match",
                 feature=feature,
             )
             return
         try:
-            similar_embedding_exists = self._backend.exists([ssim_matched_mm_hash])
+            similar_embedding_exists = self._backend.exists([matched_mm_hash])
         except Exception:
             logger.exception(
-                "EC similarity embedding exists failed: mm_hash=%s similar_mm_hash=%s, ssim_matched_mm_hash=%s",
+                "EC similarity embedding exists failed: mm_hash=%s matched_mm_hash=%s",
                 current_image_mm_hash,
-                similar_mm_hash,
-                ssim_matched_mm_hash,
+                matched_mm_hash,
             )
             similar_embedding_exists = []
         if similar_embedding_exists != [1]:
@@ -378,7 +341,7 @@ class ECMemcacheConnector(ECConnectorBase):
                 feature=feature,
             )
             return
-        self._record_similarity_hit(current_image_mm_hash, ssim_matched_mm_hash)
+        self._record_similarity_hit(current_image_mm_hash, matched_mm_hash)
 
     def _record_similarity_hit(
         self,
@@ -407,7 +370,7 @@ class ECMemcacheConnector(ECConnectorBase):
         cache_matcher = self._cache_matcher
         if feature is not None and cache_matcher is not None:
             try:
-                cache_matcher.persist_missed_resized_tensor(mm_hash, feature)
+                cache_matcher.persist_miss(mm_hash, feature)
             except SimilarityIndexConfigurationError:
                 raise
             except SimilarityIndexUnavailable:
@@ -560,7 +523,7 @@ class ECMemcacheConnector(ECConnectorBase):
             return
         exact_match_missing_mm_hashes = [feature.identifier for feature in exact_match_missing_features]
         try:
-            matcher.batch_ensure_similarity_cache_available(
+            matcher.ensure_available(
                 exact_match_missing_mm_hashes,
                 exact_match_missing_features,
             )

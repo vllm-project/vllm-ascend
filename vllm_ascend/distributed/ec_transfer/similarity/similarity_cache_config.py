@@ -7,12 +7,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from vllm_ascend.distributed.ec_transfer.phash_index import PHASH_NUM_BANDS
+from .phash_index import PHASH_NUM_BANDS
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-_SUPPORTED_MATCHERS = frozenset({"phash_ssim"})
+# Default matcher implementation; alternatives register themselves with
+# ``register_cache_matcher`` and select it via ``similarity_cache.matcher``.
+DEFAULT_MATCHER = "phash_ssim"
 PARALLEL_SIMILARITY_COMPUTE_THRESHOLD = 3
 MAX_SIMILARITY_COMPUTE_WORKERS = 8
 # Configured persistent host-buffer bounds, in bytes.
@@ -37,7 +39,7 @@ class SimilarityCacheConfig:
     """Validated ``ec_connector_extra_config.similarity_cache`` settings."""
 
     enabled: bool = False
-    matcher: str = "phash_ssim"
+    matcher: str = DEFAULT_MATCHER
     max_hamming: int = PHASH_NUM_BANDS - 1
     ssim_threshold: float = 0.99
     ssim_data_range: float = DEFAULT_DATA_RANGE
@@ -104,9 +106,9 @@ class SimilarityCacheConfig:
         if not isinstance(enabled, bool):
             raise ValueError("similarity_cache.enabled must be a boolean")
 
-        matcher = raw.get("matcher", "phash_ssim")
-        if not isinstance(matcher, str) or matcher not in _SUPPORTED_MATCHERS:
-            raise ValueError(f"similarity_cache.matcher must be one of {sorted(_SUPPORTED_MATCHERS)}, got {matcher!r}")
+        matcher = raw.get("matcher", DEFAULT_MATCHER)
+        if not isinstance(matcher, str) or not matcher:
+            raise ValueError(f"similarity_cache.matcher must be a non-empty string, got {matcher!r}")
 
         max_hamming = raw.get("max_hamming", PHASH_NUM_BANDS - 1)
 

@@ -10,12 +10,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from vllm_ascend.distributed.ec_transfer import memcache_resized_tensor_store as store_module
-from vllm_ascend.distributed.ec_transfer.memcache_resized_tensor_store import (
+from vllm_ascend.distributed.ec_transfer.similarity import memcache_resized_tensor_store as store_module
+from vllm_ascend.distributed.ec_transfer.similarity.memcache_resized_tensor_store import (
     MemcacheResizedTensorStore,
     ResizedTensorLoadRequest,
 )
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MmcDirect
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
@@ -74,7 +74,8 @@ def test_put_uses_host_tensor_and_fixed_host_direction():
     tensor.detach.return_value.to.return_value = host
     try:
         with patch.object(store, "get_transfer_direction", side_effect=AssertionError("helper called")):
-            assert store.put("image", tensor, (1, 4, 4))
+            key = store.get_resized_key("image", (1, 4, 4), tensor.shape, tensor.dtype)
+            assert store.put(key, tensor)
         tensor.detach.return_value.to.assert_called_once_with(device="cpu")
         assert store._backend.put_from.call_args.args[1:] == (host.data_ptr(), host.nbytes, MmcDirect.COPY_H2G.value)
         store._backend.unregister_buffer.assert_called_once_with([host.data_ptr()], [host.nbytes])
@@ -132,14 +133,16 @@ def test_parallel_put_serializes_registered_pointer_lifetimes():
 
     def second_put():
         second_entered_put.set()
-        return store.put("second", tensor, (1, 4, 4))
+        key = store.get_resized_key("second", (1, 4, 4), tensor.shape, tensor.dtype)
+        return store.put(key, tensor)
 
     store._backend.register_buffer.side_effect = register
     store._backend.unregister_buffer.side_effect = unregister
     store._backend.put_from.side_effect = copy
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
-            first = executor.submit(store.put, "first", tensor, (1, 4, 4))
+            first_key = store.get_resized_key("first", (1, 4, 4), tensor.shape, tensor.dtype)
+            first = executor.submit(store.put, first_key, tensor)
             assert first_in_copy.wait(5)
             second = executor.submit(second_put)
             assert second_entered_put.wait(5)
@@ -163,7 +166,8 @@ def test_put_failure_unregisters_buffer():
     tensor = torch.ones(16, 12)
     try:
         with pytest.raises(RuntimeError, match="transfer failed"):
-            store.put("image", tensor, (1, 4, 4))
+            key = store.get_resized_key("image", (1, 4, 4), tensor.shape, tensor.dtype)
+            store.put(key, tensor)
         store._backend.unregister_buffer.assert_called_once_with([tensor.data_ptr()], [tensor.nbytes])
     finally:
         store.shutdown()

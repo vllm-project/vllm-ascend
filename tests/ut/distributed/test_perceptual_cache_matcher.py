@@ -7,22 +7,24 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from vllm_ascend.distributed.ec_transfer import memcache_resized_tensor_store as resized_store_module
-from vllm_ascend.distributed.ec_transfer import perceptual_ssim_cache_matcher as matcher_module
-from vllm_ascend.distributed.ec_transfer import phash as phash_module
-from vllm_ascend.distributed.ec_transfer import similarity_index as index_module
-from vllm_ascend.distributed.ec_transfer.memcache_resized_tensor_store import (
+from vllm_ascend.distributed.ec_transfer.similarity import memcache_resized_tensor_store as resized_store_module
+from vllm_ascend.distributed.ec_transfer.similarity import phash as phash_module
+from vllm_ascend.distributed.ec_transfer.similarity import phash_ssim_matcher as matcher_module
+from vllm_ascend.distributed.ec_transfer.similarity import similarity_index as index_module
+from vllm_ascend.distributed.ec_transfer.similarity.memcache_resized_tensor_store import (
     MemcacheResizedTensorStore,
     ResizedTensorLoadRequest,
 )
-from vllm_ascend.distributed.ec_transfer.perceptual_ssim_cache_matcher import (
+from vllm_ascend.distributed.ec_transfer.similarity.phash import PHASH_NUM_BANDS
+from vllm_ascend.distributed.ec_transfer.similarity.phash_ssim_matcher import (
     PhashSSIMCacheMatcher,
-    SimilarityCacheItem,
 )
-from vllm_ascend.distributed.ec_transfer.phash import PHASH_NUM_BANDS
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import (
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import (
     MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE,
     SimilarityCacheConfig,
+)
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import (
+    SimilarityCacheItem,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
@@ -70,13 +72,7 @@ class _InMemoryResizedTensorStore:
         mm_hash = self.get_mm_hash_from_resized_key(key)
         return mm_hash is not None and key == self.get_resized_key(mm_hash, grid, tensor.shape, tensor.dtype)
 
-    def put(
-        self,
-        mm_hash: str,
-        tensor: torch.Tensor,
-        grid: tuple[int, ...],
-    ) -> bool:
-        key = self.get_resized_key(mm_hash, grid, tensor.shape, tensor.dtype)
+    def put(self, key: str, tensor: torch.Tensor) -> bool:
         self.values[key] = tensor.clone()
         return True
 
@@ -97,10 +93,9 @@ def _make_matcher(max_hamming: int = PHASH_NUM_BANDS - 1) -> PhashSSIMCacheMatch
     matcher = PhashSSIMCacheMatcher(
         backend,
         SimilarityCacheConfig(enabled=True, matcher="phash_ssim", max_hamming=max_hamming),
+        store=_InMemoryResizedTensorStore(),
         merge_size=2,
-        model_id="test-model",
     )
-    matcher._tensor_store = _InMemoryResizedTensorStore()
     return matcher
 
 
@@ -136,11 +131,12 @@ def test_matcher_owns_similarity_compute_executors() -> None:
             return_value=store_compute_executor,
         ) as store_executor_cls,
     ):
+        store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
         matcher = PhashSSIMCacheMatcher(
             MagicMock(),
             SimilarityCacheConfig(enabled=True, matcher="phash_ssim"),
+            store=store,
             merge_size=2,
-            model_id="test-model",
         )
 
     assert matcher_executor_cls.call_args.kwargs["max_workers"] == matcher_module.MAX_SIMILARITY_COMPUTE_WORKERS
@@ -736,11 +732,9 @@ def test_ssim_batches_handle_empty_scores(mode: str, followup_hit: bool) -> None
 
 @pytest.mark.parametrize("first_score", [0.8, 0.995])
 def test_regular_best_candidate_skips_oversized_loading(first_score: float) -> None:
-    matcher = PhashSSIMCacheMatcher(
-        MagicMock(), SimilarityCacheConfig(enabled=True), merge_size=2, model_id="test-model"
-    )
+    store = MemcacheResizedTensorStore(MagicMock(), 2, "test-model")
+    matcher = PhashSSIMCacheMatcher(MagicMock(), SimilarityCacheConfig(enabled=True), store=store, merge_size=2)
     current = torch.zeros(16, 12)
-    store = matcher._tensor_store
     regular = [ResizedTensorLoadRequest(i, key, current.nbytes) for i, key in enumerate(("first", "best"))]
     oversized = [ResizedTensorLoadRequest(2, "oversized", current.nbytes)]
     store.is_compatible_resized_key = MagicMock(return_value=True)

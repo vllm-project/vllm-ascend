@@ -13,17 +13,8 @@ from urllib.parse import quote
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import (
-    DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE,
-    MAX_RESIZED_IMAGE_RECV_BUFFER_SIZE,
-    MAX_RESIZED_IMAGE_TRANSFER_SIZE,
-    MAX_SIMILARITY_COMPUTE_WORKERS,
-    MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE,
-    PARALLEL_SIMILARITY_COMPUTE_THRESHOLD,
-)
-from vllm_ascend.distributed.ec_transfer.ssim import (
-    build_patch_gray_plane,
-    ssim_score,
+from vllm_ascend.distributed.ec_transfer.cache_store import (
+    CacheStore,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
@@ -31,7 +22,18 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
 
-_RESIZED_KEY_PREFIX = "resized_"
+from .similarity_cache_config import (
+    DEFAULT_RESIZED_IMAGE_RECV_BUFFER_SIZE,
+    MAX_RESIZED_IMAGE_RECV_BUFFER_SIZE,
+    MAX_RESIZED_IMAGE_TRANSFER_SIZE,
+    MAX_SIMILARITY_COMPUTE_WORKERS,
+    MIN_RESIZED_IMAGE_RECV_BUFFER_SIZE,
+    PARALLEL_SIMILARITY_COMPUTE_THRESHOLD,
+)
+from .ssim import (
+    build_patch_gray_plane,
+    ssim_score,
+)
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,9 @@ class ResizedTensorLoadRequest:
     nbytes: int
 
 
+_RESIZED_KEY_PREFIX = "resized_"
+
+
 def _host_buffer(tensor: torch.Tensor) -> BufferDescriptor:
     """Describe a CPU tensor as host memory so the backend verifies its registration."""
     return BufferDescriptor(
@@ -55,7 +60,7 @@ def _host_buffer(tensor: torch.Tensor) -> BufferDescriptor:
     )
 
 
-class MemcacheResizedTensorStore:
+class MemcacheResizedTensorStore(CacheStore):
     """Persist resized CPU pixel tensors independently of NPU embeddings."""
 
     def __init__(
@@ -101,8 +106,7 @@ class MemcacheResizedTensorStore:
         dtype_suffix = str(dtype).removeprefix("torch.")
         return (
             f"{_RESIZED_KEY_PREFIX}{mm_hash}_grid:{grid_suffix}_"
-            f"shape:{shape_suffix}_"
-            f"{dtype_suffix}_{self._model_identifier}"
+            f"shape:{shape_suffix}_{dtype_suffix}_{self._model_identifier}"
         )
 
     @staticmethod
@@ -150,13 +154,7 @@ class MemcacheResizedTensorStore:
             tensor.dtype,
         )
 
-    def put(
-        self,
-        mm_hash: str,
-        tensor: torch.Tensor,
-        grid: tuple[int, ...],
-    ) -> bool:
-        key = self.get_resized_key(mm_hash, grid, tensor.shape, tensor.dtype)
+    def put(self, key: str, tensor: torch.Tensor) -> bool:
         if self._backend.exists([key]) == [1]:
             return True
         tensor = tensor.detach().to(device="cpu").contiguous()

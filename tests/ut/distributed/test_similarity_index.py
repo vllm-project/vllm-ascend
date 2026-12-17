@@ -22,10 +22,10 @@ if importlib.util.find_spec("vllm") is None and "vllm_ascend" not in sys.modules
     _test_package.__spec__ = importlib.util.spec_from_loader("vllm_ascend", loader=None, is_package=True)
     sys.modules["vllm_ascend"] = _test_package
 
-from vllm_ascend.distributed.ec_transfer.cache_statistics import CacheStatistics  # noqa: E402
-from vllm_ascend.distributed.ec_transfer.similarity_cache_config import SimilarityCacheConfig  # noqa: E402
-from vllm_ascend.distributed.ec_transfer.similarity_index import LocalSimilarityIndex  # noqa: E402
-from vllm_ascend.distributed.ec_transfer.similarity_index_service import (  # noqa: E402
+from vllm_ascend.distributed.ec_transfer.similarity.cache_statistics import CacheStatistics  # noqa: E402
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import SimilarityCacheConfig  # noqa: E402
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_index import LocalSimilarityIndex  # noqa: E402
+from vllm_ascend.distributed.ec_transfer.similarity.similarity_index_service import (  # noqa: E402
     SimilarityIndexClient,
     SimilarityIndexConfigurationError,
     SimilarityIndexServer,

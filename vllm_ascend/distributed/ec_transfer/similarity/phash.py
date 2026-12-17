@@ -30,13 +30,13 @@ from functools import lru_cache
 import torch
 import torch.nn.functional as F
 
-from vllm_ascend.distributed.ec_transfer.phash_index import (
+from .phash_index import (
     PHASH_NUM_BANDS as PHASH_NUM_BANDS,
 )
-from vllm_ascend.distributed.ec_transfer.phash_index import (
+from .phash_index import (
     bands as bands,
 )
-from vllm_ascend.distributed.ec_transfer.phash_index import (
+from .phash_index import (
     hamming as hamming,
 )
 
