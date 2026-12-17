@@ -35,6 +35,7 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
+    set_current_vllm_config,
 )
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
 from vllm.logger import logger
@@ -60,14 +61,8 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
-from vllm_ascend.attention.attention_c8_mxfp import (
-    mxfp_cache_spec,
-    mxfp_cache_views_for_spec,
-)
-from vllm_ascend.attention.attention_int8_gqa import (
-    qfa_int8_cache_spec,
-    qfa_int8_paged_cache_views,
-)
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -128,7 +123,7 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.utils import customize_layer_config, groups_with_metadata_builders
 
@@ -173,11 +168,14 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
 
 def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     """Build Ascend-specific KV cache specs for v2 worker patching."""
-    return _collect_cache_layouts(vllm_config)[0]
+    # Worker RPCs can collect specs outside the model initialization context.
+    with set_current_vllm_config(vllm_config):
+        return _collect_cache_layouts(vllm_config)[0]
 
 
 def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
-    layouts, configs = _collect_cache_layouts(vllm_config)
+    with set_current_vllm_config(vllm_config):
+        layouts, configs = _collect_cache_layouts(vllm_config)
     return {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
 
 
@@ -232,15 +230,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
             configs[layer_name] = config
             spec = config.spec
-        full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        if (
-            full_attention
-            and is_c8_mxfp_kv_quant(vllm_config)
-            and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
-        ):
-            spec = mxfp_cache_spec(spec)
-        elif full_attention and is_qfa_int8_kv_quant(vllm_config):
-            spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
@@ -1677,6 +1666,8 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "glm5_next_mtp",
     "glm5_next_text",
     "glm_moe_dsa",
+    "qwen3_5_text",
+    "qwen3_5_moe_text",
 )
 
 
@@ -1703,6 +1694,13 @@ def _can_use_unified_kv_cache(
         for name in group.layer_names
     ):
         return False
+    if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            return False
+        # FA3 lacks unified cache views. Remove this fallback when fa3_v1.AscendFABackend is retired.
+        rl_config = get_ascend_config().rl_config
+        if rl_config.enabled and rl_config.enable_training_consistency:
+            return False
     return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
 
 
