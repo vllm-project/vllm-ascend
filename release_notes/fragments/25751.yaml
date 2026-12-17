@@ -2,6 +2,6 @@ pr: 25751
 entries:
   - category: config
     text: >-
-      DeepSeek V4 and V4.1 causal language models now use Breakable ACLGraph by default on supported Ascend workloads.
+      DeepSeek V4 (including multimodal and MTP variants) and DeepSeek V4.1 now use Breakable ACLGraph by default on supported Ascend workloads.
       Leave `VLLM_USE_BREAKABLE_CUDAGRAPH` unset to use this default.
       Setting `VLLM_USE_BREAKABLE_CUDAGRAPH=0` disables Breakable ACLGraph but does not restore the previous piecewise `torch.compile` path.
