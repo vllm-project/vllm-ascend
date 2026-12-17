@@ -1,6 +1,6 @@
 # Qwen3.6-35B W8A8C8 MXFP8 on A5, full PD disaggregation, 1P1D (one prefill node +
 # one decode node). Sequence: 128K input + 1K output, prefix cache 90%, concurrency 42.
-test_name: "Qwen3.6-35B-A3B-w8a8c8-mxfp8-1P1D-128k-1k-prefix90-bs42"
+test_name: "Qwen3.6-35B-A3B-w8a8c8-mxfp8-PD"
 model: "Eco-Tech/Qwen3.6-35B-A3B-w8a8c8-mxfp8"
 num_nodes: 2
 npu_per_node: 8
@@ -151,6 +151,17 @@ templates:
       - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"56460","engine_id":"6","kv_connector_extra_config":{"ascend_local_comm_res_path":"/etc/hixlep","prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":1,"tp_size":1}}}'
 
 benchmarks:
+  perf_warm_up:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 1024
+    batch_size: 1
+    request_rate: 0
+    baseline: 0
+    threshold: 0.97
   perf:
     case_type: performance
     dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
