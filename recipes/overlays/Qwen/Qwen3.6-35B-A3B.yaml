@@ -177,7 +177,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w4a8c8
     precision: int4
-    label: W4A8C8 (Ascend A3, local weights)
+    label: W4A8C8 (Ascend A3)
     vram_minimum_gb: 64
     supported_hardware: [ascend_910c]
     supported_frontends: [python]
@@ -472,10 +472,10 @@ guide_sections:
     --tool-call-parser qwen3_coder`, `--reasoning-parser qwen3`,
     `--mm-encoder-tp-mode data`).
 
-    ## Ascend A3 W4A8C8 local checkpoint
+    ## Ascend A3 W4A8C8
 
-    Select **W4A8C8 (Ascend A3, local weights)** for single-node TP1.
-    Mount your local checkpoint directory into the container and replace
+    Select **W4A8C8 (Ascend A3)** for single-node TP1.
+    To use a local copy, mount the checkpoint directory into the container and replace
     the generated command's model ID with that directory's container path.
     Disable ModelScope auto-download when using the mounted checkpoint.
     Keep the safetensors shards, model configuration, tokenizer, and ModelSlim
