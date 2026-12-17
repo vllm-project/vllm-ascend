@@ -787,7 +787,7 @@ def test_sparse_mla_fp4_dispatches_quant_mode_4(monkeypatch):
         return (torch.zeros(query.shape[0], query.shape[1], 512, dtype=query.dtype),)
 
     monkeypatch.setattr(sparse_mla, "build_smla_metadata", lambda *args, **kwargs: args[1])
-    monkeypatch.setattr(sfa.DeviceOperator, "mixed_quant_sparse_flash_mla", op)
+    monkeypatch.setattr(sfa, "_get_mixed_quant_sparse_flash_mla_ops", lambda: (op, None))
     cache = torch.zeros(2, 128, 1, get_sfa_fp4_packed_head_dim(512), dtype=torch.uint8)
     indices = torch.tensor([[[7, 6, -1]], [[2, -1, -1]]], dtype=torch.int32)
     metadata = SimpleNamespace(
@@ -834,7 +834,7 @@ def test_fp4_plan_pins_the_cmp_only_operator_arguments(monkeypatch):
         seen["args"], seen["kwargs"] = args, kwargs
         return torch.zeros(sparse_mla.SMLA_METADATA_SIZE, dtype=torch.int32)
 
-    monkeypatch.setattr(sfa.DeviceOperator, "mixed_quant_sparse_flash_mla_metadata", plan)
+    monkeypatch.setattr(sfa, "_get_mixed_quant_sparse_flash_mla_ops", lambda: (None, plan))
     metadata = _fp4_plan_metadata()
     topk_length = torch.zeros(2, dtype=torch.int32)
 
