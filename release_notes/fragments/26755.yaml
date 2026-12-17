@@ -1,0 +1,4 @@
+pr: 26755
+entries:
+  - category: performance
+    text: Qwen4-Exp GDN prefill on A2/A3 now transposes only the recurrent boundary states, reducing prefill latency on long prompts without changing the output layout.
