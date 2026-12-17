@@ -91,9 +91,13 @@ local ranks in the order you want them assigned.
 For supported models, decode requests are sharded when
 `--prefill-context-parallel-size` is greater than 1 and
 `--decode-context-parallel-size` is 1. Each decode request in a batch is
-assigned to one PCP rank in round-robin order, including during speculative
-target verification. When `--decode-context-parallel-size` is greater than 1,
-decode requests remain replicated across PCP ranks.
+assigned to one PCP rank. The default `round_robin` policy assigns owners in
+round-robin order. Set `pcp_decode_balance_policy` to `load_balance` in
+`--additional-config` to balance decode ownership by estimated attention work;
+see [PCP decode load balancing](../configuration/additional_config.md#pcp-decode-load-balancing)
+for configuration and fallback rules. Fixed-query speculative verification
+supports both policies. When `--decode-context-parallel-size` is greater than
+1, decode requests remain replicated across PCP ranks.
 
 When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP × PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
 
