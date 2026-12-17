@@ -254,6 +254,8 @@ class AscendModelState(DefaultModelState):
         ):
             return
         threshold = compilation.decoder_replay_trim_threshold
+        if threshold is None:
+            return
         if threshold <= layers.window:
             raise ValueError(
                 f"decoder_replay_trim_threshold must exceed the replay window of {layers.window} "
@@ -430,6 +432,9 @@ class AscendModelState(DefaultModelState):
             self._decoder_replay_metadata = self._build_decoder_replay_metadata(input_batch, kept_lens)
         else:
             num_tokens = input_batch.num_tokens_after_padding
+            # The padded batch is what this forward runs, so the replay width
+            # has to match it, not the unpadded scheduled token count.
+            self._decoder_replay_num_tokens = num_tokens
             torch.arange(num_tokens, out=self._decoder_replay_rows[:num_tokens])
             self._decoder_replay_rows[num_tokens : self._decoder_replay_num_tokens].zero_()
             self._decoder_replay_metadata = self.attn_metadata

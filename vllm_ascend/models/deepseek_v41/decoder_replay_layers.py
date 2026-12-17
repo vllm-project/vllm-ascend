@@ -107,7 +107,16 @@ class AscendDecoderReplayLayers:
         if self._break_outputs is None:
             # Sized by the first call: the largest model graph is captured first.
             self._break_outputs = [torch.empty_like(out) for out in outputs]
-        return tuple(buf[: out.shape[0]].copy_(out) for buf, out in zip(self._break_outputs, outputs))
+        break_outputs = []
+        for index, (buf, out) in enumerate(zip(self._break_outputs, outputs)):
+            if out.shape[0] > buf.shape[0]:
+                raise RuntimeError(
+                    f"Decoder replay output {out.shape[0]} rows exceeds the captured "
+                    f"{buf.shape[0]}-row buffer at index {index}: graphs must be "
+                    "captured in descending order of size"
+                )
+            break_outputs.append(buf[: out.shape[0]].copy_(out))
+        return tuple(break_outputs)
 
     def _run_replay(self, states: tuple[torch.Tensor | None, ...]) -> tuple[torch.Tensor, ...]:
         rows = self.rows
