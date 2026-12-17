@@ -11,7 +11,7 @@ import vllm_ascend.attention.indexer_kpool as backend_module
 import vllm_ascend.platform as platform
 from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, DeviceAdaptorFamily
-from vllm_ascend.utils import enable_sfa, enable_sfa_dcp, enable_sfa_dcp_replicated_indexer, model_uses_sfa_sparse
+from vllm_ascend.utils import enable_sfa, enable_sfa_dcp, enable_sfa_dcp_sharded_indexer, model_uses_sfa_sparse
 
 
 @pytest.mark.parametrize("kpool", [False, True])
@@ -55,7 +55,7 @@ def test_kpool_without_sparse_main_attention_is_not_sfa(has_index_topk, has_comp
         kv_transfer_config=None,
     )
     assert not enable_sfa(vllm_config)
-    assert not enable_sfa_dcp_replicated_indexer(vllm_config)
+    assert not enable_sfa_dcp_sharded_indexer(vllm_config)
     platform.validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
     assert vllm_config.parallel_config.cp_kv_cache_interleave_size == 32
 
@@ -68,7 +68,7 @@ def test_outer_config_compression_excludes_sfa_dcp():
         parallel_config=SimpleNamespace(decode_context_parallel_size=2),
     )
     assert not enable_sfa_dcp(vllm_config)
-    assert not enable_sfa_dcp_replicated_indexer(vllm_config)
+    assert not enable_sfa_dcp_sharded_indexer(vllm_config)
 
 
 def test_kpool_unsupported_routes_fail_explicitly(monkeypatch):

@@ -509,7 +509,7 @@ def test_push_reports_mla_layout_mismatch(component_sizes: list[int], host_bytes
 def push_layer(request):
     if request.param == "main":
         return "main", MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float16)
-    return "indexer", replace(make_sfa_indexer_spec(4, 1), head_size=1)
+    return "indexer", replace(make_sfa_indexer_spec(4), head_size=1)
 
 
 @pytest.mark.parametrize(
@@ -555,7 +555,7 @@ def test_push_coalesces_byte_contiguous_pages(
 def test_push_indexer_key_and_scale(p_packed, d_packed, start, end):
     tokens = 4
     spec = replace(
-        make_sfa_indexer_spec(tokens, 1),
+        make_sfa_indexer_spec(tokens),
         head_size=2,
         dtype=torch.float8_e4m3fn,
         scale_dim=1,

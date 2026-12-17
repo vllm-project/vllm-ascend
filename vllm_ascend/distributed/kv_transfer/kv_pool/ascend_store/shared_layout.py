@@ -224,8 +224,6 @@ def _mla_components(spec, caches, num_blocks):
     if tokens_per_state < 1 or int(tokens_per_state) != tokens_per_state:
         raise ValueError("MLA requires a positive integral tokens_per_state")
     tokens_per_state = int(tokens_per_state)
-    if getattr(spec, "sfa_dcp_replicated_indexer_size", 1) != 1:
-        raise ValueError("CP indexer replication needs an explicit token mapping")
     components = []
     for cache in caches:
         # Ascend exposes an empty rope view alongside packed latent content.

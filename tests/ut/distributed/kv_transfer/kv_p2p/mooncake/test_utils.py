@@ -42,7 +42,7 @@ def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, s
     span = 128 * tp
     full = make_full_spec(block_size=span)
     index = replace(
-        make_sfa_indexer_spec(block_size=span, replication_size=1),
+        make_sfa_indexer_spec(block_size=span),
         indexer_cp_size=tp if enabled else 1,
         dcp_sharded=sharded,
     )
@@ -52,9 +52,9 @@ def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, s
     assert index.block_size == span and index.dcp_sharded is sharded
 
 
-@pytest.mark.parametrize("spec", [make_circular_spec(), make_sfa_indexer_spec(replication_size=4)])
-def test_transfer_width_keeps_circular_and_replicated_indexer_unsharded(spec):
-    assert get_spec_dcp_size(spec, 4) == 1
+def test_transfer_width_distinguishes_circular_and_sharded_indexer():
+    assert get_spec_dcp_size(make_circular_spec(), 4) == 1
+    assert get_spec_dcp_size(make_sfa_indexer_spec(), 4) == 4
 
 
 def test_as_kv_cache_tensors_normalizes_supported_inputs() -> None:

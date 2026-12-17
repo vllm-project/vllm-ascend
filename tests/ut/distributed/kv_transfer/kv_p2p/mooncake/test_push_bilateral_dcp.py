@@ -129,7 +129,6 @@ def producers(worker, monkeypatch):
                     dcp_sharded=True,
                     sliding_window=None,
                     is_circular=False,
-                    sfa_dcp_replicated_indexer_size=dcp if cache_kind in ("p_replicated", "both_replicated") else 1,
                     indexer_cp_size=1,
                 )
             obj.kv_cache_specs = [spec]
@@ -142,14 +141,7 @@ def producers(worker, monkeypatch):
         obj.shutdown()
 
 
-# The original suite cross-multiplied topology (14) x interleave/scale (4) x
-# prefix (3) x cache kind (7) = 1176 cases at ~9s each (~3h), while every case
-# runs the same body. The axes are orthogonal, so each one gets its own sweep
-# over a fixed baseline layout instead of the full cross product:
-#   - cache kinds (all 7) under a PCP>1 topology, where replicas/unsharded
-#     sharding interact with the rank mapping;
-#   - all 14 topologies on the fully-sharded kind;
-#   - interleave/scale x prefix on one symmetric topology.
+# Sweep cache layout, topology and interleave separately to bound test runtime.
 _BASE_TOPOLOGY = (2, 8, 4, 4, 2, 2)
 _SYMMETRIC_TOPOLOGY = (1, 4, 2, 8, 1, 1)
 _BASE_INTERLEAVE = (4, 8, 2, 4)
@@ -174,12 +166,10 @@ def _run_bilateral_chunks_case(
 ):
     remote = configure(worker, monkeypatch, d_dcp, d_tp, d_interleave, p_scale, d_scale, pcp=d_pcp)
     pp = remote.metadata_by_pp_rank[0]
-    p_effective = 1 if cache_kind in ("p_replicated", "both_replicated", "p_unsharded", "both_unsharded") else p_dcp
-    d_effective = 1 if cache_kind in ("d_replicated", "both_replicated", "d_unsharded", "both_unsharded") else d_dcp
+    p_effective = 1 if cache_kind in ("p_unsharded", "both_unsharded") else p_dcp
+    d_effective = 1 if cache_kind in ("d_unsharded", "both_unsharded") else d_dcp
     pp.layer_dcp_sizes[:] = [d_effective]
     pp.dcp_sharded[:] = [cache_kind not in ("d_unsharded", "both_unsharded")]
-    if cache_kind in ("d_replicated", "both_replicated"):
-        pp.indexer_replication_sizes[:] = [d_dcp]
     senders = producers(p_dcp, p_tp, remote, p_interleave, p_scale, cache_kind, pcp=p_pcp)
     destination_dcp_ranks = vllm_dcp_ranks_by_worker(d_tp, d_pcp, d_effective)
     source_blocks = tuple(1 + 2 * i for i in range(16))
@@ -254,7 +244,7 @@ def _run_bilateral_chunks_case(
 
 @pytest.mark.parametrize(
     "cache_kind",
-    ["mla", "p_replicated", "d_replicated", "both_replicated", "p_unsharded", "d_unsharded", "both_unsharded"],
+    ["mla", "sharded_indexer", "p_unsharded", "d_unsharded", "both_unsharded"],
 )
 def test_bilateral_cache_kind_copies_each_token_once(worker, monkeypatch, producers, cache_kind):
     p_dcp, d_dcp, p_tp, d_tp, p_pcp, d_pcp = _BASE_TOPOLOGY
