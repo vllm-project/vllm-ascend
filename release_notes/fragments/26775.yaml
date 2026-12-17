@@ -1,0 +1,9 @@
+pr: 26775
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3.1 runs fused QK normalization, RoPE and cache writes faster on
+      Ascend A5 with MXFP4 indices. In a 64-row decode benchmark on one
+      Ascend 950DT, operator latency fell from 13.32 to 5.83 microseconds with
+      compact A8C4 and from 7.82 to 5.67 microseconds with FP8 KV caches.
+      No configuration change is required.
