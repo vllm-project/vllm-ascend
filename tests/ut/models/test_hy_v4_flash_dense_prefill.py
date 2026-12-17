@@ -113,15 +113,19 @@ def test_dense_prefill_reuses_history(indexed, chunk, gemm):
         torch.testing.assert_close(layer.topk_snapshot, expected)
 
 
+def _c8_kv_width():
+    packed_row = torch.zeros(1, C8_ROW_BYTES, dtype=torch.uint8)
+    return dequantize_c8_rows(packed_row).shape[-1]
+
+
 def test_window_prefill_limits_chunk_gather():
     layer = _layer(indexed=False)
-    # One MiB fits 32 queries with eight keys per query and 1024 FP32 values per key.
     layer.window = _PREFIX + 1
-    layer.kv_width = 1024
+    layer.kv_width = _c8_kv_width()
     chunk = 32
     n = chunk + 1
     layer.topk_snapshot = torch.full((n, layer.window), -1, dtype=torch.long)
-    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_MIB", 1):
+    with patch.object(backend, "_WINDOW_PREFILL_MAX_GATHER_ROWS", chunk * layer.window):
         assert _run(layer, n) == [chunk, 1]
     expected = torch.arange(_PREFIX, _PREFIX + n)[:, None] + torch.arange(1 - layer.window, 1)
     torch.testing.assert_close(layer.topk_snapshot, expected)
@@ -194,8 +198,7 @@ def test_sparse_prefill_reads(seq_len, fused, chunks, reads, first_key):
 
 def test_sparse_prefill_limits():
     layer = _layer()
-    packed_row = torch.zeros(1, C8_ROW_BYTES, dtype=torch.uint8)
-    layer.kv_width = dequantize_c8_rows(packed_row).shape[-1]
+    layer.kv_width = _c8_kv_width()
     chunk = 64
     plan = backend._sparse_prefill_plan
     assert plan(layer, chunk, _HISTORY_LIMIT, use_c8_indexer=False) == (True, chunk)
@@ -213,11 +216,11 @@ def test_sparse_prefill_limits():
 
 @pytest.mark.parametrize(
     "num_queries, local_heads, max_keys",
-    [(1024, 4, 4096), (1024, 8, 2048), (256, 8, 8192)],
+    [(1024, 4, 4096), (1024, 8, 2048), (256, 8, 8192), (4096, 1, 4096)],
 )
 def test_dense_prefill_gemm_limits(num_queries, local_heads, max_keys):
     layer = _layer()
-    # Each shape fills the score budget exactly. One more key must fall back.
+    # Each shape fits exactly, including the long single-head query. One more key must fall back.
     query_shape = (num_queries, local_heads, layer.kv_width)
     query = SimpleNamespace(device=torch.device("meta"), dtype=torch.bfloat16, shape=query_shape)
     kv = torch.empty(max_keys + 1, layer.kv_width, device="meta")
