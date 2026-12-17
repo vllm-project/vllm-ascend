@@ -756,3 +756,16 @@ class TestWriteStatusCheckRun:
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.post_or_update_report("o/r", 42, "new body", "gh-tok")
         assert methods == ["GET", "PATCH", "POST"]
+
+    def test_no_auth_redirect_handler_strips_authorization_on_cross_host_redirect(self):
+        handler = cgs._NoAuthRedirectHandler()
+        orig = cgs.urllib.request.Request(
+            "https://api.github.com/repos/o/r/actions/artifacts/1/zip",
+            headers={"Authorization": "Bearer secret-tok", "Accept": "application/vnd.github+json"},
+        )
+        redirected = handler.redirect_request(
+            orig, None, 302, "Found", {}, "https://pipelines.actions.githubusercontent.com/blob?sig=abc"
+        )
+        assert redirected is not None
+        assert redirected.get_header("Authorization") is None
+        assert "Authorization" not in redirected.unredirected_hdrs

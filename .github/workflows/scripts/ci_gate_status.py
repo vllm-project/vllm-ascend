@@ -79,6 +79,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
@@ -390,12 +391,30 @@ def find_suite_runs(
     return sorted(seen, reverse=True)
 
 
+class _NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization on cross-host redirects (e.g. GitHub -> Azure Blob)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_host = urllib.parse.urlparse(req.full_url).netloc
+            new_host = urllib.parse.urlparse(newurl).netloc
+            if old_host != new_host:
+                new_req.remove_header("Authorization")
+                new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
 def download_artifact_zip(repo: str, artifact_id: int, token: str) -> bytes:
+    opener = urllib.request.build_opener(_NoAuthRedirectHandler)
     request = urllib.request.Request(
         f"{API_ROOT}/repos/{repo}/actions/artifacts/{artifact_id}/zip",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
     )
-    with urllib.request.urlopen(request, timeout=120) as response:
+    with opener.open(request, timeout=120) as response:
         return response.read()
 
 
@@ -811,7 +830,7 @@ def gather_and_evaluate(
         return 0
 
     run_ids = find_suite_runs(repo, sha, token, suites=suites)
-    attach_suite_results(repo, suites, run_ids, token)
+    attach_suite_results(repo, suites, run_ids, effective_check_token)
     facts = read_pr_path_facts(repo, pr_number, token)
     nightly_failure, nightly_check_failed = read_nightly_label(repo, pr_number, token)
     waiver_ok, waiver_why = verify_waiver(pull, f"{API_ROOT}/repos/{repo}", token)
