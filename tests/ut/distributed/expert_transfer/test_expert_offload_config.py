@@ -212,7 +212,7 @@ def test_cache_tuning_is_not_public_config(field, value):
 
 @pytest.mark.parametrize(
     "allocator,backend",
-    [("torch", "acl"), ("va0", "acl"), ("linux_hugetlb_2m", "acl"), ("memfabric", "acl"), ("memfabric", "memfabric")],
+    [("torch", "acl"), ("memfabric", "acl"), ("memfabric", "memfabric")],
 )
 def test_static_local_capacity_and_native_ep(allocator, backend):
     vc, ac = make_configs()
@@ -225,7 +225,6 @@ def test_static_local_capacity_and_native_ep(allocator, backend):
         residency_policy="static",
         num_device_experts=1,
         host_allocator=allocator,
-        host_numa_nodes=(2, 2, 0, 1, 0, 1, 3, 3) if allocator == "linux_hugetlb_2m" else None,
         transfer_backend=backend,
         memfabric_pool_size_gb=64 if allocator == "memfabric" else None,
     )
@@ -242,21 +241,13 @@ def test_static_local_capacity_and_native_ep(allocator, backend):
     "options",
     [
         {"transfer_backend": "memfabric"},
-        {"host_allocator": "va0", "transfer_backend": "memfabric"},
-        {"host_allocator": "va0", "host_numa_nodes": [0]},
-        {"host_allocator": "linux_hugetlb_2m"},
-        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": []},
-        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [-1]},
-        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [64]},
-        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [True]},
-        {"host_allocator": "linux_hugetlb_2m", "host_numa_nodes": [0], "transfer_backend": "memfabric"},
         {"host_allocator": "memfabric"},
         {"host_allocator": "memfabric", "memfabric_pool_size_gb": 0.0001},
         {"memfabric_pool_size_gb": 32},
         {"wrap_prefetch": True, "num_layer_buffers": 4},
         {"wrap_prefetch": True, "prefetch_enabled": False},
         {"protected_positions": 2, "suffix_experts": 0},
-        {"residency_policy": "dynamic", "host_allocator": "va0"},
+        {"residency_policy": "dynamic", "host_allocator": "memfabric", "memfabric_pool_size_gb": 1},
         {"residency_policy": "dynamic", "prefetch_enabled": False},
     ],
 )
