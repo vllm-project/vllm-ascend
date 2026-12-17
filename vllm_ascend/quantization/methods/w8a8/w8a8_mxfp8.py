@@ -911,10 +911,17 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             group_ends = cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 0)
             rows = torch.arange(output.size(0), device=output.device, dtype=group_ends.dtype)
             expert_ids = torch.searchsorted(group_ends, rows, right=True, out_int32=True)
-            valid = expert_ids < norm_scale.size(0)
-            scale = norm_scale.index_select(0, expert_ids.clamp_max(norm_scale.size(0) - 1))
-            normalized = F.rms_norm(output.float(), (output.size(-1),), eps=layer.expert_output_norm_eps)
-            output = normalized.mul_(scale).to(output.dtype).masked_fill_(~valid.unsqueeze(-1), 0)
+            # Bound the FP32 workspace for large batches of routed rows.
+            for start in range(0, output.size(0), 4096):
+                row_slice = slice(start, start + 4096)
+                output_chunk = output[row_slice]
+                chunk_expert_ids = expert_ids[row_slice]
+                valid = chunk_expert_ids < norm_scale.size(0)
+                scale = norm_scale.index_select(0, chunk_expert_ids.clamp_max(norm_scale.size(0) - 1))
+                normalized = F.rms_norm(
+                    output_chunk.float(), (output.size(-1),), eps=layer.expert_output_norm_eps
+                )
+                output_chunk.copy_(normalized.mul_(scale).masked_fill_(~valid.unsqueeze(-1), 0))
         return output
 
 
