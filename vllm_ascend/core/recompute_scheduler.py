@@ -793,6 +793,7 @@ class RecomputeScheduler(Scheduler):
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
+                        tokens_before_split = num_new_tokens
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -802,16 +803,13 @@ class RecomputeScheduler(Scheduler):
                         if num_new_tokens == 0:
                             break
                         if pad_spec_decode and num_new_tokens != padded_num_tokens:
-                            # Only one real prompt token was admitted before padding.
-                            # A positive split keeps it, even if the boundary lands
-                            # inside the draft slots. Respect explicit chunk limits
-                            # and any shared-prefix checkpoint at the prompt end.
+                            # Restore only draft slots clipped by Mamba, never an earlier chunk limit.
+                            only_mamba_clipped = num_new_tokens < tokens_before_split == padded_num_tokens
                             if (
-                                0 < num_new_tokens < padded_num_tokens
+                                only_mamba_clipped
                                 and num_computed_tokens > 0
                                 and request.num_tokens == request.num_prompt_tokens
                                 and not request.has_encoder_inputs
-                                and not 0 < threshold < padded_num_tokens
                                 and not (
                                     self.mamba_shared_prefix_checkpoint
                                     and request.shared_prefix_boundary == request.num_prompt_tokens
