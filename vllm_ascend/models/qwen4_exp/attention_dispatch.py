@@ -34,7 +34,7 @@ class QSAUnionPreparedBatch:
     seq_lens: torch.Tensor
     block_table: torch.Tensor
     cu_q_cpu: torch.Tensor
-    seq_lens_cpu: torch.Tensor
+    seq_lens_cpu: torch.Tensor | None
     max_query_length: int
     fixed_q_length: int | None
     fixed_kv_length: int | None
@@ -144,34 +144,29 @@ def prepare_qsa_union_batches(
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
         num_rows = batch.query_end - batch.query_start
-        q_lengths = None
+        starts = batch.query_starts
+        q_lengths = [num_rows] if len(request_indices) == 1 else list(map(sub, starts[1:], starts))
         host_lengths: list[int] = []
         if prefill_kv_lengths is not None:
-            # Derive query widths from the live rows even if host KV lengths later fail validation.
-            starts = batch.query_starts
-            q_lengths = [num_rows] if len(request_indices) == 1 else list(map(sub, starts[1:], starts))
             for request, q_len in zip(request_indices, q_lengths):
                 entry = prefill_kv_lengths[request] if request < len(prefill_kv_lengths) else None
                 if entry is None or entry[0] != q_len:
                     break
                 host_lengths.append(entry[1])
-        use_host_lengths = len(host_lengths) == len(request_indices)
-        seq_lens_cpu = (
-            torch.tensor(host_lengths, dtype=torch.int32, device="cpu")
-            if use_host_lengths
-            else selected_lengths.to(device="cpu", dtype=torch.int32)
-        )
+        seq_lens_cpu = None
+        if len(host_lengths) != len(request_indices):
+            seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
         if len(request_indices) == 1:
             max_query_length = num_rows
             fixed_q_length = max_query_length
-            fixed_kv_length = host_lengths[0] if use_host_lengths else int(seq_lens_cpu[0])
+            fixed_kv_length = host_lengths[0] if seq_lens_cpu is None else int(seq_lens_cpu[0])
         else:
-            if q_lengths is None:
-                q_lengths = cu_q_cpu.diff().tolist()
-            kv_lengths = host_lengths if use_host_lengths else seq_lens_cpu.tolist()
+            kv_lengths = host_lengths if seq_lens_cpu is None else seq_lens_cpu.tolist()
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
+        if seq_lens_cpu is None and fixed_kv_length is None:
+            seq_lens_cpu = torch.tensor(host_lengths, dtype=torch.int32, device="cpu")
         # Share the existing boundaries transfer. Keep both NPU views aligned.
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128

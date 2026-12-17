@@ -1612,7 +1612,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             compressed_metadata.seq_lens,
             main_metadata.block_table,
             candidate_slots=_compact_qsa_width(layer) - 3,
-            prefill_kv_lengths=None if self.uses_quantized_cache() else _qsa_prefill_kv_lengths.get(),
+            prefill_kv_lengths=_qsa_prefill_kv_lengths.get(),
         )
         self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
