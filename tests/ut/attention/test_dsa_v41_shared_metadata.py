@@ -77,7 +77,6 @@ class TestRoleMetadata:
                     common_v41_metadata=group_caches.setdefault(group, {}),
                     common_v41_batch_metadata=batch_cache,
                     full_graph_mode=batch.graph,
-                    skip_ring_state_update=batch.context.global_batch.is_dummy,
                     rope_views=rope,
                 )
                 for task in owner.take_device_metadata_tasks():
@@ -452,7 +451,7 @@ class TestSharedPCPMetadata:
         if "signature" not in cache:
             raise AssertionError("Batch signature was not recorded")
         try:
-            builder.build(0, batch.local, skip_ring_state_update=True, **kwargs)
+            builder.build(0, batch.local, full_graph_mode=True, **kwargs)
         except ValueError as exc:
             if "matching batch signatures" not in str(exc):
                 raise

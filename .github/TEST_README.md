@@ -6,9 +6,9 @@ This document describes the CI workflows for `vllm-ascend`, how to add tests, an
 
 | Workflow | Trigger | What it runs |
 |----------|---------|---------------|
-| `pr_test.yaml` | PR opened/reopened, a label is added, or a `/run` comment | Lint + selective tests (UT + E2E) |
+| `pr_test.yaml` | PR opened/reopened (basic mode) or a `/ci run` comment (per-label suites; labels themselves trigger nothing) | Lint + selective tests (UT + E2E), one commit status per suite |
 | `_selected_tests.yaml` | Called by `pr_test.yaml` | Runs tests selected by `select_tests.py` |
-| `pr_e2e_command.yml` | PR comment `/e2e` | Runs specific E2E tests |
+| `pr_e2e_command.yml` | PR comment `/ci e2e` | Runs specific E2E tests |
 | `schedule_nightly_test_a2.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A2 runners |
 | `schedule_nightly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A3 runners |
 | `schedule_weekly_test_a3.yaml` | External scheduler (`workflow_dispatch`) | Weekly E2E on A3 runners |
@@ -58,6 +58,37 @@ Run staging after checkout and use the same `if` condition as the action call.
 For a subdirectory checkout, set staging `working-directory` to that directory
 and pass `.` to the script; adjust the action's `source-root` accordingly.
 
+## Lint Images
+
+Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci`.
+
+- Main/development branches: `lint-main`.
+- Release branches: `lint-releases-v*`, selected from the PR target branch or
+  cache workflow branch.
+
+**Image Build Lint** publishes an initial AMD64 lint image when a `releases/v*`
+branch is created. Pushes to `main` or `releases/v*` that change build inputs
+rebuild only that branch's image. The daily schedule refreshes only `lint-main`.
+PRs that change build inputs only validate the build.
+
+To rebuild an older release, run **Image Build Lint** from `main` and set
+`release_branch` to the full branch name. For example:
+
+```bash
+gh workflow run schedule_lint_image_build.yaml -R vllm-project/vllm-ascend \
+  --ref main -f release_branch=releases/v0.30.0
+```
+
+This uses the workflow from `main` and the Dockerfile, requirements and verified
+vLLM commit from `releases/v0.30.0` to publish `lint-releases-v0.30.0`. Wait for
+the tag to sync to SWR before switching the release's CI to it. Leaving
+`release_branch` blank builds the branch selected in **Run workflow**.
+
+Both image builders publish to `quay.io/atlas-ci/vllm-ascend-ci` using the
+repository variable `QUAY_ASCEND_CI_USERNAME` and secret `QUAY_ASCEND_CI_PASSWORD`.
+Other CI helper jobs use the [lightweight tools image](../docs/source/developer_guide/contribution/ci.md#lightweight-ci-images).
+
 ## Selective Testing System
 
 When a PR changes source files, the precision-testing pipeline
@@ -92,9 +123,9 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 |------|------|
 | `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
-| `.github/workflows/scripts/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
-| `.github/workflows/scripts/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
-| `.github/workflows/scripts/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
+| `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
+| `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
+| `.github/workflows/configs/runner_label.json` | Defines runner labels, chip types, NPU count, and image tags |
 
 `runner_mapping` maps test paths to default logical partitions such as
 `a3-2` or `a3-4`. After selection, skip filtering, and containment-aware
@@ -119,7 +150,7 @@ a transient single-shard partition for that invocation.
 | Mode | Flag | Used by |
 |------|------|---------|
 | Recommended | `--test-list-file <file>` | PR precision testing (coverage/AST recommendation) |
-| Explicit | `--explicit-e2e-tests <path>...` | `/e2e` PR comment command |
+| Explicit | `--explicit-e2e-tests <path>...` | `/ci e2e` PR comment command |
 | Full suite | `--all-tests` | `main2main` PRs, scheduled full scans |
 | Curated | `--curated <name>` | Curated suites (e.g. A5) |
 
@@ -187,7 +218,7 @@ The directory decides the default runner. The routing metadata needs no other ch
 
 ## Adding a Curated Suite
 
-Add a named list to `curated_tests` in `.github/workflows/scripts/test_config.yaml`:
+Add a named list to `curated_tests` in `.github/workflows/configs/test_config.yaml`:
 
 ```yaml
 curated_tests:
@@ -205,7 +236,7 @@ Then run it with `select_tests.py --curated a5` (optionally combined with
 printf 'tests/ut/config/test_envs.py\ntests/e2e/pull_request/one_card/test_foo.py\n' > /tmp/recommended.txt
 python3 .github/workflows/scripts/select_tests.py --test-list-file /tmp/recommended.txt
 
-# Run a specific subset of e2e tests (mirrors the /e2e slash command)
+# Run a specific subset of e2e tests (mirrors the /ci e2e slash command)
 python3 .github/workflows/scripts/select_tests.py \
   --explicit-e2e-tests tests/e2e/pull_request/one_card/test_foo.py \
                         tests/e2e/pull_request/two_card/test_bar.py
@@ -222,10 +253,15 @@ python3 .github/workflows/scripts/select_tests.py --all-tests
 python3 .github/workflows/scripts/select_tests.py --curated a5
 ```
 
-## Testing Changes to `select_tests.py`
+## Testing Changes to the CI Workflow Scripts
+
+The pytest suites for the scripts under `.github/workflows/scripts/` live in
+`.github/workflows/scripts/tests/`. They are outside `tests/`, so neither the
+`cpu-ut` partition nor any other CI lane runs them; run them manually. For
+example:
 
 ```bash
-PYTHONPATH=.github/workflows/scripts pytest -sv .github/workflows/scripts/test_select_tests.py
-ruff check .github/workflows/scripts/select_tests.py .github/workflows/scripts/test_select_tests.py
+PYTHONPATH=.github/workflows/scripts pytest -sv .github/workflows/scripts/tests/test_codeowner_gate.py
+ruff check .github/workflows/scripts/codeowner_gate.py .github/workflows/scripts/tests/test_codeowner_gate.py
 bash format.sh ci
 ```

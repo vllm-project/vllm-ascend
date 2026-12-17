@@ -24,9 +24,8 @@ from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
-from vllm_ascend.ops.fused_moe.routed_experts import _empty_like_preserving_npu_format
 from vllm_ascend.quantization.nz import NzCastSpec
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
 
 _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
@@ -75,7 +74,7 @@ def _view_cast_specs(views: Sequence[Any]) -> list[NzCastSpec | None]:
 
 
 def _npu_storage_format(tensor: Any) -> int | None:
-    """Return the NPU ACL storage format when the runtime can report one.
+    """Return the NPU format used to compare EPLB transfer layouts.
 
     CPU-only runs (unit tests) and non-NPU tensors have no format identity;
     ``None`` then keeps the layout key purely structural.
@@ -84,10 +83,16 @@ def _npu_storage_format(tensor: Any) -> int | None:
     if device is None or device.type != "npu":
         return None
     try:
-        return torch_npu.get_npu_format(tensor)
+        fmt = torch_npu.get_npu_format(tensor)
     except (RuntimeError, TypeError) as error:
         logger.debug("Cannot query the NPU storage format of %s: %s", tensor, error)
         return None
+
+    # Flattened expert weights can retain NCHW (0) or NCDHW (30) even
+    # though their contiguous rows match an ND receive buffer.
+    if fmt in (0, 30) and tensor.ndim == 2 and tensor.is_contiguous() and tensor.storage_offset() == 0:
+        return ACL_FORMAT_FRACTAL_ND
+    return fmt
 
 
 def _view_layout(view: Any) -> tuple[Any, ...]:
@@ -132,6 +137,12 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     bare ``empty_like`` silently converts internal formats to ND. The layout
     check below turns a silent mismatch into an error at registration.
     """
+    # Lazy import: importing eplb_state must not load the ops package
+    # (see test_eplb_imports_in_fresh_process).
+    from vllm_ascend.ops.fused_moe.routed_experts import (
+        _empty_like_preserving_npu_format,
+    )
+
     buffer = [
         _empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
         for view in layer_views

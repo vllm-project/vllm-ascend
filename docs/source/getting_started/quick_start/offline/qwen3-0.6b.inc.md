@@ -1,6 +1,6 @@
 The following Qwen3-0.6B example has been validated using the default model loading configuration.
 
-In the Container terminal, create `example.py` with the following code:
+In the container terminal, create `example.py` with the following code:
 
 <!-- doctest: quickstart-standard-offline -->
 

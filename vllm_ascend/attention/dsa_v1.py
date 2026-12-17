@@ -14,7 +14,6 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -23,6 +22,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -56,8 +56,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.distributed.parallel_state import get_otp_group
+from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
 from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -133,9 +135,6 @@ CompressorForwardOutput = tuple[torch.Tensor, torch.Tensor]
 CompressorOverlapOutput = tuple[CompressorForwardOutput, torch.npu.Event]
 
 _COMPRESSOR_METADATA_CACHE_KEY = "dsv4_compressor_metadata_cache"
-# Single-group o_proj dispatches batches up to this many tokens to the plain
-# 2D matmul; past it npu_transpose_batchmatmul wins again (compute-bound).
-_WO_A_SMALL_M_LIMIT = 128
 
 
 def get_or_compute_compressor_metadata(
@@ -241,10 +240,6 @@ def _is_w8a8_dynamic(linear) -> bool:
     return isinstance(inner_method, AscendW8A8DynamicLinearMethod)
 
 
-def _has_weight_scale(linear) -> bool:
-    return getattr(linear, "weight_scale", None) is not None
-
-
 def _dsa_layout_kv(vllm_config: VllmConfig) -> str:
     return get_dsa_attn_kv_plan(vllm_config).layout_kv
 
@@ -325,25 +320,28 @@ class AscendDSABackend(AttentionBackend):
         return num_blocks, block_size, num_kv_heads, head_size
 
     @classmethod
-    def get_runtime_shapes(
-        cls,
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Single-head DSA caches (num_kv_heads == 1) are byte-identical in
+        # LBNHC and LBHNC; keep LBNHC first as the default physical order.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Return page components as byte shapes [B,H,N,C] (RFC vLLM#65650).
-
-        V4 stores NHD components regardless of the generic layout selection.
-        Its compressed-token count comes from the spec, not the manager's
-        raw-token kernel block size. The combined indexer view is an alias,
-        rather than a third sequential component.
-        """
-        prefix = (num_blocks, spec.num_kv_heads, spec.num_states)
-        shapes = [(*prefix, spec.head_size * get_dtype_size(spec.dtype))]
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Return physical [B, N, H, C] data and optional scale shapes and dtypes."""
+        del layout, kernel_block_size
+        # V4's compressed-token count is defined by the storage spec.
+        prefix = (num_blocks, spec.num_states, spec.num_kv_heads)
+        shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
+        dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
         if getattr(spec, "scale_dim", 0):
-            shapes.append((*prefix, spec.scale_dim * get_dtype_size(spec.scale_dtype)))
-        return tuple(shapes)
+            shapes += ((*prefix, spec.scale_dim),)
+            dtypes += (spec.scale_dtype,)
+        return shapes, dtypes
 
     @staticmethod
     def get_scale_shape(num_blocks: int, block_size: int, scale_size: int) -> tuple[int, ...]:
@@ -844,8 +842,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.slot_mapping_shape = (
             (max_num_batched_tokens, 2) if kv_plan.requires_block_offset_slots else (max_num_batched_tokens,)
         )
-        if self.speculative_config:
-            spec_token_num = self.speculative_config.num_speculative_tokens
+        spec = self.speculative_config
+        # Draft graphs can still run when the target skips verification.
+        spec_token_num = spec.speculator_config.num_scheduled_spec_tokens if spec is not None else 0
+        if spec_token_num:
             self.spec_slot_mapping = [
                 torch.zeros(self.slot_mapping_shape, dtype=torch.int32, device=self.device)
                 for _ in range(spec_token_num)
@@ -866,7 +866,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             max_dspark_rows = max(
                 scheduler_config.max_num_batched_tokens,
-                scheduler_config.max_num_seqs * (self.speculative_config.num_speculative_tokens + 1),
+                scheduler_config.max_num_seqs * (spec_token_num + 1),
             )
             self.dspark_swa_indices_buffer = torch.zeros(
                 (max_dspark_rows, 1, _dspark_index_width),
@@ -2193,7 +2193,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         self.attn_sink = kwargs["attn_sink"]
 
         ascend_config = get_ascend_config()
-        self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
+        # Main and indexer compressors share Punica's shrink buffer. Their
+        # adapter projections must finish sequentially instead of overlapping
+        # on the main and auxiliary DSA streams.
+        self.multistream_dsv4_dsa_overlap = (
+            ascend_config.multistream_dsv4_dsa_overlap and self.vllm_config.lora_config is None
+        )
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
         if self.turboquant is not None:
@@ -2251,18 +2256,6 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             indexer=indexer_metadata,
         )
 
-    @staticmethod
-    def update_graph_params(
-        update_stream,
-        forward_context,
-        num_tokens,
-        vllm_config=None,
-        speculative_config=None,
-        draft_attn_metadatas=None,
-    ):
-        # dsa does not need to update graph params
-        pass
-
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         # Attention impls are not walked by vllm's process_weights_after_loading
         # dispatcher (only LinearMethodBase subclasses are). The owning model
@@ -2271,50 +2264,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
     def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
-        if self.support_fp8_attention and _has_weight_scale(self.wo_a):
-            o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
-            return torch_npu.npu_transpose_quant_batchmatmul(
-                o_proj_input,
-                self.wo_a.weight,
-                dtype=torch.bfloat16,
-                bias=None,
-                group_sizes=(0, 0, 32),
-                x1_scale=act_scale.view(torch.float8_e8m0fnu),
-                x2_scale=self.wo_a.weight_scale.view(torch.float8_e8m0fnu),
-                perm_x1=(1, 0, 2),
-                perm_x2=(0, 1, 2),
-                perm_y=(1, 0, 2),
-            )
-        if (
-            self.n_local_groups == 1
-            and not _has_weight_scale(self.wo_a)
-            and o_proj_input.shape[0] <= _WO_A_SMALL_M_LIMIT
-        ):
-            # Single local group (TP >= o_groups): the grouped transpose matmul
-            # degenerates to a plain linear, but npu_transpose_batchmatmul pays
-            # a ~2x fixed kernel cost at small batch sizes (M << N), where its
-            # kernel selection dominates. Run the plain 2D matmul on the same
-            # 3D ND weight — it is [1, K, N] contiguous, so view(K, N) is free.
-            # Batches above _WO_A_SMALL_M_LIMIT keep the original kernel: in
-            # the compute-bound regime the transpose kernel wins again
-            # (measured ~10% at prefill-sized M).
-            # The weight_scale check keeps quantized wo_a (layout owned by the
-            # quantization path) on the original transpose path when fp8
-            # attention is not applicable.
-            num_tokens, group_hidden = o_proj_input.shape[0], o_proj_input.shape[2]
-            return torch.matmul(
-                o_proj_input.view(num_tokens, group_hidden),
-                self.wo_a.weight.view(group_hidden, -1),
-            ).unsqueeze(1)
-        return torch_npu.npu_transpose_batchmatmul(
+        if isinstance(self.wo_a, AscendDeepseekV4GroupedWoAWithLoRA):
+            return self.wo_a(o_proj_input)
+        return grouped_wo_a_projection(
             o_proj_input,
             self.wo_a.weight,
-            bias=None,
-            scale=None,
-            perm_x1=(1, 0, 2),
-            perm_x2=(0, 1, 2),
-            perm_y=(1, 0, 2),
-            batch_split_factor=1,
+            getattr(self.wo_a, "weight_scale", None),
+            self.n_local_groups,
+            self.support_fp8_attention,
         )
 
     def reserve_oproj_buffers(self, device: torch.device, dtype: torch.dtype) -> None:
