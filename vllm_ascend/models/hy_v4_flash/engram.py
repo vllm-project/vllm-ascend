@@ -1296,6 +1296,13 @@ class FlashModelState(AscendModelState):
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
+        self.indexpool_length = None
+        if self._graph_decode and not input_batch.is_dummy and input_batch.num_reqs:
+            bounds = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+            if bounds is not None and bounds.device.type == "cpu":
+                lengths = bounds.numpy()[: input_batch.num_reqs]
+                if len(lengths) == input_batch.num_reqs and lengths.min() > 0:
+                    self.indexpool_length = int(lengths.max())
         # A PD consumer can enter graph replay without an eager page refresh.
         # Track request identity across slot reordering, and reseed after a gap.
         refresh = getattr(self, "_pool_refresh", None)
