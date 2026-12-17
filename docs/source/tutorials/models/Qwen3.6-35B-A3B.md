@@ -657,9 +657,13 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --additional-config '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
     )
 
-    kv_config() {
+    mooncake_config() {
       printf '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"%s","kv_port":"%s","engine_id":"%s","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}' \
         "$1" "$2" "$3"
+    }
+
+    kv_config() {
+      mooncake_config "$@"
     }
     ```
 
@@ -954,17 +958,18 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
 === "A3 Series"
 
-    This pooled example uses W8A8 with TP2/DP1 on each side. Use the
-    [W8A8 A3 launchers](https://github.com/vllm-project/vllm-ascend/blob/d077e62bee38a069f544196fac2d664d6cd3a836/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#53-prefill-decode-disaggregation) for this example.
+    This validation example adds a MemCache pool to the W4A8C8 deployment in
+    [Section 5.3](#53-prefill-decode-disaggregation). Reuse its container,
+    checkpoint, and worker placement. Allow enough host DRAM for the two
+    Prefill instances, the Decode service, and the pool.
 
-    | Service | Physical NPUs | TP | DP | HTTP port | Mooncake KV port | MemCache lookup |
-    | ------- | ------------- | -- | -- | --------- | ---------------- | --------------- |
-    | Prefill | 4,5 | 2 | 1 | 30060 | 55440 | Enabled |
-    | Decode | 6,7 | 2 | 1 | 30050 | 56460 | Disabled |
+    | Service | Die IDs | TP | DP | HTTP port | Mooncake base port | MemCache lookup |
+    | ------- | ------- | -- | -- | --------- | ------------------ | --------------- |
+    | Prefill 0 | 4 | 1 | 1 | 30060 | 55440 | Enabled |
+    | Prefill 1 | 5 | 1 | 1 | 30061 | 55540 | Enabled |
+    | Decode | 6,7 | 1 | 2 | 30050 | 56460 | Disabled |
 
     ##### Prepare LocalService
-
-    Prepare the container, W8A8 weights, service NIC and IP, and Pull proxy as described in the linked A3 PD deployment example. The container needs access to physical NPUs `4,5,6,7` and enough host DRAM for both serving processes and the pool.
 
     This example uses `device_sdma` for HCCS and requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for A3 requirements.
 
@@ -983,123 +988,86 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     Copy the file to `mmc-local-standalone.conf` and set the copy's `dram.size` to the desired pool capacity on this host, for example `160GB`. Check available host memory with `free -h` and leave memory for vLLM and the operating system. Source `memcache-env.sh` and follow the [standalone deployment instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment) to start the provider after MetaService and before P and D.
 
-    ##### Update the P and D launchers
+    ##### Enable MemCache in the shared launcher environment
 
-    Reuse `run_p.sh` and `run_d.sh` from the linked W8A8 A3 example. Keep the model settings, device assignments, service endpoints, and local prefix caching from those launchers. In both scripts, add the following after the existing runtime and library setup and before `vllm serve`:
+    Reuse `run_p.sh` and `run_d.sh` from [Section 5.3](#53-prefill-decode-disaggregation).
+    Append the following block to `a3-pd-env.sh` after the existing functions.
+    Replace `<MEMCACHE_CONFIG_DIR>` with the directory prepared above.
+    This enables prefix caching and replaces the direct Mooncake configuration
+    with `MultiConnector`, preserving the original Mooncake ports and topology.
 
     ```bash
     source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ACL_OP_INIT_MODE=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    ```
+    common_args+=(--enable-prefix-caching)
 
-    Replace the existing `--kv-transfer-config` argument in each launcher with the corresponding JSON object below, enclosed in single quotes. `MultiConnector` groups the original Mooncake configuration with AscendStore. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
+    kv_config() {
+      python3 - "$(mooncake_config "$@")" <<'PY'
+    import json
+    import sys
 
-    **Prefill (`run_p.sh`)**
-
-    ```json
-    {
-      "kv_connector": "MultiConnector",
-      "kv_role": "kv_producer",
-      "kv_load_failure_policy": "fail",
-      "kv_port": "55440",
-      "engine_id": "4",
-      "kv_connector_extra_config": {
-        "connectors": [
-          {
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_buffer_device": "npu",
-            "kv_role": "kv_producer",
-            "kv_port": "55440",
-            "engine_id": "4",
-            "kv_connector_extra_config": {
-              "prefill": {
-                "dp_size": 1,
-                "tp_size": 2
-              },
-              "decode": {
-                "dp_size": 1,
-                "tp_size": 2
-              }
-            }
-          },
-          {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_producer",
-            "kv_connector_extra_config": {
-              "backend": "memcache",
-              "lookup_rpc_port": "47",
-              "use_layerwise": false,
-              "enable_lookup": true
-            }
-          }
-        ]
-      }
+    mooncake = json.loads(sys.argv[1])
+    engine_id = mooncake.pop("engine_id")
+    kv_role = mooncake["kv_role"]
+    lookup_port = {"p0": "47", "p1": "48", "d0": "49"}[engine_id]
+    store = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": kv_role,
+        "kv_connector_extra_config": {
+            "backend": "memcache",
+            "lookup_rpc_port": lookup_port,
+            "use_layerwise": False,
+            "enable_lookup": kv_role == "kv_producer",
+        },
+    }
+    print(json.dumps({
+        "kv_connector": "MultiConnector",
+        "kv_role": kv_role,
+        "kv_load_failure_policy": "fail",
+        "kv_port": mooncake["kv_port"],
+        "engine_id": engine_id,
+        "kv_connector_extra_config": {"connectors": [mooncake, store]},
+    }))
+    PY
     }
     ```
 
-    **Decode (`run_d.sh`)**
-
-    ```json
-    {
-      "kv_connector": "MultiConnector",
-      "kv_role": "kv_consumer",
-      "kv_load_failure_policy": "fail",
-      "kv_port": "56460",
-      "engine_id": "6",
-      "kv_connector_extra_config": {
-        "connectors": [
-          {
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_buffer_device": "npu",
-            "kv_role": "kv_consumer",
-            "kv_port": "56460",
-            "engine_id": "6",
-            "kv_connector_extra_config": {
-              "prefill": {
-                "dp_size": 1,
-                "tp_size": 2
-              },
-              "decode": {
-                "dp_size": 1,
-                "tp_size": 2
-              }
-            }
-          },
-          {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_consumer",
-            "kv_connector_extra_config": {
-              "backend": "memcache",
-              "lookup_rpc_port": "48",
-              "use_layerwise": false,
-              "enable_lookup": false
-            }
-          }
-        ]
-      }
-    }
-    ```
+    The child connectors inherit the parent engine ID. Keep the lookup socket
+    IDs distinct between the two Prefill instances and Decode. AscendStore
+    also scopes each lookup socket by the local DP rank.
 
 #### 5.4.3 Start and verify the pooled service
 
-1. For this verification, export `VLLM_SERVER_DEV_MODE=1` in the Prefill terminal before starting Prefill. Wait for MetaService to be ready.
-
-    For MemCache deployments on A3, also wait for the standalone provider to register its DRAM.
-
-    Run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or at the configured MetaService metrics endpoint.
-
-2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, follow the single-Prefill proxy command in [Section 5.2.3](#523-proxy-and-functional-verification) for either platform to start the Pull proxy and send a short generation request. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
-3. Send a long prompt to model `qwen3.6` through the proxy. Wait for the Prefill logs to confirm that the prefix has been saved to MemCache.
-4. Clear the local NPU prefix cache by sending the following request directly to Prefill. Replace `<PREFILL_IP>` with the Prefill service IP. `reset_external=false` preserves the stored prefix in the shared DRAM pool.
+1. Wait for MetaService to be ready. On A3, also wait for the standalone
+   provider to register its DRAM. Export `VLLM_SERVER_DEV_MODE=1` in each
+   Prefill terminal for the verification below.
+2. On A3, run `bash run_p.sh 0`, `bash run_p.sh 1`, and `bash run_d.sh` in
+   separate terminals. Use the health checks and two-Prefill proxy command
+   from [Section 5.3.3](#533-proxy-and-functional-verification). On 950DT, run
+   `bash run_p.sh` and `bash run_d.sh` and follow the single-Prefill proxy
+   command from [Section 5.2.3](#523-proxy-and-functional-verification).
+   Verify LocalService registration and DRAM capacity in the MemCache logs
+   or at the MetaService metrics endpoint. Send a short request and check the
+   worker logs for successful Mooncake KV transfer.
+3. Send a long prompt to model `qwen3.6` through the proxy. Wait for the
+   Prefill logs to confirm that the prefix has been saved to MemCache.
+4. Clear the local NPU prefix caches on all Prefill endpoints. Set
+   `LOCAL_SERVICE_IP` to the worker service IP. Set `prefill_ports=(30060)`
+   for 950DT. The `reset_external=false` flag preserves the shared DRAM pool.
 
     ```bash
-    curl --noproxy '*' --fail --silent --show-error -X POST \
-      'http://<PREFILL_IP>:30060/reset_prefix_cache?reset_external=false'
+    prefill_ports=(30060 30061)
+    for port in "${prefill_ports[@]}"; do
+      curl --noproxy '*' -fsS -X POST "http://$LOCAL_SERVICE_IP:$port/reset_prefix_cache?reset_external=false" || exit 1
+    done
     ```
 
-5. After the reset succeeds, send another request through the proxy with the same long token prefix and a different suffix. Verify that the request returns generated text, the Prefill logs report positive `kvpool hit tokens` and `need to load` counts, and the MemCache logs show a successful read.
+5. Send another request through the proxy with the same long prefix and a
+   different suffix. Check for generated text, positive `kvpool hit tokens`
+   and `need to load` counts on the selected Prefill, and a successful read
+   in the MemCache logs.
 
 ## 6 Functional Verification
 
