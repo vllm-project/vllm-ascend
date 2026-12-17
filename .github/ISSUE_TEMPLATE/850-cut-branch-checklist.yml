@@ -53,7 +53,8 @@ body:
       CI/CD configuration changes on the release branch.
     label: Release Branch CI Updates (on release branch)
     value: >
-      - [ ] pr_test.yaml / pr_e2e_command.yml: No manual edit needed. CI detects the PR base branch automatically: `main` / `*-dev` test the verified vLLM main commit, `releases/v*` test only the pinned vLLM release tag.
+      - [ ] PR CI workflows (pr_basic.yaml / pr_ci_e2e.yaml / pr_ci_a5.yaml / pr_ci_main2main.yaml) / pr_e2e_command.yml: No manual edit needed. CI detects the PR base branch automatically: `main` / `*-dev` test the verified vLLM main commit, `releases/v*` test only the pinned vLLM release tag.
+      - [ ] Update the branch protection rule for the new branch: the required `ci-gate` check must point at the COMMIT STATUS context `ci-gate` (written by bot_ci_gate_status.yaml), not at the old pr_test.yaml check run.
 
       - [ ] Keep `.github/vllm-main-verified.commit` on the release branch: `pre-commit`/mypy still checks out that commit on every branch. Only test execution switches to the release tag.
 

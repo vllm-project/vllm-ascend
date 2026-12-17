@@ -240,13 +240,9 @@ def workflow_jq(filename, step_id, variable):
         ("pr_run_command.yml", "inflight", "AWAITING", "action_required", "1"),
         ("pr_run_command.yml", "inflight", "LAST_CONCLUSION", "completed", "failure"),
         ("pr_rerun_command.yml", "rerun", "CANDIDATE_RUNS", "completed", "200|E2E|completed|failure|pull_request"),
-        (
-            "pr_ignore_owner_command.yml",
-            "rerun",
-            "RUN",
-            "completed",
-            '{"id":200,"status":"completed","conclusion":"failure"}',
-        ),
+        # pr_ignore_owner_command.yml used to select the run to re-run by the
+        # same jq here; since the commit-status gate (RFC #26486 phase 4) it
+        # only dispatches ci-gate-evaluate and no longer parses run lists.
     ],
 )
 def test_command_selectors_identify_runs_by_path(filename, step_id, variable, status, expected):

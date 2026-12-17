@@ -1,0 +1,396 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+# Licensed under the Apache License, Version 2.0.
+#
+"""Unit tests for .github/workflows/scripts/ci_gate_status.py.
+
+The cases here are the commit-status ci-gate verdict contract: for each
+combination of suite statuses, labels, waiver state and CODEOWNERS
+verdict, the gate state, description and reasons must stay as pinned
+below. A change that moves a reason, renames it, or flips a verdict must
+update these cases explicitly.
+"""
+
+from __future__ import annotations
+
+import ci_gate_status as cgs
+
+
+def suite(state: str, reason: str = "") -> cgs.SuiteInput:
+    return cgs.SuiteInput(state=state, reason=reason)
+
+
+def green(suites: dict[str, cgs.SuiteInput], contexts: list[str]) -> dict[str, cgs.SuiteInput]:
+    for context in contexts:
+        suites[context] = suite("success")
+    return suites
+
+
+def source_facts(**overrides) -> dict:
+    facts = {
+        "status_context": "ci-e2e",
+        "head_sha": "a" * 40,
+        "src": "true",
+        "non_ut_src": "true",
+        "ci_pipeline_logic": "false",
+        "has_tests": "true",
+        "has_ut": "false",
+        "selection_source": "recommended",
+    }
+    facts.update(overrides)
+    return facts
+
+
+class TestRequiredSuites:
+    """Which suite statuses each label/path combination demands."""
+
+    def test_docs_only_pr_needs_only_ci_basic(self):
+        facts = source_facts(non_ut_src="false", src="false", ci_pipeline_logic="false", has_tests="false")
+        assert cgs.required_suites(set(), facts) == ["ci-basic"]
+
+    def test_ut_only_pr_needs_only_ci_basic(self):
+        # tests/ut/** changes are src but not non_ut_src: no E2E required.
+        facts = source_facts(non_ut_src="false", has_ut="true", selection_source="recommended")
+        assert cgs.required_suites(set(), facts) == ["ci-basic"]
+
+    def test_source_pr_requires_precise_e2e(self):
+        assert cgs.required_suites(set(), source_facts()) == ["ci-basic", "ci-e2e"]
+
+    def test_pipeline_only_pr_requires_precise_e2e(self):
+        facts = source_facts(non_ut_src="false", ci_pipeline_logic="true")
+        assert cgs.required_suites(set(), facts) == ["ci-basic", "ci-e2e"]
+
+    def test_ready_precise_label_does_not_change_the_required_set(self):
+        assert cgs.required_suites({"ready-precise"}, source_facts()) == ["ci-basic", "ci-e2e"]
+
+    def test_missing_facts_are_conservative_and_require_e2e(self):
+        assert cgs.required_suites(set(), None) == ["ci-basic", "ci-e2e"]
+
+    def test_ready_a5_widens_without_replacing_precise(self):
+        # Matches the old gate: ready-a5 alone never satisfies a source PR.
+        assert cgs.required_suites({"ready-a5"}, source_facts()) == ["ci-basic", "ci-e2e", "ci-e2e-a5"]
+        facts = source_facts(non_ut_src="false", src="false")
+        assert cgs.required_suites({"ready-a5"}, facts) == ["ci-basic", "ci-e2e-a5"]
+
+    def test_main2main_supersedes_the_precise_suite(self):
+        assert cgs.required_suites({"main2main"}, source_facts()) == ["ci-basic", "ci-e2e-main2main"]
+        assert cgs.required_suites({"main2main", "ready-a5"}, None) == [
+            "ci-basic",
+            "ci-e2e-main2main",
+            "ci-e2e-a5",
+        ]
+
+
+class TestVerdicts:
+    """Exit state and reasons for each gate outcome."""
+
+    def test_all_required_green_passes(self):
+        gate = cgs.GateInput(labels={"ready-precise"}, suites=green({}, ["ci-basic", "ci-e2e"]))
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "success"
+        assert verdict.description == "all required CI suites and approvals passed"
+        assert verdict.reasons == []
+
+    def test_docs_only_pr_passes_on_ci_basic_alone(self):
+        gate = cgs.GateInput(
+            labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false")
+        )
+        assert cgs.build_verdict(gate).state == "success"
+
+    def test_untested_commit_fails_with_run_hint(self):
+        gate = cgs.GateInput(labels=set(), suites={}, context_facts=source_facts())
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "failure"
+        assert len(verdict.reasons) == 2
+        assert "ci-basic has not run" in verdict.reasons[0]
+        assert "ready-precise" in verdict.reasons[1] and "/ci run" in verdict.reasons[1]
+
+    def test_missing_ci_basic_only_names_itself(self):
+        gate = cgs.GateInput(labels=set(), suites=green({}, ["ci-e2e"]), context_facts=source_facts())
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "failure"
+        assert verdict.reasons == [cgs.suite_reason("ci-basic", cgs.SuiteInput())]
+
+    def test_suite_failure_uses_the_packaged_reason(self):
+        packaged = "The 'ready-precise' selected tests ended as 'failure'..."
+        suites = green({}, ["ci-basic"])
+        suites["ci-e2e"] = suite("failure", packaged)
+        verdict = cgs.build_verdict(
+            cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        )
+        assert verdict.state == "failure"
+        assert verdict.reasons == [packaged]
+
+    def test_suite_error_is_not_success(self):
+        suites = green({}, ["ci-basic", "ci-e2e"])
+        suites["ci-e2e"] = suite("error")
+        verdict = cgs.build_verdict(
+            cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        )
+        assert verdict.state == "failure"
+
+    def test_pending_suite_yields_pending_gate(self):
+        suites = green({}, ["ci-basic"])
+        suites["ci-e2e"] = suite("pending")
+        verdict = cgs.build_verdict(
+            cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        )
+        assert verdict.state == "pending"
+        assert verdict.reasons == []
+        assert verdict.description == "waiting for the required CI suites to finish"
+
+    def test_a5_pending_holds_the_gate_open(self):
+        suites = green({}, ["ci-basic", "ci-e2e"])
+        suites["ci-e2e-a5"] = suite("pending")
+        gate = cgs.GateInput(labels={"ready-precise", "ready-a5"}, suites=suites, context_facts=source_facts())
+        assert cgs.build_verdict(gate).state == "pending"
+
+    def test_incremental_a5_pass_keeps_the_gate_green(self):
+        suites = green({}, ["ci-basic", "ci-e2e", "ci-e2e-a5"])
+        gate = cgs.GateInput(labels={"ready-precise", "ready-a5"}, suites=suites, context_facts=source_facts())
+        assert cgs.build_verdict(gate).state == "success"
+
+    def test_nightly_failure_blocks_a_green_run(self):
+        gate = cgs.GateInput(
+            labels={"ready-precise"},
+            suites=green({}, ["ci-basic", "ci-e2e"]),
+            context_facts=source_facts(),
+            nightly_failure=True,
+        )
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "failure"
+        assert verdict.reasons[0] == cgs.NIGHTLY_FAILURE_REASON
+
+    def test_main2main_green_passes_without_precise(self):
+        gate = cgs.GateInput(
+            labels={"main2main"}, suites=green({}, ["ci-basic", "ci-e2e-main2main"]), context_facts=source_facts()
+        )
+        assert cgs.build_verdict(gate).state == "success"
+
+
+class TestWaiverVerdicts:
+    """skip_ci handling: verified waiver passes, ineligible label fails."""
+
+    def waiver_gate(self, **kwargs) -> cgs.GateInput:
+        defaults = {
+            "labels": {"skip_ci"},
+            "suites": {},
+            "waiver_verified": True,
+        }
+        defaults.update(kwargs)
+        return cgs.GateInput(**defaults)
+
+    def test_verified_waiver_passes_without_any_suite(self):
+        verdict = cgs.build_verdict(self.waiver_gate())
+        assert verdict.state == "success"
+        assert verdict.description == "waived: verified revert CI waiver"
+
+    def test_waiver_does_not_bypass_a_failed_nightly(self):
+        verdict = cgs.build_verdict(self.waiver_gate(nightly_failure=True))
+        assert verdict.state == "failure"
+        assert verdict.reasons[0] == cgs.NIGHTLY_FAILURE_REASON
+
+    def test_verified_waiver_skips_the_codeowners_gate(self):
+        verdict = cgs.build_verdict(self.waiver_gate(codeowners_ok=False, codeowners_reasons=["approval missing"]))
+        assert verdict.state == "success"
+
+    def test_ineligible_label_fails_even_when_suites_are_green(self):
+        verdict = cgs.build_verdict(
+            self.waiver_gate(
+                suites=green({}, ["ci-basic", "ci-e2e"]),
+                waiver_verified=False,
+                waiver_ineligible_reason="the PR is not a revert.",
+                context_facts=source_facts(),
+            )
+        )
+        assert verdict.state == "failure"
+        assert "does not grant a waiver" in verdict.reasons[0]
+        assert "not a revert" in verdict.reasons[0]
+
+    def test_ineligible_label_reports_missing_suites_too(self):
+        verdict = cgs.build_verdict(
+            self.waiver_gate(waiver_verified=False, waiver_ineligible_reason="the PR touches .github/.")
+        )
+        assert verdict.state == "failure"
+        assert any("does not grant a waiver" in reason for reason in verdict.reasons)
+        assert any("ci-basic has not run" in reason for reason in verdict.reasons)
+
+
+class TestCodeownersVerdict:
+    """Report owner problems once the lightweight tier is green."""
+
+    def test_missing_approval_fails_a_green_run(self):
+        gate = cgs.GateInput(
+            labels={"ready-precise"},
+            suites=green({}, ["ci-basic", "ci-e2e"]),
+            context_facts=source_facts(),
+            codeowners_ok=False,
+            codeowners_reasons=["CODEOWNERS approval gate failed: ..."],
+        )
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "failure"
+        assert verdict.reasons == ["CODEOWNERS approval gate failed: ..."]
+
+    def test_lint_failure_stands_alone(self):
+        # The CODEOWNERS reason is suppressed while ci-basic is red so the
+        # lint problem is not drowned in the same rerun cycle (PR #22133).
+        # Docs-only facts keep ci-e2e out of the required set.
+        suites = {"ci-basic": suite("failure")}
+        gate = cgs.GateInput(
+            labels=set(),
+            suites=suites,
+            context_facts=source_facts(non_ut_src="false", src="false", ci_pipeline_logic="false", has_tests="false"),
+            codeowners_ok=False,
+            codeowners_reasons=["approval missing"],
+        )
+        verdict = cgs.build_verdict(gate)
+        assert verdict.state == "failure"
+        assert verdict.reasons == [cgs.suite_reason("ci-basic", suites["ci-basic"])]
+        assert "approval missing" not in verdict.reasons[0]
+
+
+class TestHelpers:
+    def test_gate_owns_pr(self):
+        assert cgs.gate_owns_pr({}, set()) is False
+        assert cgs.gate_owns_pr({}, {"skip_ci"}) is True
+        assert cgs.gate_owns_pr({"ci-basic": suite("failure")}, set()) is True
+
+    def test_long_description_is_truncated_with_ellipsis(self):
+        suites = green({}, ["ci-basic"])
+        suites["ci-e2e"] = suite("failure", "x" * 200)
+        gate = cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        verdict = cgs.build_verdict(gate)
+        assert len(verdict.description) <= cgs.STATUS_DESCRIPTION_LIMIT
+        assert verdict.description.endswith("...")
+
+    def test_gate_state_round_trip(self):
+        assert cgs.gate_owns_pr({"ci-e2e-main2main": suite("pending")}, set()) is True
+
+
+class TestVerifyWaiver:
+    """The gate re-checks every /ci skip authorization live."""
+
+    def _pull(self, title: str = "[Revert] flip it back", skip_ci: bool = True) -> dict:
+        labels = [{"name": "skip_ci"}] if skip_ci else []
+        return {"number": 7, "title": title, "labels": labels}
+
+    def test_non_revert_title_is_refused(self, monkeypatch):
+        ok, why = cgs.verify_waiver(self._pull(title="regular change"), "https://api.github.com/repos/o/r", "t")
+        assert ok is False
+        assert "not a revert" in why
+
+    def test_missing_label_is_refused(self, monkeypatch):
+        ok, why = cgs.verify_waiver(self._pull(skip_ci=False), "https://api.github.com/repos/o/r", "t")
+        assert ok is False
+        assert "not on the PR" in why
+
+    def test_authorized_clean_revert_passes(self, monkeypatch):
+        monkeypatch.setattr(cgs.revert_waiver, "active_label_event", lambda *a, **k: {"id": 1})
+        monkeypatch.setattr(cgs.revert_waiver, "label_actor_has_write_access", lambda *a, **k: True)
+
+        def no_protected_paths(url, token, pull):
+            return pull, False
+
+        monkeypatch.setattr(cgs.revert_waiver, "inspect_pr_paths", no_protected_paths)
+        ok, why = cgs.verify_waiver(self._pull(), "https://api.github.com/repos/o/r", "t")
+        assert (ok, why) == (True, "")
+
+    def test_unauthorized_label_actor_is_refused(self, monkeypatch):
+        monkeypatch.setattr(cgs.revert_waiver, "active_label_event", lambda *a, **k: {"id": 1})
+        monkeypatch.setattr(cgs.revert_waiver, "label_actor_has_write_access", lambda *a, **k: False)
+        ok, why = cgs.verify_waiver(self._pull(), "https://api.github.com/repos/o/r", "t")
+        assert ok is False
+        assert "write+" in why
+
+    def test_protected_github_paths_are_refused(self, monkeypatch):
+        monkeypatch.setattr(cgs.revert_waiver, "active_label_event", lambda *a, **k: {"id": 1})
+        monkeypatch.setattr(cgs.revert_waiver, "label_actor_has_write_access", lambda *a, **k: True)
+        monkeypatch.setattr(cgs.revert_waiver, "inspect_pr_paths", lambda *a, **k: ({}, True))
+        ok, why = cgs.verify_waiver(self._pull(), "https://api.github.com/repos/o/r", "t")
+        assert ok is False
+        assert "protected paths" in why
+
+
+class TestSuiteResultsAttachment:
+    """Reasons map by the artifact's status_context; the newest run with a
+    context artifact holds the authoritative path facts (one workflow
+    file serves all four modes, runs arrive newest first)."""
+
+    def _fake_reader(self, results: dict[int, dict], facts: dict[int, dict]):
+        def fake_read(repo, run_id, name, token, *, exact=False):
+            if not exact and name.startswith(cgs.RESULT_ARTIFACT_PREFIX):
+                return results.get(run_id)
+            return None
+
+        return fake_read
+
+    def test_reasons_map_by_status_context(self, monkeypatch):
+        results = {
+            11: {"status_context": "ci-basic", "reason": "lint red"},
+            22: {"status_context": "ci-e2e", "reason": "e2e red"},
+        }
+        monkeypatch.setattr(cgs, "read_artifact_json", self._fake_reader(results, {}))
+        suites = {"ci-basic": suite("failure"), "ci-e2e": suite("failure")}
+        run_ids = [22, 11]  # newest first
+        cgs.attach_suite_results("o/r", suites, run_ids, "t")
+        assert suites["ci-basic"].reason == "lint red"
+        assert suites["ci-e2e"].reason == "e2e red"
+
+    def test_read_pr_path_facts_computes_live_and_fails_closed(self, monkeypatch):
+        monkeypatch.setattr(cgs.pr_ci_prepare, "fetch_pr_changed_files", lambda r, n, t: ["docs/a.md"])
+        facts = cgs.read_pr_path_facts("o/r", 1, "t")
+        assert facts is not None
+        assert facts["non_ut_src"] == "false"
+        assert facts["ci_pipeline_logic"] == "false"
+
+        def boom(*_args):
+            raise RuntimeError("api down")
+
+        monkeypatch.setattr(cgs.pr_ci_prepare, "fetch_pr_changed_files", boom)
+        assert cgs.read_pr_path_facts("o/r", 1, "t") is None
+
+    def test_missing_artifacts_leave_reasons_empty(self, monkeypatch):
+        monkeypatch.setattr(cgs, "read_artifact_json", self._fake_reader({}, {}))
+        suites = {"ci-e2e": suite("failure")}
+        cgs.attach_suite_results("o/r", suites, [5], "t")
+        assert suites["ci-e2e"].reason == ""
+
+    def test_find_suite_runs_extracts_dispatched_run_ids_from_target_url(self, monkeypatch):
+        # repository_dispatch runs do not appear under actions/runs?head_sha=<pr_sha>
+        monkeypatch.setattr(cgs, "gh_request", lambda url, token: {"workflow_runs": []})
+        suites = {
+            "ci-basic": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/100"),
+            "ci-e2e": cgs.SuiteInput(state="failure", target_url="https://github.com/o/r/actions/runs/205"),
+            "ci-e2e-a5": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/310"),
+        }
+        assert cgs.find_suite_runs("o/r", "deadbeef", "tok", suites=suites) == [310, 205, 100]
+
+
+class TestReport:
+    def test_failure_report_contains_marker_table_and_reasons(self):
+        suites = green({}, ["ci-basic"])
+        suites["ci-e2e"] = suite("failure", "precision tests red")
+        gate = cgs.GateInput(labels={"ready-precise"}, suites=suites, context_facts=source_facts())
+        verdict = cgs.build_verdict(gate)
+        report = cgs.render_report(verdict, gate, "https://example/runs/1")
+        assert cgs.REPORT_MARKER in report
+        assert "> [!CAUTION]" in report
+        assert "`ci-basic` | success" in report
+        assert "`ci-e2e` | failure" in report
+        assert "precision tests red" in report
+        assert "https://example/runs/1" in report
+
+    def test_success_report_is_a_tip(self):
+        gate = cgs.GateInput(
+            labels=set(), suites=green({}, ["ci-basic"]), context_facts=source_facts(non_ut_src="false", src="false")
+        )
+        report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
+        assert "> [!TIP]" in report
+
+    def test_pending_report_is_a_note(self):
+        suites = {"ci-basic": suite("pending")}
+        facts = source_facts(non_ut_src="false", src="false", ci_pipeline_logic="false", has_tests="false")
+        gate = cgs.GateInput(labels=set(), suites=suites, context_facts=facts)
+        report = cgs.render_report(cgs.build_verdict(gate), gate, "u")
+        assert "> [!NOTE]" in report
+        assert "`ci-basic` | pending" in report

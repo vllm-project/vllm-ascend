@@ -1,0 +1,295 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: CI Gate Status
+
+# The single writer of the required `ci-gate` commit status (RFC #26486
+# phase 4), replacing the ci-gate check-run that pr_test.yaml's gate job
+# used to own. It runs ci_gate_status.py, which aggregates the live
+# per-suite statuses (ci-basic / ci-e2e / ci-e2e-a5 / ci-e2e-main2main),
+# the packaged suite failure reasons, the CODEOWNERS verdicts, the revert
+# waiver and the nightly-failure label, then writes `ci-gate` and keeps
+# the gate report comment updated in place.
+#
+# Triggers:
+# - completed `pull_request` (basic mode) runs of the PR CI workflow (fork PRs
+#   have no secrets on `pull_request`, so this bot publishes `ci-basic` from
+#   the run's artifact and evaluates `ci-gate`); dispatched e2e / a5 / main2main
+#   runs evaluate `ci-gate` in-place and are skipped at the job level here;
+# - completed runs of the CI Gate Review Signal relay (review approvals changed);
+# - the `ci-gate-evaluate` repository dispatch (nightly-result bot).
+#
+# This bot is trusted infrastructure: every script runs from the default
+# branch, path categories are computed live from the GitHub API, CODEOWNERS
+# rules come from the PR's base branch, and PR code is never executed.
+
+on:
+  workflow_run:
+    workflows:
+      - "PR CI" # pr_test.yaml on main: basic/e2e/a5/main2main, one file
+      - "CI Gate Review Signal" # pr_refresh_ci_gate.yaml, the review relay
+    types:
+      - completed
+  repository_dispatch:
+    types: [ci-gate-evaluate]
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  # Serialize per head SHA: two nearly-simultaneous triggers (e.g. basic
+  # and e2e completing together) would write the same status twice.
+  group: ci-gate-${{ github.event.workflow_run.head_sha || github.event.client_payload.head_sha || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    # Dispatched PR CI runs (e2e / a5 / main2main) already evaluate ci-gate
+    # in-place in their own gate job; skip at the job level so zero runners
+    # are allocated for those completions.
+    if: >-
+      ${{ github.event_name != 'workflow_run' ||
+          github.event.workflow_run.event != 'repository_dispatch' }}
+    name: Evaluate ci-gate
+    runs-on: linux-amd64-cpu-2-hk
+    timeout-minutes: 15
+    steps:
+      - name: Resolve the evaluation inputs
+        id: inputs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          WR_URL: ${{ github.event.workflow_run.html_url }}
+          WR_PATH: ${{ github.event.workflow_run.path }}
+          WR_RUN_ID: ${{ github.event.workflow_run.id }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          DISPATCH_PR: ${{ github.event.client_payload.pr_number }}
+          DISPATCH_SHA: ${{ github.event.client_payload.head_sha }}
+          DISPATCH_BASE: ${{ github.event.client_payload.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            {
+              echo "mode=workflow_run"
+              echo "head_sha=$WR_HEAD_SHA"
+              echo "head_branch=$WR_HEAD_BRANCH"
+              echo "pr_number=$WR_PR"
+              echo "target_url=$WR_URL"
+              echo "base_ref="
+              echo "wr_path=$WR_PATH"
+              echo "wr_run_id=$WR_RUN_ID"
+              echo "wr_event=$WR_EVENT"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "mode=repository_dispatch"
+              echo "head_sha=$DISPATCH_SHA"
+              echo "head_branch="
+              echo "pr_number=$DISPATCH_PR"
+              echo "target_url="
+              echo "base_ref=$DISPATCH_BASE"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout the evaluator scripts from the default branch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+          fetch-depth: 1
+          path: gate-scripts
+
+      - name: Resolve the pull request and base branch
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          MODE: ${{ steps.inputs.outputs.mode }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          HEAD_BRANCH: ${{ steps.inputs.outputs.head_branch }}
+          PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
+          BASE_REF: ${{ steps.inputs.outputs.base_ref }}
+        run: |
+          # Fork PR runs list no pull_requests[] in the workflow_run event,
+          # so the PR is resolved from the head branch + SHA (the same
+          # GraphQL lookup refresh_ci_gate.py uses).
+          export PYTHONPATH="$GITHUB_WORKSPACE/gate-scripts/.github/workflows/scripts"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+
+          import ci_gate_status as cgs
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          head_sha = os.environ["HEAD_SHA"]
+          pr_number = os.environ.get("PR_NUMBER") or ""
+          base_ref = os.environ.get("BASE_REF") or ""
+
+          if pr_number and base_ref:
+              print(f"pr_number={pr_number}")
+              print(f"base_ref={base_ref}")
+          else:
+              pull = cgs.resolve_pull(repo, token, head_sha, os.environ.get("HEAD_BRANCH") or "")
+              if pull is None:
+                  print("resolved=false")
+              else:
+                  print(f"pr_number={pull['number']}")
+                  print(f"base_ref={pull['baseRefName']}")
+                  print("resolved=true")
+          PY
+
+          # A payload naming a PR that no longer matches this head is
+          # ignored: the evaluator re-checks head SHA before writing.
+          if [ -n "$PR_NUMBER" ] && [ -z "$BASE_REF" ]; then
+            PR_DATA=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/pulls/$PR_NUMBER")
+            echo "base_ref=$(printf '%s' "$PR_DATA" | jq -r '.base.ref // empty')" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish ci-basic for a completed basic-mode run
+        # The basic mode of pr_test.yaml runs on pull_request events,
+        # where fork PRs get no secrets, so it packages its verdict as
+        # the ci-gate-result artifact and THIS trusted base-context job
+        # publishes the ci-basic commit status from it (the
+        # dispatch-driven modes write their own statuses directly).
+        # Retried briefly: an artifact may lag the run's completion by a
+        # few seconds.
+        if: >-
+          ${{ github.event_name == 'workflow_run' &&
+              github.event.workflow_run.event == 'pull_request' &&
+              steps.inputs.outputs.wr_path == '.github/workflows/pr_test.yaml' }}
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          RUN_ID: ${{ steps.inputs.outputs.wr_run_id }}
+          WR_HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          TARGET_URL: ${{ steps.inputs.outputs.target_url }}
+        run: |
+          publish() {
+            python3 - "$RUN_ID" <<'PY'
+          import io
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+          import zipfile
+
+          run_id = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          wr_head_sha = os.environ["WR_HEAD_SHA"]
+          target_url = os.environ["TARGET_URL"]
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+
+          artifact = None
+          for attempt in range(6):
+              request = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(request) as response:
+                  for candidate in json.load(response).get("artifacts", []):
+                      if candidate.get("name", "").startswith("ci-gate-result-") and not candidate.get("expired"):
+                          artifact = candidate
+                          break
+              if artifact:
+                  break
+              time.sleep(5)
+          if artifact is None:
+              print("::warning::no ci-gate-result artifact on the basic-mode run; ci-basic not published.")
+              raise SystemExit(1)
+
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact['id']}/zip",
+              headers={"Authorization": f"Bearer {token}"},
+          )
+          with urllib.request.urlopen(request) as response:
+              archive = zipfile.ZipFile(io.BytesIO(response.read()))
+          member = next(name for name in archive.namelist() if name.endswith(".json"))
+          result = json.loads(archive.read(member))
+          if result.get("status_context") != "ci-basic":
+              print(f"::warning::unexpected artifact context {result.get('status_context')!r}; ci-basic not published.")
+              raise SystemExit(1)
+          # Never trust an artifact-supplied SHA: bind strictly to workflow_run.head_sha.
+          if result.get("head_sha") != wr_head_sha:
+              print(
+                  f"::warning::artifact head_sha {result.get('head_sha')!r} does not match "
+                  f"workflow_run.head_sha {wr_head_sha!r}; ci-basic not published."
+              )
+              raise SystemExit(1)
+          state = result.get("conclusion")
+          if state not in ("success", "failure"):
+              state = "failure"
+          reason = (result.get("reason") or "").strip()
+          description = reason or "lint, selection and CPU UT passed"
+          payload = json.dumps({
+              "state": state,
+              "context": "ci-basic",
+              "description": description[:120],
+              "target_url": target_url,
+          }).encode()
+          request = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/statuses/{wr_head_sha}",
+              data=payload,
+              method="POST",
+              headers={**headers, "Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(request) as response:
+              response.read()
+          print(f"ci-basic {state} published on {wr_head_sha}")
+          PY
+          }
+          if ! publish; then
+            echo "::warning::publishing ci-basic failed; the gate evaluator below still runs."
+          fi
+
+      - name: Skip when no PR matches
+        if: steps.resolve.outputs.resolved == 'false'
+        run: echo "::notice::No unique open PR matches this commit; nothing to evaluate."
+
+      - name: Checkout the base branch CODEOWNERS
+        if: steps.resolve.outputs.resolved != 'false'
+        # The CODEOWNERS rules and the codeowner_gate script run from the
+        # PR's BASE branch, exactly like the old pr_test.yaml gate job did.
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.resolve.outputs.base_ref }}
+          persist-credentials: false
+          sparse-checkout: .github
+          fetch-depth: 1
+
+      - name: Run the gate evaluator
+        if: steps.resolve.outputs.resolved != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
+          TARGET_URL: ${{ steps.inputs.outputs.target_url }}
+          UNCLAIMED_OUT: ${{ runner.temp }}/unclaimed_files.txt
+          SELF_OWNED_OUT: ${{ runner.temp }}/self_owned_files.txt
+          APPROVAL_FAILURES_OUT: ${{ runner.temp }}/approval_failures.txt
+          IGNORED_OUT: ${{ runner.temp }}/ignored_files.txt
+          COVERAGE_ERRORS_OUT: ${{ runner.temp }}/coverage_errors.txt
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/gate-scripts/.github/workflows/scripts"
+          python3 gate-scripts/.github/workflows/scripts/ci_gate_status.py \
+            --pr "$PR_NUMBER" \
+            --head-sha "$HEAD_SHA" \
+            --target-url "$TARGET_URL"

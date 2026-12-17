@@ -6,7 +6,7 @@ This document describes the CI workflows for `vllm-ascend`, how to add tests, an
 
 | Workflow | Trigger | What it runs |
 |----------|---------|---------------|
-| `pr_test.yaml` | PR opened/reopened, a label is added, or a `/ci run` comment | Lint + selective tests (UT + E2E) |
+| `pr_test.yaml` | PR opened/reopened (basic mode) or a `/ci run` comment (per-label suites; labels themselves trigger nothing) | Lint + selective tests (UT + E2E), one commit status per suite |
 | `_selected_tests.yaml` | Called by `pr_test.yaml` | Runs tests selected by `select_tests.py` |
 | `pr_e2e_command.yml` | PR comment `/ci e2e` | Runs specific E2E tests |
 | `schedule_nightly_test_a2.yaml` | External scheduler (`workflow_dispatch`) | Nightly E2E on A2 runners |

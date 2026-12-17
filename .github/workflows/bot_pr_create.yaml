@@ -143,6 +143,7 @@ jobs:
               '| `/ci nightly` / `/ci weekly` / `/ci presmoke` | — | triage+ | Run large-scale regression or pre-merge smoke suites |\n' +
               '| `/ci download` | — | triage+ | Download PR-added models/datasets into CI caches |\n' +
               '| `/ci ignore-owner [paths...]`<br>`/ci ignore-owner clear` | — | write+ | Waive or restore CODEOWNERS approval gate |\n' +
+              '| `/ci skip [revoke]` | `skip_ci` *(for skip)* | maintain+ | Grant or revoke the CI waiver for an eligible `[Revert]` PR |\n' +
               '| `/pr revert` | — | Author / triage+ | Create a revert PR for a merged PR |\n\n' +
               '#### PR Labels\n\n' +
               '| Label | Purpose |\n' +
@@ -150,7 +151,7 @@ jobs:
               '| `ready-precise` | Authorize precision-recommended NPU E2E subset |\n' +
               '| `ready-a5` | Additionally authorize curated A5 tests |\n' +
               '| `main2main` | Authorize full suite against verified vLLM main + release tag |\n' +
-              '| `skip_ci` | Waive CI on eligible `[Revert]` PRs (write+ only) |\n' +
+              '| `skip_ci` | Authorize `/ci skip` on eligible `[Revert]` PRs (label by write+, command by maintain+) |\n' +
               '| `image-build` | Authorize `/image build` and `/image nightly` (passive label) |\n' +
               '| `ai-review` | Authorize `/review` commands (passive label) |\n\n' +
               'Auto-applied path labels (`documentation`, `recipe`, `ci/build`, `module:*`) are informational only.\n' +

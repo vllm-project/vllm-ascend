@@ -82,6 +82,8 @@ def _make_pr(labels: list[str], number: int = 42) -> dict[str, Any]:
             False,
         ),
         ("/ci ignore-owner clear", "ignore-owner-clear-command", "", False),
+        ("/ci skip", "skip-ci-command", "", False),
+        ("/ci skip revoke", "skip-ci-revoke-command", "", False),
         ("/image build a2", "image-build-command", "a2", False),
         ("/image nightly", "image-nightly-command", "", False),
         ("/review", "review-command", "", False),
@@ -173,6 +175,12 @@ def test_parse_domain_syntax_errors(body: str) -> None:
         ("/review stop", ["ai-review"], True),
         ("/ai-review", [], False),
         ("/ai-review-clean", [], False),
+        # /ci skip grants the waiver and needs the label; /ci skip revoke
+        # must stay usable after the label is removed.
+        ("/ci skip", [], False),
+        ("/ci skip", ["skip_ci"], True),
+        ("/ci skip revoke", [], True),
+        ("/ci skip revoke", ["skip_ci"], True),
     ],
 )
 def test_handle_event_enforces_label_prerequisites(
@@ -275,3 +283,37 @@ def test_handle_event_posts_deprecation_notice_for_legacy_alias() -> None:
         body.startswith("/rerun") and "> [!WARNING]" in body and "deprecated" in body and "/ci rerun" in body
         for body in patches
     )
+
+
+def test_handle_event_routes_ci_run_by_base_branch_gate() -> None:
+    import urllib.error
+
+    def run_for_base(base_ref: str, has_status_gate: bool) -> str:
+        dispatched: list[str] = []
+
+        def fake_request(
+            method: str,
+            url: str,
+            token: str,
+            payload: dict[str, Any] | None = None,
+        ) -> dict[str, Any] | None:
+            if method == "GET" and "/pulls/42" in url:
+                pr = _make_pr([])
+                pr["base"]["ref"] = base_ref
+                return pr
+            if method == "GET" and "bot_ci_gate_status.yaml" in url:
+                if has_status_gate:
+                    return {"name": "bot_ci_gate_status.yaml"}
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
+            if method == "POST" and url.endswith("/dispatches"):
+                assert payload is not None
+                dispatched.append(payload["event_type"])
+            return None
+
+        with mock.patch.object(cr, "github_request", side_effect=fake_request):
+            cr.handle_event(_make_event("/ci run", is_pr=True), "o/r", "t", "rt")
+        assert len(dispatched) == 1
+        return dispatched[0]
+
+    assert run_for_base("main", True) == "pr-ci-run"
+    assert run_for_base("releases/v0.34.0", False) == "run-command"
