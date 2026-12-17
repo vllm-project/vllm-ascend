@@ -86,6 +86,7 @@ class AscendCopyScheduler(AsyncScheduler):
         self._give_decode_turn = False
         self._ready_decodes = 0
         self._hold_continuations = False
+        capacity = self._prefill_capacity()
         if (
             self.connector is None
             and self.num_spec_tokens > 0
@@ -123,16 +124,24 @@ class AscendCopyScheduler(AsyncScheduler):
             and self.connector is None
             and self.mamba_has_prefill_checkpoint_blocks
             and self.mamba_partial_cache_hit
-            and getattr(self, "_last_mixed", False)
+            and (capacity or getattr(self, "_last_mixed", False))
             and self.waiting
             and not getattr(self, "_last_decode_turn", False)
         ):
             # Give ready decodes one turn between mixed batches. The next
             # scheduling step must admit cached work even if it stays mixed.
-            self._give_decode_turn = True
+            # A decode that exhausts its output budget can finish on the
+            # decode graph. Count async placeholders as in-flight outputs.
+            self._give_decode_turn = getattr(self, "_last_mixed", False) or (
+                bool(self.running)
+                and all(
+                    r.num_computed_tokens >= r.num_prompt_tokens
+                    and r.num_output_tokens + r.num_output_placeholders + 1 >= r.max_tokens
+                    for r in self.running
+                )
+            )
         self._deferred_admission = False
         self._tail_checkpoints = {}
-        capacity = self._prefill_capacity()
         probe = _GraphBatch(manager, capacity) if capacity else _CopyOwnership(manager)
         self.kv_cache_manager = probe
         try:

@@ -494,6 +494,7 @@ def test_preserve_batched_prefill_graph(monkeypatch, rows, tail, deferred):
     scheduler.mamba_has_prefill_checkpoint_blocks = True
     scheduler.mamba_partial_cache_hit = True
     scheduler.waiting = [object()]
+    scheduler.running = []
     mode = NS(has_piecewise_cudagraphs=lambda: True)
     scheduler.vllm_config = NS(
         parallel_config=NS(data_parallel_size=1),
@@ -540,3 +541,47 @@ def test_graph_budget_ignores_failed_allocations():
     assert not batch.would_leave_graph(740)
     assert batch.allocate_slots(request, 740) == []
     assert batch.would_leave_graph(740)
+
+
+@pytest.mark.parametrize(
+    "emitted, pending, other, expected",
+    [(1, 0, False, [0, 740]), (0, 1, False, [0, 740]), (0, 0, False, [740, 740]), (1, 0, True, [740, 740])],
+)
+def test_final_decode_graph_turn(monkeypatch, emitted, pending, other, expected):
+    from types import SimpleNamespace as NS
+
+    from vllm_ascend.core.copy_scheduler import AscendCopyScheduler, AsyncScheduler
+
+    s = object.__new__(AscendCopyScheduler)
+    s.kv_cache_manager = NS(coordinator=NS(single_type_managers=[]))
+    s.num_spec_tokens = 0
+    s.connector = None
+    s.mamba_has_prefill_checkpoint_blocks = s.mamba_partial_cache_hit = True
+    s._prefill_capacity = lambda: 3584
+    req = NS(num_computed_tokens=0, num_prompt_tokens=7012, num_tokens=7012, num_preemptions=0, has_encoder_inputs=False)
+    dec = NS(
+        num_computed_tokens=7012,
+        num_prompt_tokens=7012,
+        num_output_tokens=emitted,
+        num_output_placeholders=pending,
+        max_tokens=2,
+    )
+    s.running = [dec]
+    if other:
+        s.running.append(NS(num_computed_tokens=0, num_prompt_tokens=100))
+    s.waiting = [req]
+    seen = []
+
+    def step(self):
+        split = self._mamba_block_aligned_split
+        assert split(req, 740, 6272) == 740
+        assert split(dec, 1) == 1
+        assert split(req, 740, 6272, 1) == 740
+        seen.append(split(req, 740, 6272))
+        return NS(num_scheduled_tokens={"decode": 1})
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", step)
+    monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", lambda self, req, count, *args: count)
+    s.schedule()
+    s.schedule()
+    assert seen == expected
