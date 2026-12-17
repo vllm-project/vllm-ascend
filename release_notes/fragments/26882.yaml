@@ -1,0 +1,8 @@
+pr: 26882
+entries:
+  - category: bugfix
+    text: |
+      The Qwen3.5-122B-A10B Ascend page generated a serve command without the
+      MTP speculative config its measured preset advertised. The command now
+      includes `--speculative-config` with the measured `qwen3_5_mtp` x3
+      settings, and the page only offers the measured single-node TP8 strategy.
