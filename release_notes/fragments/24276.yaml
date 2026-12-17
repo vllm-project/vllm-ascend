@@ -1,0 +1,5 @@
+pr: 24276
+entries:
+  - category: feature
+    hardware: [A2]
+    text: Added opt-in GLM RecoverSSM Verify with kda_verify_backend="fla". A2 PD Decode with input-projection TP8 and MTP5 uses flashinfer.glm_kda_pd_verify in FULL_DECODE_ONLY. Without input-projection TP, FLA Verify remains available outside full capture.

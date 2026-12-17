@@ -158,6 +158,8 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
         sharded = [w.chunk(size)[local_rank] if index < 4 else w for index, w in enumerate(weights)]
         layer = SimpleNamespace(
             prefix="kda",
+            _verify_conv_weight=None,
+            _pd_verify_op=None,
             num_heads=heads,
             local_num_heads=heads,
             head_dim=dim,

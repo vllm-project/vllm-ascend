@@ -195,6 +195,7 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         model_kda,
         "get_ascend_config",
         lambda: SimpleNamespace(
+            kda_verify_backend="fla",
             finegrained_tp_config=SimpleNamespace(qkv_iproj_tensor_parallel_size=input_proj_tp_size),
         ),
     )
@@ -222,6 +223,7 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer") if pcp_size > 1 else None,
         speculative_config=SimpleNamespace(num_speculative_tokens=3) if recover else None,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
+        lora_config=None,
         quant_config=None,
         compilation_config=SimpleNamespace(static_forward_context={}, cudagraph_mode=cudagraph_mode),
     )
@@ -259,6 +261,9 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         monkeypatch.setattr(model_kda.Glm5NextLinearAttention, "_init_chunked_verify_workspace", unexpected_workspace)
     layer = model_kda.Glm5NextLinearAttention(config, vllm_config, prefix="model.layers.0.linear_attn")
     assert layer.use_recoverssm is recover
+    assert layer._use_fla_verify == (
+        recover and layer.projection_tp is None and pcp_size == 1 and not cudagraph_mode.has_full_cudagraphs()
+    )
     assert layer._needs_output_buffer is needs_output_buffer
     assert layer.pcp_group is parallel_groups
     assert layer.pcp_size == pcp_size
