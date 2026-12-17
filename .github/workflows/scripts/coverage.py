@@ -17,8 +17,8 @@ _parser.add_argument(
 _args = _parser.parse_args()
 _errors_file = _args.errors_file
 
-TEST_CONFIG = ".github/workflows/scripts/test_config.yaml"
-ESTIMATED_TIMES = ".github/workflows/scripts/estimated_times.yaml"
+TEST_CONFIG = ".github/workflows/configs/test_config.yaml"
+ESTIMATED_TIMES = ".github/workflows/configs/estimated_times.yaml"
 # The marker report is warning-only and routinely lists hundreds of tests.
 # Printing them all pushes the errors that actually fail the job out of the
 # short output tail GitHub shows next to a failed step.
@@ -75,8 +75,13 @@ for p in ut_files:
     else:
         cpu_ut_files.add(p)
 
-# Need estimated_times: E2E + NPU UT (file-level)
-need_et_files = e2e_files | npu_ut_files
+# Operator files share one scheduling group on a single runner, so
+# per-file time estimates are optional.
+_OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
+ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PREFIX)}
+
+# Need estimated_times: E2E + NPU UT (file-level), except the packed operator set.
+need_et_files = (e2e_files | npu_ut_files) - ops_files
 existing_et_keys = set(_et.keys())
 missing_et = sorted(need_et_files - existing_et_keys)
 # CPU UT should NOT have estimated_times
@@ -96,6 +101,13 @@ for pattern_str, runner_config in sorted(_rm.items()):
     if "default" not in runner_config:
         rm_errors.append(f"Pattern {pattern_str!r}: missing 'default' key")
         continue
+    also = runner_config.get("also")
+    if also is not None and not (
+        (isinstance(also, str) and also)
+        or (isinstance(also, list) and also and all(isinstance(item, str) and item for item in also))
+    ):
+        rm_errors.append(f"Pattern {pattern_str!r}: invalid 'also' value")
+        continue
     matched = [p for p in all_expanded_files if pat.search(p)]
     if not matched:
         rm_errors.append(f"Pattern {pattern_str!r}: matches 0 tests (unused)")
@@ -111,7 +123,13 @@ actual_runner_keys: set[str] = set()
 for p in all_expanded_files:
     for pat_str, rc in _rm.items():
         if re.compile(pat_str).search(p):
-            for rk in rc.values():
+            for key, rk in rc.items():
+                if key == "also":
+                    if isinstance(rk, str) and rk:
+                        actual_runner_keys.add(rk)
+                    elif isinstance(rk, list):
+                        actual_runner_keys.update(item for item in rk if isinstance(item, str) and item)
+                    continue
                 actual_runner_keys.add(rk)
             break
 
@@ -125,9 +143,11 @@ for key, val in sorted(_part.items()):
     if "-" not in key:
         part_errors.append(f"Key {key!r}: missing '-' separator")
         continue
-    parts = key.rsplit("-", 1)
-    if not parts[1].isdigit():
-        part_errors.append(f"Key {key!r}: num_npus '{parts[1]}' is not a number")
+    # "{chip}-{num_npus}" or "{chip}-{num_npus}-{suffix}", e.g. a3-2-ops.
+    # The card count is the single numeric segment; a suffix names the bucket.
+    npu_segments = [seg for seg in key.split("-") if seg.isdigit()]
+    if len(npu_segments) != 1:
+        part_errors.append(f"Key {key!r}: num_npus must be the single numeric segment, got {key.split('-')!r}")
         continue
     if key == "cpu-0":
         # CPU is the default fallback runner, always valid
@@ -179,14 +199,16 @@ else:
     print("    ✓ None — all referenced paths exist")
 
 print("\n[2] estimated_times coverage (file-level):")
-print(f"    E2E: {len([p for p in e2e_files if p in existing_et_keys])}/{len(e2e_files)} covered")
+e2e_need = e2e_files - ops_files
+print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
 print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
+print(f"    Operator tests (one runner): {len(ops_files)} exempt from the estimate requirement")
 print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
 if missing_et:
     for p in missing_et:
         print(f"    ✗ MISSING: {p}")
 else:
-    print("    ✓ All E2E + NPU UT tests have estimated_times")
+    print("    ✓ All required E2E and NPU UT estimates are present")
 if cpu_ut_leaked:
     for p in cpu_ut_leaked:
         print(f"    ✗ LEAKED (CPU UT should not have et): {p}")

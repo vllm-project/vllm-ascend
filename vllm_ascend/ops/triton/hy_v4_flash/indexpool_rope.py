@@ -119,17 +119,20 @@ def _index_pool_rotate_rows(
         pos = tl.load(GroupMap + row, row < Rows, other=0)
     else:
         pos = Start + row // Heads * Step
-    offset = pos[:, None] * 32 + angle[None, :]
-    if WITH_HISTORY:
+    if WITH_HISTORY and tl.min(pos, axis=0) < 0:
+        # Ascend can gather both tables before selecting by sign. Redirect
+        # inactive rows to row zero in each table before forming pointers.
         is_history = pos[:, None] < 0
-        history_offset = (-1 - pos[:, None]) * 32 + angle[None, :]
-        cos = tl.load(Cos + offset, mask & ~is_history, other=0)
-        sin = tl.load(Sin + offset, mask & ~is_history, other=0)
-        old_cos = tl.load(HistoryCos + history_offset, mask & is_history, other=0)
-        old_sin = tl.load(HistorySin + history_offset, mask & is_history, other=0)
+        offset = tl.maximum(pos, 0)[:, None] * 32 + angle[None, :]
+        history_offset = tl.maximum(-1 - pos, 0)[:, None] * 32 + angle[None, :]
+        cos = tl.load(Cos + offset, mask, other=0)
+        sin = tl.load(Sin + offset, mask, other=0)
+        old_cos = tl.load(HistoryCos + history_offset, mask, other=0)
+        old_sin = tl.load(HistorySin + history_offset, mask, other=0)
         cos = tl.where(is_history, old_cos, cos)
         sin = tl.where(is_history, old_sin, sin)
     else:
+        offset = pos[:, None] * 32 + angle[None, :]
         cos = tl.load(Cos + offset, mask, other=0)
         sin = tl.load(Sin + offset, mask, other=0)
     even_rotated = even * cos - odd * sin

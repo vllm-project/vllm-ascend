@@ -2,7 +2,7 @@
 
 ## Operation
 
-The A3 and A5 kernels apply the DSA gate after sparse flash attention and pack the
+The A3 and A5 kernels apply the DSA gate after sparse Flash Attention and pack the
 result for the output-TP projection. They round the sigmoid to BF16 before
 multiplication, preserving the rounding order of the unfused gate. Output
 rows past the valid token count are zero-filled.

@@ -7,7 +7,6 @@ from typing import Any, ClassVar, Literal
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -81,10 +80,11 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
+from vllm_ascend.ops.head_parallel import get_head_parallel_size
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
-from .kda import Glm5NextLinearAttention, get_kda_parallel_size
+from .kda import Glm5NextLinearAttention
 from .multimodal import (
     Glm5NextMultiModalProcessor,
     Glm5NextProcessingInfo,
@@ -599,7 +599,6 @@ class Glm5NextDecoderLayer(nn.Module):
         return residual, post, comb, layer_input
 
 
-@support_torch_compile
 class Glm5NextModel(nn.Module, EagleModelMixin):
     supports_aux_hidden_states_over_pp = True
 
@@ -877,6 +876,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 # the checkpoint. Skip them.
                 continue
 
+            # Skip both halves of a non-local FP8 pair before buffering either.
+            if "indexer.wk." in name and is_pp_missing_parameter(name, self):
+                continue
+
             # Handle FP8 indexer WK: dequantize to BF16 for fusion with
             # weights_proj into wk_weights_proj.
             if _try_load_fp8_indexer_wk(
@@ -1032,7 +1035,7 @@ class Glm5NextForCausalLM(nn.Module, HasInnerState, SupportsPP, DeepseekV2Mixtur
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
-        tp_size = get_kda_parallel_size(parallel_config)
+        tp_size = get_head_parallel_size(parallel_config)
         num_spec = vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0
         return MambaStateShapeCalculator.kda_state_shape(
             tp_size,

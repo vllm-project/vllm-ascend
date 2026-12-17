@@ -5,8 +5,6 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import _causal_conv1d_up
 from vllm.triton_utils import triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 
-from vllm_ascend.utils import vllm_version_is
-
 __all__ = ["PAD_SLOT_ID", "extract_last_width"]
 
 
@@ -49,7 +47,7 @@ def causal_conv1d_update_varlen(
     batch = conv_state_indices.numel()
     if query_start_loc.numel() != batch + 1 or num_accepted_tokens.numel() != batch:
         raise ValueError("GDN convolution request boundaries and accepted counts must match cache indices")
-    pdl_keyword = "launch_pdl" if vllm_version_is("0.35.0") else "PDL_SUPPORTED"
+    pdl_keyword = "PDL_SUPPORTED"
     _causal_conv1d_update_kernel[(batch, triton.cdiv(dim, 256))](
         x,
         weight,

@@ -17,9 +17,11 @@ Paths below are relative to `vllm_ascend/ops/tilelang/`.
 | --- | --- | --- |
 | Model-layer, attention, runner, or utility operator | `<operator>.py` or `<functional-dir>/<operator>.py` | `docs/<operator>.md` |
 
-Use functional subdirectories when grouping related operators. Use the
-[operator documentation template](docs/tilelang_description_specification.md)
-for the operator document. When adding or moving a module, update this
+Group related operators by function or algorithm family. Do not name a
+directory after a model just because it is the only caller.
+
+Use the [operator documentation template](docs/tilelang_description_specification.md)
+for each operator. When adding or moving a module, update this
 inventory, production imports, warmup registrations, tests and mock targets,
 and documentation examples and links together.
 
@@ -60,3 +62,4 @@ and resolves per-device kernels without storing them in the context.
 | [gdn_recoverssm/verify.py](gdn_recoverssm/verify.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM verify) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/commit.py](gdn_recoverssm/commit.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm_adapter` (A5 GDN RecoverSSM commit) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
 | [gdn_recoverssm/compact.py](gdn_recoverssm/compact.py) | `vllm_ascend.ops.tilelang.gdn_recoverssm.commit` (conv history DMA compaction) | [docs/gdn_recoverssm.md](docs/gdn_recoverssm.md) |
+| [kimi/kda_recoverssm.py](kimi/kda_recoverssm.py) | [Kimi KDA](../kimi_kda.py) speculative decode | [KDA RecoverSSM Verify](docs/kda_recoverssm.md) |

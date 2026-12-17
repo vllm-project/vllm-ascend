@@ -40,6 +40,7 @@ def _prepare_c8_candidates(
     WINDOW: tl.constexpr,
     COMPACT: tl.constexpr,
     BLOCK: tl.constexpr,
+    PRESERVE_GAPS: tl.constexpr = False,
 ):
     """Share visibility, stable packing and CANN lengths without extra launches.
 
@@ -81,8 +82,15 @@ def _prepare_c8_candidates(
         tl.store(mask + row * WIDTH + lane, lane >= length, lane < WIDTH)
     if lengths is not None:
         tl.store(lengths + row, length)
-        tl.store(used_lengths + row, tl.maximum(length, 1))
-        tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
+        if PRESERVE_GAPS:
+            tl.static_assert(not WINDOW and BLOCK <= 2048)
+            # A sparse history list may contain holes before its current-group tail.
+            # Indices address physical rows in the staging tensor.
+            tl.store(used_lengths + row, tl.where(length > 0, WIDTH, 1))
+            tl.store(indices + row * WIDTH + lane, tl.where(value >= 0, lane, -1), lane < WIDTH)
+        else:
+            tl.store(used_lengths + row, tl.maximum(length, 1))
+            tl.store(indices + row * WIDTH + lane, lane, lane < WIDTH)
 
 
 def _empty_c8_metadata(rows, width, device):
@@ -90,8 +98,8 @@ def _empty_c8_metadata(rows, width, device):
     return lengths, torch.empty_like(lengths), torch.empty((rows, 1, 1, width), dtype=torch.int32, device=device)
 
 
-def compact_c8_metadata(selected):
-    """Prepare CANN lengths/indices; valid candidates must precede padding."""
+def compact_c8_metadata(selected, *, preserve_gaps=False):
+    """Prepare CANN lengths and indices for packed candidates."""
     rows, width = selected.shape
     metadata = _empty_c8_metadata(rows, width, selected.device)
     _prepare_c8_candidates[(rows,)](
@@ -105,6 +113,7 @@ def compact_c8_metadata(selected):
         False,
         False,
         triton.next_power_of_2(width),
+        PRESERVE_GAPS=preserve_gaps,
         num_warps=4,
     )
     return metadata
@@ -150,6 +159,7 @@ def _read_c8_rows(
     TABLE_COLUMN_STRIDE: tl.constexpr = 1,
     POSITIONS_PER_REQUEST: tl.constexpr = 1,
     value_output=None,
+    output_slots=None,
 ):
     i = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     in_bounds = i < count
@@ -159,33 +169,99 @@ def _read_c8_rows(
     else:
         position = tl.load(positions + i, in_bounds, -1)
         live = in_bounds & (position >= 0)
-    table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
-    if TABLE_ROW_STRIDE:
-        table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
-    page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
-    slot = page * PAGE_SIZE + position % PAGE_SIZE
-    lane = tl.arange(0, LATENT)
-    bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
-    groups = tl.arange(0, LATENT // SCALE_TILE)
-    scale = tl.load(
-        scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
-        live[:, None],
-        0.0,
-    )
-    # Read each scale once and broadcast it in the vector buffer to its 128 values.
-    value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
-    latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
-    if value_output is not None:
-        latent = latent.to(output.dtype.element_ty)
-    dst = i[:, None] * (LATENT + ROPE)
-    tl.store(output + dst + lane[None, :], latent, in_bounds[:, None])
-    if value_output is not None:
-        tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
-    r = tl.arange(0, ROPE)
-    rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
-    if value_output is None:
-        rope = rope.to(tl.float32)
-    tl.store(output + dst + LATENT + r[None, :], rope, in_bounds[:, None])
+    # Hot FlashMLA slots have no history to import. Mixed tiles keep the row masks.
+    needs_copy = True
+    if output_slots is not None:
+        needs_copy = tl.sum(live.to(tl.int32), 0) > 0
+    if needs_copy:
+        table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
+        if TABLE_ROW_STRIDE:
+            table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
+        page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
+        slot = page * PAGE_SIZE + position % PAGE_SIZE
+        lane = tl.arange(0, LATENT)
+        bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
+        groups = tl.arange(0, LATENT // SCALE_TILE)
+        scale = tl.load(
+            scale_cache + slot[:, None] * (ROW_BYTES // 4) + (LATENT + 2 * ROPE) // 4 + groups[None, :],
+            live[:, None],
+            0.0,
+        )
+        # Read each scale once and broadcast it in the vector buffer to its 128 values.
+        value = _decode_e4m3fn(bits).reshape((ROWS, LATENT // SCALE_TILE, SCALE_TILE))
+        latent = (value * scale[:, :, None]).reshape((ROWS, LATENT))
+        if value_output is not None:
+            latent = latent.to(output.dtype.element_ty)
+        output_live = in_bounds
+        dst_row = i
+        if output_slots is not None:
+            dst_row = tl.load(output_slots + i, live, -1)
+            output_live = live & (dst_row >= 0)
+        dst = dst_row[:, None] * (LATENT + ROPE)
+        tl.store(output + dst + lane[None, :], latent, output_live[:, None])
+        if value_output is not None:
+            tl.store(value_output + i[:, None] * LATENT + lane[None, :], latent, in_bounds[:, None])
+        r = tl.arange(0, ROPE)
+        rope = tl.load(rope_cache + slot[:, None] * (ROW_BYTES // 2) + LATENT // 2 + r[None, :], live[:, None], 0.0)
+        if value_output is None:
+            rope = rope.to(tl.float32)
+        tl.store(output + dst + LATENT + r[None, :], rope, output_live[:, None])
+
+
+def copy_c8_rows_to_bf16(cache, block_table, block_size, positions, output_slots, output):
+    """Restore selected C8 rows directly into persistent BF16 ring slots.
+
+    Negative positions/slots leave the destination unchanged. Reuse the common
+    FP32 dequantizer, rounding once at its BF16 store, without a dense scratch KV.
+    """
+    if not (
+        cache.device.type == "npu"
+        and cache.ndim == 2
+        and cache.dtype == torch.uint8
+        and cache.is_contiguous()
+        and cache.shape[-1] >= C8_ROW_BYTES
+        and cache.shape[-1] % 4 == 0
+        and cache.storage_offset() % 4 == 0
+        and block_size in (64, 128)
+        and positions.ndim == 2
+        and positions.is_contiguous()
+        and positions.dtype in (torch.int32, torch.int64)
+        and output_slots.shape == positions.shape
+        and output_slots.is_contiguous()
+        and output_slots.dtype in (torch.int32, torch.int64)
+        and block_table.ndim == 2
+        and block_table.shape[0] == positions.shape[0]
+        and block_table.dtype in (torch.int32, torch.int64)
+        and output.ndim == 2
+        and output.shape[-1] == _LATENT + _ROPE
+        and output.dtype == torch.bfloat16
+        and output.is_contiguous()
+        and all(t.device == cache.device for t in (block_table, positions, output_slots, output))
+    ):
+        raise ValueError("C8 ring copy requires paged NPU C8 rows, batched indices and contiguous BF16 output")
+    if positions.numel():
+        _read_c8_rows[(triton.cdiv(positions.numel(), _ROWS_PER_PROGRAM),)](
+            cache,
+            cache.view(torch.bfloat16),
+            cache.view(torch.float32),
+            block_table,
+            positions,
+            output,
+            positions.numel(),
+            cache.shape[-1],
+            block_size,
+            _LATENT,
+            _ROPE,
+            SFA_QSFA_TILE_SIZE,
+            _ROWS_PER_PROGRAM,
+            block_table.stride(0),
+            block_table.stride(1),
+            positions.shape[1],
+            output_slots=output_slots,
+            num_warps=1,
+            enable_fp_fusion=False,
+            enable_graph_optimize=False,
+        )
 
 
 def gather_c8_rows(cache, block_table, block_size, positions, *, output=None):
@@ -504,17 +580,21 @@ def attend_compact_c8(query, packed, selected, sink, scale, *, fuse_metadata=Fal
     """Treat each verification slot as one independent sparse-attention batch."""
     queries, heads, _ = query.shape
     width = selected.shape[-1]
+    preserve_gaps = heads == 32 and width == 2048
     if prepared_metadata is not None:
         lengths, used_lengths, indices = prepared_metadata
     elif fuse_metadata:
-        lengths, used_lengths, indices = compact_c8_metadata(selected)
+        lengths, used_lengths, indices = compact_c8_metadata(selected, preserve_gaps=preserve_gaps)
     else:
         lengths = (selected >= 0).sum(dim=-1, dtype=torch.int32)
         used_lengths = lengths.clamp_min(1)
         indices = torch.arange(width, device=query.device, dtype=torch.int32)
         indices = indices.view(1, 1, 1, width).expand(queries, 1, 1, width).contiguous()
-    # Valid candidates precede padding in both the sorted sparse history and
-    # current partial group. Explicit lengths exclude padded tail positions.
+        if preserve_gaps:
+            used_lengths = torch.where(lengths > 0, width, 1)
+            indices = indices.masked_fill(selected[:, None, None] < 0, -1)
+    # The sparse Decode route retains physical slot indices across holes. For
+    # sliding windows the valid candidates are contiguous and lengths trim the tail.
     kv = packed.view(queries, width, 1, C8_ROW_BYTES).view(torch.float8_e4m3fn)
     context = c8_sparse_attention(
         query.view(queries, 1, heads, 576),

@@ -7,7 +7,16 @@ from typing import Any
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.qwen4_exp import capabilities
 from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_a2_qsa_requires_the_full_bundle(monkeypatch, available) -> None:
+    monkeypatch.setattr(capabilities, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    monkeypatch.setattr(capabilities, "_QSA_KERNEL_BUNDLE_AVAILABLE", available)
+    assert capabilities.use_qsa_hotpath.__wrapped__() is available
 
 
 def _make_indexer() -> ascend_qsa.AscendQSAIndexer:
