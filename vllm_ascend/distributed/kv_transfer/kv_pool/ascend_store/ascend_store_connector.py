@@ -212,7 +212,15 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
             incompatibilities = []
-            if self.use_layerwise or self.kv_role != "kv_both":
+            decode_writeback = (
+                self.kv_role == "kv_consumer"
+                and self.backend_name == "mooncake_memfabric"
+                and self.save_decode_cache is True
+                and not extra_config.get("enable_lookup", False)
+                and not self.shared_pool_enabled
+                and not getattr(kv_cache_config, "hisparse_shared_host_pool", False)
+            )
+            if self.use_layerwise or (self.kv_role != "kv_both" and not decode_writeback):
                 incompatibilities.append("requires whole-block transfers with kv_role=kv_both")
             if not extra_config.get("load_async", False):
                 # HiSparse publishes imported Host Source pages on receive completion.
