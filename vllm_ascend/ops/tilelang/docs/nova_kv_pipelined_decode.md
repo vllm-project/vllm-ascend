@@ -5,7 +5,7 @@
 This specialization of [NovaKVDecodeKernel](nova_kv_decode.md) computes
 one query token per request for GQA6 on Ascend 950. The caller projects
 queries and restores outputs. Both index planes, including the new token,
-remain compressed in device memory. Vector cores reconstruct 256-token
+remain compressed in device memory. Vector cores reconstruct 128-token
 tiles in on-chip buffers while Cube computes QK and PV.
 
 ## Parameters
@@ -23,27 +23,35 @@ except for the following restrictions.
 
 ## Constraints
 
-The wrapper allocates one partition per active core. Each (request, KV head)
-pair receives floor(32 / (batch × heads)) partitions at the default core
-count. The kernel reads actual lengths on device for every graph replay.
-An empty partition emits zero and negative infinity. The code uses 128-token
-page segments and masks the final partial tile. The table must cover the
-maximum context. Indexed pages must exist for all visible positions.
+The wrapper reserves `ceil(max_tokens / split_tokens)` logical splits per
+(request, KV head) pair. Each split needs 16 × (256 + 1) FP32 scratch
+elements for partial results and log-sum-exp values. The kernel reads
+live lengths on every replay and skips splits past the end of a request.
+The merge only reads live splits. An empty request returns zero output
+and negative infinity for log-sum-exp. The table must cover the maximum
+context. Indexed pages must exist for all visible positions.
 
 ## Origin and Differences
 
-The codebooks are permuted once during layer initialization. Partitioning
-and query packing are fused into the attention kernel. K RMS is folded
-into the logits before the key-mean correction. V RMS scales only the
-numerator. A second kernel merges split outputs in FP32. No change to
-the trained centers or encoded indices is required. MTP, short prefill
-and batch-invariant execution continue to use the generic kernel.
+The codebooks are permuted once during layer initialization. Each vector
+core restores 128 channels in two stripes. It masks invalid RMS entries,
+multiplies the codewords by the saved RMS in FP32 and rounds to FP16
+before QK and PV. Cube consumes the two channel halves in order. Online
+softmax uses the same 128-token boundaries as generic decode.
+
+The scheduler rotates the split assignment for each batch and head pair.
+The second kernel merges partials in logical split order in FP32. For up
+to 128 splits it stages live partials in on-chip memory. Larger split
+counts use the generic global-memory merge. MTP, short prefill and
+batch-invariant execution continue to use the generic kernel.
 
 ## Test Cases
 
 The one-card tests in `tests/e2e/pull_request/one_card/test_nova_kv_decode.py`
 and `test_nova_kv.py` cover graph replay, nonzero starts, empty requests,
-nonfinite padding, permuted page tables and writes to live slots.
+nonfinite padding, permuted page tables and writes to live slots. The
+decode test compares both output and log-sum-exp with the generic
+implementation at zero tolerance and checks a dense reference separately.
 
 ## Example
 

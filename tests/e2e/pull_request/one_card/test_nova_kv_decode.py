@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _reference(query, mean, views, books, table, starts, ends, pipelined):
+def _reference(query, mean, views, books, table, starts, ends):
     outputs, lses = [], []
     key, value, scales = (tensor.cpu() for tensor in views)
     books = books.cpu().float()
@@ -33,13 +33,10 @@ def _reference(query, mean, views, books, table, starts, ends, pipelined):
             dense_key = books[head, torch.arange(64)[None], codes].flatten(1)
             values = value[pages, head, :, offsets].long()
             dense_value = books[head + query.shape[1], torch.arange(64)[None], values].flatten(1)
-            # The pipelined kernel scales QK logits and the PV numerator.
-            # Only the generic path rounds reconstructed K/V to FP16 before GEMM.
             dense_key = dense_key * key_scale[:, None]
             dense_value = dense_value * scales[pages, head, 1, offsets].float()[:, None]
-            if not pipelined:
-                dense_key = dense_key.half().float()
-                dense_value = dense_value.half().float()
+            dense_key = dense_key.half().float()
+            dense_value = dense_value.half().float()
             score = (query[request, head].cpu().half().float() @ dense_key.T + mean[request, head].cpu()[:, None]) / 16
             heads_out.append(score.softmax(-1) @ dense_value)
             heads_lse.append(score.logsumexp(-1))
@@ -93,6 +90,7 @@ def test_paged_attention_and_dynamic_graph_replay(batch, heads, pipelined, padde
     )
     kernel_books = books
     if pipelined:
+        generic = NovaKVDecodeKernel(768, heads, groups, views, table, device, batch=batch, split_tokens=512)
         eye = torch.eye(256, device=device).expand(heads, -1, -1)
         kv = GQACodebooks.from_tensors(torch.zeros(heads, 256, device=device), eye, eye, eye, *books.chunk(2))
         kernel_books = kv.pack_decode_planes()
@@ -100,13 +98,21 @@ def test_paged_attention_and_dynamic_graph_replay(batch, heads, pipelined, padde
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         output, lse = work(query, mean, views, kernel_books, table, starts, ends)
-    for end in (700, 513, 512, 257, 65, 64):
+    for end in (700, 513, 512, 257, 129, 128, 65, 64, 0):
         query.normal_(0, 0.3)
         ends.fill_(end)
-        if batch == 4:
+        if end == 0:
+            starts.zero_()
+        elif batch == 4:
             ends[-1] = 64
         graph.replay()
         torch.npu.synchronize()
-        expected, expected_lse = _reference(query, mean, views, books, table, starts.cpu(), ends.cpu(), pipelined)
+        if pipelined:
+            # A dense tolerance alone misses small rounding changes amplified
+            # by later layers. Both kernels must reconstruct and reduce alike.
+            baseline, baseline_lse = generic(query, mean, views, books, table, starts, ends)
+            torch.testing.assert_close(output, baseline, rtol=0, atol=0)
+            torch.testing.assert_close(lse, baseline_lse, rtol=0, atol=0)
+        expected, expected_lse = _reference(query, mean, views, books, table, starts.cpu(), ends.cpu())
         torch.testing.assert_close(output.cpu(), expected, atol=3e-4, rtol=5e-3)
         torch.testing.assert_close(lse.cpu(), expected_lse, atol=1e-5, rtol=1e-5)

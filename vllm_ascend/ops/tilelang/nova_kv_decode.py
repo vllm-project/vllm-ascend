@@ -39,7 +39,18 @@ def _build_prepare(batch_heads, groups, block_q, active_rows):
 
 
 @tilelang.jit(target="ascend")
-def _build_merge(batch, heads, groups, splits, split_tokens, block_q, active_rows, valid_splits_only, reuse_weights):
+def _build_merge(
+    batch,
+    heads,
+    groups,
+    splits,
+    split_tokens,
+    block_q,
+    active_rows,
+    valid_splits_only,
+    reuse_weights,
+    stage_partials=False,
+):
     batch_heads = batch * heads
 
     @T.prim_func
@@ -91,6 +102,30 @@ def _build_merge(batch, heads, groups, splits, split_tokens, block_q, active_row
                             partial_ub[0, d], S.vdiv(numerator[0], S.vld(norm[0], "BRC_B32"), mask), mask, "NORM_B32"
                         )
                 T.copy(partial_ub[0, 0:256], OUT[bh, group, 0:256])
+            elif stage_partials:
+                # Stage live partials in UB once per head to avoid repeated
+                # global loads. Preserve the order of the generic FP32 loop.
+                x = T.alloc_shared((splits, 256), "float32")
+                logs = T.alloc_shared((splits, block_q), "float32")
+                if split_count > 0:
+                    T.copy(PARTIAL[bh, 0:split_count, row, 0:256], x[0:split_count, 0:256])
+                    T.copy(LSE[bh, 0:split_count, 0:block_q], logs[0:split_count, 0:block_q])
+                with T.SimtVF(threads=128):
+                    for d in T.Parallel(256):
+                        peak = T.alloc_var("float32", init=-1.0e30)
+                        for s in T.serial(split_count):
+                            peak = T.max(peak, logs[s, row])
+                        denominator = T.alloc_var("float32", init=0.0)
+                        numerator = T.alloc_var("float32", init=0.0)
+                        for s in T.serial(split_count):
+                            weight = T.exp(logs[s, row] - peak)
+                            denominator += weight
+                            numerator += weight * x[s, d]
+                        OUT[bh, group, d] = numerator / T.max(denominator, 1.0e-30)
+                        if d == 0:
+                            OUT_LSE[bh, group] = T.if_then_else(
+                                denominator > 0, peak + T.log(denominator), -T.infinity("float32")
+                            )
             else:
                 with T.SimtVF(threads=128):
                     for d in T.Parallel(256):
@@ -511,7 +546,7 @@ class NovaKVDecodeKernel:
                 raise ValueError("Pipelined decode requires single-token GQA6 and one core per batch head")
             if table.dtype != torch.int32 or not table.is_contiguous():
                 raise ValueError("Pipelined decode requires a contiguous INT32 block table")
-            self._init_pipelined(key, scales, table, device, num_blocks, scale)
+            self._init_pipelined(key, scales, table, device, scale, max_tokens, split_tokens)
             return
         is_mtp3_gqa6 = use_query_ends and groups == 24 and query_tile == 32
         active_rows = 12 if is_mtp3_gqa6 and balance_mtp else query_tile // 2
@@ -558,13 +593,13 @@ class NovaKVDecodeKernel:
             is_mtp3_gqa6 and self.splits <= 64 and reuse_merge_weights,
         )
 
-    def _init_pipelined(self, key, scales, table, device, num_blocks, scale):
-        from vllm_ascend.ops.tilelang.nova_kv_pipelined_decode import build_pipelined_decode, build_pipelined_merge
+    def _init_pipelined(self, key, scales, table, device, scale, max_tokens, split_tokens):
+        from vllm_ascend.ops.tilelang.nova_kv_pipelined_decode import build_pipelined_decode
 
-        # One balanced partition per active core. Read live token counts
-        # inside the kernel so graph replay never depends on captured lengths.
+        # Fixed logical boundaries keep online softmax rounding independent
+        # of core assignment. The kernel reads live lengths on every replay.
         rows = self.batch * self.heads
-        self.splits = num_blocks // rows
+        self.splits = math.ceil(max_tokens / split_tokens)
         shape = (rows, self.splits, self.query_tile)
         self.partial = torch.empty((*shape, 256), dtype=torch.float32, device=device)
         self.partial_lse = torch.empty(shape, dtype=torch.float32, device=device)
@@ -580,9 +615,23 @@ class NovaKVDecodeKernel:
             scales.stride(0),
             table.shape[1],
             self.splits,
+            split_tokens,
             scale,
         )
-        self.merge = build_pipelined_merge(rows, self.splits)
+        # Each staged split uses (256 + 16) FP32 elements. Larger contexts
+        # use the same reduction directly from device memory.
+        self.merge = _build_merge(
+            self.batch,
+            self.heads,
+            self.groups,
+            self.splits,
+            split_tokens,
+            self.query_tile,
+            3,
+            True,
+            False,
+            self.splits <= 128,
+        )
 
     def __call__(self, query, mean, views, books, table, starts, ends, query_ends=None):
         if books.numel() != self.heads * 65536 * 2:
@@ -614,7 +663,11 @@ class NovaKVDecodeKernel:
                 self.partial_lse.view(-1),
             )
             self.merge(
-                self.partial, self.partial_lse, self.output.view(-1, self.groups, 256), self.lse.view(-1, self.groups)
+                self.partial,
+                self.partial_lse,
+                self.output.view(-1, self.groups, 256),
+                self.lse.view(-1, self.groups),
+                ends,
             )
             return self.output, self.lse
         if self.use_query_ends:

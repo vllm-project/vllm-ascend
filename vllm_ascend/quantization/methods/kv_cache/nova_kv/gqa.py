@@ -214,8 +214,8 @@ class NovaKVGQA:
             )
             if self.books.key.mean is None or self.books.key.mean.shape != (self.num_kv_heads, self.head_size):
                 raise ValueError("NOVA-KV artifact head size does not match the attention layer")
-            # Pack once during model warmup. Dynamic partitioning depends on the
-            # batch shape and cannot preserve batch-invariant reduction order.
+            # Pack once during model warmup. Keep batch-invariant execution
+            # on the generic path shared with mixed batches.
             if (
                 self.num_heads == 6 * self.num_kv_heads
                 and not envs.VLLM_BATCH_INVARIANT

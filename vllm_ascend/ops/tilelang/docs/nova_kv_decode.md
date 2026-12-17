@@ -34,9 +34,10 @@ rows return zero output and negative infinity for log-sum-exp.
 
 The implementation reconstructs dual vector-quantized history on chip.
 Both the current decode token and earlier tokens use compressed pages.
-The [pipelined specialization](nova_kv_pipelined_decode.md) applies the key
-RMS to each dot product and the value RMS to the softmax numerator. Its
-FP16 rounding points and reduction order differ from the generic path.
+The [pipelined specialization](nova_kv_pipelined_decode.md) restores K and V
+with the same FP32 RMS multiplication and FP16 rounding as the generic
+kernel. Both use 128-token online softmax tiles and the same logical split
+size for a given batch and context limit.
 
 ## Test Cases
 
