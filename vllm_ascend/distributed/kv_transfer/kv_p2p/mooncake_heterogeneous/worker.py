@@ -54,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_heterogeneous.config im
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_heterogeneous.metadata import (
     LayerMeta,
     MooncakeHeterogeneousConnectorMetadata,
+    SendReq,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 
@@ -202,19 +203,36 @@ class MooncakeHeterogeneousConnectorWorker(MooncakeBaseConnectorWorker):
         """Push every request the scheduler queued for this step."""
         if not isinstance(metadata, MooncakeHeterogeneousConnectorMetadata):
             raise TypeError(f"Unexpected connector metadata type {type(metadata).__name__}.")
+        # Ready transfers go first: a request whose layout already arrived must
+        # not queue behind one that never will. The waiting below then shares a
+        # single deadline, so the worst case stays one timeout for the whole
+        # batch instead of one timeout per request.
+        deadline = time.monotonic() + self._metadata_timeout_s
+        waiting: list[tuple[str, SendReq]] = []
         for request_id, send_request in metadata.send_requests.items():
-            layout = self.adapter.wait_for_metadata(
-                send_request.transfer_id, self._metadata_timeout_s, self._metadata_poll_interval_s
+            layout = self.adapter.get_remote_metadata(send_request.transfer_id)
+            if layout is None:
+                waiting.append((request_id, send_request))
+                continue
+            self._transfer_request(request_id, send_request.transfer_id, list(send_request.local_block_ids), layout)
+
+        for request_id, send_request in waiting:
+            remaining = deadline - time.monotonic()
+            layout = (
+                self.adapter.wait_for_metadata(send_request.transfer_id, remaining, self._metadata_poll_interval_s)
+                if remaining > 0
+                else None
             )
             if layout is None:
-                # Report the request so the scheduler releases the Prefill blocks;
-                # the decode side times its pull out on its own.
+                # Report the request so the scheduler releases the Prefill blocks,
+                # and tell the adapter to refuse this transfer's late metadata.
                 logger.warning(
-                    "No decode metadata for transfer %s (request %s) after %.1fs; failing the transfer",
+                    "No decode metadata for transfer %s (request %s) within %.1fs; failing the transfer",
                     send_request.transfer_id,
                     request_id,
                     self._metadata_timeout_s,
                 )
+                self.adapter.abandon_transfer(send_request.transfer_id)
                 self._transfer_to_request[send_request.transfer_id] = request_id
                 self._failed.add(send_request.transfer_id)
                 continue
@@ -232,14 +250,20 @@ class MooncakeHeterogeneousConnectorWorker(MooncakeBaseConnectorWorker):
             self.adapter.mark_transfer_done(transfer_id, ok=False)
             self._failed.add(transfer_id)
             return
-        sources, destinations, lengths = self._build_transfer_addresses(
-            transfer_id, aligned, destination_block_ids, layout
-        )
-        if not sources:
-            logger.warning("No transfer entries for request %s; failing the transfer", request_id)
+        addresses = self._build_transfer_addresses(transfer_id, aligned, destination_block_ids, layout)
+        if addresses is None:
+            # A partially copied request must never look successful: Decode would
+            # decode on KV that was never written.
+            logger.error(
+                "Request %s (transfer %s) cannot be transferred completely; failing it instead of "
+                "sending a partial KV set",
+                request_id,
+                transfer_id,
+            )
             self.adapter.mark_transfer_done(transfer_id, ok=False)
             self._failed.add(transfer_id)
             return
+        sources, destinations, lengths = addresses
         session_id = f"{layout['remote_hostname']}:{layout['te_rpc_port']}"
         logger.info(
             "Transferring request %s (transfer %s): %d entries to %s",
@@ -311,18 +335,28 @@ class MooncakeHeterogeneousConnectorWorker(MooncakeBaseConnectorWorker):
 
     def _build_transfer_addresses(
         self, transfer_id: str, local_block_ids: list[int], destination_block_ids: list[int], layout: dict[str, Any]
-    ) -> tuple[list[int], list[int], list[int]]:
-        """Build ``(src, dst, length)`` triples for one request."""
+    ) -> tuple[list[int], list[int], list[int]] | None:
+        """Build ``(src, dst, length)`` triples for one request.
+
+        Returns ``None`` when Decode did not describe every layer this node holds,
+        because a partial copy would be reported as a success.
+        """
         remote_layers = layout.get("layer_metadata", {})
+        missing = [layer_name for layer_name in self.layer_metadata if layer_name not in remote_layers]
+        if missing:
+            logger.error(
+                "Decode metadata lacks %d of %d local layers (first missing: %s); refusing a partial transfer",
+                len(missing),
+                len(self.layer_metadata),
+                missing[0],
+            )
+            return None
         sources: list[int] = []
         destinations: list[int] = []
         lengths: list[int] = []
         staging_buffers = self._staging.setdefault(transfer_id, [])
         for layer_name, descriptor in self.layer_metadata.items():
-            remote_descriptor = remote_layers.get(layer_name)
-            if remote_descriptor is None:
-                logger.warning("Layer %s missing from decode metadata; skipping it", layer_name)
-                continue
+            remote_descriptor = remote_layers[layer_name]
             destination_base = remote_descriptor["kv_caches_base_addr"][0] or 0
             destination_block_len = remote_descriptor["block_len"][0] or 0
             staged = self._merge_into_destination_layout(layer_name, local_block_ids)

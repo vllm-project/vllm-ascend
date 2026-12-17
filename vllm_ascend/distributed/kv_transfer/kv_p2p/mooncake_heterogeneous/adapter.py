@@ -118,6 +118,9 @@ class MooncakeHeterogeneousXferAdapter:
         self._lock = threading.Lock()
         self._rounds: dict[str, TransferRound] = {}
         self._layouts: dict[str, dict[str, Any]] = {}
+        # Transfers the worker gave up on because Decode never described them in
+        # time. Late metadata must not open a round nobody will complete.
+        self._abandoned: set[str] = set()
         self._replies: queue.Queue[tuple[bytes, MooncakeXferResponse]] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -196,6 +199,26 @@ class MooncakeHeterogeneousXferAdapter:
             logger.error("Rejecting decode metadata from %s: %s", metadata.remote_hostname, reason)
             self._reply_now(sock, identity, MooncakeXferResponse(status=status, err_msg=reason))
             return
+        abandoned = [tid for tid, _ in metadata.req_blocks.values() if tid in self._abandoned]
+        if abandoned:
+            self._discard_abandoned(abandoned)
+            logger.error(
+                "Decode metadata for transfer(s) %s arrived after the prefill-side timeout; replying ERROR",
+                abandoned,
+            )
+            self._reply_now(
+                sock,
+                identity,
+                MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.ERROR,
+                    err_reqs=list(metadata.req_blocks),
+                    err_msg=(
+                        "Prefill gave up waiting for this transfer's metadata and already released its blocks; "
+                        "drop the request and retry it."
+                    ),
+                ),
+            )
+            return
         try:
             self.on_metadata(metadata, identity)
         except (KeyError, ValueError, TypeError) as error:
@@ -235,6 +258,33 @@ class MooncakeHeterogeneousXferAdapter:
                 self._rounds[transfer_id] = current
                 self._layouts.setdefault(transfer_id, layout)
             return new_round
+
+    def abandon_transfer(self, transfer_id: str) -> None:
+        """Record that the worker will never complete ``transfer_id``.
+
+        The worker gives up when Decode has not described the transfer within its
+        timeout. Metadata arriving afterwards would open a round nobody completes,
+        so Decode would wait for its own timeout while the round and its layout
+        stayed registered forever.
+        """
+        with self._lock:
+            self._abandoned.add(transfer_id)
+            self._drop_tracking_locked(transfer_id)
+        logger.debug("Abandoned heterogeneous transfer %s", transfer_id)
+
+    def _discard_abandoned(self, abandoned: list[str]) -> None:
+        """Forget abandoned transfers so their late metadata cannot leak state."""
+        with self._lock:
+            for transfer_id in abandoned:
+                self._abandoned.discard(transfer_id)
+                self._drop_tracking_locked(transfer_id)
+
+    def _drop_tracking_locked(self, transfer_id: str) -> None:
+        """Drop one transfer's layout and round; the caller holds the lock."""
+        self._layouts.pop(transfer_id, None)
+        transfer_round = self._rounds.pop(transfer_id, None)
+        if transfer_round is not None:
+            transfer_round.pending_transfer_ids.discard(transfer_id)
 
     def get_remote_metadata(self, transfer_id: str) -> dict[str, Any] | None:
         with self._lock:

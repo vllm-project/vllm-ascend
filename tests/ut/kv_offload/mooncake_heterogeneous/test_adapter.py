@@ -199,6 +199,36 @@ def test_unsupported_decode_metadata_is_rejected(
     assert adapter.get_remote_metadata("transfer-0") is None
 
 
+def test_late_metadata_for_an_abandoned_transfer_is_rejected(
+    replies: list[MooncakeXferResponse],
+) -> None:
+    """Metadata arriving after the prefill-side timeout must not open a dead round."""
+    adapter = MooncakeHeterogeneousXferAdapter("127.0.0.1", 0)
+    adapter.abandon_transfer("transfer-0")
+
+    adapter._handle(MagicMock(), [DECODE_IDENTITY, msgspec.msgpack.encode(make_xfer_metadata())])
+
+    assert replies[0].status == MooncakeXferResponseStatus.ERROR
+    assert replies[0].err_reqs == ["d-0"]
+    # Nothing is left behind: no round waits for a completion that never comes.
+    assert adapter.get_remote_metadata("transfer-0") is None
+    assert adapter._rounds == {}  # no round left behind
+
+
+def test_abandon_transfer_drops_an_in_flight_round() -> None:
+    adapter = MooncakeHeterogeneousXferAdapter("127.0.0.1", 0)
+    adapter.on_metadata(make_xfer_metadata(), DECODE_IDENTITY)
+    assert adapter.get_remote_metadata("transfer-0") is not None
+
+    adapter.abandon_transfer("transfer-0")
+
+    assert adapter.get_remote_metadata("transfer-0") is None
+    assert adapter._rounds == {}  # no round left behind
+    # A retried transfer is not silently rejected forever.
+    adapter.on_metadata(make_xfer_metadata(), DECODE_IDENTITY)
+    assert adapter.get_remote_metadata("transfer-0") is not None
+
+
 def test_undecodable_payload_is_reported_as_error(replies: list[MooncakeXferResponse]) -> None:
     adapter = MooncakeHeterogeneousXferAdapter("127.0.0.1", 0)
 

@@ -234,7 +234,9 @@ def test_contiguous_decode_blocks_are_coalesced(worker: MooncakeHeterogeneousCon
     worker._build_layer_metadata(caches)
     layout = make_layout(destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES)
 
-    sources, destinations, lengths = worker._build_transfer_addresses("transfer-0", [0, 1], [3, 4], layout)
+    addresses = worker._build_transfer_addresses("transfer-0", [0, 1], [3, 4], layout)
+    assert addresses is not None
+    sources, destinations, lengths = addresses
 
     # Two layers, one entry each: the two blocks are contiguous on both sides.
     assert len(sources) == len(destinations) == len(lengths) == len(LAYER_NAMES)
@@ -254,7 +256,9 @@ def test_non_contiguous_decode_blocks_are_not_coalesced(worker: MooncakeHeteroge
     # Decode allocated the two blocks apart, so no run can be merged.
     layout = make_layout(destination_block_ids=[3, 9], decode_block_len=FUSED_BLOCK_BYTES)
 
-    sources, destinations, lengths = worker._build_transfer_addresses("transfer-0", [0, 1], [3, 9], layout)
+    addresses = worker._build_transfer_addresses("transfer-0", [0, 1], [3, 9], layout)
+    assert addresses is not None
+    sources, destinations, lengths = addresses
 
     per_layer = 2
     assert len(sources) == len(destinations) == len(lengths) == len(LAYER_NAMES) * per_layer
@@ -274,7 +278,9 @@ def test_source_length_uses_the_staged_stride_and_destination_its_own_size(
     worker._build_layer_metadata(caches)
     layout = make_layout(destination_block_ids=[0, 1], decode_block_len=2 * FUSED_BLOCK_BYTES)
 
-    _sources, destinations, lengths = worker._build_transfer_addresses("transfer-0", [0, 1], [0, 1], layout)
+    addresses = worker._build_transfer_addresses("transfer-0", [0, 1], [0, 1], layout)
+    assert addresses is not None
+    _sources, destinations, lengths = addresses
 
     assert lengths[0] == FUSED_BLOCK_BYTES
     assert destinations[1] - destinations[0] == 2 * FUSED_BLOCK_BYTES
@@ -289,11 +295,106 @@ def test_raw_sized_cache_falls_back_to_direct_addresses(worker: MooncakeHeteroge
         "req_blocks": {"d-0": ("transfer-0", [[1]])},
     }
 
-    sources, destinations, lengths = worker._build_transfer_addresses("transfer-0", [2], [1], layout)
+    addresses = worker._build_transfer_addresses("transfer-0", [2], [1], layout)
+    assert addresses is not None
+    sources, destinations, lengths = addresses
 
     assert sources == [single.data_ptr() + 2 * single.stride(0) * single.element_size()]
     assert destinations == [0x2000 + 64]
     assert lengths == [single.stride(0) * single.element_size()]
+
+
+def test_missing_decode_layer_fails_the_whole_request(worker: MooncakeHeterogeneousConnectorWorker) -> None:
+    """A partially described layout must never be reported as a successful push."""
+    caches = make_kv_caches()
+    worker.kv_caches = caches
+    worker._build_layer_metadata(caches)
+    partial = make_layout(destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES)
+    partial["layer_metadata"].pop(LAYER_NAMES[0])
+    worker.adapter = MagicMock()
+    worker.adapter.get_remote_metadata.return_value = partial
+
+    worker.start_load_kv(send_metadata())
+
+    worker.engine.batch_transfer_sync_write.assert_not_called()
+    worker.adapter.mark_transfer_done.assert_called_once_with("transfer-0", ok=False)
+    assert worker.get_transfer_results().finished_sending == {"p-request"}
+
+
+def test_timed_out_transfer_is_abandoned_in_the_adapter(worker: MooncakeHeterogeneousConnectorWorker) -> None:
+    """A timeout must tell the adapter, so late metadata cannot open a dead round."""
+    worker.adapter = MagicMock()
+    worker.adapter.get_remote_metadata.return_value = None
+    worker.adapter.wait_for_metadata.return_value = None
+
+    worker.start_load_kv(send_metadata())
+
+    worker.adapter.abandon_transfer.assert_called_once_with("transfer-0")
+    assert worker.get_transfer_results().finished_sending == {"p-request"}
+
+
+def test_ready_transfer_is_pushed_before_a_missing_one_is_awaited(
+    worker: MooncakeHeterogeneousConnectorWorker,
+) -> None:
+    """A request whose layout already arrived must not queue behind a stalled one."""
+    caches = make_kv_caches()
+    worker.kv_caches = caches
+    worker._build_layer_metadata(caches)
+    ready_layout = make_layout(
+        transfer_id="transfer-ready", destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES
+    )
+    events: list[tuple] = []
+    worker.adapter = MagicMock()
+    worker.adapter.get_remote_metadata.side_effect = (
+        lambda transfer_id: ready_layout if transfer_id == "transfer-ready" else None
+    )
+
+    def _wait(transfer_id, timeout_s, poll_interval_s):
+        events.append(("wait", transfer_id))
+        return None
+
+    def _write(*args, **kwargs):
+        events.append(("write",))
+        return 0
+
+    worker.adapter.wait_for_metadata.side_effect = _wait
+    worker.engine.batch_transfer_sync_write.side_effect = _write
+
+    metadata = MooncakeHeterogeneousConnectorMetadata()
+    metadata.add_send_request("p-missing", "transfer-missing", [0, 1])
+    metadata.add_send_request("p-ready", "transfer-ready", [0, 1])
+
+    worker.start_load_kv(metadata)
+
+    # The ready request is transferred before anything waits on the stalled one.
+    assert events[0] == ("write",)
+
+
+def test_metadata_waits_share_one_deadline(worker: MooncakeHeterogeneousConnectorWorker) -> None:
+    """The batch must not multiply the timeout by the number of stalled requests."""
+    import time as time_module
+
+    worker._metadata_timeout_s = 1.0
+    worker.adapter = MagicMock()
+    worker.adapter.get_remote_metadata.return_value = None
+    timeouts: list[float] = []
+
+    def _wait(transfer_id, timeout_s, poll_interval_s):
+        timeouts.append(timeout_s)
+        time_module.sleep(0.4)
+        return None
+
+    worker.adapter.wait_for_metadata.side_effect = _wait
+    metadata = MooncakeHeterogeneousConnectorMetadata()
+    metadata.add_send_request("p-a", "transfer-a", [0, 1])
+    metadata.add_send_request("p-b", "transfer-b", [0, 1])
+
+    worker.start_load_kv(metadata)
+
+    assert len(timeouts) == 2
+    # The second wait gets what is left of one shared budget, not a fresh timeout.
+    assert timeouts[1] < timeouts[0]
+    assert timeouts[0] <= 1.0
 
 
 def test_start_load_kv_rejects_foreign_metadata(worker: MooncakeHeterogeneousConnectorWorker) -> None:
@@ -319,9 +420,9 @@ def test_successful_push_writes_every_layer_and_reports_finished(worker: Mooncak
     worker.kv_caches = caches
     worker._build_layer_metadata(caches)
     worker.adapter = MagicMock()
-    worker.adapter.wait_for_metadata.return_value = make_layout(
-        destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES
-    )
+    layout = make_layout(destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES)
+    worker.adapter.get_remote_metadata.return_value = layout
+    worker.adapter.wait_for_metadata.return_value = layout
 
     worker.start_load_kv(send_metadata())
 
@@ -340,9 +441,9 @@ def test_failed_push_still_releases_the_request(worker: MooncakeHeterogeneousCon
     worker._build_layer_metadata(caches)
     worker.engine.batch_transfer_sync_write.return_value = -1
     worker.adapter = MagicMock()
-    worker.adapter.wait_for_metadata.return_value = make_layout(
-        destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES
-    )
+    layout = make_layout(destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES)
+    worker.adapter.get_remote_metadata.return_value = layout
+    worker.adapter.wait_for_metadata.return_value = layout
 
     worker.start_load_kv(send_metadata())
 
@@ -357,9 +458,9 @@ def test_transfer_engine_exception_still_reports_failure(worker: MooncakeHeterog
     worker._build_layer_metadata(caches)
     worker.engine.batch_transfer_sync_write.side_effect = RuntimeError("driver boom")
     worker.adapter = MagicMock()
-    worker.adapter.wait_for_metadata.return_value = make_layout(
-        destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES
-    )
+    layout = make_layout(destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES)
+    worker.adapter.get_remote_metadata.return_value = layout
+    worker.adapter.wait_for_metadata.return_value = layout
 
     worker.start_load_kv(send_metadata())
 
@@ -421,9 +522,9 @@ def test_staging_buffers_are_released_after_completion(worker: MooncakeHeterogen
     worker.kv_caches = caches
     worker._build_layer_metadata(caches)
     worker.adapter = MagicMock()
-    worker.adapter.wait_for_metadata.return_value = make_layout(
-        destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES
-    )
+    layout = make_layout(destination_block_ids=[3, 4], decode_block_len=FUSED_BLOCK_BYTES)
+    worker.adapter.get_remote_metadata.return_value = layout
+    worker.adapter.wait_for_metadata.return_value = layout
 
     worker.start_load_kv(send_metadata())
     assert worker._staging["transfer-0"]
