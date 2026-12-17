@@ -511,7 +511,9 @@ MXFP8_SCHEME = MXQuantScheme(
 )
 
 
-def build_msmodelslim_quant_description(source: FixedRandomWeightSource, scheme: MXQuantScheme) -> dict[str, str | int]:
+def build_msmodelslim_quant_description(
+    source: WeightSource, scheme: MXQuantScheme, projection_pattern: str | None = None
+) -> dict[str, str | int]:
     """Build a synthetic ModelSlim recipe from the reduced model's expanded checkpoint metadata."""
     description: dict[str, str | int] = {
         "quant_method": "ascend",
@@ -530,7 +532,12 @@ def build_msmodelslim_quant_description(source: FixedRandomWeightSource, scheme:
         if not param.name.endswith(".weight"):
             continue
         module = param.name.removesuffix(".weight").rsplit(".", 1)[-1]
-        quantized = len(param.shape) == 2 and module not in float_modules and "norm" not in module
+        selected = (
+            re.search(projection_pattern, param.name) is not None
+            if projection_pattern is not None
+            else module not in float_modules and "norm" not in module
+        )
+        quantized = len(param.shape) == 2 and selected
         description[param.name] = scheme.quant_type if quantized else "FLOAT"
     if not any(name.endswith(".weight") and value == scheme.quant_type for name, value in description.items()):
         raise ValueError(f"{source.case_id}: no projection weights selected for {scheme.quant_type}")
@@ -551,11 +558,15 @@ class MXFPWeightSource(WeightSource):
         *,
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
+        base_case: WeightUpdateModelCase | None = None,
+        projection_pattern: str | None = None,
     ) -> None:
-        self._source = FixedRandomWeightSource(case, device, seed=seed)
+        # Reuse the base model's checkpoint layout and any fixed buffers such as PLE.
+        self._source = make_weight_source(base_case, device) if base_case else FixedRandomWeightSource(case, device)
+        self._source.seed = seed
         self._case = case
         self._scheme = scheme
-        self.quant_description = build_msmodelslim_quant_description(self._source, scheme)
+        self.quant_description = build_msmodelslim_quant_description(self._source, scheme, projection_pattern)
 
     @property
     def case_id(self) -> str:
@@ -586,7 +597,7 @@ class MXFPWeightSource(WeightSource):
 
     def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
         with torch.no_grad():
-            for name, tensor in self._source:
+            for name, tensor in self._source.iter_full():
                 if self.quant_description.get(name) != self._scheme.quant_type:
                     yield name, tensor
                     continue
@@ -601,13 +612,10 @@ class MXFPWeightSource(WeightSource):
 
     def write_model_config(self, directory: str | Path) -> None:
         """Write the two files needed to initialize a dummy ModelSlim model."""
-        from huggingface_hub import hf_hub_download
-
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
-        local_config = Path(self._case.model) / "config.json"
-        config = local_config if local_config.is_file() else hf_hub_download(self._case.model, "config.json")
-        shutil.copyfile(config, target / "config.json")
+        asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
+        shutil.copyfile(asset_dir / "config.json", target / "config.json")
         (target / QUANT_DESCRIPTION_FILENAME).write_text(json.dumps(self.quant_description), encoding="utf-8")
 
     def write_checkpoint(self, directory: str | Path) -> None:
@@ -615,6 +623,9 @@ class MXFPWeightSource(WeightSource):
 
         target = Path(directory)
         self.write_model_config(target)
+        if self._case.checkpoint_shard_size_bytes:
+            _write_sharded_safetensors(target, self.iter_full(), self._case.checkpoint_shard_size_bytes)
+            return
         state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
         save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
 
