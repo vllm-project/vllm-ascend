@@ -28,7 +28,7 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
 from vllm_ascend.worker import worker as worker_module
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
@@ -359,7 +359,10 @@ class TestNPUWorker(TestBase):
         mock_ops,
         mock_adapt_patch,
     ):
-        """NPUWorker init maps cache_dtype; default fp16 and custom float32."""
+        """Worker initialization sets cache dtype and decode capacity before runner construction."""
+        self.vllm_config_mock.is_mm_encoder_only = False
+        self.vllm_config_mock.scheduler_config = SimpleNamespace(max_num_seqs=128)
+        self.vllm_config_mock.compilation_config.cudagraph_capture_sizes = []
         cases = (
             # (cache_dtype_str, str_to_torch_map, expected_dtype, enable_sleep_mode)
             (None, {"fp16": torch.float16}, torch.float16, False),
@@ -394,7 +397,10 @@ class TestNPUWorker(TestBase):
 
                 from vllm_ascend.worker.worker import NPUWorker
 
-                with patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", dtype_map or {}):
+                with (
+                    patch("vllm.utils.torch_utils.STR_DTYPE_TO_TORCH_DTYPE", dtype_map or {}),
+                    patch("vllm_ascend.utils._potential_max_tokens", None),
+                ):
                     worker = NPUWorker(
                         vllm_config=self.vllm_config_mock,
                         local_rank=self.local_rank,
@@ -402,6 +408,7 @@ class TestNPUWorker(TestBase):
                         distributed_init_method=self.distributed_init_method,
                         is_driver_worker=self.is_driver_worker,
                     )
+                    self.assertEqual(get_potential_max_tokens(), 128)
 
                 self.assertEqual(worker.cache_dtype, expected_dtype)
                 mock_adapt_patch.assert_called()

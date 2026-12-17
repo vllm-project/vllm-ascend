@@ -56,6 +56,7 @@ def _load_production():
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
         "UniformTypeKVCacheSpecs": _UniformSpecs,
+        "KVCacheGroup": _NativeKVCacheGroup,
         "kvi": SimpleNamespace(KVCacheGroup=_NativeKVCacheGroup),
         "hashlib": hashlib,
         "json": json,

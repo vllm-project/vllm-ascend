@@ -1,0 +1,9 @@
+pr: 26172
+entries:
+  - category: performance
+    text: >-
+      In a single-card Ascend 950DT benchmark using MiniMax-M3.1-Flash TP4 × DP4
+      decode shapes, embedding lookup and masking took about 36.5% less time
+      in compiled mode and 0.8–1.8% more time in eager mode.
+    model: MiniMax-M3.1-Flash
+    hardware: [A5]
