@@ -45,11 +45,7 @@ The validated mode uses one read per question. Packed reads require a FlashAtten
 Use an environment that supplies Transformers 5.23.0 and the vLLM revision in the table.
 
 ```bash
-vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 \
-    --revision 23d5cfcfa6df559b92b1d4be81c7d980055f829e \
-    --served-model-name nemotron-decision --dtype bfloat16 --enforce-eager \
-    --max-model-len 32768 --max-num-batched-tokens 32768 --max-num-seqs 32 \
-    --no-enable-chunked-prefill --no-enable-prefix-caching
+vllm serve nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --max-model-len 32768 --max-num-batched-tokens 32768
 ```
 
 The public JevBench split at `609a664e` returned 211/231 correct (91.34%), matching the aggregate published by NVIDIA for BF16 with separate question reads on RTX PRO 6000. All 231 requests completed.
