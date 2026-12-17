@@ -56,7 +56,7 @@ permissions:
   checks: write
   contents: read
   issues: write
-  pull-requests: read
+  pull-requests: write
   statuses: write
 
 concurrency:
@@ -304,7 +304,7 @@ jobs:
           CHECK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
           HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
-          TARGET_URL: ${{ steps.inputs.outputs.target_url }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           UNCLAIMED_OUT: ${{ runner.temp }}/unclaimed_files.txt
           SELF_OWNED_OUT: ${{ runner.temp }}/self_owned_files.txt
           APPROVAL_FAILURES_OUT: ${{ runner.temp }}/approval_failures.txt

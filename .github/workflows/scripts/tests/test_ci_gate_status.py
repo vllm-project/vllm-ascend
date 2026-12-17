@@ -566,6 +566,16 @@ class TestReport:
         assert "Self-owned files" in report
         assert "vllm_ascend/b.py (@author)" in report
 
+    def test_suite_status_links_to_workflow_run_when_target_url_present(self):
+        suites = {"ci-basic": cgs.SuiteInput(state="failure", target_url="https://example/runs/50021629092")}
+        gate = cgs.GateInput(
+            labels=set(),
+            suites=suites,
+            context_facts=source_facts(non_ut_src="false", src="false"),
+        )
+        report = cgs.render_report(cgs.build_verdict(gate), gate, "https://example/runs/gate")
+        assert "`ci-basic` | [failure](https://example/runs/50021629092)" in report
+
 
 class TestCodeownerNoticeReaders:
     """Pin env wiring for SELF_OWNED_OUT, IGNORED_OUT, and APPROVAL_FAILURES_OUT."""
