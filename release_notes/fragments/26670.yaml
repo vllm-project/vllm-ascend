@@ -1,0 +1,3 @@
+section: Bug Fixes
+notes:
+  - Keep Qwen4-Exp ``AscendTextGatedResidual`` ``FRACTAL_NZ`` dispatch dynamic under ``torch.compile`` so ``M=8192`` tracing no longer statically folds away the decomposed ACLGraph Decode path.
