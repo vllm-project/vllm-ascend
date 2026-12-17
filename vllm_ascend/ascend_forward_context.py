@@ -30,6 +30,7 @@ class MoECommType(Enum):
     MC2 = 1
     ALLTOALL = 2
     FUSED_MC2 = 3
+    MOONEP_SHMEM = 4
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
@@ -343,6 +344,24 @@ def get_standard_mc2_capacity(tp_size: int):
     return min(capacity, _MC2_TOKENS_PER_RANK_LIMIT * tp_size)
 
 
+_moonep_tokens_capacity: int | None = None
+
+
+def set_moonep_tokens_capacity(vllm_config) -> None:
+    """Size symmetric buffers for the larger of the scheduler and configured capture limits."""
+    global _moonep_tokens_capacity
+    if _moonep_tokens_capacity is not None:
+        return
+    max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    if vllm_config.compilation_config.cudagraph_capture_sizes:
+        max_num_tokens = max(max_num_tokens, vllm_config.compilation_config.max_cudagraph_capture_size)
+    _moonep_tokens_capacity = int(max_num_tokens)
+
+
+def get_moonep_tokens_capacity():
+    return _moonep_tokens_capacity
+
+
 def set_mc2_mask(vllm_config, device):
     global _reserved_mc2_mask
     if _reserved_mc2_mask is not None:
@@ -480,6 +499,22 @@ def select_moe_comm_method(
         is_moe = is_moe_model(vllm_config)
     if not is_moe:
         return None
+
+    if getattr(get_ascend_config(), "enable_moonep", False):
+        if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size <= 1:
+            raise RuntimeError("MoonEP requires expert parallel over more than one rank")
+        if getattr(vllm_config, "lora_config", None) is not None:
+            raise NotImplementedError("MoonEP Slot does not support MoE LoRA")
+        capacity = get_moonep_tokens_capacity()
+        if capacity is None or num_tokens > capacity:
+            raise RuntimeError(f"MoonEP step has {num_tokens} tokens, SHMEM capacity is {capacity}")
+        logger.debug(
+            "MoE comm method selected: method=%s, num_tokens=%d, moonep_capacity=%d",
+            MoECommType.MOONEP_SHMEM,
+            num_tokens,
+            capacity,
+        )
+        return MoECommType.MOONEP_SHMEM
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy

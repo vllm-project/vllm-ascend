@@ -127,6 +127,9 @@ def sparse_flash_mla(q: torch.Tensor, **kwargs):
     _drop_paged_kv_cu_seqlens(kwargs)
     _add_compressed_kv_lengths(kwargs)
     _ensure_sinks(kwargs)
+    # CANN DSL requires an exact Tensor type. Keep the caller's storage for graph replay.
+    if isinstance(kwargs["sinks"], torch.nn.Parameter):
+        kwargs["sinks"] = kwargs["sinks"].detach()
     attention_op, _ = _get_sparse_flash_mla_ops()
     return attention_op(q, **kwargs)
 
