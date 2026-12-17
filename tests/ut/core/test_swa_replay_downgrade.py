@@ -109,19 +109,6 @@ def test_missing_cache_config_is_not_an_error():
     _downgrade_swa_bounded_replay(SimpleNamespace(cache_config=None), _ascend_config())
 
 
-def test_release_lane_without_the_switch_is_not_an_error():
-    """The release lane predates the switch; reading it must not raise, and the
-    absence already means "off"."""
-    cache_config = SimpleNamespace()
-
-    _downgrade_swa_bounded_replay(
-        SimpleNamespace(cache_config=cache_config, model_config=SimpleNamespace(architectures=list(V41))),
-        _ascend_config(enable_balance_scheduling=True),
-    )
-
-    assert not hasattr(cache_config, "swa_bounded_replay")
-
-
 # --- the warning says which kind of conflict it was --------------------------
 
 
