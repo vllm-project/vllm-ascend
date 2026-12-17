@@ -362,6 +362,21 @@ class TestMemcachePCPDCP(unittest.TestCase):
         config.model_config.revision = "different-revision"
         self.assertNotEqual(namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes), expected)
 
+    def test_attention_only_layout_ignores_stale_mamba_block_size(self):
+        scheduler, worker = self.config(), self.config()
+        scheduler.cache_config.mamba_block_size = None
+        worker.cache_config.mamba_block_size = 32
+        groups = self.groups(mamba=False)
+        attention = SimpleNamespace(kv_cache_specs={"attention": groups[0].kv_cache_spec})
+        sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)
+        namespace = self.production["_cp_layout_namespace"]
+        for global_groups in ((attention,), ()):
+            with self.subTest(global_groups=global_groups):
+                kv = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=global_groups)
+                self.assertEqual(namespace(scheduler, kv, sizes), namespace(worker, kv, sizes))
+        self.assertIsNone(scheduler.cache_config.mamba_block_size)
+        self.assertEqual(worker.cache_config.mamba_block_size, 32)
+
     def test_projected_mamba_groups_ignore_process_local_block_size(self):
         scheduler, worker = self.config(), self.config()
         scheduler.cache_config.mamba_block_size = 143360
@@ -407,17 +422,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
         empty.dcp_sharded = False
         stage = SimpleNamespace(kv_cache_groups=[groups[0], empty], global_kv_cache_groups=global_groups)
         self.assertEqual(self.production["infer_group_block_sizes"](16, stage.kv_cache_groups, dcp_size=8), sizes)
-        # Preserve the old writer's hash input when it already used the resolved span.
-        hashed_spans = []
-
-        def record_hash(config):
-            if hasattr(config, "mamba_block_size"):
-                hashed_spans.append(config.mamba_block_size)
-            return _config_hash(config)
-
-        with patch.dict(self.production, hash_config=record_hash):
-            expected = namespace(worker, kv, sizes)
-        self.assertEqual(hashed_spans, [32])
+        # Captured on 42858fd61 with this fixture's writer span of 32 and group sizes [128, 32].
+        expected = "memcache-cp-v2:1f1da5ea77463b5c1a7a2210b7ad77b5fc3e770f6585d7780fd8296470bf4b1f"
+        self.assertEqual(namespace(worker, kv, sizes), expected)
         self.assertEqual(namespace(scheduler, kv, sizes), expected)
         self.assertEqual(namespace(worker, stage, sizes), expected)
         stage.global_kv_cache_groups = ()
