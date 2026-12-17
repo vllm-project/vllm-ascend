@@ -65,7 +65,6 @@ Refer to [using Docker](../../getting_started/installation.md#installation-prebu
       -v /root/host:/root/host  \
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
-      -v /etc/hixlep:/etc/hixlep \
       -v /root/.cache:/root/.cache \
       -it $IMAGE bash
     ```
@@ -332,7 +331,7 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 | Prefill | 0 | 1 | 1 | 30060 | 55440 |
 | Decode | 1 | 1 | 1 | 30050 | 56460 |
 
-The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM Ascend version on both sides and keep their KV transfer topology settings consistent.
+Set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in both services for automatic UB endpoint discovery, as described in the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration). Use the same vLLM Ascend version on both sides and keep their KV transfer topology settings consistent.
 
 Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
@@ -355,6 +354,7 @@ local_ip="<LOCAL_SERVICE_IP>"
 
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=0
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -412,7 +412,6 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
     "kv_port": "55440",
     "engine_id": "4",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {"dp_size": 1, "tp_size": 1},
       "decode": {"dp_size": 1, "tp_size": 1}
     }
@@ -433,7 +432,7 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and the `/etc/hixlep` resources.
+If P does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30060`, Mooncake port `55440`, and UB communication resources.
 
 #### 5.2.2 Decode Service
 
@@ -448,6 +447,7 @@ local_ip="<LOCAL_SERVICE_IP>"
 
 export VLLM_USE_MODELSCOPE=True
 export ASCEND_RT_VISIBLE_DEVICES=1
+export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -506,7 +506,6 @@ vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
     "kv_port": "56460",
     "engine_id": "6",
     "kv_connector_extra_config": {
-      "ascend_local_comm_res_path": "/etc/hixlep",
       "prefill": {"dp_size": 1, "tp_size": 1},
       "decode": {"dp_size": 1, "tp_size": 1}
     }
@@ -527,7 +526,7 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and the `/etc/hixlep` resources.
+If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30050`, Mooncake port `56460`, and UB communication resources.
 
 #### 5.2.3 Proxy and Functional Verification
 
@@ -581,7 +580,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     | Prefill | 4,5 | 2 | 1 | 30060 | 55440 |
     | Decode | 6,7 | 2 | 1 | 30050 | 56460 |
 
-    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
+    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
 
     Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
@@ -917,7 +916,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     ##### Prepare LocalService
 
-    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for physical NPUs `0` and `1`.
+    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Keep automatic UB discovery enabled for physical NPUs `0` and `1`.
 
     This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
 
@@ -958,7 +957,6 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
       "kv_port": "55440",
       "engine_id": "4",
       "kv_connector_extra_config": {
-        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
@@ -1002,7 +1000,6 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
       "kv_port": "56460",
       "engine_id": "6",
       "kv_connector_extra_config": {
-        "ascend_local_comm_res_path": "/etc/hixlep",
         "connectors": [
           {
             "kv_connector": "MooncakeConnectorV2",
