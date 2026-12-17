@@ -41,6 +41,7 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    get_dcp_pool_storage_formats,
     get_group_layer_layouts,
     legacy_group_view,
 )
@@ -113,6 +114,23 @@ from vllm_ascend.models.step5.cache_config import (
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 from vllm_ascend.utils import vllm_version_is
+
+
+@dataclass
+class _DCPPoolKVCacheGroup(KVCacheGroup):
+    # Core projects kv_cache_specs onto each PP stage with dataclasses.replace.
+    # Preserve the global layout for matching reader and writer namespaces.
+    pool_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
+
+
+def _annotate_dcp_pool_groups(groups: list[KVCacheGroup]) -> list[KVCacheGroup]:
+    return [
+        _DCPPoolKVCacheGroup(
+            **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
+            pool_specs=tuple(dict.fromkeys(group.kv_cache_specs.values())),
+        )
+        for group in groups
+    ]
 
 
 @dataclass
@@ -250,6 +268,16 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
+            elif (
+                getattr(vllm_config, "kv_transfer_config", None) is not None
+                and any(
+                    isinstance(getattr(layer.spec, "dcp_pool_storage_format", None), str)
+                    for layer in kv_cache_spec.values()
+                )
+                and vllm_config.parallel_config.pipeline_parallel_size > 1
+                and vllm_config.parallel_config.decode_context_parallel_size > 1
+            ):
+                groups = _annotate_dcp_pool_groups(groups)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -657,6 +685,12 @@ def _attach_transfer_and_speculation_metadata(
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     kv_cache_config.kv_transfer_config = kv_transfer_config
+    if kv_transfer_config is not None and any(
+        hasattr(group, "kv_cache_spec") for group in kv_cache_config.kv_cache_groups
+    ):
+        # A legacy scheduler view can keep only the first spec in each uniform group.
+        # Its namespace must still describe every page stored by the workers.
+        kv_cache_config.dcp_pool_storage_formats = get_dcp_pool_storage_formats(kv_cache_config)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups

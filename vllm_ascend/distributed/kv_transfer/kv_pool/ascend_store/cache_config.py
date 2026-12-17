@@ -15,6 +15,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
+    get_group_physical_specs,
 )
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
@@ -212,9 +213,7 @@ def infer_group_block_sizes(
             # A PP stage may own no layers of this group, but still builds its lookup keys.
             block_sizes.append(group.block_size * (dcp_size if group.dcp_sharded else 1))
             continue
-        spec = get_group_layout(group)
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = next(iter(spec.kv_cache_specs.values()))
+        spec = next(iter(get_group_physical_specs(group)))
         # Mamba is head-sharded, not token-sharded. Older vLLM specs do not
         # declare dcp_sharded; preserve their attention behavior explicitly.
         token_sharded = not isinstance(spec, MambaSpec) and getattr(spec, "dcp_sharded", True)

@@ -1,0 +1,6 @@
+pr: 26427
+entries:
+  - category: feature
+    text: GLM-5.3-Flash on Ascend 950DT can transfer sharded KPool pages from Prefill to DCP1 Decode using Mooncake V2 Pull or Push, including Pull across two Prefill pipeline stages.
+  - category: bugfix
+    text: GLM-5.3-Flash uses separate MemCache keys for sharded and replicated KPool pages so a layout change cannot reuse incompatible indexer data.

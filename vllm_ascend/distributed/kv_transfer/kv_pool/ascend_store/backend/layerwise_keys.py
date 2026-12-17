@@ -12,7 +12,9 @@ from typing import Any
 
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats, get_group_physical_specs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
@@ -24,6 +26,13 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
     # Core can rewrite CacheConfig.block_size after workers are spawned.
     # Use the resolved group specs, never worker-local layer membership.
     cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    # With local APC off, scheduler and worker defaults can disagree. Hash
+    # the resolved recurrent checkpoint span shared by the pool clients.
+    for group in getattr(kv_cache_config, "kv_cache_groups", None) or ():
+        spec = next(iter(get_group_physical_specs(group)), None)
+        if isinstance(spec, MambaSpec):
+            cache.mamba_block_size = spec.block_size
+            break
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)
@@ -46,6 +55,8 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
         partitions,
         block_sizes,
     )
+    if parallel.decode_context_parallel_size > 1:
+        identity = (*identity, *get_dcp_pool_storage_formats(kv_cache_config))
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
