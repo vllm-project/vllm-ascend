@@ -25,7 +25,7 @@ PAGE_SIZE = 128
 OPERATOR_MODULE = "flash_attn_npu_3"
 
 
-def supports_a3_mla_window() -> bool:
+def _supports_split_query() -> bool:
     # Older 910 wheels export the same Python APIs but cannot execute split Q/Qv.
     try:
         return Version(version("flash-attn-npu")) >= Version("0.5.1.post1")
@@ -91,58 +91,36 @@ class A3MLAConfig:
             raise ValueError("query capacity must be nonnegative")
 
 
-def _supports_k3_dspark_dcp(impl, is_draft: bool) -> bool:
-    cfg = impl.vllm_config
-    spec = cfg.speculative_config
-    if spec is None or spec.method != "dspark" or not impl.use_dcp or impl.sliding_window is not None:
-        return False
-    # K3 constructs target layers with the nested kimi_linear config. Match
-    # the original target instead of inferring its identity from layer flags.
-    target = spec.target_model_config
-    draft = spec.draft_model_config
-    return (
-        target is not None
-        and target.architecture == "KimiK3ForConditionalGeneration"
-        and draft is not None
-        and "K3DSparkModel" in (draft.architectures or ())
-        and cfg.kv_transfer_config is None
-        and spec.target_parallel_config is not None
-        and spec.target_parallel_config.prefill_context_parallel_size == 1
-        and not spec.enable_adaptive_verification
-        and (is_draft or not impl.is_draft_model)
-        and supports_a3_mla_window()
-    )
-
-
 def supports_a3_mla(
     impl, *, is_a3: bool, is_draft: bool, supports_pd_layout: Callable[[Any], bool], dflash_draft_window: bool = False
 ) -> bool:
     """Static selection before cache allocation; no tensor-content reads."""
-    if not is_a3:
+    if not is_a3 or impl.use_pcp:
         return False
     cfg = impl.vllm_config
-    model_type = cfg.model_config.hf_config.model_type
-    if model_type == "kimi_k31":
-        spec = cfg.speculative_config
-        if not is_draft or spec is None:
-            return False
-        if spec.method == "dflash":
-            if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
-                return False
-        elif spec.method != "dspark":
-            return False
-    elif model_type not in ("kimi_k3", "kimi_linear") or not _supports_k3_dspark_dcp(impl, is_draft):
-        return False
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
         return False
     if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16) or impl.enable_kv_nz:
         return False
-    # Split DCP must understand the provider's separate Q/KV components and
-    # normalize empty local rows before merging their LSE contributions.
-    if impl.use_dcp and not getattr(impl, "supports_split_query_dcp", False):
-        return False
-    if impl.use_pcp or cfg.parallel_config.pipeline_parallel_size != 1:
-        return False
+    if impl.use_dcp:
+        # DCP shards full history, including the current token for ordinary
+        # decode. A window cannot be applied independently on each rank.
+        if impl.sliding_window is not None or dflash_draft_window:
+            return False
+        if not getattr(impl, "supports_split_query_dcp", False) or not _supports_split_query():
+            return False
+    else:
+        # Keep the existing non-DCP draft selection.
+        if not is_draft or cfg.model_config.hf_config.model_type != "kimi_k31":
+            return False
+        spec = cfg.speculative_config
+        if spec is None or cfg.parallel_config.pipeline_parallel_size != 1:
+            return False
+        if spec.method == "dflash":
+            if not dflash_draft_window or not _supports_split_query():
+                return False
+        elif spec.method != "dspark":
+            return False
     # The caller shares A5's component-major cache transfer gate. Keep this
     # provider boundary independent of vLLM's cache/connector imports.
     if not supports_pd_layout(cfg):

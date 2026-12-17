@@ -705,6 +705,24 @@ def test_dcp_one_keeps_original_single_attention_contract(runtime, causal):
     assert not flash.adapter.config.return_softmax_lse
 
 
+@pytest.mark.parametrize("rank,expected", [(0, [4, 4, 5]), (1, [0, 1, 4])])
+def test_a3_dcp_ordinary_decode_includes_current_token(runtime, monkeypatch, rank, expected):
+    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
+    adapter = a3.A3MLAAdapter(
+        a3.A3MLAConfig(8, 0.125, dtype=torch.float16),
+        None,
+        lambda *args, **kwargs: torch.zeros(32, dtype=torch.uint8),
+    )
+    builder = runtime.builder(size=2, rank=rank, interleave=4, a3_adapter=adapter, speculative=False)
+    data = common([4, 5, 9], [1, 1, 1], causal=True)
+    flash = builder.build(data, 3, 3, False)
+    assert flash.current is None
+    assert flash.adapter.config.mask_mode == 0
+    assert flash.cache_lens[:3].tolist() == expected
+    assert flash.output_mask.tolist() == [length == 0 for length in expected]
+
+
 @pytest.mark.parametrize("causal", [False, True])
 def test_a3_dcp_reuses_only_noncausal_device_lengths(runtime, monkeypatch, causal):
     a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
