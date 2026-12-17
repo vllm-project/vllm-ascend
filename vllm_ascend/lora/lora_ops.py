@@ -20,8 +20,6 @@ from typing import Any
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-
 try:
     import triton  # type: ignore[import-untyped]
     import triton.language as tl  # type: ignore[import-untyped]
@@ -338,11 +336,6 @@ def _lora_is_capturing() -> bool:
             if bool(getattr(get_forward_context(), "capturing", False)):
                 return True
         except RuntimeError:
-            pass
-        try:
-            if bool(getattr(_EXTRA_CTX, "capturing", False)):
-                return True
-        except (AssertionError, AttributeError, RuntimeError):
             pass
     try:
         npu = getattr(torch, "npu", None)

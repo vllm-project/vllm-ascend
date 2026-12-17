@@ -88,11 +88,11 @@ def test_fia_workspace_is_owned_and_reused_by_selected_graph(draft, prefill):
             mla_cp,
             "_EXTRA_CTX",
             SimpleNamespace(
-                capturing=True,
                 is_draft_model=draft,
                 is_draft_model_prefill=prefill,
             ),
         ),
+        patch.object(mla_cp, "is_full_graph_capturing", return_value=True),
         patch.object(updatable_graph, "_ACTIVE_GRAPH", SimpleNamespace(get=lambda: selected)),
         patch.object(
             mla_cp.torch_npu,
