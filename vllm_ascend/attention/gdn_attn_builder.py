@@ -413,10 +413,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # Require them to opt in explicitly.
         return type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
 
-    def can_reuse_metadata(self, block_table: torch.Tensor, full_decode_rows: int | None) -> bool:
-        """Check reuse for this batch before the runner skips a group's build."""
-        return self.supports_update_block_table
-
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
     ) -> torch.Tensor:
@@ -921,10 +917,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             actual_request_count,
             graph_request_count,
         )
-        # Idle steps skip the decode descriptor, but a captured graph still
-        # references the lengths from its last live batch.
-        if actual_request_count == 0 and self.non_spec_actual_seq_lengths is not None:
-            self.non_spec_actual_seq_lengths[: graph_request_count + 1].zero_()
 
     def _build_fused_metadata(
         self,

@@ -4,6 +4,6 @@ entries:
     hardware: [A3, A5]
     model: Kimi-K3.1-Pro
     text: >-
-      Kimi K3.1 Pro with HiSparse and `FULL_DECODE_ONLY` now uses less CPU
-      work to prepare single-token decode steps across compatible KDA cache
-      groups when prefix caching and speculative decoding are disabled.
+      Kimi K3.1 Pro now reuses attention metadata across compatible
+      KDA cache groups to reduce CPU overhead during prefill and
+      decode, with or without HiSparse.

@@ -17,6 +17,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
+from tests.ut.core.test_paired_sfa_cache import make_specs as make_paired_sfa_specs
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.ops.test_gdn_attn_builder import (
     BatchSpec,
@@ -30,6 +31,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_groups
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.utils import vllm_version_is
@@ -59,6 +61,7 @@ class _MetadataState(SimpleNamespace):
     _check_finegrained_tp_idle_graph_step = AscendMambaHybridModelState._check_finegrained_tp_idle_graph_step
     _uses_global_mamba_pcp = AscendMambaHybridModelState._uses_global_mamba_pcp
     mamba_prefix_caching = AscendMambaHybridModelState.mamba_prefix_caching
+    _get_aligned_state_index_views = AscendMambaHybridModelState._get_aligned_state_index_views
     with_idle_dp_attn_metadata = AscendMambaHybridModelState.with_idle_dp_attn_metadata
 
 
@@ -1550,9 +1553,6 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         _get_mamba_group_info=MagicMock(return_value=(list(range(24)), None)),
         _ensure_align_ctx=MagicMock(return_value=SimpleNamespace(compute_aligned_state_indices=gather)),
     )
-    state._get_aligned_state_index_views = lambda values: AscendMambaHybridModelState._get_aligned_state_index_views(
-        state, values
-    )
     batch = SimpleNamespace(
         num_reqs=4,
         num_reqs_after_padding=6,
@@ -1589,27 +1589,74 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         assert model_metadata.num_accepted_tokens.tolist() == [3, 4, 2, 1, 1, 1]
 
 
-def test_kimi_kda_graph_reuses_request_metadata_and_refreshes_group_states():
-    """Exercise the Kimi HiSparse layout with stale padding and new source allocations."""
-    rows, num_groups = 8, 69
+@pytest.fixture(params=["none", "align"])
+def kda_cache_mode(request, monkeypatch):
+    # Exercise the portable APC path on CPU. The fused builder needs an NPU.
+    if request.param == "align":
+        monkeypatch.setattr(
+            AscendGDNHostMetadataBuilder,
+            "_build_fused_metadata",
+            AscendGDNAttentionMetadataBuilder._build_fused_metadata,
+        )
+    return request.param
+
+
+@pytest.mark.parametrize("hisparse", [False, True], ids=["paired-sfa", "hisparse"])
+def test_kimi_kda_graph_reuses_request_metadata_and_refreshes_group_states(kda_cache_mode, hisparse):
+    """Check request sharing and per-group state updates in both Kimi KDA layouts."""
+    rows = 8
     config = _make_vllm_config(
-        max_num_seqs=rows, max_num_batched_tokens=rows, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+        max_num_seqs=rows,
+        max_num_batched_tokens=rows,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        mamba_cache_mode=kda_cache_mode,
     )
-    state = _MetadataState(vllm_config=config, max_model_len=64, prefix_caching=False, _align_mode=False)
-    spec = _mamba_spec()
-    names = [f"kda.{i}" for i in range(num_groups)]
+    if hisparse:
+        cache_groups = [KVCacheGroupSpec([f"kda.{i}"], _mamba_spec()) for i in range(69)]
+    else:
+        config.attention_config = AttentionConfig(hisparse_config=None)
+        config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        specs = make_paired_sfa_specs()
+        for name, layer_spec in specs.items():
+            if isinstance(layer_spec, MambaSpec):
+                specs[name] = replace(layer_spec, mamba_cache_mode=kda_cache_mode)
+        # Only the KDA groups consume GDN metadata. The first group owns MLA and Indexer.
+        _, *cache_groups = paired_sfa_cache_groups(config, specs)
+        assert [len(group.layer_names) for group in cache_groups] == [23, 23, 23]
+
+    num_groups = len(cache_groups)
+    spec = cache_groups[0].kv_cache_spec
+    max_len = 4 * spec.block_size
+    apc = kda_cache_mode == "align"
+    state = _MetadataState(vllm_config=config, max_model_len=max_len, prefix_caching=apc, _align_mode=apc)
+    if apc:
+        # Stand in for the runner's single all-group gather on the NPU.
+        def gather(seq_lens, num_reqs):
+            columns = ((seq_lens[:num_reqs] - 1) // spec.block_size).clamp(min=0)
+            return tables[:, torch.arange(num_reqs), columns].unsqueeze(-1).contiguous()
+
+        ctx = SimpleNamespace(compute_aligned_state_indices=MagicMock(side_effect=gather))
+        state._get_mamba_group_info = lambda _: (list(range(num_groups)), spec)
+        state._ensure_align_ctx = lambda *_: ctx
     config.compilation_config.static_forward_context = {
-        name: SimpleNamespace(use_contiguous_conv_indices=True) for name in names
+        name: SimpleNamespace(use_contiguous_conv_indices=True) for group in cache_groups for name in group.layer_names
     }
-    builders = [KimiKDAHostMetadataBuilder(spec, [name], config, torch.device("cpu")) for name in names]
-    reference = KimiKDAHostMetadataBuilder(spec, [names[0]], config, torch.device("cpu"))
-    groups = [
-        [attn_utils.AttentionGroup(KimiKDAHostMetadataBackend, [name], spec, i, metadata_builders=[builder])]
-        for i, (name, builder) in enumerate(zip(names, builders))
+    builders = [
+        KimiKDAHostMetadataBuilder(group.kv_cache_spec, group.layer_names, config, torch.device("cpu"))
+        for group in cache_groups
     ]
-    kv_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)] * num_groups)
+    groups = [
+        [
+            attn_utils.AttentionGroup(
+                KimiKDAHostMetadataBackend, group.layer_names, group.kv_cache_spec, i, metadata_builders=[builder]
+            )
+        ]
+        for i, (group, builder) in enumerate(zip(cache_groups, builders))
+    ]
+    reference = KimiKDAHostMetadataBuilder(spec, cache_groups[0].layer_names, config, torch.device("cpu"))
+    kv_config = SimpleNamespace(kv_cache_groups=cache_groups)
     slots = torch.zeros(num_groups, rows, dtype=torch.int64)
-    common = create_common_attn_metadata(BatchSpec([64] * rows, [1] * rows), spec.block_size, torch.device("cpu"))
+    common = create_common_attn_metadata(BatchSpec([max_len] * rows, [1] * rows), spec.block_size, torch.device("cpu"))
     batch = SimpleNamespace(
         num_reqs_after_padding=rows,
         num_tokens_after_padding=rows,
@@ -1631,12 +1678,17 @@ def test_kimi_kda_graph_reuses_request_metadata_and_refreshes_group_states():
             state, batch, mode, tables, slots, groups, kv_config, capture, use_pcp_padding=False
         )
 
-    physical = torch.arange(1, num_groups * rows + 1, dtype=torch.int32).view(num_groups, rows)
+    pages = 4 if apc else 1
+    physical = torch.arange(1, num_groups * rows * pages + 1, dtype=torch.int32).view(num_groups, rows, pages)
+    b = spec.block_size
+    lengths = torch.tensor([b - 1, b, b + 1, 2 * b - 1, 2 * b, 2 * b + 1, 3 * b - 1, 3 * b], dtype=torch.int32)
     for step, order in enumerate([range(rows), [7, 0, 3], [], range(rows)]):
         count = len(order)
         batch.num_reqs = batch.num_tokens = count
-        tables = torch.full((num_groups, rows, 1), -99, dtype=torch.int32)
-        tables[:, :count, 0] = physical[:, list(order)] + step * 1000
+        tables = torch.full_like(physical, -99)
+        tables[:, :count] = physical[:, list(order)] + step * 1000
+        batch.seq_lens.zero_()
+        batch.seq_lens[:count] = lengths[list(order)] + step
         capture = step == 0
         mode = CUDAGraphMode.NONE if capture else CUDAGraphMode.FULL
         updater = builders[0].graph_state_updater
@@ -1651,13 +1703,17 @@ def test_kimi_kda_graph_reuses_request_metadata_and_refreshes_group_states():
         assert len(writes) == num_groups - 1 and not any(callable(item) for item in writes)
         if capture:
             captured = result
-        expected = tables[:, :, 0].clone()
-        expected[:, count:] = NULL_BLOCK_ID
-        shared = captured[names[0]].non_spec_decode_metadata
-        assert shared.actual_seq_lengths.tolist() == [0] + [1] * count + [0] * (rows - count)
-        assert shared.causal_conv1d.query_start_loc.tolist() == [min(i, count) for i in range(rows + 1)]
-        for i, name in enumerate(names):
+        if apc:
+            assert ctx.compute_aligned_state_indices.call_count == step + 1
+        expected = torch.full((num_groups, rows), NULL_BLOCK_ID, dtype=torch.int32)
+        columns = (batch.seq_lens[:count] - 1) // spec.block_size if apc else 0
+        expected[:, :count] = tables[:, torch.arange(count), columns]
+        shared_query = captured[cache_groups[0].layer_names[0]].non_spec_query_start_loc
+        assert shared_query.tolist() == [min(i, count) for i in range(rows + 1)]
+        for i, group in enumerate(cache_groups):
+            name = group.layer_names[0]
             current = result[name]
+            assert all(result[layer] is current for layer in group.layer_names)
             inputs = common.replace(block_table_tensor=tables[i], slot_mapping=slots[i], num_actual_tokens=count)
             independent = (
                 reference.build_for_cudagraph_capture(inputs)
@@ -1668,52 +1724,71 @@ def test_kimi_kda_graph_reuses_request_metadata_and_refreshes_group_states():
             indices = current.non_spec_state_indices_tensor
             assert torch.equal(indices, expected[i])
             assert indices.data_ptr() == captured[name].non_spec_state_indices_tensor.data_ptr()
-            assert current.non_spec_query_start_loc.data_ptr() == shared.causal_conv1d.query_start_loc.data_ptr()
+            assert current.non_spec_query_start_loc.data_ptr() == shared_query.data_ptr()
             for metadata in (captured[name], current):
                 decode = metadata.non_spec_decode_metadata
                 if decode is not None:
                     assert decode.causal_conv1d.cache_indices.data_ptr() == indices.data_ptr()
-                    assert decode.actual_seq_lengths.data_ptr() == shared.actual_seq_lengths.data_ptr()
+                    assert decode.causal_conv1d.query_start_loc.data_ptr() == shared_query.data_ptr()
 
-    # A wider source and a strided column cannot join the same batched write.
-    mixed = list(tables.unbind())
-    mixed[1] = torch.tensor([[41, 0]], dtype=torch.int32).repeat(rows, 1)
-    mixed[2] = mixed[1][:, :1]
-    result = prepare(CUDAGraphMode.FULL, tuple(mixed))
-    assert len({m.non_spec_query_start_loc.data_ptr() for m in result.values()}) == 3
-    for i in (1, 2):
-        assert result[names[i]].non_spec_state_indices_tensor.tolist() == [41] * rows
-
-    # Even a single-token batch can be an eager step or a first-token prefill.
-    for mode, prefill in [(CUDAGraphMode.NONE, False), (CUDAGraphMode.FULL, True)]:
+    # Both eager decode and first-token prefill share the request split.
+    for prefill in (False, True):
         batch.is_prefilling_np[:] = prefill
-        batch.seq_lens.fill_(1 if prefill else 64)
+        batch.seq_lens.fill_(1 if prefill else max_len)
         with patch.object(gdn_attn_builder, "_split_gdn_batch", wraps=gdn_attn_builder._split_gdn_batch) as split:
-            result = prepare(mode, tables.unbind())
-        assert split.call_count == num_groups
+            result = prepare(CUDAGraphMode.NONE, tables.unbind())
+        split.assert_called_once()
         assert all(m.num_prefills == (rows if prefill else 0) for m in result.values())
 
 
-@pytest.mark.parametrize("reason", ["speculation", "align", "pcp", "eager", "checkpoint"])
-def test_kimi_kda_incompatible_config_keeps_group_local_metadata(reason):
+@pytest.mark.parametrize(
+    "seq_lens, query_lens, drafts, graph_mode",
+    [
+        pytest.param([17, 34], [1, 1], None, CUDAGraphMode.NONE, id="eager"),
+        pytest.param([1, 12], [1, 12], None, CUDAGraphMode.NONE, id="prefill"),
+        pytest.param([17, 12], [1, 4], None, CUDAGraphMode.NONE, id="decode-prefill"),
+        pytest.param([17, 34], [3, 3], [2, 2], CUDAGraphMode.FULL_DECODE_ONLY, id="spec-graph"),
+        pytest.param([17, 34], [1, 5], [0, -1], CUDAGraphMode.NONE, id="zero-draft-prefill"),
+        pytest.param([17, 34], [5, 3], [-1, 2], CUDAGraphMode.NONE, id="prefill-spec"),
+    ],
+)
+def test_kimi_kda_rebind_matches_independent_build(kda_cache_mode, seq_lens, query_lens, drafts, graph_mode):
+    num_spec = 2 if drafts is not None else 0
     config = _make_vllm_config(
-        num_speculative_tokens=int(reason == "speculation"),
-        mamba_cache_mode="align" if reason == "align" else "none",
-        cudagraph_mode=CUDAGraphMode.NONE if reason == "eager" else CUDAGraphMode.FULL_DECODE_ONLY,
+        num_speculative_tokens=num_spec, cudagraph_mode=graph_mode, mamba_cache_mode=kda_cache_mode
     )
-    config.parallel_config.prefill_context_parallel_size = 2 if reason == "pcp" else 1
-    config.compilation_config.static_forward_context = {
-        "kda": SimpleNamespace(_ascend_internal_checkpoint_enabled=True)
-    }
+    config.compilation_config.static_forward_context = {"kda": SimpleNamespace(use_contiguous_conv_indices=True)}
     spec = LegacyMambaSpec(
-        block_size=16,
-        shapes=((1,), (1,)),
-        dtypes=(torch.float32, torch.float32),
-        num_prefill_checkpoint_blocks=int(reason == "checkpoint"),
+        block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32, torch.float32), num_speculative_blocks=num_spec
     )
-    with patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)):
-        builder = KimiKDAHostMetadataBuilder(spec, ["kda"], config, torch.device("cpu"))
-    assert not builder.can_reuse_metadata(torch.zeros(8, 1, dtype=torch.int32), full_decode_rows=8)
+    device = torch.device("cpu")
+    owner, follower, reference = (KimiKDAHostMetadataBuilder(spec, ["kda"], config, device) for _ in range(3))
+    common = create_common_attn_metadata(BatchSpec(seq_lens, query_lens), spec.block_size, device)
+    common.is_prefilling |= torch.tensor(seq_lens) == torch.tensor(query_lens)
+    pages = (max(seq_lens) - 1) // spec.block_size + 1 if kda_cache_mode == "align" else 1
+    table = torch.arange(len(seq_lens) * (pages + num_spec), dtype=torch.int32).view(len(seq_lens), -1) + 1
+    accepted = torch.tensor([2, 1], dtype=torch.int32) if drafts is not None else None
+    draft_counts = torch.tensor(drafts, dtype=torch.int32) if drafts is not None else None
+
+    def build(builder, blocks):
+        inputs = common.replace(block_table_tensor=blocks)
+        return builder.build(0, inputs, accepted, draft_counts, num_actual_reqs=len(seq_lens))
+
+    leader = build(owner, table)
+    updates = []
+    actual = follower.update_block_table(leader, table + 100, graph_state_updates=updates)
+    owner.graph_state_updater.apply(updates)
+    expected = build(reference, table + 100)
+    _assert_reused_gdn_metadata_matches(actual, expected)
+    if leader.num_prefills:
+        assert actual.non_spec_prefill_metadata.chunk is leader.non_spec_prefill_metadata.chunk
+    if leader.num_spec_decodes:
+        assert actual.spec_query_start_loc is leader.spec_query_start_loc
+        assert torch.equal(
+            actual.spec_decode_metadata.spec_causal_conv1d.cache_indices, actual.spec_state_indices_tensor[:, 0]
+        )
+    else:
+        assert actual.non_spec_query_start_loc is leader.non_spec_query_start_loc
 
 
 def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
@@ -1730,14 +1805,13 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
     other_spec = group("other_spec", AscendGDNAttentionMetadataBuilder, replace(spec, block_size=spec.block_size * 2))
     host = group("host", AscendGDNHostMetadataBuilder, spec)
     groups = [[owner], [other_spec, follower], [host]]
-    tables = tuple(torch.empty(1, 1, dtype=torch.int32) for _ in groups)
-    built, followers = mamba_hybrid_module._partition_gdn_groups(groups, tables, full_decode_rows=None)
+    built, followers = mamba_hybrid_module._partition_gdn_groups(groups)
     assert built == [[owner], [other_spec], [host]]
     assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
 
     # A group with its own hook must still get a full build.
     follower.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
-    assert mamba_hybrid_module._partition_gdn_groups(groups, tables, full_decode_rows=None) == (groups, [])
+    assert mamba_hybrid_module._partition_gdn_groups(groups) == (groups, [])
 
 
 def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):

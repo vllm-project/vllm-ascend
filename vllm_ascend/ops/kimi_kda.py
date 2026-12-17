@@ -10,7 +10,6 @@ from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
@@ -62,7 +61,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
-from vllm_ascend.utils import get_mamba_cache_mode, npu_stream_switch
+from vllm_ascend.utils import npu_stream_switch
 
 if HAS_TILELANG:
     from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify
@@ -248,27 +247,7 @@ def _prepare_beta(
 
 class KimiKDAHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     def _supports_block_table_update(self) -> bool:
-        return (
-            type(self) is KimiKDAHostMetadataBuilder
-            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-            and self.speculative_config is None
-            and get_mamba_cache_mode(self.vllm_config.cache_config) == "none"
-        )
-
-    def can_reuse_metadata(self, block_table: torch.Tensor, full_decode_rows: int | None) -> bool:
-        # Convolution and recurrence both read column zero. The batched GDN
-        # writer requires a uniform source stride and owns the padded output.
-        return (
-            self.supports_update_block_table
-            and full_decode_rows is not None
-            and 0 < full_decode_rows <= self.decode_cudagraph_max_bs
-            and block_table.ndim == 2
-            and block_table.size(0) >= full_decode_rows
-            and block_table.size(1) == 1
-            and block_table.stride(0) == 1
-            and block_table.dtype == torch.int32
-            and block_table.device == self.non_spec_state_indices_tensor.device
-        )
+        return type(self) is KimiKDAHostMetadataBuilder
 
 
 class KimiKDAHostMetadataBackend(AscendGDNHostMetadataBackend):

@@ -256,21 +256,28 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         assert lengths.cpu().tolist() == [0] + [width] * count + [0] * (graph_reqs - count)
 
 
-def test_kimi_kda_graph_reads_current_state_after_table_replacement():
+@pytest.mark.parametrize("cache_mode", ["none", "align"])
+def test_kimi_kda_graph_reads_current_state_after_table_replacement(cache_mode):
     """Replay the captured convolution and recurrence inputs without rebinding the graph."""
     torch.npu.set_device(0)
     rows, num_groups = 8, 69
     device = torch.device("npu")
     spec = MambaSpec(block_size=128, shapes=((1,), (1,)), dtypes=(torch.float32, torch.float32))
     config = _make_vllm_config(
-        max_num_seqs=rows, max_num_batched_tokens=rows, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+        max_num_seqs=rows,
+        max_num_batched_tokens=rows,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        mamba_cache_mode=cache_mode,
     )
     names = [f"kda.{i}" for i in range(num_groups)]
     config.compilation_config.static_forward_context = {
         name: SimpleNamespace(use_contiguous_conv_indices=True) for name in names
     }
     builders = [KimiKDAHostMetadataBuilder(spec, [name], config, device) for name in names]
-    common = create_common_attn_metadata(BatchSpec([64] * rows, [1] * rows), spec.block_size, device)
+    seq_lens = [127, 128, 129, 255, 256, 257, 383, 384]
+    common = create_common_attn_metadata(BatchSpec(seq_lens, [1] * rows), spec.block_size, device)
+    pages = 3 if cache_mode == "align" else 1
+    columns = (torch.tensor(seq_lens) - 1) // spec.block_size if cache_mode == "align" else 0
 
     def prepare(tables, count, capture=False):
         inputs = common.replace(block_table_tensor=tables[0], num_actual_tokens=count)
@@ -288,26 +295,28 @@ def test_kimi_kda_graph_reads_current_state_after_table_replacement():
     snapshots = []
     with torch.npu.stream(stream):
         stream.wait_stream(torch.npu.default_stream())
-        captured = prepare(torch.zeros(num_groups, rows, 1, dtype=torch.int32, device=device), rows, capture=True)
+        captured = prepare(torch.zeros(num_groups, rows, pages, dtype=torch.int32, device=device), rows, capture=True)
         states = [m.non_spec_state_indices_tensor for m in captured]
         conv = [m.non_spec_decode_metadata.causal_conv1d.cache_indices for m in captured]
-        lengths = captured[0].non_spec_decode_metadata.actual_seq_lengths
+        query_start_loc = captured[0].non_spec_query_start_loc
         torch.stack(states + conv)
         torch.npu.synchronize()
         with torch.npu.graph(graph, stream=stream):
             state_out = torch.stack(states + conv)
-            length_out = lengths.clone()
+            query_out = query_start_loc.clone()
         for step, count in enumerate([8, 3, 0, 8]):
             # New source pointers and non-null padding on every step.
-            source = (torch.arange(num_groups * rows, dtype=torch.int32) + 1 + step * 1000).view(num_groups, rows)
-            prepare(source.unsqueeze(-1).to(device), count)
+            tables = torch.arange(num_groups * rows * pages, dtype=torch.int32).view(num_groups, rows, pages)
+            tables += 1 + step * 1000
+            prepare(tables.to(device), count)
             graph.replay()
-            snapshots.append((count, source, state_out.clone(), length_out.clone()))
+            expected = tables[:, torch.arange(rows), columns]
+            snapshots.append((count, expected, state_out.clone(), query_out.clone()))
     torch.npu.synchronize()
-    for count, source, state_values, length_values in snapshots:
+    for count, source, state_values, query_values in snapshots:
         source[:, count:] = NULL_BLOCK_ID
         torch.testing.assert_close(state_values.cpu(), source.repeat(2, 1), rtol=0, atol=0)
-        assert length_values.cpu().tolist() == [0] + [1] * count + [0] * (rows - count)
+        assert query_values.cpu().tolist() == [min(i, count) for i in range(rows + 1)]
 
 
 def test_cached_decode_replays_strided_inputs_and_preserves_tail():
