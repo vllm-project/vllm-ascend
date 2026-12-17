@@ -70,7 +70,7 @@ class _Ascend310PModelStateMixin:
     def _record_capture_seq_lens(self, seq_lens: torch.Tensor) -> None:
         """Record the largest captured view for each physical buffer."""
         data_ptr = seq_lens.data_ptr()
-        if getattr(self, "requires_exact_qsa_graph", False):
+        if getattr(self, "uses_sparse_qsa_graph", False):
             if not hasattr(self, "_qsa_seq_lens_by_size"):
                 self._qsa_seq_lens_by_size = {}
             self._qsa_seq_lens_by_size.setdefault(seq_lens.numel(), {})[data_ptr] = seq_lens
@@ -80,7 +80,7 @@ class _Ascend310PModelStateMixin:
 
     def _refresh_capture_seq_lens(self, runtime_seq_lens: torch.Tensor) -> None:
         """Copy runtime lengths to buffers read by FULL graph replay."""
-        # Exact long-QSA replay never runs a padded graph. Some graph sizes
+        # Runtime lengths include dummy rows. Some graph sizes
         # share storage, so retain the views by capture size as well as pointer.
         targets = getattr(self, "_qsa_seq_lens_by_size", {}).get(runtime_seq_lens.numel())
         if targets is None:

@@ -32,7 +32,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         self._graph_qsa_capacity = capacity
         self._graph_qsa = None
         self._graph_long_qsa = None
-        self._requires_exact_qsa_graph = self._use_native_qsa_decode or vllm_config.model_config.max_model_len > budget
+        self._uses_sparse_qsa_graph = self._use_native_qsa_decode or vllm_config.model_config.max_model_len > budget
         self._qsa_compress_ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
         self._graph_ple = (
             torch.zeros(max_requests, device=device, dtype=torch.int64),
@@ -42,6 +42,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         self._graph_qsa_layers = tuple(
             layer for layer in self.qsa_prepared_input_adapter._layers if not layer.layer_name.startswith("mtp.")
         )
+        self._ple_capacity = capacity
         self._graph_ple_layers = []
         from .ple_embedding import Ascend310PPLEHostEmbedding
 
@@ -55,8 +56,30 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
     supports_decode_input_reuse = True
 
     @property
-    def requires_exact_qsa_graph(self) -> bool:
-        return getattr(self, "_requires_exact_qsa_graph", False)
+    def uses_sparse_qsa_graph(self) -> bool:
+        return getattr(self, "_uses_sparse_qsa_graph", False)
+
+    qsa_padding_capacity = 0
+
+    def configure_qsa_padding(self, sizes, num_blocks):
+        # The smallest compatible bucket follows the previous exact size.
+        # Reserve one private page per missing row, shared across graph sizes.
+        buckets = sorted({0, *(min(n, self._graph_qsa_capacity) for n in sizes if n > 0)})
+        self.qsa_padding_capacity = max((b - a - 1 for a, b in zip(buckets, buckets[1:])), default=0)
+        self._padding_base = num_blocks
+
+    def _fill_padding_rows(self, rows, width, group_width):
+        if len(rows) > self.qsa_padding_capacity:
+            raise ValueError("QSA padding exceeds reserved cache pages")
+        pages = np.arange(self._padding_base, self._padding_base + len(rows), dtype=np.int64)
+        # A dummy query sees only its own position zero. Never pass PAD_SLOT_ID
+        # to index_copy_, or rely on concurrent writes to the same null page.
+        split = 3 + self._graph_main_columns.numel()
+        rows[:, 0] = 0
+        rows[:, 1] = pages
+        rows[:, 2] = pages * width
+        rows[:, 3:split] = (pages if self._compact_main_pages else rows[:, 2])[:, None]
+        rows[:, split:] = (pages if self._group_page_size is not None else pages * group_width)[:, None]
 
     def _init_long_qsa_graph_inputs(self) -> None:
         # vLLM may reduce max_model_len after measuring KV cache capacity.
@@ -144,7 +167,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             self._host_columns = np.arange(max_width, dtype=np.int64)
         main_width = self._graph_main_columns.numel()
         staging = torch.empty(
-            (count, 3 + main_width + self._graph_group_columns.numel()),
+            (getattr(batch, "num_tokens_after_padding", count), 3 + main_width + self._graph_group_columns.numel()),
             dtype=torch.int64,
             device="cpu",
             pin_memory=self._graph_qsa_storage.device.type == "npu",
@@ -168,7 +191,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             dst[: last_page + 1] = table[: last_page + 1]
             dst[last_page + 1 :] = dst[last_page]
 
-        for row, dst in enumerate(rows):
+        if count < len(rows):
+            self._fill_padding_rows(rows[count:], width, group_width)
+        for row, dst in enumerate(rows[:count]):
             pos = int(batch.seq_lens_np[row]) - 1
             if compact_main:
                 pages(dst[3:split], tables[main_idx][row], pos // width)
@@ -265,7 +290,22 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         replay = active and not capture
         dummy = getattr(batch, "is_dummy", False)
         exact_decode = replay and not dummy and getattr(batch, "is_exact_full_decode", False)
-        use_replay_layout = exact_decode
+        padded_decode = (
+            replay
+            and not dummy
+            and getattr(batch, "is_single_token_decode", False)
+            and batch.num_reqs == batch.num_tokens < batch.num_tokens_after_padding == batch.num_reqs_after_padding
+        )
+        # A graph miss still has one real row per request. Reuse the batched
+        # native kernel, but keep ordinary metadata for the Python forward.
+        native_decode = (
+            not dummy
+            and getattr(self, "_use_native_qsa_decode", False)
+            and getattr(batch, "is_single_token_decode", False)
+            and batch.num_reqs == batch.num_tokens_after_padding
+            and batch.num_reqs == batch.num_reqs_after_padding
+        )
+        use_replay_layout = exact_decode or padded_decode or native_decode
         if replay and dummy and getattr(batch, "block_tables_np", None) is not None:
             use_replay_layout = (
                 not self.vllm_config.num_speculative_tokens
@@ -275,7 +315,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 and not batch.is_prefilling_np.any()
             )
         single_step = (
-            exact_decode
+            (exact_decode or padded_decode)
             and ubatch_idx == 0
             and not self.mamba_prefix_caching
             and getattr(self, "recoverssm", None) is None
@@ -292,7 +332,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         ):
             layout = self._native_replay_layout(attn_groups)
             if layout is not None and all(batch.block_tables_np[i] is not None for i in layout[1:]):
-                attn_groups, *replay_tables = layout
+                filtered_groups, *replay_tables = layout
+                if replay:
+                    attn_groups = filtered_groups
 
         # Only fixed-shape native replay consumes these captured state slots.
         # Snapshot the runner's mutable page tables. Any intervening capture,
@@ -309,12 +351,18 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             n = batch.num_reqs
             seq = tuple(map(int, batch.seq_lens_np[:n]))
             prev_seq = tuple(x - 1 for x in seq)
+            # The block-table owner changes the generation on any gather miss.
+            # Other callers may supply mutable NumPy views without an owner.
+            generation = getattr(batch, "block_table_generation", None)
+            if generation is None:
+                generation = tuple(table[:n].tobytes() for table in batch.block_tables_np)
             replay_key = (
+                batch.num_tokens_after_padding,
                 tuple(batch.req_ids[:n]),
                 tuple(map(int, batch.idx_mapping_np[:n])),
                 id(kv_cache_config),
                 id(attn_groups),
-                tuple(table[:n].tobytes() for table in batch.block_tables_np),
+                generation,
             )
             if previous is not None and previous[:2] == (replay_key, prev_seq):
                 self._refresh_capture_seq_lens(batch.seq_lens)
@@ -336,13 +384,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
         )
+        # An uncaptured Decode can consume the same staged local rows as FULL.
+        pending = getattr(self, "_pending_decode_ple", None)
+        staged = pending is not None and pending[0] is batch
         for layer in getattr(self, "_graph_ple_layers", ()):
-            layer.ngram_embedding.use_310p_graph_rows = active
+            layer.ngram_embedding.use_310p_graph_rows = active or staged
         from vllm.v1.attention.backends.short_conv_attn import (
             PleShortConvAttentionMetadata,
         )
 
-        if not active:
+        if not active and replay_tables is None:
             # A one-token chunked prefill can be counted as a decode by the indexer.
             phases = getattr(batch, "is_prefilling_np", None)
             if phases is not None:
@@ -369,8 +420,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         long_inputs = self._graph_long_qsa
         multi = long_inputs is not None and self._graph_qsa_capacity > 1
         if multi:
-            if live and live != tokens:
-                raise ValueError("310P long QSA requires exact Decode capture sizes without padding")
+            if (
+                live
+                and live != tokens
+                and not (
+                    live == batch.num_reqs
+                    and tokens == batch.num_reqs_after_padding
+                    and 0 < tokens - live <= self.qsa_padding_capacity
+                )
+            ):
+                raise ValueError("Invalid padded QSA Decode layout")
             long_inputs = self._long_rows[:tokens]
         if long_inputs is not None and live and self._graph_qsa_layers:
             layer = self._graph_qsa_layers[0]
@@ -380,7 +439,14 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 main = metadata[layer.layer_name]
                 side = metadata[layer.indexer.raw_key_cache.prefix]
                 compressed_table = metadata[layer.indexer.compressed_key_cache.prefix].block_table
-                for row, buffers in enumerate(long_inputs if multi else (long_inputs,)):
+                if live < tokens:
+                    groups = layer.indexer.compressed_key_cache.kv_cache
+                    group_width = groups.shape[2] if groups.shape[1] == 1 else groups.shape[1]
+                    storage = self._graph_qsa_storage.view(self._graph_qsa_capacity, -1)[live:tokens]
+                    tail = torch.empty_like(storage, device="cpu")
+                    self._fill_padding_rows(tail.numpy(), layer.kv_cache[0].shape[1], group_width)
+                    storage.copy_(tail)
+                for row, buffers in enumerate(long_inputs[:live] if multi else (long_inputs,)):
                     pos, raw_page, main_slot, kv_rows, group_rows = buffers
                     pos.copy_(side.logical_positions[row : row + 1])
                     raw_page.copy_(side.block_table[row, :1])
@@ -455,6 +521,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             )
         for layer in self._graph_qsa_layers:
             metadata[layer.layer_name].qsa_310_decode_inputs = decode_inputs
+        if not active:
+            return metadata
+
         rows = batch.num_reqs_after_padding
         if rows == 0 or tokens % rows or not 1 <= tokens // rows <= self._graph_query_len:
             raise ValueError("310P Qwen4 Decode ACLGraph requires uniform query widths")
@@ -481,6 +550,11 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                         initial[: min(rows, flags.numel())].copy_(flags[:rows])
                 conv_slot[: states.numel()].copy_(states.clamp_min(0))
                 initial.logical_and_(conv_slot > 0)
+                if long_inputs is not None and batch.num_reqs < rows:
+                    initial[batch.num_reqs :].zero_()
+                    torch.arange(
+                        self._padding_base, self._padding_base + rows - batch.num_reqs, out=conv_slot[batch.num_reqs :]
+                    )
             item.ple_310_graph_inputs = ple_inputs
         if replay_key is not None:
             self._native_decode_cache = (replay_key, seq, metadata)
@@ -558,25 +632,28 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         self._pending_host_sample = None
 
     def prefetch_decode_ple(self, batch, states):
-        """Overlap CPU-only lookup with metadata on an exact, non-speculative decode."""
+        """Overlap local lookup with attention preparation, independently of QSA replay."""
         if getattr(self, "_pending_host_sample", None) is not None:
             return
         layers = getattr(self, "_graph_ple_layers", ())
         if (
-            not getattr(batch, "is_exact_full_decode", False)
+            not getattr(batch, "is_single_token_decode", False)
+            or getattr(batch, "is_dummy", False)
             or not layers
+            or batch.num_tokens_after_padding > self._ple_capacity
             or len(self._ple_hash_constants_cpu) != len(layers)
         ):
             return
         idx = batch.idx_mapping_np[: batch.num_reqs]
-        ends = batch.num_computed_tokens_np[: batch.num_reqs]
-        # Match the synchronous history path, including requests shorter
-        # than the hash window. Advanced indexing snapshots reusable buffers.
-        indices = ends[:, None] + np.arange(-self.ngram_context_len, 0)
-        history = states.all_token_ids.cpu[idx[:, None], np.maximum(indices, 0)]
-        if np.any(indices < 0):
-            history.masked_fill_(torch.from_numpy(indices < 0), self.ngram_eos_token_id)
+        history = self._snapshot_history(batch, states)
         tokens = states.last_sampled_tokens_cpu[idx, 0]
+        # Only uniform padded rows have one query per dummy request.
+        padding = batch.num_tokens_after_padding - batch.num_reqs
+        if padding:
+            if batch.num_reqs_after_padding != batch.num_tokens_after_padding:
+                return
+            tokens = torch.nn.functional.pad(tokens, (0, padding))
+            history = torch.nn.functional.pad(history, (0, 0, 0, padding), value=self.ngram_eos_token_id)
         if not hasattr(self, "_decode_ple_pool"):
             from concurrent.futures import ThreadPoolExecutor
 
@@ -608,6 +685,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             return rows
         return [row.pin_memory() for row in rows]
 
+    def _snapshot_history(self, batch, states):
+        """Snapshot mutable request rows before dispatching any background work."""
+        slots = batch.idx_mapping_np[: batch.num_reqs]
+        ends = batch.num_computed_tokens_np[: batch.num_reqs]
+        indices = ends[:, None] + np.arange(-self.ngram_context_len, 0)
+        history = states.all_token_ids.cpu[slots[:, None], np.maximum(indices, 0)]
+        if np.any(indices < 0):
+            history.masked_fill_(torch.from_numpy(indices < 0), self.ngram_eos_token_id)
+        return history
+
     def _prepare_ngram_context(self, input_batch, req_states):
         if input_batch.pcp is not None:
             return super()._prepare_ngram_context(input_batch, req_states)
@@ -619,11 +706,10 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         if (
             pending is not None
             and pending[0] is input_batch
-            and getattr(self, "_native_decode_cache", None) is not None
             and not getattr(self, "_remote_ple_layers", ())
             and all(layer.ngram_embedding.use_310p_graph_rows for layer in self._graph_ple_layers)
         ):
-            # Native replay reads the staged embeddings directly.
+            # Every local consumer reads staged embeddings directly.
             return context
         context[num_reqs:].fill_(self.ngram_eos_token_id)
         if not num_reqs:
@@ -631,16 +717,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
 
         # The 310P runner advances lengths and accepted token history on the
         # host. Read the same snapshot as input preparation, before replay.
-        requests = input_batch.idx_mapping_np[:num_reqs]
-        starts = input_batch.num_computed_tokens_np[:num_reqs]
-        offsets = np.arange(-self.ngram_context_len, 0)
-        indices = starts[:, None] + offsets
-        history = req_states.all_token_ids.cpu[requests[:, None], np.maximum(indices, 0)]
-        history.masked_fill_(torch.from_numpy(indices < 0), self.ngram_eos_token_id)
+        history = self._snapshot_history(input_batch, req_states)
         self._ple_history_cpu = history
-        if context.device.type == "npu" and (
-            getattr(self, "_native_decode_cache", None) is not None or self.requires_exact_qsa_graph
-        ):
+        if context.device.type == "npu" and self.uses_sparse_qsa_graph:
             context[:num_reqs].copy_(history.pin_memory(), non_blocking=True)
         else:
             context[:num_reqs].copy_(history)
@@ -716,7 +795,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     return_cpu=True,
                 )
                 if getattr(self, "_native_decode_cache", None) is not None or (
-                    self.requires_exact_qsa_graph and ids.device.type == "cpu" and ids.shape[0] > 1
+                    self.uses_sparse_qsa_graph and ids.device.type == "cpu" and ids.shape[0] > 1
                 ):
                     embedding.stage_310p_graph_rows(ids, non_blocking=True)
                 else:

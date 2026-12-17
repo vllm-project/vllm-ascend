@@ -8,7 +8,7 @@ import math
 import numpy as np
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
-from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
+from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding, Qwen4ExpPLELayer
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
     PleShortConvAttentionMetadataBuilder,
@@ -297,6 +297,23 @@ class Ascend310PPLEBackend(PleShortConvAttentionBackend):
         return Ascend310PPLEMetadataBuilder
 
 
+class Ascend310PNGramEmbedding(Qwen4ExpNGramEmbedding):
+    def forward(self, input_ids, query_start_loc, ngram_context):
+        embedding = self.ngram_embedding
+        if not getattr(embedding, "use_310p_graph_rows", False):
+            return super().forward(input_ids, query_start_loc, ngram_context)
+
+        # ModelState hashes and stages local vocabulary rows before replay.
+        # Upstream may hash directly in Python, before dispatching any custom op.
+        if embedding.etp_data_parallel_size != 1:
+            raise RuntimeError("310P PLE graph rows require a DP-local embedding table")
+        rows = embedding.graph_rows_310p[: input_ids.numel()]
+        if embedding.reduce_results:
+            rows = embedding._reduce_etp_embeddings(rows)
+        output = rows.flatten(-2)
+        return self._sp_shard_embeddings(output) if self.use_sequence_parallel else output
+
+
 class Ascend310PPLELayer(Qwen4ExpPLELayer):
     def get_attn_backend(self):
         return Ascend310PPLEBackend
@@ -316,6 +333,7 @@ def register_ple_ops(upstream):
         if not getattr(layer.ple_embedding.ngram_embedding, "use_310p_graph_rows", False):
             upstream.qwen4_exp_amd_ple_ngram_ids(input_ids, query_start_loc, ngram_context, output, layer_name)
 
+    upstream.Qwen4ExpNGramEmbedding = Ascend310PNGramEmbedding
     _ple_npu_lib = torch.library.Library("vllm", "IMPL", "PrivateUse1")
     _ple_npu_lib.impl("qwen4_exp_ple_gate", ple_gate)
     _ple_npu_lib.impl("qwen4_exp_amd_ple_ngram_ids", ngram_ids)

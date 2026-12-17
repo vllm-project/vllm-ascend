@@ -662,12 +662,12 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool
     assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
 
 
-def test_qwen4_runner_flushes_sample_before_input_build_and_prefetch():
+def test_qwen4_runner_overlaps_decode_build_then_flushes_before_prefetch():
     runner = object.__new__(NPUModelRunner310V2)
     runner.req_states = object()
     state = Mock()
     runner.model_state = state
-    batch = object()
+    batch = SimpleNamespace(is_single_token_decode=True)
     runner._prepare_inputs_310p = Mock(return_value=batch)
     trace = Mock()
     trace.attach_mock(state.flush_sampled_history, "flush")
@@ -676,7 +676,7 @@ def test_qwen4_runner_flushes_sample_before_input_build_and_prefetch():
     scheduler = object()
     desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL)
     assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
-    assert [call[0] for call in trace.mock_calls] == ["flush", "prepare", "prefetch"]
+    assert [call[0] for call in trace.mock_calls] == ["prepare", "flush", "prefetch"]
     state.flush_sampled_history.assert_called_once_with(runner.req_states)
     state.prefetch_decode_ple.assert_called_once_with(batch, runner.req_states)
 
@@ -1045,21 +1045,23 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         runner._adjust_kernel_block_sizes(config)
 
 
-@pytest.mark.parametrize("n", [1, 4, 32, 33, 64])
-def test_decode_input_reuse_refreshes_rows_and_rejects_stale_layout(n):
+@pytest.mark.parametrize(("n", "capacity"), [(1, 1), (3, 4), (4, 4), (32, 32), (33, 64), (64, 64)])
+def test_decode_input_reuse_refreshes_rows_and_rejects_stale_layout(n, capacity):
     slots = np.arange(n, 0, -1, dtype=np.int32)
     req_ids = [str(slot) for slot in slots]
     positions = np.arange(n + 1, dtype=np.int32) + 10
-    lengths = torch.zeros(n, dtype=torch.int32)
+    lengths = torch.full((capacity,), -1, dtype=torch.int32)
     batch = SimpleNamespace(
         num_reqs=n,
+        num_reqs_after_padding=capacity,
+        num_tokens_after_padding=capacity,
         req_ids=req_ids,
         idx_mapping_np=slots.copy(),
         idx_mapping=torch.from_numpy(slots.copy()),
         prefill_len_np=np.full(n, 4),
         num_computed_tokens_np=positions[slots],
-        input_ids=torch.zeros(n, dtype=torch.int32),
-        positions=torch.zeros(n, dtype=torch.long),
+        input_ids=torch.full((capacity,), -1, dtype=torch.int32),
+        positions=torch.full((capacity,), -1, dtype=torch.long),
         seq_lens=torch.zeros_like(lengths),
         block_tables_np=None,
     )
@@ -1073,38 +1075,43 @@ def test_decode_input_reuse_refreshes_rows_and_rejects_stale_layout(n):
     runner = SimpleNamespace(
         req_states=states,
         input_buffers=SimpleNamespace(seq_lens_cpu=lengths),
-        positions_cpu=torch.zeros(n, dtype=torch.long),
+        positions_cpu=torch.full((capacity,), -1, dtype=torch.long),
         model_config=SimpleNamespace(uses_mrope=True),
     )
-    cache = model_runner_module.DecodeInputCache.from_batch(batch)
+    layout = model_runner_module.DecodeLayout(model_runner_module.CUDAGraphMode.FULL, capacity, capacity)
+    cache = model_runner_module.DecodeInputCache.from_batch(batch, layout)
     batch.block_tables_np = (np.ones((n, 1)),)
     for _ in range(3):
         positions += 1
-        lengths.numpy()[:] = positions[slots] + 1
+        lengths.numpy()[:n] = positions[slots] + 1
         states.last_sampled_tokens += 100
-        current = cache.advance(req_ids, states)
+        assert cache.advance(req_ids, states, layout._replace(mode=model_runner_module.CUDAGraphMode.NONE)) is None
+        current = cache.advance(req_ids, states, layout)
         assert current is not batch and current.block_tables_np is None
         NPUModelRunner310V2._refresh_decode_inputs(runner, current)
-        assert current.positions.tolist() == positions[slots].tolist()
+        assert current.positions[:n].tolist() == positions[slots].tolist()
+        assert not current.positions[n:].any()
+        assert not current.input_ids[n:].any()
+        assert not current.seq_lens[n:].any()
         assert torch.equal(current.seq_lens, lengths)
         assert torch.equal(current.seq_lens_cpu_upper_bound, lengths)
-        assert torch.equal(current.input_ids, states.last_sampled_tokens[slots, 0])
-    assert cache.advance(req_ids, states) is None
+        assert torch.equal(current.input_ids[:n], states.last_sampled_tokens[slots, 0])
+    assert cache.advance(req_ids, states, layout) is None
     positions += 1
-    assert cache.advance(req_ids[:-1], states) is None
+    assert cache.advance(req_ids[:-1], states, layout) is None
     if n > 1:
-        assert cache.advance(req_ids[::-1], states) is None
+        assert cache.advance(req_ids[::-1], states, layout) is None
     states.req_id_to_index[req_ids[-1]] = 0
-    assert cache.advance(req_ids, states) is None
+    assert cache.advance(req_ids, states, layout) is None
     states.req_id_to_index[req_ids[-1]] = slots[-1]
     states.num_computed_prefill_tokens[slots[-1]] = 3
-    assert cache.advance(req_ids, states) is None
+    assert cache.advance(req_ids, states, layout) is None
     states.num_computed_prefill_tokens[slots[-1]] = 4
     batch.idx_mapping_np[0] = 0
-    assert cache.advance(req_ids, states) is None
+    assert cache.advance(req_ids, states, layout) is None
 
 
-def test_decode_input_reuse_requires_exact_full_decode():
+def test_decode_input_reuse_checks_live_layout_instead_of_global_config():
     runner = SimpleNamespace(
         vllm_config=SimpleNamespace(num_speculative_tokens=0),
         speculator=None,
@@ -1113,32 +1120,142 @@ def test_decode_input_reuse_requires_exact_full_decode():
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         model_state=SimpleNamespace(supports_decode_input_reuse=True),
     )
-    desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL, num_tokens=4, num_reqs=4)
     scheduler = SimpleNamespace(
         total_num_scheduled_tokens=4,
+        num_scheduled_tokens=dict.fromkeys("abcd", 1),
         scheduled_spec_decode_tokens={},
-        has_structured_output_requests=False,
+        has_structured_output_requests=True,
         scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(resumed_req_ids=set()),
     )
 
     def eligible():
-        return NPUModelRunner310V2._is_exact_decode_schedule(
-            runner, scheduler, desc, 4
+        return NPUModelRunner310V2._is_single_token_schedule(
+            runner, scheduler, 4
         ) and NPUModelRunner310V2._can_cache_decode_inputs(runner, scheduler)
 
+    runner.cache_config.enable_prefix_caching = True
+    runner.vllm_config.num_speculative_tokens = 1
+    runner.speculator = Mock()
     assert eligible()
     for obj, name, value in (
-        (desc, "cg_mode", model_runner_module.CUDAGraphMode.NONE),
-        (runner.vllm_config, "num_speculative_tokens", 1),
         (runner, "pcp_manager", Mock()),
-        (desc, "num_tokens", 8),
-        (desc, "num_reqs", 8),
+        (runner, "pp_handler", Mock()),
+        (scheduler, "num_scheduled_tokens", dict(a=2, b=0, c=1, d=1)),
         (scheduler, "scheduled_new_reqs", ["r"]),
+        (scheduler.scheduled_cached_reqs, "resumed_req_ids", {"a"}),
         (scheduler, "scheduled_spec_decode_tokens", {"r": [2]}),
-        (scheduler, "has_structured_output_requests", True),
-        (runner, "speculator", Mock()),
-        (runner.cache_config, "enable_prefix_caching", True),
         (runner.model_state, "supports_decode_input_reuse", False),
     ):
         with patch.object(obj, name, value):
             assert not eligible()
+
+
+@pytest.mark.parametrize("mode", [model_runner_module.CUDAGraphMode.NONE, model_runner_module.CUDAGraphMode.FULL])
+def test_reuse_refreshes_grammar_flag_and_defers_host_read_until_after_layout(mode):
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.req_states = object()
+    runner.model_state = Mock(supports_decode_input_reuse=True)
+    runner.pp_handler = runner.pcp_manager = None
+    runner.decode_query_len = 1
+    runner._update_seq_lens_cpu = Mock()
+    runner._refresh_decode_inputs = Mock()
+    desc = SimpleNamespace(cg_mode=mode, num_tokens=3, num_reqs=3)
+    cache = runner._decode_input_cache = Mock()
+    batch = cache.advance.return_value
+    batch.is_single_token_decode = True
+    scheduler = SimpleNamespace(
+        total_num_scheduled_tokens=3,
+        num_scheduled_tokens=dict.fromkeys("abc", 1),
+        scheduled_spec_decode_tokens={},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(),
+        has_structured_output_requests=True,
+    )
+    trace = Mock()
+    trace.attach_mock(runner._refresh_decode_inputs, "refresh")
+    trace.attach_mock(runner.model_state.flush_sampled_history, "flush")
+    trace.attach_mock(runner.model_state.prefetch_decode_ple, "prefetch")
+    for flag in (True, False):
+        scheduler.has_structured_output_requests = flag
+        assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
+        cache.advance.assert_called_with(list("abc"), runner.req_states, model_runner_module.DecodeLayout(mode, 3, 3))
+        assert batch.has_structured_output_reqs is flag
+        assert [call[0] for call in trace.mock_calls] == ["refresh", "flush", "prefetch"]
+        trace.reset_mock()
+
+
+@pytest.mark.parametrize(
+    "live,width,bucket,capacity,full",
+    [
+        (1, 1, 8, 7, True),
+        (2, 1, 4, 2, True),
+        (3, 1, 4, 2, True),
+        (4, 1, 4, 0, True),
+        (33, 1, 40, 7, True),
+        (2, 1, 8, 3, False),
+        (2, 2, 4, 4, False),
+    ],
+)
+def test_sparse_qsa_dispatch_checks_padding_capacity(live, width, bucket, capacity, full):
+    mode = model_runner_module.CUDAGraphMode
+    desc = model_runner_module.BatchExecutionDescriptor(
+        cg_mode=mode.FULL, num_reqs=bucket, num_tokens=bucket * width, uniform_token_count=width
+    )
+    manager = SimpleNamespace(dispatch=Mock(return_value=desc))
+    runner = SimpleNamespace(
+        cudagraph_manager=manager,
+        _force_eager_pc_batch=False,
+        _force_eager_spec_batch=False,
+        model_state=SimpleNamespace(uses_sparse_qsa_graph=True, qsa_padding_capacity=capacity),
+    )
+    NPUModelRunner310V2._install_pc_eager_cudagraph_dispatch(runner)
+    result = manager.dispatch(live, live * width, width, 0)
+    assert result.cg_mode == (mode.FULL if full else mode.NONE)
+    assert result.num_reqs == (bucket if full else live)
+    assert result.num_tokens == (bucket if full else live) * width
+    runner._force_eager_pc_batch = True
+    assert manager.dispatch(live, live * width, width, 0).cg_mode == mode.NONE
+
+
+def test_qsa_padding_allocates_private_pages_for_all_writers():
+    class Attention:
+        block_size = num_states = 4
+        dtype = torch.float16
+        head_size = 8
+        num_kv_heads = 1
+
+    class Mamba:
+        page_size_bytes = 16
+        shapes = [(2, 4)]
+        dtypes = [torch.float16]
+
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.device = torch.device("cpu")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.model_state = SimpleNamespace(qsa_padding_capacity=3)
+    runner.kernel_block_sizes = [4] * 5
+    runner.attn_groups = []
+    cfg = SimpleNamespace(num_blocks=10, kv_cache_groups=[], kv_cache_tensors=[])
+    names = [
+        "QWEN4_EXP_QSA_ASCEND",
+        "QWEN4_EXP_QSA_INDEXER",
+        "QWEN4_EXP_QSA_COMPRESSED_KEY_ASCEND",
+        "PLE_SHORT_CONV_ATTN",
+        "GDN",
+    ]
+    for i, name in enumerate(names):
+        backend = type("Backend", (), {"get_name": Mock(return_value=name), "uses_qsa_page_major_kv_view": i == 0})
+        runner.attn_groups.append([SimpleNamespace(layer_names=[name], backend=backend)])
+        cfg.kv_cache_groups.append(SimpleNamespace(kv_cache_spec=Attention() if i < 3 else Mamba(), layer_names=[name]))
+        cfg.kv_cache_tensors.append(SimpleNamespace(layers=[name], size=160))
+    with (
+        patch.object(model_runner_module, "AttentionSpec", Attention),
+        patch.object(model_runner_module, "MambaSpec", Mamba),
+    ):
+        caches = runner._allocate_kv_cache_tensors(cfg, {})
+    assert cfg.num_blocks == 10
+    assert all(x.shape[0] == 13 for x in caches[names[0]])
+    assert caches[names[1]].shape[0] == caches[names[2]].shape[0] == 13
+    assert caches[names[3]][0].shape[0] == 13
+    assert caches[names[4]][0].shape[0] == 10

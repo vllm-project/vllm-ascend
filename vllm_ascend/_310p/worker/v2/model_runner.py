@@ -42,7 +42,7 @@ from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
 from vllm_ascend._310p.worker.v2.aclgraph import ModelAclGraphManager310
 from vllm_ascend._310p.worker.v2.block_table import Ascend310PBlockTables
-from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch, DecodeInputCache
+from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch, DecodeInputCache, DecodeLayout
 from vllm_ascend._310p.worker.v2.kv_block_zeroer import AscendKVBlockZeroer310V2
 from vllm_ascend._310p.worker.v2.spec_utils import (
     clear_prefill_host_meta,
@@ -245,25 +245,22 @@ class NPUModelRunner310V2(NPUModelRunner):
         # Prefix caching is supported: 310P MRv2 reuses CPU Ascend310PBlockTables /
         # PrefillCacheHit→splitfuse (attention_v1) and hybrid Mamba page sizing below.
 
-    def _is_exact_decode_schedule(self, scheduler_output, batch_desc, n: int) -> bool:
-        # A one-token prefill also fits this shape. Check the phase when
-        # building the batch or validating the cached request slots.
+    def _is_single_token_schedule(self, scheduler_output, n: int) -> bool:
+        # A one-token prefill has the same shape. Validate phase on build and reuse.
         return (
-            batch_desc.cg_mode == CUDAGraphMode.FULL
-            and (batch_desc.num_reqs or n) == batch_desc.num_tokens == scheduler_output.total_num_scheduled_tokens == n
+            n > 0
+            and scheduler_output.total_num_scheduled_tokens == n
+            and all(count == 1 for count in scheduler_output.num_scheduled_tokens.values())
             and self.pcp_manager is None
-            and not self.vllm_config.num_speculative_tokens
             and not scheduler_output.scheduled_spec_decode_tokens
         )
 
     def _can_cache_decode_inputs(self, scheduler_output) -> bool:
         return (
             getattr(self.model_state, "supports_decode_input_reuse", False) is True
-            and self.speculator is None
             and self.pp_handler is None
-            and not self.cache_config.enable_prefix_caching
-            and not scheduler_output.has_structured_output_requests
             and not scheduler_output.scheduled_new_reqs
+            and not getattr(scheduler_output.scheduled_cached_reqs, "resumed_req_ids", None)
             and not getattr(scheduler_output, "mamba_prefill_checkpoints", None)
         )
 
@@ -272,13 +269,19 @@ class NPUModelRunner310V2(NPUModelRunner):
         n = batch.num_reqs
         tokens = self.req_states.last_sampled_tokens
         if n == 1:
-            batch.input_ids.copy_(tokens[int(batch.idx_mapping_np[0]), :1])
+            batch.input_ids[:n].copy_(tokens[int(batch.idx_mapping_np[0]), :1])
         else:
-            batch.input_ids.copy_(tokens.index_select(0, batch.idx_mapping.long()).squeeze(1))
+            batch.input_ids[:n].copy_(tokens.index_select(0, batch.idx_mapping.long()).squeeze(1))
+        # Preserve the slow path's padding contract on every step.
+        if batch.num_tokens_after_padding > n:
+            batch.input_ids[n:].zero_()
+            self.positions_cpu[n : batch.num_tokens_after_padding].zero_()
         self.positions_cpu.numpy()[:n] = batch.num_computed_tokens_np
-        batch.positions.copy_(self.positions_cpu[:n], non_blocking=True)
+        batch.positions.copy_(self.positions_cpu[: batch.num_tokens_after_padding], non_blocking=True)
         # _update_seq_lens_cpu already staged computed + scheduled for every row.
-        batch.seq_lens.copy_(self.input_buffers.seq_lens_cpu[:n], non_blocking=True)
+        if batch.num_reqs_after_padding > n:
+            self.input_buffers.seq_lens_cpu[n : batch.num_reqs_after_padding].zero_()
+        batch.seq_lens.copy_(self.input_buffers.seq_lens_cpu[: batch.num_reqs_after_padding], non_blocking=True)
         if not self.model_config.uses_mrope:
             update_cos_sin(batch.positions)
 
@@ -303,11 +306,13 @@ class NPUModelRunner310V2(NPUModelRunner):
         # Resolve scheduler rewinds before materializing device state.
         self._update_seq_lens_cpu(scheduler_output, req_ids)
         cache, self._decode_input_cache = self._decode_input_cache, None
-        exact_schedule = self._is_exact_decode_schedule(scheduler_output, batch_desc, num_reqs)
-        cacheable = exact_schedule and self._can_cache_decode_inputs(scheduler_output)
+        single_token = self._is_single_token_schedule(scheduler_output, num_reqs)
+        layout = DecodeLayout(batch_desc.cg_mode, batch_desc.num_reqs, batch_desc.num_tokens)
+        cacheable = single_token and self._can_cache_decode_inputs(scheduler_output)
         if cacheable and cache is not None:
-            reused = cache.advance(req_ids, self.req_states)
+            reused = cache.advance(req_ids, self.req_states, layout)
             if reused is not None:
+                reused.has_structured_output_reqs = scheduler_output.has_structured_output_requests
                 self._refresh_decode_inputs(reused)
                 self._decode_input_cache = cache
                 return reused
@@ -424,6 +429,13 @@ class NPUModelRunner310V2(NPUModelRunner):
             )
             decode_graph_eligible = bool((prefill_runs_as_decode_np | ~is_prefilling_np).all())
         self.eplb.set_batch_phase(batch_has_prefill)
+        computed = self.req_states.num_computed_tokens_np[idx_mapping_np]
+        # A rewind can revisit prompt tokens even after prefill was marked complete.
+        single_decode = single_token and not batch_has_prefill and bool(np.all(computed >= prefill_len_np))
+        if not single_decode:
+            flush = getattr(self.model_state, "flush_sampled_history", None)
+            if flush is not None:
+                flush(self.req_states)
         self._prepare_token_inputs_cpu(
             idx_mapping,
             idx_mapping_np,
@@ -463,13 +475,19 @@ class NPUModelRunner310V2(NPUModelRunner):
 
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
-            self.req_states.num_computed_tokens_np[idx_mapping_np],
+            computed,
             num_scheduled_tokens,
             out=seq_lens_cpu_upper_bound_np[:num_reqs],
         )
         input_batch_kwargs: dict[str, Any] = dict(
             req_ids=req_ids,
-            is_exact_full_decode=exact_schedule and not batch_has_prefill and num_reqs_padded == num_reqs,
+            is_single_token_decode=single_decode,
+            is_exact_full_decode=(
+                single_decode
+                and not self.vllm_config.num_speculative_tokens
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and num_reqs_padded == num_reqs == num_tokens_after_padding
+            ),
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_padded,
             idx_mapping=idx_mapping,
@@ -487,7 +505,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
             is_prefilling_np=is_prefilling_np,
-            num_computed_tokens_np=self.req_states.num_computed_tokens_np[idx_mapping_np],
+            num_computed_tokens_np=computed,
             prefill_len_np=prefill_len_np,
             num_computed_prefill_tokens_np=num_computed_prefill_tokens_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
@@ -512,12 +530,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         # arange buffer above is only for slot-mapping / non-MRoPE paths.
         if not self.model_config.uses_mrope:
             update_cos_sin(input_batch.positions)
-        if (
-            cacheable
-            and input_batch.is_exact_full_decode
-            and np.all(input_batch.num_computed_tokens_np >= prefill_len_np)
-        ):
-            self._decode_input_cache = DecodeInputCache.from_batch(input_batch)
+        if cacheable and single_decode:
+            self._decode_input_cache = DecodeInputCache.from_batch(input_batch, layout)
         return input_batch
 
     def _scheduler_output_needs_pc_eager(self, scheduler_output: SchedulerOutput) -> bool:
@@ -720,11 +734,17 @@ class NPUModelRunner310V2(NPUModelRunner):
                 max_query_len=max_query_len,
             )
 
-            # Padded long-QSA queries do not own writable KV slots.
+            # Only uniform one-query graphs have private QSA padding pages.
+            state = getattr(runner, "model_state", None)
             if (
                 desc.cg_mode == CUDAGraphMode.FULL
                 and desc.num_tokens != num_tokens
-                and getattr(getattr(runner, "model_state", None), "requires_exact_qsa_graph", False)
+                and getattr(state, "uses_sparse_qsa_graph", False)
+                and not (
+                    num_tokens == num_reqs
+                    and desc.num_tokens == desc.num_reqs
+                    and 0 < desc.num_tokens - num_tokens <= state.qsa_padding_capacity
+                )
             ):
                 return BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.NONE,
@@ -784,13 +804,14 @@ class NPUModelRunner310V2(NPUModelRunner):
         del batch_req_state
         state = getattr(self, "model_state", None)
         flush = getattr(state, "flush_sampled_history", None)
-        if flush is not None:
-            flush(self.req_states)
+        # Prefill consumes CPU history. On a stable decode the token source is
+        # device state, so let the transfer overlap layout refresh until lookup.
         batch = self._prepare_inputs_310p(scheduler_output, batch_desc)
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
-            prefetch = getattr(state, "prefetch_decode_ple", None)
-            if prefetch is not None:
-                prefetch(batch, self.req_states)
+        if flush is not None and batch.is_single_token_decode:
+            flush(self.req_states)
+        prefetch = getattr(state, "prefetch_decode_ple", None)
+        if prefetch is not None:
+            prefetch(batch, self.req_states)
         return batch
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -970,6 +991,10 @@ class NPUModelRunner310V2(NPUModelRunner):
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
+        if getattr(self.model_state, "uses_sparse_qsa_graph", False) is True:
+            self.model_state.configure_qsa_padding(
+                self.compilation_config.decode_cudagraph_capture_request_sizes or [], kv_cache_config.num_blocks
+            )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
         self._attn_kv_copy_params = []
         self._attn_kv_storage_ptrs = set()
@@ -1076,6 +1101,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             if callable(layout_resolver)
             else {}
         )
+        padding = getattr(getattr(self, "model_state", None), "qsa_padding_capacity", 0)
         slot_caches: dict[tuple[Any, ...], Any] = {}
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             layer_names = [name for name in get_kv_cache_tensor_layers(kv_cache_tensor) if name not in shared_layers]
@@ -1106,6 +1132,11 @@ class NPUModelRunner310V2(NPUModelRunner):
                 # its private tensors must use the manager's per-layer
                 # block count instead.
                 num_blocks = kv_cache_config.num_blocks
+                # Scratch pages are private to replay, outside the scheduler's block pool.
+                if padding and layer_backends[layer_name].get_name().startswith(
+                    ("QWEN4_EXP_QSA", "PLE_SHORT_CONV_ATTN")
+                ):
+                    num_blocks += padding
 
                 if isinstance(kv_cache_spec, AttentionSpec):
                     backend = cache_key[1]
@@ -1444,6 +1475,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             input_batch.idx_mapping_np,
             num_reqs_padded=input_batch.num_reqs_after_padding,
         )
+        input_batch.block_table_generation = getattr(self.block_tables, "gather_generation", None)
         input_batch.block_tables_np = tuple(
             table[: input_batch.num_reqs_after_padding] for table in self.block_tables.input_block_tables_cpu
         )
