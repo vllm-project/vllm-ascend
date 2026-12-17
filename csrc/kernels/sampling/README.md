@@ -50,6 +50,36 @@ Each pair is stock / Moon in microseconds for K=20 and P=0.95. For each CPU gene
 
 At B=8, after one warmup, 12 synchronized raw calls with discarded outputs increased live NPU allocations by 96,251,904 bytes with tensor captures in the command handler. Capturing addresses instead reduced that delta to zero on both devices. This measures live allocations, not peak or reserved memory.
 
+## Offline generation on one A3
+
+The eager wrapper in this change reduced throughput at every batch size tested. It reads device status on every sampling step, even when every row succeeds. The default sampler stays unchanged.
+
+We measured Qwen3.5-0.8B in BF16 with vLLM 0.34.0, vLLM-Ascend 0.34.0rc1, CANN 9.2.2, PyTorch 2.10.0 and torch-npu 2.10.0.post7. We loaded a separate binding with the kernel, binding source and Python wrapper from `cdd16fd`. A process-local hook at `torch_npu.npu_top_k_top_p` selected one of three paths during real generation.
+
+- **Stock** calls the original NPU filter directly.
+- **Eager** calls `moon_or_stock` with the original filter available for recovery.
+- **Deferred** is a separate offline experiment outside this change. It selects candidate rows on device, temporarily keeps the original logits for declined rows and checks all status words on the host after generation. Any decline discards all output and repeats the whole batch with stock. Only validated output can be returned. This experiment cannot stream tokens safely before validation.
+
+Median aggregate output tokens/s, including prompt processing and validation. Changes are medians of within-round throughput ratios against stock.
+
+| Batch | Stock | Eager | Eager change | Deferred | Deferred change | Deferred wins |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 191 | 148 | -23.46% | 190 | -2.35% | 1/6 |
+| 16 | 2602 | 1716 | -33.96% | 2685 | +3.26% | 6/6 |
+| 32 | 4072 | 2810 | -30.97% | 4433 | +8.75% | 6/6 |
+| 64 | 5774 | 4173 | -27.73% | 6561 | +13.64% | 6/6 |
+| 96 | 7247 | 5108 | -29.05% | 8112 | +11.89% | 6/6 |
+
+At batch 96, clearing one status word on the second step forced a full retry in six additional trials. Median completion time rose from 0.848 s for stock to 1.607 s including retry (3824 tokens/s). All three paths and the forced retries produced the same token IDs within each round. No unforced declines occurred. This checks the sampled sequences only.
+
+### Measurement procedure
+
+1. Use in-process `LLM.generate`, TP=1, text only, prefix caching off, `TASK_QUEUE_ENABLE=1`, model length 256, 96 sequences maximum, 2048 batched tokens and `FULL_DECODE_ONLY` graphs. Capture sizes were 1 and 96 for the single-request run and the independent repeat below. The batch sweep also captured 16, 32 and 64.
+2. Use short numbered prompts cycling through tides, clouds, photosynthesis, Python, arithmetic and a lighthouse. Generate 64 tokens per request with EOS ignored, temperature 1, K=20, P=0.95 and seed `5000 + 100 * round + request_index` (zero-based). Exclude one warmup round. Run each of the six method orders once, using the same inputs and seeds across methods in each round.
+3. Divide batch size times 64 by elapsed wall time around generation, validation and any retry. Compare every output token ID before aggregating. For latency, take the median across requests within each run, then across runs.
+
+An independent 12-round run at batch 96 gave 7230 / 5077 / 8058 tokens/s for stock / eager / deferred. Deferred won all 12 rounds (+11.45% median paired change). Median time per output token after the first was 11.82 / 17.42 / 10.41 ms. Engine time to first token was 87.18 / 96.33 / 88.90 ms. These internal timestamps precede deferred validation. They do not measure client-visible latency. Online serving, natural stopping, other models and packaged integration remain untested in this experiment.
+
 ## Validation
 
 Build the extension, then run the one-card test.
