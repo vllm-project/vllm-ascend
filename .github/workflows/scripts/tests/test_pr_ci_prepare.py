@@ -174,6 +174,10 @@ class TestPrCiPrepare(unittest.TestCase):
             ],
         )
 
+    def test_resolve_lint_image(self) -> None:
+        self.assertTrue(prep.resolve_lint_image("main").endswith(":lint-main"))
+        self.assertTrue(prep.resolve_lint_image("releases/v0.35.0").endswith(":lint-releases-v0.35.0"))
+
 
 if __name__ == "__main__":
     unittest.main()

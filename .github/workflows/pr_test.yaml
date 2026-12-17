@@ -34,9 +34,10 @@ name: PR CI
 #
 # Job graph (minimized jobs & containers):
 #   prepare (bare CPU, no container: mode, auth, guard, pending, reply,
-#            title check, API path filters, vLLM refs, immediate a5/m2m fan-out)
-#     ├─> lint-image             (releases/v* only)
+#            title check, API path filters, CodeQL langs, lint image, vLLM refs,
+#            immediate a5/m2m fan-out)
 #     ├─> pre-commit             (basic, or e2e when ci-basic is not green)
+#     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
 #     ├─> select-tests / select-a5 (includes precision-test@v1.1.5 canary in basic)
 #     │     ├─> cpu-ut
 #     │     └─> prepare-csrc-cache ─> run-selected-tests (+ upstream / a5)
@@ -109,6 +110,7 @@ jobs:
       vllm_versions: ${{ steps.ctx.outputs.vllm_versions }}
       cpu_ut_versions: ${{ steps.ctx.outputs.cpu_ut_versions }}
       lint_vllm_ref: ${{ steps.ctx.outputs.lint_vllm_ref }}
+      lint_image: ${{ steps.ctx.outputs.lint_image }}
       has_codeql: ${{ steps.ctx.outputs.has_codeql }}
       codeql_matrix: ${{ steps.ctx.outputs.codeql_matrix }}
     steps:
@@ -237,25 +239,12 @@ jobs:
           PR_TITLE: ${{ steps.resolve.outputs.pr_title }}
         run: python3 .github/workflows/scripts/pr_ci_prepare.py context
 
-  lint-image:
-    # Main and development branches use lint-main without allocating a resolver runner.
-    needs: [prepare]
-    if: >-
-      ${{
-        needs.prepare.result == 'success' &&
-        needs.prepare.outputs.proceed == 'true' &&
-        startsWith(needs.prepare.outputs.base_ref, 'releases/') &&
-        (needs.prepare.outputs.mode == 'basic' ||
-         (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
-      }}
-    uses: ./.github/workflows/_resolve_lint_image.yaml
-
   pre-commit:
     # Lightweight lint tier: always in basic mode; in e2e mode only when ci-basic is not green.
     permissions:
       contents: read
       pull-requests: read
-    needs: [prepare, lint-image]
+    needs: [prepare]
     if: >-
       ${{
         !cancelled() &&
@@ -266,7 +255,7 @@ jobs:
       }}
     runs-on: linux-amd64-cpu-8-hk
     container:
-      image: ${{ needs.lint-image.outputs.image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main' }}
+      image: ${{ needs.prepare.outputs.lint_image }}
     steps:
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7

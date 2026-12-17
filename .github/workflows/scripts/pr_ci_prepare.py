@@ -296,6 +296,17 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
+LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+
+
+def resolve_lint_image(base_ref: str) -> str:
+    """Resolve the pre-commit container image tag from the PR's base_ref."""
+    if base_ref.startswith("releases/"):
+        tag = f"lint-{base_ref.replace('/', '-')}"
+        return f"{LINT_IMAGE_REPO}:{tag}"
+    return f"{LINT_IMAGE_REPO}:lint-main"
+
+
 def resolve_vllm_refs(base_ref: str, has_main2main: bool, release_tag: str, main_commit: str) -> dict[str, str]:
     """Mirror resolve_vllm_refs.py policy using pre-fetched ref strings."""
     if not is_valid_release_tag(release_tag):
@@ -757,6 +768,7 @@ def cmd_context(output_path: str) -> int:
     outputs = {k: str(v).lower() for k, v in filters.items()}
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
+    outputs["lint_image"] = resolve_lint_image(base_ref)
     outputs.update(refs)
     emit_outputs(outputs, output_path)
     return 0
