@@ -77,6 +77,15 @@ def _remap_values(
 
 
 @triton.jit
+def _gather_index_word(word, lookup, keep):
+    # A5 gather accepts FP32. Bitcast each word so even NaN bit patterns
+    # and indices outside FP32's exact integer range survive the permutation.
+    bits = word.to(tl.int32).to(tl.float32, bitcast=True)
+    selected = tl.gather(bits, lookup, 0).to(tl.int32, bitcast=True)
+    return tl.where(keep, selected, -1)
+
+
+@triton.jit
 def _remap_sorted_values(
     idx,
     offsets,
@@ -95,9 +104,15 @@ def _remap_sorted_values(
     # Only positions are converted numerically; integer payloads stay exact.
     order = _sort(tl.where(valid, offsets.to(tl.float32), float("inf")), descending=False)
     lookup = tl.minimum(order, BLOCK - 1).to(tl.int32)
-    selected = tl.gather(local, lookup, 0)
+    keep = order < float("inf")
+    selected = _gather_index_word(local, lookup, keep)
+    if local.dtype == tl.int64:
+        # Triton-Ascend rejects INT64 gather. Apply the same permutation and
+        # padding to both words, then zero-extend the low word before joining.
+        high = _gather_index_word(local >> 32, lookup, keep)
+        selected = (high.to(tl.int64) << 32) | selected.to(tl.uint32).to(tl.int64)
     count = tl.sum(valid.to(tl.int32), 0) if COUNT else 0
-    return tl.where(order < float("inf"), selected, -1), count
+    return selected, count
 
 
 @triton.jit

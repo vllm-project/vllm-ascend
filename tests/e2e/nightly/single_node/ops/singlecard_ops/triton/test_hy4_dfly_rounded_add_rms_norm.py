@@ -25,11 +25,13 @@ def test_add_rms_preserves_rounding_and_inputs():
     h, r, w = (t.cpu() for t in (hidden, residual, weight))
     expected_residual = (h.float() + r.float()).to(h.dtype)
     normalized, updated = rounded_add_rms_norm(hidden, residual, weight, 1e-6)
-    dense_normalized, dense_updated = rounded_add_rms_norm(hidden.contiguous(), residual.contiguous(), weight, 1e-6)
     # A layout-dependent reduction can change BF16 rounding even if it passes
-    # reference tolerances. Both layouts must retain the same HY4 arithmetic.
-    torch.testing.assert_close(dense_normalized, normalized, rtol=0, atol=0)
-    torch.testing.assert_close(dense_updated, updated, rtol=0, atol=0)
+    # reference tolerances. Exercise each input stride independently.
+    dense_h, dense_r = hidden.contiguous(), residual.contiguous()
+    for x, skip in ((dense_h, dense_r), (dense_h, residual), (hidden, dense_r)):
+        other_normalized, other_updated = rounded_add_rms_norm(x, skip, weight, 1e-6)
+        torch.testing.assert_close(other_normalized, normalized, rtol=0, atol=0)
+        torch.testing.assert_close(other_updated, updated, rtol=0, atol=0)
     torch.testing.assert_close(updated.cpu(), expected_residual, rtol=0, atol=0)
     assert_float_close(normalized, rms_reference(expected_residual, w))
     for actual, original in zip((hidden, residual, weight), (h, r, w)):
