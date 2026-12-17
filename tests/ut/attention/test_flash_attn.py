@@ -10,6 +10,7 @@ import torch
 from vllm.config import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention.attention import Attention
+from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import AttentionSelectorConfig
 
@@ -242,7 +243,7 @@ def select_flash_attn(monkeypatch):
         (SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]), 256, False),
         (KimiK31Config(architectures=["KimiK31ForConditionalGeneration"]), 64, False),
         (KimiK31Config(architectures=["KimiK31ForConditionalGeneration"]), 64, True),
-        (KimiK31Config(architectures=["OtherCapableTarget"]), 64, False),
+        (KimiK31Config(architectures=["KimiK3ForConditionalGeneration"]), 64, False),
     ],
 )
 def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
@@ -270,14 +271,22 @@ def test_dspark_selects_flash_attn_for_eager_and_graph_drafts(
     assert not select(config, selector, "dspark_head")
 
 
-@pytest.mark.parametrize("capability", [True, False, None])
-def test_dspark_requires_target_capability(select_flash_attn, dflash2_config, capability):
+@pytest.mark.parametrize(
+    "target",
+    [
+        KimiK3Config(architectures=["KimiK3ForConditionalGeneration"]),
+        SimpleNamespace(
+            architectures=["KimiK31ForConditionalGeneration"],
+            model_type="kimi_k31",
+            supports_dspark_device_length_flash_attn=True,
+        ),
+    ],
+    ids=["kimi-k3", "instance-override"],
+)
+def test_dspark_rejects_unsupported_targets(select_flash_attn, dflash2_config, target):
     select, _ = select_flash_attn
     spec = dflash2_config.speculative_config
     spec.method = "dspark"
-    target = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"], model_type="kimi_k31")
-    if capability is not None:
-        target.supports_dspark_device_length_flash_attn = capability
     spec.target_model_config = SimpleNamespace(hf_config=target)
     spec.draft_model_config.architectures = ["Qwen3DSparkModel"]
     selector = AttentionSelectorConfig(head_size=64, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")

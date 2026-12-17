@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.v1.attention.selector import AttentionSelectorConfig
 
 from vllm_ascend import platform
@@ -19,6 +20,7 @@ from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
         ({}, True),
         ({"head_size": 128}, True),
         ({"model_type": "kimi-k31"}, True),
+        ({"target_cls": KimiK3Config}, False),
         ({"target_cls": SimpleNamespace}, False),
         ({"device": AscendDeviceType.A2}, False),
         ({"device": AscendDeviceType.A5}, False),
