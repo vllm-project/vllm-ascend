@@ -383,7 +383,7 @@ def _resolve_qsa_slot_alignment() -> int:
         from vllm_ascend.ascend_config import get_ascend_config
 
         return int(get_ascend_config().qsa_kv_slot_alignment)
-    except Exception:
+    except (AssertionError, RuntimeError):
         return 128
 
 
