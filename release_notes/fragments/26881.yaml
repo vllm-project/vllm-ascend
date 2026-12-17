@@ -1,0 +1,8 @@
+pr: 26881
+entries:
+  - category: documentation
+    text: >-
+      The Qwen3-ASR-1.7B Ascend recipe page now states that the model was
+      discontinued in vLLM Ascend v0.30.0 and points readers at the historical
+      v0.23.0 tutorial. The documented configuration remains the last verified
+      one (vLLM Ascend v0.23.0 on Atlas 300I DUO / 310P).
