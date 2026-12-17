@@ -907,9 +907,9 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     allocator_calls = []
     allocate = attn_utils_v2.unified_allocate_kv_cache
 
-    def record_unified_allocation(config, device, layout, block_sizes):
+    def record_unified_allocation(config, device, layout, block_sizes, **kwargs):
         allocator_calls.append(config)
-        return allocate(config, device, layout, block_sizes)
+        return allocate(config, device, layout, block_sizes, **kwargs)
 
     monkeypatch.setattr(attn_utils_v2, "unified_allocate_kv_cache", record_unified_allocation)
     caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)

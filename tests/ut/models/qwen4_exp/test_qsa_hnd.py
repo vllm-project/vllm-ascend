@@ -272,11 +272,16 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
 
+    _, shared_layers, attn_groups = attn_utils_v2._resolve_cache_attention_groups(
+        vllm_config, kv_cache_config, block_sizes
+    )
     caches = attn_utils_v2.unified_allocate_kv_cache(
         kv_cache_config,
         torch.device("cpu"),
         kv_cache_config.kv_cache_layout,
         block_sizes,
+        attn_groups=attn_groups,
+        shared_layers=shared_layers,
     )
 
     key_cache, value_cache = caches[qsa_layer]
