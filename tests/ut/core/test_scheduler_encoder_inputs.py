@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -91,6 +92,19 @@ def _image_request(
         pooling_params=None,
         mm_features=features,
     )
+
+
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_new_request_block_ids(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    request = _image_request([])
+    scheduler.add_request(request)
+    (new_req,) = scheduler.schedule().scheduled_new_reqs
+    expected = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert new_req.block_ids == expected
+    if not vllm_version_is("0.35.0"):
+        assert new_req.packed_block_ids == tuple(array("i", group) for group in expected)
+        assert all(group.typecode == "i" for group in new_req.packed_block_ids)
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #73393 changed encoder budget refunds on main")
