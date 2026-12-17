@@ -4,7 +4,6 @@
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from weakref import WeakSet
 
 import torch
 from torch import nn
@@ -59,7 +58,6 @@ if TYPE_CHECKING:
     from vllm_ascend.models.glm5next.gdn_metadata import (
         Glm5NextGDNHostMetadataBuilder as Glm5NextGDNHostMetadataBuilder,
     )
-    from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
@@ -356,36 +354,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     num_heads: int
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
-    _recoverssm_builders: "WeakSet[Glm5NextRecoverSSMMetadataBuilder] | None" = None
-
-    def register_recoverssm_builder(self, builder: "Glm5NextRecoverSSMMetadataBuilder") -> None:
-        # Multiple microbatch builders can share a layer and outlive different cache bindings.
-        if self._recoverssm_builders is None:
-            self._recoverssm_builders = WeakSet()
-        self._recoverssm_builders.add(builder)
-
-    def _invalidate_recoverssm_contexts(self) -> None:
-        if self._recoverssm_builders is not None:
-            for builder in self._recoverssm_builders:
-                builder.recoverssm_context = None
-
-    @property
-    def kv_cache(self) -> tuple[torch.Tensor, ...]:
-        return self._kv_cache
-
-    @kv_cache.setter
-    def kv_cache(self, states: tuple[torch.Tensor, ...] | list[torch.Tensor]) -> None:
-        self._kv_cache = tuple(states)
-        self._invalidate_recoverssm_contexts()
-
-    @property
-    def recoverssm_records(self) -> "AscendKDARecords | None":
-        return self._recoverssm_records
-
-    @recoverssm_records.setter
-    def recoverssm_records(self, records: "AscendKDARecords | None") -> None:
-        self._recoverssm_records = records
-        self._invalidate_recoverssm_contexts()
 
     def get_state_dtype(
         self,
@@ -537,7 +505,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
-        self.recoverssm_records = None
+        self.recoverssm_records: AscendKDARecords | None = None
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
             # Defer it until the worker has selected its device.

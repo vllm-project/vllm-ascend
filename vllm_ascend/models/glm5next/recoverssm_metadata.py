@@ -209,8 +209,6 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
 
         forward_context = self.vllm_config.compilation_config.static_forward_context
         layers = [forward_context[name] for name in self.layer_names]
-        for layer in layers:
-            layer.register_recoverssm_builder(self)
         self.recoverssm_context = KDARecoverSSMCommitContext.create(
             layers,
             spec_query_len=1 + self.vllm_config.num_speculative_tokens,
