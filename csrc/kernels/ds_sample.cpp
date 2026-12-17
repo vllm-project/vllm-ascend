@@ -122,8 +122,10 @@ __aicore__ inline void StoreRowOutput(
 }
 
 // Shared UB-native hardware GatherMask compactor (k <= 512, proof-safe +32 headroom).
-// Uses vectorized GatherMask for GT/EQ filtering plus a bounded scalar max-heap
-// (worst-case O(N_eq log k) on cutoff ties) to enforce deterministic (-logit, token_id) order.
+// Uses vectorized GatherMask for GT/EQ filtering plus hybrid tie-breaking:
+// O(1) vectorized ReduceMin for need==1, vectorized token-id binary search
+// (CompareScalar + GatherMask, O(N_eq log V) vectorized) when n_eq > 32, and
+// bounded scalar max-heap for tiny tie sets (n_eq <= 32) or vocab > 2^24.
 __aicore__ inline void CompactLinearFp32(
     LocalTensor<float>& candVal,
     LocalTensor<uint32_t>& candIdx,
@@ -247,7 +249,8 @@ __aicore__ inline void CompactLinearFp32(
         uint32_t n_eq = static_cast<uint32_t>(rsvdEqIdx);
 
         bool vec_tie_done = false;
-        if (n_eq > 0 && exact_thr != neg_inf_exact()) {
+        constexpr uint32_t VEC_TIE_HYBRID_MIN_NEQ = 32u;
+        if (n_eq > VEC_TIE_HYBRID_MIN_NEQ && exact_thr != neg_inf_exact()) {
             uint32_t eq_al8 = align_up_u32(n_eq, 8);
             uint32_t eq_cmp_len = align_up_u32(n_eq, 64);
             Cast(candVal, tmpIdx[eq_off].ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, eq_al8);
@@ -260,8 +263,14 @@ __aicore__ inline void CompactLinearFp32(
             float min_id_f = redBuf.GetValue(0);
             float max_id_f = redBuf.GetValue(8);
             if (min_id_f >= 0.0f && max_id_f <= 16777215.0f) {
-                if (n_eq <= need) {
-                    threshold_idx = static_cast<uint32_t>(static_cast<int32_t>(max_id_f));
+                if (need == 1u) {
+                    uint32_t min_id = static_cast<uint32_t>(static_cast<int32_t>(min_id_f));
+                    threshold_idx = min_id;
+                    tmpVal.SetValue(n_gt, exact_thr);
+                    tmpIdx.SetValue(n_gt, min_id);
+                    sync_s_to_v();
+                    vec_tie_done = true;
+                } else if (n_eq <= need) {
                     if ((n_gt & 7u) == 0u) {
                         sync_s_to_v();
                         Duplicate(tmpVal[n_gt], exact_thr, eq_al8);
