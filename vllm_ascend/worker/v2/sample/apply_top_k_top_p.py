@@ -7,7 +7,7 @@ from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 _USE_NPU_TOP_K_TOP_P = get_current_hardware_profile().supports(HardwareCapability.NPU_TOP_K_TOP_P)
 _USE_TILELANG_TOP_K_TOP_P = HAS_TILELANG and get_current_hardware_profile().supports(
-    HardwareCapability.TILELANG_TOP_K_TOP_P
+    HardwareCapability.SUPPORT_TILELANG
 )
 
 

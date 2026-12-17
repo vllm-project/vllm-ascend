@@ -5,7 +5,7 @@
 - **Function**: Applies the sampling top-k and top-p mask to every row of the
   logits matrix in place of the sorted reference implementation. Filtered tokens
   become `-inf` so the following softmax assigns them zero probability. Devices
-  that expose the `TILELANG_TOP_K_TOP_P` capability and have TileLang installed
+  that expose the `SUPPORT_TILELANG` capability and have TileLang installed
   run this operator by default; every unsupported input keeps the existing
   aclnn / PyTorch path.
 - **Formula**: With `m = max_j x_j` and `w_i = exp(x_i - m)`:
@@ -153,6 +153,6 @@ if masked is None:
 ```
 
 The wrapper selects this path whenever the device exposes
-`TILELANG_TOP_K_TOP_P` and TileLang is installed; a `None` return means the input
+`SUPPORT_TILELANG` and TileLang is installed; a `None` return means the input
 does not fit the specialization, so the aclnn path (or the PyTorch reference)
 runs instead.

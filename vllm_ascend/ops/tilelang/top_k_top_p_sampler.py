@@ -11,7 +11,7 @@ from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
 _Mode = tuple[bool, bool]  # (has_top_p, has_top_k)
 _USE_TILELANG_TOP_K_TOP_P = HAS_TILELANG and get_current_hardware_profile().supports(
-    HardwareCapability.TILELANG_TOP_K_TOP_P
+    HardwareCapability.SUPPORT_TILELANG
 )
 
 
