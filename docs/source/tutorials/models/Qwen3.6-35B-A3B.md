@@ -959,6 +959,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     ```bash
     source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     ```
 
     Replace each existing `--kv-transfer-config` value with its JSON object below, enclosed in single quotes. `MultiConnector` groups Mooncake V2 and AscendStore. Both sides use non-layerwise MemCache operation. `lookup_rpc_port` identifies a local IPC socket. Use different identifiers for services sharing `VLLM_RPC_BASE_PATH` and the same DP index.
