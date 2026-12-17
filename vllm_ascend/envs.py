@@ -96,9 +96,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # atomic to host memory faults the AI core and can hang the device, and the
     # sampler reads per-request state one element at a time. Buffers below this
     # floor therefore stay device-resident, while the large cold all-token-id
-    # table is mapped and its device footprint reclaimed. Default: 268435456
-    # (256 MiB). Valid range: >= 0; 0 maps every buffer (unsafe for sampling).
-    "VLLM_ASCEND_UVA_MIN_BYTES": lambda: int(os.getenv("VLLM_ASCEND_UVA_MIN_BYTES", 256 * 1024 * 1024)),
+    # table is mapped and its device footprint reclaimed. Unset: 256 MiB, parsed
+    # by ``patch_uva``. Valid range: >= 0; 0 maps every buffer (unsafe for
+    # sampling).
+    "VLLM_ASCEND_UVA_MIN_BYTES": lambda: os.getenv("VLLM_ASCEND_UVA_MIN_BYTES", None),
 }
 
 # end-env-vars-definition
