@@ -62,7 +62,7 @@ Each applicable `out`, `mean` and `rstd` must be finite. At least 99% of element
 | bf16 | 2^-6 | 2^-6 | 1 |
 | fp32 | 2^-10 | 2^-16 | 0.01 |
 
-Statistics always use fp32 tolerances. NPU and CPU unit tests share `tests/accuracy_utils.py`. CPU tests check dispatch boundaries, resource estimates, wrapper launch arguments, gate semantics and accuracy-assertion boundaries. NPU tests check representative numerical and storage behavior; they do not repeat detailed selection assertions.
+Statistics always use fp32 tolerances. The test files use local assertions for the dtype-specific bounds above. CPU tests check dispatch boundaries, resource estimates, wrapper launch arguments, gate semantics and accuracy-assertion boundaries. NPU tests check representative numerical and storage behavior; they do not repeat detailed selection assertions.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 'test_layernorm_gated.py' -v
