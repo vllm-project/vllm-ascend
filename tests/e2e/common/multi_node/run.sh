@@ -137,7 +137,7 @@ check_and_config() {
     git config --global url."https://ghfast.top/https://github.com/".insteadOf "https://github.com/"
     pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
     pip config set global.trusted-host mirrors.huaweicloud.com
-    export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
+    export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly"
     pip config set global.timeout 120
 }
 
@@ -195,16 +195,16 @@ install_vllm_ascend() {
     pip install uv
     export UV_SYSTEM_PYTHON=1
     export UV_INDEX_URL="https://mirrors.huaweicloud.com/repository/pypi/simple/"
-    export UV_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
+    export UV_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly"
     export UV_INDEX_STRATEGY="unsafe-best-match"
     export UV_NO_CACHE=1
     uv pip install -r "$WORKSPACE/vllm-ascend/requirements-nightly.txt"
     # Keep the daily-built packages shipped by the image (torch/torch-npu/
-    # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
+    # torchvision/torchaudio, triton-ascend) while still
     # installing the other runtime dependencies declared by requirements.txt.
     # `|| true` matters: grep returns 1 when every line is filtered out while
     # this script runs with `set -euo pipefail`.
-    grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
+    grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend)[=<>!]' \
         "$WORKSPACE/vllm-ascend/requirements.txt" > /tmp/requirements-runtime.txt || true
     uv pip install -r /tmp/requirements-runtime.txt
     uv pip install -e "$WORKSPACE/vllm-ascend" --no-deps
