@@ -1000,9 +1000,9 @@ public:
         bool tagsStored = false;
         if (inlineAssign) {
             // Single-query signed plans also stage hash indices in BuildUnion.
-            // Only use vector publication for complete, sparse-miss bitmap rows.
+            // Only use vector publication for complete bitmap rows with misses.
             const bool sparseSingle = reuse && end - first == 1 && d.geometry[25] == 2 &&
-                topk == 2048 && references == topk && misses > 0 && misses <= topk / 2 &&
+                topk == 2048 && references == topk && misses > 0 &&
                 hot - hits >= 10 * kTile && hot % 128 == 0 && hot / 128 <= kTile &&
                 d.geometry[16] == 128 && d.geometry[19] == 128 && !d.pointers[15];
             if (sparseSingle || (checkRepeated && misses > 0 && end - first > 1)) {
