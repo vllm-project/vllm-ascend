@@ -4,7 +4,7 @@ import torch
 from vllm.config import VllmConfig
 
 from tests.ut.base import TestBase
-from vllm_ascend.ascend_config import clear_ascend_config, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.compilation.graph_fusion_pass_manager import GraphFusionPassManager
 
 
@@ -72,9 +72,10 @@ class TestGraphFusionPassManagerConfig(TestBase):
         self.assertEqual(len(manager.passes), 1)
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_mega_moe_owns_the_ai_cpu_resources(self, mock_platform):
-        # MegaMoe (requested as 2/3, rolled back to 1) holds the AI CPU (KFC)
-        # resources, so the GEMM+RS pass must not be registered.
+    def test_megamoe_disables_the_gemm_comms_pass(self, mock_platform):
+        # MegaMoe owns the AI CPU (KFC) comm resources while it is active, so
+        # the GEMM+RS pass must not be registered. use_cann_megamoe() covers
+        # the runtime routing (EP size, model, quant) beyond the config flags.
         vllm_config = VllmConfig()
         vllm_config.additional_config = {
             "ascend_compilation_config": {
@@ -94,8 +95,7 @@ class TestGraphFusionPassManagerConfig(TestBase):
                 "vllm_ascend.compilation.graph_fusion_pass_manager.enable_sp",
                 return_value=True,
             ),
-            patch.object(get_ascend_config(), "enable_fused_mc2", 1),
-            patch("vllm_ascend.ascend_config.is_mega_moe_supported", return_value=True),
+            patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=True),
         ):
             manager = GraphFusionPassManager()
             manager.configure(vllm_config)
@@ -103,9 +103,10 @@ class TestGraphFusionPassManagerConfig(TestBase):
         self.assertEqual(manager.passes, [])
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_plain_dispatch_ffn_combine_keeps_gemm_comms_fusion(self, mock_platform):
-        # Plain dispatch-FFN-combine (=1) does not hold the KFC resources, so
-        # GEMM+ReduceScatter fusion stays registered.
+    def test_gemm_comms_pass_registered_without_megamoe(self, mock_platform):
+        # Without CANN MegaMoe (e.g. plain dispatch-FFN-combine, or EP > 64
+        # where MegaMoe is rejected at runtime), GEMM+ReduceScatter fusion
+        # stays registered.
         vllm_config = VllmConfig()
         vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
         vllm_config.additional_config = {
@@ -136,8 +137,7 @@ class TestGraphFusionPassManagerConfig(TestBase):
                 "vllm_ascend.compilation.passes.mm_reduce_scatter_fusion_pass.get_tp_group",
                 return_value=MagicMock(unique_name="tp:0"),
             ),
-            patch.object(get_ascend_config(), "enable_fused_mc2", 1),
-            patch("vllm_ascend.ascend_config.is_mega_moe_supported", return_value=False),
+            patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=False),
         ):
             manager = GraphFusionPassManager()
             manager.configure(vllm_config)

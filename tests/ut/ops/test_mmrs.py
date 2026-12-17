@@ -65,8 +65,7 @@ def harness():
         patch.object(mmrs, "get_forward_context", return_value=context),
         patch.object(mmrs, "get_current_vllm_config", return_value=make_config()),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
-        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
-        patch.object(mmrs, "is_mega_moe_supported", return_value=False),
+        patch.object(mmrs, "use_cann_megamoe", return_value=False),
         patch.object(
             mmrs.torch_npu, "get_npu_format", return_value=mmrs.ACL_FORMAT_FRACTAL_ND, create=True
         ) as weight_format,
@@ -304,29 +303,44 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     h.fused.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("enable_fused_mc2", "mega_moe_supported", "fused"),
-    [
-        # (1, True): MegaMoe (requested as 2/3, rolled back to 1) holds the KFC
-        # resources, so fusion stays off; plain dispatch (=1) and off (=0) fuse.
-        (1, True, False),
-        (1, False, True),
-        (0, False, True),
-    ],
-)
-def test_only_mega_moe_owns_the_ai_cpu_communication_resources(harness, enable_fused_mc2, mega_moe_supported, fused):
+def test_megamoe_blocks_the_fused_kernel_but_keeps_the_op(harness):
+    # MegaMoe owns the AI CPU (KFC) resources; the fused MM+RS kernel must not
+    # run in the same process (507018). The op stays installed so aligned
+    # decode batches keep the sharded direct write; pure-prefill batches fall
+    # back to plain MM + ReduceScatter.
     h = harness
-    with (
-        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=enable_fused_mc2)),
-        patch.object(mmrs, "is_mega_moe_supported", return_value=mega_moe_supported),
-    ):
+    with patch.object(mmrs, "use_cann_megamoe", return_value=True):
         op = make_op(h.layer)
-    assert (op._static_reason is None) is fused
-    assert op.enabled is fused
+    assert op._static_reason is None
+    assert op.enabled is True
+    assert op._block_fused_kernel is True
     x = torch.ones(4, 256, dtype=torch.bfloat16)
     torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
-    assert h.fused.called is fused
-    assert h.reduce_scatter.called is not fused
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_called_once()
+
+
+def test_apply_into_keeps_direct_reduce_scatter_under_megamoe(harness):
+    h = harness
+    with patch.object(mmrs, "use_cann_megamoe", return_value=True):
+        op = make_op(h.layer)
+    h.metadata.num_prefills = 0
+    h.metadata.num_decodes = 2
+    h.group.device_communicator = SimpleNamespace()
+    x = torch.arange(4 * 256).remainder(4).reshape(4, 256).to(torch.bfloat16)
+    out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
+    expected = h.scatter(h.projection(h.layer, x, None))
+
+    def fake_rs(output, input_, group=None):
+        output.copy_(h.scatter(input_))
+
+    with patch.object(mmrs.dist, "reduce_scatter_tensor", side_effect=fake_rs) as direct_rs:
+        assert op.apply_into(x, out) is out
+
+    torch.testing.assert_close(out, expected)
+    direct_rs.assert_called_once()
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_not_called()
 
 
 @pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware"])
