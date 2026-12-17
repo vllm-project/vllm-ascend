@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from abc import ABC
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
@@ -41,6 +40,7 @@ from vllm_ascend.observability.runtime_guard.dump import (
     write_kv_dump_skipped,
 )
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+from vllm_ascend.observability.runtime_guard.paths import kv_dump_type_dir
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     anomaly_check_rank_skip_reason,
     dump_rank_tag,
@@ -185,7 +185,7 @@ class DumpKvAction(Action):
         # per-incident reaped gate; ``all_requests`` filters real reqs below.
         if not is_manual and not RequestGuardStore.get().kv_dump_allowed(str(incident.req_id or "")):
             return _pre_arm_skip(ctx, reason="reaped")
-        base = Path(ctx.runtime_config.dump_root()) / ctx.incident.incident_type
+        base = kv_dump_type_dir(ctx.runtime_config.dump_root(), incident_type=ctx.incident.incident_type)
 
         targets = _resolve_dump_targets(ctx, scope)
         if not targets:
