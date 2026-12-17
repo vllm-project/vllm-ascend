@@ -25,8 +25,7 @@ class KernelPostMix {
                               uint32_t vectorCores, TPipe* pipe) {
     hidden_ = hidden;
     vectorCores_ = vectorCores;
-    tilesPerRow_ = (hidden + kTileElements - 1) / kTileElements;
-    totalTiles_ = static_cast<uint64_t>(numRows) * tilesPerRow_;
+    totalTiles_ = static_cast<uint64_t>(numRows) * kTilesPerRow;
 
     const uint64_t activationElements = static_cast<uint64_t>(numRows) * hidden;
     const uint64_t residualElements = activationElements * kRoutes;
@@ -44,25 +43,35 @@ class KernelPostMix {
     pipe->InitBuffer(bf16OutputBuf_, (kRoutes + 1) * kTileElements * sizeof(bfloat16_t));
     pipe->InitBuffer(fp32InputBuf_, (kRoutes + 1) * kTileElements * sizeof(float));
     pipe->InitBuffer(accumulatorBuf_, kRoutes * kTileElements * sizeof(float));
-    pipe->InitBuffer(productsBuf_, kRoutes * kTileElements * sizeof(float));
-    pipe->InitBuffer(weightsBuf_, (2 * kFp32BlockElements + kRoutes * kRoutes) * sizeof(float));
-    pipe->InitBuffer(broadcastBuf_, HcPre::ONE_REPEAT_BLOCK_NUMS * HcPre::BLOCK_SIZE);
+    pipe->InitBuffer(productsBuf_, kRoutes * kTileElements * sizeof(float) + kBankOffset);
+    pipe->InitBuffer(weightsBuf_, (kRoutes + 2) * HcPre::BLOCK_SIZE);
+    pipe->InitBuffer(broadcastBuf_, (kRoutes + 2) * HcPre::REPEAT_SIZE);
   }
 
   __aicore__ inline void Process() {
-    for (uint64_t tile = GetBlockIdx(); tile < totalTiles_; tile += vectorCores_) {
-      const uint64_t token = tile / tilesPerRow_;
-      const uint32_t col = static_cast<uint32_t>(tile % tilesPerRow_) * kTileElements;
-      const uint32_t remaining = hidden_ - col;
-      const uint32_t count = remaining < kTileElements ? remaining : kTileElements;
-      ProcessTile(token, col, count);
+    // Give each AIV consecutive tiles so all tiles of a row can reuse the same weights.
+    const uint64_t block = GetBlockIdx();
+    const uint64_t perCore = (totalTiles_ + vectorCores_ - 1) / vectorCores_;
+    const uint64_t first = block * perCore;
+    const uint64_t end = first + perCore < totalTiles_ ? first + perCore : totalTiles_;
+    for (uint64_t tile = first; tile < end; ++tile) {
+      const uint64_t token = tile / kTilesPerRow;
+      const uint32_t col = static_cast<uint32_t>(tile % kTilesPerRow) * kTileElements;
+      if (tile == first || col == 0) {
+        LoadWeights(token);
+      }
+      ProcessTile(token, col);
     }
   }
 
  private:
   static constexpr uint32_t kRoutes = kHcMult;
   static constexpr uint32_t kTileElements = 1024;
+  static constexpr uint32_t kTilesPerRow = kHiddenSize / kTileElements;
   static constexpr uint32_t kFp32BlockElements = HcPre::BLOCK_SIZE / sizeof(float);
+  static constexpr uint32_t kRepeatElements = HcPre::REPEAT_SIZE / sizeof(float);
+  static constexpr uint32_t kBankOffset = 256;
+  static_assert(kHiddenSize % kTileElements == 0 && kTileElements % kRepeatElements == 0);
 
   template <HardEvent event>
   __aicore__ inline void WaitForPipe() {
@@ -71,10 +80,35 @@ class KernelPostMix {
     WaitFlag<event>(eventId);
   }
 
-  __aicore__ inline void ProcessTile(uint64_t token, uint32_t col, uint32_t count) {
+  __aicore__ inline void LoadWeights(uint64_t token) {
+    const uint64_t offset = token * kRoutes;
+    auto weights = weightsBuf_.Get<float>();
+    auto broadcast = broadcastBuf_.Get<float>();
+    // CopyIn pads each four-element row to one UB block for Brcb.
+    HcPre::CopyIn(attnPreGm_[offset], weights, 1, kRoutes);
+    HcPre::CopyIn(attnPostGm_[offset], weights[kFp32BlockElements], 1, kRoutes);
+    HcPre::CopyIn(attnCombGm_[offset * kRoutes], weights[2 * kFp32BlockElements], kRoutes, kRoutes);
+    WaitForPipe<HardEvent::MTE2_V>();
+    for (uint32_t i = 0; i < kRoutes + 2; ++i) {
+      Brcb(broadcast[i * kRepeatElements], weights[i * kFp32BlockElements], 1,
+           {HcPre::DEFAULT_BLOCK_STRIDE, HcPre::DEFAULT_REPEAT_STRIDE});
+    }
+    PipeBarrier<PIPE_V>();
+  }
+
+  __aicore__ inline void BroadcastMul(LocalTensor<float> dst, LocalTensor<float> src, LocalTensor<float> weights) {
+    const BinaryRepeatParams params = {1, 1, 0, HcPre::DEFAULT_REPEAT_STRIDE, HcPre::DEFAULT_REPEAT_STRIDE, 0};
+    for (uint32_t route = 0; route < kRoutes; ++route) {
+      Mul(dst[route * kTileElements], src, weights[route * kFp32BlockElements], kRepeatElements,
+          kTileElements / kRepeatElements, params);
+    }
+    PipeBarrier<PIPE_V>();
+  }
+
+  __aicore__ inline void ProcessTile(uint64_t token, uint32_t col) {
+    constexpr uint32_t count = kTileElements;
     const uint64_t activationOffset = token * hidden_ + col;
     const uint64_t residualOffset = token * kRoutes * hidden_ + col;
-    const uint64_t mixOffset = token * kRoutes;
     const uint32_t rowGap = hidden_ - count;
 
     auto bf16Input = bf16InputBuf_.Get<bfloat16_t>();
@@ -82,46 +116,28 @@ class KernelPostMix {
     auto mixed = updated[kRoutes * count];
     auto fp32Input = fp32InputBuf_.Get<float>();
     auto accumulator = accumulatorBuf_.Get<float>();
-    auto products = productsBuf_.Get<float>();
-    auto pre = weightsBuf_.Get<float>();
-    auto post = pre[kFp32BlockElements];
-    auto comb = pre[2 * kFp32BlockElements];
+    auto products = productsBuf_.Get<float>()[kBankOffset / sizeof(float)];
     auto broadcast = broadcastBuf_.Get<float>();
 
     HcPre::CopyIn(attnOutGm_[activationOffset], bf16Input, 1, count);
     HcPre::CopyIn(residualGm_[residualOffset], bf16Input[count], kRoutes, count, rowGap);
-    HcPre::CopyIn(attnPreGm_[mixOffset], pre, 1, kRoutes);
-    HcPre::CopyIn(attnPostGm_[mixOffset], post, 1, kRoutes);
-    HcPre::CopyIn(attnCombGm_[mixOffset * kRoutes], comb, 1, kRoutes * kRoutes);
-
     WaitForPipe<HardEvent::MTE2_V>();
-    WaitForPipe<HardEvent::MTE2_S>();
     Cast(fp32Input, bf16Input, RoundMode::CAST_NONE, (kRoutes + 1) * count);
     PipeBarrier<PIPE_V>();
 
-    for (uint32_t dst = 0; dst < kRoutes; ++dst) {
-      Muls(accumulator[dst * count], fp32Input, post.GetValue(dst), count);
-    }
-    PipeBarrier<PIPE_V>();
-
+    BroadcastMul(accumulator, fp32Input, broadcast[kRepeatElements]);
     // comb is indexed by [input route, output route].
     for (uint32_t src = 0; src < kRoutes; ++src) {
-      const auto source = fp32Input[(src + 1) * count];
-      for (uint32_t dst = 0; dst < kRoutes; ++dst) {
-        Muls(products[dst * count], source, comb.GetValue(src * kRoutes + dst), count);
-      }
-      PipeBarrier<PIPE_V>();
-      for (uint32_t dst = 0; dst < kRoutes; ++dst) {
-        const uint32_t offset = dst * count;
-        Add(accumulator[offset], accumulator[offset], products[offset], count);
-      }
+      BroadcastMul(products, fp32Input[(src + 1) * count], broadcast[(src + 2) * kRepeatElements]);
+      Add(accumulator, accumulator, products, kRoutes * count);
       PipeBarrier<PIPE_V>();
     }
 
     // Pre consumes the same BF16 residual that is written to GM.
     Cast(updated, accumulator, RoundMode::CAST_RINT, kRoutes * count);
     PipeBarrier<PIPE_V>();
-    HcPre::ProcessYHc4(mixed, updated, pre, broadcast, fp32Input, accumulator, 1, count);
+    HcPre::ProcessYHc4(mixed, updated, weightsBuf_.Get<float>(), broadcast, fp32Input, accumulator, 1, count,
+                       /*needBrc=*/false);
 
     WaitForPipe<HardEvent::V_MTE3>();
     HcPre::CopyOut(updated, newResidualGm_[residualOffset], kRoutes, count, rowGap);
@@ -131,7 +147,6 @@ class KernelPostMix {
 
   uint32_t hidden_ = 0;
   uint32_t vectorCores_ = 0;
-  uint32_t tilesPerRow_ = 0;
   uint64_t totalTiles_ = 0;
 
   GlobalTensor<bfloat16_t> attnOutGm_;

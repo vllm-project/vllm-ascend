@@ -11,7 +11,22 @@ from vllm_ascend.utils import enable_custom_op
     not get_current_hardware_profile().supports(HardwareCapability.HC_POST_PRE_NORM),
     reason="HcPostPreNorm is configured for Ascend A2/A3",
 )
-@pytest.mark.parametrize(("num_tokens", "capture_graph"), [(1, False), (33, False), (36, True), (129, True)])
+@pytest.mark.parametrize(
+    ("num_tokens", "capture_graph"),
+    [
+        (1, False),
+        (33, False),
+        (36, True),
+        (127, False),
+        (128, True),
+        (129, True),
+        (256, False),
+        (257, False),
+        (512, False),
+        (1024, False),
+        (4097, False),
+    ],
+)
 def test_hc_post_pre_norm_matches_split_path(num_tokens, capture_graph):
     assert enable_custom_op()
     torch.manual_seed(13)

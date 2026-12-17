@@ -105,7 +105,13 @@ ge::graphStatus TilingForHcPostPreNorm(gert::TilingContext* context) {
 
   HcPreTiling tiling(context, /*postPreNorm=*/true);
   const auto status = tiling.DoOpTiling();
-  if (status == ge::GRAPH_SUCCESS) {
+  if (status != ge::GRAPH_SUCCESS) {
+    return status;
+  }
+  if (tiling.UsesMpmd()) {
+    context->SetTilingKey(writeFp32 ? HcPostPreNorm::kMpmdWithFp32TilingKey
+                                   : HcPostPreNorm::kMpmdWithoutFp32TilingKey);
+  } else {
     context->SetTilingKey(writeFp32 ? HcPostPreNorm::kWithFp32TilingKey : HcPostPreNorm::kWithoutFp32TilingKey);
   }
   return status;
