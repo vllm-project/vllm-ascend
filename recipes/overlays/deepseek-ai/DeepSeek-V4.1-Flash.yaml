@@ -1176,7 +1176,6 @@ presets:
         tp: 1
         pp: 1
         parallelism: dep
-        rank_arg: rank
         processes:
           - id: p0
             host: p
