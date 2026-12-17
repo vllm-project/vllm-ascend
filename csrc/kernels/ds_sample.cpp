@@ -24,7 +24,6 @@ using namespace AscendC;
 namespace ds_topk {
 namespace sample {
 static constexpr uint32_t NUM_AIV = 40;
-static constexpr float NEG_INF_F = -3.402823466e+38f;
 static constexpr uint32_t INVALID_TOKEN_ID = 0xFFFFFFFFu;
 
 __aicore__ inline float neg_inf_exact() {
