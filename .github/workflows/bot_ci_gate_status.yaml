@@ -56,7 +56,8 @@ permissions:
   checks: write
   contents: read
   issues: write
-  pull-requests: read
+  pull-requests: write
+  statuses: write
 
 concurrency:
   # Serialize per head SHA: two nearly-simultaneous triggers (e.g. basic
@@ -183,11 +184,12 @@ jobs:
               github.event.workflow_run.event == 'pull_request' &&
               steps.inputs.outputs.wr_path == '.github/workflows/pr_test.yaml' }}
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ steps.inputs.outputs.wr_run_id }}
           WR_HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
           TARGET_URL: ${{ steps.inputs.outputs.target_url }}
         run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/gate-scripts/.github/workflows/scripts"
           publish() {
             python3 - "$RUN_ID" <<'PY'
           import io
@@ -197,6 +199,8 @@ jobs:
           import time
           import urllib.request
           import zipfile
+
+          import ci_gate_status as cgs
 
           run_id = sys.argv[1]
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -211,7 +215,7 @@ jobs:
                   f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100",
                   headers=headers,
               )
-              with urllib.request.urlopen(request) as response:
+              with urllib.request.urlopen(request, timeout=30) as response:
                   for candidate in json.load(response).get("artifacts", []):
                       if candidate.get("name", "").startswith("ci-gate-result-") and not candidate.get("expired"):
                           artifact = candidate
@@ -223,12 +227,8 @@ jobs:
               print("::warning::no ci-gate-result artifact on the basic-mode run; ci-basic not published.")
               raise SystemExit(1)
 
-          request = urllib.request.Request(
-              f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact['id']}/zip",
-              headers={"Authorization": f"Bearer {token}"},
-          )
-          with urllib.request.urlopen(request) as response:
-              archive = zipfile.ZipFile(io.BytesIO(response.read()))
+          zip_bytes = cgs.download_artifact_zip(repo, int(artifact["id"]), token)
+          archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
           member = next(name for name in archive.namelist() if name.endswith(".json"))
           result = json.loads(archive.read(member))
           if result.get("status_context") != "ci-basic":
@@ -258,7 +258,7 @@ jobs:
               method="POST",
               headers={**headers, "Content-Type": "application/json"},
           )
-          with urllib.request.urlopen(request) as response:
+          with urllib.request.urlopen(request, timeout=30) as response:
               response.read()
           print(f"ci-basic {state} published on {wr_head_sha}")
           PY
@@ -304,7 +304,7 @@ jobs:
           CHECK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
           HEAD_SHA: ${{ steps.inputs.outputs.head_sha }}
-          TARGET_URL: ${{ steps.inputs.outputs.target_url }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           UNCLAIMED_OUT: ${{ runner.temp }}/unclaimed_files.txt
           SELF_OWNED_OUT: ${{ runner.temp }}/self_owned_files.txt
           APPROVAL_FAILURES_OUT: ${{ runner.temp }}/approval_failures.txt

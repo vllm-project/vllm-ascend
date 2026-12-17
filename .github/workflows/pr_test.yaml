@@ -95,9 +95,11 @@ jobs:
     # checks: write to reset the ci-gate Check Run to in_progress; all test
     # jobs that run untrusted PR code inherit read-only top-level permissions.
     permissions:
+      actions: read
       checks: write
       contents: read
       pull-requests: read
+      statuses: write
     outputs:
       mode: ${{ steps.resolve.outputs.mode }}
       proceed: ${{ steps.resolve.outputs.proceed }}
@@ -235,7 +237,7 @@ jobs:
             > **🤖 vLLM Ascend Bot** · `/ci run` accepted
             > - **Commit**: `${{ steps.resolve.outputs.head_sha }}`
             > - **Scopes**: lightweight tier${{ steps.resolve.outputs.has_ready_precise == 'true' && ' + precise E2E' || '' }}${{ steps.resolve.outputs.has_ready_a5 == 'true' && ' + A5 suite' || '' }}${{ steps.resolve.outputs.has_main2main == 'true' && ' + main2main dual-vLLM suite' || '' }}
-            > - **Progress**: [View PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.resolve.outputs.pr_number }}/checks)
+            > - **Progress**: [View workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.resolve.outputs.pr_number }}/checks)
           reactions: rocket
 
       - name: Validate PR title, evaluate path filters, and resolve vLLM refs
@@ -852,7 +854,10 @@ jobs:
   publish-suite-status:
     name: Publish suite status
     needs: [prepare, pre-commit, codeql, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
-    if: ${{ !cancelled() && needs.prepare.outputs.proceed == 'true' }}
+    if: ${{ always() && !cancelled() && needs.prepare.outputs.proceed == 'true' }}
+    permissions:
+      contents: read
+      statuses: write
     runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 15
     steps:
@@ -1085,7 +1090,7 @@ jobs:
         if: >-
           ${{ always() && needs.prepare.outputs.mode != 'basic' && steps.verdict.outputs.state != '' }}
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STATUS_CONTEXT: ${{ steps.verdict.outputs.status_context }}
           STATE: ${{ steps.verdict.outputs.state }}
           DESCRIPTION: ${{ steps.verdict.outputs.description }}
@@ -1112,6 +1117,7 @@ jobs:
           ${{ always() && needs.prepare.outputs.mode == 'e2e' && steps.verdict.outputs.tier_ran == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TIER_STATE: ${{ steps.verdict.outputs.tier_state }}
           TIER_REASON: ${{ steps.verdict.outputs.tier_reason }}
           SHA: ${{ needs.prepare.outputs.head_sha }}
@@ -1129,16 +1135,17 @@ jobs:
           import urllib.request
 
           repo = os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GH_TOKEN"]
+          dispatch_token = os.environ["GH_TOKEN"]
+          status_token = os.environ.get("STATUS_TOKEN") or dispatch_token
           sha = os.environ["SHA"]
           run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Accept": "application/vnd.github+json",
-              "Content-Type": "application/json",
-          }
 
-          def post(url, payload):
+          def post(url, payload, token):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+              }
               req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
               with urllib.request.urlopen(req, timeout=30) as resp:
                   return resp.status
@@ -1148,6 +1155,7 @@ jobs:
           code = post(
               f"https://api.github.com/repos/{repo}/statuses/{sha}",
               {"state": tier_state, "context": "ci-basic", "description": desc, "target_url": run_url},
+              status_token,
           )
           print(f"ci-basic -> {tier_state} (HTTP {code})")
           if code != 201:
@@ -1162,6 +1170,7 @@ jobs:
               post(
                   f"https://api.github.com/repos/{repo}/statuses/{sha}",
                   {"state": "pending", "context": suite_ctx, "description": "suite queued"},
+                  status_token,
               )
               pr = int(os.environ["PR_NUMBER"])
               actor = os.environ["ACTOR"]
@@ -1185,6 +1194,7 @@ jobs:
                           },
                       },
                   },
+                  dispatch_token,
               )
               print(f"Dispatched {event_type} (HTTP {dcode})")
               if dcode != 204:

@@ -793,6 +793,7 @@ class RecomputeScheduler(Scheduler):
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
+                        tokens_before_split = num_new_tokens
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -801,15 +802,23 @@ class RecomputeScheduler(Scheduler):
                         )
                         if num_new_tokens == 0:
                             break
-                        if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
-                            # Alignment clipped the placeholder rows. The split
-                            # aligns prefill chunks, but the padded tail rows are
-                            # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
-                            # sampler's row count stops matching its query rows,
-                            # so drop the padding instead of shortening it.
-                            num_new_tokens = 1
-                            pad_spec_decode = False
+                        if pad_spec_decode and num_new_tokens != padded_num_tokens:
+                            # Restore only draft slots clipped by Mamba, never an earlier chunk limit.
+                            only_mamba_clipped = num_new_tokens < tokens_before_split == padded_num_tokens
+                            if (
+                                only_mamba_clipped
+                                and num_computed_tokens > 0
+                                and request.num_tokens == request.num_prompt_tokens
+                                and not request.has_encoder_inputs
+                                and not (
+                                    self.mamba_shared_prefix_checkpoint
+                                    and request.shared_prefix_boundary == request.num_prompt_tokens
+                                )
+                            ):
+                                num_new_tokens = padded_num_tokens
+                            else:
+                                num_new_tokens = 1
+                                pad_spec_decode = False
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
