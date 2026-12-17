@@ -1355,18 +1355,23 @@ class BaseKVPoolWorker(ABC):
             candidates, variant_counts = [], []
             hashes = block_hashes[: token_len // self.hash_block_size]
             for group in coordinator.cacheable_group_ids:
+                # Core supplies complete HBM pages. Keep the entire straddling
+                # page in the probe and the full hash sequence for arbitration.
+                page = coordinator.group_effective_block_sizes[group]
+                local_end = hbm_hit_tokens // page * page
+                probe_hashes = hashes[local_end // self.hash_block_size :] if local_end else hashes
                 if include_all_ranks and self._paired_cp:
                     # A negative on one mandatory shard rules out this candidate.
                     # A positive never suffices: recheck ALL owners including
                     # the probe rank, then let the unchanged coordinator decide.
                     prefixes = self._paired_prefixes(group)
-                    probes = [prefixes[0] + block_hash_to_str(value) for value in hashes]
+                    probes = [prefixes[0] + block_hash_to_str(value) for value in probe_hashes]
                     if not probes:
                         continue
                     found = self._lookup_exists(probes)
                     if found is None or len(found) != len(probes):
                         raise ValueError("Incomplete paired CP probe result")
-                    for value, exists in zip(hashes, found):
+                    for value, exists in zip(probe_hashes, found):
                         if exists == 1:
                             suffix = block_hash_to_str(value)
                             keys.extend(prefix + suffix for prefix in prefixes)
@@ -1374,7 +1379,7 @@ class BaseKVPoolWorker(ABC):
                             variant_counts.append(len(prefixes))
                     continue
                 prefix = self.token_database._get_key_prefix(group)
-                for value in hashes:
+                for value in probe_hashes:
                     variants = self._expand_lookup_key_variants(
                         prefix + block_hash_to_str(value),
                         group,
@@ -1383,7 +1388,7 @@ class BaseKVPoolWorker(ABC):
                     keys.extend(variants)
                     candidates.append((group, block_hash_to_bytes(value)))
                     variant_counts.append(len(variants))
-            if not keys:
+            if not keys and not hbm_hit_tokens:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
             pool = ExternalCachedBlockPool(self.hash_block_size, present)
