@@ -63,6 +63,7 @@ Refer to [using Docker](../../getting_started/installation.md#installation-prebu
       -v /root/host:/root/host  \
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
+      -v /etc/hixlep:/etc/hixlep \
       -v /root/.cache:/root/.cache \
       -it $IMAGE bash
     ```
@@ -584,7 +585,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     | Prefill | 4,5 | 2 | 1 | 30060 | 55440 |
     | Decode | 6,7 | 2 | 1 | 30050 | 56460 |
 
-    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
+    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
 
     Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
@@ -930,7 +931,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     ##### Prepare LocalService
 
-    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Keep automatic UB discovery enabled for physical NPUs `0` and `1`.
+    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for physical NPUs `0` and `1`.
 
     This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
 
@@ -942,12 +943,12 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 128GB
+    ock.mmc.local_service.dram.size = 1GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    This example allocates `128GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
+    This example allocates `1GB` of host DRAM per LocalService instance. Size the pool for the prefix lengths under test and the total host memory available after reserving memory for both serving processes.
 
     ##### Update the P and D launchers
 
@@ -979,6 +980,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_port": "55440",
             "engine_id": "4",
             "kv_connector_extra_config": {
+              "ascend_local_comm_res_path": "/etc/hixlep",
               "prefill": {
                 "dp_size": 1,
                 "tp_size": 1
@@ -1022,6 +1024,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
             "kv_port": "56460",
             "engine_id": "6",
             "kv_connector_extra_config": {
+              "ascend_local_comm_res_path": "/etc/hixlep",
               "prefill": {
                 "dp_size": 1,
                 "tp_size": 1
