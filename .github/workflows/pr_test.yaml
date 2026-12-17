@@ -237,7 +237,7 @@ jobs:
             > **🤖 vLLM Ascend Bot** · `/ci run` accepted
             > - **Commit**: `${{ steps.resolve.outputs.head_sha }}`
             > - **Scopes**: lightweight tier${{ steps.resolve.outputs.has_ready_precise == 'true' && ' + precise E2E' || '' }}${{ steps.resolve.outputs.has_ready_a5 == 'true' && ' + A5 suite' || '' }}${{ steps.resolve.outputs.has_main2main == 'true' && ' + main2main dual-vLLM suite' || '' }}
-            > - **Progress**: [View PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.resolve.outputs.pr_number }}/checks)
+            > - **Progress**: [View workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · [PR checks](${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.resolve.outputs.pr_number }}/checks)
           reactions: rocket
 
       - name: Validate PR title, evaluate path filters, and resolve vLLM refs
