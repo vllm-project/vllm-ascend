@@ -852,7 +852,7 @@ jobs:
   publish-suite-status:
     name: Publish suite status
     needs: [prepare, pre-commit, codeql, select-tests, unit-test, end-to-end-test, end-to-end-test-upstream]
-    if: ${{ !cancelled() && needs.prepare.outputs.proceed == 'true' }}
+    if: ${{ always() && !cancelled() && needs.prepare.outputs.proceed == 'true' }}
     runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 15
     steps:

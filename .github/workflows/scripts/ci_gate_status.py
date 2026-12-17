@@ -59,9 +59,10 @@ Runs from:
   ``pr_ignore_owner_command.yml``, and the nightly-result bot).
 
 Needs two tokens:
-- ``CHECK_TOKEN`` (``GITHUB_TOKEN`` with ``checks: write``) to write the
-  required ``ci-gate`` Check Run under the ``GitHub Actions`` App;
-- ``GH_TOKEN`` (``PAT_TOKEN``) to read/comment/verify live PR state.
+- ``CHECK_TOKEN`` (``GITHUB_TOKEN`` with ``checks: write`` and ``issues: write``)
+  to write the required ``ci-gate`` Check Run under the ``GitHub Actions`` App
+  and post/update the gate report comment as ``github-actions[bot]``;
+- ``GH_TOKEN`` (``PAT_TOKEN``) to read and verify live PR state.
 
 Environment: ``GITHUB_REPOSITORY``, ``GH_TOKEN``, ``CHECK_TOKEN``,
 ``GITHUB_SERVER_URL``, ``GITHUB_RUN_ID``, ``RUNNER_TEMP`` plus the env
@@ -766,13 +767,17 @@ def post_or_update_report(repo: str, pr_number: int, body: str, token: str) -> N
     comments = gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments?per_page=100", token)
     for comment in comments or []:
         if REPORT_MARKER in (comment.get("body") or ""):
-            gh_request(
-                f"{API_ROOT}/repos/{repo}/issues/comments/{comment['id']}",
-                token,
-                {"body": body},
-                method="PATCH",
-            )
-            return
+            try:
+                gh_request(
+                    f"{API_ROOT}/repos/{repo}/issues/comments/{comment['id']}",
+                    token,
+                    {"body": body},
+                    method="PATCH",
+                )
+                return
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (403, 404):
+                    raise
     gh_request(f"{API_ROOT}/repos/{repo}/issues/{pr_number}/comments", token, {"body": body}, method="POST")
 
 
@@ -832,7 +837,7 @@ def gather_and_evaluate(
     print(f"ci-gate {verdict.state}: {verdict.description}")
     for reason in verdict.reasons:
         print(f"::error::{reason}")
-    post_or_update_report(repo, pr_number, report, token)
+    post_or_update_report(repo, pr_number, report, effective_check_token)
     return 0 if verdict.state != "failure" else 1
 
 

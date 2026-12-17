@@ -732,10 +732,27 @@ class TestWriteStatusCheckRun:
         monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, []))
         monkeypatch.setattr(cgs, "read_codeowner_notices", lambda: ([], []))
         monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="": written.append((v, t)))
-        monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: None)
+        report_tokens: list[str] = []
+        monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: report_tokens.append(t))
 
         rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "pat-tok", check_token="gh-tok")
         assert rc == 1
         assert len(written) == 1
         assert written[0][0].state == "failure"
         assert written[0][1] == "gh-tok"
+        assert report_tokens == ["gh-tok"]
+
+    def test_post_or_update_report_falls_back_to_post_on_patch_403(self, monkeypatch):
+        methods: list[str] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            methods.append(method)
+            if method == "GET":
+                return [{"id": 77, "body": f"{cgs.REPORT_MARKER}\nold"}]
+            if method == "PATCH":
+                raise cgs.urllib.error.HTTPError(url, 403, "Forbidden", {}, None)  # type: ignore[arg-type]
+            return {"id": 78}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.post_or_update_report("o/r", 42, "new body", "gh-tok")
+        assert methods == ["GET", "PATCH", "POST"]
