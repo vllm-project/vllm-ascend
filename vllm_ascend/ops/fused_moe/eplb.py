@@ -71,13 +71,40 @@ def map_to_physical(
 def map_to_physical_for_ascend(
     topk_ids: torch.Tensor,
     expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Map logical IDs through the graph-stable Ascend routing table."""
+    """Map logical IDs through the graph-stable Ascend routing table.
+
+    When ``out`` is given, the result is written in-place into ``out`` and the
+    same tensor is returned; the caller must always use the return value.
+    ``out_dtype`` allocates a fresh output in that dtype when ``out`` is None,
+    fusing the separate indices dtype conversion into the triton kernel.
+    """
     if topk_ids.device.type != "cpu":
         from vllm_ascend.ops.triton.eplb import map_to_physical_triton
 
-        return map_to_physical_triton(topk_ids, expert_replica_routing_table)
-    return map_to_physical(topk_ids, expert_replica_routing_table)
+        return map_to_physical_triton(topk_ids, expert_replica_routing_table, out_dtype=out_dtype, out=out)
+    if out is not None:
+        if out.shape != topk_ids.shape:
+            raise ValueError(f"out shape mismatch: {out.shape} vs {topk_ids.shape}")
+        if out.device != topk_ids.device:
+            raise ValueError(f"out device mismatch: {out.device} vs {topk_ids.device}")
+    if topk_ids.numel() == 0:
+        # Mirror the NPU path's dtype contract: out wins, then out_dtype,
+        # then the input's own dtype.
+        if out is not None:
+            return out
+        if out_dtype is not None and out_dtype != topk_ids.dtype:
+            return torch.empty(topk_ids.shape, dtype=out_dtype, device=topk_ids.device)
+        return topk_ids
+    result = map_to_physical(topk_ids, expert_replica_routing_table)
+    if out is not None:
+        out.copy_(result.to(out.dtype))
+        return out
+    if out_dtype is not None and result.dtype != out_dtype:
+        return result.to(out_dtype)
+    return result
 
 
 def record_expert_tokens(
@@ -113,7 +140,15 @@ def record_expert_tokens(
 def _map_to_physical_fake(
     topk_ids: torch.Tensor,
     expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if out is not None:
+        if out.shape != topk_ids.shape:
+            raise ValueError(f"out shape mismatch: {out.shape} vs {topk_ids.shape}")
+        return out
+    if out_dtype is not None:
+        return torch.empty(topk_ids.shape, dtype=out_dtype, device=topk_ids.device)
     return torch.empty_like(topk_ids)
 
 
@@ -130,7 +165,7 @@ def _record_expert_tokens_fake(
 direct_register_custom_op(
     op_name="ascend_eplb_map_to_physical",
     op_func=map_to_physical_for_ascend,
-    mutates_args=[],
+    mutates_args=["out"],
     fake_impl=_map_to_physical_fake,
     dispatch_key="PrivateUse1",
 )

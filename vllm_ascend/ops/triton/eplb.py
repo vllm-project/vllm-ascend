@@ -125,13 +125,45 @@ _EPLB_MAP_KERNEL = EplbMapKernel()
 def map_to_physical_triton(
     topk_ids: torch.Tensor,
     expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Map contiguous [T, K] logical expert IDs through the periodic table."""
+    """Map contiguous [T, K] logical expert IDs through the periodic table.
+
+    When ``out`` is given, results are written into that preallocated buffer
+    (a persistent per-router buffer avoids a fresh allocation per layer per
+    step and keeps the address graph-stable for capture). When ``out_dtype``
+    is given without ``out``, a fresh output is allocated in that dtype,
+    avoiding the separate int64->int32 cast the router would otherwise run.
+    The kernel stores directly to the output pointer's dtype via ``tl.store``.
+
+    Both ``topk_ids`` and ``out`` must be contiguous: the kernel addresses
+    them linearly by flat offset, so a strided view would be read from or
+    written to the wrong memory locations without raising.
+    """
+    if out is not None:
+        if out.shape != topk_ids.shape:
+            raise ValueError(f"out shape mismatch: {out.shape} vs {topk_ids.shape}")
+        if out.device != topk_ids.device:
+            raise ValueError(f"out device mismatch: {out.device} vs {topk_ids.device}")
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous: the kernel stores at flat offsets")
+        if not topk_ids.is_contiguous():
+            raise ValueError("topk_ids must be contiguous: the kernel reads at flat offsets")
+
     numel = topk_ids.numel()
     if numel == 0:
+        if out is not None:
+            return out
+        if out_dtype is not None and out_dtype != topk_ids.dtype:
+            return torch.empty(topk_ids.shape, dtype=out_dtype, device=topk_ids.device)
         return topk_ids
 
-    physical_ids = torch.empty_like(topk_ids)
+    physical_ids = (
+        out
+        if out is not None
+        else torch.empty(topk_ids.shape, dtype=out_dtype or topk_ids.dtype, device=topk_ids.device)
+    )
     _EPLB_MAP_KERNEL(
         topk_ids,
         expert_replica_routing_table,
