@@ -140,6 +140,38 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _can_quantize_gdn_block_input(layer: torch.nn.Module) -> bool:
+    if getattr(layer, "layer_type", None) != "linear_attention":
+        return False
+    hc = getattr(layer, "attn_hyper_connection", None)
+    if not isinstance(hc, AscendTextGatedResidual) or getattr(hc, "_textgr_enabled", False):
+        return False
+    if hc.hyper_hidden_size // hc.hc_count > 8192:
+        return False
+    linear_attn = getattr(layer, "linear_attn", None)
+    if linear_attn is None:
+        return False
+    attrs = (
+        ("in_proj_qkv", "in_proj_ba", "in_proj_z")
+        if hasattr(linear_attn, "in_proj_qkv")
+        else ("in_proj_qkvz", "in_proj_ba")
+    )
+    from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+
+    for attr in attrs:
+        proj = getattr(linear_attn, attr, None)
+        if proj is None or getattr(proj, "custom_op", None) is not None or getattr(proj, "bias", None) is not None:
+            return False
+        adapter = getattr(proj, "quant_method", None)
+        if type(adapter) is not AscendLinearMethod:
+            return False
+        scheme = getattr(adapter, "quant_method", None)
+        if type(scheme) is not AscendW8A8DynamicLinearMethod or scheme.act_quant_type != torch.int8:
+            return False
+    return True
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -175,6 +207,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
+                if not use_pcp and _can_quantize_gdn_block_input(layer):
+                    layer.attn_hyper_connection._quantize_block_input = True
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
