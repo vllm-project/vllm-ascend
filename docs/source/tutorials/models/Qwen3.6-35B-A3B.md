@@ -572,18 +572,16 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 === "A3 Series"
 
     This example serves `Eco-Tech/Qwen3.6-35B-A3B-w4a8c8` with INT8 KV cache on
-    four dies of one A3 host. Two independent Prefill instances each use one
-    die with TP1/DP1. A single Decode service uses two dies with TP1 and
-    internal DP2, exposing one HTTP endpoint. Decode pulls KV cache from the
-    selected Prefill instance through `MooncakeConnectorV2`.
+    three dies of one A3 host. Prefill uses one die with TP1/DP1. Decode
+    uses two dies with TP1 and internal DP2, exposing one HTTP endpoint.
+    Decode pulls KV cache from Prefill through `MooncakeConnectorV2`.
 
     | Service | Die IDs | TP | DP | HTTP port | Mooncake base port | Graph mode |
     | ------- | ------- | -- | -- | --------- | ------------------ | ---------- |
-    | Prefill 0 | 4 | 1 | 1 | 30060 | 55440 | `PIECEWISE` |
-    | Prefill 1 | 5 | 1 | 1 | 30061 | 55540 | `PIECEWISE` |
+    | Prefill | 4 | 1 | 1 | 30060 | 55440 | `PIECEWISE` |
     | Decode | 6,7 | 1 | 2 | 30050 | 56460 | `FULL_DECODE_ONLY` |
 
-    Start an A3 container with access to dies `4,5,6,7` using
+    Start an A3 container with access to dies `4,6,7` using
     [Section 4.1](#41-docker-image-installation). Use an image that supports
     the W4A8C8 checkpoint's INT8 KV cache format and prepare the A3 network
     according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md).
@@ -597,7 +595,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     If using a local copy of the checkpoint, also mount its host directory
     (for example, `-v /path/to/weights:/mnt/weight:ro`) and set `MODEL` to
     the checkpoint's absolute container path in all worker shells. Use the
-    same checkpoint revision and tokenizer on all three services.
+    same checkpoint revision and tokenizer for Prefill and Decode.
 
     Save the following as `a3-pd-env.sh` inside the container. Replace
     `<LOCAL_SERVICE_IP>` and `<SERVICE_NIC>` with the host's service IP and
@@ -667,39 +665,30 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     }
     ```
 
-    Each Prefill instance is a separate engine, so both advertise
-    `prefill.dp_size: 1` and have distinct engine IDs and ports. All three
-    launch commands advertise `decode.dp_size: 2` for the Decode service.
+    Both launchers use the same Mooncake topology, with `prefill.dp_size: 1`
+    and `decode.dp_size: 2`. Each service has its own engine ID and port.
 
     #### 5.3.1 Prefill Service
 
-    Save this as `run_p.sh` and start `bash run_p.sh 0` and
-    `bash run_p.sh 1` in separate terminals.
+    Save this as `run_p.sh` and start it with `bash run_p.sh`.
 
     ```bash
     #!/usr/bin/env bash
     set -euo pipefail
     source ./a3-pd-env.sh
 
-    case "${1:-}" in
-      0) die=4; http_port=30060; kv_port=55440; engine_id=p0 ;;
-      1) die=5; http_port=30061; kv_port=55540; engine_id=p1 ;;
-      *) printf 'Usage: bash run_p.sh {0|1}\n' >&2; exit 1 ;;
-    esac
-
-    export ASCEND_RT_VISIBLE_DEVICES="$die"
+    export ASCEND_RT_VISIBLE_DEVICES=4
     exec vllm serve "$MODEL" "${common_args[@]}" \
-      --port "$http_port" \
+      --port 30060 \
       --data-parallel-size 1 \
-      --data-parallel-size-local 1 \
       --max-num-batched-tokens 32768 \
       --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
-      --kv-transfer-config "$(kv_config kv_producer "$kv_port" "$engine_id")"
+      --kv-transfer-config "$(kv_config kv_producer 55440 p0)"
     ```
 
     #### 5.3.2 Decode Service
 
-    Save this as `run_d.sh` and start `bash run_d.sh` in a third terminal.
+    Save this as `run_d.sh` and start it with `bash run_d.sh` in a second terminal.
     Both DP ranks run locally and share the same API server.
 
     ```bash
@@ -722,25 +711,22 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     #### 5.3.3 Proxy and Functional Verification
 
-    In a fourth terminal, set the same service IP. Wait until both Prefill
-    HTTP endpoints and the Decode HTTP endpoint respond before starting the
-    Pull proxy. The proxy registers both Prefill workers and the shared
-    Decode HTTP endpoint.
+    In a third terminal, set the same service IP. Wait for the Prefill and
+    Decode HTTP endpoints to respond before starting the Pull proxy.
 
     ```bash
     LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
     export no_proxy="localhost,127.0.0.1,$LOCAL_SERVICE_IP"
     export NO_PROXY="$no_proxy"
 
-    for port in 30060 30061 30050; do
+    for port in 30060 30050; do
       curl --noproxy '*' -fsS "http://$LOCAL_SERVICE_IP:$port/health" || exit 1
     done
 
     cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
     python3 load_balance_proxy_server_example.py \
       --host "$LOCAL_SERVICE_IP" --port 8000 \
-      --prefiller-hosts "$LOCAL_SERVICE_IP" "$LOCAL_SERVICE_IP" \
-      --prefiller-ports 30060 30061 \
+      --prefiller-hosts "$LOCAL_SERVICE_IP" --prefiller-ports 30060 \
       --decoder-hosts "$LOCAL_SERVICE_IP" --decoder-ports 30050
     ```
 
@@ -759,7 +745,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     For optional profiling, export `VLLM_SERVER_DEV_MODE=1` and add
     `--profiler-config` to the worker you want to profile. Use a separate,
-    writable `torch_profiler_dir` for each Prefill instance and for Decode.
+    writable `torch_profiler_dir` for each service you profile.
 
 ### 5.4 Pooled Prefill-Decode Disaggregation
 
@@ -960,13 +946,12 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     This validation example adds a MemCache pool to the W4A8C8 deployment in
     [Section 5.3](#53-prefill-decode-disaggregation). Reuse its container,
-    checkpoint, and worker placement. Allow enough host DRAM for the two
-    Prefill instances, the Decode service, and the pool.
+    checkpoint, and worker placement. Allow enough host DRAM for both
+    services and the pool.
 
     | Service | Die IDs | TP | DP | HTTP port | Mooncake base port | MemCache lookup |
     | ------- | ------- | -- | -- | --------- | ------------------ | --------------- |
-    | Prefill 0 | 4 | 1 | 1 | 30060 | 55440 | Enabled |
-    | Prefill 1 | 5 | 1 | 1 | 30061 | 55540 | Enabled |
+    | Prefill | 4 | 1 | 1 | 30060 | 55440 | Enabled |
     | Decode | 6,7 | 1 | 2 | 30050 | 56460 | Disabled |
 
     ##### Prepare LocalService
@@ -1011,7 +996,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     mooncake = json.loads(sys.argv[1])
     engine_id = mooncake.pop("engine_id")
     kv_role = mooncake["kv_role"]
-    lookup_port = {"p0": "47", "p1": "48", "d0": "49"}[engine_id]
+    lookup_port = {"p0": "47", "d0": "49"}[engine_id]
     store = {
         "kv_connector": "AscendStoreConnector",
         "kv_role": kv_role,
@@ -1035,45 +1020,40 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     ```
 
     The child connectors inherit the parent engine ID. Keep the lookup socket
-    IDs distinct between the two Prefill instances and Decode. AscendStore
+    IDs distinct between Prefill and Decode. AscendStore
     also scopes each lookup socket by the local DP rank.
 
 #### 5.4.3 Start and verify the pooled service
 
 1. Wait for MetaService to be ready. On A3, also wait for the standalone
-   provider to register its DRAM. Export `VLLM_SERVER_DEV_MODE=1` in each
+   provider to register its DRAM. Export `VLLM_SERVER_DEV_MODE=1` in the
    Prefill terminal for the verification below.
-2. On A3, run `bash run_p.sh 0`, `bash run_p.sh 1`, and `bash run_d.sh` in
-   separate terminals. Use the health checks and two-Prefill proxy command
-   from [Section 5.3.3](#533-proxy-and-functional-verification). On 950DT, run
-   `bash run_p.sh` and `bash run_d.sh` and follow the single-Prefill proxy
-   command from [Section 5.2.3](#523-proxy-and-functional-verification).
+2. Run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Follow the
+   health checks and proxy instructions in
+   [Section 5.3.3](#533-proxy-and-functional-verification) for A3 or
+   [Section 5.2.3](#523-proxy-and-functional-verification) for 950DT.
    Verify LocalService registration and DRAM capacity in the MemCache logs
    or at the MetaService metrics endpoint. Send a short request and check the
    worker logs for successful Mooncake KV transfer.
 3. Send a long prompt to model `qwen3.6` through the proxy. Wait for the
    Prefill logs to confirm that the prefix has been saved to MemCache.
-4. Clear the local NPU prefix caches on all Prefill endpoints. Set
-   `LOCAL_SERVICE_IP` to the worker service IP. Set `prefill_ports=(30060)`
-   for 950DT. The `reset_external=false` flag preserves the shared DRAM pool.
-   If a reset fails, wait for in-flight requests and KV transfers to finish
-   before retrying this block.
+4. Clear Prefill's local NPU prefix cache. Set `LOCAL_SERVICE_IP` to the
+   worker service IP. The `reset_external=false` flag preserves the shared
+   DRAM pool. If the reset fails, wait for in-flight requests and KV
+   transfers to finish before retrying this block.
 
     ```bash
-    prefill_ports=(30060 30061)
-    for port in "${prefill_ports[@]}"; do
-      if ! response=$(curl --noproxy '*' -fsS -X POST \
-        "http://$LOCAL_SERVICE_IP:$port/reset_prefix_cache?reset_external=false") ||
-        ! python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("success") is not True)' <<< "$response"; then
-        printf 'Prefix cache reset failed on port %s.\n' "$port" >&2
-        exit 1
-      fi
-    done
+    if ! response=$(curl --noproxy '*' -fsS -X POST \
+      "http://$LOCAL_SERVICE_IP:30060/reset_prefix_cache?reset_external=false") ||
+      ! python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("success") is not True)' <<< "$response"; then
+      printf 'Prefill prefix cache reset failed.\n' >&2
+      exit 1
+    fi
     ```
 
 5. Send another request through the proxy with the same long prefix and a
    different suffix. Check for generated text, positive `kvpool hit tokens`
-   and `need to load` counts on the selected Prefill, and a successful read
+   and `need to load` counts on Prefill, and a successful read
    in the MemCache logs.
 
 ## 6 Functional Verification
