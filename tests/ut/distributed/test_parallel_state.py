@@ -118,6 +118,46 @@ def test_qkv_iproj_groups_partition_dp_ranks(mock_distributed, monkeypatch, size
             parallel_state.get_qkv_iproj_tp_group()
 
 
+@pytest.mark.parametrize(
+    "parallel_kwargs, world_size, group_name, expected_groups",
+    [
+        (
+            dict(tensor_parallel_size=2, data_parallel_size=2, pipeline_parallel_size=2),
+            8,
+            "otp",
+            [[0, 4], [1, 5], [2, 6], [3, 7]],
+        ),
+        (
+            dict(tensor_parallel_size=1, data_parallel_size=2, prefill_context_parallel_size=2),
+            4,
+            "lmheadtp",
+            [[0, 2], [1, 3]],
+        ),
+    ],
+)
+def test_finegrained_tp_groups_follow_the_global_rank_layout(
+    mock_distributed, monkeypatch, parallel_kwargs, world_size, group_name, expected_groups
+):
+    config = SimpleNamespace(
+        kvpp_config=SimpleNamespace(size=1),
+        pd_tp_ratio=1,
+        pd_head_ratio=1,
+        finegrained_tp_config=FinegrainedTPConfig(
+            oproj_tensor_parallel_size=2 if group_name == "otp" else 1,
+            lmhead_tensor_parallel_size=2 if group_name == "lmheadtp" else 1,
+        ),
+    )
+    parallel = ParallelConfig(**parallel_kwargs)
+    monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: world_size)
+    monkeypatch.setattr(parallel_state, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(parallel_state, "model_parallel_initialized", lambda: False)
+    with patch.object(parallel_state, "init_model_parallel_group") as create:
+        init_ascend_model_parallel(parallel)
+        call = next(call for call in create.call_args_list if call.kwargs.get("group_name") == group_name)
+        assert call.args[0] == expected_groups
+        destroy_ascend_model_parallel()
+
+
 def _build_parallel_config(
     tensor_parallel_size=1,
     pipeline_parallel_size=1,
