@@ -849,7 +849,7 @@ class HybridXliteBase(StandardXliteModel):
         groups = list(enumerate(kv_cache_groups))
 
         def is_mamba(group: Any) -> bool:
-            specs = group.distinct_specs
+            specs = group.kv_cache_specs.values()
             return any(isinstance(spec, MambaSpec) for spec in specs)
 
         main_gid = next(
@@ -1486,7 +1486,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         tail_gid: int | None = None
 
         for gid, group in enumerate(kv_cache_groups):
-            specs = group.distinct_specs
+            specs = group.kv_cache_specs.values()
             if any(isinstance(spec, MambaSpec) for spec in specs):
                 mamba_gids.append(gid)
             elif any(
@@ -1845,7 +1845,7 @@ class XliteWrapper:
                 f"xlite hybrid: extra group {gid} gained a kernel block expansion; its table needs mapping"
             )
             group = kv_cache_groups[gid]
-            specs = group.distinct_specs
+            specs = group.kv_cache_specs.values()
             mamba_spec = next((spec for spec in specs if isinstance(spec, MambaSpec)), None)
             if mamba_spec is not None:
                 params = group.manager_config.params
