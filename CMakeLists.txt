@@ -17,13 +17,17 @@ find_package(pybind11 REQUIRED)
 append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
 set(VLLM_ASCEND_INSTALL_PATH "${CMAKE_INSTALL_PREFIX}")
 
+# torch 2.11 build on an NPU box: torch's CMake config declares torch::cudart;
+# this defines an empty placeholder for it (no CUDA library is linked).
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/yy_torch_cudart_stub.cmake")
 find_package(Torch REQUIRED)
 
 run_python(TORCH_VERSION
   "import torch; print(torch.__version__)" "Failed to locate torch path")
 # check torch version is 2.10.0
-if(NOT ${TORCH_VERSION} VERSION_EQUAL "2.10.0")
-  message(FATAL_ERROR "Expected PyTorch version 2.10.0, but found ${TORCH_VERSION}")
+# torch 2.11 build: accept 2.10.0 .. <2.12.0 instead of exactly 2.10.0
+if(${TORCH_VERSION} VERSION_LESS "2.10.0" OR ${TORCH_VERSION} VERSION_GREATER_EQUAL "2.12.0")
+  message(FATAL_ERROR "Expected PyTorch version 2.10.0 up to below 2.12.0, but found ${TORCH_VERSION}")
 endif()
 
 set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
