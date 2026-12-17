@@ -1,4 +1,3 @@
-# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/batch_invariant.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
@@ -18,140 +17,7 @@
 #
 
 import torch
-from vllm.triton_utils import tl, triton
-
-
-@triton.jit
-def mean_kernel(
-    input_ptr,
-    output_ptr,
-    input_stride0,
-    input_stride1,
-    input_stride2,
-    output_stride0,
-    output_stride1,
-    M,  # size before reduction dim
-    N,  # size of reduction dim
-    K,  # size after reduction dim
-    BLOCK_SIZE: tl.constexpr,
-):
-    """
-    Kernel for computing mean along a single dimension.
-    Input is viewed as (M, N, K) where N is the dimension being reduced.
-    """
-    # Program ID gives us which output element we're computing
-    pid = tl.program_id(0)
-
-    # Compute output indices
-    m_idx = pid // K
-    k_idx = pid % K
-
-    # Bounds check
-    if m_idx >= M or k_idx >= K:
-        return
-    # Accumulate sum across reduction dimension
-    acc = 0.0
-    for n_start in range(0, N, BLOCK_SIZE):
-        n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
-        mask = n_offsets < N
-
-        # Calculate input indices
-        input_idx = m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
-        # Load and accumulate
-        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0).to(tl.float32)
-        acc += tl.sum(vals, axis=0)
-
-    # Compute mean and store
-    mean_val = acc / N
-    output_idx = m_idx * output_stride0 + k_idx * output_stride1
-    tl.store(output_ptr + output_idx, mean_val)
-
-
-def mean_dim(
-    input_: torch.Tensor,
-    dim: int,
-    keepdim: bool = False,
-    dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    """
-    Triton implementation of torch.mean with single dimension reduction.
-
-    Args:
-        input: Input tensor
-        dim: Single dimension along which to compute mean
-        keepdim: Whether to keep the reduced dimension
-        dtype: Output dtype. The default (None) preserves floating-point dtypes and promotes signed integers to float32.
-
-    Returns:
-        Tensor with mean values along specified dimension
-    """
-    # Validate inputs
-    assert -input_.ndim <= dim < input_.ndim, f"Invalid dimension {dim} for tensor with {input_.ndim} dimensions"
-
-    # Handle negative dim
-    if dim < 0:
-        dim = dim + input_.ndim
-    # Handle dtype
-    if dtype is None:
-        if input_.dtype in [torch.int8, torch.int16, torch.int32, torch.int64]:
-            dtype = torch.float32
-        else:
-            dtype = input_.dtype
-    # Convert non-floating-point inputs to target dtype; floating-point inputs are promoted in-kernel
-    if input_.dtype != dtype and not input_.is_floating_point():
-        input_ = input_.to(dtype)
-
-    # Get input shape and strides
-    shape = list(input_.shape)
-    # Calculate dimensions for kernel
-    M = 1
-    for i in range(dim):
-        M *= shape[i]
-
-    N = shape[dim]
-
-    K = 1
-    for i in range(dim + 1, len(shape)):
-        K *= shape[i]
-
-    # Reshape input to 3D view (M, N, K)
-    input_3d = input_.reshape(M, N, K)
-
-    # Create output shape
-    if keepdim:
-        output_shape = shape.copy()
-        output_shape[dim] = 1
-    else:
-        output_shape = shape[:dim] + shape[dim + 1 :]
-
-    # Create output tensor
-    output = torch.empty(output_shape, dtype=dtype, device=input_.device)
-
-    # Reshape output for kernel
-    if keepdim:
-        output_2d = output.reshape(M, 1, K).squeeze(1)
-    else:
-        output_2d = output.reshape(M, K)
-
-    # Launch kernel
-    grid = (M * K,)
-    BLOCK_SIZE = 1024
-
-    mean_kernel[grid](
-        input_3d,
-        output_2d,
-        input_3d.stride(0),
-        input_3d.stride(1),
-        input_3d.stride(2),
-        output_2d.stride(0),
-        output_2d.stride(1) if output_2d.ndim > 1 else 0,
-        M,
-        N,
-        K,
-        BLOCK_SIZE,
-    )
-
-    return output
+from vllm.model_executor.determinism.batch_invariant import mean_batch_invariant as upstream_mean
 
 
 def mean_batch_invariant(
@@ -168,19 +34,18 @@ def mean_batch_invariant(
         out = input_.new_empty(0, dtype=output_dtype)
         return torch.ops.aten.mean.out(input_, dim, keepdim, dtype=dtype, out=out)
 
-    dims = []
-    for d in dim or range(input_.ndim):
+    # Upstream treats an empty list as all axes and wraps indices modulo ndim.
+    dim = dim or []
+    seen = set()
+    for d in dim:
         if not -input_.ndim <= d < input_.ndim:
             raise IndexError(f"Dimension out of range for tensor with {input_.ndim} dimensions: {d}")
         axis = d % input_.ndim
-        if axis in dims:
+        if axis in seen:
             raise RuntimeError(f"dim {axis} appears multiple times in the list of dims")
-        dims.append(axis)
+        seen.add(axis)
 
-    # Reduce higher axes first so removing them leaves lower axis indices intact.
-    # Keep intermediate means in FP32 and cast only the final result.
-    result = input_
-    dims.sort()
-    for axis in reversed(dims[1:]):
-        result = mean_dim(result, axis, keepdim=keepdim, dtype=torch.float32)
-    return mean_dim(result, dims[0], keepdim=keepdim, dtype=output_dtype)
+    # Upstream accepts only None or FP32. Cast once after all reductions.
+    if dtype in (torch.float16, torch.bfloat16):
+        return upstream_mean(input_, dim, keepdim, dtype=torch.float32).to(dtype)
+    return upstream_mean(input_, dim, keepdim, dtype=dtype)

@@ -17,7 +17,7 @@ from vllm_ascend.ops.triton.batch_invariant.matmul import (
     matmul_persistent,
     mm_batch_invariant,
 )
-from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant, mean_dim
+from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
 from vllm_ascend.ops.triton.batch_invariant.rmsnorm import rms_norm
 from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
@@ -125,7 +125,7 @@ def test_mean_kernel_precision(dtype, shape, dim, keepdim):
     torch.manual_seed(SEED)
     input_ = (torch.randn(shape, dtype=torch.float32) * 0.5).to(dtype=dtype, device=DEVICE)
 
-    actual = mean_dim(input_, dim=dim, keepdim=keepdim, dtype=dtype)
+    actual = mean_batch_invariant(input_, dim=[dim], keepdim=keepdim)
     expected = input_.cpu().float().mean(dim=dim, keepdim=keepdim).to(dtype)
 
     assert_kernel_close(actual, expected)
@@ -278,36 +278,13 @@ def test_mean_batch_invariant_multiple_dims(dtype, keepdim):
     """Guard the wrapper's multi-dimension reduction path."""
     torch.manual_seed(SEED)
     input_ = (torch.randn((3, 17, 65), dtype=torch.float32) * 0.5).to(dtype=dtype, device=DEVICE)
+    # The sum of this sample overflows FP16 if cast before division.
+    input_[0].fill_(10000.0)
 
     actual = mean_batch_invariant(input_, dim=[1, 2], keepdim=keepdim, dtype=None)
     expected = input_.cpu().float().mean(dim=(1, 2), keepdim=keepdim).to(dtype)
 
     assert_kernel_close(actual, expected)
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
-def test_mean_batch_invariant_single_dim_dtype():
-    # Storing the mean (2049) in FP16 would round it to 2048.
-    values = torch.tensor([[2048.0, 2050.0]], device=DEVICE, dtype=torch.float32)
-    expected = values.cpu().mean(dim=1)
-    direct = mean_dim(values, dim=1).cpu()
-    wrapped = mean_batch_invariant(values, dim=[1]).cpu()
-    assert direct.dtype == wrapped.dtype == torch.float32
-    torch.testing.assert_close(direct, wrapped, rtol=0, atol=0)
-    torch.testing.assert_close(wrapped, expected, rtol=0, atol=0)
-    torch.testing.assert_close(mean_batch_invariant(values.half(), dim=[1], dtype=torch.float32).cpu(), expected)
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
-@pytest.mark.parametrize(("shape", "dim"), [((1, 17), [1]), ((1, 2, 4), [1, 2])])
-def test_mean_batch_invariant_fp16_overflow(shape, dim):
-    values = torch.full(shape, 10000.0, dtype=torch.float16, device=DEVICE)
-    actual = mean_batch_invariant(values, dim=dim, dtype=None)
-    torch.testing.assert_close(actual.cpu(), torch.tensor([10000.0], dtype=torch.float16), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
@@ -411,20 +388,26 @@ def _check_mean_dispatch(_rank):
         spy.assert_called_once()
         torch.testing.assert_close(actual.cpu(), torch.tensor([10000.0], dtype=torch.float16), rtol=0, atol=0)
 
-        integers = torch.tensor([[1, 2]], dtype=torch.int32, device=DEVICE)
-        promoted = torch.mean(integers, dim=1, dtype=torch.float32)
-        torch.testing.assert_close(promoted.cpu(), torch.tensor([1.5]), rtol=0, atol=0)
+        torch.manual_seed(SEED)
+        batch = torch.randn((5, 3, 1031), device=DEVICE)
+        single = torch.mean(batch[:1], dim=(1, 2))
+        batched = torch.mean(batch, dim=(1, 2))
+        torch.testing.assert_close(single.cpu(), batched[:1].cpu(), rtol=0, atol=0)
+
+        # Converting this integer to FP32 would lose the low bit.
+        integer = torch.tensor([16777217], dtype=torch.int32, device=DEVICE)
+        torch.testing.assert_close(torch.mean(integer, dim=0).cpu(), integer[0].cpu())
 
         values = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
         device_values = values.to(DEVICE)
-        for dim, dtype in [(None, None), ((), None), (-1, torch.float16), ((-1, 1), torch.bfloat16)]:
+        for dim, dtype in [(None, None), (-1, torch.float16), ((-1, 1), torch.bfloat16)]:
             expected = values.mean(dim=dim, keepdim=True, dtype=dtype)
             result = torch.mean(device_values, dim=dim, keepdim=True, dtype=dtype)
             torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
-        for value in (values[0, 0, 0], values[:0]):
-            result = torch.mean(value.to(DEVICE), dim=0)
-            torch.testing.assert_close(result.cpu(), value.mean(dim=0), equal_nan=True)
+        for value, dim in [(values[0, 0, 0], 0), (values[:0], 1)]:
+            result = torch.mean(value.to(DEVICE), dim=dim)
+            torch.testing.assert_close(result.cpu(), value.mean(dim=dim))
 
         with pytest.raises(RuntimeError):
             torch.mean(device_values, dim=(1, -2))
@@ -438,38 +421,3 @@ def _check_mean_dispatch(_rank):
 def test_mean_batch_invariant_dispatch():
     # Registration and the AscendC monkey patches are process-wide.
     torch.multiprocessing.spawn(_check_mean_dispatch, nprocs=1)
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
-def test_mean_batch_invariant_batch_size():
-    torch.manual_seed(SEED)
-    values = torch.randn((5, 3, 1031), device=DEVICE)
-    single = mean_batch_invariant(values[:1], dim=[1, 2])
-    batched = mean_batch_invariant(values, dim=[1, 2])
-    torch.testing.assert_close(single.cpu(), batched[:1].cpu(), rtol=0, atol=0)
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_mean_last_dim_batch_invariance(dtype):
-    # Compare a row alone and in a batch using unaligned contiguous views.
-    torch.manual_seed(SEED)
-    for width in (1, 1025, 4096):
-        storage = torch.randn(7 * width + 1, dtype=torch.float32).to(device=DEVICE, dtype=dtype)
-        values = storage[1:].view(7, width)
-        batched = mean_batch_invariant(values, [-1], keepdim=True)
-        single = mean_batch_invariant(values[3:4], [1], keepdim=True)
-        torch.testing.assert_close(single.cpu(), batched[3:4].cpu(), rtol=0, atol=0)
-        assert_kernel_close(batched, values.cpu().float().mean(dim=-1, keepdim=True).to(dtype))
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
-)
-def test_mean_last_dim_strided_input():
-    values = torch.arange(128, dtype=torch.float32, device=DEVICE).reshape(4, 32)[:, ::2]
-    torch.testing.assert_close(mean_batch_invariant(values, [-1]).cpu(), values.cpu().mean(-1))

@@ -2,52 +2,33 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/batch_invariant/mean.py` — `mean_kernel`, single-axis wrapper `mean_dim`, dispatch wrapper `mean_batch_invariant`
-- **Function**: Batch-invariant mean along a single dimension: reduces the input viewed as `(M, N, K)` over the middle (reduced) dimension `N` with a running scalar accumulator. Part of the batch-invariant Triton family adapted from vllm for NPU.
-- **Formula** (per output element, computed independently):
-    - `out[m, k] = (1 / N) · Σ_n x[m, n, k]` where the input is reshaped to `(M, N, K)` with `N` the reduced dimension (`M`/`K` are the products of the dims before/after it).
-- **Algorithm flow** (one program per output element):
-  1. Grid `(M * K,)`; program `pid` decodes `(m_idx, k_idx) = (pid // K, pid % K)` with a bounds check.
-  2. Load `BLOCK_SIZE = 1024` elements at a time with a tail mask (`other=0.0`). Convert each chunk to fp32 before `tl.sum` and accumulate the partial sums in fp32.
-  3. Divide by `N` and store the single output element.
-- **Supported modes**: Atlas A2 and Atlas A3. With Triton available, batch-invariant mode registers `mean_batch_invariant` for `aten::mean.dim` on NPU.
-
-All supported single-axis reductions use `mean_kernel`, including contiguous last-axis inputs where `K = 1`.
+With Triton available, batch-invariant mode registers `mean_batch_invariant` from
+`vllm_ascend/ops/triton/batch_invariant/mean.py` for `aten::mean.dim` on NPU.
+The adapter calls `vllm.model_executor.determinism.batch_invariant.mean_batch_invariant`.
+Upstream converts the input to FP32 and reduces one axis at a time in descending
+order using its own `mean_dim` and `mean_kernel`. This keeps each intermediate
+mean in FP32, even when the sum would overflow FP16.
 
 ## Parameters
 
-> [!NOTE]
-> Only `input_` and `dim` are required.
-
-| Parameter | Input/Output/Attribute | Description | Data type | Data format |
-| --- | --- | --- | --- | --- |
-| `input_` | Input | Tensor of arbitrary rank; the dim before/after `dim` are folded into `M`/`K` | fp16 / bf16 / fp32 (signed integers are promoted to fp32 when `dtype=None`) | ND |
-| `dim` | Input | Single dimension to reduce; negative values normalized by the wrapper | int32 | scalar |
-| `keepdim` | Input | Whether the reduced dim is kept as size 1 (default `False`) | bool | scalar |
-| `dtype` | Input | Output dtype. The default (`None`) preserves the floating-point input dtype. Accumulation uses fp32. | torch.dtype or None | attribute |
-| `output` | Output | Mean over `dim`, shape `input.shape` with `dim` removed (or size 1 if `keepdim`) | requested or inferred dtype | ND |
+| Parameter | Description |
+| --- | --- |
+| `input_` | Input tensor. The upstream path handles nonempty, nonscalar FP16, BF16 and FP32 tensors. |
+| `dim` | Reduction axes. Negative axes are supported. `None` and an empty list reduce all axes. |
+| `keepdim` | Keep reduced axes with size one. Defaults to `False`. |
+| `dtype` | Output dtype. Defaults to the input dtype for floating-point inputs. |
 
 ## Constraints
 
-- For nonempty fp16, bf16 and fp32 tensors, `mean_batch_invariant` preserves the input dtype by default and supports explicit fp16, bf16 and fp32 outputs.
-- A missing or empty dimension list reduces all axes. Multiple axes are reduced in descending order with `mean_dim`, keeping intermediate results in fp32. Only the final reduction writes the requested output dtype.
-- Scalars, empty inputs and types outside the Triton path use the separate native `aten::mean.out` overload to avoid recursive dispatch.
-- `BLOCK_SIZE = 1024` is fixed; arbitrary `N` handled by masking.
-- Only for inference on NPU.
-
-## Origin and Differences
-
-- **Origin**: Adapted from vllm's `model_executor/layers/batch_invariant.py` (`mean_kernel` / `mean_dim`, registered upstream as the `aten::mean.dim` batch-invariant implementation); the kernel body and `(M, N, K)` view are carried over essentially unchanged (#5517).
-- **Differences**:
-    - The NPU implementation promotes loaded tiles in the kernel instead of creating a full fp32 input copy.
+- The adapter rejects out-of-range and duplicate axes before upstream normalizes them.
+- For an explicit FP16 or BF16 output, the adapter requests FP32 from upstream and casts the final result once.
+- Scalars, empty tensors and other input or output types use native `aten::mean.out` to avoid recursive dispatch.
+  This also avoids launching a zero-sized grid for empty outputs.
 
 ## Test Cases
 
-The test guards the single-axis wrapper against `torch.mean` on fp32 CPU, across fp16/bf16/fp32, dimensions exercising multi-block reduction tails, negative `dim`, and `keepdim` (`(3, 1031, 17)` dim 1, `(5, 7, 2051)` dim -1 keepdim, `(2051, 3)` dim 0 keepdim), with unified tolerances (`rtol=2e-3, atol=2e-2` for fp16; `2e-2, 5e-2` for bf16; `1e-4, 1e-4` for fp32). The sibling `test_mean_batch_invariant_multiple_dims` covers the dispatch wrapper's multi-axis reduction.
-
-`test_mean_batch_invariant_single_dim_dtype` checks that `mean_dim` and `mean_batch_invariant` both preserve the fp32 result of averaging 2048 and 2050 when `dtype` is omitted.
-
-`test_mean_batch_invariant_dispatch` enables batch-invariant mode in a fresh process, checks that `torch.mean` reaches the registered implementation, and verifies that eight fp16 values of 10000 produce a mean of 10000. Batch-size tests compare the same sample alone and in a larger batch, including unaligned contiguous views and widths spanning multiple blocks. The same kernel also handles strided views.
+The A2 and A3 tests cover single-axis and multi-axis accuracy, FP16 overflow,
+public `torch.mean` dispatch, batch invariance and NPU compatibility cases.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k test_mean
