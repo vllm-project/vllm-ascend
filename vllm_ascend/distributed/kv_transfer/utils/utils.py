@@ -129,14 +129,33 @@ def get_cp_group(tp: int, heads: int, dcp: int):
     # head_group is all blocks for request in the same head
     # tp8 dcp2 heads4 return[[0,1,2,3]]
     # tp8 dcp1 heads4 return[[0,2,4,6],[1,3,5,7]]
+    if tp <= 0:
+        raise ValueError(f"get_cp_group requires a positive TP size, got {tp}")
+    if heads <= 0:
+        raise ValueError(f"get_cp_group requires a positive number of KV heads, got {heads}")
+    if dcp <= 0:
+        raise ValueError(f"get_cp_group requires a positive DCP size, got {dcp}")
+    if tp % dcp != 0:
+        raise ValueError(f"TP size {tp} is not divisible by DCP size {dcp}")
+    if (tp <= heads and heads % tp != 0) or (tp > heads and tp % heads != 0):
+        raise ValueError(f"Number of heads ({heads}) cannot be evenly divided by TP ({tp}).")
     step = tp // heads
     if step == 0:
         return [[i for i in range(tp // dcp)]]
-    else:
-        return [
-            set([k // dcp for h in range(heads) for k in range(h * step + i * dcp, h * step + (i + 1) * dcp)])
-            for i in range(step // dcp)
-        ]
+    if step < dcp:
+        raise ValueError(
+            f"head group size {step} (tp={tp}, heads={heads}) cannot be split into "
+            f"{dcp} DCP chunks; each DCP rank would own no KV head group"
+        )
+    if step % dcp != 0:
+        raise ValueError(
+            f"head group size {step} (tp={tp}, heads={heads}) is not a multiple of "
+            f"DCP size {dcp}; key-value block indices would be silently dropped"
+        )
+    return [
+        set([k // dcp for h in range(heads) for k in range(h * step + i * dcp, h * step + (i + 1) * dcp)])
+        for i in range(step // dcp)
+    ]
 
 
 def context_parallel_parameters_check(
