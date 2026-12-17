@@ -32,7 +32,12 @@ def parse_args():
     parser.add_argument(
         "--device-ids",
         type=parse_device_ids,
-        help="Comma-separated local NPU IDs in allocation order (e.g. 2,4,6,7). Defaults to consecutive IDs from 0.",
+        help=(
+            "Comma-separated local NPU IDs in allocation order (e.g. 2,4,6,7). "
+            "Defaults to consecutive IDs from 0. The launcher uses these IDs directly, "
+            "without indexing into ASCEND_RT_VISIBLE_DEVICES. The supplied template "
+            "overwrites that variable for each rank."
+        ),
     )
     parser.add_argument("--dp-address", required=True, help="IP address of the DP master node.")
     parser.add_argument("--dp-rpc-port", type=int, default=12345, help="DP RPC port.")
