@@ -13,14 +13,14 @@ from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
 
 
-def _pool_transfer(role="kv_producer", layerwise=True):
+def _pool_transfer(role="kv_producer", pool_layerwise=True):
     connectors = [
         {
             "kv_connector": name,
             "kv_role": role,
-            "kv_connector_extra_config": {"use_layerwise": layerwise},
+            "kv_connector_extra_config": {"use_layerwise": use_layerwise},
         }
-        for name in ("MooncakeConnectorV2", "AscendStoreConnector")
+        for name, use_layerwise in (("MooncakeConnectorV2", True), ("AscendStoreConnector", pool_layerwise))
     ]
     return KVTransferConfig(
         kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": connectors}
@@ -85,7 +85,7 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
         ({"pool_only": True}, "pure P-to-D producer"),
         ({"role": "kv_consumer"}, "pure P-to-D producer"),
         ({"role": "kv_both"}, "pure P-to-D producer"),
-        ({"layerwise": False}, "layerwise KV pooling"),
+        ({"pool_layerwise": False}, "layerwise KV pooling"),
         ({"eager": False}, "enforce_eager"),
         ({"sequence_parallel": True}, "sequence parallelism"),
         ({"use_ubatching": True}, "microbatching"),
@@ -97,7 +97,9 @@ def test_decoder_replay_dcp_producer(overrides, reason, monkeypatch):
         if key in overrides:
             setattr(config.parallel_config, key, overrides[key])
     config.model_config.enforce_eager = overrides.get("eager", True)
-    config.kv_transfer_config = _pool_transfer(overrides.get("role", "kv_producer"), overrides.get("layerwise", True))
+    config.kv_transfer_config = _pool_transfer(
+        role=overrides.get("role", "kv_producer"), pool_layerwise=overrides.get("pool_layerwise", True)
+    )
     if overrides.get("pool_only"):
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="AscendStoreConnector",
