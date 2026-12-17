@@ -1637,6 +1637,11 @@ if not vllm_version_is("0.35.0"):
             dict.__init__(self, views)
             self.kernel_block_sizes = kernel_block_sizes
 
+        def clear(self) -> None:
+            # Layer views own all split buffers. Upstream clear() also
+            # detaches a single-pool allocation that this layout lacks.
+            dict.clear(self)
+
         @property
         def memory(self) -> KVCacheMemory:
             raise NotImplementedError("KV connectors requiring pool-relative spans need a unified Ascend KV cache.")
