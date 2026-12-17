@@ -144,8 +144,12 @@ def test_initialize_load_stats_adds_empty_commit_anchors():
     )
 
 
-@pytest.mark.parametrize("with_draft", [False, True])
-def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch, with_draft):
+@pytest.mark.parametrize(
+    ("draft_width", "reduced_shape"),
+    [(None, (2, 2)), (2, (8, 2)), (128, (2 * (2 + 3 * 128),))],
+    ids=["target-only", "same-width", "mixed-width"],
+)
+def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch, draft_width, reduced_shape):
     cpu_group = object()
     device_group = object()
     monkeypatch.setattr(
@@ -153,7 +157,13 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch, with_dr
         "get_eplb_group",
         lambda: SimpleNamespace(cpu_group=cpu_group, device_group=device_group),
     )
-    all_reduce = MagicMock()
+
+    def reduce_load(tensor, *, group):
+        if group is device_group:
+            assert tensor.shape == reduced_shape
+            tensor.mul_(2)  # Simulate a second rank with the same load.
+
+    all_reduce = MagicMock(side_effect=reduce_load)
     monkeypatch.setattr(state_module, "all_reduce", all_reduce)
     model_state = _model_state(
         model=SimpleNamespace(num_logical_experts=2),
@@ -163,12 +173,11 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch, with_dr
     state = AscendEplbState.__new__(AscendEplbState)
     state.policy = _custom_policy()
     state.model_states = {"model": model_state}
-    if with_draft:
-        # DSpark can have a different layer count and expert width from the target.
-        draft_load = torch.arange(3 * 3 * 128).reshape(3, 3, 128)
+    if draft_width is not None:
+        draft_load = torch.arange(3 * 3 * draft_width).reshape(3, 3, draft_width)
         state.model_states["draft"] = _model_state(
-            model=SimpleNamespace(num_logical_experts=128),
-            physical_to_logical_map=torch.arange(128).expand(3, -1),
+            model=SimpleNamespace(num_logical_experts=draft_width),
+            physical_to_logical_map=torch.arange(draft_width).expand(3, -1),
             expert_load_window=draft_load,
         )
     state.expert_load_window_size = 3
@@ -182,10 +191,10 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch, with_dr
     assert result is not None
     torch.testing.assert_close(
         result["model"].values,
-        torch.tensor([[[3, 7]], [[19, 40]]]),
+        torch.tensor([[[6, 14]], [[38, 80]]]),
     )
-    if with_draft:
-        torch.testing.assert_close(result["draft"].values, draft_load[[0, 2]])
+    if draft_width is not None:
+        torch.testing.assert_close(result["draft"].values, 2 * draft_load[[0, 2]])
     assert [call.kwargs["group"] for call in all_reduce.call_args_list] == [
         cpu_group,
         device_group,
