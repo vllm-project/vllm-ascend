@@ -90,6 +90,18 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Fused HC combine+mix dispatch mode for Qwen4Exp TextGatedResidual:
+    # "off", "prefill" (or "eager"), or "all" (or "1"/"true"/"yes"/"on").
+    "VLLM_ASCEND_HC_FUSED_COMBINE": lambda: os.getenv("VLLM_ASCEND_HC_FUSED_COMBINE", "off"),
+    # Enable the TileLang HC fused combine+mix kernel unless set to
+    # "0"/"false"/"no"/"off"/"disable"/"disabled".
+    "VLLM_ASCEND_HC_TILELANG": lambda: os.getenv("VLLM_ASCEND_HC_TILELANG", "1"),
+    # Disable the TileLang HC kernel entirely for truthy values
+    # ("1"/"true"/"yes"/"on").
+    "VLLM_ASCEND_HC_TILELANG_DISABLE": lambda: os.getenv("VLLM_ASCEND_HC_TILELANG_DISABLE", "0"),
+    # Disallow lazy TileLang kernel compilation at runtime for truthy values
+    # ("1"/"true"/"yes"/"on"); precompile during warmup instead.
+    "VLLM_ASCEND_HC_TILELANG_NO_RUNTIME_COMPILE": lambda: os.getenv("VLLM_ASCEND_HC_TILELANG_NO_RUNTIME_COMPILE", "0"),
 }
 
 # end-env-vars-definition
