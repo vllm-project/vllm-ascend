@@ -11,7 +11,7 @@ from dataclasses import replace
 from itertools import product
 from types import MethodType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -148,11 +148,22 @@ class TestGLM53Store(unittest.TestCase):
             KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size, group.dcp_sharded)
             for group in plan.kv_cache_groups
         ]
-        projected = copy(native)
-        projected.kv_cache_groups = [
-            replace(group, kv_cache_specs={}, unprojected_specs=group.distinct_specs)
+        from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+        config = SimpleNamespace(
+            kv_transfer_config=worker.vllm_config.kv_transfer_config,
+            parallel_config=SimpleNamespace(pipeline_parallel_size=2, decode_context_parallel_size=4),
+        )
+        layers = {
+            name: SimpleNamespace(spec=spec)
             for group in native.kv_cache_groups
-        ]
+            for name, spec in group.kv_cache_specs.items()
+        }
+        builder = AscendKVCacheConfigBuilder()
+        with patch.object(builder, "_get_native_groups", return_value=native.kv_cache_groups):
+            groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+        projected = copy(native)
+        projected.kv_cache_groups = [replace(group, kv_cache_specs={}) for group in groups]
         expected = _cp_layout_namespace(worker.vllm_config, plan, worker.grouped_block_size)
         for view in (plan, native, projected):
             self.assertEqual(get_dcp_pool_storage_formats(view), ("glm-kpool-dcp-sharded",))
