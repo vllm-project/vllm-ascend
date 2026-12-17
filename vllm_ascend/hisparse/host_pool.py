@@ -60,9 +60,9 @@ def validate_hisparse_pd_order(vllm_config) -> None:
 
 
 class MemFabricSharedHostRegion:
-    """One Offload SHARED contribution, exposed through Core's region contract."""
+    """One Offload contribution, exposed through Core's region contract."""
 
-    def __init__(self, tensor_sizes: list[int], *, group=None) -> None:
+    def __init__(self, tensor_sizes: list[int], *, group=None, shared_mode: bool = True) -> None:
         from memfabric_hybrid import offload
         from vllm.utils.network_utils import get_open_port
         from vllm.v1.hisparse.runtime import check_hisparse_host_memory
@@ -91,8 +91,12 @@ class MemFabricSharedHostRegion:
         config.alloc_size = pool_size if leader else 0
         config.world_size = group.world_size if group is not None else 1
         config.rank_id = rank
-        config.scene = offload.Scene.SHARED
-        config.store_url = f"tcp://127.0.0.1:{port}"
+        if config.world_size == 1 and not shared_mode:
+            config.scene = offload.Scene.LOCAL
+            config.flags = offload.OFFLOAD_FLAG_GIANT_PAGE
+        else:
+            config.scene = offload.Scene.SHARED
+            config.store_url = f"tcp://127.0.0.1:{port}"
         # The SDK owns both the shared storage and its per-device mappings.
         try:
             status = offload.initialize(config)
@@ -292,19 +296,28 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
     return tensor
 
 
-def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
+def _hisparse_connector_options(transfer: KVTransferConfig | None):
     if transfer is None:
-        return False
+        return
     extra = transfer.kv_connector_extra_config or {}
-    if transfer.kv_connector == "MultiConnector":
-        connectors = extra.get("connectors", [])
-    else:
-        connectors = [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra}]
-    return any(
-        connector.get("kv_connector") == "HiSparseConnector"
-        and (connector.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
-        for connector in connectors
-    )
+    if transfer.kv_connector == "HiSparseConnector":
+        yield extra
+    elif transfer.kv_connector == "MultiConnector":
+        for child in extra.get("connectors", []):
+            if child.get("kv_connector") == "HiSparseConnector":
+                yield child.get("kv_connector_extra_config") or {}
+
+
+def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
+    return any(extra.get("transfer_backend") == "memfabric" for extra in _hisparse_connector_options(transfer))
+
+
+def get_tp_shared_pool(transfer: KVTransferConfig | None) -> bool:
+    options = next(_hisparse_connector_options(transfer), {})
+    tp_shared_pool = options.get("tp_shared_pool", True)
+    if not isinstance(tp_shared_pool, bool):
+        raise ValueError("HiSparseConnector tp_shared_pool must be a boolean")
+    return tp_shared_pool
 
 
 def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
@@ -322,7 +335,7 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
     """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
-    token = share_host_pool_for_planning.set(uses_memfabric_pd(transfer))
+    token = share_host_pool_for_planning.set(uses_memfabric_pd(transfer) and get_tp_shared_pool(transfer))
     try:
         yield
     finally:
@@ -330,13 +343,13 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 
 class AscendHiSparseOffloadManager:
-    def __init__(self, size: int, *, shared: bool) -> None:
+    def __init__(self, size: int, *, shared: bool, shared_mode: bool = True) -> None:
         from vllm.distributed import get_tp_group
 
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
         group = get_tp_group() if shared else None
-        region = MemFabricSharedHostRegion([size], group=group)
+        region = MemFabricSharedHostRegion([size], group=group, shared_mode=shared_mode)
         self.shared_region = region if group is not None else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         self.source = region.base_tensor[:size]
@@ -387,13 +400,12 @@ def install() -> None:
     @wraps(original)
     def allocate(pool, size):
         shared = pool.kv_cache_config.hisparse_shared_host_pool
-        if (
-            pool.backing is not None
-            or not isinstance(get_hisparse_backend(), AscendHiSparseBackend)
-            or not (shared or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
-        ):
+        if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)
-        manager = AscendHiSparseOffloadManager(size, shared=shared)
+        transfer = getattr(pool.vllm_config, "kv_transfer_config", None)
+        if not (shared or uses_memfabric_pd(transfer)):
+            return original(pool, size)
+        manager = AscendHiSparseOffloadManager(size, shared=shared, shared_mode=get_tp_shared_pool(transfer))
         registration = manager.source._hisparse_registration
         registered = registration.tensor.view(torch.int8)
         registered._hisparse_registration = registration

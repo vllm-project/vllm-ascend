@@ -189,6 +189,13 @@ page size without block-size scaling.
    Prefill DCP ranks. You can also query the Decode `/metrics` endpoint on port `8002` for
    `vllm:hisparse_cache_misses_total` as shown in [Verifying the Feature](#verifying-the-feature).
 
+For MemFabric P/D, Decode uses the SHARED scene by default. To use a local
+Host pool per TP rank, set `"tp_shared_pool": false` in the **HiSparseConnector**
+child's `kv_connector_extra_config`. This selects the LOCAL scene with
+`OFFLOAD_FLAG_GIANT_PAGE`. Reserve enough static huge pages on each Decode
+host for all local ranks before starting the service. Each rank allocates
+its own pool rounded up to a whole GiB.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
