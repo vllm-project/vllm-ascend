@@ -365,6 +365,67 @@ class TestSuiteResultsAttachment:
         }
         assert cgs.find_suite_runs("o/r", "deadbeef", "tok", suites=suites) == [310, 205, 100]
 
+    def test_combined_status_paginates_past_first_100_entries(self, monkeypatch):
+        page1 = [{"context": f"other-{i}", "state": "success", "target_url": ""} for i in range(99)]
+        page1.append({"context": "ci-gate", "state": "success", "target_url": ""})
+        page2 = [
+            {
+                "context": "ci-basic",
+                "state": "success",
+                "target_url": "https://github.com/o/r/actions/runs/10",
+            },
+            {
+                "context": "ci-e2e",
+                "state": "success",
+                "target_url": "https://github.com/o/r/actions/runs/20",
+            },
+        ]
+
+        def fake_gh(url, token):
+            assert "/commits/deadbeef/status?" in url
+            if url.endswith("&page=1"):
+                return {"state": "success", "statuses": page1}
+            if url.endswith("&page=2"):
+                return {"state": "success", "statuses": page2}
+            raise AssertionError(f"unexpected page: {url}")
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        suites, has_gate = cgs.get_commit_statuses("o/r", "deadbeef", "tok")
+        assert has_gate is True
+        assert suites["ci-basic"].state == "success"
+        assert suites["ci-e2e"].state == "success"
+
+    def test_skip_revoke_retains_ownership_and_replaces_waived_gate_with_failure(self, monkeypatch):
+        # Grant -> revoke with no suite statuses: skip_ci was removed before
+        # evaluation, leaving only the previously waived ci-gate status.
+        assert cgs.gate_owns_pr({}, set(), has_existing_gate=False) is False
+        assert cgs.gate_owns_pr({}, set(), has_existing_gate=True) is True
+
+        written: list[cgs.GateVerdict] = []
+        monkeypatch.setattr(
+            cgs,
+            "current_pull",
+            lambda r, t, n: {"number": n, "state": "open", "head": {"sha": "abc"}, "labels": [], "title": "[Revert] x"},
+        )
+        monkeypatch.setattr(cgs, "get_commit_statuses", lambda r, s, t: ({}, True))
+        monkeypatch.setattr(cgs, "find_suite_runs", lambda r, s, t, suites=None: [])
+        monkeypatch.setattr(cgs, "attach_suite_results", lambda r, su, ids, t: None)
+        monkeypatch.setattr(
+            cgs,
+            "read_pr_path_facts",
+            lambda r, n, t: {"non_ut_src": "true", "ci_pipeline_logic": "false"},
+        )
+        monkeypatch.setattr(cgs, "read_nightly_label", lambda r, n, t: (False, False))
+        monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "the skip_ci label is not on the PR."))
+        monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, []))
+        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t: written.append(v))
+        monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: None)
+
+        rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "tok")
+        assert rc == 1
+        assert len(written) == 1
+        assert written[0].state == "failure"
+
 
 class TestReport:
     def test_failure_report_contains_marker_table_and_reasons(self):

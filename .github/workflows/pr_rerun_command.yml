@@ -116,9 +116,10 @@ jobs:
           latest_by_name = {}
           seen_ids = set()
 
-          # 1. Suite commit statuses (new flow: ci-basic / ci-e2e / ci-e2e-a5 / ci-e2e-main2main)
+          # 1. Suite commit statuses (Combined Status API: latest per context)
           suite_contexts = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
-          statuses = get_json(f"https://api.github.com/repos/{repo}/commits/{sha}/statuses?per_page=100")
+          combined = get_json(f"https://api.github.com/repos/{repo}/commits/{sha}/status?per_page=100")
+          statuses = (combined or {}).get("statuses", []) if isinstance(combined, dict) else []
           seen_ctx = set()
           for st in statuses or []:
               ctx = st.get("context", "")

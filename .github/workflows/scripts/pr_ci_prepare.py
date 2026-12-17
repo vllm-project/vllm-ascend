@@ -572,11 +572,13 @@ def cmd_resolve(output_path: str) -> int:
         }
     )
 
-    scode, sdata = gh_request(f"{API_ROOT}/repos/{repo}/commits/{head_sha}/statuses?per_page=100", token)
-    if scode != 200 or not isinstance(sdata, list):
-        print(f"::error::Failed to fetch commit statuses for {head_sha} (HTTP {scode}).")
+    # Combined Status API returns the single latest status per context (never
+    # truncated by >100 historical status entries).
+    scode, sdata = gh_request(f"{API_ROOT}/repos/{repo}/commits/{head_sha}/status?per_page=100", token)
+    if scode != 200 or not isinstance(sdata, dict):
+        print(f"::error::Failed to fetch combined commit status for {head_sha} (HTTP {scode}).")
         return 1
-    suites = latest_suite_statuses(sdata)
+    suites = latest_suite_statuses(sdata.get("statuses") or [])
     basic_state = suites.get("ci-basic", ("", ""))[0]
     e2e_state = suites.get("ci-e2e", ("", ""))[0]
     a5_state = suites.get("ci-e2e-a5", ("", ""))[0]

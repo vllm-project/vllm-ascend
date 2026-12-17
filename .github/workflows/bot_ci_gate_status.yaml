@@ -264,16 +264,31 @@ jobs:
         if: steps.resolve.outputs.resolved == 'false'
         run: echo "::notice::No unique open PR matches this commit; nothing to evaluate."
 
-      - name: Checkout the base branch CODEOWNERS
+      - name: Fetch base branch CODEOWNERS and tracked index
         if: steps.resolve.outputs.resolved != 'false'
-        # The CODEOWNERS rules and the codeowner_gate script run from the
-        # PR's BASE branch, exactly like the old pr_test.yaml gate job did.
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ steps.resolve.outputs.base_ref }}
-          persist-credentials: false
-          sparse-checkout: .github
-          fetch-depth: 1
+        # Populate ONLY .github/CODEOWNERS and the git index (for git ls-files
+        # in codeowner_gate.py check-coverage) from the validated base branch.
+        # No executable scripts from base_ref are checked out or run;
+        # ci_gate_status.py runs the trusted default-branch codeowner_gate.py
+        # from gate-scripts/.
+        env:
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          case "$BASE_REF" in
+            main|*-dev|releases/v*) ;;
+            *)
+              echo "::error::Unexpected base_ref '$BASE_REF'; refusing to fetch."
+              exit 1
+              ;;
+          esac
+          git init -q
+          git remote add origin "$SERVER_URL/$REPO.git"
+          git fetch --depth=1 --no-tags origin "refs/heads/$BASE_REF"
+          git read-tree FETCH_HEAD
+          git checkout-index -f .github/CODEOWNERS
 
       - name: Run the gate evaluator
         if: steps.resolve.outputs.resolved != 'false'

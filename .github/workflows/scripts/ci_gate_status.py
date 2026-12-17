@@ -157,9 +157,22 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
     return required
 
 
-def gate_owns_pr(suites: dict[str, SuiteInput], labels: set[str]) -> bool:
-    """Whether the commit-status gate owns this PR's merge decision (see module docstring)."""
-    return any(context in suites for context in SUITE_ORDER) or "skip_ci" in labels
+def gate_owns_pr(
+    suites: dict[str, SuiteInput],
+    labels: set[str],
+    *,
+    has_existing_gate: bool = False,
+) -> bool:
+    """Whether the commit-status gate owns this PR's merge decision.
+
+    Ownership holds when:
+    - at least one PR CI suite status exists on the SHA, OR
+    - the PR carries ``skip_ci`` (a /ci skip grant), OR
+    - a ``ci-gate`` commit status already exists on the SHA (e.g. a previously
+      granted revert waiver being revoked by ``/ci skip revoke`` after the
+      ``skip_ci`` label is removed, with no suite statuses on the commit).
+    """
+    return any(context in suites for context in SUITE_ORDER) or "skip_ci" in labels or has_existing_gate
 
 
 def suite_reason(context: str, suite: SuiteInput) -> str:
@@ -286,26 +299,44 @@ def with_retry(fetch, *, fail_open: bool, what: str):
             raise
 
 
-def get_suite_statuses(repo: str, sha: str, token: str) -> dict[str, SuiteInput]:
-    """The newest commit status per suite context.
+def get_commit_statuses(repo: str, sha: str, token: str) -> tuple[dict[str, SuiteInput], bool]:
+    """Return (suite_statuses, has_existing_gate) via the Combined Status API.
 
-    The statuses API lists newest first, so the first entry per context is
-    the live one. Packaged reasons are attached later by
-    ``attach_suite_results``.
+    Uses ``GET /commits/{sha}/status`` (paginated), which returns the single
+    latest status per unique context rather than every historical record, so
+    repeated ``ci-gate`` re-evaluations can never push ``ci-basic`` past page 1.
     """
-    statuses = with_retry(
-        lambda: gh_request(f"{API_ROOT}/repos/{repo}/commits/{sha}/statuses?per_page=100", token),
-        fail_open=False,
-        what=f"commit statuses for {sha}",
-    )
     suites: dict[str, SuiteInput] = {}
-    for status in statuses or []:
-        context = status.get("context", "")
-        if context in SUITE_CONTEXTS and context not in suites:
-            suites[context] = SuiteInput(
-                state=status.get("state", ""),
-                target_url=status.get("target_url") or "",
-            )
+    has_existing_gate = False
+    page = 1
+    while True:
+        data = with_retry(
+            lambda p=page: gh_request(
+                f"{API_ROOT}/repos/{repo}/commits/{sha}/status?per_page=100&page={p}",
+                token,
+            ),
+            fail_open=False,
+            what=f"combined commit status for {sha}",
+        )
+        entries = (data or {}).get("statuses", []) if isinstance(data, dict) else (data or [])
+        for status in entries:
+            context = status.get("context", "")
+            if context == GATE_CONTEXT:
+                has_existing_gate = True
+            elif context in SUITE_CONTEXTS and context not in suites:
+                suites[context] = SuiteInput(
+                    state=status.get("state", ""),
+                    target_url=status.get("target_url") or "",
+                )
+        if len(entries) < 100:
+            break
+        page += 1
+    return suites, has_existing_gate
+
+
+def get_suite_statuses(repo: str, sha: str, token: str) -> dict[str, SuiteInput]:
+    """Return the latest commit status per suite context."""
+    suites, _ = get_commit_statuses(repo, sha, token)
     return suites
 
 
@@ -473,19 +504,19 @@ def read_nightly_label(repo: str, pr_number: int, token: str) -> tuple[bool, boo
 def run_codeowners_checks(pr_number: int) -> tuple[bool, list[str]]:
     """Run codeowner_gate.py's two checks; return (ok, reasons).
 
-    The caller checked out the base branch into the workspace, so the
-    CODEOWNERS rules and the script are the trusted base-branch copies -
-    matching the old gate job. Output files land in RUNNER_TEMP through
-    the env vars the caller's step defined.
+    Executes the trusted default-branch ``codeowner_gate.py`` sitting alongside
+    this script, against the base-branch ``.github/CODEOWNERS`` and git index
+    prepared in the working directory. Output files land in RUNNER_TEMP.
     """
     reasons: list[str] = []
     ok = True
+    codeowner_script = str(Path(__file__).resolve().parent / "codeowner_gate.py")
     for subcommand, marker in (
         ("check-coverage", "CODEOWNERS coverage health check failed"),
         ("check-approvals", "CODEOWNERS approval gate failed"),
     ):
         completed = subprocess.run(
-            [sys.executable, ".github/workflows/scripts/codeowner_gate.py", subcommand, "--pr", str(pr_number)],
+            [sys.executable, codeowner_script, subcommand, "--pr", str(pr_number)],
             check=False,
         )
         if completed.returncode != 0:
@@ -572,11 +603,11 @@ def gather_and_evaluate(repo: str, pr_number: int, sha: str, target_url: str, to
         print("::notice::The PR is closed or its head moved on; skipping gate evaluation.")
         return 0
 
-    suites = get_suite_statuses(repo, sha, token)
+    suites, has_existing_gate = get_commit_statuses(repo, sha, token)
     labels = {label.get("name", "") for label in pull.get("labels", [])}
-    # Ownership guard (see module docstring): leave PRs the new flow does
-    # not own untouched, including release-branch PRs on the old flow.
-    if not gate_owns_pr(suites, labels):
+    # Ownership guard: leave PRs the new flow does not own untouched,
+    # including release-branch PRs on the old check-run flow.
+    if not gate_owns_pr(suites, labels, has_existing_gate=has_existing_gate):
         print(
             "::notice::No PR CI suite status exists on this commit and there is no"
             " skip_ci waiver to evaluate; the commit-status gate does not own this"
