@@ -13,7 +13,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.mistral_fusion_test
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
+from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Production fusion requires A5")
 
@@ -56,7 +56,7 @@ def test_indexer_query_matches_reference(tokens, packed, width, scalar_dtype, pa
     args = indexer_inputs(tokens, packed, width, scalar_dtype, padded)
     query, weights, logs, slope, bias, cosine, sine = args
     before = tuple(x.clone() for x in args)
-    result = try_fused_indexer_query(*args)
+    result = fused_indexer_query(*args)
     assert result is not None
     actual, actual_weights = result
     assert_bf16_accuracy(actual, indexer_reference(query, logs, slope, bias, cosine, sine))
@@ -89,7 +89,7 @@ def test_indexer_fallback_has_no_side_effects(kind):
     elif kind == "sin_stride":
         args[-1] = torch.cat((args[-1], args[-1]), dim=-1)[..., ::2]
     before = [x.clone() for x in args]
-    assert try_fused_indexer_query(*args) is None
+    assert fused_indexer_query(*args) is None
     for value, snapshot in zip(args, before):
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
@@ -98,11 +98,11 @@ def test_indexer_graph_replay_updates_query_and_packed_weights():
     args = indexer_inputs(8, True, 64, torch.float32, False)
     query, weights, logs, slope, bias, cosine, sine = args
     for _ in range(2):
-        try_fused_indexer_query(*args)
+        fused_indexer_query(*args)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        actual = try_fused_indexer_query(*args)
+        actual = fused_indexer_query(*args)
     assert actual is not None
     for delta in (0.25, -0.5):
         query.add_(delta)

@@ -210,9 +210,9 @@ def test_indexer_falls_back_when_device_declines_fusion():
 @pytest.mark.parametrize(
     "method,module,wrapper,arg_count",
     [
-        ("mistral_mla_query", "mla_q", "try_ssmax_split_rope", 6),
-        ("mistral_mla_key_rope", "mla_k_rope", "try_slice_k_rope", 3),
-        ("mistral_indexer_query", "indexer_q", "try_fused_indexer_query", 7),
+        ("mistral_mla_query", "mla_q", "ssmax_split_rope", 6),
+        ("mistral_mla_key_rope", "mla_k_rope", "slice_k_rope", 3),
+        ("mistral_indexer_query", "indexer_q", "fused_indexer_query", 7),
     ],
 )
 def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, arg_count):

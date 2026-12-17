@@ -1232,9 +1232,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         sin: torch.Tensor | None,
         fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
+        from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
-        fused = try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+        fused = ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
         return fallback() if fused is None else fused
 
     @staticmethod
@@ -1244,9 +1244,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         sin: torch.Tensor | None,
         fallback: Callable[[], torch.Tensor],
     ) -> torch.Tensor:
-        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
+        from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
 
-        fused = try_slice_k_rope(kv, cos, sin)
+        fused = slice_k_rope(kv, cos, sin)
         return fallback() if fused is None else fused
 
     @staticmethod
@@ -1260,9 +1260,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         sin: torch.Tensor,
         fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
+        from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
 
-        fused = try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+        fused = fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
         return fallback() if fused is None else fused
 
     @staticmethod

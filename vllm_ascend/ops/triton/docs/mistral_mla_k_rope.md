@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: `try_slice_k_rope` extracts and rotates the positional part of
+- **Function**: `slice_k_rope` extracts and rotates the positional part of
   Mistral Large 4's projected KV. This is a model-specific decode optimization.
 - **Formula**: for adjacent BF16 coordinates `(x, y)`, return
   `[R(x*c-y*s), R(y*c+x*s)]` in two 32-coordinate halves. `R` is BF16
@@ -66,9 +66,9 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
+from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
 
-key_pe = try_slice_k_rope(kv, cos, sin)
+key_pe = slice_k_rope(kv, cos, sin)
 if key_pe is None:
     key_pe = existing_key_rope_path(kv, cos, sin)
 ```

@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: `try_ssmax_split_rope` prepares the content and RoPE query lanes
+- **Function**: `ssmax_split_rope` prepares the content and RoPE query lanes
   for Mistral Large 4 BF16 decode. Unsupported inputs return `None` so the
   attention implementation can use its ordinary path.
 - **Formula**: with BF16 rounding `R`, SSMax is
@@ -80,9 +80,9 @@ validation; single-operator tests do not establish those results.
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
+from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
 
-prepared = try_ssmax_split_rope(query, log_positions, slope, bias, cos, sin)
+prepared = ssmax_split_rope(query, log_positions, slope, bias, cos, sin)
 if prepared is not None:
     q_content, q_rope = prepared
 ```

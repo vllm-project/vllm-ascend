@@ -70,7 +70,7 @@ def _fused_indexer_query_kernel(
                 tl.store(weights_out_ptr + token * HEADS + weight_columns, values)
 
 
-def try_fused_indexer_query(
+def fused_indexer_query(
     query: torch.Tensor,
     weights: torch.Tensor,
     log_positions: torch.Tensor,
