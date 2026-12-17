@@ -374,12 +374,12 @@ def model_uses_kpool_indexer(model_config: Any | None) -> bool:
     return any(hasattr(getattr(model_config, attr, None), "index_kpool") for attr in ("hf_text_config", "hf_config"))
 
 
-def model_uses_sfa_sparse(model_config: Any | None) -> bool:
+def model_uses_sfa_sparse(model_config: Any | None, *, include_kpool: bool = False) -> bool:
     hf_text_config = getattr(model_config, "hf_text_config", None)
     hf_config = getattr(model_config, "hf_config", None)
     if hf_text_config is None:
         return False
-    if model_uses_kpool_indexer(model_config):
+    if not include_kpool and model_uses_kpool_indexer(model_config):
         return False
     return (
         hasattr(hf_text_config, "index_topk")
@@ -398,14 +398,23 @@ def should_reuse_topk(config: Any, layer_id: int) -> bool:
     return 0 <= layer_id < len(index_topk_pattern) and index_topk_pattern[layer_id] == "S"
 
 
+def enable_sfa_dcp(vllm_config: VllmConfig) -> bool:
+    """Select DCP for the main SFA cache independently of the indexer layout."""
+    return vllm_config.parallel_config.decode_context_parallel_size > 1 and model_uses_sfa_sparse(
+        vllm_config.model_config, include_kpool=True
+    )
+
+
 def enable_sfa_dcp_replicated_indexer(vllm_config: VllmConfig | None = None) -> bool:
     if vllm_config is None:
-        from vllm.config import get_current_vllm_config
+        from vllm.config import get_current_vllm_config_or_none
 
-        vllm_config = get_current_vllm_config()
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return False
 
     parallel_config = vllm_config.parallel_config
-    return model_uses_sfa_sparse(vllm_config.model_config) and parallel_config.decode_context_parallel_size > 1
+    return parallel_config.decode_context_parallel_size > 1 and model_uses_sfa_sparse(vllm_config.model_config)
 
 
 def enable_sfa_dcp_sharded_indexer(vllm_config: VllmConfig | None = None) -> bool:
@@ -660,6 +669,25 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
         vendor_lib_path = os.path.join(vendor_path, "op_api", "lib")
         if os.path.exists(vendor_lib_path):
             _prepend_env_path("LD_LIBRARY_PATH", vendor_lib_path)
+
+
+def bootstrap_flashinfer_op_env() -> None:
+    """Import flashinfer before CANN snapshots ``ASCEND_CUSTOM_OPP_PATH``.
+
+    The wheel registers its vendor directories at import time, but CANN
+    reads the variable once at the first NPU call -- the attention path's
+    lazy import is too late. No-op when the wheel is absent.
+    """
+    if find_spec("flashinfer") is None:
+        return
+    try:
+        import flashinfer  # noqa: F401
+    except Exception:
+        logger.warning(
+            "flashinfer package found but failed to import; "
+            "the INT8 KV cache (C8) path will not be available. "
+            "Fix or uninstall the flashinfer package if this is unexpected."
+        )
 
 
 def _custom_pad(x, pad_dims):

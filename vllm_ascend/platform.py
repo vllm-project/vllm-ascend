@@ -57,8 +57,9 @@ from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     get_dsv4_compress_ratio,
     bootstrap_custom_op_env,
+    bootstrap_flashinfer_op_env,
     check_kv_extra_config,
-    enable_sfa_dcp_replicated_indexer,
+    enable_sfa_dcp,
     is_c8_mxfp_kv_quant,
     is_decoder_append_prefill_scheduler,
     is_moe_model,
@@ -88,16 +89,11 @@ else:
     MLAPrefillSelectorConfig = None
     AscendConfig = None
 
-# Keep Breakable CUDAGraph opt-in on Ascend. Upstream may auto-enable it
-# for selected architectures when the environment variable is absent.
-value = os.environ.setdefault("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
-logger.info_once(
-    "Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=%s.",
-    value,
-    scope="process",
-)
 
 _CUSTOM_OP_REGISTERED = False
+# TODO: Temporary Ascend allowlist overriding the upstream breakable-graph
+# Remove once all models finish breakable-graph migration.
+_ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset()
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {
         "MiniMaxM3SparseForCausalLM",
@@ -116,6 +112,14 @@ QWEN_FA3_TARGETS = frozenset(
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
+
+
+def apply_ascend_breakable_cudagraph_allowlist() -> None:
+    """Apply Ascend's breakable-graph allowlist in the current process."""
+    from vllm.config import vllm as _vllm_config
+
+    _vllm_config.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES
+    _vllm_config.default_breakable_cudagraph_architectures.cache_clear()
 
 
 def _split_visible_devices(value: str) -> list[str]:
@@ -323,6 +327,7 @@ class NPUPlatform(Platform):
         """
         # Keep runtime initialization lazy and independent of compute-op flags.
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         import_module("vllm_ascend.vllm_ascend_C")
         return torch.ops._C_ascend.get_physical_device_id(device_id)
 
@@ -580,6 +585,7 @@ class NPUPlatform(Platform):
         if _CUSTOM_OP_REGISTERED:
             return
         bootstrap_custom_op_env()
+        bootstrap_flashinfer_op_env()
         _CUSTOM_OP_REGISTERED = True
 
     @classmethod
@@ -588,7 +594,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch(is_global_patch=True)
-
+        apply_ascend_breakable_cudagraph_allowlist()
         # Eager side-effect import: registers the Ascend KV-cache dtype
         # handlers (fp8 -> torch.float8_e4m3fn, int8, mxfp8) via vLLM's
         # register_kv_cache_dtype mechanism. This runs in the launcher
@@ -876,6 +882,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        _validate_speculative_watermarking(vllm_config)
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
@@ -2076,7 +2083,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
             f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
 
-    if model_uses_sfa_sparse(vllm_config.model_config):
+    if model_uses_sfa_sparse(vllm_config.model_config, include_kpool=True):
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "
             f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size})"
@@ -2272,7 +2279,6 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not getattr(spec, "enable_adaptive_verification", False)
         and selector.attn_type == AttentionType.DECODER
@@ -2698,14 +2704,13 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     ):
         return
 
-    sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(vllm_config)
-    if sfa_dcp_replicated_indexer:
+    if enable_sfa_dcp(vllm_config):
         pcp_size = parallel_config.prefill_context_parallel_size
         full_dcp_size = parallel_config.tensor_parallel_size * pcp_size
         supported_dcp_sizes = {pcp_size, full_dcp_size}
         if parallel_config.decode_context_parallel_size not in supported_dcp_sizes:
             raise AssertionError(
-                "DCP for SFA with replicated indexer is only supported when "
+                "DCP for SFA is only supported when "
                 f"dcp_size({parallel_config.decode_context_parallel_size}) "
                 f"is pcp_size({pcp_size}) or tp_size({parallel_config.tensor_parallel_size}) "
                 f"* pcp_size({pcp_size}) ({full_dcp_size})."
@@ -2752,6 +2757,18 @@ def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
     if num_experts == 384:
         return "V4 Pro"
     return None
+
+
+def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or vllm_config.watermark_config is None or spec.prefill_context_kv_only:
+        return
+    # Only probabilistic drafts pass watermark tensors to the NPU rejection sampler.
+    if spec.draft_sample_method == "probabilistic":
+        raise ValueError(
+            "Watermarking with probabilistic speculative decoding is not supported on NPU. "
+            "Remove --watermark-config or disable speculative decoding."
+        )
 
 
 def _validate_adaptive_verification_config(vllm_config: VllmConfig) -> None:

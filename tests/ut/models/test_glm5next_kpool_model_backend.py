@@ -281,12 +281,15 @@ def test_kpool_weight_postprocessing_keeps_nd_before_fp32_cast(monkeypatch, weig
         )
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize(
+    "device,dcp_size",
+    [(AscendDeviceType.A2, 1), (AscendDeviceType.A3, 1), (AscendDeviceType.A5, 1), (AscendDeviceType.A5, 8)],
+)
 @pytest.mark.parametrize("quantized", [False, True])
-def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypatch, device, quantized):
+def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypatch, device, dcp_size, quantized):
     source = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size)
         ),
         n_head=1,
         head_dim=128,
@@ -310,7 +313,9 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
     monkeypatch.setattr(backend_module, "get_current_hardware_profile", lambda: hardware)
     init = MagicMock()
     monkeypatch.setattr(Glm5NextKPoolIndexerBackend, "_init_cann_ops", init)
-    Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
+    backend = Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
+    assert backend.k_cache is source.k_cache
+    assert backend.topk_output_width == 2051
     init.assert_called_once_with()
     hardware.supports.assert_not_called()
 
@@ -601,6 +606,13 @@ def test_cann_indexer_writes_caches_before_optional_selection(
     cache_metadata = metadata.write_metadata or metadata
     metadata.positions = metadata.positions[:query_rows]
     metadata.num_actual_tokens = actual_query_tokens
+    use_dcp = compute_topk and quantized and actual_query_tokens == 8 and reuse_output and not pcp
+    if use_dcp:
+        metadata.dcp_selection = MagicMock(spec=backend_module._DCPPoolSelection)
+        # Each four-token request completes its first pool on the last row.
+        merged_ids = torch.tensor([[-1], [-1], [-1], [0]] * 2, dtype=torch.int32)
+        op._select_dcp_pools = MagicMock(return_value=merged_ids)
+        calls.attach_mock(op._select_dcp_pools, "select_dcp_pools")
     tail_metadata = _tail_metadata()
     tail_metadata.cann_inputs = SimpleNamespace(retained_indices=None)
     cache = torch.empty(2, 2, 1, 2, dtype=torch.float8_e4m3fn if quantized else torch.bfloat16)
@@ -651,6 +663,15 @@ def test_cann_indexer_writes_caches_before_optional_selection(
             assert torch.all(op.topk_indices_buffer[query_rows:] == 77)
             assert torch.all(storage[1::2] == 77)
             assert torch.all(storage[:, 11:] == 77)
+    elif use_dcp:
+        assert result is packed
+        assert names[3:] == ["select_dcp_pools", "pack_keypool_indices"]
+        assert op._select_dcp_pools.call_args.args[4] is metadata.dcp_selection
+        pack = op._pack_keypool_indices.call_args
+        torch.testing.assert_close(pack.args[0], merged_ids)
+        assert pack.args[1] is metadata
+        assert pack.args[4] is op.topk_indices_buffer
+        assert pack.kwargs["pooled_indices"] is True
     elif compute_topk:
         assert result is packed
         assert names[3:] == ["pool_key_indexer", "pack_keypool_indices"]
@@ -663,7 +684,7 @@ def test_cann_indexer_writes_caches_before_optional_selection(
         assert op._pack_keypool_indices.call_args.args[0].shape[0] == query_rows
         if quantized:
             select = op._pool_key_indexer.call_args.args[0]
-            assert select.func == op._pool_key_indexer_fp8
+            assert select.func == op._pool_key_indexer_quantized
             assert select.keywords["k_descale"].data_ptr() == scale_cache.data_ptr()
         else:
             assert op._pool_key_indexer.call_args.args[0] is op._cann_pool_key_indexer
@@ -836,27 +857,50 @@ def test_pcp_hidden_prefetch_leaves_non_pcp_layout_unchanged(monkeypatch):
     gather.assert_not_called()
 
 
+def test_dcp_int8_indexer_returns_native_scores():
+    backend = Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)
+    nn.Module.__init__(backend)
+    indices = torch.tensor([[1, 0]], dtype=torch.int32)
+    scores = torch.tensor([[7.0, -3.0]])
+    backend._cann_pool_key_indexer = MagicMock(return_value=(indices, scores))
+    selected, values = backend._pool_key_indexer_quantized(
+        torch.ones(1, 1, 2, dtype=torch.bfloat16),
+        torch.ones(1, 2, 1, 2, dtype=torch.int8),
+        torch.ones(1, 1, dtype=torch.float16),
+        torch.zeros(1, dtype=torch.int32),
+        k_descale=torch.ones(1, 2, 1),
+        return_value=True,
+    )
+    kwargs = backend._cann_pool_key_indexer.call_args.kwargs
+    assert kwargs["quant_mode"] == 2 and kwargs["return_value"] is True
+    assert selected is indices and values is scores
+
+
+@pytest.mark.parametrize("return_value", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("tokens", [0, 3])
-def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized, tokens):
+def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized, tokens, return_value):
     heads, dim = 2, 4
+    pool_size, tail = (1, 0) if return_value else (4, 2)
     query = torch.zeros(tokens, heads, dim, dtype=torch.bfloat16)
     quantized_query = torch.zeros(tokens + 1, heads, dim, dtype=torch.float8_e4m3fn)
     weights = torch.ones(tokens, heads, dtype=torch.bfloat16)
-    ends, lengths, tails = torch.tensor([0, min(2, tokens)]), torch.tensor([0, 1]), torch.tensor([0, 2])
+    ends, lengths, tails = torch.tensor([0, min(2, tokens)]), torch.tensor([0, 1]), torch.tensor([0, tail])
     table = torch.zeros(2, 1, dtype=torch.int32)
     padded = (
         torch.zeros(tokens + 1, heads, dim, dtype=query.dtype),
         torch.zeros(tokens + 1, heads, dtype=weights.dtype),
         torch.tensor([0, min(2, tokens), tokens + 1]),
         torch.tensor([1, 1, 1]),
-        torch.tensor([0, 2, 0]),
+        torch.tensor([0, tail, 0]),
         torch.zeros(3, 1, dtype=table.dtype),
     )
     prepare = MagicMock(return_value=padded)
     monkeypatch.setattr(cann_keypool, "prepare_nonempty_keypool_inputs", prepare)
-    native_indices = torch.arange((tokens + 1) * 7, dtype=torch.int32).view(tokens + 1, 7)
-    native = MagicMock(return_value=(native_indices, None))
+    width = 4 + pool_size - 1
+    native_indices = torch.arange((tokens + 1) * width, dtype=torch.int32).view(tokens + 1, width)
+    native_scores = native_indices.float().neg() if return_value else None
+    native = MagicMock(return_value=(native_indices, native_scores))
     q_descale = torch.arange(1, (tokens + 1) * heads * 2 + 1, dtype=torch.float32).view(tokens + 1, heads * 2)[:, ::2]
     q_descale[0].zero_()
     q_descale[-1].zero_()
@@ -882,11 +926,11 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
         torch.ops, "cann_ops_transformer", SimpleNamespace(key_pool=MagicMock(), pool_key_indexer=native)
     )
     backend._init_cann_ops()
-    select = partial(backend._pool_key_indexer_fp8, k_descale=k_descale) if quantized else native
+    select = partial(backend._pool_key_indexer_quantized, k_descale=k_descale) if quantized else native
 
     with pytest.MonkeyPatch.context() as sync_guard:
         sync_guard.setattr(torch.Tensor, "item", MagicMock(side_effect=AssertionError("unexpected synchronization")))
-        indices, _ = backend._pool_key_indexer(
+        indices, scores = backend._pool_key_indexer(
             select,
             query,
             cache,
@@ -896,7 +940,8 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
             actual_seq_k=lengths,
             block_table=table,
             topk=4,
-            pool_size=4,
+            pool_size=pool_size,
+            return_value=return_value,
         )
 
     prepare.assert_called_once_with(query, weights, ends, lengths, tails, table)
@@ -907,6 +952,13 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
     assert native.call_args.kwargs["block_table"] is padded[5]
     torch.testing.assert_close(indices, native_indices[:tokens])
     assert indices.untyped_storage().data_ptr() == native_indices.untyped_storage().data_ptr()
+    if return_value:
+        assert native.call_args.kwargs["return_value"] is True
+        torch.testing.assert_close(scores, native_scores[:tokens])
+        assert scores.untyped_storage().data_ptr() == native_scores.untyped_storage().data_ptr()
+    else:
+        assert "return_value" not in native.call_args.kwargs
+        assert scores is None
     if quantized:
         quantize.assert_called_once_with(padded[0], dst_type=torch.float8_e4m3fn)
         scales = native.call_args.kwargs["q_descale"]
