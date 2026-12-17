@@ -24,7 +24,6 @@ def token_prompt(tokenizer, text, length):
     return (tokens * ((length + len(tokens) - 1) // len(tokens)))[:length]
 
 
-@pytest.mark.spec_decode
 @pytest.mark.e2e_coverage(
     arch="moe",
     feature="kvpp,chunked_prefill,prefix_caching,mtp",

@@ -30,8 +30,6 @@ from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.one_card.model_runner_v2.utils import calculate_acceptance_per_pos
 from tests.e2e.pull_request.utils import PROMPTS_SHORT
 
-pytestmark = pytest.mark.spec_decode(hccl_buffsize=2560)
-
 MTP_MODEL = "gdydems/DeepSeek-V4-Flash-w4a8-mtp"
 DSPARK_MODEL = "UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test"
 
@@ -44,6 +42,7 @@ DSPARK_NUM_SPECULATIVE_TOKENS = 5
 COMMON_ENV = {
     "VLLM_BATCH_INVARIANT": "1",
     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+    "HCCL_BUFFSIZE": "2560",
     "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
     "CLOSE_MATMUL_K_SHIFT": "1",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",

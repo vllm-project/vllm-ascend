@@ -49,7 +49,6 @@ def test_qwen35_27b_eager_mode():
         assert outputs[0][1]
 
 
-@pytest.mark.spec_decode
 @wait_until_npu_memory_free(0.8)
 @pytest.mark.parametrize("enable_batch_sharded_sampling", [True, False])
 def test_qwen35_27b_acl_graph(enable_batch_sharded_sampling):

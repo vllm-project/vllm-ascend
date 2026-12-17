@@ -14,7 +14,6 @@ MODEL = os.environ.get("QWEN35_DENSE_MODEL", "Qwen/Qwen3.5-27B")
 MAX_BATCHED_TOKENS = 16384
 
 
-@pytest.mark.spec_decode
 @pytest.mark.e2e_model("Qwen/Qwen3.5-27B")
 @pytest.mark.e2e_coverage(
     arch="dense",

@@ -8,7 +8,6 @@ from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.utils import assert_valid_generation_outputs
 
 
-@pytest.mark.spec_decode
 @pytest.mark.parametrize("cache_mode", ["none", "align"])
 def test_qwen36_recoverssm_matches_mtp_baseline_and_graph(cache_mode):
     prompts = ["What is 17 times 23?", "Explain why the sky is blue.", "Write a Python function to reverse a list."]

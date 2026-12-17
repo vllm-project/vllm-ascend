@@ -80,7 +80,6 @@ def _run_mtp_case(model_name, use_replayssm, example_prompts, max_tokens):
     return num_drafts, num_accepted_tokens_per_pos
 
 
-@pytest.mark.spec_decode
 @pytest.mark.parametrize("model_name", MODELS)
 @pytest.mark.parametrize("use_replayssm", [False, True], ids=["replayssm_off", "replayssm_on"])
 def test_qwen3_next_mtp_acceptance_tp4(model_name, use_replayssm):

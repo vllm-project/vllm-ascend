@@ -9,7 +9,6 @@ from tests.e2e.common.rlhf.weight_transfer.case import QWEN3_DFLASH_CASE, QWEN3_
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_draft_npu_ipc_weight_transfer
 
 
-@pytest.mark.spec_decode
 @pytest.mark.parametrize(
     "speculative_case",
     [

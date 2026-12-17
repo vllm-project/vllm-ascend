@@ -361,7 +361,6 @@ def _leg(use_pool: bool, case_name: str):
         )
 
 
-@pytest.mark.spec_decode
 @pytest.mark.e2e_model(POOL_MODEL)
 @pytest.mark.e2e_coverage(
     arch="dense",

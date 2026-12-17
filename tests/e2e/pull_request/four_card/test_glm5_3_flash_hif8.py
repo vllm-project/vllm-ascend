@@ -111,12 +111,12 @@ class FlashHif8Worker(FlashWorker):
         return True
 
 
-@pytest.mark.spec_decode(hccl_buffsize=400)
 @pytest.mark.parametrize("prefix_caching", [False, True], ids=["no_prefix", "prefix"])
 def test_glm53flash_hif8_tp4(tmp_path, monkeypatch, prefix_caching):
     for name, value in {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_OP_EXPANSION_MODE": "AIV",
+        "HCCL_BUFFSIZE": "400",
     }.items():
         monkeypatch.setenv(name, value)
     model = tmp_path / "model"

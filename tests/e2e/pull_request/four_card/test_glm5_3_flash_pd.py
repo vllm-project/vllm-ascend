@@ -262,7 +262,6 @@ def rpc(url, method, *args):
     ]
 
 
-@pytest.mark.spec_decode
 @pytest.mark.parametrize("eager,prefix_caching", [(True, False), (False, True)], ids=["eager", "graph-prefix"])
 @pytest.mark.e2e_model(str(MODEL_PATH))
 @pytest.mark.e2e_coverage(
