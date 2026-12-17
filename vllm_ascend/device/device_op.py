@@ -244,23 +244,6 @@ class BaseDeviceAdaptor:
             return
         torch_npu.npu_scatter_nd_update_(var, indices, updates)
 
-    @classmethod
-    def write_paged_cache(cls, cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
-        """Write flat token updates into a paged [pages, page_size, 1, width] cache.
-
-        Contiguous caches flatten into a 2D row table for scatter_cache;
-        block-strided caches delegate to write_dsa_cache without copying.
-        """
-        if cache.is_contiguous():
-            cls.scatter_cache(cache.view(-1, updates.shape[-1]), slots.view(-1, 1), updates)
-            return
-        from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
-
-        if cache.element_size() == updates.element_size() == 1 and cache.dtype != torch.int8:
-            write_dsa_cache(cache.view(torch.int8), updates.view(torch.int8), slots)
-        else:
-            write_dsa_cache(cache, updates, slots)
-
     @staticmethod
     def _is_row_cache(var, indices, updates) -> bool:
         # This adaptor optimizes row writes: var[N, D], indices[T, 1],
