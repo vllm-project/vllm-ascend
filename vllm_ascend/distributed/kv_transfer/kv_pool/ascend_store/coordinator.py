@@ -477,7 +477,8 @@ class AscendStoreCoordinator:
 
 
 def _unwrap_spec(spec: KVCacheSpec) -> KVCacheSpec:
-    if isinstance(spec, UniformTypeKVCacheSpecs):
+    # A PP stage can retain the global group and block size without local layers.
+    if isinstance(spec, UniformTypeKVCacheSpecs) and spec.kv_cache_specs:
         return next(iter(spec.kv_cache_specs.values()))
     return spec
 

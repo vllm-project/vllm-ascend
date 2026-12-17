@@ -544,3 +544,8 @@ def test_boundary_put_keeps_session_affinity():
     assert send._store_boundary_puts(req) is True
     _, _, _, session_ids = send.m_store.put.call_args.args
     assert session_ids == ["conversation-A", "conversation-A"]
+
+
+def test_empty_pp_group_keeps_global_layout():
+    layout = coordinator.UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={})
+    assert coordinator._unwrap_spec(layout) is layout
