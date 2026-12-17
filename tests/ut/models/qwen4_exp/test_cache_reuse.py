@@ -18,6 +18,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -226,17 +227,84 @@ def test_common_planner_rejects_unsupported_qwen_state(unsupported):
         plan_layerwise_cache_reuse(config, runtime)
 
 
-def test_draft_state_stays_resident():
+@pytest.mark.parametrize(
+    ("draft_names", "draft_spec"),
+    [
+        (["model.mtp.0.linear_attn"], None),
+        (
+            [f"draft_model.layers.{i}.self_attn.attn" for i in range(2)],
+            SlidingWindowSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.bfloat16,
+                sliding_window=2048,
+                is_draft=True,
+            ),
+        ),
+        (
+            [f"draft_model.layers.{i}.self_attn.attn" for i in range(2)],
+            FullAttentionSpec(
+                block_size=256,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.bfloat16,
+                is_draft=True,
+            ),
+        ),
+        (
+            [f"draft_model.layers.{i}.self_attn.attn" for i in range(2)],
+            FullAttentionSpec(
+                block_size=256,
+                num_kv_heads=16,
+                head_size=64,
+                dtype=torch.bfloat16,
+                is_draft=True,
+            ),
+        ),
+    ],
+    ids=["mamba", "sliding_draft", "full_draft_shared", "full_draft_private"],
+)
+def test_draft_state_stays_resident(draft_names, draft_spec):
     groups = _groups()
-    draft_name = "model.mtp.0.linear_attn"
-    groups.append(KVCacheGroupSpec([draft_name], groups[2].kv_cache_spec))
+    groups.append(KVCacheGroupSpec(draft_names, groups[2].kv_cache_spec if draft_spec is None else draft_spec))
     runtime = _runtime()
     cost = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert cost is not None
     config = get_qwen4_exp_kv_cache_config(runtime, groups, 3 * cost)
+    assert config is not None
+    native_layout = build_qwen4_kv_cache_layout(groups, config.num_blocks)
+    assert native_layout is not None
     layout = plan_layerwise_cache_reuse(config, runtime)
     assert layout is not None
-    assert draft_name not in layout.reused_cache_names
-    assert layout.draft_entry_names == {draft_name}
+    assert set(draft_names).isdisjoint(layout.reused_cache_names)
+    assert layout.draft_entry_names == set(draft_names)
+
+    # Apply the full layerwise KV transfer plan and allocate backing buffers.
+    specs = get_layerwise_kv_cache_specs(config)
+    worker_config = apply_layerwise_kv_cache_plan(config, runtime.kv_transfer_config, layout)
+    raw = allocate_cache_backing(
+        worker_config,
+        specs,
+        lambda size: torch.zeros(size, dtype=torch.int8),
+        layout.cache_view_sizes,
+    )
+    views = get_cache_views(worker_config, specs, layout.cache_view_sizes)
+    if draft_spec is not None and native_layout.owner(draft_names[0]).role == "draft_private":
+        # Full-attention draft private banks must never alias any target layer or each other.
+        for idx, draft_name in enumerate(draft_names):
+            tensor_idx, start, end = views[draft_name]
+            assert end - start == config.num_blocks * draft_spec.page_size_bytes
+            for other_name, (other_tensor, other_start, other_end) in views.items():
+                if other_name == draft_name:
+                    continue
+                if other_tensor == tensor_idx:
+                    assert other_end <= start or other_start >= end, (
+                        f"Private draft bank {draft_name} aliased with {other_name}"
+                    )
+            raw[draft_name].fill_(idx + 21)
+        for idx, draft_name in enumerate(draft_names):
+            assert torch.all(raw[draft_name] == idx + 21)
 
 
 def test_unregistered_model_keeps_native_placement():
