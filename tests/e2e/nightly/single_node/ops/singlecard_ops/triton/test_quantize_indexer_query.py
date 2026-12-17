@@ -42,6 +42,9 @@ def assert_quantized_equal(query, expected):
         (0, 32),
         (1, 32),
         (3, 64),
+        (15, 1),
+        (16, 1),
+        (17, 1),
         (32, 32),
         (129, 32),
         (129, 64),
@@ -57,6 +60,14 @@ def test_quantize_indexer_query(heads, tokens, dtype):
     original = query.clone()
     assert_quantized_equal(query, reference(query))
     torch.testing.assert_close(query, original, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_quantize_indexer_query_uneven_grid(monkeypatch):
+    # Five tiles across four programs: 2, 2, 1, 0. Only one row in the last tile is valid.
+    monkeypatch.setattr("vllm_ascend.ops.triton.quantize_indexer_query.get_vectorcore_num", lambda: 4)
+    query = torch.randn(65, 1, 128, dtype=torch.bfloat16, device="npu")
+    assert_quantized_equal(query, reference(query))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

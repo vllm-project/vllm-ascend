@@ -30,9 +30,11 @@ def _quantize_indexer_query_kernel(
     MIN_SCALE: tl.constexpr,
 ):
     first_block = tl.program_id(0) * blocks_per_core
+    # Skip whole tiles beyond the query. The row masks still guard the last partial tile.
+    last_block = tl.minimum(first_block + blocks_per_core, tl.cdiv(num_rows, BLOCK_ROWS))
     columns = tl.arange(0, HEAD_DIM)
-    for block in range(blocks_per_core):
-        rows = (first_block + block) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    for block in range(first_block, last_block):
+        rows = block * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
         offsets = rows[:, None] * HEAD_DIM + columns[None, :]
         query = tl.load(query_ptr + offsets, rows[:, None] < num_rows, other=0).to(tl.float32)
         abs_max = tl.max(tl.abs(query), axis=1)
