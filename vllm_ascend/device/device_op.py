@@ -649,6 +649,16 @@ class BaseDeviceAdaptor:
         return topk_indices
 
     @staticmethod
+    def validate_fp4_sfa_ops() -> None:
+        raise NotImplementedError("This device does not support FP4 sparse KV cache.")
+
+    @staticmethod
+    def fp4_quant_scatter(
+        cache: torch.Tensor, k_nope: torch.Tensor, k_pe: torch.Tensor | None, slots: torch.Tensor
+    ) -> None:
+        raise NotImplementedError("This device does not support FP4 KV quant-scatter.")
+
+    @staticmethod
     def uses_quantized_sfa_cache(sfa_impl, kv: torch.Tensor) -> bool:
         """Keep DCP query gathering and QSFA dispatch on the same cache formats."""
         if kv.dtype == torch.uint8:
@@ -1210,6 +1220,26 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def get_indexer_metadata_op():
         metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
         return metadata_op
+
+    @staticmethod
+    def validate_fp4_sfa_ops() -> None:
+        """Check the FP4 writer and QSFA reader at layer initialization."""
+        from vllm_ascend.utils import enable_custom_op
+
+        if not enable_custom_op():
+            raise RuntimeError(
+                "--kv-cache-dtype fp4 requires Ascend custom ops. Check the extension installation "
+                "and disable batch-invariant mode."
+            )
+        for op in ("npu_kv_fp4_352_quant_scatter_vllm", "npu_kv_quant_sparse_flash_attention_vllm"):
+            if not hasattr(torch.ops._C_ascend, op):
+                raise RuntimeError(f"--kv-cache-dtype fp4 requires _C_ascend.{op}. Rebuild vLLM-Ascend for Ascend 950.")
+
+    @staticmethod
+    def fp4_quant_scatter(
+        cache: torch.Tensor, k_nope: torch.Tensor, k_pe: torch.Tensor | None, slots: torch.Tensor
+    ) -> None:
+        torch.ops._C_ascend.npu_kv_fp4_352_quant_scatter_vllm(cache, k_nope, k_pe, slots)
 
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:

@@ -33,7 +33,7 @@ from vllm_ascend.attention.sfa_v1 import (
     turboquant_kv_rmsnorm_rope,
 )
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
-from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
+from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.methods import (
@@ -1241,7 +1241,8 @@ class TestAscendSFAImpl(TestBase):
             patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config),
             patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=self.impl.vllm_config),
             patch.object(self.impl.vllm_config.cache_config, "cache_dtype", "fp4"),
-            patch("vllm_ascend.attention.sfa_v1.enable_custom_op") as enabled,
+            patch("vllm_ascend.attention.sfa_v1.DeviceOperator", A5DeviceAdaptor),
+            patch("vllm_ascend.utils.enable_custom_op") as enabled,
         ):
             enabled.return_value = False
             with (
@@ -1260,6 +1261,41 @@ class TestAscendSFAImpl(TestBase):
                     AscendSFAImpl(**args)
             with patch.object(torch.ops, "_C_ascend", SimpleNamespace(**ops)):
                 self.assertEqual(AscendSFAImpl(**args).sfa_qsfa_packed_kv_head_dim, 288)
+                with (
+                    patch("vllm_ascend.attention.sfa_v1.DeviceOperator", BaseDeviceAdaptor),
+                    self.assertRaisesRegex(NotImplementedError, "FP4"),
+                ):
+                    AscendSFAImpl(**args)
+
+    def test_fp4_store_dispatches_active_rows_to_device(self):
+        self.impl.enable_sparse_sfa_fp4 = True
+        latent = torch.empty(2, 512, dtype=torch.bfloat16)
+        slots = torch.tensor([135, 0, 11, 0, -1, 0], dtype=torch.int32)[::2]
+        for rope_dim in (0, 64):
+            self.impl.qk_rope_head_dim = rope_dim
+            rope = torch.empty(2, rope_dim, dtype=torch.bfloat16)
+            cache = torch.empty(2, 128, 1, 288 + rope_dim, dtype=torch.uint8)
+            writer = MagicMock()
+            with (
+                self.subTest(rope_dim=rope_dim),
+                patch.object(torch.ops, "_C_ascend", SimpleNamespace(npu_kv_fp4_352_quant_scatter_vllm=writer)),
+                patch("vllm_ascend.attention.sfa_v1.DeviceOperator", A5DeviceAdaptor),
+            ):
+                self.impl._store_packed_kv_cache(rope[:0], latent[:0], None, (cache,), slots, None)
+                writer.assert_not_called()
+                self.impl._store_packed_kv_cache(rope, latent, None, (cache,), slots, None)
+                writer.assert_called_once()
+                dst, k_nope, k_pe, active_slots = writer.call_args.args
+                self.assertIs(dst, cache)
+                self.assertIs(k_nope, latent)
+                self.assertIs(k_pe, rope if rope_dim else None)
+                self.assertTrue(active_slots.is_contiguous())
+                torch.testing.assert_close(active_slots, torch.tensor([135, 11], dtype=torch.int32))
+                with (
+                    patch("vllm_ascend.attention.sfa_v1.DeviceOperator", BaseDeviceAdaptor),
+                    self.assertRaisesRegex(NotImplementedError, "FP4"),
+                ):
+                    self.impl._store_packed_kv_cache(rope, latent, None, (cache,), slots, None)
 
     def test_fp4_prolog_accepts_a_bias_placeholder_after_weight_loading(self):
         impl = self.impl
