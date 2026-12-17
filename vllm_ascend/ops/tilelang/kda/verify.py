@@ -33,7 +33,6 @@ SIMT_THREADS = 128
 
 VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
-VERIFY_QKV_PROJECTIONS = 3
 MAX_VERIFY_HEADS = 128  # Bound the beta staging buffers for the model-specific fast path.
 MAX_INDEX = torch.iinfo(torch.int32).max
 VERIFY_OWNER_ATTRIBUTE = "_ascend_tilelang_kda_verify"
@@ -55,7 +54,6 @@ class VerifyLayout:
 class VerifyCompileKey:
     """Modes that change the Verify program for a bound layout."""
 
-    packed: bool
     bounded: bool
 
 
@@ -87,7 +85,6 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
                 state_row_stride=layout.state_row_stride,
                 use_lower_bound=key.bounded,
                 num_cube_cores=layout.cube_cores,
-                packed_qkv=key.packed,
                 fp32_records=layout.record_dtype == torch.float32,
             )
             self._compiled_cache[key] = tilelang.compile(
@@ -201,7 +198,7 @@ class KDAParallelVerify:
     def register_warmup(self, bounded: bool) -> None:
         if self.kernel is None:
             return
-        self.kernel.register_warmup((VerifyCompileKey(packed=True, bounded=bounded),))
+        self.kernel.register_warmup((VerifyCompileKey(bounded=bounded),))
 
     def __call__(
         self,
@@ -229,25 +226,13 @@ class KDAParallelVerify:
             q, k, v, raw_g, beta, a_log, bias, correction, kg, starts, indices, out, decay, normalized_key
         ):
             return None
-        batch, tokens = indices.shape[0], q.shape[1]
-        packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
-        key = VerifyCompileKey(packed=packed, bounded=lower_bound is not None)
+        batch = indices.shape[0]
+        key = VerifyCompileKey(bounded=lower_bound is not None)
         executor = kernel.executor(key)
         if executor is None:
             return None
         if out is None:
             out = self.output(v)
-        if packed:
-            q = q.as_strided(
-                (1, tokens, VERIFY_QKV_PROJECTIONS * self.heads, HEAD_DIM),
-                (
-                    tokens * VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM,
-                    VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM,
-                    HEAD_DIM,
-                    1,
-                ),
-            )
-            k = v = q
         total_rows = (state.shape[0] - 1) * kernel.layout.state_row_stride + self.heads * HEAD_DIM
         state_flat = state.as_strided((total_rows, HEAD_DIM), (HEAD_DIM, 1))
         if self.record_dtype == torch.float32:
@@ -329,21 +314,7 @@ class KDAParallelVerify:
             return False
         if decay.shape != correction.shape or normalized_key.shape != correction.shape:
             return False
-        token_stride = heads * HEAD_DIM
-        if q.stride(1) == token_stride:
-            return k.stride(1) == v.stride(1) == token_stride
-        if (
-            q.stride(1) != VERIFY_QKV_PROJECTIONS * token_stride
-            or k.stride(1) != q.stride(1)
-            or v.stride(1) != q.stride(1)
-        ):
-            return False
-        storage = q.untyped_storage().data_ptr()
-        return (
-            k.untyped_storage().data_ptr() == storage == v.untyped_storage().data_ptr()
-            and k.data_ptr() - q.data_ptr() == token_stride * q.element_size()
-            and v.data_ptr() - q.data_ptr() == 2 * token_stride * q.element_size()
-        )
+        return q.stride(1) == k.stride(1) == v.stride(1) and q.stride(1) >= heads * HEAD_DIM
 
 
 def _launch_kda_recoverssm_verify(
@@ -797,7 +768,6 @@ def _make_kda_verify_kernel(
     state_row_stride: int,
     use_lower_bound: bool,
     num_cube_cores: int,
-    packed_qkv: bool = False,
     fp32_records: bool = False,
 ):
     import tilelang.ascend.language as T
@@ -918,9 +888,6 @@ def _make_kda_verify_kernel(
     even_tasks = num_heads % 2 == 0
     skip_empty_pairs = fp32_records and even_tasks
     scalar_pitch = (num_heads + BETA_ALIGNMENT - 1) // BETA_ALIGNMENT * BETA_ALIGNMENT
-    qkv_heads = 3 * num_heads if packed_qkv else num_heads
-    k_head_off = num_heads if packed_qkv else 0
-    v_head_off = 2 * num_heads if packed_qkv else 0
     PACK_SOURCE = _make_record_pack_source(window_size)
     PREPROCESS_SOURCE = _make_preprocess_source(window_size, use_lower_bound)
     GRAM_SOURCE = _make_gram_source(window_size)
@@ -974,6 +941,9 @@ def _make_kda_verify_kernel(
         )
     total_tokens = T.dynamic("total_tokens")
     index_stride = T.dynamic("index_stride")
+    qkv_token_stride = T.dynamic("qkv_token_stride")
+    qkv_shape = (1, total_tokens, num_heads, HEAD_DIM)
+    qkv_strides = (total_tokens * qkv_token_stride, qkv_token_stride, HEAD_DIM, 1)
     gate_token_stride = T.dynamic("gate_token_stride")
     # GLM uses a merged projection in pure decode and gathered rows in mixed batches.
     beta_stride = T.dynamic("beta_stride") if fp32_records else num_heads
@@ -981,9 +951,9 @@ def _make_kda_verify_kernel(
 
     @T.prim_func
     def kda_recoverssm_verify_cube(
-        q_ptr: T.Tensor((1, total_tokens, qkv_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        k_ptr: T.Tensor((1, total_tokens, qkv_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
-        v_ptr: T.Tensor((1, total_tokens, qkv_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
+        q_ptr: T.StridedTensor(qkv_shape, qkv_strides, "bfloat16"),  # type: ignore[valid-type]
+        k_ptr: T.StridedTensor(qkv_shape, qkv_strides, "bfloat16"),  # type: ignore[valid-type]
+        v_ptr: T.StridedTensor(qkv_shape, qkv_strides, "bfloat16"),  # type: ignore[valid-type]
         raw_gate_ptr: T.StridedTensor(  # type: ignore[valid-type]
             (1, total_tokens, num_heads, HEAD_DIM),
             (total_tokens * gate_token_stride, gate_token_stride, HEAD_DIM, 1),
@@ -1241,8 +1211,8 @@ def _make_kda_verify_kernel(
                         T.copy(dt_bias_ptr[h_init : h_init + 1, 0:HEAD_DIM], dt_ub_0)
                         if qlen_init == window_size:
                             T.copy(q_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], q_bf_0)
-                            T.copy(k_ptr[0, bos_init : bos_init + window_size, h_init + k_head_off, 0:HEAD_DIM], k_bf_0)
-                            T.copy(v_ptr[0, bos_init : bos_init + window_size, h_init + v_head_off, 0:HEAD_DIM], v_bf_0)
+                            T.copy(k_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], k_bf_0)
+                            T.copy(v_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], v_bf_0)
                             T.copy(raw_gate_ptr[0, bos_init : bos_init + window_size, h_init, 0:HEAD_DIM], g_bf_0)
                         else:
                             _fill(q_bf_0, 0)
@@ -1254,12 +1224,8 @@ def _make_kda_verify_kernel(
                             for t in T.serial(window_size):
                                 if t < qlen_init:
                                     T.copy(q_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], q_bf_0[t, 0:HEAD_DIM])
-                                    T.copy(
-                                        k_ptr[0, bos_init + t, h_init + k_head_off, 0:HEAD_DIM], k_bf_0[t, 0:HEAD_DIM]
-                                    )
-                                    T.copy(
-                                        v_ptr[0, bos_init + t, h_init + v_head_off, 0:HEAD_DIM], v_bf_0[t, 0:HEAD_DIM]
-                                    )
+                                    T.copy(k_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], k_bf_0[t, 0:HEAD_DIM])
+                                    T.copy(v_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], v_bf_0[t, 0:HEAD_DIM])
                                     T.copy(raw_gate_ptr[0, bos_init + t, h_init, 0:HEAD_DIM], g_bf_0[t, 0:HEAD_DIM])
                         T.ascend_set_flag("MTE2_V", 0)
                         if qlen_init == window_size:
@@ -1362,7 +1328,7 @@ def _make_kda_verify_kernel(
                                                 k_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + k_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 k_bf_1,
@@ -1371,7 +1337,7 @@ def _make_kda_verify_kernel(
                                                 v_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + v_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 v_bf_1,
@@ -1396,11 +1362,11 @@ def _make_kda_verify_kernel(
                                                         q_bf_1[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        k_ptr[0, next_start + t, next_head + k_head_off, 0:HEAD_DIM],
+                                                        k_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         k_bf_1[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        v_ptr[0, next_start + t, next_head + v_head_off, 0:HEAD_DIM],
+                                                        v_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         v_bf_1[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
@@ -1420,7 +1386,7 @@ def _make_kda_verify_kernel(
                                                 k_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + k_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 k_bf_0,
@@ -1429,7 +1395,7 @@ def _make_kda_verify_kernel(
                                                 v_ptr[
                                                     0,
                                                     next_start : next_start + window_size,
-                                                    next_head + v_head_off,
+                                                    next_head,
                                                     0:HEAD_DIM,
                                                 ],
                                                 v_bf_0,
@@ -1454,11 +1420,11 @@ def _make_kda_verify_kernel(
                                                         q_bf_0[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        k_ptr[0, next_start + t, next_head + k_head_off, 0:HEAD_DIM],
+                                                        k_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         k_bf_0[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(
-                                                        v_ptr[0, next_start + t, next_head + v_head_off, 0:HEAD_DIM],
+                                                        v_ptr[0, next_start + t, next_head, 0:HEAD_DIM],
                                                         v_bf_0[t, 0:HEAD_DIM],
                                                     )
                                                     T.copy(

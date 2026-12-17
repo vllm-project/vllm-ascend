@@ -62,7 +62,7 @@ def test_verify_reuses_warmup_key_across_batches(case):
     owner, values = case
     owner.kernel = Mock(layout=owner.layout(values["checkpoint_state"]))
     owner.register_warmup(bounded=False)
-    key = verify.VerifyCompileKey(packed=True, bounded=False)
+    key = verify.VerifyCompileKey(bounded=False)
     owner.kernel.register_warmup.assert_called_once_with((key,))
 
     # Split the same seven tokens into two and three requests.
@@ -129,7 +129,7 @@ def test_glm_verify_shares_warmed_executor_across_beta_layouts(glm_case, monkeyp
     correction = values["correction_cache"]
     owner = getattr(correction, verify.VERIFY_OWNER_ATTRIBUTE)
     assert owner.kernel.layout.record_dtype == torch.float32
-    key = verify.VerifyCompileKey(packed=True, bounded=True)
+    key = verify.VerifyCompileKey(bounded=True)
     register.assert_called_once_with((key,))
     execute = Mock()
     owner.kernel._compiled_cache[key] = execute
@@ -142,8 +142,13 @@ def test_glm_verify_shares_warmed_executor_across_beta_layouts(glm_case, monkeyp
     gate = values["raw_g"]
     padded = torch.empty(1, gate.shape[1], owner.heads + 1, verify.HEAD_DIM, dtype=gate.dtype)
     for beta, raw_gate, stride in ((projection, gate, 6), (dense, gate, 1), (dense, padded[:, :, :-1], 3)):
+        if stride == 1:
+            for name in ("q", "k", "v"):
+                values[name] = values[name].contiguous()
         values.update(raw_beta=beta, raw_g=raw_gate, state_indices=torch.ones(2, stride, dtype=torch.int32)[:, 0])
         assert verify.kda_recoverssm_verify(**values) is values["out"]
+        for i, name in enumerate(("q", "k", "v")):
+            assert execute.call_args.args[i] is values[name]
         assert execute.call_args.args[4] is beta
         assert execute.call_args.args[11].dtype == execute.call_args.args[12].dtype == torch.float32
     assert execute.call_count == 3
