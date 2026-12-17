@@ -43,7 +43,7 @@ def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[to
     )
 
 
-def _common(cu_q, seq_lens, layout_kv):
+def _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv):
     return dict(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_lens,
@@ -83,7 +83,7 @@ def _run_union_gbsa(
         # The QSA indexer selects the same blocks for all KV heads.
         union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
     union_idx, union_count, exact = union_inputs
-    common = _common(cu_q, seq_lens, layout_kv)
+    common = _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv)
     shape = [UNION_SIZE, BLOCK_Y]
     metadata = prepared_metadata
     if metadata is None:
