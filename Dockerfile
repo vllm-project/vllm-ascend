@@ -106,7 +106,17 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     # Install flash-linear-attention-npu from the Ascend mirror
     python3 -m pip install "flash-linear-attention-npu-a2==${FLA_VERSION}" --force-reinstall --no-deps && \
     # Keep the CANN env and --no-build-isolation: the isolated build env lacks torch/torch_npu.
-    FLASH_ATTN_BUILD_JOBS=$MAX_JOBS FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}" && \
+    # Avoid PEP 440 selecting +npu950 wheels over +npu910 on the shared Ascend index.
+    FLASH_ATTN_SPEC="$(python3 -c '
+import platform, re, sys, urllib.request
+idx, ver = sys.argv[1].rstrip("/") + "/flash-attn-npu/", sys.argv[2]
+arch, py = platform.machine(), f"cp{sys.version_info.major}{sys.version_info.minor}"
+req = urllib.request.Request(idx, headers={"User-Agent": "pip/24.0"})
+text = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore").replace("%2B", "+")
+hits = sorted(set(re.findall(rf"{re.escape(ver)}\+npu910[a-z0-9.]+(?=-{py}-{py}-linux_{re.escape(arch)}\.whl)", text)))
+print(f"flash_attn_npu=={hits[-1]}" if hits else f"flash_attn_npu=={ver}")
+' "${ASCEND_INDEX_URL}" "${FLASH_ATTN_NPU_VERSION}")" && \
+    FLASH_ATTN_BUILD_JOBS=$MAX_JOBS FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation --no-deps "${FLASH_ATTN_SPEC}" && \
     python3 -m pip install "flashinfer-ascend-a2===${FLASHINFER_ASCEND_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===${MOONCAKE_VERSION}" && \
