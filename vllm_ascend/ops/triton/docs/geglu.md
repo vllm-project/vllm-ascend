@@ -53,6 +53,32 @@ compares against PyTorch with zero tolerance for all finite BF16 gate
 values with unit multipliers and for random products with multiple widths.
 `tests/ut/ops/test_activation.py` covers fallback and dispatch boundaries.
 
+## Measuring JIT and memory costs
+
+Use a fresh `TRITON_CACHE_DIR` for the first process and reuse it in a
+second process. Initialize the device and prepare the input before timing.
+Synchronize before and after the first call for each width. Check the
+Triton compilation listener's `cache_hit` flag. The first width also pays
+one-time runtime setup costs. Report graph replay separately.
+
+For 512 rows on one 950DT, the following first-call measurements were
+collected in table order. Memory is the peak allocated increase over the
+live input baseline after warmup, including the output. Allocator rounding
+can affect the result.
+
+| Width | Cold (ms) | Cache hit (ms) | Native peak (MiB) | Fused peak (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 21504 | 1397.15 | 169.87 | 60 | 22 |
+| 10752 | 434.56 | 5.19 | 37 | 10.5 |
+| 5376 | 439.57 | 4.68 | 26.5 | 5.25 |
+| 2688 | 488.78 | 4.74 | 21.25 | 2.625 |
+
+After releasing the output, allocated bytes returned to baseline in all
+cases. With the captured graph and output live, the allocated increase
+was 21 MiB native versus 22 MiB fused at width 21504 and equal at the
+other three widths. These figures exclude reserved allocator pools and
+driver memory.
+
 ## Example
 
 ```python
