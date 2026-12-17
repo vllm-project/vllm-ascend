@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
 from torch import nn
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -13,7 +14,7 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp import (  # type: ignore[impo
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend, NanoGDPPrefillMetadata
-from .ops import batch_causal_conv, gdp_decode
+from .ops import batch_causal_conv, gdp_decode, write_decode_states
 
 
 class NanoGDP(MistralGDPAttention):
@@ -96,8 +97,15 @@ class NanoGDP(MistralGDPAttention):
             output[rows], state[rows] = self._prefill(
                 q[rows], k[rows], v[rows], decay[rows], beta[rows], state[rows], prefill
             )
-        conv_cache.index_copy_(0, slots, history)
-        state_cache.index_copy_(0, slots, state)
+        # Use the same masked stores during graph warmup, which runs in eager mode.
+        if (
+            not metadata.num_prefills
+            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        ):
+            write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
+        else:
+            conv_cache.index_copy_(0, slots, history)
+            state_cache.index_copy_(0, slots, state)
         output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
         padding = hidden_states.size(0) - num_tokens
         if padding:

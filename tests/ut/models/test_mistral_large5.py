@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -15,6 +16,7 @@ from vllm_ascend.models.mistral_large5.ops import (
     gdp_decode,
     route_tokens,
     routed_clamped_relu2,
+    write_decode_states,
 )
 
 
@@ -97,6 +99,27 @@ class TestMistral5Nano(unittest.TestCase):
         readout = (expected @ query.unsqueeze(-1)).squeeze(-1) / 8**0.5
         torch.testing.assert_close(final, expected.float())
         torch.testing.assert_close(output, readout.float())
+
+    def test_decode_writeback_skips_null_and_empty_rows(self):
+        def copy_rows(cache, packed, indices, starts, packed_indices, *, write_back):
+            self.assertTrue(write_back)
+            self.assertTrue(packed.is_contiguous())
+            active = (indices >= 0) & (starts[1:] > starts[:-1])
+            cache[indices[active]] = packed[active]
+
+        slots = torch.tensor([2, 0, 1, 3])
+        offsets = torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32)
+        history = torch.arange(60).view(4, 5, 3).bfloat16()
+        state = torch.arange(96).view(4, 2, 3, 4).float()
+        conv_cache = torch.full((4, 3, 5), -1, dtype=torch.bfloat16).transpose(1, 2)
+        pages = torch.full((4, 28), -1.0)
+        state_cache = pages[:, :24].view_as(state)
+        with patch("vllm_ascend.models.mistral_large5.ops.copy_conv_state", copy_rows):
+            write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
+        for cache, updates in ((conv_cache, history), (state_cache, state)):
+            torch.testing.assert_close(cache[[2, 1]], updates[[0, 2]])
+            self.assertTrue((cache[[0, 3]] == -1).all())
+        self.assertTrue((pages[:, 24:] == -1).all())
 
     def test_tp_experts_preserve_mx_groups_in_matmul_layout(self):
         buffer = torch.empty(8, 64, dtype=torch.uint8)

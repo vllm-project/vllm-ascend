@@ -4,6 +4,9 @@
 import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+
+from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 
 
 def routed_clamped_relu2(x, limit):
@@ -52,6 +55,19 @@ def gdp_decode(q, k, v, log_decay, beta, state):
         state = state + error.unsqueeze(-1) * key.unsqueeze(-2)
     output = (state * normalize(q).unsqueeze(-2)).sum(-1) * (q.size(-1) ** -0.5)
     return output.to(q.dtype), state
+
+
+def write_decode_states(conv_cache, state_cache, history, state, slots, offsets):
+    """Skip zero-length graph rows and the null blocks used during capture."""
+    destinations = slots.masked_fill(slots == NULL_BLOCK_ID, PAD_SLOT_ID)
+    # The kernel copies [request, row, channel] tiles into strided cache pages.
+    # Writeback only reads the request rows and ignores packed_indices.
+    copy_conv_state(
+        conv_cache.transpose(1, 2), history.transpose(1, 2).contiguous(), destinations, offsets, slots, write_back=True
+    )
+    copy_conv_state(
+        state_cache.view(*state_cache.shape[:2], -1), state.flatten(2), destinations, offsets, slots, write_back=True
+    )
 
 
 def copy_expert_shard(tensor, projection, rank, tp_size):
