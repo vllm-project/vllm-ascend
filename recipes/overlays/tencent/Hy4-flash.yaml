@@ -1,0 +1,91 @@
+# Source: https://github.com/vllm-project/vllm-ascend/blob/c8cdad46e55d43c865b5555a272df336ef8cb8b6/docs/source/tutorials/models/HY4-Flash.md#51-single-node-deployment
+meta:
+  hardware:
+    ascend_950dt: supported
+  default_variant:
+    ascend_950dt: ascend_fp8_950dt
+
+strategy_hardware:
+  single_node_tp:
+    ascend_950dt: unsupported
+  single_node_tep:
+    ascend_950dt: supported
+
+variants:
+  ascend_fp8_950dt:
+    hub: modelscope
+    model_id: Tencent-Hunyuan/Hy4-flash-FP8
+    precision: fp8
+    label: FP8 (Ascend 950DT)
+    vram_minimum_gb: 345
+    description: Hy4 Flash FP8 with BF16 compute and FP8 KV cache on eight Ascend 950DT NPUs.
+    supported_hardware: [ascend_950dt]
+    supported_features: [spec_decoding]
+    tp: 8
+    install:
+      pip: false
+      docker:
+        command: docker pull quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
+        note: Use the dedicated vLLM Ascend Hy4 Flash image and prepare the full FP8 checkpoint.
+    hardware_overrides:
+      ascend_950dt:
+        docker_image: quay.io/ascend/vllm-ascend:hy4-flash-a5-openeuler
+        docker_ipc: host
+        docker_ub: true
+        docker_serve_command: vllm serve
+        extra_env:
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          HCCL_BUFFSIZE: '1024'
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+        extra_args:
+          - --trust-remote-code
+          - --data-parallel-size
+          - '1'
+          - --max-model-len
+          - '131072'
+          - --max-num-seqs
+          - '32'
+          - --max-num-batched-tokens
+          - '4096'
+          - --gpu-memory-utilization
+          - '0.85'
+          - --kv-cache-dtype
+          - fp8
+          - --engram-config
+          - '{"cpu_offload":true,"dp_shared_memory":false}'
+          - --compilation-config
+          - >-
+            {"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,16,32],"max_decode_cudagraph_capture_tokens":512}
+          - --additional-config
+          - '{"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true}}'
+          - --enable-prefix-caching
+          - --async-scheduling
+          - --seed
+          - '1024'
+
+presets:
+  ascend_950dt_fp8:
+    label: 950DT FP8
+    hardware: ascend_950dt
+    strategy: single_node_tep
+    variants: [ascend_fp8_950dt]
+    default: true
+    description: Single-node TP8 with expert parallelism, 128 Ki tokens, and five-token DFly.
+    select:
+      frontend: python
+      features:
+        spec_decoding: true
+
+hardware_notes:
+  ascend_950dt:
+    title: Hy4 Flash on eight Ascend 950DT NPUs
+    body: >-
+      Prepare the complete FP8 checkpoint, including the Engram tables and
+      embedded DFly weights. Provide host RAM for Engram CPU offload.
+      For a predownloaded checkpoint, follow the Docker setup in the tutorial
+      to mount it read-only at `/models/Hy4-Flash-FP8` and use that path in the
+      serving command. The recipe sets the serving context limit to 131,072
+      tokens. The tutorial also provides the separate PD deployment steps.
+    link:
+      label: Hy4 Flash Ascend deployment tutorial
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/HY4-Flash.html
