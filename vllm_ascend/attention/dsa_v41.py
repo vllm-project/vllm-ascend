@@ -53,7 +53,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -602,8 +602,7 @@ class AscendDSAV41Impl:
     def _project_output(self, attn, output, hidden_states, *, projected):
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
-            padded = output.new_zeros((hidden_states.shape[0], output.shape[1], output.shape[2]))
-            padded[: output.shape[0]] = output
+            padded = F.pad(output, (0, 0, 0, 0, 0, hidden_states.shape[0] - output.shape[0]), value=0.0)
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
@@ -785,11 +784,20 @@ class AscendDSAV41Impl:
         )
 
     def _can_use_mqa(self, prepared_indexer, metadata):
-        return (
-            self.use_deepselect_indexer
-            and prepared_indexer.quantized_query is not None
-            and metadata.indexer.cache.max_cache_seq_len > 0
-            and self._mqa_decode_batch(metadata.swa)
+        if (
+            not self.use_deepselect_indexer
+            or prepared_indexer.quantized_query is None
+            or metadata.indexer.cache.max_cache_seq_len <= 0
+        ):
+            return False
+        swa = metadata.swa
+        return self._mqa_decode_batch(swa) or (
+            swa.num_prefills == swa.num_actual_reqs > 0
+            and swa.num_decodes == 0
+            and swa.causal is True
+            and prepared_indexer.quantized_query.shape[0] == swa.num_actual_tokens
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and uses_a5_packed_cache()
         )
 
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
@@ -805,7 +813,9 @@ class AscendDSAV41Impl:
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
         if self._can_use_mqa(prepared_indexer, metadata):
-            slots = metadata.swa.flat_slot_mapping
+            # All eager prefill queries are live, including those without a
+            # retained SWA slot. Decode still uses slots to mask graph padding.
+            slots = None if metadata.swa.num_prefills else metadata.swa.flat_slot_mapping
             plans = metadata.swa.flashmla_mqa_plans
             plan = plans.get(self.index_k_source_prefix) if plans else None
             if plan is not None:

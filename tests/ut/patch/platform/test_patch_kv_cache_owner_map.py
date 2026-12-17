@@ -7,14 +7,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from vllm.v1 import kv_cache_interface as kvi
+from vllm.v1.core import kv_cache_planning
+from vllm.v1.engine import core as engine_core
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages, collect_group_owner_stages
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestPatchKVCacheOwnerMap(unittest.TestCase):
-    def test_get_kv_cache_configs_attaches_owner_map(self):
+    def test_engine_propagates_version_specific_cache_metadata(self):
         configs = [
             SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[])]),
             SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"])]),
@@ -26,21 +29,38 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
                 prefill_context_parallel_size=1,
             )
         )
-        for spec_kwarg in ("kv_cache_specs", "layer_configs"):
-            with self.subTest(spec_kwarg=spec_kwarg):
-                with patch.object(
-                    patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs
-                ) as original:
-                    result = patch_kv_cache_owner_map._get_kv_cache_configs(
-                        vllm_config=vllm_config,
-                        **{spec_kwarg: []},
-                        available_memory=[],
-                        global_kv_cache_groups=[],
-                    )
-                original.assert_called_once()
-                self.assertIs(result, configs)
-                self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
-                self.assertEqual(result[1].pp_group_owner_stages, {0: (1,)})
+        if vllm_version_is("0.35.0"):
+            self.assertIs(engine_core.get_kv_cache_configs, kv_cache_planning.get_kv_cache_configs)
+            for spec_kwarg in ("kv_cache_specs", "layer_configs"):
+                with self.subTest(spec_kwarg=spec_kwarg):
+                    with patch.object(
+                        patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs
+                    ) as original:
+                        result = engine_core.get_kv_cache_configs(
+                            vllm_config=vllm_config,
+                            **{spec_kwarg: []},
+                            available_memory=[],
+                            global_kv_cache_groups=[],
+                        )
+                    original.assert_called_once()
+                    self.assertIs(result, configs)
+                    self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
+                    self.assertEqual(result[1].pp_group_owner_stages, {0: (1,)})
+
+        else:
+            self.assertIsNot(engine_core.plan_kv_cache, kv_cache_planning.plan_kv_cache)
+            scheduler = SimpleNamespace()
+            vllm_config.attention_config = SimpleNamespace(hisparse_config=None)
+            vllm_config.speculative_config = None
+            configs[0].kv_transfer_config = object()
+            with patch.object(kv_cache_planning, "plan_kv_cache", return_value=(scheduler, configs)) as original:
+                planned, workers = engine_core.plan_kv_cache(vllm_config, [{}, {}], [0, 0], [])
+            original.assert_called_once_with(vllm_config, [{}, {}], [0, 0], [])
+            self.assertIs(planned, scheduler)
+            self.assertIs(workers, configs)
+            self.assertIs(planned.kv_transfer_config, configs[0].kv_transfer_config)
+            for config in (planned, *workers):
+                self.assertFalse(hasattr(config, "pp_group_owner_stages"))
 
     def test_owner_map_survives_real_config_copy(self):
         def make_config(layer_names):
@@ -70,15 +90,9 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
                 prefill_context_parallel_size=1,
             )
         )
-        with patch.object(patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs):
-            result = patch_kv_cache_owner_map._get_kv_cache_configs(
-                vllm_config=vllm_config,
-                layer_configs=[],
-                available_memory=[],
-                global_kv_cache_groups=[],
-            )
-        self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
-        self.assertEqual(deepcopy(result[0]).pp_group_owner_stages, {0: (1,)})
+        attach_group_owner_stages(configs, vllm_config.parallel_config)
+        self.assertEqual(configs[0].pp_group_owner_stages, {0: (1,)})
+        self.assertEqual(deepcopy(configs[0]).pp_group_owner_stages, {0: (1,)})
 
 
 def _config(groups: list[list[str]]) -> SimpleNamespace:

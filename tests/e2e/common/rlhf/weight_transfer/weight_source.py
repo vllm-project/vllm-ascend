@@ -897,16 +897,15 @@ class Step5WeightSource(WeightSource):
 
         self.case_id = case.id
         self.device = device
-        # Resolve tokenizer, config and the BF16 reference implementation from the same snapshot.
+        # ModelScope 1.37 restricts mixed patterns to inference/ and skips root tokenizer files.
+        self.asset_dir = Path(snapshot_download(case.model, allow_file_pattern=list(CHECKPOINT_ASSET_PATTERNS)))
         backbone_files = ["inference/model.py", "inference/vision_encoder.py", "inference/kernel.py"]
-        self.asset_dir = Path(
-            snapshot_download(case.model, allow_file_pattern=[*CHECKPOINT_ASSET_PATTERNS, *backbone_files])
-        )
+        backbone_dir = Path(snapshot_download(case.model, allow_file_pattern=backbone_files)) / "inference"
         self.config = json.loads((self.asset_dir / "config.json").read_text())
         _update_checkpoint_config(self.config, case.hf_overrides)
         # Isolate the reference implementation's absolute sibling imports from the trainer.
         with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
-            metadata = pool.submit(_step5_meta_layout, self.asset_dir / "inference", self.config).result()
+            metadata = pool.submit(_step5_meta_layout, backbone_dir, self.config).result()
         self.specs = [TensorSpec(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
     @cached_property

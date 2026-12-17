@@ -141,7 +141,8 @@ def gather_paged_field(cache, table, positions, page_size, start, end):
     return output.view(torch.uint8)
 
 
-def supports_paged_cache_copy(cache, table, block_size):
+def supports_paged_cache_copy(cache, table, block_size, *, supported_block_sizes=(_PAGE_ROWS,)):
+    """Validate dense HY4 rows; fixed-page gather callers retain 64-row pages."""
     return (
         HAS_TRITON
         and cache.device.type == "npu"
@@ -151,7 +152,7 @@ def supports_paged_cache_copy(cache, table, block_size):
         and cache.is_contiguous()
         and cache.size(-1) == _CACHE_ROW_BYTES
         and cache.storage_offset() % _WORD_BYTES == 0
-        and block_size == _PAGE_ROWS
+        and block_size in supported_block_sizes
         and table.dtype in (torch.int32, torch.int64)
         and table.ndim == 1
         and table.is_contiguous()
