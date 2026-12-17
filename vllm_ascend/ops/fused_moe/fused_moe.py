@@ -21,6 +21,7 @@ import weakref
 import torch
 import torch.nn.functional as F
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -213,6 +214,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         ):
             raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
         self.ascend_shared_experts = None
+        self._fused_local_dp_single_output = False
         if shared_experts is not None:
             routed_experts.return_with_event = True
             self.ascend_shared_experts = AscendSharedExperts(
@@ -234,6 +236,19 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 or self.ascend_shared_experts.parallel_mode() is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
             ):
                 self._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
+            elif (
+                self.ascend_shared_experts.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                and self.routed_input_transform is None
+                and self.routed_output_transform is None
+                and self.routed_scaling_factor == 1.0
+                and get_ascend_device_type() is AscendDeviceType.A3
+                and self.ascend_shared_experts.supports_local_dp_combine(get_current_vllm_config_or_none())
+                and not self.moe_config.is_sequence_parallel
+                and self.moe_config.tp_group.world_size > 1
+                and not isinstance(self.router, ZeroExpertRouter)
+            ):
+                self._fused_local_dp_single_output = True
+                self._forward_entry = torch.ops.vllm.moe_forward
 
         # Communication objects are shared across MoE layers. Keep the bound
         # activation with its owning layer when a later layer replaces them.
@@ -360,7 +375,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Extract outputs from result
         shared_output, fused_output = _unpack(result)
 
-        if self._megamoe_shared_expert_fused or self._shared_gate_add_enabled:
+        if (
+            self._megamoe_shared_expert_fused
+            or self._shared_gate_add_enabled
+            or getattr(self, "_fused_local_dp_single_output", False)
+        ):
             # The selected kernel already combined the shared contribution
             # into fused_output, and forward_impl returned shared_out=None.
             # Force None here too so Dynamo specializes the skip-branch:
@@ -593,6 +612,26 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if shared_experts is None or not hasattr(shared_experts, "parallel_mode"):
             return SharedExpertParallelMode.TENSOR_PARALLEL
         return shared_experts.parallel_mode()
+
+    def _can_fuse_local_dp_shard_combine(self, hidden_states: torch.Tensor) -> bool:
+        """True when routed and shared experts share the exact same local TP shard."""
+        if (
+            not getattr(self, "_fused_local_dp_single_output", False)
+            or self._megamoe_shared_expert_fused
+            or self.ascend_shared_experts is None
+            or getattr(self.routed_experts, "_ascend_moe_lora_context", None) is not None
+            or hidden_states.ndim != 2
+            or hidden_states.dtype != torch.bfloat16
+        ):
+            return False
+        tp_size = self.moe_config.tp_group.world_size
+        num_tokens = hidden_states.shape[0]
+        if tp_size <= 1 or num_tokens <= 0 or num_tokens % tp_size != 0:
+            return False
+        comm_type = get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name)
+        if comm_type is MoECommType.MC2:
+            return (_EXTRA_CTX.padded_num_tokens or 0) == num_tokens
+        return comm_type is MoECommType.ALLTOALL
 
     @property
     def _megamoe_shared_expert_fused(self) -> bool:
@@ -894,10 +933,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits,
                 )
             )
+            fuse_local_dp_shard = self._can_fuse_local_dp_shard_combine(hidden_states)
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 input_ids=input_ids,
+                skip_finalize=fuse_local_dp_shard,
             )
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready
@@ -936,6 +977,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # is already contained in routed_out. Skip the standalone
                 # forward to avoid computing it twice.
                 shared_out = None
+            elif fuse_local_dp_shard:
+                routed_out = self.ascend_shared_experts.forward(
+                    prepared_shared_input,
+                    milestones,
+                    submitted_gate_up=submitted_gate_up,
+                    routed_shard=routed_out,
+                )
+                shared_out = None
             elif submitted_gate_up is None:
                 shared_out = self.ascend_shared_experts.forward(
                     prepared_shared_input,
@@ -953,6 +1002,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 )
             if latent_width is not None:
                 routed_out = routed_out[..., :latent_width]
+            if getattr(self, "_fused_local_dp_single_output", False):
+                return routed_out if shared_out is None else (shared_out + routed_out)
             if fuse_gate_add:
                 return None, shared_out
             return shared_out, routed_out

@@ -658,6 +658,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         mega_gate: torch.nn.Module | None = None,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
+        skip_finalize: bool = False,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
         if routes and self.layer_name in routes:
@@ -670,6 +671,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     mega_gate=mega_gate,
                     prequantized_mx=prequantized_mx,
                     image_token_mask=image_token_mask,
+                    skip_finalize=skip_finalize,
                 )
         return self._forward_with_preselected_comm(
             hidden_states,
@@ -679,6 +681,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mega_gate=mega_gate,
             prequantized_mx=prequantized_mx,
             image_token_mask=image_token_mask,
+            skip_finalize=skip_finalize,
         )
 
     def _forward_with_preselected_comm(
@@ -691,6 +694,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         mega_gate: torch.nn.Module | None,
         prequantized_mx: tuple[torch.Tensor, ...] | None,
         image_token_mask: torch.Tensor | None = None,
+        skip_finalize: bool = False,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -834,11 +838,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
 
         assert _EXTRA_CTX.moe_comm_method is not None
-        routed_out = _EXTRA_CTX.moe_comm_method.finalize(
-            hidden_states=fused_experts_results.routed_out,
-            reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
-            padded_hidden_states_shape=padded_hidden_states_shape,
-        )
+        if skip_finalize:
+            routed_out = fused_experts_results.routed_out
+        else:
+            routed_out = _EXTRA_CTX.moe_comm_method.finalize(
+                hidden_states=fused_experts_results.routed_out,
+                reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
+                padded_hidden_states_shape=padded_hidden_states_shape,
+            )
 
         # Clear per-forward LoRA state from long-lived singletons.
         if lora_context is not None:
