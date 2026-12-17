@@ -112,13 +112,28 @@ def test_matches_reference_implementation_on_random_inputs():
         fps = rng.choice([8.0, 12.0, 23.976, 24.0, 25.0, 29.97, 30.0, 60.0])
         duration = rng.uniform(0.0, 120.0)
         total_frames = rng.randint(1, 4 * int(max(duration, 1.0) * fps) + 2)
-        overrides = {
-            "target_fps": rng.choice([None, 0.5, 1.0, 2.0, 4.0]),
-            "max_frame_count": rng.choice([None, 1, 3, 8, 16, 64]),
-            "temporal_patch_size": rng.choice([1, 2, 4]),
-        }
-        expected = reference_sample_frame_indices(total_frames, fps, duration, **overrides)
-        assert glm_sample_frame_indices(total_frames, fps, duration, **overrides) == expected
+        target_fps = rng.choice([None, 0.5, 1.0, 2.0, 4.0])
+        max_frame_count = rng.choice([None, 1, 3, 8, 16, 64])
+        temporal_patch_size = rng.choice([1, 2, 4])
+        expected = reference_sample_frame_indices(
+            total_frames,
+            fps,
+            duration,
+            target_fps=target_fps,
+            max_frame_count=max_frame_count,
+            temporal_patch_size=temporal_patch_size,
+        )
+        assert (
+            glm_sample_frame_indices(
+                total_frames,
+                fps,
+                duration,
+                target_fps=target_fps,
+                max_frame_count=max_frame_count,
+                temporal_patch_size=temporal_patch_size,
+            )
+            == expected
+        )
 
 
 def test_long_clip_does_not_materialize_per_frame_timestamps():
