@@ -1,0 +1,6 @@
+pr: 26537
+entries:
+  - category: performance
+    text: >-
+      Added experimental A3 Qwen3.5 MoE PCP2 INT8 GQA packet gathering
+      for source builds with the optional packing extension.
