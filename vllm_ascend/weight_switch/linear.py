@@ -316,8 +316,9 @@ class WeightSwitchMixin:
                 and hasattr(param, "tp_rank")
             )
 
+            # Layerwise replay rebinds the materialized tensor by the argument name `param`.
             def weight_loader(
-                target_param: torch.nn.Parameter,
+                param: torch.nn.Parameter,
                 loaded_weight: torch.Tensor,
                 *args: Any,
                 _original_loader=original_loader,
@@ -325,28 +326,28 @@ class WeightSwitchMixin:
                 _physical_shape=tuple(physical_shape),
                 **kwargs: Any,
             ) -> Any:
-                target_shard_dim = getattr(target_param, dim_attr, None)
+                target_shard_dim = getattr(param, dim_attr, None)
                 if target_shard_dim is None:
-                    return _original_loader(target_param, loaded_weight, *args, **kwargs)
+                    return _original_loader(param, loaded_weight, *args, **kwargs)
 
                 if _is_v2_parameter:
                     # V2 parameters perform their own parallel narrow. Give
                     # that implementation the composed checkpoint rank only for
                     # this load; it has no bearing on forward TP communication.
-                    old_rank = target_param.tp_rank
-                    old_size = target_param.tp_size
-                    target_param.tp_rank = load_partition.rank
-                    target_param.tp_size = load_partition.world_size
+                    old_rank = param.tp_rank
+                    old_size = param.tp_size
+                    param.tp_rank = load_partition.rank
+                    param.tp_size = load_partition.world_size
                     try:
-                        return _original_loader(target_param, loaded_weight, *args, **kwargs)
+                        return _original_loader(param, loaded_weight, *args, **kwargs)
                     finally:
-                        target_param.tp_rank = old_rank
-                        target_param.tp_size = old_size
+                        param.tp_rank = old_rank
+                        param.tp_size = old_size
 
-                is_sharded_weight = getattr(target_param, "is_sharded_weight", False)
-                use_bitsandbytes_4bit = getattr(target_param, "use_bitsandbytes_4bit", False)
+                is_sharded_weight = getattr(param, "is_sharded_weight", False)
+                use_bitsandbytes_4bit = getattr(param, "use_bitsandbytes_4bit", False)
                 is_sharded_weight = is_sharded_weight or use_bitsandbytes_4bit
-                param_data = target_param.data
+                param_data = param.data
                 shard_size = (
                     _physical_shape[target_shard_dim] if shard_axis == "output" else param_data.shape[target_shard_dim]
                 )
@@ -368,7 +369,7 @@ class WeightSwitchMixin:
                         # layout during online weight updates. The checkpoint
                         # shard is selected above; retain the original loader's
                         # layout conversion in that case.
-                        return _original_loader(target_param, loaded_weight, *args, **kwargs)
+                        return _original_loader(param, loaded_weight, *args, **kwargs)
                     raise RuntimeError(
                         "Direct checkpoint loader produced an unexpected parameter shape: "
                         f"target={tuple(param_data.shape)}, loaded={tuple(loaded_weight.shape)}, "
