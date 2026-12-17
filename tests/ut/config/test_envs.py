@@ -110,3 +110,18 @@ class TestEnvVariables(TestBase):
                         os.environ.pop(var_name, None)
                     else:
                         os.environ[var_name] = original_val
+
+    def test_retired_ub_and_kvpool_overrides_are_not_registered(self):
+        for name in ("VLLM_ASCEND_ROPE_UB_SIZE_KB", "VLLM_ASCEND_KVPOOL_RANGE_DEBUG"):
+            with self.subTest(name=name):
+                original_val = os.environ.get(name)
+                try:
+                    os.environ[name] = "invalid"
+                    self.assertNotIn(name, envs_ascend.env_variables)
+                    with self.assertRaises(AttributeError):
+                        getattr(envs_ascend, name)
+                finally:
+                    if original_val is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = original_val

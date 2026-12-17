@@ -1,138 +1,170 @@
-# Split QKV, RMSNorm and MRoPE
+# Split-QKV RMSNorm MRoPE
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py`.
-- **Function**: shared wrapper `triton_split_qkv_rmsnorm_mrope` splits packed
-  Q/K/V and optional Gate, normalizes Q/K and applies rotary encoding.
-- **Formula**: normalize Q and K by `rsqrt(mean(x**2) + eps)`, multiply by their
-  effective norm weights, optionally add biases, then apply MRoPE to the rotary
-  dimensions. V and pre-sigmoid Gate are extracted without normalization.
-- **Algorithm flow**: distribute token work across vector cores, read packed
-  heads and norm weights, select rotary values, compute Q/K and write outputs.
-- **Caller**: the QSA `AscendQwen4ExpQSAAttention._project_qkv_gate` uses the new
-  direct-position mode. Other shared callers may retain the legacy mode.
-- **Supported modes**: NPU shared operator; new QSA-mode tests select A3 only.
-  No new cross-device or cross-model validation is claimed by this document.
+[Implementation](../linearnorm/split_qkv_rmsnorm_mrope.py)
+
+- **Function**: `triton_split_qkv_rmsnorm_mrope` splits a packed Q/K/V projection, applies per-head RMSNorm and multimodal RoPE to Q/K, and copies V and an optional Q gate to separate outputs. It serves Qwen3-VL, Qwen3.5 and the QSA attention path.
+- **Formula**: For a Q/K head `x`, compute `y = x * rsqrt(mean(x^2) + eps) * weight + bias` in FP32, with bias omitted when absent. Rotate the prefix as `[y_1 * cos - y_2 * sin, y_2 * cos + y_1 * sin]`; copy the normalized suffix without rotation. The three MRoPE sections select temporal, height and width coefficients.
+- **Algorithm flow**: Select a tile, partition work across vector cores, load shared weights, normalize and rotate Q/K, then store Q/K and copy V/Gate. Row and position address products use int64.
+- **Supported modes**: NPU inference, optional gate, paired Q/K bias, partial RoPE, and interleaved or contiguous sections. Tiling uses the actual vector-core count and the shared UB-capacity getter.
+
+Here `T` is the token count, `D` is `head_size`, `R` is `rope_dim`, and `Q`/`KV` are the local Q/KV head counts multiplied by `D`.
+
+### Input modes
+
+- **Gathered coefficients** (`positions=None`): `cos_sin` is contiguous `[3, T, R]`, with a cosine half followed by a sine half per row. With `weight_offset=0`, the caller supplies effective RMSNorm weights.
+- **Direct lookup**: `cos_sin` is a nonempty BF16 cache `[C, R]` with contiguous columns; its row stride may exceed `R`. Positions are int32/int64 `[T]` or `[3, T]` on the input device, with actual strides preserved. A single position axis is reused for all three axes. Positions are clamped to `[0, C-1]` before lookup. QKV is contiguous packed BF16; contiguous weights `[D]` may be BF16, FP16 or FP32. With `weight_offset=0`, the kernel adds one to raw zero-centered weights and rounds in the weight dtype before normalization.
+
+The ordinary wrapper uses the same selector and kernel for both modes, returns four separately allocated outputs, and leaves inputs unchanged. `T=0` skips the kernel launch. The caller-owned Gate and fused Indexer variants are described below.
+
+### Automatic tiling
+
+`M` is the number of token rows processed per loop iteration. It is distinct from the number of heads and the total token range assigned to a core. The selector considers eligible single-token head grouping first, then M4, M2 and ordinary M1.
+
+| Route | Work per iteration | Main selection conditions |
+| --- | --- | --- |
+| Head-grouped M1 | One token, heads distributed across cores | `T=1`, usable UB capacity, BF16 domain below, `2 <= max(num_q_heads, num_kv_heads) <= core_num` |
+| M4 | Four token rows | BF16 domain below, at most two KV heads, both head counts at most 40, `working_set(4) < min(UB capacity, 192 KiB)` |
+| M2 | Two token rows | Matching BF16/FP16 inputs, `D <= 256`, `working_set(2) < UB capacity` |
+| Ordinary M1 | One complete token row | Other valid inputs |
+
+The BF16 domain for grouped M1 and M4 is D256/R64, gate enabled, no bias, interleaved sections `(11, 11, 10)`, `eps=1e-6` with a positive actual vector-core count. Adaptive inputs use matching dtypes and contiguous packed layouts; direct cache/position views retain the strides described above. M2/M4 also require complete Q-head tiles (`num_q_heads % min(num_q_heads, 12) == 0`) and at least 24 tokens in the smallest active per-core partition. Head-grouped M1 uses independent Q/Gate and K/V head-validity masks.
+
+Direct head grouping additionally requires a conservative two-row, single-Q/K-head working-set estimate plus 192 bytes for position/address carriers to be below UB capacity; gathered head grouping does not use this extra screen.
+
+The shared UB (Unified Buffer) getter supplies detected capacity or its 192 KiB compatibility default. Device properties use the existing process-local cache. The integer resource estimate follows ordinary RoPE's tiling approach while accounting for MRoPE coefficients and Gate data:
+
+```text
+WorkingSet(M) = max(initialization, Q/K computation, output/V, complete single-row tail)
+```
+
+It includes weights/biases, compact and expanded coefficients, FP32 intermediates and retained K data. The tail budgets all Q heads. This is an empirical routing estimate rather than a compiler allocation bound.
+
+M2/M4 share a body with Q-head tiles of `min(num_q_heads, 12)`, `multibuffer=False`, `num_stages=1` and `num_warps=32`; remainder rows use the complete single-row body. M1 keeps backend-default buffering. Direct-half RoPE applies on all routes.
 
 ## Parameters
 
-| Parameter | Role | Meaning |
-| --- | --- | --- |
-| `qkv` | Input | Packed projection `[tokens, q_size + gate_size + 2*kv_size]` |
-| `q_weight`, `k_weight` | Input | Per-channel norm weights `[head_size]` |
-| `cos_sin` | Input | Legacy gathered rows, or full cache with positions |
-| `num_q_heads`, `num_kv_heads`, `head_size` | Attributes | Local projection geometry |
-| `eps`, `mrope_section`, `is_interleaved` | Attributes | Norm and rotary configuration |
-| `rope_dim` | Optional attribute | Rotary width, defaults to head size |
-| `q_bias`, `k_bias` | Optional inputs | Per-channel normalization biases |
-| `has_gate` | Attribute | Whether packed Q also contains a per-head gate |
-| `positions` | Optional input | int32/int64 `[tokens]` or `[3, tokens]` |
-| `weight_offset` | Optional attribute | Explicit offset applied to Q/K weights in their parameter dtype; defaults to zero |
-| Return | Output | Flattened Q, K, V and Gate tensors; independent allocations |
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `qkv` | Input | Fused projection `[T, (1 + has_gate) * Q + 2 * KV]`, where `Q = num_q_heads * head_size` and `KV = num_kv_heads * head_size`; with a gate, each Q head is followed by its gate head | Floating point | 2D ND, contiguous packed layout |
+| `q_weight` | Input | Per-head Q RMSNorm scale `[head_size]` | Floating point | 1D ND |
+| `k_weight` | Input | Per-head K RMSNorm scale `[head_size]` | Floating point | 1D ND |
+| `cos_sin` | Input | Gathered planes `[3, T, rope_dim]`, or direct table `[C, rope_dim]` | Floating point | 3D or 2D ND |
+| `num_q_heads` | Attribute | Local Q head count | Integer | Scalar |
+| `num_kv_heads` | Attribute | Local K/V head count | Integer | Scalar |
+| `head_size` | Attribute | Q/K/V head width and RMSNorm reduction width | Integer | Scalar |
+| `eps` | Attribute | Positive RMSNorm stability constant | Float | Scalar |
+| `mrope_section` | Attribute | Temporal, height, and width half-RoPE section lengths | Three integers | 1D list |
+| `is_interleaved` | Attribute | Select interleaved rather than contiguous MRoPE frequency layout | Boolean | Scalar |
+| `rope_dim` | Optional attribute | Rotated prefix width; defaults to `head_size` | Integer or `None` | Scalar |
+| `q_bias` | Optional input | Post-norm Q bias `[head_size]` | Floating point or `None` | 1D ND |
+| `k_bias` | Optional input | Post-norm K bias `[head_size]` | Floating point or `None` | 1D ND |
+| `has_gate` | Attribute | Whether each Q head has a corresponding gate head in `qkv` | Boolean | Scalar |
+| `weight_offset` | Optional attribute | Explicit Q/K weight offset; zero preserves the historical direct +1 or gathered effective-weight semantics | Float | Scalar |
+| `positions` | Optional input | Direct positions `[T]` or `[3, T]`; defaults to `None` | int32/int64 | Actual strides preserved |
+| `q_output` | Output | Normalized and rotated Q `[T, Q]` | Same as `qkv` | 2D ND |
+| `k_output` | Output | Normalized and rotated K `[T, KV]` | Same as `qkv` | 2D ND |
+| `v_output` | Output | Unmodified V `[T, KV]` | Same as `qkv` | 2D ND |
+| `gate_output` | Output | Unmodified gate `[T, Q]`, or `[T, 0]` when absent | Same as `qkv` | 2D ND |
 
 ## Constraints
 
-Legacy callers omit positions and provide gathered rotary rows and effective
-norm weights (including any unit offset). In direct-position mode, QKV must be
-contiguous BF16, and positions/cache must be on the same device. The full cache
-is nonempty BF16 `[cache_rows, rope_dim]` with contiguous rotary width. Weights
-are contiguous `[head_size]` on the QKV device in BF16, FP16 or FP32.
-
-Direct-position mode adds one to raw Q/K weights **in their parameter dtype**
-before normalization; legacy mode does not. Do not pass pre-offset weights to
-the direct-position mode. Positions are clamped inside the kernel and may have
-non-contiguous token/axis strides. Single-axis inputs reuse the position across
-the three rotary axes.
-
-The model integration is narrower than the shared API: enabled output gate,
-head size 256, rotary width 64, NeoX-style interleaved sections `[11, 11, 10]`,
-and exact packed geometry. MTP layers and unsupported layouts keep the upstream
-path. Projection GEMM, KV-cache publication and sigmoid gating are not fused.
-
-**Side effects**: inputs are not mutated; outputs are newly allocated. Empty
-tokens return empty outputs without launching. The custom op has a fake
-implementation; graph replay reads current positions. Callers must provide
-compatible Q/K normalization epsilon because the API takes a single epsilon.
-
-### Stable gate output
-
-`triton_split_qkv_rmsnorm_mrope_with_gate_out` accepts a caller-owned contiguous
-`[tokens, q_size]` gate buffer on the QKV device, with matching dtype. It returns
-Q/K/V and writes the pre-sigmoid gate into that buffer. The registered custom op
-declares `gate_output` as mutated. This avoids copying an allocated temporary
-gate into the model's stable output buffer; fallback projection must still
-populate that buffer before returning.
-
-Both wrappers accept `weight_offset`. A nonzero offset is applied exactly once,
-including when direct positions are supplied. With offset zero, direct-position
-mode retains its historical implicit unit offset; gathered-cache mode retains
-its historical effective-weight interpretation. QSA passes raw weights and an
-explicit unit offset. Weight addition rounds to the parameter dtype before
-normalization, matching a separately materialized Gemma norm weight.
+- Packed inputs and weights reside on the same NPU. M1 fallback does not add arbitrary-stride QKV support.
+- Head counts and `D` are positive integers; `R` is positive, even and no greater than `D`. `mrope_section` contains three non-negative integers with `2 * sum(mrope_section) == R`; `eps` is finite and positive.
+- `q_bias` and `k_bias` are supplied together or both omitted. Outputs use fresh storage; backward is not implemented.
+- Token count, partition sizes and direct cache/position strides use runtime parameters with `do_not_specialize`. Route, head geometry, RoPE settings, pointer dtype and compiler options can still create JIT variants. Direct lookup reads current positions during execution; no host coefficient cache is introduced.
 
 ## Origin and Differences
 
-Extends the existing shared split/norm/MRoPE operator. PR #22086 adds optional
-direct rotary lookup and in-kernel unit weight offsets, and routes eligible
-QSA model calls through it. Omitting positions preserves the legacy semantics.
+- **Origin**: The existing vLLM-Ascend Split-QKV RMSNorm MRoPE operator; public signature and output layouts are preserved.
+- **Differences**: Compute RoPE halves directly to reduce temporaries; batch eligible rows with bounded Q-head tiles; distribute eligible single-token head jobs across cores. Both input modes load each complete T/H/W coefficient row contiguously before axis selection and omit redundant coefficient and Q/Gate/K/V row masks on complete multi-row blocks.
 
-The wrapper uses one Triton launch entry for gathered-cache and full-cache
-inputs, containing the normalization and rotary computation. Lookup mode is
-selected by the compile-time `GATHER_CACHE` flag. Gathered-cache calls pass `None` for the
-position pointer, both position strides, cache stride and cache row count.
-These parameters are unused in that mode.
+## Caller-owned Gate output
 
-Full-cache calls pass the actual position strides, cache stride and cache row
-count as runtime parameters listed in `do_not_specialize`. This includes the
-changing axis stride of contiguous `[3, T]` positions. Vector dimensions and
-other existing specialization policies are unchanged. CPU launch tests check
-the mode and metadata contract; device compilation and timing are validated
-separately.
+`triton_split_qkv_rmsnorm_mrope_with_gate_out` accepts the ordinary wrapper's
+QKV, weights, coefficients and geometry, plus a required contiguous Gate buffer
+`[T, Q]` with the QKV dtype and device. It always uses the gated packed layout.
+It returns `(q_output, k_output, v_output)` and writes the unmodified pre-sigmoid
+Gate into the supplied buffer. Its registered custom op declares `gate_output`
+as mutated. Other inputs remain unchanged. It shares the ordinary selector and
+kernel, including single-row and grouped processing and multi-row remainders.
+
+Both ordinary wrappers accept `weight_offset`. A nonzero value is added exactly
+once to each Q/K weight, including in direct mode. With zero, gathered mode uses
+weights as supplied and direct mode uses the implicit unit offset described
+above. The addition rounds to the parameter dtype before FP32 normalization.
+This matches separately materializing an effective RMSNorm weight. The caller
+must supply a Gate buffer even for `T=0`; the empty call skips the kernel.
+
+## Fused Indexer preparation
+
+`triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out` prepares main QKV/Gate,
+Indexer Q/K and a context-parallel (PCP) payload in one launch. It uses its dedicated single-row
+kernel and does not enter the ordinary M2/M4 selector. Its required attributes
+are the main Q/KV head counts and `head_size`, `index_num_q_heads`,
+`index_head_size`, `eps`, `index_eps`, `mrope_section` and `rope_dim`. Let
+`I = index_head_size` and `N = index_num_q_heads`.
+
+The projection inputs are contiguous BF16 tensors with equal token counts on
+the same NPU. Two layouts are supported:
+
+- **Packed**: `projection` has shape `[T, 2*Q + 2*KV + (N+1)*I]`. The main
+  per-head Q/Gate region and K/V region are followed by Indexer Q then Indexer K.
+  `index_projection=None`.
+- **Separate**: `projection` has shape `[T, 2*Q + 2*KV]` and `index_projection`
+  has shape `[T, (N+1)*I]`. No concatenation is required before the call.
+
+The cache and positions follow direct-lookup rules. `I` is positive and even,
+with `rope_dim <= I`. `index_q_weight` is contiguous BF16 `[I]` on the projection
+device. Main Q/K weights follow the direct-mode dtype rules. Main Q/K use a unit
+weight offset; Indexer Q uses `(1 + index_q_weight)` in its RMSNorm and applies
+the same MRoPE axis selection to its rotary prefix. This variant always uses
+interleaved MRoPE sections and has no bias arguments. The Indexer Q weight
+offset is evaluated in FP32; normalized Indexer Q is rounded to BF16 before
+RoPE, whose products and sums are also rounded to BF16. A caller-owned `[T, Q]` Gate buffer is required and written in place.
+
+The return value is `(q_output, kv_output, index_q_output, index_k_output,
+index_payload)`:
+
+| Output | Shape | Contents |
+| --- | --- | --- |
+| `q_output` | `[T, Q]` | Main normalized and rotated Q |
+| `kv_output` | `[T, 2, KV]` | Normalized/rotated K at index 0, copied V at index 1 |
+| `index_q_output` | `[T, N, I]` | Normalized and rotated Indexer Q |
+| `index_k_output` | `[T, 1, I]` | Unmodified Indexer K |
+| `index_payload` | `[T, I/2 + 3]` | INT32 packed Indexer K bits and raw positions |
+
+All outputs except the INT32 payload are BF16. The first `I/2` payload words
+pack adjacent BF16 K elements into the low/high 16 bits of each INT32 word.
+The final three words contain the original T/H/W positions converted to INT32,
+before cache-lookup clamping; a one-axis position is repeated for all three.
+For `I=128`, the payload width is 67. Empty-token calls return empty outputs
+without launching. Token counts and position/cache strides retain runtime
+non-specialization; the packed/separate layout is a static JIT variant. These
+shapes describe the interface and payload layout; device qualification is
+limited to tested geometries.
 
 ## Test Cases
 
-New QSA-mode tests compare against legacy gathered inputs and pre-offset
-weights with `rtol=0, atol=0`. They include 0/1/32/129 tokens, 1/3 position axes,
-BF16/FP32 weights, Q heads 2/12, KV heads 1, head size 256, partial width 64,
-and graph replay. These cases target direct-position mode and do not validate
-every shared caller.
+Host tests cover resource arithmetic, selection boundaries, launch arguments, addressing and ownership:
 
-Additional A3/A5 device tests cover caller-owned gate output and explicit unit
-offset in gathered/direct-position modes at 0/1/32/129/3584 tokens, using local
-12-head QSA geometry. These compare all Q/K/V/gate outputs exactly against the
-legacy gathered-cache launch with materialized effective weights. The tests
-are provided independently of whether hardware validation has completed for
-the current PR revision.
+```bash
+pytest --confcutdir=tests/ut/ops tests/ut/ops/test_split_qkv_rmsnorm_mrope_dispatch.py tests/ut/ops/test_rope_cache_specialization.py
+```
+
+Single-card tests compare Q/K against a CPU FP32 reference, cast to output dtype. They cover BF16/FP16, gate/no-gate, both section layouts, and natural M2/M4 routes with remainders in both input modes. Q/K must be finite, with at least 99% within `atol + rtol * abs(reference)` and an independent max-absolute-error limit:
+
+| Output dtype | atol | rtol | Maximum absolute error |
+| --- | --- | --- | --- |
+| BF16 | 2^-6 | 2^-6 | 1 |
+| FP16 | 2^-9 | 2^-9 | 0.1 |
+| FP32 | 2^-16 | 2^-10 | 0.01 |
+
+V/Gate copies are byte-exact, including signed zero. FP32 raw weights in direct BF16 calls still produce BF16 outputs. See the [contribution accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria).
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py
 ```
 
-## Qwen4Exp separate-projection Indexer preparation
-
-`triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out` also accepts an optional
-`index_projection` BF16 tensor. When supplied, the first input contains only main
-QKV/gate, and the second contains replicated Indexer Q/K. Both inputs must be
-contiguous, on the same device and have equal token counts. No projection inputs
-or weights are concatenated in this path. Without the optional input the existing
-packed INT8 projection caller is unchanged.
-
-The kernel writes main Q, interleaved K/V, normalized/rotated Indexer Q, raw
-Indexer K, the caller's gate buffer, and an INT32 PCP payload. Its first 64 INT32
-columns bit-pack 128 BF16 K elements; the last three columns store RoPE positions.
-Consumers may gather the payload once and restore its row mapping, rather than
-gathering K and positions separately. Positions can have one axis or three axes,
-including non-contiguous axis views. Model integration selects the separate-input
-path for compatible MXFP8 projections, including eager MTP. MTP graph capture
-retains the existing rotary-workspace fallback; a single operator replay test
-does not validate the complete model's captured workspace lifetime.
-
-Input widths and head counts remain JIT specializations. Token counts and rotary
-strides keep the existing non-specialization controls; the optional input adds one
-static packed/separate variant. No new warmup registry or runtime switch is added.
-
-CPU wrapper contracts are covered in `tests/ut/ops/test_rope_cache_specialization.py`.
-For NPU checks of gate output, packed and separate Indexer projections,
-and PCP payloads, run
-`pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py`.
+Operator checks cover representative routes and input modes. The complete NPU/CI suite, workload-level JIT behavior, and matched model accuracy and eager/graph performance remain separate validation work. Kernel-duration benchmarks do not establish model-level speedups.

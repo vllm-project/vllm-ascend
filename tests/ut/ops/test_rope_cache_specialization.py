@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +27,13 @@ def _load_wrapper(name):
         if isinstance(node, ast.FunctionDef)
         and node.name
         in (
+            "working_set",
+            "_validate_scalars",
+            "_layout_valid",
+            "_get_ub_capacity",
+            "_t1_grouped_eligible",
+            "_bulk_workload_eligible",
+            "_select_tiling",
             "_validate_rope_positions",
             "_validate_qk_weights",
             "_validate_gate_output",
@@ -35,6 +43,17 @@ def _load_wrapper(name):
             f"_triton_{name}",
         )
     ]
+    functions.extend(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id.startswith("_")
+            and isinstance(node.value, (ast.Constant, ast.BinOp))
+            for target in node.targets
+        )
+    )
     launches = []
 
     class RecordedKernel:
@@ -49,6 +68,11 @@ def _load_wrapper(name):
 
     namespace = {
         "torch": torch,
+        "math": math,
+        "get_ub_size_bytes": lambda: 192 * 1024,
+        "init_device_properties_triton": lambda: None,
+        "_M2_KERNEL": RecordedKernel("split_m2"),
+        "_indexer_split_qkv_rmsnorm_mrope_kernel": RecordedKernel("indexer"),
         "triton": SimpleNamespace(
             next_power_of_2=lambda n: 1 << (n - 1).bit_length(), cdiv=lambda n, d: (n + d - 1) // d
         ),
@@ -157,7 +181,7 @@ def test_dynamic_cache_metadata_uses_runtime_parameters_without_specialization(n
     assert metadata <= set(ast.literal_eval(controls))
     for parameter in metadata:
         assert arguments[parameter].annotation is None
-    for parameter in ("GATHER_CACHE", "ROPE_DIM"):
+    for parameter in ("GATHER_CACHE", "rope_dim" if name == "split_qkv_rmsnorm_mrope" else "ROPE_DIM"):
         annotation = arguments[parameter].annotation
         assert annotation is not None
         assert ast.unparse(annotation) == "tl.constexpr"
