@@ -617,23 +617,6 @@ def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:
     return indexer
 
 
-def adopt_ascend_modules(model: nn.Module) -> None:
-    """Switch every attention module to the Ascend subclass, in place.
-
-    The subclass adds no state, so switching ``__class__`` after construction
-    leaves parameters and buffers alone. The aux stream and its events are
-    dropped here as well: they are built in upstream's constructor and are
-    never used once the forward is serial.
-    """
-    for module in model.modules():
-        if not isinstance(module, MistralMLAAttention):
-            continue
-        if not isinstance(module, AscendMistralMLAAttention):
-            module.__class__ = AscendMistralMLAAttention
-        module.indexer_stream = None
-        module.indexer_events = []
-
-
 def _reject_unsupported(vllm_config: VllmConfig) -> None:
     """Refuse the deployments this adapter has not been built for.
 
@@ -1020,11 +1003,7 @@ def _restore_mxfp8_kv_projections(weights):
 
 @support_torch_compile
 class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4MixtureOfExperts):
-    """Mistral Large 4 with the Ascend paths adopted after construction.
-
-    Upstream builds the attention modules inside its own constructors and
-    offers no hook for the attention class, so they are switched afterwards.
-    """
+    """Build both full and pipeline-partitioned targets with Ascend attention."""
 
     supports_pp = True
 
@@ -1061,8 +1040,6 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         self.model.specialized_decode_config = None
         self.model.specialized_decode = None
         _adopt_flashcomm1(self.model, vllm_config)
-
-        adopt_ascend_modules(self)
 
         self.extract_moe_parameters(vllm_config)
         # Mistral enables the eligible block-FP8 fusion on its own shared experts.
