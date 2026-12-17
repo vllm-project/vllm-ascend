@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
+
 import pytest
 import torch
 
@@ -21,8 +23,11 @@ def test_geglu_rounds_before_multiplication(rows, width):
     torch.testing.assert_close(geglu(x, block), expected, rtol=0, atol=0)
 
 
-def test_geglu_finite_bf16_gate():
+@pytest.mark.parametrize("block", [3072, 2688])
+def test_geglu_finite_bf16_gate(block):
     gate = torch.arange(65536, dtype=torch.int32).short().view(torch.bfloat16)
-    gate = gate[torch.isfinite(gate)].repeat(4).reshape(-1, 3072).npu()
+    gate = gate[torch.isfinite(gate)]
+    repeats = block // math.gcd(gate.numel(), block)
+    gate = gate.repeat(repeats).reshape(-1, block).npu()
     x = torch.cat((gate, torch.ones_like(gate)), dim=-1)
-    torch.testing.assert_close(geglu(x, 3072), torch.nn.functional.gelu(gate, approximate="tanh"), rtol=0, atol=0)
+    torch.testing.assert_close(geglu(x, block), torch.nn.functional.gelu(gate, approximate="tanh"), rtol=0, atol=0)
