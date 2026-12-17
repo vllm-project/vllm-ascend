@@ -11,6 +11,9 @@
 file(GLOB SUBDIRECTORIES LIST_DIRECTORIES true RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*)
 # 遍历子目录
 foreach(SUBDIR ${SUBDIRECTORIES})
+  if(SUBDIR MATCHES "^moonep_" AND NOT "ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
+    continue()
+  endif()
   # 检查子目录中是否存在 CMakeLists.txt
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${SUBDIR}/CMakeLists.txt)
     add_subdirectory(${SUBDIR})

@@ -36,6 +36,14 @@
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
 #include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
+#ifdef VLLM_ASCEND_ENABLE_MOONEP_OPS
+#include "moe/moonep_planning/moonep_planning_torch_adpt.h"
+#include "moe/moonep_dispatch/moonep_dispatch_torch_adpt.h"
+#include "moe/moonep_prefetch/moonep_prefetch_torch_adpt.h"
+#include "moe/moonep_combine_publish/moonep_combine_publish_torch_adpt.h"
+#include "moe/moonep_combine_weighted/moonep_combine_weighted_torch_adpt.h"
+#include "moe/moonep_home_gmm/moonep_home_gmm_torch_adpt.h"
+#endif
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
@@ -3327,6 +3335,50 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                     Tensor? x_active_mask=None, float swiglu_limit=1000000.0, int world_size=0) -> ()"
     );
     ops.impl("dispatch_ffn_combine", torch::kPrivateUse1, &vllm_ascend::dispatch_ffn_combine);
+#ifdef VLLM_ASCEND_ENABLE_MOONEP_OPS
+    ops.def("moonep_planning_local_workspace_elements(int tokens, int topk, int experts, int ranks, int cores) -> int",
+                &ascend_moonep::ops::PlanningLocalWorkspaceElements);
+    ops.def("moonep_planning_symmetric_workspace_bytes(int experts, int routes, int ranks) -> int",
+                &ascend_moonep::ops::PlanningSymmetricWorkspaceBytes);
+    ops.def("moonep_planning_skips_source_dup() -> bool", &ascend_moonep::ops::PlanningSkipsSourceDup);
+    ops.def("moonep_planning(Tensor topk_idx, Tensor(a!) dst, Tensor(b!) cu_seqlens, Tensor(c!) experts_to_copy, "
+                "Tensor(d!) dup_groups, Tensor(e!) dup_loffs, Tensor(f!) dup_counts, Tensor(g!) local_workspace, "
+                "int symmetric_workspace_addr, int symmetric_workspace_bytes, int tokens, int valid_tokens, int topk, "
+                "int experts, int max_routes, int slots, int cores, int rank, int ranks, "
+                "Tensor(h!)? local_counts=None) -> ()");
+    ops.impl("moonep_planning", torch::kPrivateUse1, &ascend_moonep::ops::Planning);
+
+    ops.def("moonep_dispatch(Tensor input, Tensor? weights, Tensor dst, Tensor dup_groups, Tensor dup_loffs, "
+                "Tensor dup_counts, Tensor(a!) hidden_buf, Tensor(b!)? weights_buf, Tensor(c!) sync, "
+                "int tokens, int valid_tokens, int hidden, int topk, int ranks, int rank, bool use_udma) -> ()");
+    ops.impl("moonep_dispatch", torch::kPrivateUse1, &ascend_moonep::ops::MoonEPDispatch);
+    ops.def("moonep_dispatch.mxfp8(Tensor input, Tensor scales, Tensor(a!) output, Tensor(b!) output_scales, "
+                "Tensor row_bound, Tensor(c!)? packed_input, Tensor? weights, Tensor dst, Tensor dup_groups, "
+                "Tensor dup_loffs, Tensor dup_counts, Tensor(d!) hidden_buf, Tensor(e!)? weights_buf, Tensor(f!) sync, "
+                "int tokens, int valid_tokens, int topk, int ranks, int rank, bool use_udma) -> ()");
+    ops.impl("moonep_dispatch.mxfp8", torch::kPrivateUse1, &ascend_moonep::ops::MoonEPMxfp8Dispatch);
+
+    ops.def("moonep_prefetch(Tensor home, Tensor(a!) slots, Tensor experts_to_copy, bool use_udma) -> Tensor(a!)");
+    ops.impl("moonep_prefetch", torch::kPrivateUse1, &ascend_moonep::ops::LaunchPrefetch);
+
+    ops.def("moonep_combine_publish(Tensor source, Tensor? counts, bool clear_tail, Tensor(a!) destination) -> ()");
+    ops.impl("moonep_combine_publish", torch::kPrivateUse1, &ascend_moonep::ops::CombinePublish);
+
+    ops.def("moonep_combine_workspace_bytes(int tokens, int hidden, int topk, int ranks) -> int",
+                &ascend_moonep::ops::CombineWorkspaceBytes);
+    ops.def("moonep_combine_weighted(Tensor hidden_buf, Tensor weights, Tensor dst, Tensor dup_groups, "
+                "Tensor dup_loffs, Tensor dup_counts, Tensor(a!) output, int tokens, int valid_tokens, int hidden, "
+                "int topk, int ranks, int rank, Tensor(b!)? sync=None, Tensor(c!)? scratch=None) -> ()");
+    ops.impl("moonep_combine_weighted", torch::kPrivateUse1, &ascend_moonep::ops::CombineWeighted);
+
+    ops.def("moonep_gmm2_out(Tensor x, Tensor weight, Tensor? weight_scale, Tensor? x_scale, "
+            "Tensor? bias, Tensor counts, Tensor(a!) out) -> ()");
+    ops.impl("moonep_gmm2_out", torch::kPrivateUse1, &ascend_moonep::ops::GroupedMatmulOut);
+    ops.def("moonep_home_gmm_core_count() -> int", &ascend_moonep::ops::HomeGmmCoreCount);
+    ops.def("moonep_home_gmm(Tensor x, Tensor weight, Tensor? weight_scale, Tensor? x_scale, "
+                "Tensor counts, int[] config, bool transposed, bool nz, Tensor(a!) output) -> ()");
+    ops.impl("moonep_home_gmm", torch::kPrivateUse1, &ascend_moonep::ops::HomeGmm);
+#endif
 
     ops.def(
         "npu_add_rms_norm_bias(Tensor x1, "
