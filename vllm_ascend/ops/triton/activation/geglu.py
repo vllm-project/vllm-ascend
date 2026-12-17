@@ -20,10 +20,18 @@ def _geglu_kernel(x, out, num_tiles, width: tl.constexpr, BLOCK: tl.constexpr):
         tl.store(out + offsets, rounded * up)
 
 
-def geglu(x: torch.Tensor) -> torch.Tensor:
-    """Fused tanh GeGLU for contiguous BF16 matrices with complete 3072-element tiles."""
+def geglu_block_size(input_width: int) -> int | None:
+    """Use complete tiles for both full and tensor-parallel projections."""
+    if input_width % (2 * 3072) == 0:
+        return 3072
+    if input_width % (2 * 2688) == 0:
+        return 2688
+    return None
+
+
+def geglu(x: torch.Tensor, block: int) -> torch.Tensor:
+    """Fused tanh GeGLU for contiguous BF16 matrices with complete tiles."""
     width = x.shape[1] // 2
-    block = 3072
     out = x.new_empty((x.shape[0], width))
     init_device_properties_triton()
     _geglu_kernel[(get_vectorcore_num(),)](x, out, out.numel() // block, width, block)

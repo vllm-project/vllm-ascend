@@ -5,7 +5,7 @@
 [geglu](../activation/geglu.py) computes the tanh approximation of GELU on
 the first half of each row and multiplies it by the second half.
 Each vector core processes complete tiles in a grid-stride loop. A tile
-contains 3072 values from each half and never crosses a row boundary.
+contains 3072 or 2688 values from each half and never crosses a row boundary.
 
 ## Parameters
 
@@ -16,10 +16,14 @@ contains 3072 values from each half and never crosses a row boundary.
 
 `AscendGeluAndMul` selects this kernel on Ascend 950 with Triton for
 contiguous BF16 NPU matrices without gradients, `approximate="tanh"`,
-`M >= 512`, positive `D` divisible by 3072 and fewer than 2^31 input
+`M >= 512`, positive `D` divisible by 3072 or 2688 and fewer than 2^31 input
 elements. This keeps offsets in signed 32-bit range. Short eager batches
 use the native implementation because dispatch overhead can outweigh
 the device savings. Other unsupported inputs also use the native path.
+
+For a 21504-wide projection, the 3072-element tile covers the full width.
+The 2688-element tile covers local widths 10752, 5376 and 2688 at TP2,
+TP4 and TP8 respectively. The 3072-element tile takes priority when both fit.
 
 ## Origin and Differences
 
@@ -44,6 +48,6 @@ import torch
 from vllm_ascend.ops.triton.activation.geglu import geglu
 
 x = torch.randn(512, 43008, device="npu", dtype=torch.bfloat16)
-y = geglu(x)
+y = geglu(x, 3072)
 assert y.shape == (512, 21504)
 ```

@@ -40,14 +40,16 @@ class AscendGeluAndMul(GeluAndMul):
             or x.shape[0] < 512
             or not x.is_contiguous()
             or not 0 < x.numel() < 2**31
-            or x.shape[-1] % (2 * 3072)
             or x.requires_grad
         ):
             return self.forward_native(x)
 
-        from vllm_ascend.ops.triton.activation.geglu import geglu
+        from vllm_ascend.ops.triton.activation.geglu import geglu, geglu_block_size
 
-        return geglu(x)
+        block = geglu_block_size(x.shape[-1])
+        if block is None:
+            return self.forward_native(x)
+        return geglu(x, block)
 
 
 class AscendQuickGELU(QuickGELU):

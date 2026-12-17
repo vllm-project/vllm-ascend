@@ -106,7 +106,18 @@ def test_geglu_cpu_fallback(default_vllm_config, approximate):
     torch.testing.assert_close(layer.forward_oot(x), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows,width,eligible", [(511, 21504, False), (512, 21504, True), (512, 21505, False)])
+@pytest.mark.parametrize(
+    "rows,width,eligible",
+    [
+        (512, 2688, True),
+        (512, 5376, True),
+        (512, 10752, True),
+        (512, 2689, False),
+        (511, 21504, False),
+        (512, 21504, True),
+        (512, 21505, False),
+    ],
+)
 def test_geglu_dispatch(default_vllm_config, rows, width, eligible):
     layer = AscendGeluAndMul(approximate="tanh")
     x = MagicMock(dtype=torch.bfloat16, ndim=2, shape=(rows, 2 * width), requires_grad=False)
