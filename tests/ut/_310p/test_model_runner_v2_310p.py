@@ -1079,7 +1079,7 @@ def test_sparse_qsa_dispatch_checks_padding_capacity(live, width, bucket, capaci
         cudagraph_manager=manager,
         _force_eager_pc_batch=False,
         _force_eager_spec_batch=False,
-        model_state=SimpleNamespace(uses_sparse_qsa_graph=True, qsa_padding_capacity=capacity),
+        model_state=SimpleNamespace(uses_qsa_graph=True, qsa_padding_capacity=capacity),
     )
     NPUModelRunner310V2._install_pc_eager_cudagraph_dispatch(runner)
     result = manager.dispatch(live, live * width, width, 0)

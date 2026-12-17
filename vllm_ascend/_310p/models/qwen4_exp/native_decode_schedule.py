@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
+MAX_NATIVE_CONTEXT = 65537
 INDEXER_HEAD_DIM = 128
 GROUP_SIZE = 4
 TOPK = 512
@@ -45,7 +46,7 @@ class NativeDecodeSchedule:
         li = {
             "cu_seqlens_q": self.cu_q_li,
             "seqused_k": groups,
-            "cmp_residual_k": torch.bitwise_and(length, 3),
+            "cmp_residual_k": length - groups * GROUP_SIZE,
             "layout_q": "TND",
             "layout_k": "PA_BBND",
             "mask_mode": 3,
@@ -113,7 +114,11 @@ class NativeDecodeSchedule:
 
 
 def split_page_table(manager_table, pages_per_block):
-    """Map each 640-token manager page to five 128-token GBSA pages."""
+    """Expand physical pages, preserving negative padding and local page zero."""
+    if pages_per_block < 1:
+        raise ValueError("Expected a positive number of GBSA pages per manager block")
+    if pages_per_block == 1:
+        return manager_table.to(torch.int32).contiguous()
     offsets = torch.arange(pages_per_block, dtype=torch.int32, device=manager_table.device)
     table = manager_table.to(torch.int32).unsqueeze(-1)
     return torch.where(table >= 0, table * pages_per_block + offsets, -1).flatten(1)

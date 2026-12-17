@@ -19,3 +19,23 @@ def test_sparse_topk_is_independent_of_capture_padding():
     torch.testing.assert_close(eager, graph)
     reference = scores.argsort(dim=-1, descending=True, stable=True)[..., :512]
     torch.testing.assert_close(eager, reference)
+
+
+def test_prefill_tile_uses_host_boundary_without_scalar_reads(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp.qsa_sparse import _selected_tokens
+
+    q = torch.zeros(2, 4, 2)
+    groups = torch.zeros(2, 4, 1, 2)
+    table = torch.tensor([1, 0])
+
+    def reject_item(*args):
+        raise AssertionError("unexpected scalar read")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(torch.Tensor, "item", reject_item)
+        prefix, mask = _selected_tokens(q, groups, table, torch.tensor([8, 9]), 4, 8, 9)
+        sparse, valid = _selected_tokens(q, groups, table, torch.tensor([11, 12]), 4, 8, 12)
+    assert prefix.shape == (2, 10)
+    assert mask.sum(1).tolist() == [9, 10]
+    assert sparse[0, valid[0]].tolist() == list(range(8))
+    assert sparse[1, valid[1]].tolist() == [*range(8), 12]

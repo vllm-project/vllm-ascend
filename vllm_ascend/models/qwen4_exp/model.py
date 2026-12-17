@@ -45,9 +45,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendVLPreprocessMixin,
 )
 from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
-from vllm_ascend.ops.triton.qwen4_exp import hc as triton_hc
 
-from . import ops as torch_hc
 from . import (
     ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
 )
@@ -62,7 +60,10 @@ if TYPE_CHECKING:
 # Keep the upstream model and weight loader authoritative. HyperConnection's
 # CUDA glue functions are module globals, so replace them before importing the
 # model classes that instantiate GatedResidual.
-hc_ops = torch_hc if use_qwen4_compatibility_backend() else triton_hc
+if use_qwen4_compatibility_backend():
+    from . import ops as hc_ops
+else:
+    from vllm_ascend.ops.triton.qwen4_exp import hc as hc_ops
 upstream_hc.grouped_gemma_rmsnorm = hc_ops.grouped_gemma_rmsnorm
 upstream_hc.hc_combine = hc_ops.hc_combine
 upstream_hc.hc_combine_norm = hc_ops.hc_combine_norm
@@ -105,15 +106,6 @@ def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
 
 upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter
 upstream_model.sp_shard = sp_shard
-if use_qwen4_compatibility_backend():
-    from vllm_ascend._310p.models.qwen4_exp import ple as ple_310
-    from vllm_ascend._310p.models.qwen4_exp import ple_embedding as ple_embedding_310
-
-    ple_embedding_310.register_310p_ple_embedding()
-
-    upstream_ple.ple_ngram_ids = ple_310.ple_ngram_ids
-    upstream_ple.ple_gate = ple_310.ple_gate
-
 upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard

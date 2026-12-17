@@ -687,7 +687,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             if (
                 desc.cg_mode == CUDAGraphMode.FULL
                 and desc.num_tokens != num_tokens
-                and getattr(state, "uses_sparse_qsa_graph", False)
+                and getattr(state, "uses_qsa_graph", False)
                 and not (
                     num_tokens == num_reqs
                     and desc.num_tokens == desc.num_reqs
@@ -933,7 +933,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-        if getattr(self.model_state, "uses_sparse_qsa_graph", False) is True:
+        if getattr(self.model_state, "uses_qsa_graph", False) is True:
             self.model_state.configure_qsa_padding(
                 self.compilation_config.decode_cudagraph_capture_request_sizes or [], kv_cache_config.num_blocks
             )

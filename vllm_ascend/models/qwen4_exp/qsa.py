@@ -1922,7 +1922,11 @@ upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
 QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
-if not getattr(qsa_indexer.build_qsa_metadata, "_qwen4_310p", False):
+if use_qwen4_compatibility_backend():
+    from vllm_ascend._310p.models.qwen4_exp.qsa_metadata import build_qsa_metadata
+
+    qsa_indexer.build_qsa_metadata = build_qsa_metadata
+else:
     qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
@@ -2133,7 +2137,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.indexer.configure_cache_format(indexer_format)
         if use_310p_fp16:
             self.kv_cache_torch_dtype = torch.float16
-            if self._exceeds_indexer_budget_310 or self._use_native_qsa_310:
+            if self._needs_indexer_cache:
                 self.indexer.indexer_dtype = torch.float16
                 self.indexer.raw_key_cache.dtype = torch.float16
                 self.indexer.compressed_key_cache.dtype = torch.float16
@@ -2403,10 +2407,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         gate_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         is_mtp = getattr(self, "is_mtp_qsa", False) or self.layer_name.startswith("mtp.")
-        if is_mtp and use_qwen4_compatibility_backend():
-            from vllm_ascend._310p.models.qwen4_exp.qsa import project_mtp_qkv_gate
-
-            return project_mtp_qkv_gate(self, qkv, positions, gate_out)
         # MTP FULL graph reuses the temporary rotary-cache workspace, so keep
         # the graph-safe decomposition for the draft layer.
         if is_mtp or not self._main_fused_norm_rope_eligible(qkv, positions):
@@ -2600,6 +2600,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if projected_gate is None:
                 raise RuntimeError("Fused QSA preparation requires an output gate")
 
+        if query is None or key is None or value is None:
+            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
+
         if use_qwen4_compatibility_backend():
             from vllm_ascend._310p.models.qwen4_exp.qsa import run_paged_qsa
 
@@ -2607,9 +2610,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata
             )
             return
-
-        if query is None or key is None or value is None:
-            raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
 
         # The indexer consumes hidden states, not the OSCAR-rotated Q/K/V.
         pcp_context = getattr(side_metadata, "pcp_context", None)

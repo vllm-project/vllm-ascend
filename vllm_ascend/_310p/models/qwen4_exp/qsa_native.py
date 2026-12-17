@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in 310P QSA sparse prefill and single-query ACLGraph decode."""
+"""Opt-in 310P QSA single-query Eager and ACLGraph decode."""
 
 import cann_ops_transformer_qwen4_transformer  # noqa: F401
 import torch
@@ -14,7 +14,9 @@ from .native_decode_schedule import (
     INDEXER_WEIGHT,
     MAIN_HEAD_DIM,
     MAIN_SOFTMAX_SCALE,
+    MAX_NATIVE_CONTEXT,
     TOPK,
+    split_page_table,
 )
 from .qsa_cache import (
     _page_major_index_cache,
@@ -50,7 +52,7 @@ def select_groups(query, cache, table, visible, final_length):
     table = table[:pages].to(torch.int32).contiguous()
     # The existing 310P cache can use smaller kernel pages. Repage only
     # this request's live indices and keep the final padded rows invisible.
-    if page not in (128, 160) or not cache.is_contiguous():
+    if not _supports_direct_group_pages(cache):
         native_page = 128
         rows = cache.index_select(0, table.long()).flatten(0, 1)[:compressed_length]
         padding = -compressed_length % native_page
@@ -102,11 +104,8 @@ def native_attention(
     if page_size % GBSA_PAGE:
         raise ValueError(f"QSA cache page size {page_size} is incompatible with GBSA")
     ratio = page_size // GBSA_PAGE
-    table = page_table.to(torch.int32).view(1, -1).contiguous()
+    table = split_page_table(page_table.view(1, -1), ratio)
     if ratio > 1:
-        base = table[..., None] * ratio
-        table = torch.where(base >= 0, base + torch.arange(ratio, device=key.device), -1)
-        table = table.to(torch.int32).flatten(1)
         key = key.view(-1, GBSA_PAGE, num_kv_heads, head_dim)
         value = value.view_as(key)
     used_pages = (final_length + GBSA_PAGE - 1) // GBSA_PAGE
@@ -174,44 +173,32 @@ def native_decode(
     cache,
     output,
     scale,
+    *,
+    group_update=None,
 ):
-    from .native_decode_schedule import NativeDecodeSchedule, batch_pages, split_page_table
+    from .native_decode_schedule import NativeDecodeSchedule, batch_pages
 
     pos = inputs.positions
     main_slot, kv_rows, group_rows = inputs.main_slots, inputs.kv_rows, inputs.group_rows
     physical_groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
-    groups = physical_groups.flatten(0, 1)
-    rope_cache = indexer.raw_key_cache.rope_position_cache
-    packed = None
-    if rope_cache is not None:
-        raw_key_cache = indexer.raw_key_cache
-        storage = _page_major_index_cache(raw_key_cache.kv_cache)
-        if (
-            storage.is_contiguous()
-            and storage.dtype == token_key.dtype
-            and storage.dtype in (torch.float16, torch.bfloat16)
-            and raw_key_cache.rope_position_offset == token_key.shape[-1]
-            and storage.shape[-1] == token_key.shape[-1] + 12
-        ):
-            packed = storage.view(-1, 1, storage.shape[-1])
-    if packed is not None:
-        # Preserve the three int64 MRoPE positions as bytes in the packed row.
-        rope_bytes = position_row[:, None, :].to(torch.int64).contiguous().view(packed.dtype)
-        packed.index_copy_(0, raw_slot, torch.cat((token_key, rope_bytes), dim=-1))
-    else:
-        _write_graph_slots(_page_major_index_cache(indexer.raw_key_cache.key_cache), raw_slot, token_key)
-        if rope_cache is not None:
-            _write_graph_slots(
-                _page_major_index_cache(rope_cache), raw_slot, position_row[:, None, :].to(rope_cache.dtype)
-            )
-
     main_page, kv_heads, head_dim = cache[0].shape[1:]
     group_page = physical_groups.shape[1]
     batch = pos.numel()
     capacity = inputs.context_capacity or kv_rows.numel() // batch
     if (
         index_query.shape != (batch, INDEXER_Q_HEADS, INDEXER_HEAD_DIM)
-        or capacity > 65537
+        or token_key.shape != (batch, 1, INDEXER_HEAD_DIM)
+        or query.ndim != 3
+        or query.shape[0] != batch
+        or query.shape[-1] != MAIN_HEAD_DIM
+        or output.shape != query.shape
+        or kv_heads < 1
+        or query.shape[1] % kv_heads
+        or physical_groups.shape[-1] != INDEXER_HEAD_DIM
+        or key.shape != (batch, kv_heads, MAIN_HEAD_DIM)
+        or value.shape != key.shape
+        or cache[1].shape != cache[0].shape
+        or capacity > MAX_NATIVE_CONTEXT
         or head_dim != MAIN_HEAD_DIM
         or scale != MAIN_SOFTMAX_SCALE
     ):
@@ -255,12 +242,38 @@ def native_decode(
             gather_kv, table = batch_pages(kv_rows, batch, GBSA_PAGE)
         native_schedules[schema] = schedule, schedule.prepare(pos + 1), index_table, table, gather_rows, gather_kv
     schedule, prepared, index_table, table, gather_rows, gather_kv = native_schedules[schema]
+    rope_cache = indexer.raw_key_cache.rope_position_cache
+    packed = None
+    if rope_cache is not None:
+        raw_key_cache = indexer.raw_key_cache
+        storage = _page_major_index_cache(raw_key_cache.kv_cache)
+        if (
+            storage.is_contiguous()
+            and storage.dtype == token_key.dtype
+            and storage.dtype in (torch.float16, torch.bfloat16)
+            and raw_key_cache.rope_position_offset == token_key.shape[-1]
+            and storage.shape[-1] == token_key.shape[-1] + 12
+        ):
+            packed = storage.view(-1, 1, storage.shape[-1])
+    if packed is not None:
+        # Preserve the three int64 MRoPE positions as bytes in the packed row.
+        rope_bytes = position_row[:, None, :].to(torch.int64).contiguous().view(packed.dtype)
+        packed.index_copy_(0, raw_slot, torch.cat((token_key, rope_bytes), dim=-1))
+    else:
+        _write_graph_slots(_page_major_index_cache(indexer.raw_key_cache.key_cache), raw_slot, token_key)
+        if rope_cache is not None:
+            _write_graph_slots(
+                _page_major_index_cache(rope_cache), raw_slot, position_row[:, None, :].to(rope_cache.dtype)
+            )
+
+    if group_update is not None:
+        _write_graph_slots(physical_groups, *group_update)
     _write_graph_slots(cache[0], main_slot, key)
     _write_graph_slots(cache[1], main_slot, value)
     cache_k, cache_v = (t.flatten(0, 1) for t in cache)
     index_keys = physical_groups
     if gather_rows is not None:
-        index_keys = groups.index_select(0, gather_rows).view(-1, 128, 1, index_query.shape[-1])
+        index_keys = physical_groups.flatten(0, 1).index_select(0, gather_rows).view(-1, 128, 1, index_query.shape[-1])
     if gather_kv is not None:
         cache_k = cache_k.index_select(0, gather_kv)
         cache_v = cache_v.index_select(0, gather_kv)

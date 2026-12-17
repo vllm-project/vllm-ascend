@@ -308,3 +308,144 @@ def test_torch_graph_rejects_page_tables_before_cache_access(compact):
     row = QSADecodeRow(*(torch.zeros(1, dtype=torch.long) for _ in range(5)), **compact)
     with pytest.raises(ValueError, match="native schedule"):
         qsa_sparse._graph_sparse_chunk(*([None] * 8), row, 1 / 16, 2048, None)
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 3, 4, 5])
+def test_gbsa_page_expansion_preserves_local_zero_and_padding(ratio):
+    table = torch.tensor([[2, 0, -1, 7]])
+    expected = [b * ratio + i if b >= 0 else -1 for b in table[0].tolist() for i in range(ratio)]
+    result = split_page_table(table, ratio)
+    assert result.is_contiguous()
+    torch.testing.assert_close(result, torch.tensor([expected], dtype=torch.int32))
+
+
+def test_qsa_mapping_uses_live_boundaries_and_preserves_padding(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import qsa_metadata
+
+    common = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 2, 3, 4]),
+        query_start_loc=torch.tensor([0, 1, 1, 4]),
+        num_actual_tokens=6,
+        _token_to_req_indices_cache=None,
+    )
+    buf = torch.full((7,), -1, dtype=torch.int32)
+    monkeypatch.setattr(
+        qsa_metadata.qsa_indexer, "_build_qsa_metadata_torch", lambda c, b: c._token_to_req_indices_cache
+    )
+    result = qsa_metadata.build_qsa_metadata(common, buf)
+    assert result.tolist() == [0, 2, 2, 2, 0, 0]
+    assert buf[-1].item() == -1
+    assert qsa_metadata.build_qsa_metadata(common, buf.clone()) is result
+
+
+def test_torch_qsa_writes_through_gapped_pages():
+    from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import TorchKVSelection
+
+    storage = torch.zeros(2, 2, 3, 1, 4)
+    cache = tuple(t[:, :2] for t in storage)
+    q = torch.ones(1, 1, 4)
+    out = torch.empty_like(q)
+    inputs = TorchKVSelection(torch.tensor([2]), torch.tensor([[2]]), torch.tensor([[True]]))
+    qsa_sparse._torch_paged_attention(q, q, q * 2, cache, out, inputs, 0.5)
+    torch.testing.assert_close(out, q * 2)
+    torch.testing.assert_close(storage[0, 1, :1], q)
+    torch.testing.assert_close(storage[1, 1, :1], out)
+    assert not storage[:, :, 2].any()
+
+
+def test_visible_group_expansion_handles_partial_and_empty_groups():
+    positions = torch.tensor([0, 2, 3, 4, 7, 9])
+    best = torch.tensor([[0, 1]]).expand(len(positions), -1)
+    tokens, valid = qsa_sparse._expand_visible_groups(best, positions, (positions + 1) // 4, 4)
+    for row, pos in enumerate(positions.tolist()):
+        assert tokens[row, valid[row]].tolist() == list(range(pos + 1))
+
+
+@pytest.mark.parametrize("pos", [2, 3, 4, 7])
+def test_ring_history_only_used_on_completed_groups(pos):
+    raw = torch.full((2, 5, 1, 2), float("nan"))
+    rope = torch.full((2, 5, 1, 3), -999, dtype=torch.long)
+    groups = torch.full((2, 3, 1, 2), 11.0)
+    complete = pos % 4 == 3
+    if complete:
+        raw[1, :3] = 2
+        rope[1, 0, 0] = torch.tensor([2, 4, 6])
+    token = torch.full((1, 1, 2), 6.0)
+    normalize = Mock(side_effect=lambda pooled, anchor: pooled)
+    idx = SimpleNamespace(
+        compress_ratio=4,
+        project_qk=lambda *_: (token, token),
+        normalize_compressed_keys=normalize,
+        raw_key_cache=SimpleNamespace(key_cache=raw[:, :4], rope_position_cache=rope[:, :4]),
+        compressed_key_cache=SimpleNamespace(kv_cache=groups[:, :2]),
+    )
+    row = QSADecodeRow(
+        torch.tensor([pos]), torch.tensor([1]), torch.tensor([pos]), torch.arange(8), torch.tensor([2, 3])
+    )
+    cache = (torch.zeros(2, 4, 1, 2), torch.zeros(2, 4, 1, 2))
+    axes = torch.tensor([[1], [3], [5]])
+    qsa_sparse._graph_sparse_chunk(
+        idx, token, axes, token, token, token, cache, torch.empty_like(token), row, 1.0, 8, None
+    )
+    pooled, anchor = normalize.call_args.args
+    assert torch.isfinite(pooled).all()
+    assert anchor.tolist() == ([[2, 4, 6]] if complete else [[1, 3, 5]])
+    assert (groups[1, pos // 4] == (3 if complete else 11)).all()
+    assert (raw[1, pos % 4] == 6).all() and rope[1, pos % 4, 0].tolist() == [1, 3, 5]
+    assert torch.isnan(raw[:, 4]).all() and (groups[:, 2] == 11).all()
+
+
+@pytest.mark.parametrize("heads,scale,capacity", [(3, 1 / 16, 512), (4, 0.2, 512), (4, 1 / 16, 65538)])
+def test_native_invalid_abi_preserves_all_caches(monkeypatch, heads, scale, capacity):
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer_qwen4_transformer", Mock())
+    from vllm_ascend._310p.models.qwen4_exp.qsa_native import native_decode
+
+    raw = torch.zeros(1, 4, 1, 128)
+    groups = torch.zeros(1, 128, 1, 128)
+    idx = SimpleNamespace(
+        raw_key_cache=SimpleNamespace(key_cache=raw, rope_position_cache=None),
+        compressed_key_cache=SimpleNamespace(kv_cache=groups),
+    )
+    z = torch.tensor([0])
+    row = QSADecodeRow(z, z, z, torch.arange(512), torch.arange(128), context_capacity=capacity)
+    q = torch.ones(1, 1, 256)
+    k = torch.zeros(4, 128, 1, 256)
+    v = torch.zeros_like(k)
+    token = torch.ones(1, 1, 128)
+    with pytest.raises(ValueError, match="four index heads"):
+        native_decode(
+            idx, row, {}, torch.ones(1, heads, 128), token, None, z, q, q, q, (k, v), q, scale, group_update=(z, token)
+        )
+    assert not any(t.any() for t in (raw, groups, k, v))
+
+
+def test_shared_prefill_layout_is_lazy_and_refreshed(monkeypatch):
+    raw = SimpleNamespace(
+        num_actual_tokens=3,
+        logical_positions=torch.tensor([0, 1, 0, -1]),
+        query_start_loc=torch.tensor([0, 2, 2, 3, 4]),
+        qsa_310_host_layout=None,
+    )
+    main = SimpleNamespace(slot_mapping=torch.tensor([2, 3, 4]), block_table=torch.tensor([[1], [0], [2], [0]]))
+    x = torch.zeros(3, 1, 1)
+    v = torch.tensor([2.0, 4.0, 6.0]).view_as(x)
+    out = torch.empty_like(x)
+    cache = (torch.zeros(3, 2, 1, 1), torch.zeros(3, 2, 1, 1))
+    read = Mock(wraps=qsa_sparse._host_layout)
+    monkeypatch.setattr(qsa_sparse, "_host_layout", read)
+    for _ in range(2):
+        qsa_sparse.eager_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
+        assert out.flatten().tolist() == [2.0, 3.0, 6.0]
+    assert read.call_count == 1
+    raw.qsa_310_host_layout = None
+    raw.logical_positions[1] = 0
+    qsa_sparse.eager_paged_qsa(None, None, None, x, x, v, cache, out, main, raw, None, 1.0, 2)
+    assert read.call_count == 2
+    assert out.flatten().tolist() == [2.0, 2.0, 6.0]
+
+
+def test_native_remainders_match_all_context_lengths():
+    pos = torch.arange(65537)
+    row = QSADecodeRow(pos, torch.zeros_like(pos), pos, pos, torch.zeros_like(pos))
+    result = native_slots(row, 4, 96, {})
+    assert torch.equal(result[2].flatten(), pos % 4 == 3)

@@ -177,7 +177,7 @@ def ple_conv(
             raise ValueError("PLE speculative query exceeds its cache capacity")
         rows = token_indices[start:end].long() if token_indices is not None else slice(start, end)
         tokens = inputs[rows]
-        if slot == NULL_BLOCK_ID and not speculative:
+        if slot < NULL_BLOCK_ID or (slot == NULL_BLOCK_ID and not speculative):
             activated = torch.zeros_like(tokens)
         else:
             if slot != NULL_BLOCK_ID and has_history:
@@ -310,6 +310,12 @@ def register_ple_ops(upstream):
         if not getattr(layer.ple_embedding.ngram_embedding, "use_310p_graph_rows", False):
             upstream.qwen4_exp_amd_ple_ngram_ids(input_ids, query_start_loc, ngram_context, output, layer_name)
 
+    from .ple_embedding import register_310p_ple_embedding
+
+    register_310p_ple_embedding()
+    upstream.ple_conv = ple_conv
+    upstream.ple_ngram_ids = ple_ngram_ids
+    upstream.ple_gate = ple_gate
     upstream.Qwen4ExpNGramEmbedding = Ascend310PNGramEmbedding
     _ple_npu_lib = torch.library.Library("vllm", "IMPL", "PrivateUse1")
     _ple_npu_lib.impl("qwen4_exp_ple_gate", ple_gate)
@@ -344,7 +350,7 @@ def prepare_ple_decode(
 
 def prepare_ple_decode_offsets(metadata, accepted, scheduled):
     # A width-one row after verification reads the accepted history window.
-    offsets = [int(count) - 1 for count in accepted[scheduled == 1]]
+    offsets = [max(0, int(count) - 1) for count in accepted[scheduled == 1]]
     if any(offsets):
         for item in metadata.values():
             if isinstance(item, PleShortConvAttentionMetadata) and item.num_decodes:
@@ -356,6 +362,10 @@ def prepare_ple_graph_inputs(metadata, batch, buffers, query_len, capture, paddi
     rows = batch.num_reqs_after_padding
     if rows == 0 or tokens % rows or not 1 <= tokens // rows <= query_len:
         raise ValueError("310P Qwen4 Decode ACLGraph requires uniform query widths")
+    if not capture and not getattr(batch, "is_dummy", False) and hasattr(batch, "num_scheduled_tokens"):
+        scheduled = batch.num_scheduled_tokens[: batch.num_reqs]
+        if len(scheduled) != batch.num_reqs or np.any(np.asarray(scheduled) != tokens // rows):
+            raise ValueError("310P Qwen4 Decode ACLGraph requires uniform query widths")
     ple_inputs = tuple(t[:rows] for t in buffers)
     conv_slot, initial, accepted_offset = ple_inputs
     for item in metadata.values():

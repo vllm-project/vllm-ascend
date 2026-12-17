@@ -44,8 +44,11 @@ def native_slots(inputs, ratio, ring_width, schedule):
         history = (base[:, None] + (start[:, None] + offsets) % ring_width).flatten()
         if ratio == 4:
             # Logical positions are nonnegative. The history start can be negative.
-            index = torch.bitwise_right_shift(pos.to(torch.int32), 2).long()
-            complete = torch.bitwise_and(pos.to(torch.int32), 3) == 3
+            # Reuse the quotient to avoid a separate BitwiseAnd on 310P.
+            position = pos.to(torch.int32)
+            quotient = torch.bitwise_right_shift(position, 2)
+            complete = position - quotient * ratio == ratio - 1
+            index = quotient.long()
         else:
             index = pos // ratio
             complete = (pos + 1) % ratio == 0

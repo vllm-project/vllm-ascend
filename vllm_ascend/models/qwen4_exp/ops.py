@@ -63,11 +63,17 @@ def hc_combine(
     injection_logits: torch.Tensor,
     hc_count: int,
 ) -> torch.Tensor:
-    group_dim = residual.shape[-1] // hc_count
-    residual_grouped = residual.unflatten(-1, (hc_count, group_dim))
     injection = 2.0 * torch.sigmoid(injection_logits.float() / hc_count)
-    output = residual_grouped.float() + block_output.float().unsqueeze(-2) * injection.unsqueeze(-1)
-    return output.flatten(-2).to(residual.dtype)
+    return hc_combine_final(residual, block_output, injection, hc_count)
+
+
+def hc_combine_final(residual, block_output, injection, hc_count):
+    """Combine using final weights, with no second sigmoid."""
+    grouped = residual.unflatten(-1, (hc_count, -1)).float()
+    block = block_output.float().unsqueeze(-2)
+    if injection is not None:
+        block = block * injection.float().unsqueeze(-1)
+    return (grouped + block).flatten(-2).to(residual.dtype)
 
 
 def hc_combine_norm(

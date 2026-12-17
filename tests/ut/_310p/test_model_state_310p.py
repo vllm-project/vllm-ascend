@@ -751,14 +751,31 @@ def test_enforced_eager_preserves_prefill_flags():
     from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
     config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True), num_speculative_tokens=0)
-    with patch.object(AscendQwen4ExpModelState, "__init__", return_value=None):
+
+    def init(state, *args):
+        state.rope_state = SimpleNamespace()
+        state.qsa_prepared_input_adapter = SimpleNamespace(
+            _layers=(
+                SimpleNamespace(
+                    rotary_emb=SimpleNamespace(cos_sin_cache=torch.empty(32, 1)),
+                    indexer=SimpleNamespace(rotary_emb=SimpleNamespace(cos_sin_cache=torch.empty(24, 1))),
+                ),
+            )
+        )
+
+    with patch.object(AscendQwen4ExpModelState, "__init__", init):
         state = AscendQwen4Exp310ModelState(config, None, None, torch.device("cpu"))
     state.vllm_config = config
-    state.qsa_prepared_input_adapter = SimpleNamespace(_layers=(SimpleNamespace(layer_name="main"),))
+    indexer = SimpleNamespace(raw_key_cache=SimpleNamespace(prefix="raw"))
+    layer = SimpleNamespace(layer_name="main", indexer=indexer, is_mtp_qsa=False)
+    state.qsa_prepared_input_adapter = SimpleNamespace(_layers=(layer,))
+    assert state.rope_state.position_limit == 24
     assert not state.uses_sparse_qsa_graph
     batch = SimpleNamespace(is_prefilling_np=np.array([False, True]))
-    with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace()}):
+    raw = SimpleNamespace(qsa_310_host_layout="stale")
+    with patch.object(AscendQwen4ExpModelState, "prepare_attn", return_value={"main": SimpleNamespace(), "raw": raw}):
         metadata = state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
+    assert raw.qsa_310_host_layout is None
     assert metadata["main"].qsa_310_is_prefilling.tolist() == [False, True]
 
 
@@ -914,3 +931,114 @@ def test_qsa_padding_reservation_uses_largest_reachable_gap():
         state._fill_padding_rows(np.empty((4, 5)), 128, 128)
     state.configure_qsa_padding([1, 2, 3, 4], 100)
     assert state.qsa_padding_capacity == 0
+
+
+def test_ple_graph_transfer_uses_host_lookup_and_preserves_unused_rows():
+    from unittest.mock import Mock
+
+    from vllm_ascend._310p.models.qwen4_exp.ple_embedding import Ascend310PPLEHostEmbedding
+
+    layer = Ascend310PPLEHostEmbedding.__new__(Ascend310PPLEHostEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.graph_rows_310p = torch.full((3, 2, 4), -1.0)
+    rows = torch.ones(2, 2, 4)
+    layer._lookup_host_rows = Mock(return_value=rows)
+    ids = torch.arange(4).view(2, 2)
+    layer.stage_310p_graph_rows(ids, non_blocking=True)
+    layer._lookup_host_rows.assert_called_once_with(ids)
+    torch.testing.assert_close(layer.graph_rows_310p[:2], rows)
+    assert (layer.graph_rows_310p[2] == -1).all()
+
+
+@pytest.mark.parametrize("width", [384, 640])
+def test_manager_pages_exclude_padding_and_recheck_remaps(width):
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    indexer = SimpleNamespace(
+        compress_ratio=4,
+        raw_key_cache=SimpleNamespace(prefix="raw"),
+        compressed_key_cache=SimpleNamespace(prefix="groups", kv_cache=torch.empty(7, 1, width // 4, 2)),
+    )
+    layer = SimpleNamespace(
+        layer_name="main", indexer=indexer, kv_cache=(torch.empty(7, width, 1, 2),), _needs_indexer_cache=True
+    )
+    state.qsa_prepared_input_adapter = SimpleNamespace(_layers=(layer,))
+    config = SimpleNamespace(
+        num_blocks=7, kv_cache_groups=[SimpleNamespace(layer_names=[x]) for x in ("main", "raw", "groups")]
+    )
+    tables = [np.array([[1, 2, -1], [0, 0, 0], [0, 0, 0]]) for _ in range(3)]
+    batch = SimpleNamespace(block_tables_np=tables, num_reqs=2, num_scheduled_tokens=[1, 0], seq_lens_np=[width + 4, 0])
+    state._validate_qsa_pages(batch, config)
+    for i, col in enumerate([1, 0, 1]):
+        for bad in (0, -1, 7):
+            tables[i][0, col] = bad
+            with pytest.raises(ValueError, match="manager page"):
+                state._validate_qsa_pages(batch, config)
+        tables[i][0, col] = 3
+    state._validate_qsa_pages(batch, config)
+
+
+def test_ple_rejects_mixed_verify_before_buffer_mutation():
+    from vllm_ascend._310p.models.qwen4_exp.ple import commit_decode_history, prepare_ple_graph_inputs
+
+    batch = SimpleNamespace(
+        num_tokens_after_padding=3, num_reqs_after_padding=3, num_reqs=3, num_scheduled_tokens=np.array([2, 1, 0])
+    )
+    buffers = tuple(torch.full((3,), 77) for _ in range(3))
+    with pytest.raises(ValueError, match="uniform"):
+        prepare_ple_graph_inputs({}, batch, buffers, 2, False, None)
+    assert all((buf == 77).all() for buf in buffers)
+    state = torch.arange(12).reshape(3, 4, 1)
+    commit_decode_history(state, torch.tensor([2, 1, 0]), [1, 0, 1], 3)
+    assert state.flatten().tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 11]
+
+
+def test_short_qsa_padding_uses_private_pages():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4))
+    state._graph_arange = torch.arange(4)
+    state._graph_qsa_capacity = 4
+    state._graph_query_len = 1
+    state._graph_qsa_layers = [
+        SimpleNamespace(
+            layer_name="main",
+            kv_cache=(torch.zeros(6, 4, 1, 1),),
+            indexer=SimpleNamespace(raw_key_cache=SimpleNamespace(prefix="raw")),
+        )
+    ]
+    state.configure_qsa_padding([1, 4], 4)
+    state._init_qsa_graph_inputs()
+    batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([2, 1]))
+    metadata = dict(
+        main=SimpleNamespace(slot_mapping=torch.tensor([5, 8]), block_table=torch.tensor([[1], [2]])),
+        raw=SimpleNamespace(logical_positions=torch.tensor([1, 0]), token_to_req=torch.tensor([0, 1])),
+    )
+    selection = state._stage_visible_kv(batch, metadata, 4, 2)
+    assert selection.slots.tolist() == [5, 8, 16, 20]
+    assert selection.indices[2:].tolist() == [[16] * 4, [20] * 4]
+    assert selection.visible[2:].sum().item() == 2
+
+
+@pytest.mark.parametrize("accepted", [1, 2])
+def test_ple_mixed_eager_verify_preserves_empty_row(accepted):
+    from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv
+
+    state = torch.arange(16, dtype=torch.float32).reshape(4, 4, 1)
+    original = state.clone()
+    inputs = torch.tensor([[50.0], [51.0], [52.0]])
+    residual = torch.zeros_like(inputs)
+    ple_conv(
+        inputs=inputs,
+        residual=residual,
+        conv_state=state,
+        conv_weights=torch.ones(1, 4),
+        state_indices=torch.tensor([2, 1, -1]),
+        outer_residual=None,
+        mode="spec",
+        dilation=1,
+        query_start_loc=torch.tensor([0, 2, 3, 3]),
+        num_accepted_tokens=torch.tensor([accepted, 1, 0]),
+        spec_query_len=2,
+    )
+    assert state[2, :, 0].tolist() == [8 + accepted, 9 + accepted, 50, 51]
+    assert state[1, :, 0].tolist() == [5, 6, 52, 7]
+    torch.testing.assert_close(state[[0, 3]], original[[0, 3]])

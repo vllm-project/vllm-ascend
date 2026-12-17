@@ -64,6 +64,9 @@ def test_block_table_expands_logical_blocks_to_310p_kernel_blocks(_pin_memory) -
     )
     block_tables.append_block_ids(0, ([7],), overwrite=True)
     assert block_tables.block_tables_cpu[0][0, :2].tolist() == [14, 15]
+    for page in (0, -1):
+        block_tables.append_block_ids(0, ([page],), overwrite=True)
+        assert block_tables.block_tables_cpu[0][0, :2].tolist() == [page, page]
 
 
 @pytest.mark.skipif(

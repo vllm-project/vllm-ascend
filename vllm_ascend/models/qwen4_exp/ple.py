@@ -412,9 +412,8 @@ def patch_upstream_ple_short_conv() -> None:
     # The AMD PLE class binds this function at module import time.  Replace
     # only that model-local binding; other platforms keep the upstream kernel.
     if use_qwen4_compatibility_backend():
-        from vllm_ascend._310p.models.qwen4_exp.ple import ple_conv, register_ple_ops
+        from vllm_ascend._310p.models.qwen4_exp.ple import register_ple_ops
 
-        upstream_ple_layer.ple_conv = ple_conv
         register_ple_ops(upstream_ple_layer)
     else:
         upstream_ple_layer.ple_conv = _ple_conv_ascend
