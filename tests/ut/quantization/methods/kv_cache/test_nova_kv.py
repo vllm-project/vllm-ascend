@@ -4,8 +4,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from examples.nova_kv.calibrate import fit_head, load_layer
-from vllm_ascend.quantization.methods.kv_cache.nova_kv import capture
 from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import NovaCodec, cache_views, packet_bytes
 
 
@@ -86,45 +84,3 @@ def test_packet_geometry_and_allocation():
     spec.page_size_bytes = size - 2
     with pytest.raises(ValueError, match="smaller"):
         cache_views(raw[: size - 2], spec, 128)
-
-
-def test_calibration_uses_full_moments_for_paired_reservoir(monkeypatch, tmp_path):
-    monkeypatch.setattr(capture, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(capture, "get_tensor_model_parallel_world_size", lambda: 1)
-    collector = capture.NovaCapture("model.layers.3.attn", SimpleNamespace(capture_path=tmp_path, sample_tokens=256))
-    key = torch.randn(301, 1, 8).bfloat16()
-    query = torch.randn(301, 2, 8).bfloat16()
-    out = torch.randn_like(query)
-    for s in (slice(0, 250), slice(250, None)):
-        collector.add(query[s], key[s], -key[s], out[s].flatten(1))
-    sample = torch.load(tmp_path / "layer_03_rank_0.pt", weights_only=True)
-    assert sample["seen"] == 301 and len(sample["key"]) == 256
-    assert torch.equal(-sample["key"], sample["value"])
-    o = out.double().reshape(-1, 8)
-    torch.testing.assert_close(sample["output_moment"][0], o.T @ o)
-    torch.testing.assert_close(sample["key_sum"], key.double().sum(0))
-    moments = {k: sample[k][0] for k in ("query_moment", "output_moment", "key_sum", "key_moment")}
-    head = fit_head(sample["key"][:, 0], sample["value"][:, 0], **moments, seen=301, iterations=1, device="cpu", seed=0)
-    for name in ("codebooks", "value_codebooks"):
-        assert head[name].dtype == torch.float16 and head[name].shape == (2, 256, 4)
-    torch.testing.assert_close(head["key_transform"] @ head["key_inverse"], torch.eye(8, dtype=torch.double))
-    basis = head["value_transform"]
-    gram = basis.T @ o.T @ o @ basis
-    torch.testing.assert_close(gram, gram.diagonal().diag())
-
-
-def test_balanced_sampling_keeps_full_position_counts(tmp_path):
-    paths = [tmp_path / "a", tmp_path / "b"]
-    for root, seen in zip(paths, (300, 900), strict=True):
-        root.mkdir()
-        sample = {"tp_size": 1, "seen": seen, "key": torch.ones(256, 1, 8), "value": torch.zeros(256, 1, 8)}
-        for name in ("key_sum", "key_moment", "output_moment", "query_moment"):
-            sample[name] = torch.tensor([seen])
-        torch.save(sample, root / "layer_03_rank_0.pt")
-    key, value, seen, moments = load_layer(paths, "layer_03")
-    assert key.shape == value.shape == (512, 1, 8)
-    assert seen == 1200 and moments["query_moment"].item() == seen
-    sample["tp_size"] = 2
-    torch.save(sample, paths[1] / "layer_03_rank_0.pt")
-    with pytest.raises(ValueError, match="Missing tensor parallel"):
-        load_layer(paths, "layer_03")

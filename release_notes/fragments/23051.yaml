@@ -7,4 +7,4 @@ entries:
       nova_kv.artifact_path in additional configuration with Model Runner V2.
       Both keys and values use four-dimensional vector quantization with
       independent FP16 codebooks. Historical tokens have no retained BF16
-      window. Recalibrate legacy scalar-value artifacts before serving.
+      window. Supply v2 artifacts from offline calibration.

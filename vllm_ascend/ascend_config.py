@@ -48,21 +48,14 @@ _MEGA_MOE_SUPPORTED = None
 class NovaKVConfig:
     """Experimental windowless NOVA-KV for calibrated full-attention layers."""
 
-    artifact_path: str | None = None
-    capture_path: str | None = None
-    sink_tokens: int = 0
-    recent_tokens: int = 0
+    artifact_path: str
     codec_batch_size: int = 256
-    sample_tokens: int = 131072
-    bf16_layers: tuple[int, ...] = ()
 
     def __post_init__(self):
-        if bool(self.artifact_path) == bool(self.capture_path):
-            raise ValueError("nova_kv requires exactly one of artifact_path and capture_path")
-        if self.sink_tokens or self.recent_tokens or self.bf16_layers:
-            raise ValueError("NOVA-KV requires zero sink/recent tokens and no BF16 layers")
-        if self.codec_batch_size < 1 or self.sample_tokens < 256:
-            raise ValueError("NOVA-KV requires codec_batch_size >= 1 and sample_tokens >= 256")
+        if not self.artifact_path.strip():
+            raise ValueError("NOVA-KV requires a non-empty artifact_path")
+        if self.codec_batch_size < 1:
+            raise ValueError("NOVA-KV requires codec_batch_size >= 1")
 
 
 @config(config=ConfigDict(frozen=True, extra="forbid"))

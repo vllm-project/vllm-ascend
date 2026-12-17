@@ -1327,9 +1327,9 @@
 # NOVA-KV (worker/patch_nova_kv.py)
 # Target: vllm.model_executor.layers.attention.attention.Attention.__init__
 # Why: the upstream constructor accepts a backend but cannot select it
-# from a per-model additional config or collect calibration statistics.
-# How: wrap initialization for opt-in Qwen full attention and instrument
-# eager native attention during capture. Leave draft and recurrent layers alone.
+# from a per-model additional config.
+# How: select the backend for opt-in Qwen full attention at initialization.
+# Draft and recurrent layers retain their native implementations.
 # Related PR: https://github.com/vllm-project/vllm-ascend/pull/23051
 # Future plan: remove the wrapper when upstream exposes per-layer backend
-# selection and calibration callbacks.
+# selection.

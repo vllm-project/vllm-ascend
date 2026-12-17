@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NOVA-KV calibration artifacts and packed cache codec."""
+"""NOVA-KV inference limits and packed cache codec."""
 
 MAX_DECODE_REQUESTS = 32
 MAX_CONTEXT_TOKENS = 262144

@@ -56,11 +56,11 @@ def test_unsupported_configuration(monkeypatch, v2, batch, length, tokens):
         patch.nova_init(SimpleNamespace(), 4, 256, 0.0625)
 
 
-def test_capture_requires_unique_shard_writers():
+def test_unsupported_speculative_method():
     config = make_config()
-    config.parallel_config.data_parallel_size = 2
-    with pytest.raises(ValueError, match="single data-parallel"):
-        patch._validate(config, patch.NovaKVConfig(capture_path="/capture"))
+    config.speculative_config = SimpleNamespace(method="ngram")
+    with pytest.raises(ValueError, match="Qwen MTP"):
+        patch._validate(config)
 
 
 def test_mtp_capture_requires_uniform_batches():

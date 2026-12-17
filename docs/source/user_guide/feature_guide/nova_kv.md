@@ -24,51 +24,29 @@ KV transfer, context parallelism, FlashComm sequence parallelism, NZ KV layout,
 cross-layer KV sharing, sliding windows, ALiBi, attention sinks and logits soft
 caps are unsupported. Do not combine this mode with other KV quantizers.
 
-## Capture and calibrate
+## Prepare offline artifacts
 
-Start a BF16 capture server. Use a fresh, access-controlled directory for
-each model and calibration run. Capture requires eager execution, DP1, PP1,
-unreplicated KV heads, no prefix caching and no speculative decoding.
+Calibrate the exact model checkpoint offline. The serving plugin consumes
+precomputed artifacts. It does not collect activations or train codebooks.
+Use trusted PyTorch files named `layer_NN.pt`, with the zero-based model
+layer index padded to at least two digits, for every target full-attention
+layer. For example, the fourth model layer uses `layer_03.pt`.
 
-```bash
-vllm serve /models/Qwen3.5 \
-  --tensor-parallel-size 2 --dtype bfloat16 \
-  --no-enable-prefix-caching --enforce-eager \
-  --additional-config '{"nova_kv":{"capture_path":"/data/nova-capture","sample_tokens":131072}}'
-```
+Each file is a dictionary with `format_version=2`, `vvq_variant="paper_vq_us"`,
+`codebook_format="float16"` and `center_precision="direct_fp16"`. The tensors
+must be finite, in global KV head order before tensor-parallel sharding.
+Here `H` is the number of KV heads and `D` is 256.
 
-Send representative requests, including long prefixes from outside the
-evaluation set. Capture saves a paired K/V reservoir and FP64 query, key and
-attention-output statistics per full-attention layer and TP rank. Statistics
-cover all observed tokens. The reservoir bounds the number used for clustering.
-Capture synchronizes activations to the host and writes snapshots to disk.
-It is intended for offline use. Treat these snapshots as sensitive data.
+| Tensor | Shape | Use |
+| --- | --- | --- |
+| `key_mean` | `[H, D]` | Center keys |
+| `key_transform`, `key_inverse` | `[H, D, D]` | Transform and reconstruct keys |
+| `value_transform` | `[H, D, D]` | Orthogonal value transform |
+| `codebooks`, `value_codebooks` | `[H, D/4, 256, 4]` | Independent FP16 K and V centers |
 
-Stop capture before fitting. Run the following from the repository root
-with vLLM Ascend installed. Use `--device npu:0` to run clustering on an NPU.
-
-```bash
-python examples/nova_kv/calibrate.py --capture /data/nova-capture \
-  --output /data/nova-artifacts --device cpu --iterations 25
-```
-
-For balanced long-context calibration, capture each trajectory separately
-with the same reservoir size. Pass all directories after one `--capture` flag.
-For example, 32 captures of at least 4,096 tokens each with `sample_tokens`
-set to 4,096 yield 131,072 sampled vectors per head. The fitter pools the
-full moments by token count. Keep the model and TP layout fixed.
-
-The fitter centers K and derives its transform from the query second moment
-and centered key covariance. V uses the eigenbasis of the attention output
-second moment. Each side is RMS-normalized and clustered independently in
-four-dimensional groups. The fitter stores the resulting centers directly
-in FP16. Encoding and reconstruction use the same centers. The inference
-path rounds the mean and transforms through BF16.
-
-Each layer needs a matching `layer_NN.pt` v2 artifact. Regenerate scalar-value
-or asymmetric artifacts before serving. The sample reconstruction errors
-in `calibration_metrics.json` are a calibration sanity check. Evaluate task
-quality separately on held-out requests.
+The loader rounds the floating-point mean and transforms through BF16.
+Encoding and reconstruction use the same FP16 centers. Regenerate legacy
+scalar-value or asymmetric artifacts before serving.
 
 ## Serve with compressed history
 
@@ -81,16 +59,13 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve /models/Qwen3.5 \
   --additional-config '{"nova_kv":{"artifact_path":"/data/nova-artifacts"}}'
 ```
 
-Set exactly one of the two paths. Omitting `nova_kv` preserves native attention.
+Omitting `nova_kv` preserves native attention. When enabled, only these two
+options are accepted. Remove any offline calibration or window settings.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `capture_path` | unset | Destination for offline BF16 statistics and samples |
-| `artifact_path` | unset | Directory containing matching v2 K/V codebooks |
-| `sample_tokens` | 131072 | Reservoir size per layer and rank, at least 256 |
+| `artifact_path` | required | Directory containing matching v2 K/V codebooks |
 | `codec_batch_size` | 256 | Positive chunk size for the reference encoder |
-| `sink_tokens`, `recent_tokens` | 0 | Only zero is supported |
-| `bf16_layers` | `[]` | Only the empty list is supported |
 
 ## Storage and execution
 

@@ -35,7 +35,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
-| `nova_kv` | dict | `None` | Experimental windowless NOVA-KV 2-bit K/V vector quantization for Qwen3.5. See [NOVA-KV](../feature_guide/nova_kv.md). |
+| `nova_kv` | dict | `None` | Experimental windowless NOVA-KV 2-bit K/V vector quantization for Qwen3.5. Requires offline v2 codebooks in `artifact_path`. See [NOVA-KV](../feature_guide/nova_kv.md). |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
