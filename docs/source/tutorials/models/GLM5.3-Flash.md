@@ -1702,7 +1702,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
               "kv_port": "30000",
               "kv_connector_extra_config": {
                 "transfer_backend": "memfabric",
-                "memfabric_transfer_protocol": "sdma",
+                "memfabric_transfer_protocol": "device_rdma",
                 "prefill": {
                   "dp_size": 1,
                   "tp_size": 1,
@@ -1748,7 +1748,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
               "kv_port": "36580",
               "kv_connector_extra_config": {
                 "transfer_backend": "memfabric",
-                "memfabric_transfer_protocol": "sdma",
+                "memfabric_transfer_protocol": "device_rdma",
                 "prefill": {
                   "dp_size": 1,
                   "tp_size": 1,
