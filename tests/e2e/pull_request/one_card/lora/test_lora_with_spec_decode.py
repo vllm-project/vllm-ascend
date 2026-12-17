@@ -11,8 +11,6 @@ import torch
 from vllm import LLM, SamplingParams
 from vllm.lora.request import LoRARequest
 
-from tests.e2e.conftest import create_test_llm
-
 LORA_TEST_PROMPT_MAP: dict[str, str] = {}
 
 LORA_TEST_PROMPT_MAP["vllm-ascend/qwen-linear-algebra-coder"] = """
@@ -83,7 +81,7 @@ def test_batch_inference_correctness(
     del ref_llm
 
     # speculative decoding
-    lora_spec_llm = create_test_llm(
+    lora_spec_llm = LLM(
         model=model_name,
         trust_remote_code=True,
         tensor_parallel_size=tp_size,

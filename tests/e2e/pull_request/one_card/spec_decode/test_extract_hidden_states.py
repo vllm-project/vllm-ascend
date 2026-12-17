@@ -37,11 +37,9 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from vllm import SamplingParams
+from vllm import LLM, SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1 import example_hidden_states_connector
 from vllm.inputs import TokensPrompt
-
-from tests.e2e.conftest import create_test_llm
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -217,7 +215,7 @@ def test_extract_hidden_states(case: ExtractHiddenStatesCase, sampling_config, m
         if case.skip_tokenizer_init:
             llm_kwargs["skip_tokenizer_init"] = True
 
-        llm = create_test_llm(**llm_kwargs)
+        llm = LLM(**llm_kwargs)
 
         outputs = llm.generate(generate_inputs, sampling)
         hidden_size = llm.llm_engine.model_config.get_hidden_size()

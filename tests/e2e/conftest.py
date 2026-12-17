@@ -1128,12 +1128,6 @@ def _normalize_score_inputs(text_1: str | list[str], text_2: str | list[str]) ->
     return list(text_1), list(text_2)
 
 
-def create_test_llm(**kwargs: Any) -> LLM:
-    """Apply the current test's speculative environment while starting the engine."""
-    with _spec_decode_llm_env(kwargs.get("speculative_config")):
-        return LLM(**kwargs)
-
-
 def _run_vllm_runner_dp_worker(
     conn,
     llm_kwargs: dict[str, Any],
@@ -1284,23 +1278,24 @@ class VllmRunner:
         if data_parallel_size > 1:
             raise ValueError("VllmRunner does not support `data_parallel_size > 1`; use `DPVllmRunner` instead.")
 
-        self.model = create_test_llm(
-            model=model_name,
-            runner=runner,
-            convert=convert,
-            tokenizer=tokenizer_name,
-            tokenizer_mode=tokenizer_mode,
-            trust_remote_code=True,
-            dtype=dtype,
-            enforce_eager=enforce_eager,
-            disable_log_stats=disable_log_stats,
-            tensor_parallel_size=tensor_parallel_size,
-            max_model_len=max_model_len,
-            block_size=block_size,
-            enable_chunked_prefill=enable_chunked_prefill,
-            quantization=quantization,
-            **kwargs,
-        )
+        with _spec_decode_llm_env(kwargs.get("speculative_config")):
+            self.model = LLM(
+                model=model_name,
+                runner=runner,
+                convert=convert,
+                tokenizer=tokenizer_name,
+                tokenizer_mode=tokenizer_mode,
+                trust_remote_code=True,
+                dtype=dtype,
+                enforce_eager=enforce_eager,
+                disable_log_stats=disable_log_stats,
+                tensor_parallel_size=tensor_parallel_size,
+                max_model_len=max_model_len,
+                block_size=block_size,
+                enable_chunked_prefill=enable_chunked_prefill,
+                quantization=quantization,
+                **kwargs,
+            )
 
     @staticmethod
     def _finalize_generate_outputs(req_outputs: list[RequestOutput]) -> list[tuple[list[list[int]], list[str]]]:
