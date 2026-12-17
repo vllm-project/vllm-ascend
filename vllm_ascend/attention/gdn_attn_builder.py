@@ -2098,21 +2098,21 @@ def _build_cross_checkpoint(builder, m, rows, tail_rows=None):
         MambaPrefillCheckpointMetadata,
         _gather_checkpoint_state_indices,
         compute_mamba_prefill_checkpoints,
-        get_mamba_prefill_checkpoint_position,
     )
     from vllm.utils.torch_utils import async_tensor_h2d
+    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
     config = builder.vllm_config.cache_config
     spec = builder.kv_cache_spec
     b, h = spec.block_size, config.hash_block_size
-    a = spec.prefill_checkpoint_alignment
-    if not a or not h or config.cache_hit_alignment_tokens != h or config.mamba_cache_mode != "align":
+    a = builder.checkpoint_alignment
+    if not a or not h or config.cache_hit_alignment_tokens != h or get_mamba_cache_mode(config) != "align":
         return builder.build(m, rows)
     seq = m.seq_lens_cpu_upper_bound.tolist()
     lengths = m.query_start_loc_cpu.diff().tolist()
     ends, lens = [seq[i] for i in rows], [lengths[i] for i in rows]
     look = builder.vllm_config.num_hash_lookahead_tokens
-    offsets, cols = compute_mamba_prefill_checkpoints(ends, lens, h, b, a, builder.drop_eagle_block, h, look)
+    offsets, cols = compute_mamba_prefill_checkpoints(ends, lens, h, b, a, h, look)
     for i, (end, n) in enumerate(zip(ends, lens)):
         start = end - n
         if tail_rows and rows[i] in tail_rows:
@@ -2122,7 +2122,7 @@ def _build_cross_checkpoint(builder, m, rows, tail_rows=None):
             offsets[i], cols[i] = pos - start, col
             continue
         if start % b and not start % h and (end - 1) // b == start // b + 1:
-            pos = get_mamba_prefill_checkpoint_position(end, h, builder.drop_eagle_block, look)
+            pos = get_reusable_prefix_length(end, num_hash_lookahead_tokens=look, alignment_tokens=h)
             if end - pos < h and start + h <= pos < end and not (pos - start) % a:
                 offsets[i], cols[i] = pos - start, start // b
     if not any(offsets):

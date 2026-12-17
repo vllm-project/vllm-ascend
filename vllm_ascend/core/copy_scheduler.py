@@ -244,7 +244,7 @@ class AscendCopyScheduler(AsyncScheduler):
         ):
             return original
         from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-        from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+        from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
         managers = [m for m in self.kv_cache_manager.coordinator.single_type_managers if isinstance(m, MambaManager)]
         if not managers:
@@ -255,8 +255,8 @@ class AscendCopyScheduler(AsyncScheduler):
             return original
         h = self.hash_block_size
         alignment = self.mamba_prefill_checkpoint_alignment
-        target = get_mamba_prefill_checkpoint_position(
-            end, h, self.use_eagle_block_drop, self.num_hash_lookahead_tokens
+        target = get_reusable_prefix_length(
+            end, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens, alignment_tokens=h
         )
         # A fresh prefix hit leaves null columns before its
         # restore block. Reserve one of these columns for the checkpoint.
@@ -277,7 +277,7 @@ class AscendCopyScheduler(AsyncScheduler):
                 m.block_size == b
                 and m.cache_hit_alignment_tokens == h
                 and m.has_prefill_checkpoint_blocks
-                and m.mamba_cache_mode == "align"
+                and self.cache_config.enable_prefix_caching
                 for m in managers
             )
         ):
