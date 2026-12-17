@@ -3,6 +3,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.config import AttentionConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import GroupCoordinator
@@ -1053,7 +1054,8 @@ class TestAscendSFAMetadataBuilder(TestBase):
         assert attn_metadata.attn_state == AscendAttentionState.DecodeOnly
 
 
-def test_sfa_q_projection_across_packed_token_limit():
+@pytest.mark.parametrize("batch_invariant, expected_fused_tokens", [(False, [2]), (True, [2, 65536])])
+def test_sfa_q_projection_across_packed_token_limit(batch_invariant, expected_fused_tokens):
     impl = SimpleNamespace(
         q_proj=lambda x: (x,),
         local_num_heads=2,
@@ -1071,11 +1073,14 @@ def test_sfa_q_projection_across_packed_token_limit():
         result = torch.bmm(query.permute(perm_x1).float(), weight.permute(perm_x2).float())
         return result.permute(perm_y).to(query.dtype)
 
-    # Keep the same two tokens at the front and pad the batch to the former torch.bmm cutoff.
+    # Keep the same two tokens at the front and pad the batch to the non-BI torch.bmm cutoff.
     request = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
     packed_input = torch.zeros(65536, 8, dtype=request.dtype)
     packed_input[:2] = request
-    with patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", mock_fused_bmm, create=True):
+    with (
+        patch("vllm_ascend.attention.sfa_v1.envs_vllm.VLLM_BATCH_INVARIANT", batch_invariant),
+        patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_transpose_batchmatmul", mock_fused_bmm, create=True),
+    ):
         solo, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request)
         packed, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, packed_input)
         empty, _ = AscendSFAImpl._q_proj_and_k_up_proj(impl, request[:0])
@@ -1083,7 +1088,7 @@ def test_sfa_q_projection_across_packed_token_limit():
     assert torch.equal(packed[:2], solo)
     assert empty.shape == (0, 2, 3)
     # The CPU mock and fallback can give identical values, so check which calls reached the fused op.
-    assert fused_token_counts == [2, 65536]
+    assert fused_token_counts == expected_fused_tokens
 
 
 class TestAscendSFAImpl(TestBase):

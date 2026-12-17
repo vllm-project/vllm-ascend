@@ -4,6 +4,7 @@ from typing import Any, ClassVar, TypeVar
 
 import torch
 import torch_npu
+import vllm.envs as envs_vllm
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -367,6 +368,10 @@ class SparseMLAMetadataState:
             metadata.smla_metadata = self.metadata_buffer
             metadata.smla_sinks = self.sinks
         return metadata
+
+
+# Preserve the existing BMM cutoff outside batch-invariant mode.
+TRANSPOSE_BMM_TOKEN_THRESHOLD = 65536
 
 
 def _get_indexer_types(configs: tuple[Any, ...]) -> Any | None:
@@ -1557,7 +1562,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
 
-        if q_nope.dtype in (torch.float16, torch.bfloat16) and hasattr(torch_npu, "npu_transpose_batchmatmul"):
+        if (
+            q_nope.dtype in (torch.float16, torch.bfloat16)
+            and hasattr(torch_npu, "npu_transpose_batchmatmul")
+            and (q_nope.shape[0] < TRANSPOSE_BMM_TOKEN_THRESHOLD or envs_vllm.VLLM_BATCH_INVARIANT)
+        ):
             if q_nope.shape[0] == 0:
                 return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
             # Convert from (B, N, P) to (N, B, P) and multiply
@@ -1570,8 +1579,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 perm_y=(1, 0, 2),
             )
         else:
-            # Fall back to torch.bmm if torch_npu lacks the fused op
-            # or the input dtype is neither FP16 nor BF16.
+            # Fall back to torch.bmm for unsupported dtypes, builds without
+            # the fused op, or large batches with batch invariance disabled.
             # Convert from (B, N, P) to (N, B, P)
             q_nope = q_nope.transpose(0, 1)
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
