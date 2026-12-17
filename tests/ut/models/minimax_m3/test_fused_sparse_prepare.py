@@ -448,6 +448,7 @@ def test_fused_forward_skips_materialized_prepare_and_insert():
     positions = torch.arange(4)
     layer = SimpleNamespace(
         _can_fuse_sparse_prepare=Mock(return_value=True),
+        _can_reuse_union_output=Mock(return_value=False),
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=None,
         _sparse_prepare=Mock(side_effect=AssertionError("separate prepare must not run")),
@@ -491,6 +492,7 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
     positions = torch.arange(4)
     layer = SimpleNamespace(
         _can_fuse_sparse_prepare=Mock(return_value=True),
+        _can_reuse_union_output=Mock(return_value=False),
         qkv_proj=Mock(return_value=(qkv, None)),
         indexer_proj=Mock(return_value=(index_qk, None)),
         q_size=1024,

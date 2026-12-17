@@ -459,6 +459,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             sparse_block_size=sparse_cfg["sparse_block_size"],
             main_kv_cache_format=self.main_kv_cache_format,
         )
+        self._reuse_union_output = (
+            self.kv_cache_torch_dtype == torch.float8_e4m3fn
+            and self.impl.use_union_attention
+            and vllm_config.model_config.enforce_eager
+        )
         self.topk_blocks = sparse_cfg["sparse_topk_blocks"]
         self.sparse_block_size = sparse_cfg["sparse_block_size"]
         self.indexer = AscendMiniMaxM3Indexer(
@@ -712,15 +717,30 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             == self.index_k_norm.variance_epsilon
         )
 
+    def _can_reuse_union_output(self, num_tokens: int) -> bool:
+        # One GBSA call must cover the entire input to o_proj, including any SP padding.
+        if not self._reuse_union_output or torch.compiler.is_compiling():
+            return False
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return False
+        batch = metadata[self.layer_name]
+        prefill = batch.prefill
+        return (
+            prefill is not None
+            and batch.num_prefill_tokens == batch.num_actual_tokens == num_tokens
+            and not prefill.compact_splits
+            and (self.main_kv_cache_format != "a8c4" or prefill.compact_block_table is not None)
+        )
+
     def _run_fused_sparse_attention(
         self,
         qkv: torch.Tensor,
         positions: torch.Tensor,
-        attn_output: torch.Tensor,
+        attn_output: torch.Tensor | None,
         index_qk: torch.Tensor | None = None,
-    ) -> None:
-        # Lazy-load Triton only for the supported NPU path. Cache access stays
-        # inside the opaque attention op, like _run_sparse_attention.
+    ) -> torch.Tensor:
+        # Lazy-load Triton only for the supported NPU path.
         from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import (
             minimax_qknorm_rope_cache,
         )
@@ -842,8 +862,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 topk_idx = self.indexer(index_query, packed_query)
             else:
                 topk_idx = self.indexer(index_query)
-            self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
+            result = self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        return result
 
     def agmm_with_residual(
         self, x: torch.Tensor, residual: torch.Tensor, positions: torch.Tensor
@@ -896,8 +917,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             qkv = attention_input = precomputed_qkv
         index_qk = self.indexer_proj(hidden_states)[0] if self.indexer_proj is not None else None
         if self._can_fuse_sparse_prepare(positions, attention_input):
-            attn_out = attention_input.new_empty((attention_input.shape[0], self.q_size))
-            torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
+            if self._can_reuse_union_output(attention_input.shape[0]):
+                attn_out = self._run_fused_sparse_attention(qkv, positions, None, index_qk)
+            else:
+                attn_out = attention_input.new_empty((attention_input.shape[0], self.q_size))
+                torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
         else:
             q, k, v, index_q, index_k = self._sparse_prepare(positions, qkv, index_qk)
             attn_out = torch.empty_like(q)

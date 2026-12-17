@@ -1532,11 +1532,12 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
             torch.Tensor | None,
         ],
-        output: torch.Tensor,
+        output: torch.Tensor | None,
     ) -> torch.Tensor:
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
+            assert output is not None
             return output
         main_md = attn_metadata[layer.layer_name]
         assert isinstance(main_md, AscendMiniMaxM3SparseMetadata)
@@ -1557,7 +1558,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             fp4_scales = (ks, vs)
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
-        out = output[:num_tokens].view(-1, self.num_heads, hd)
+        out = output[:num_tokens].view(-1, self.num_heads, hd) if output is not None else None
 
         int8_scales = {}
         if self.kv_cache_dtype == "int8":
@@ -1569,7 +1570,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
 
         if main_md.num_decodes > 0:
             d = main_md.decode
-            assert d is not None and decode_topk is not None
+            assert d is not None and decode_topk is not None and out is not None
             # Warmup and graph capture may reuse a metadata object. Starting
             # its first sparse layer again must record a fresh metadata op,
             # rather than capturing a schedule left by an earlier warmup.
@@ -1648,7 +1649,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                         schedules = part.compact_union_gbsa_metadata
                     assert schedules is not None
                     part_counts = counts[:, tokens] if splits and counts is not None else counts
-                    minimax_m3_sparse_attn_union(
+                    result = minimax_m3_sparse_attn_union(
                         prefill_q[tokens],
                         cache,
                         part_indices,
@@ -1660,11 +1661,14 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                         part.max_query_len,
                         part.max_seq_len,
                         self.scale,
-                        out[num_decode_tokens:][tokens],
+                        None if out is None else out[num_decode_tokens:][tokens],
                         schedules[(self.num_heads, self.topk_blocks)],
                         select_num_idx=part_counts,
                         indices_are_sorted=part_counts is not None,
                     )
+                    if out is None:
+                        assert not splits and num_decode_tokens == 0
+                        return result.view(num_tokens, self.num_heads * hd)
                     del cache  # Release this chunk before allocating the next FP8 workspace.
             elif (
                 self.main_kv_cache_format == "fp8_fallback"
@@ -1677,6 +1681,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                 and union_counts_match_indices(prefill_counts, prefill_topk)
             ):
                 # Fused IndexScore returns sorted IDs and one causal count per query.
+                assert out is not None
                 # Only the IDs vary by layer. Keep the native FP8 precision mode and
                 # scope the schedule to this batch, just like the shared Union inputs.
                 if p.cu_seqlens_q_int64 is None:
@@ -1699,6 +1704,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     gbsa_metadata_cache=p.fp8_gbsa_metadata_cache,
                 )
             else:
+                assert out is not None
                 minimax_m3_sparse_attn(
                     q[num_decode_tokens:],
                     prefill_cache,
@@ -1715,6 +1721,7 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     dequant_scale=fp4_scales,
                     **int8_scales,
                 )
+        assert output is not None
         return output
 
 

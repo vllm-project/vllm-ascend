@@ -937,6 +937,7 @@ class TestAGMMIntegration(unittest.TestCase):
         torch.nn.Module.__init__(attn)
         attn.q_size, attn.kv_size, attn.index_q_size, attn.idx_head_dim = 4, 2, 2, 2
         attn.layer_name, attn.indexer_proj = "attn", None
+        attn._reuse_union_output = False
         attn.qkv_proj = Mock(side_effect=AssertionError("QKV already projected"))
         attn.indexer = SimpleNamespace(index_cache=SimpleNamespace(dtype=torch.bfloat16))
         attn._qk_norm = attn._index_qk_norm = lambda q, k: (q, k)

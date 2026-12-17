@@ -767,6 +767,67 @@ def test_fp8_fallback_prefill_uses_native_union_on_a5(monkeypatch, mock_union_op
     assert mock_union_ops[1].call_args.kwargs["quant_mode"] == 5
 
 
+def test_fp8_union_prefill_reuses_gbsa_storage_for_projection(monkeypatch, mock_union_ops):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128)
+    builder = _make_sparse_builder(torch.device("cpu"), torch.float8_e4m3fn, impl=impl)
+    md = builder.build(0, _create_common_attn_metadata(BatchSpec([4096], [50]), 128, torch.device("cpu")))
+    context = SimpleNamespace(attn_metadata={"attn": md})
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: context)
+    query = torch.empty(50, 16, 128, dtype=torch.float8_e4m3fn)
+    cache = torch.empty(2, 32, 128, 1, 128, dtype=query.dtype)
+    indices = torch.arange(16, dtype=torch.int32).repeat(1, 50, 1)
+    counts = torch.full((1, 50), 16, dtype=torch.int32)
+    result = torch.randn(50, 16, 128, dtype=torch.bfloat16)
+    mock_union_ops[2].return_value = (result, None)
+    layer = MiniMaxM3SparseAttention.__new__(MiniMaxM3SparseAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name, layer.main_kv_cache_format = "attn", "native"
+    layer._reuse_union_output = True
+    layer.indexer_proj = None
+    layer._can_fuse_sparse_prepare = MagicMock(return_value=True)
+    layer.o_proj = lambda x: (x, None)
+
+    def run(qkv, positions, output, index_qk):
+        return impl.forward(layer, query, cache, (None, (indices, counts), None), output)
+
+    layer._run_fused_sparse_attention = run
+    qkv = torch.empty(50, 2560, dtype=torch.bfloat16)
+    with patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context):
+        projected = layer(torch.arange(50), qkv, precomputed_qkv=qkv)
+    assert projected.shape == (50, 2048)
+    assert projected.data_ptr() == result.data_ptr()
+    assert mock_union_ops[2].call_args.kwargs["attention_out_dtype"] == torch.bfloat16
+    destination = torch.empty_like(projected)
+    assert run(qkv, None, destination, None) is destination
+    torch.testing.assert_close(destination, projected)
+
+
+def test_fp8_union_requires_one_complete_prefill():
+    layer = SimpleNamespace(layer_name="attn", main_kv_cache_format="a8c4", _reuse_union_output=True)
+    prefill = SimpleNamespace(compact_splits=None, compact_block_table=torch.zeros(1))
+    batch = SimpleNamespace(num_prefill_tokens=8, num_actual_tokens=8, prefill=prefill)
+    context = SimpleNamespace(attn_metadata={"attn": batch})
+    eligible = MiniMaxM3SparseAttention._can_reuse_union_output
+    with patch("vllm_ascend.models.minimax_m3.minimax_m3.get_forward_context", return_value=context):
+        assert eligible(layer, 8)
+        assert not eligible(layer, 12)  # SP padding
+        with patch("torch.compiler.is_compiling", return_value=True):
+            assert not eligible(layer, 8)
+        with patch.object(batch, "num_prefill_tokens", 7):  # Mixed decode and prefill
+            assert not eligible(layer, 8)
+        with patch.object(batch, "prefill", None):
+            assert not eligible(layer, 8)
+        with patch.object(prefill, "compact_splits", [slice(0, 4), slice(4, 8)]):
+            assert not eligible(layer, 8)
+        with patch.object(prefill, "compact_block_table", None):
+            assert not eligible(layer, 8)
+        with patch.object(context, "attn_metadata", None):
+            assert not eligible(layer, 8)
+
+
 def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbsa_ops):
     monkeypatch.setattr(
         msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
