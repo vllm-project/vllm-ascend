@@ -11,6 +11,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from html import escape
 from html.parser import HTMLParser
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -221,6 +222,15 @@ def input_paths(paths: list[str], files_from: Path | None) -> list[str]:
     return paths
 
 
+def interleave_links(links: list[Link]) -> list[str]:
+    """Send Lychee one pending URL per host per round, preserving the report order."""
+    groups: dict[str, list[str]] = {}
+    for link in links:
+        if link.status == "pending":
+            groups.setdefault(httpx.URL(link.url).host, []).append(link.url)
+    return [url for batch in zip_longest(*groups.values()) for url in batch if url is not None]
+
+
 def prepare(paths: list[str], files_from: Path | None, directory: Path) -> int:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "lychee.json").unlink(missing_ok=True)
@@ -236,7 +246,7 @@ def prepare(paths: list[str], files_from: Path | None, directory: Path) -> int:
                     link.verify_reference = False
     except (OSError, ValueError, httpx.HTTPError) as exc:
         errors.append(str(exc))
-    targets = [link.url for link in links if link.status == "pending"] if not errors else []
+    targets = interleave_links(links) if not errors else []
     (directory / "targets.html").write_text(
         "<!doctype html><html><body>\n"
         + "\n".join(f'<a href="{escape(url, quote=True)}">link</a>' for url in targets)

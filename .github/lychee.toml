@@ -1,7 +1,6 @@
 # Python owns extraction and exclusions; Lychee receives only generated HTML.
 max_concurrency = 10
-host_concurrency = 2
-host_request_interval = "500ms"
+host_request_interval = "100ms"
 timeout = 20
 max_retries = 2
 max_redirects = 5
