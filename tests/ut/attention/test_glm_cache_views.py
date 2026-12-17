@@ -626,6 +626,10 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         assert caches.kernel_block_sizes == tuple(sizes)
         with pytest.raises(NotImplementedError, match="unified Ascend KV cache"):
             _ = caches.memory
+        caches["layer"] = torch.empty(1)
+        caches.clear()
+        assert not caches
+        caches.clear()
     legacy.assert_called_once()
 
 
