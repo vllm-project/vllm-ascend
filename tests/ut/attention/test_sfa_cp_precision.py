@@ -229,17 +229,14 @@ def test_sfa_custom_op_passes_optional_lse_to_combine():
     )
 
 
-@pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("dcp_size", [4, 16])
 @pytest.mark.parametrize("total_heads", [64, 128])
-def test_replicated_pcp_query_heads_and_output_merge(pcp_enabled, dcp_size, total_heads, query_prep):
-    # The base class is also used by the MTP draft with logical PCP=1.
+def test_replicated_pcp_query_heads_and_output_merge(dcp_size, total_heads, query_prep):
     # Physical PCP=4 must not duplicate its TP-local query heads.
     from vllm_ascend.attention.context_parallel import sfa_cp
 
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
-    impl.pcp_enabled = pcp_enabled
     impl.dcp_size = dcp_size
     impl.dcp_group = SimpleNamespace(world_size=dcp_size, unique_name="dcp:0")
     pcp = SimpleNamespace(world_size=4, unique_name="pcp:0")
@@ -347,14 +344,12 @@ def test_nope_dcp_query_gather_accepts_absent_or_empty_rope(pcp_size, missing_ro
     assert empty_rope.shape == (*actual.shape[:-1], 0)
 
 
-@pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("prefill", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])
 @pytest.mark.parametrize("padded", [False, True], ids=["valid", "poison_padding"])
-def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(pcp_enabled, prefill, dtype, padded):
+def test_nope_dcp_executes_single_cache_attention_with_existing_device_helper(prefill, dtype, padded):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl.enable_sparse_sfa_c8 = dtype == torch.int8
-    impl.pcp_enabled = pcp_enabled
     impl.qk_rope_head_dim = 0
     impl.enable_sparse_sfa_turboquant = False
     impl.scale = 0.25

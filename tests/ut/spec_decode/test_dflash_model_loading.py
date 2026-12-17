@@ -9,7 +9,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from torch import nn
 from transformers import Qwen3MoeConfig
-from vllm.config import DeviceConfig, ModelConfig, SpeculativeConfig, VllmConfig, replace
+from vllm.config import DeviceConfig, ModelConfig, SpeculativeConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.model_executor import model_loader
 from vllm.platforms import current_platform
@@ -25,7 +25,6 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
-from vllm_ascend.worker.v2.spec_decode.pcp_utils import build_dspark_draft_config
 
 
 @pytest.fixture
@@ -126,11 +125,7 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
     target.model = nn.Module()
     draft = nn.Module()
     draft.model = nn.Module()
-    draft_config = copy(build_dspark_draft_config(target_config) if method == "dspark" else target_config)
-    if method != "mtp":
-        # Upstream DFlash initialization replicates DFlash, DFlash2 and DSpark
-        # drafts across target PCP ranks. Start at the loader to avoid GPU buffers.
-        draft_config.parallel_config = replace(draft_config.parallel_config, prefill_context_parallel_size=1)
+    draft_config = copy(target_config)
 
     calls = []
 
@@ -140,10 +135,10 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
         assert not utils.lmhead_tp_enable()
         assert model_config is target_config.speculative_config.draft_model_config
         assert vllm_config is not target_config
-        assert vllm_config.parallel_config.prefill_context_parallel_size == (8 if method == "mtp" else 1)
-        # The replica's EP=1 downgrade belongs to the draft configuration.
+        assert vllm_config.parallel_config.prefill_context_parallel_size == 8
+        # Replicated attention still uses the physical expert-parallel group.
         assert initialized[-1] is not initialized[0]
-        assert initialized[-1].enable_fused_mc2 == (1 if method == "mtp" else 0)
+        assert initialized[-1].enable_fused_mc2 == 1
         calls.append("get_model")
         return draft
 

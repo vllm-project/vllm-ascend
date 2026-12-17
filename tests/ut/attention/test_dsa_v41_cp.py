@@ -71,8 +71,10 @@ def test_cache_row_gather_keeps_padding_and_restore_order(monkeypatch, actual, p
 
 @pytest.mark.parametrize("pcp", [False, True])
 def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, pcp):
-    config = {"pcp": pcp}
-    monkeypatch.setattr(dsa_v41_cp, "is_pcp_enabled", lambda: config["pcp"])
+    from vllm.compilation.backends import set_model_tag
+
+    config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=8 if pcp else 1))
+    monkeypatch.setattr("vllm_ascend.attention.utils.get_current_vllm_config", lambda: config)
     expected = (
         (dsa_v41_cp.AscendDSAV41PCPMetadataBuilder, dsa_v41_cp.AscendDSAV41PCPImpl)
         if pcp
@@ -81,8 +83,9 @@ def test_backend_selection_follows_current_target_or_draft_config(monkeypatch, p
     assert dsa_v41_cp.get_v41_cp_classes() == expected
     assert dsa_v41.DeepseekV41CacheBackend.get_builder_cls() is expected[0]
     assert dsa_v41.DeepseekV41CacheBackend.supports_pcp()
-    config["pcp"] = False
-    assert dsa_v41_cp.get_v41_cp_classes() == (dsa_v41.AscendDSAV41MetadataBuilder, dsa_v41.AscendDSAV41Impl)
+    with set_model_tag("dspark_head"):
+        assert dsa_v41_cp.get_v41_cp_classes() == (dsa_v41.AscendDSAV41MetadataBuilder, dsa_v41.AscendDSAV41Impl)
+    assert dsa_v41_cp.get_v41_cp_classes() == expected
 
 
 LAYER = "model.layers.0.attn"
@@ -645,11 +648,9 @@ def _batch(world, rank, scenario, *, decode_sharded=False):
         positions=local_positions,
         is_prefilling=torch.tensor(local_flags),
         attn_state=scenario,
+        pcp_context=context,
+        pcp_cache_group_idx=0,
     )
-    # Populate the new common-metadata interface while retaining keyword
-    # arguments at call sites for compatibility with the branch's runner.
-    local.pcp_context = context
-    local.pcp_cache_group_idx = 0
     return SimpleNamespace(
         local=local,
         context=context,
@@ -986,7 +987,9 @@ class TestPCPMetadata:
         # PCP context and must get the ordinary, PCP=1-shaped metadata.
         common = _batch(2, 0, "decode").local
         # Replicated drafts keep rank-local slots, unlike target PCP batches.
-        common = common.replace(slot_mapping=common.slot_mapping[: common.num_input_tokens])
+        common = common.replace(
+            slot_mapping=common.slot_mapping[: common.num_input_tokens], pcp_context=None, pcp_cache_group_idx=None
+        )
         for builder in builders().values():
             metadata = builder.build(0, common)
             assert not isinstance(metadata, dsa_v41_cp.AscendDSAV41PCPMetadata)

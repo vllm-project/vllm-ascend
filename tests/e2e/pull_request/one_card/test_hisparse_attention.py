@@ -255,7 +255,9 @@ def test_preprocess_writes_hisparse_mapping_once(cache_dtype, capture, monkeypat
     logical = [-1, 129, 0, 257, 128]
     slots = torch.tensor(logical, dtype=torch.int64, device="npu")
     metadata = SimpleNamespace(
-        query_start_loc=torch.tensor([0, 4], dtype=torch.int32, device="npu"), hisparse_for_capture=True
+        pcp_partitioned=False,
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32, device="npu"),
+        hisparse_for_capture=True,
     )
     scratch = (
         torch.empty(1, block, 1, 512, dtype=values.dtype, device="npu"),
@@ -264,7 +266,7 @@ def test_preprocess_writes_hisparse_mapping_once(cache_dtype, capture, monkeypat
     )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = c8
-    impl.pcp_enabled = False
+    impl.is_pcp_decode_sharded = False
     impl.use_rope = True
     impl.enable_sparse_sfa_turboquant = False
     impl.c8_cache_dtype = torch.float8_e4m3fn
@@ -357,7 +359,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 2048, 512, 64
     impl.local_num_heads, impl.has_indexer = 8, True
-    impl.pcp_enabled = False
+    impl.is_pcp_decode_sharded = False
     impl.is_kv_consumer, impl.rl_weight_update_enabled = False, False
     impl.sfa_qsfa_tile_size = block
 
@@ -401,7 +403,9 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
     cache.num_actual_tokens = rows
     impl.hisparse_cache = cache
     metadata = SimpleNamespace(
-        query_start_loc=torch.tensor([0, rows], dtype=torch.int32, device=device), hisparse_for_capture=capture
+        pcp_partitioned=False,
+        query_start_loc=torch.tensor([0, rows], dtype=torch.int32, device=device),
+        hisparse_for_capture=capture,
     )
     x = torch.randn(rows, 6144, dtype=torch.bfloat16, device=device)
     cos = torch.ones(rows, 1, 1, 64, dtype=x.dtype, device=device)

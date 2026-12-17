@@ -180,22 +180,58 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.builder = AscendAttentionMetadataBuilder(None, None, self.mock_vllm_config, self.mock_device)
 
     def test_pcp_mode_is_initialized_from_config(self):
-        self.assertFalse(self.builder.use_pcp)
+        self.assertEqual(self.builder.pcp_size, 1)
         self.assertIs(self.builder.metadata_cls, AscendMetadata)
 
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 2
         pcp_builder = AscendAttentionMetadataBuilder(None, None, self.mock_vllm_config, self.mock_device)
 
-        self.assertTrue(pcp_builder.use_pcp)
+        self.assertEqual(pcp_builder.pcp_size, 2)
         self.assertIs(pcp_builder.metadata_cls, AscendMetadata)
 
-    def test_unpadded_preserves_internal_seq_lens_cpu(self):
+    def test_pcp_context_controls_short_extends_and_cache_slots(self):
+        self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 2
+        builder = AscendAttentionMetadataBuilder(None, [], self.mock_vllm_config, self.mock_device)
+        offsets = torch.tensor([0, 1, 5], dtype=torch.int32)
+        lengths = torch.tensor([5, 4], dtype=torch.int32)
+        common = AscendCommonAttentionMetadata(
+            query_start_loc=offsets,
+            query_start_loc_cpu=offsets,
+            seq_lens=lengths,
+            seq_lens_cpu=lengths,
+            num_reqs=2,
+            num_input_tokens=5,
+            num_actual_tokens=5,
+            max_query_len=4,
+            max_seq_len=5,
+            block_table_tensor=torch.zeros((2, 1), dtype=torch.int32),
+            slot_mapping=torch.arange(10),
+            is_prefilling=torch.tensor([True, True]),
+            attn_state=AscendAttentionState.ChunkedPrefill,
+            pcp_context=object(),
+        )
+        with patch.object(builder.attn_mask_builder, "get_attention_mask", return_value=None):
+            target = builder.build(0, common)
+            self.assertTrue(target.pcp_partitioned)
+            self.assertEqual((target.num_decodes, target.num_prefills, target.num_decode_tokens), (0, 2, 0))
+            self.assertIs(target.slot_mapping, common.slot_mapping)
+
+            common.pcp_context = None
+            common.slot_mapping = common.slot_mapping[:5]
+            draft = builder.build(0, common)
+            self.assertFalse(draft.pcp_partitioned)
+            self.assertEqual((draft.num_decodes, draft.num_prefills, draft.num_decode_tokens), (1, 1, 1))
+            torch.testing.assert_close(draft.slot_mapping, common.slot_mapping)
+
+    def test_unpadded_preserves_internal_seq_lens_cpu_and_pcp_layout(self):
         internal_seq_lens_cpu = torch.tensor([4, 5, 6], dtype=torch.int32)
         common_attn_metadata = AscendCommonAttentionMetadata(
             query_start_loc=torch.tensor([0, 2, 5, 9]),
             query_start_loc_cpu=torch.tensor([0, 2, 5, 9]),
             seq_lens=torch.tensor([4, 5, 6], dtype=torch.int32),
             _seq_lens_cpu=internal_seq_lens_cpu,
+            pcp_context=MagicMock(),
+            pcp_cache_group_idx=3,
             seq_lens_cpu=None,
             num_computed_tokens_cpu=None,
             num_reqs=3,
@@ -214,6 +250,9 @@ class TestAscendAttentionMetadataBuilder(TestBase):
 
         self.assertTrue(torch.equal(unpadded_metadata._seq_lens_cpu, internal_seq_lens_cpu[:2]))
         self.assertIsNone(unpadded_metadata.seq_lens_cpu)
+        self.assertIs(unpadded_metadata.pcp_context, common_attn_metadata.pcp_context)
+        self.assertEqual(unpadded_metadata.pcp_cache_group_idx, 3)
+        self.assertTrue(unpadded_metadata.pcp_partitioned)
 
     @patch.object(AscendAttentionMetadataBuilder, "metadata_cls")
     def test_build(self, mock_ascend_metadata):
@@ -268,7 +307,7 @@ def test_pcp_metadata_keeps_expanded_slot_mapping() -> None:
 
     builder._finalize_pcp_metadata(metadata, expanded_slot_mapping)
 
-    assert metadata.uses_pcp_sharded_layout
+    assert metadata.pcp_partitioned
     assert metadata.slot_mapping is expanded_slot_mapping
     assert metadata.pcp_local_num_input_tokens == 4
     assert metadata.attn_state == AscendAttentionState.ChunkedPrefill
@@ -344,24 +383,9 @@ def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_
         assert result[3] is output
 
 
-def test_pcp_builder_keeps_short_extend_in_prefill() -> None:
-    builder = AscendAttentionMetadataBuilder.__new__(AscendAttentionMetadataBuilder)
-    builder.decode_threshold = 1
-    builder.use_pcp = True
-    common_metadata = SimpleNamespace(
-        max_query_len=4,
-        num_reqs=2,
-        num_actual_tokens=5,
-        query_start_loc_cpu=torch.tensor([0, 1, 5], dtype=torch.int32),
-        is_prefilling=torch.tensor([True, True], dtype=torch.bool),
-    )
-
-    assert builder._split_decodes_and_prefills(common_metadata) == (0, 2, 0, 5)
-
-
 def test_pcp_replicated_draft_decode_writes_cache_locally() -> None:
     impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
-    impl.use_pcp = True
+    impl.is_pcp_decode_sharded = True
     impl.key_cache = object()
     # A draft decode built without a PCP context has no PCP-local layout.
     query, key, value, output = (torch.zeros(2, 1, 1) for _ in range(4))
@@ -399,7 +423,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.attention_type.DECODER = "decoder"
         self.attention_type.ENCODER = "encoder"
         self.attn_metadata = MagicMock()
-        self.attn_metadata.uses_pcp_sharded_layout = False
+        self.attn_metadata.pcp_partitioned = False
         self.attn_metadata.return_value = "1"
         self.layer_no_quant = MagicMock(spec=["layer_name", "_k_scale_float", "_v_scale_float"])
         self.layer_no_quant.layer_name = "test_layer"
@@ -989,7 +1013,7 @@ class TestAscendAttentionBackendImpl(TestBase):
             seq_lens_list=[0],
             max_query_len=0,
             block_tables=torch.zeros(1, 1, dtype=torch.int32),
-            uses_pcp_sharded_layout=True,
+            pcp_partitioned=True,
             pcp_local_num_input_tokens=1,
         )
 

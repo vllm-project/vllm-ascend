@@ -2278,7 +2278,6 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not getattr(spec, "enable_adaptive_verification", False)
         and selector.attn_type == AttentionType.DECODER
