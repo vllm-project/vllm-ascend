@@ -33,7 +33,11 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.dsa_attn_kv_plan import _get_kv_compress_epilog
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
+from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
+    _get_mixed_quant_sparse_flash_mla_ops,
+)
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -174,7 +178,8 @@ def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_l
 
 def generate_fp4_cmp_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length):
     """CMP-only plan for the packed FP4 NoPE operator (no ori_kv)."""
-    return DeviceOperator.mixed_quant_sparse_flash_mla_metadata(
+    _, metadata_op = _get_mixed_quant_sparse_flash_mla_ops()
+    return metadata_op(
         num_heads_q=num_heads,
         num_heads_kv=1,
         head_dim=head_dim,
@@ -342,7 +347,8 @@ def sparse_mla(
                 raise ValueError(
                     f"The packed FP4 sparse MLA reads the top-k buffer as an int32 operand, got {cmp_indices.dtype}."
                 )
-            fp4_result = DeviceOperator.mixed_quant_sparse_flash_mla(
+            attention_op, _ = _get_mixed_quant_sparse_flash_mla_ops()
+            fp4_result = attention_op(
                 query.contiguous(),
                 FP4_MQSMLA_QUANT_MODE,
                 cmp_kv=cache,
@@ -1634,7 +1640,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if self.enable_sparse_sfa_fp4:
                 if values.shape[0]:
                     cache_bytes = cache.view(torch.uint8) if cache.dtype is torch.int8 else cache
-                    DeviceOperator.kv_compress_epilog(
+                    _get_kv_compress_epilog()(
                         cache_bytes.view(-1, self.sfa_fp4_kv_row_bytes),
                         values.to(torch.bfloat16),
                         slots[: values.shape[0]].contiguous(),
