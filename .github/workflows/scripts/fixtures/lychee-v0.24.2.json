@@ -1,0 +1,156 @@
+{
+  "total": 7,
+  "unique": 7,
+  "successful": 2,
+  "unknown": 0,
+  "unsupported": 0,
+  "timeouts": 0,
+  "redirects": 1,
+  "remaps": 0,
+  "excludes": 0,
+  "errors": 5,
+  "cached": 0,
+  "success_map": {
+    "targets.html": [
+      {
+        "url": "http://127.0.0.1:8000/",
+        "status": {
+          "text": "200 OK",
+          "code": 200
+        },
+        "span": {
+          "line": 1,
+          "column": 10
+        },
+        "duration": {
+          "secs": 0,
+          "nanos": 201269000
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8000/redirect",
+        "status": {
+          "text": "200 OK",
+          "code": 200
+        },
+        "redirects": {
+          "origin": "http://127.0.0.1:8000/redirect",
+          "redirects": [
+            {
+              "url": "http://127.0.0.1:8000/",
+              "code": 302
+            }
+          ]
+        },
+        "span": {
+          "line": 7,
+          "column": 10
+        },
+        "duration": {
+          "secs": 2,
+          "nanos": 519698792
+        }
+      }
+    ]
+  },
+  "error_map": {
+    "targets.html": [
+      {
+        "url": "http://127.0.0.1:8000/restricted",
+        "status": {
+          "text": "Rejected status code: 403 Forbidden",
+          "code": 403
+        },
+        "span": {
+          "line": 5,
+          "column": 10
+        },
+        "duration": {
+          "secs": 2,
+          "nanos": 15176666
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8000/gone",
+        "status": {
+          "text": "Rejected status code: 410 Gone",
+          "code": 410
+        },
+        "span": {
+          "line": 3,
+          "column": 10
+        },
+        "duration": {
+          "secs": 0,
+          "nanos": 506490459
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8000/missing",
+        "status": {
+          "text": "Rejected status code: 404 Not Found",
+          "code": 404
+        },
+        "span": {
+          "line": 2,
+          "column": 10
+        },
+        "duration": {
+          "secs": 1,
+          "nanos": 513970375
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8000/server",
+        "status": {
+          "text": "Rejected status code: 503 Service Unavailable",
+          "code": 503
+        },
+        "span": {
+          "line": 6,
+          "column": 10
+        },
+        "duration": {
+          "secs": 3,
+          "nanos": 22321625
+        }
+      },
+      {
+        "url": "http://127.0.0.1:8000/limited",
+        "status": {
+          "text": "Rejected status code: 429 Too Many Requests",
+          "code": 429
+        },
+        "span": {
+          "line": 4,
+          "column": 10
+        },
+        "duration": {
+          "secs": 1,
+          "nanos": 11995250
+        }
+      }
+    ]
+  },
+  "timeout_map": {},
+  "suggestion_map": {},
+  "redirect_map": {
+    "targets.html": [
+      {
+        "origin": "http://127.0.0.1:8000/redirect",
+        "redirects": [
+          {
+            "url": "http://127.0.0.1:8000/",
+            "code": 302
+          }
+        ]
+      }
+    ]
+  },
+  "excluded_map": {},
+  "duration": {
+    "secs": 3,
+    "nanos": 223177292
+  },
+  "detailed_stats": true
+}

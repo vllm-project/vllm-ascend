@@ -10,7 +10,7 @@ When preparing or reviewing a PR, read the [Choose coverage for your change](../
 
 - Unit tests run on CPU: `TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut` (commands and mocking conventions in the [Unit tests](../docs/source/developer_guide/contribution/testing.md#unit-tests) section)
 - Format and lint checks: `bash format.sh ci`
-- Documentation link check, when docs changed: `python .github/workflows/scripts/check_md_links.py <file-or-directory>` after `pip install -r docs/requirements-linkcheck.txt`
+- When docs change, follow [Check documentation links](../docs/source/developer_guide/contribution/testing.md#check-documentation-links) to prepare targets, run Lychee and check the results.
 - New test files are registered as described below
 
 **Adding a test file — update the CI metadata in the same PR:**

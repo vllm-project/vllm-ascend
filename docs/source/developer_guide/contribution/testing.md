@@ -178,6 +178,37 @@ In CI, `.github/workflows/schedule_doc_getting_started_test.yaml` appears as **D
 
 For block extraction, plan preview, and selection rules, see the usage notes and function comments in `tests/e2e/doctests/scripts/doctest_helper.py` on the corresponding branch.
 
+## Check documentation links
+
+The **Docs link check** workflow checks changed Markdown files under `docs/source/` on pull requests. Changes to the checker, its dependencies, the workflow or `.github/lychee.toml` trigger a full scan, as do scheduled and manual runs. Changes limited to `mkdocs.yml`, the checker tests or their fixture do not trigger the workflow.
+
+To run the checker tests locally and list links without making network requests, use a Python 3.11+ virtual environment from the repository root.
+
+```bash
+python -m pip install -r docs/requirements-linkcheck.txt
+python -m unittest discover -s .github/workflows/scripts -p test_check_md_links.py
+python .github/workflows/scripts/check_md_links.py --extract-only docs/source/user_guide/release_notes.md
+```
+
+For a network check, install [Lychee v0.24.2](https://github.com/lycheeverse/lychee/releases/tag/lychee-v0.24.2) on your `PATH`. Run the three steps below for a file or replace its path with `docs/source` for a full scan.
+
+```bash
+python .github/workflows/scripts/check_md_links.py --prepare docs/source/user_guide/release_notes.md
+lychee_status=0
+lychee --config .github/lychee.toml --format json --output docs/_build/linkcheck/lychee.json \
+  docs/_build/linkcheck/targets.html || lychee_status=$?
+python .github/workflows/scripts/check_md_links.py --check-results \
+  --lychee-exit-code "$lychee_status" --lychee-outcome success
+```
+
+The checker extracts HTTP(S) links and images from rendered Markdown. It skips code examples, `docs/source/zh`, relative links and remote anchors. The report records exclusions for example URLs, DeepWiki, the ImageNet download page and GitHub profiles linked only from the historical contributors page.
+
+For standard vLLM Ascend issue and pull request links, the checker queries GitHub once for the latest issue or pull request number. It accepts positive numbers up to that number without verifying existence or type. Zero fails. Higher numbers require a successful network check. A failed GitHub query blocks the check. You can use `GITHUB_TOKEN` to authenticate the query.
+
+Lychee checks the remaining targets with a 20-second timeout per request. CI skips Lychee when there are no targets. A final HTTP 429 response produces a warning unless the link is above the GitHub number limit. Missing results, timeouts, access restrictions, invalid reports and tool failures block the check.
+
+Inspect `docs/_build/linkcheck/output.json` for results, source files and errors. CI uploads this file as an artifact. The `targets.html` and `lychee.json` files are intermediate results.
+
 ## Test the native build cache
 
 For changes to native build inputs or the cache adapter, run the cache engine, concurrency, and snapshot-key tests before requesting an NPU build:
