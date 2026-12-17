@@ -55,15 +55,16 @@ guide_sections:
 
     ### Multi-node deployment
 
-    Multi-node TP splits the model across the NPUs of every selected node: node 0 serves requests, and the remaining nodes add `--headless`. `--nnodes`, `--node-rank` and `--master-addr` differ per node.
+    Multi-node TP splits the model across the NPUs of every selected node. Use the same `--nnodes` and `--master-addr` on every node, with `--master-addr` set to node 0's reachable IP address. Assign each node a unique `--node-rank` starting at `0`. Node 0 serves requests, and every other node adds `--headless`.
 
-    Before launching, export the same communication interface on every node. Replace `$IFACE_NAME` with the interface name from `ifconfig`, and set `HCCL_IF_IP` to that node's own communication IP:
+    On each node, replace the placeholders with the local interface name and IP address used for inter-node communication.
 
     ```bash
-    export HCCL_IF_IP=<this node's communication IP>
-    export HCCL_SOCKET_IFNAME=$IFACE_NAME
-    export GLOO_SOCKET_IFNAME=$IFACE_NAME
-    export TP_SOCKET_IFNAME=$IFACE_NAME
+    IFACE_NAME="<LOCAL_INTERFACE_NAME>"
+    export HCCL_IF_IP="<LOCAL_COMMUNICATION_IP>"
+    export HCCL_SOCKET_IFNAME="$IFACE_NAME"
+    export GLOO_SOCKET_IFNAME="$IFACE_NAME"
+    export TP_SOCKET_IFNAME="$IFACE_NAME"
     ```
 
     Multi-node TP has no recorded Ascend evidence for this checkpoint; the note above applies.
