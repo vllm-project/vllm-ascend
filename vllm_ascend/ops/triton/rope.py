@@ -668,7 +668,7 @@ def rope_forward_triton_siso(
     positions: torch.Tensor = None,
     rope_dim: int = -1,
     is_neox_style: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     if not qk.is_contiguous():
         qk = qk.contiguous()
 

@@ -1,0 +1,16 @@
+pr: 26477
+entries:
+  - category: feature
+    text: >-
+      Users can try the embedded Hy4-FP8 DFly draft with HiSparse on Ascend
+      950 in text-only TP8 mode. The target accepts FULL_DECODE_ONLY for
+      decode while DFly stays eager. The text adapter accepts
+      safetensors and dummy weights with BF16 KV. It checks local expert
+      weights and scales and keeps draft query KV private. Full checkpoint
+      inference on Ascend 950 is pending.
+  - category: feature
+    text: >-
+      In eager mode users can collect native HiSparse swap counts with
+      --worker-extension-cls vllm_ascend.hisparse.miss_stats.MissStatsExtension
+      and explicit begin and end RPCs. Offline analysis excludes private
+      draft KV from history references and accepts earlier inline captures.

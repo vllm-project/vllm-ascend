@@ -32,6 +32,8 @@ Explore the design documents covering patch architecture, CPU binding, model run
 
 ## Evaluation
 
+- [Hy4 FP8 A5 text adaptation draft](hy4_a5_dummy.md) — Scope, CPU checks, and pending hardware validation
+
 - **[Using EvalScope](evaluation/using_evalscope.md)** — Model evaluation with EvalScope
 - **[Using lm_eval](evaluation/using_lm_eval.md)** — Model evaluation with lm_eval
 - **[Using AISBench](evaluation/using_ais_bench.md)** — Model evaluation with AISBench

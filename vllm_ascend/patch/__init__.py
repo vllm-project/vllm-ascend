@@ -26,6 +26,15 @@
 # Once a new patch is added in vllm-ascend, please add the patch description into this file as well.
 # ----------------------------------------------------------------------------------
 
+# * platform/patch_speculative_config.py (formal HY4 DFly):
+#   Target: SpeculativeConfig.hf_config_override and __post_init__ in vLLM 0.35.
+#   Why: The formal checkpoint embeds DFly metadata at the VL config root;
+#        upstream only recognizes the preview HYV4 autoregressive MTP head.
+#   How: Derive an independent dense draft config for this architecture, route
+#        method=mtp to causal block drafting and declare its MRV2 speculator.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/26477
+#   Future plan: Remove this branch once Core derives formal HY4 DFly configs.
+# --------------------------------
 # What's Patched and how it works:
 # --------------------------------
 # * platform/patch_dp_supervisor.py:
@@ -1323,3 +1332,16 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** Opt-in instance hooks: hisparse/miss_stats.py **
+# Target: MRV2 execute_model/gather_batch_req_state/sample_tokens and each native
+#         HiSparseNPUOps._resolve instance in one explicit collection session.
+# Why: worker extensions provide RPC entry points but no native resolver-output
+#      observer; DFly executes during sampling after the target execute call.
+# How: the worker extension installs local wrappers at begin, copies raw native
+#      tensors into bounded buffers, and restores the methods before end export.
+#      No global registration or class replacement; disabled unless requested.
+# Related PR: https://github.com/vllm-project/vllm-ascend/pull/26477
+# Future plan: replace these temporary instance hooks with a native resolver
+#              observer and MRV2 step-lifecycle callback when available. Remove
+#              the wrappers after coverage preserves target/draft attribution.

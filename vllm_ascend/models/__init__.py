@@ -23,6 +23,17 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
+
+    from vllm_ascend.models.hy_v4.config import register_hy4_config
+
+    register_hy4_config()
+    register_speculative_method("hy4_dfly", "vllm_ascend.models.hy_v4.dfly_config.HYV4DFlySpeculatorConfig")
+    ModelRegistry.register_model("HYV4DFlyModel", "vllm_ascend.models.hy_v4.dfly_model:HYV4DFlyForCausalLM")
+    ModelRegistry.register_model(
+        "HYV4VLForConditionalGeneration",
+        "vllm_ascend.models.hy_v4.model:AscendHYV4VLForConditionalGeneration",
+    )
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.
     ModelRegistry.register_model(

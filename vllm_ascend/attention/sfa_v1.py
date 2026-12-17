@@ -993,6 +993,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.o_proj = kwargs["o_proj"]
         self.indexer = kwargs["indexer"]
         self.g_proj = kwargs.get("g_proj")
+        # HY4 binds its local learned sink after constructing the wrapper.
+        # Other models retain the existing sink-free execution path.
+        self.learnable_sink_param: torch.Tensor | None = None
         # NoPE sparse layers use the same SFA template and native prefill;
         # they do not need an upstream dense-MHA prefill backend.
         if self.qk_rope_head_dim == 0:
@@ -1881,6 +1884,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+        sink = getattr(self, "learnable_sink_param", None)
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -1891,7 +1895,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             actual_seq_lengths_query,
             actual_seq_lengths_key,
             block_table=block_table,
+            return_lse=sink is not None,
         )
+        if sink is not None:
+            from vllm_ascend.ops.attention_sink import apply_attention_sink
+
+            output, softmax_max, softmax_sum = output
+            output = apply_attention_sink(output, softmax_max, softmax_sum, sink)
         return output
 
     def _store_packed_kv_cache(
