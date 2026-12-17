@@ -209,7 +209,6 @@ variants:
       - '--gpu-memory-utilization'
       - '0.90'
       - '--no-disable-hybrid-kv-cache-manager'
-      - '--no-enable-prefix-caching'
       - '--compilation-config'
       - '{"cudagraph_mode":"PIECEWISE"}'
     extra_env:
