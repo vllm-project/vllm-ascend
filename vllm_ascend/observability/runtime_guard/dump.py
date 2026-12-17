@@ -31,10 +31,12 @@ import torch
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_guard.rank_gate import (
     dump_rank_tag,
-    runner_cp_rank,
+    runner_dcp_rank,
+    runner_pcp_rank,
     runner_pp_rank,
     runner_tp_rank,
 )
+from vllm_ascend.observability.runtime_guard.state import request_row_index, request_state_index
 
 logger = init_logger_ascend(__name__)
 
@@ -158,6 +160,9 @@ def write_kv_dump_request_info(
     rank_tag: str = "",
     wave: int | None = None,
     block_ids: list[int] | None = None,
+    manager_block_ids_by_group: list[list[int]] | None = None,
+    dump_block_table_wave: int | None = None,
+    dump_block_table_end_wave: int | None = None,
     tokenizer: Any | None = None,
     save_sensitive_info: bool = False,
     decode_token_ids: bool = True,
@@ -199,6 +204,11 @@ def write_kv_dump_request_info(
         "max_output_token_ids": int(max_output_token_ids),
         "detail": safe_detail,
     }
+    if manager_block_ids_by_group is not None:
+        payload["manager_block_ids_by_group"] = manager_block_ids_by_group
+        payload["dump_block_table_wave"] = dump_block_table_wave
+        if dump_block_table_end_wave is not None:
+            payload["dump_block_table_end_wave"] = dump_block_table_end_wave
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(dumps_report_json(payload, indent=2) + "\n", encoding="utf-8")
@@ -229,12 +239,27 @@ def block_ids_for_request(
     *,
     kv_cache_group: int = 0,
     input_batch: Any = None,
+    manager_ids: bool = False,
 ) -> list[int]:
-    """Return logical GPU block ids for ``req_id`` (group 0 by default).
+    """Return kernel-page block ids for ``req_id`` (group 0 by default).
+
+    With ``manager_ids=True``, keep scheduler IDs for later per-layer expansion.
+
+    Id space contract (Ascend / Runtime Guard dump is MRV2-oriented):
+
+    - ``requests[].block_ids`` (mainly ``_310p``; absent on pinned main MRV2)
+      are scheduler/manager ids and are expanded by ``blocks_per_kv_block``
+      before return.
+    - ``runner.block_tables``: kernel ids when the table exposes
+      ``blocks_per_kv_block`` (_310p); otherwise manager ids expanded here
+      (current main keeps public tables at manager granularity).
+
+    The MRV1 ``input_batch`` host-mirror table path is intentionally omitted so
+    callers never silently receive manager-granularity ids.
 
     MRV2 clears ``execute_model_state`` at the start of ``sample_tokens``, so
-    end-of-wave dump often has no live ``input_batch``. Fall back to persistent
-    ``req_states`` + ``runner.block_tables`` (BUG-4).
+    end-of-wave dump often has no live ``input_batch``. Resolve the owner
+    through persistent ``req_states`` when available.
     """
     if not req_id:
         return []
@@ -246,52 +271,29 @@ def block_ids_for_request(
             raw = getattr(state, "block_ids", None)
             parsed = _normalize_block_ids(raw, kv_cache_group=kv_cache_group)
             if parsed:
-                return parsed
+                if manager_ids:
+                    return parsed
+                # ``requests[].block_ids`` are scheduler/manager ids. Ascend
+                # kernel-paged caches use dim0 = manager_id * R + k; expand here.
+                # ``runner.block_tables`` path expands only when tables are
+                # still manager-granularity (no ``blocks_per_kv_block`` attr).
+                ratio, _unknown = _blocks_per_kv_block_for_group(runner, kv_cache_group)
+                return expand_manager_block_ids(parsed, ratio)
 
-    if input_batch is None:
-        # V2: runner.input_batch stays None; prefer execute_model_state batch
-        # while it still exists (pre-sample / mid-execute).
-        input_batch = _runner_input_batch(runner)
-
-    if input_batch is not None:
-        idx = req_idx
-        if idx is None:
-            mapping = getattr(input_batch, "req_id_to_index", None)
-            if isinstance(mapping, dict) and req_id in mapping:
-                idx = int(mapping[req_id])
-            else:
-                req_ids = list(getattr(input_batch, "req_ids", None) or [])
-                try:
-                    idx = req_ids.index(req_id)
-                except ValueError:
-                    idx = None
-        if idx is not None:
-            idx = int(idx)
-            table = _block_table_for_group(input_batch, kv_cache_group)
-            if table is not None:
-                try:
-                    num_blocks = int(table.num_blocks_per_row[idx])
-                    if num_blocks <= 0:
-                        return []
-                    row = table.block_table.np[idx, :num_blocks]
-                    return [int(x) for x in row.tolist()]
-                except Exception:
-                    # Not a host-mirrored v1 table (e.g. wrong idx); try v2 paths.
-                    pass
-            else:
-                # ModelRunner V2: batch row → persistent state index → block_tables.
-                got = _block_ids_from_v2_block_tables(
-                    runner,
-                    state_idx=_state_idx_from_batch(input_batch, idx),
-                    kv_cache_group=kv_cache_group,
-                )
-                if got:
-                    return got
-
-    # Post-sample MRV2: no input_batch; resolve via req_states slot.
+    # The block table is indexed by the current persistent state slot. An old
+    # batch can still name a finished request after its slot has been reused.
+    req_states = getattr(runner, "req_states", None)
+    if isinstance(getattr(req_states, "req_id_to_index", None), dict):
+        state_idx = request_state_index(req_states, req_id)
+    else:
+        if input_batch is None:
+            input_batch = _runner_input_batch(runner)
+        idx = request_row_index(input_batch, req_id, req_idx)
+        state_idx = _state_idx_from_batch(input_batch, idx) if idx is not None else None
     return _block_ids_from_v2_block_tables(
         runner,
-        state_idx=_state_idx_from_req_states(runner, req_id),
+        state_idx=state_idx,
+        manager_ids=manager_ids,
         kv_cache_group=kv_cache_group,
     )
 
@@ -314,44 +316,76 @@ def _state_idx_from_batch(input_batch: Any, batch_idx: int) -> int | None:
         return None
 
 
-def _state_idx_from_req_states(runner: Any, req_id: str) -> int | None:
-    req_states = getattr(runner, "req_states", None)
-    id_map = getattr(req_states, "req_id_to_index", None) if req_states is not None else None
-    if not isinstance(id_map, dict) or req_id not in id_map:
-        return None
-    try:
-        return int(id_map[req_id])
-    except (TypeError, ValueError):
-        return None
-
-
 def _block_ids_from_v2_block_tables(
     runner: Any,
     *,
     state_idx: int | None,
     kv_cache_group: int,
+    manager_ids: bool = False,
 ) -> list[int]:
-    """Read one request's block row from MRV2 ``runner.block_tables``."""
-    if state_idx is None:
+    """Read one request's block row from MRV2 ``runner.block_tables``.
+
+    ``_310p`` tables store already-expanded kernel ids (and expose
+    ``blocks_per_kv_block``). Current main keeps manager-granularity rows, so
+    expand with the same R used for ``requests[].block_ids``.
+    """
+    if state_idx is None or state_idx < 0:
         return []
     block_tables = getattr(runner, "block_tables", None)
     if block_tables is None:
         return []
     try:
-        num_blocks = int(block_tables.num_blocks.np[kv_cache_group, state_idx])
-        if num_blocks <= 0:
-            return []
-        # v2 rows live in StagedWriteTensor (``.gpu``, no host ``.np`` mirror):
-        # prefer a host numpy mirror when present, else sync the device row.
-        entry = block_tables.block_tables[kv_cache_group]
-        host = getattr(entry, "np", None)
-        if host is not None:
-            row = host[state_idx, :num_blocks]
+        # 310P owns expanded rows on CPU. Other MRV2 tables may only expose a device row.
+        cpu_tables = getattr(block_tables, "block_tables_cpu", None)
+        if cpu_tables is not None:
+            count = int(block_tables.num_blocks_np[kv_cache_group, state_idx])
+            row = cpu_tables[kv_cache_group][state_idx, :count]
         else:
-            row = entry.gpu[state_idx, :num_blocks].cpu()
-        return [int(x) for x in row.tolist()]
+            count = int(block_tables.num_blocks.np[kv_cache_group, state_idx])
+            if count <= 0:
+                return []
+            entry = block_tables.block_tables[kv_cache_group]
+            host = getattr(entry, "np", None)
+            row = host[state_idx, :count] if host is not None else entry.gpu[state_idx, :count].cpu()
+        ids = [int(x) for x in row.tolist()]
     except Exception:
         return []
+    # Attribute present ⇒ table already kernel-expanded (_310p / older paths).
+    if getattr(block_tables, "blocks_per_kv_block", None) is not None:
+        return manager_ids_from_pages(runner, ids, kv_cache_group) if manager_ids else ids
+    if manager_ids:
+        return ids
+    ratio, _unknown = _blocks_per_kv_block_for_group(runner, kv_cache_group)
+    return expand_manager_block_ids(ids, ratio)
+
+
+def manager_ids_from_pages(runner: Any, pages: list[int], gid: int) -> list[int]:
+    ratio, _ = _blocks_per_kv_block_for_group(runner, gid)
+    return [page // ratio for page in pages[::ratio]] if ratio > 1 else list(pages)
+
+
+def group0_pages(runner: Any, rows: list[list[int]]) -> list[int]:
+    """Keep the existing group-0 kernel-page field for reports and legacy readers."""
+    if not rows or not rows[0]:
+        return []
+    ratio, _ = _blocks_per_kv_block_for_group(runner, 0)
+    return expand_manager_block_ids(rows[0], ratio)
+
+
+def request_manager_blocks(
+    runner: Any, req_id: str, req_idx: int | None = None, *, group0_pages: list[int] | None = None
+) -> list[list[int]]:
+    """Freeze one manager row per group. A supplied group-0 row is already in kernel pages."""
+    groups = getattr(getattr(runner, "kv_cache_config", None), "kv_cache_groups", None)
+    group0 = (
+        manager_ids_from_pages(runner, group0_pages, 0)
+        if group0_pages
+        else block_ids_for_request(runner, req_id, req_idx, manager_ids=True)
+    )
+    return [group0] + [
+        block_ids_for_request(runner, req_id, req_idx, kv_cache_group=gid, manager_ids=True)
+        for gid in range(1, len(groups or ()))
+    ]
 
 
 def _normalize_block_ids(raw: Any, *, kv_cache_group: int) -> list[int]:
@@ -368,23 +402,8 @@ def _normalize_block_ids(raw: Any, *, kv_cache_group: int) -> list[int]:
             if kv_cache_group >= len(raw):
                 return []
             return [int(x) for x in raw[kv_cache_group]]
-        return [int(x) for x in raw]
+        return [int(x) for x in raw] if kv_cache_group == 0 else []
     return []
-
-
-def _block_table_for_group(input_batch: Any, kv_cache_group: int) -> Any | None:
-    multi = getattr(input_batch, "block_table", None)
-    if multi is None:
-        return None
-    tables = getattr(multi, "block_tables", None)
-    if tables is not None:
-        if kv_cache_group >= len(tables):
-            return None
-        return tables[kv_cache_group]
-    try:
-        return multi[kv_cache_group]
-    except Exception:
-        return multi if kv_cache_group == 0 else None
 
 
 # ---- KV cache reader ----
@@ -431,6 +450,295 @@ def _kv_cache_config_layer_names(runner: Any) -> list[str]:
     return names
 
 
+def _layer_name_to_kv_cache_group(runner: Any) -> dict[str, int]:
+    """Map logical layer name → ``kv_cache_groups`` index.
+
+    A layer name listed in multiple groups is a config smell; the last group
+    wins (previous behavior) but now warns once instead of silently dropping
+    the earlier mapping.
+    """
+    cfg = getattr(runner, "kv_cache_config", None)
+    groups = getattr(cfg, "kv_cache_groups", None) if cfg is not None else None
+    if not groups:
+        return {}
+    out: dict[str, int] = {}
+    dupes: set[str] = set()
+    for gi, group in enumerate(groups):
+        for name in getattr(group, "layer_names", None) or []:
+            key = str(name)
+            if key in out and out[key] != gi:
+                dupes.add(key)
+            out[key] = int(gi)
+    if dupes:
+        sample = ", ".join(sorted(dupes)[:3])
+        logger.warning_once(
+            "[runtime_guard dump_kv] layer names listed in multiple kv_cache_groups "
+            "(%s%s): last group wins — check kv_cache_groups config",
+            sample,
+            "…" if len(dupes) > 3 else "",
+        )
+    return out
+
+
+def _logical_layer_name(layer_name: str) -> str:
+    """Strip dump part suffix ``name[i]`` back to the config layer name."""
+    if layer_name.endswith("]") and "[" in layer_name:
+        return layer_name[: layer_name.rfind("[")]
+    return layer_name
+
+
+def _layer_name_aliases(layer_name: str) -> tuple[str, ...]:
+    """Aliases for multimodal / Attention wrapper naming skew.
+
+    ``static_forward_context`` often keys ``…self_attn.attn`` while
+    ``kv_cache_groups[].layer_names`` lists ``…self_attn`` (and the reverse).
+    """
+    logical = _logical_layer_name(layer_name)
+    aliases = [logical]
+    if logical.endswith(".attn"):
+        aliases.append(logical[: -len(".attn")])
+    else:
+        aliases.append(f"{logical}.attn")
+    # Preserve order, drop dupes.
+    out: list[str] = []
+    for name in aliases:
+        if name and name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+def _names_compatible(a: str, b: str) -> bool:
+    """True when ``a`` and ``b`` refer to the same attention module path.
+
+    Only exact and ``.attn``-wrapper alias equality counts. Free-form suffix
+    matching is deliberately rejected: a draft/speculator layer such as
+    ``model.layers.0.self_attn`` is a strict suffix of a target key like
+    ``language_model.model.layers.0.self_attn`` and must stay distinct —
+    suffix matching silently expands the wrong ``kv_cache_group``'s pages.
+    """
+    for x in _layer_name_aliases(a):
+        for y in _layer_name_aliases(b):
+            if x == y:
+                return True
+    return False
+
+
+def _group_for_layer(layer_name: str, layer_to_group: dict[str, int]) -> int | None:
+    """Return the layer's ``kv_cache_group`` index, or ``None`` if unknown.
+
+    Distinguishes ``group 0`` from ``not in map`` so dump never silently
+    reuses group-0 page lists for unresolved layers.
+
+    Matching order: exact → ``.attn`` strip/add (covers
+    ``language_model.model.layers.N.self_attn.attn`` ↔ config ``…self_attn``,
+    and MTP ``mtp.N.self_attn.attn``). No suffix fallback: a draft layer that
+    is a strict suffix of a target-layer key stays unresolved (surfaced by the
+    aggregated unresolved warning) instead of silently mapping to the target
+    group's page list.
+    """
+    logical = _logical_layer_name(layer_name)
+    for cand in _layer_name_aliases(logical):
+        if cand in layer_to_group:
+            return int(layer_to_group[cand])
+    return None
+
+
+def _warn_underivable_blocks_per_kv(kv_cache_group: int, *, reason: str) -> None:
+    logger.warning_once(
+        "[runtime_guard dump_kv] group=%s blocks_per_kv_block underivable (%s); "
+        "falling back to R=1 — dump pages may be wrong for compressed/C8 layouts",
+        kv_cache_group,
+        reason,
+    )
+
+
+def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: str | None = None) -> tuple[int, bool]:
+    """Match the physical rows per manager block to the rows in a kernel page.
+
+    Public ``AscendBlockTables`` on main no longer carries
+    ``blocks_per_kv_block``; dump tensors are allocated with the *storage*
+    ratio in ``attn_utils``, which differs from logical
+    ``block_size // kernel_block_size`` for compressed MLA / C8 groups.
+
+    Returns ``(ratio, expansion_unknown)``. ``expansion_unknown`` is True when
+    we fall back to ``R=1`` despite evidence that expansion may be required
+    (silent R=1 would reintroduce wrong-page dumps).
+    """
+    cfg = getattr(runner, "kv_cache_config", None)
+    groups = getattr(cfg, "kv_cache_groups", None) if cfg is not None else None
+    if not groups or kv_cache_group < 0 or kv_cache_group >= len(groups):
+        return 1, False
+    group = groups[kv_cache_group]
+    spec = getattr(group, "kv_cache_spec", None)
+    if layer_name is None:
+        layer_name = next(iter(getattr(group, "layer_names", ()) or ()), None)
+    if layer_name is not None:
+        per_layer = getattr(spec, "kv_cache_specs", None)
+        if per_layer:
+            # Forward-context layer names may carry an ``.attn`` wrapper or a
+            # dump part suffix while the spec keys use config layer names;
+            # mirror ``_names_compatible`` before falling back to the group
+            # spec (a heterogeneous group spec cannot answer ``num_states``).
+            for cand in (layer_name, *_layer_name_aliases(layer_name)):
+                if cand in per_layer:
+                    spec = per_layer[cand]
+                    break
+    if spec is None:
+        _warn_underivable_blocks_per_kv(kv_cache_group, reason="missing kv_cache_spec")
+        return 1, True
+    try:
+        storage = int(spec.num_states)
+    except Exception:
+        _warn_underivable_blocks_per_kv(kv_cache_group, reason="num_states unavailable")
+        return 1, True
+    kbs: int | None = None
+    sizes = getattr(runner, "kernel_block_sizes", None)
+    if sizes is not None:
+        try:
+            kbs = int(sizes[kv_cache_group])
+        except (IndexError, TypeError, ValueError):
+            kbs = None
+    # The bound attention backend may override the group's default kernel size.
+    target_groups = getattr(runner, "attn_groups", None) or ()
+    draft_groups = getattr(getattr(runner, "speculator", None), "attn_groups", None) or ()
+    for groups in (*target_groups, *draft_groups):
+        for ag in groups:
+            ag_gid = getattr(ag, "kv_cache_group_id", -1)
+            # Some backends leave the id explicitly None instead of absent.
+            if ag_gid is None or int(ag_gid) != kv_cache_group:
+                continue
+            ag_names = getattr(ag, "layer_names", None) or ()
+            if layer_name is not None and ag_names:
+                if not any(_names_compatible(layer_name, str(n)) for n in ag_names):
+                    continue
+            kbs = getattr(ag, "kernel_block_size", None) or kbs
+            break
+        else:
+            continue
+        break
+    if not kbs or kbs <= 0:
+        # Compressed specs often have storage != logical block_size; missing
+        # kernel size then makes R underivable.
+        block_size = int(getattr(spec, "block_size", 0) or 0)
+        if storage > 0 and block_size > 0 and storage != block_size:
+            _warn_underivable_blocks_per_kv(
+                kv_cache_group,
+                reason="missing kernel_block_size for compressed spec",
+            )
+            return 1, True
+        return 1, False
+
+    def _physical_kernel_rows(raw_kbs: int) -> int | None:
+        """Map a logical kernel block size to physical KV rows when available."""
+        kernel_states = getattr(spec, "get_num_kernel_states", None)
+        if not callable(kernel_states):
+            return None
+        try:
+            phys = int(kernel_states(raw_kbs))
+        except Exception:
+            return None
+        return phys if phys > 0 else None
+
+    phys_applied = False
+    if getattr(spec, "indexes_kv_by_block_stride", False):
+        # Both sizes must count physical rows (compressed keys or a complete tail ring).
+        phys = _physical_kernel_rows(kbs)
+        if phys is None:
+            _warn_underivable_blocks_per_kv(kv_cache_group, reason="missing kernel-state layout")
+            return 1, True
+        kbs = phys
+        phys_applied = True
+    if kbs <= 0 or storage <= 0:
+        _warn_underivable_blocks_per_kv(
+            kv_cache_group,
+            reason=f"storage={storage} not divisible by kernel={kbs}",
+        )
+        return 1, True
+    if storage % kbs:
+        # Logical kernel_block_size (e.g. 128) may exceed physical num_states
+        # (e.g. 64) when the stride flag is unset; still prefer physical rows.
+        # Apply the mapping at most once: after the stride branch kbs is
+        # already physical rows, and get_num_kernel_states is not guaranteed
+        # idempotent (a 128→64→32 style layout would double-shrink R).
+        if not phys_applied:
+            phys = _physical_kernel_rows(kbs)
+            if phys is not None and storage % phys == 0:
+                return max(1, storage // phys), False
+        _warn_underivable_blocks_per_kv(
+            kv_cache_group,
+            reason=f"storage={storage} not divisible by kernel={kbs}",
+        )
+        return 1, True
+    return max(1, storage // kbs), False
+
+
+def _blocks_per_kv_block_for_group(runner: Any, kv_cache_group: int, layer_name: str | None = None) -> tuple[int, bool]:
+    """Kernel pages per manager block for ``kv_cache_group``.
+
+    Returns ``(ratio, expansion_unknown)``.
+
+    Prefer ``runner.block_tables.blocks_per_kv_block`` when present (_310p /
+    tests):
+
+    - **Scalar** (Python ``int``/``float`` or numpy/tensor scalar): one R
+      **shared by all groups**.
+    - **Sequence**: per-group ``ratios[kv_cache_group]``.
+    - A scalar must not be treated as ``R=1`` via a failed subscript.
+
+    When the attribute is missing (current main ``AscendBlockTables``), derive
+    R from storage block size so dump indexing matches tensor dim0 for
+    compressed / C8 groups. Underivable paths warn once and set
+    ``expansion_unknown``.
+    """
+    block_tables = getattr(runner, "block_tables", None)
+    ratios = getattr(block_tables, "blocks_per_kv_block", None) if block_tables is not None else None
+    if ratios is None:
+        return _derive_blocks_per_kv_block(runner, kv_cache_group, layer_name)
+    # Scalar ratio shared by all groups (Python int/float; not bool).
+    if isinstance(ratios, (int, float)) and not isinstance(ratios, bool):
+        return max(1, int(ratios)), False
+    # Numpy / tensor 0-d scalars are subscriptable but must share one R
+    # (do not treat ratios[group] IndexError as missing expansion).
+    if getattr(ratios, "ndim", None) == 0:
+        try:
+            return max(1, int(ratios)), False
+        except (TypeError, ValueError):
+            _warn_underivable_blocks_per_kv(
+                kv_cache_group,
+                reason="0-d blocks_per_kv_block not convertible to int",
+            )
+            return 1, True
+    try:
+        return max(1, int(ratios[kv_cache_group])), False
+    except IndexError:
+        _warn_underivable_blocks_per_kv(
+            kv_cache_group,
+            reason="blocks_per_kv_block index out of range",
+        )
+        return 1, True
+    except (TypeError, ValueError):
+        try:
+            return max(1, int(ratios)), False
+        except (TypeError, ValueError):
+            _warn_underivable_blocks_per_kv(
+                kv_cache_group,
+                reason="blocks_per_kv_block not convertible to int",
+            )
+            return 1, True
+
+
+def expand_manager_block_ids(block_ids: list[int], blocks_per_kv_block: int) -> list[int]:
+    """Expand scheduler/manager block ids to kernel dim0 indices."""
+    ratio = max(1, int(blocks_per_kv_block))
+    if ratio == 1:
+        return [int(b) for b in block_ids]
+    out: list[int] = []
+    for bid in block_ids:
+        base = int(bid) * ratio
+        out.extend(range(base, base + ratio))
+    return out
+
+
 def _list_layer_name(i: int, *, names: list[str], start_layer: int) -> str:
     if 0 <= i < len(names):
         return names[i]
@@ -470,6 +778,11 @@ def _iter_kv_tensors(
 def _slice_blocks(tensor: torch.Tensor, block_ids: list[int]) -> tuple[torch.Tensor, list[int]] | None:
     """Select blocks along dim0, keeping ``[n_sel_blocks, block_size, ...]``.
 
+    Copies each selected block to host with scalar indexing so dump never
+    materializes a device-side gather via advanced indexing (``tensor[list]``).
+    That gather can OOM when free HBM is tight even though the source pages
+    already live in the KV pool.
+
     Returns ``None`` when ``block_ids`` is empty so callers refuse a full-cache
     copy (empty ids must not mean "dump everything"). Returns the payload
     together with the block ids actually used: out-of-range ids are dropped so
@@ -484,9 +797,46 @@ def _slice_blocks(tensor: torch.Tensor, block_ids: list[int]) -> tuple[torch.Ten
     valid = [int(b) for b in block_ids if 0 <= int(b) <= max_block]
     if not valid:
         return None
-    # Advanced index keeps [n_sel_blocks, block_size, ...] (same rank as dump_all).
-    sliced = tensor[valid]
-    return sliced.detach().cpu(), valid
+    # Per-block D2H into a CPU buffer. ``tensor[b]`` is a view into the existing
+    # page; stacking / allocation happens on host only (avoids device gather OOM).
+    # Prefer pinned + non_blocking copies then one device sync so the dump path
+    # does not force a host sync per block on the inference thread.
+    prototype = tensor[valid[0]]
+    device_type = tensor.device.type
+    on_accel = device_type in ("npu", "cuda")
+    pin_memory = False
+    if on_accel:
+        try:
+            out = torch.empty(
+                (len(valid),) + tuple(prototype.shape),
+                dtype=tensor.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            pin_memory = True
+        except RuntimeError:
+            out = torch.empty(
+                (len(valid),) + tuple(prototype.shape),
+                dtype=tensor.dtype,
+                device="cpu",
+            )
+    else:
+        out = torch.empty(
+            (len(valid),) + tuple(prototype.shape),
+            dtype=tensor.dtype,
+            device="cpu",
+        )
+    for i, block_id in enumerate(valid):
+        out[i].copy_(tensor[block_id], non_blocking=pin_memory)
+    if pin_memory:
+        # Sync the source tensor's device (not the process current device):
+        # copies run on ``tensor.device``; argument-free synchronize waits on
+        # whatever is current and can return before the D2H finishes.
+        if device_type == "npu":
+            torch.npu.synchronize(tensor.device)
+        else:
+            torch.cuda.synchronize(tensor.device)
+    return out, valid
 
 
 def _block_payload_bytes(tensor: torch.Tensor, block_ids: list[int]) -> int:
@@ -513,9 +863,51 @@ class KvCacheReader:
         self._runner = runner
 
     def _kv_sources(self) -> list[tuple[str, Any]]:
-        kv = getattr(self._runner, "kv_caches", None)
-        if isinstance(kv, dict) and kv:
-            return [("kv_caches", kv)]
+        """Use bound layer caches and fill missing layers from the runner's named caches."""
+        runner = self._runner
+        ctx = None
+        try:
+            cfg = getattr(runner, "compilation_config", None)
+            ctx = getattr(cfg, "static_forward_context", None) if cfg is not None else None
+        except Exception:
+            ctx = None
+        rebuilt: dict[str, Any] = {}
+        if isinstance(ctx, dict) and ctx:
+            for layer_name, module in ctx.items():
+                kv = getattr(module, "kv_cache", None)
+                if kv is None:
+                    continue
+                # Some bindings store a list of virtual-engine caches; take [0].
+                if isinstance(kv, list) and kv and not isinstance(kv[0], torch.Tensor):
+                    # list of tuples / tensors per VE
+                    kv = kv[0]
+                elif isinstance(kv, list) and kv and isinstance(kv[0], torch.Tensor):
+                    kv = tuple(kv) if len(kv) > 1 else kv[0]
+                parts = kv if isinstance(kv, (list, tuple)) else (kv,)
+                if any(isinstance(t, torch.Tensor) and t.numel() for t in parts):
+                    rebuilt[str(layer_name)] = kv
+        kv = getattr(runner, "kv_caches", None)
+        by_layer = getattr(runner, "kv_caches_by_layer", None)
+        sources = [("static_forward_context", rebuilt)] if rebuilt else []
+        seen = set(rebuilt)
+        for source, registry in (("kv_caches_by_layer", by_layer), ("kv_caches", kv)):
+            if isinstance(registry, dict):
+                missing = {name: cache for name, cache in registry.items() if name not in seen and cache is not None}
+                if missing:
+                    sources.append((source, missing))
+                    seen.update(missing)
+        if sources:
+            if rebuilt and not isinstance(by_layer, dict) and isinstance(kv, list) and kv and len(kv) != len(seen):
+                # Flattening can produce several entries per layer. Their positions
+                # cannot safely identify any additional draft layers.
+                logger.warning_once(
+                    "[runtime_guard dump_kv] static_forward_context has %s layers with kv_cache; "
+                    "%s named layers in total, runner.kv_caches has %s flat entries; using named layers",
+                    len(rebuilt),
+                    len(seen),
+                    len(kv),
+                )
+            return sources
         if isinstance(kv, list) and kv:
             return [("kv_caches", kv)]
         return []
@@ -526,37 +918,55 @@ class KvCacheReader:
             _pp_start_layer(self._runner),
         )
 
-    def estimate_dump_bytes(self, *, block_ids: list[int]) -> int:
-        """Host-side size estimate of a request dump (no D2H)."""
-        ids = list(block_ids)
+    def _request_tensors(self, rows: list[list[int]]) -> Iterator[tuple[str, str, torch.Tensor, int, list[int], bool]]:
+        """Resolve physical pages for each bound tensor from the frozen manager rows."""
         names, start = self._list_layer_meta()
-        total = 0
-        for _src, kv_caches in self._kv_sources():
-            for _name, tensor in _iter_kv_tensors(kv_caches, list_names=names, start_layer=start):
-                total += _block_payload_bytes(tensor, ids)
-        return total
+        layer_to_group = _layer_name_to_kv_cache_group(self._runner)
+        pages: dict[tuple[int, int], list[int]] = {}
+        unresolved_sample: str | None = None
+        unresolved_count = 0
+        for source, caches in self._kv_sources():
+            for layer, tensor in _iter_kv_tensors(caches, list_names=names, start_layer=start):
+                gid = _group_for_layer(layer, layer_to_group)
+                if gid is None:
+                    unresolved_count += 1
+                    if unresolved_sample is None:
+                        unresolved_sample = layer
+                    continue
+                if gid >= len(rows) or not rows[gid]:
+                    logger.warning_once(
+                        "[runtime_guard dump_kv] skip layer=%s: no saved blocks for group %s", layer, gid
+                    )
+                    continue
+                ratio, unknown = _blocks_per_kv_block_for_group(self._runner, gid, _logical_layer_name(layer))
+                key = (gid, ratio)
+                if key not in pages:
+                    pages[key] = expand_manager_block_ids(rows[gid], ratio)
+                yield source, layer, tensor, gid, pages[key], unknown
+        if unresolved_sample is not None:
+            logger.warning_once(
+                "[runtime_guard dump_kv] kv_cache_group unresolved for %s layer(s) "
+                "(sample=%s; layer→group map size=%s) — check multimodal/MTP name skew",
+                unresolved_count,
+                unresolved_sample,
+                len(layer_to_group),
+            )
+
+    def estimate_dump_bytes(self, *, manager_block_ids_by_group: list[list[int]]) -> int:
+        """Count the same tensor pages that the reader will copy, without D2H."""
+        return sum(
+            _block_payload_bytes(tensor, ids)
+            for _, _, tensor, _, ids, _ in self._request_tensors(manager_block_ids_by_group)
+        )
 
     def iter_request_snapshots(
         self,
         *,
         req_id: str,
-        block_ids: list[int],
+        manager_block_ids_by_group: list[list[int]],
         out_dir: Path,
     ) -> Iterator[KvDumpSnapshot]:
-        """Yield per-layer CPU snapshots for one request (D2H per layer).
-
-        Only the request's ``block_ids`` are dumped (never the full KV pool).
-        Yielding per layer lets callers enqueue each layer for async save as
-        soon as it lands on host.
-        """
-        ids = list(block_ids)
-        if not ids:
-            logger.warning(
-                "[runtime_guard dump_kv] skip req_id=%s: empty block_ids (refusing full-cache D2H)",
-                req_id,
-            )
-            return
-
+        """Copy this request's frozen manager blocks using each layer's physical layout."""
         out_dir.mkdir(parents=True, exist_ok=True)
         produced = False
         # Record which shard produced the dump so cross-rank comparisons can
@@ -567,41 +977,47 @@ class KvCacheReader:
             tp_rank = 0
         rank_tag = dump_rank_tag(self._runner)
         pp_rank = runner_pp_rank(self._runner)
-        cp_rank = runner_cp_rank(self._runner)
-        names, start = self._list_layer_meta()
-        for src_name, kv_caches in self._kv_sources():
-            for layer_name, tensor in _iter_kv_tensors(kv_caches, list_names=names, start_layer=start):
-                num_kv_heads = int(tensor.shape[-2]) if tensor.dim() >= 3 else None
-                sliced = _slice_blocks(tensor, ids)
-                if sliced is None:
-                    logger.warning(
-                        "[runtime_guard dump_kv] skip layer=%s req_id=%s: no valid blocks in %s",
-                        layer_name,
-                        req_id,
-                        ids,
-                    )
-                    continue
-                payload_tensor, used_ids = sliced
-                safe_layer = layer_name.replace("/", "_")
-                path = out_dir / f"{req_id}_{safe_layer}_req.pt"
-                produced = True
-                yield KvDumpSnapshot(
-                    path=path,
-                    payload={
-                        "req_id": req_id,
-                        "block_ids": used_ids,
-                        "layer": layer_name,
-                        "source": src_name,
-                        "rank_tag": rank_tag,
-                        "tp_rank": tp_rank,
-                        "pp_rank": pp_rank,
-                        "cp_rank": cp_rank,
-                        "num_kv_heads": num_kv_heads,
-                        "tensor": payload_tensor,
-                    },
+        pcp_rank = runner_pcp_rank(self._runner)
+        dcp_rank = runner_dcp_rank(self._runner)
+        for src_name, layer_name, tensor, gid, ids, expansion_unknown in self._request_tensors(
+            manager_block_ids_by_group
+        ):
+            num_kv_heads = int(tensor.shape[-2]) if tensor.dim() >= 3 else None
+            sliced = _slice_blocks(tensor, ids)
+            if sliced is None:
+                logger.warning(
+                    "[runtime_guard dump_kv] skip layer=%s req_id=%s: no valid blocks in %s",
+                    layer_name,
+                    req_id,
+                    ids,
                 )
+                continue
+            payload_tensor, used_ids = sliced
+            safe_layer = layer_name.replace("/", "_")
+            path = out_dir / f"{req_id}_{safe_layer}_req.pt"
+            produced = True
+            payload: dict[str, Any] = {
+                "req_id": req_id,
+                "block_ids": used_ids,
+                "layer": layer_name,
+                "kv_cache_group": int(gid),
+                "source": src_name,
+                "rank_tag": rank_tag,
+                "tp_rank": tp_rank,
+                "pp_rank": pp_rank,
+                "pcp_rank": pcp_rank,
+                "dcp_rank": dcp_rank,
+                "num_kv_heads": num_kv_heads,
+                "tensor": payload_tensor,
+            }
+            if expansion_unknown:
+                payload["expansion"] = "unknown"
+            yield KvDumpSnapshot(
+                path=path,
+                payload=payload,
+            )
         if not produced:
-            logger.warning("[runtime_guard dump_kv] no kv tensors found req_id=%s", req_id)
+            logger.warning("[runtime_guard dump_kv] no matching KV pages for req_id=%s", req_id)
 
     def snapshot_request_blocks(
         self,
@@ -614,7 +1030,7 @@ class KvCacheReader:
         return list(
             self.iter_request_snapshots(
                 req_id=req_id,
-                block_ids=block_ids,
+                manager_block_ids_by_group=request_manager_blocks(self._runner, req_id, group0_pages=block_ids),
                 out_dir=out_dir,
             )
         )

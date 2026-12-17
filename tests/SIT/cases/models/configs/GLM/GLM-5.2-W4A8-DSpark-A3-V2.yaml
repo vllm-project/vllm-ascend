@@ -1,3 +1,7 @@
+# ==========================================
+# ACTUAL TEST CASES
+# ==========================================
+
 test_cases:
   - name: "GLM-5.2-W4A8-DSpark-A3-V2"
     model: "Eco-Tech/GLM-5.2-w4a8"
@@ -56,5 +60,5 @@ test_cases:
     test_content:
       - spec_decode_acceptance
     acceptance_rate:
-      baseline: [0.89, 0.79, 0.67, 0.58, 0.50, 0.43, 0.37]
+      baseline: [0.91, 0.79, 0.69, 0.60, 0.52, 0.45, 0.38]
       tolerance: 0.05

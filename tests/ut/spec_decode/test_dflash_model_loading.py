@@ -48,6 +48,8 @@ def megamoe_target(tmp_path, monkeypatch):
     for module in (spec_utils, eagle_utils):
         if hasattr(module, "get_pp_group"):
             monkeypatch.setattr(module, "get_pp_group", lambda: SimpleNamespace(world_size=2))
+    if hasattr(eagle_utils, "in_single_pp_stage"):
+        monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: False)
 
     # On CPU, wire the real factory into the platform hook used by VllmConfig.
     # Keep each returned config so the test can inspect the draft's own derivation.
@@ -161,13 +163,14 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
 
     spec = speculator_cls.__new__(speculator_cls)
     spec.vllm_config = draft_config
+    spec.draft_model_config = draft_config.speculative_config.draft_model_config
     if method == "dspark":
+        spec.context_kv_only = draft_config.speculative_config.prefill_context_kv_only
         spec.use_draft_logits = False
         spec.draft_logits = None
         spec.enable_adaptive_verification = False
     if method == "mtp":
         spec.method = method
-        spec.draft_model_config = target_config.speculative_config.draft_model_config
         # Trigger a second reconstruction inside the real MTP weight loader.
         target_config.speculative_config.moe_backend = "auto"
         spec.draft_vllm_config = spec._create_draft_vllm_config()

@@ -32,7 +32,6 @@ config:
 
 env_common: &env_common
   VLLM_USE_MODELSCOPE: "true"
-  VLLM_USE_V2_MODEL_RUNNER: "1"
   SERVER_PORT: "${PORT}"
   ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
   VLLM_RPC_TIMEOUT: "3600000"
@@ -237,5 +236,6 @@ test_content:
   - spec_decode_acceptance
 
 acceptance_rate:
-  baseline: 0.690996
+  baseline: [0.627, 0.395, 0.247, 0.152, 0.094]
   tolerance: 0.05
+  benchmark: acc-gpqa

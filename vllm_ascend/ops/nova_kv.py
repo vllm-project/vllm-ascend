@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NOVA-KV cache updates, eager prefill and exact-window maintenance."""
+"""NOVA-KV paged cache updates and eager prefill."""
 
 import torch_npu
 
-from vllm_ascend.ops.nova_kv_prefill import bounded_fia_prefill, exact_window_reader, planar_cold_reader
+from vllm_ascend.ops.nova_kv_prefill import bounded_fia_prefill, planar_cold_reader
 from vllm_ascend.ops.triton.nova_kv.cache import write_planar_packets
 
 
@@ -20,18 +20,15 @@ def nova_prefill_attention(
     codec,
     views,
     block_table,
-    window,
     scale,
     *,
     key,
     value,
     old_length,
-    request_slot,
     causal_mask=None,
-    query_tile=8192,
     kv_tile=32768,
 ):
-    """Read retained history before the caller advances its exact window."""
+    """Read the compressed prefix and use the current chunk directly."""
     count, heads, groups, dim = query.shape
     if old_length == 0:
         result, _ = torch_npu.npu_fused_infer_attention_score(
@@ -52,31 +49,4 @@ def nova_prefill_attention(
         )
         return result.reshape(heads, groups, count, dim).permute(2, 0, 1, 3), None
     cold = planar_cold_reader(*views, block_table, codec)
-    exact = exact_window_reader(window.key, window.value, request_slot, window.sink, window.ring, old_length)
-    return bounded_fia_prefill(
-        query,
-        key,
-        value,
-        old_length,
-        cold,
-        exact,
-        window.sink,
-        window.ring - 1,
-        query_tile=query_tile,
-        kv_tile=kv_tile,
-        scale=scale,
-    )
-
-
-def nova_exact_window_update(
-    window, key, value, *, request_slots=None, positions=None, request_slot=None, old_length=None
-):
-    """Write decode rows or retain the non-overlapping rows of a prefill chunk."""
-    if request_slot is not None:
-        if old_length is None or request_slots is not None or positions is not None:
-            raise ValueError("invalid NOVA prefill window metadata")
-        window.seed_chunk(key, value, request_slot, old_length)
-    else:
-        if request_slots is None or positions is None or old_length is not None:
-            raise ValueError("invalid NOVA decode window metadata")
-        window.write_rows(key, value, request_slots, positions)
+    return bounded_fia_prefill(query, key, value, old_length, cold, kv_tile=kv_tile, scale=scale)

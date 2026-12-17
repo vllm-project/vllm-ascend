@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 import json
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from copy import copy, deepcopy
 from dataclasses import replace as dataclass_replace
 from types import SimpleNamespace
@@ -25,23 +25,33 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.spec_decode import utils as spec_utils
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator_module
 
+from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
+from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
-from vllm_ascend.platform import _validate_eplb_config
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import (
     AscendMTPSpeculator,
 )
+from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import AscendMultiModuleMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import build_dspark_draft_config
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import (
     speculator as speculator_module,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_pp_group(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.spec_decode.utils.get_pp_group",
+        lambda: SimpleNamespace(world_size=1),
+        raising=False,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -119,12 +129,8 @@ def eplb_worker_config(tmp_path):
             "vllm.model_executor.models.ModelRegistry.inspect_model_cls",
             return_value=(model_info, model_info.architecture),
         ),
-        ExitStack() as legacy_runner,
         patch("vllm.config.parallel.current_platform.is_cuda_alike", return_value=True),
     ):
-        if vllm_version_is("0.33.0"):
-            legacy_runner.enter_context(patch("vllm.envs.VLLM_USE_V2_MODEL_RUNNER", True))
-            legacy_runner.enter_context(patch("vllm.config.vllm.HAS_TRITON", True))
         # Keep the model dtype float-compatible with the bfloat16 KV cache the
         # draft loader override below sets: vLLM main rejects a mismatched
         # explicit float KV dtype.
@@ -158,13 +164,17 @@ def eplb_worker_config(tmp_path):
 @pytest.fixture
 def validate_eplb_on_cpu(monkeypatch):
     # The real platform hook skips Ascend validation for this fixture's CPU
-    # device. Run the actual EPLB validator during reconstruction.
+    # device. Run the EPLB checks on the derived config during reconstruction,
+    # in the same order as check_and_update_config.
     platform = current_platform
     original_check = platform.check_and_update_config
 
     def check_and_update_config(config):
         original_check(config)
-        _validate_eplb_config(config)
+        eplb_config = EplbConfig.from_additional_config((config.additional_config or {}).get("eplb_config", {}))
+        ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), eplb_config=eplb_config)
+        ascend_config.derive_and_validate(config)
+        _fix_upstream_eplb_config(config, ascend_config)
 
     monkeypatch.setattr(platform, "check_and_update_config", check_and_update_config)
 
@@ -255,8 +265,6 @@ def test_dspark_loader_reconstructs_physical_topology_then_exposes_query_view(ep
     # The loader receives the PCP=1 query view created by DFlash's constructor.
     config.parallel_config = copy(parallel)
     config.parallel_config.prefill_context_parallel_size = 1
-    if vllm_version_is("0.33.0"):
-        monkeypatch.setattr(spec_utils, "get_pp_group", lambda: SimpleNamespace(world_size=1))
     with (
         patch(
             "vllm.model_executor.model_loader.get_model", side_effect=RuntimeError("reached model construction")
@@ -272,6 +280,42 @@ def test_dspark_loader_reconstructs_physical_topology_then_exposes_query_view(ep
     assert parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 8
     with pytest.raises(ValueError, match="must be divisible"):
         patch_dspark.dspark_utils.replace(parallel, prefill_context_parallel_size=1)
+
+
+@pytest.mark.parametrize("speculator_cls", [AscendMultiModuleMTPSpeculator, AscendMTPSpeculator310])
+@pytest.mark.parametrize("is_moe", [False, True], ids=["dense", "moe"])
+def test_mtp_loader_uses_draft_expert_parallelism(eplb_worker_config, speculator_cls, is_moe):
+    target = eplb_worker_config
+    spec = target.speculative_config
+    draft = spec.draft_model_config
+    if not is_moe:
+        draft.model_arch_config = dataclass_replace(draft.model_arch_config, num_experts=0)
+    parallel = target.parallel_config
+    parallel.eplb_config.num_redundant_experts = 8
+    spec.draft_parallel_config = SpeculativeConfig.create_draft_parallel_config(
+        parallel, parallel.tensor_parallel_size, draft
+    )
+    assert spec.draft_parallel_config.enable_expert_parallel is is_moe
+    loader = object.__new__(speculator_cls)
+    loader.vllm_config = target
+    loader.speculative_config = spec
+    loader.draft_model_config = draft
+
+    loaded = loader._create_draft_vllm_config().parallel_config
+    assert loaded.enable_expert_parallel is is_moe
+    assert loaded.enable_eplb is is_moe
+    assert loaded.pipeline_parallel_size == 1
+    assert loaded.prefill_context_parallel_size == parallel.prefill_context_parallel_size == 8
+    assert parallel.enable_expert_parallel and parallel.enable_eplb
+    assert parallel.eplb_config.num_redundant_experts == 8
+    if not is_moe:
+        assert loaded.eplb_config.num_redundant_experts == 0
+        assert loaded.eplb_config is not parallel.eplb_config
+        # An invalid dense draft must still reach the upstream TP validator.
+        target.parallel_config = replace(parallel, tensor_parallel_size=2)
+        draft.model_arch_config = dataclass_replace(draft.model_arch_config, total_num_attention_heads=3)
+        with pytest.raises(ValueError, match="divisible by tensor parallel size"):
+            loader._create_draft_vllm_config()
 
 
 def test_mtp_draft_config_keeps_target_pcp_topology(eplb_worker_config):
@@ -309,14 +353,9 @@ def test_mtp_eplb_draft_reaches_inherited_loader(eplb_worker_config, validate_ep
         raise RuntimeError("reached model construction")
 
     with (
-        ExitStack() as pp_context,
         patch.object(eagle_utils, "get_model", side_effect=get_draft_model) as get_model,
         pytest.raises(RuntimeError, match="reached model construction"),
     ):
-        if vllm_version_is("0.33.0"):
-            pp_context.enter_context(
-                patch.object(spec_utils, "get_pp_group", return_value=SimpleNamespace(world_size=2))
-            )
         speculator.load_draft_model(torch.nn.Module(), set())
     assert speculator.vllm_config is eplb_worker_config
     loading_config = get_model.call_args.kwargs["vllm_config"]
@@ -326,8 +365,7 @@ def test_mtp_eplb_draft_reaches_inherited_loader(eplb_worker_config, validate_ep
     assert loading_config.kernel_config.moe_backend == "auto"
     assert loading_config.cache_config.cache_dtype == "bfloat16"
     assert loading_config.attention_config.backend == AttentionBackendEnum.CUSTOM
-    expected_format = "auto" if vllm_version_is("0.33.0") else "fastsafetensors"
-    assert loading_config.load_config.load_format == expected_format
+    assert loading_config.load_config.load_format == "fastsafetensors"
     assert speculator.draft_vllm_config.parallel_config.enable_eplb
     assert eplb_worker_config.parallel_config.enable_eplb
     assert eplb_worker_config.parallel_config.prefill_context_parallel_size == 8
@@ -476,13 +514,20 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
 def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run) -> None:
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.enable_adaptive_verification = False
+    speculator.speculative_config = SimpleNamespace(enforce_eager=False)
+    speculator.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    )
     speculator.dp_size = 2
     speculator.pcp_manager = object() if pcp_enabled else None
     input_batch = object()
     attn_metadata = {"mtp": _mla_pcp_decode_metadata(4, [4, 8])}
-    sync_kwargs = {} if vllm_version_is("0.33.0") else {"max_query_len": None}
     dp_sync = DPSyncState(
-        num_tokens_across_dp=torch.tensor([64, 64]), uniform_token_count=4, eager=True, num_reqs=16, **sync_kwargs
+        num_tokens_across_dp=torch.tensor([64, 64]),
+        uniform_token_count=4,
+        eager=True,
+        num_reqs=16,
+        max_query_len=None,
     )
 
     def parent_propose(*args, **kwargs):
@@ -515,10 +560,13 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     assert attn_metadata["mtp"].decode.actual_seq_lengths_q == [4, 8]
 
 
-def test_capture_follows_upstream_contract() -> None:
-    speculator = object.__new__(AscendMTPSpeculator)
+@pytest.mark.parametrize("speculator_cls", [AscendMTPSpeculator, AscendEagleSpeculator])
+def test_capture_follows_upstream_contract(speculator_cls) -> None:
+    speculator = object.__new__(speculator_cls)
     events: list[tuple[str, object]] = []
     speculator.num_speculative_steps = 3
+    speculator.supports_decode_metadata_update = False
+    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=3)
     speculator.max_num_reqs = 4
     speculator.last_token_indices = torch.full((4,), 7)
     speculator.idx_mapping = torch.full((4,), 9, dtype=torch.int32)
@@ -534,9 +582,13 @@ def test_capture_follows_upstream_contract() -> None:
     for hook in ("on_prefill_begin", "on_prefill_end", "on_multi_step_decode_begin", "on_multi_step_decode_end"):
         setattr(speculator, hook, lambda n, hook=hook: events.append((hook, n)))
 
+    def capture(name, fn, *args, **kwargs):
+        assert torch.all(speculator.idx_mapping == -1)
+        events.append((name, (fn, args, kwargs)))
+
     def manager(name):
         mgr = MagicMock(use_breakable_cg=False)
-        mgr.capture.side_effect = lambda fn, *args, **kwargs: events.append((name, (fn, args, kwargs)))
+        mgr.capture.side_effect = lambda fn, *args, **kwargs: capture(name, fn, *args, **kwargs)
         return mgr
 
     prefill_manager = manager("prefill")
@@ -547,7 +599,7 @@ def test_capture_follows_upstream_contract() -> None:
         speculator.capture()
 
     assert torch.all(speculator.last_token_indices == 0)
-    assert torch.all(speculator.idx_mapping == 0)
+    assert torch.all(speculator.idx_mapping == -1)
     names = [name for name, _ in events]
     assert names == [
         "on_prefill_begin",
@@ -591,15 +643,23 @@ def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_conf
         raise RuntimeError("observed actual inherited EAGLE loader")
 
     with (
-        ExitStack() as pp_context,
         patch.object(eagle_utils, "get_model", side_effect=inspect_construction),
         pytest.raises(RuntimeError, match="observed actual inherited EAGLE loader"),
     ):
-        if vllm_version_is("0.33.0"):
-            pp_context.enter_context(
-                patch.object(spec_utils, "get_pp_group", return_value=SimpleNamespace(world_size=1))
-            )
         speculator.load_draft_model(torch.nn.Module(), set())
     assert speculator.vllm_config is eplb_worker_config
     assert seen == ["eagle_head"]
     assert backends.model_tag == original_tag
+
+    # A dense EAGLE draft must not inherit the target's redundant experts: give the target
+    # a count and check the draft config built from it. Scoped so the target is unchanged.
+    target_eplb = eplb_worker_config.parallel_config.eplb_config
+    marker = "_vllm_ascend_eplb_auto_selected"
+    with patch.object(target_eplb, "num_redundant_experts", 16):
+        draft = speculator._create_draft_vllm_config().parallel_config
+        assert draft.enable_expert_parallel is False
+        assert draft.enable_eplb is False
+        assert draft.eplb_config.num_redundant_experts == 0
+        assert marker not in vars(draft.eplb_config)
+        assert target_eplb.num_redundant_experts == 16
+        assert vars(target_eplb)[marker] is True

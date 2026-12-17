@@ -36,6 +36,7 @@ from tests.e2e.pull_request.utils import (
     _check_prefill_token,
     _run_speculative_decoding,
 )
+from vllm_ascend.utils import vllm_version_is
 
 QWEN36_DENSE_MODEL = os.getenv("PR20361_TARGET_MODEL", "Qwen/Qwen3.6-27B")
 QWEN36_DSPARK_DRAFT_MODEL = os.getenv("PR20361_DRAFT_MODEL", "rainney/Qwen3.6-27B-DSpark")
@@ -96,10 +97,8 @@ def _check_gdn_verification_logprobs(base_seq, comp_seq, prompt_idx):
         "HCCL_OP_EXPANSION_MODE": "AIV",
         "LCCL_DETERMINISTIC": "1",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "HCCL_DETERMINISTIC": "true",
         "CLOSE_MATMUL_K_SHIFT": "1",
-        "VLLM_ASCEND_ENABLE_FUSED_MC2": "1",
     },
 )
 def test_qwen36_27b_dspark_acceptance_tp2(
@@ -133,6 +132,12 @@ def test_qwen36_27b_dspark_acceptance_tp2(
     )
 
 
+def _count_verification_tokens(scheduled, drafts):
+    if vllm_version_is("0.35.0"):
+        return sum(scheduled.values()), sum(len(drafts.get(req_id, ())) for req_id in scheduled)
+    return int(scheduled.sum()), int(drafts.sum())
+
+
 def _install_natural_verification_budget_probe(worker):
     """Record the unmodified adaptive allocator's decisions."""
     runner = worker.model_runner
@@ -143,10 +148,10 @@ def _install_natural_verification_budget_probe(worker):
     observations: list[tuple[int, int]] = []
     runner._test_verify_budgets = observations
 
-    def get_num_tokens(scheduled, drafts):
-        scheduled_drafts = sum(len(drafts.get(req_id, ())) for req_id in scheduled)
-        base_tokens = sum(scheduled.values()) - scheduled_drafts
-        total = original(scheduled, drafts)
+    def get_num_tokens(scheduled, drafts, *slots):
+        scheduled_tokens, scheduled_drafts = _count_verification_tokens(scheduled, drafts)
+        base_tokens = scheduled_tokens - scheduled_drafts
+        total = original(scheduled, drafts, *slots)
         observations.append((scheduled_drafts, total - base_tokens))
         return total
 
@@ -167,9 +172,9 @@ def _install_verification_cost_probe(worker, alternate):
     observations: list[tuple[int, int]] = []
     runner._test_verify_budgets = observations
 
-    def get_num_tokens(scheduled, drafts):
-        scheduled_drafts = sum(len(drafts.get(req_id, ())) for req_id in scheduled)
-        base_tokens = sum(scheduled.values()) - scheduled_drafts
+    def get_num_tokens(scheduled, drafts, *slots):
+        scheduled_tokens, scheduled_drafts = _count_verification_tokens(scheduled, drafts)
+        base_tokens = scheduled_tokens - scheduled_drafts
         verify_cost.fill(1.0)
         if alternate and len(observations) % 2:
             # A deliberately expensive verify curve forces a zero-draft step
@@ -177,7 +182,7 @@ def _install_verification_cost_probe(worker, alternate):
             verify_cost.fill(1e12)
             verify_cost[base_tokens] = 1.0
         manager.cost_tables = draft_cost, verify_cost
-        total = original(scheduled, drafts)
+        total = original(scheduled, drafts, *slots)
         observations.append((scheduled_drafts, total - base_tokens))
         return total
 
@@ -195,7 +200,6 @@ def _read_verification_cost_probe(worker):
 @patch.dict(
     os.environ,
     {
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         # collective_rpc transports the test-only cost probe callable across
         # the engine boundary; this fallback is needed only for this test.
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",

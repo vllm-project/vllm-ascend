@@ -39,9 +39,10 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_indexer.k_cache = MagicMock()
         mock_indexer.k_cache.prefix = "model.layers.0.indexer"
         mock_indexer.k_cache.head_dim = 132
-        mock_indexer.k_cache.get_kv_cache_spec.return_value = MLAAttentionSpec(
-            block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8
-        )
+        spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8)
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        mock_indexer.k_cache.get_kv_cache_config.return_value = FullAttentionManager.layer_config(spec)
         return mock_indexer
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
@@ -450,7 +451,7 @@ class TestAscendMultiHeadLatentAttention(TestBase):
     def test_marks_layers_only_when_fused_preprocess_type_resolved(
         self, mock_tp_size, mock_get_vllm_config, mock_indexer_cls
     ):
-        for resolved_type, should_mark in ((PreprocessType.MLAPO, True), (None, False)):
+        for resolved_type, should_mark in ((PreprocessType.PROLOG_V3, True), (None, False)):
             with self.subTest(resolved_type=resolved_type):
                 fused_qkv_a_proj = SimpleNamespace()
                 q_proj = SimpleNamespace()

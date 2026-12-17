@@ -5,8 +5,15 @@
 Residency planning is provided by the native AscendC resolver.
 """
 
+from dataclasses import dataclass
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 _INVALID_INDEX = tl.constexpr(-1)
 # Hot table entries hold nonnegative signed int32 Host slots.
@@ -14,9 +21,92 @@ _HOST_SLOT_BITS = tl.constexpr(torch.iinfo(torch.int32).bits - 1)
 _MAX_HOST_SLOT = tl.constexpr(torch.iinfo(torch.int32).max)
 # The largest signed int64 sorts after every valid (state, slot) key.
 _INVALID_SORTED_SLOT_KEY = tl.constexpr(torch.iinfo(torch.int64).max)
+_PREFILL_REPRESENTATIVE_TILE = 256
+_MAX_PREFILL_REPRESENTATIVE_ROWS = torch.iinfo(torch.int32).max - _PREFILL_REPRESENTATIVE_TILE
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["num_rows"],
+    do_not_specialize_on_alignment=["index_ptr", "source_ptr", "representatives_ptr"],
+)
+def _scatter_min_representatives_kernel(index_ptr, source_ptr, representatives_ptr, num_rows, BLOCK_SIZE: tl.constexpr):
+    row = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    valid = row < num_rows
+    destination = tl.load(index_ptr + row, valid, other=0)
+    position = tl.load(source_ptr + row, valid, other=0)
+    tl.atomic_min(representatives_ptr + destination, position, mask=valid)
+
+
+class TritonScatterMinRepresentativesKernel(AscendTritonJitKernel["TritonScatterMinRepresentativesKernel.CompileKey"]):
+    kernel = _scatter_min_representatives_kernel
+    # The launch spec supplies all arguments explicitly: avoid inspect.signature
+    # binding on each small prefill reduction.
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        block_size: int
+
+    def dispatch(self, *, BLOCK_SIZE: int) -> CompileKey:
+        return self.CompileKey(block_size=BLOCK_SIZE)
+
+    def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
+        # All pointers are int64; runtime length and pointer alignment do not
+        # specialize. The tile is the only configurable compile-time argument.
+        return self._trace_dispatch(self.dispatch)(BLOCK_SIZE=_PREFILL_REPRESENTATIVE_TILE)
+
+    def warmup_inputs(self, key: CompileKey) -> dict[str, Any]:
+        return dict(
+            index=TritonWarmupTensor(torch.int64, shape=(key.block_size,)),
+            source=TritonWarmupTensor(torch.int64, shape=(key.block_size,)),
+            representatives=TritonWarmupTensor(torch.int64, shape=(key.block_size,)),
+            num_rows=key.block_size,
+            BLOCK_SIZE=key.block_size,
+        )
+
+    @kernel_launcher
+    def __call__(self, index, source, representatives, num_rows: int, BLOCK_SIZE: int) -> LaunchSpec:
+        return (triton.cdiv(num_rows, BLOCK_SIZE),), dict(
+            index_ptr=index,
+            source_ptr=source,
+            representatives_ptr=representatives,
+            num_rows=num_rows,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+
+# One process-local launcher is shared by startup registration and runtime.
+# It retains compilation metadata only, never request tensors or outputs.
+_TRITON_SCATTER_MIN_REPRESENTATIVES = TritonScatterMinRepresentativesKernel()
+
+
+def scatter_min_representatives(
+    representatives: torch.Tensor, index: torch.Tensor, source: torch.Tensor
+) -> torch.Tensor:
+    """In-place int64 amin on contiguous, nonoverlapping vectors on one NPU.
+
+    The caller supplies same-NPU vectors and valid compact IDs
+    in ``[0, representatives.numel())``.
+    Existing output values participate in the min (``include_self=True``).
+    No input contents are read on the host; empty input launches no kernel.
+    """
+    tensors = (representatives, index, source)
+    if any(t.ndim != 1 or t.dtype != torch.int64 or not t.is_contiguous() for t in tensors):
+        raise ValueError("HiSparse representative selection requires contiguous int64 vectors")
+    if index.shape != source.shape:
+        raise ValueError("HiSparse representative indices and source must have matching shapes")
+    num_rows = index.numel()
+    # Keep both Triton's runtime scalar type and the row offset arithmetic int32.
+    if num_rows > _MAX_PREFILL_REPRESENTATIVE_ROWS:
+        raise ValueError("HiSparse representative input exceeds the int32 row limit")
+    if num_rows:
+        if not representatives.numel():
+            raise ValueError("HiSparse representative output must be nonempty for nonempty input")
+        _TRITON_SCATTER_MIN_REPRESENTATIVES(index, source, representatives, num_rows, _PREFILL_REPRESENTATIVE_TILE)
+    return representatives
+
+
+@triton.jit(do_not_specialize=["prefill_hot_rows", "prefill_plan_width"])
 def gather_rows_kernel(
     host_address,
     hot,
@@ -37,6 +127,8 @@ def gather_rows_kernel(
     HAS_STATE: tl.constexpr,
     BLOCK: tl.constexpr,
     PARALLEL_COLUMNS: tl.constexpr = 0,
+    prefill_hot_rows=None,
+    prefill_plan_width=None,
 ):
     row = tl.program_id(1) if PARALLEL_COLUMNS > 0 else tl.program_id(0)
     offset = tl.arange(0, BLOCK)
@@ -64,8 +156,10 @@ def gather_rows_kernel(
                         )
                         tl.store(hot + destination_offset + start + offset, payload, mask=start + offset < ROW_BYTES)
     else:
+        plan_width = TOP_K if prefill_plan_width is None else prefill_plan_width
+        hot_rows = HOT_ROWS if prefill_hot_rows is None else prefill_hot_rows
         col = tl.program_id(1)
-        index = row * TOP_K + col
+        index = row * plan_width + col
         dst = tl.load(destination + index)
         if HAS_ATTENTION:
             value = tl.where(
@@ -75,7 +169,7 @@ def gather_rows_kernel(
         copy = tl.load(mask_ptr + index) != 0
         if copy & ~padding:
             src = tl.load(source + index)
-            valid = (src >= 0) & (dst >= 0) & (dst < HOT_ROWS)
+            valid = (src >= 0) & (dst >= 0) & (dst < hot_rows)
             if valid:
                 host = host_address.to(tl.pointer_type(tl.uint8))
                 destination_offset = dst.to(tl.int64) // HOT_BLOCK * HOT_STRIDE_BYTES + dst % HOT_BLOCK * ROW_BYTES
@@ -281,35 +375,79 @@ def gather_resident_rows_kernel(
 
 
 @triton.jit
-def _invalidate_recycled_groups(
-    tables,
-    blocks,
-    state_indices,
-    STATES: tl.constexpr,
-    HOT: tl.constexpr,
-    BLOCK_COUNT: tl.constexpr,
-    PAGE_ROWS: tl.constexpr,
-    ITERATIONS: tl.constexpr,
-    TILE: tl.constexpr,
-):
+def _load_recycled_tile(tables, state_indices, STATES: tl.constexpr, HOT: tl.constexpr, TILE: tl.constexpr):
     table = tl.load(tables + tl.program_id(0)).to(tl.pointer_type(tl.int32))
     state = tl.load(state_indices + tl.program_id(1))
     slot = tl.program_id(2) * TILE + tl.arange(0, TILE)
-    valid = (state >= 0) & (state < STATES) & (slot < HOT)
-    value = tl.load(table + state * HOT + slot, mask=valid, other=_INVALID_INDEX)
-    valid = valid & (value >= 0)
-    page = tl.maximum(value, 0) // PAGE_ROWS
-    first = tl.load(blocks)
-    last = tl.load(blocks + BLOCK_COUNT - 1)
-    valid = valid & (page >= first) & (page <= last)
-    low = tl.full((TILE,), 0, tl.int32)
-    high = tl.full((TILE,), BLOCK_COUNT, tl.int32)
-    for _ in tl.static_range(ITERATIONS):
-        active = valid & (low < high)
-        middle = low + (high - low) // 2
-        key = tl.load(blocks + middle, mask=active, other=0)
-        advance = active & (key < page)
-        high = tl.where(active & ~advance, middle, high)
-        low = tl.where(advance, middle + 1, low)
-    key = tl.load(blocks + low, mask=valid & (low < BLOCK_COUNT), other=0)
-    tl.store(table + state * HOT + slot, _INVALID_INDEX, mask=valid & (low < BLOCK_COUNT) & (key == page))
+    mask = (state >= 0) & (state < STATES) & (slot < HOT)
+    ptr = table + state * HOT + slot
+    value = tl.load(ptr, mask=mask, other=_INVALID_INDEX)
+    return ptr, mask, value
+
+
+@triton.jit(do_not_specialize=["first", "last"], do_not_specialize_on_alignment=["first", "last"])
+def _invalidate_recycled_range(
+    tables,
+    state_indices,
+    first,
+    last,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    PAGE_ROWS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    hit = (value >= first * PAGE_ROWS) & (value <= last * PAGE_ROWS + (PAGE_ROWS - 1))
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
+
+
+# The tuple length is fixed at warmup. Its elements are runtime block IDs.
+RECYCLED_BLOCK_BUCKET = 32
+_RECYCLED_BLOCK_BUCKET = tl.constexpr(RECYCLED_BLOCK_BUCKET)
+RECYCLED_FLAG_COUNT = 4096
+_FLAG_COUNT = tl.constexpr(RECYCLED_FLAG_COUNT)
+
+
+@triton.jit(do_not_specialize=["blocks"], do_not_specialize_on_alignment=["blocks"])
+def _invalidate_recycled_groups(
+    tables,
+    state_indices,
+    blocks,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    PAGE_ROWS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    # Integer page starts stay exact at INT32_MAX on A3, unlike division.
+    hit = tl.full((TILE,), False, tl.int1)
+    if (PAGE_ROWS & (PAGE_ROWS - 1)) == 0:
+        page_start = value & (-PAGE_ROWS)
+        for i in tl.static_range(_RECYCLED_BLOCK_BUCKET):
+            hit = hit | (page_start == blocks[i] * PAGE_ROWS)
+    else:
+        for i in tl.static_range(_RECYCLED_BLOCK_BUCKET):
+            first = blocks[i] * PAGE_ROWS
+            hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
+
+
+@triton.jit(do_not_specialize=["base"], do_not_specialize_on_alignment=["base"])
+def _invalidate_recycled_flags(
+    tables,
+    state_indices,
+    flags,
+    base,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    SHIFT: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    relative = (tl.maximum(value, 0) >> SHIFT) - base
+    # Load a contiguous window once per tile. Mask the gather index, then reject
+    # out-of-window tags so wrapping never invalidates an unrelated page.
+    keys = tl.load(flags + tl.arange(0, _FLAG_COUNT)).to(tl.float32)
+    flag = tl.gather(keys, relative & (_FLAG_COUNT - 1), axis=0)
+    hit = (value >= 0) & (relative >= 0) & (relative < _FLAG_COUNT) & (flag != 0)
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)

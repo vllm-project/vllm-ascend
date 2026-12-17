@@ -10,6 +10,7 @@ from safetensors.torch import save_file
 from vllm.config import VllmConfig
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers import vocab_parallel_embedding
+from vllm.model_executor.model_loader import utils as model_loader_utils
 from vllm.model_executor.models import deepseek_v2
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
@@ -24,10 +25,10 @@ from vllm_ascend.utils import vllm_version_is
 def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant_config=None):
     group = SimpleNamespace(world_size=pp_size, is_first_rank=pp_rank == 0, is_last_rank=pp_rank == pp_size - 1)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
-    if vllm_version_is("0.33.0"):
-        monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: group)
+    if vllm_version_is("0.35.0"):
+        monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: group.world_size > 1)
     else:
-        monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: pp_size > 1)
+        monkeypatch.setattr(model_loader_utils, "get_model_cls", lambda _: SimpleNamespace(has_own_embed_tokens=False))
     hf_config = SimpleNamespace(
         model_type="glm_moe_dsa",
         vocab_size=65,
@@ -47,7 +48,6 @@ def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant
             uses_target_hidden_states=True,
             draft_model_config=SimpleNamespace(may_use_target_embed=True),
         ),
-        use_v2_model_runner=True,
     )
     initial = torch.nn.Embedding(65, 2) if group.is_first_rank or existing else PPMissingLayer()
 

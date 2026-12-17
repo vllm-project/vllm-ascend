@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import wraps
 from typing import TypeAlias
@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -45,9 +46,22 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     RoutedMoEMilestones,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
+from vllm_ascend.ops.linear_op import (
+    SharedExpertColumnParallelOp,
+    SharedExpertRowParallelOp,
+)
+from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, npu_stream_switch, shared_experts_calculation_stream
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    ACL_FORMAT_FRACTAL_NZ,
+    dispose_tensor,
+    is_rl_weight_update_enabled,
+    npu_stream_switch,
+    shared_expert_tp_enable,
+    shared_experts_calculation_stream,
+)
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
@@ -55,6 +69,13 @@ MXFP8_ACTIVATION_GROUP_SIZE = 32
 # SwiGLU halves the input width; MX scales are stored in pairs of groups.
 SWIGLU_MX_INPUT_ALIGNMENT = 4 * MXFP8_ACTIVATION_GROUP_SIZE
 SWIGLU_MX_QUANT_MODE = 2
+# CANN dequant_swiglu_quant DSK tiling (dequant_swiglu_quant_tiling.cpp)
+# requires inDimy % 64 == 0, and DynamicQuant WholeReduceMax
+# (dequant_swiglu_quant.h) reduces a fixed 64 values per row with repeat
+# stride UbFactorDimy / BLOCK_ELEM, so inDimy >= 128 (outDimy >= 64) is
+# required to keep each reduction within a single output row.
+DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT = 64
+DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH = 128
 
 
 class SharedExpertParallelMode(Enum):
@@ -64,6 +85,38 @@ class SharedExpertParallelMode(Enum):
     SHARED_EXPERT_DATA_PARALLEL_ONLY = auto()  # Full activations, replicated weights (DP only).
     SEQUENCE_PARALLEL_ONLY = auto()  # Sharded activations, TP-sharded weights (SP only).
     SEQUENCE_PARALLEL_SEDP = auto()  # Sharded activations, replicated weights (SP + DP).
+    FINE_GRAINED_TENSOR_PARALLEL = auto()  # DP-local tokens, DP-axis weight shards.
+
+
+def shared_expert_gate_add_is_local(mode: SharedExpertParallelMode, tp_size: int) -> bool:
+    """Whether shared and routed outputs already have the same local tokens."""
+    return mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
+        mode is SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
+    )
+
+
+def shared_expert_gate_add_can_shard(mode: SharedExpertParallelMode, routed_is_reduced: bool) -> bool:
+    """Only replicated weights plus a fully reduced routed tensor can join before gather."""
+    return mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY and routed_is_reduced
+
+
+def validate_shared_gate_add_shard_layout(
+    original_rows: int, pad_rows: int, tp_size: int, rank: int, shared_rows: int, routed_rows: int
+) -> None:
+    """Validate the same contiguous split used by _prepare_local_dp_input.
+
+    Routed output may retain the global TP padding or have it removed.
+    Only the final shard may extend beyond the unpadded routed tensor; those
+    padding rows are masked by the kernel and discarded after all-gather.
+    """
+    if tp_size <= 0 or not 0 <= rank < tp_size or original_rows < 0:
+        raise ValueError("Invalid shared-expert TP shard metadata")
+    expected_padding = (-original_rows) % tp_size
+    expected_shard_rows = (original_rows + expected_padding) // tp_size
+    if pad_rows != expected_padding or shared_rows != expected_shard_rows:
+        raise ValueError("Shared-expert rows do not match the prepared TP split")
+    if routed_rows not in (original_rows, original_rows + expected_padding):
+        raise ValueError("Routed rows do not match the shared-expert global token layout")
 
 
 class SharedExpertMLPPath(Enum):
@@ -76,6 +129,7 @@ class SharedExpertMLPPath(Enum):
 
 
 LinearInput: TypeAlias = torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor]
+PendingRoutedOutput: TypeAlias = tuple[torch.Tensor, torch.npu.Event]
 
 
 @dataclass(frozen=True)
@@ -102,6 +156,7 @@ class SubmittedSharedExpertGateUp:
     gate_up_input_scale: torch.Tensor | None
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
+    routed_output: PendingRoutedOutput | None = None
 
 
 class AscendSharedExperts:
@@ -111,6 +166,9 @@ class AscendSharedExperts:
     for checkpoint compatibility while moving split/overlap execution details
     out of the runner.
     """
+
+    _megamoe_shared_weights_disposed: bool = False
+    _a8_int_fused_activation_supported: bool | None = None
 
     def __init__(
         self,
@@ -142,14 +200,30 @@ class AscendSharedExperts:
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.weights_replicated = ascend_config.enable_shared_expert_dp
+        self.finegrained_tp_group = None
+        if shared_expert_tp_enable():
+            if not isinstance(
+                getattr(layer.gate_up_proj, "custom_op", None), SharedExpertColumnParallelOp
+            ) or not isinstance(getattr(layer.down_proj, "custom_op", None), SharedExpertRowParallelOp):
+                raise ValueError("Shared-expert fine-grained TP requires sharded gate_up_proj and down_proj linears.")
+            if layer.gate_up_proj.gather_output or not layer.down_proj.input_is_parallel:
+                raise ValueError(
+                    "Shared-expert fine-grained TP requires local gate/up output and partitioned down input."
+                )
+            self.finegrained_tp_group = get_shared_expert_tp_group()
 
-        # Shared-expert fusion into the A5 MegaMoe operator: disabled until the
+        # Shared-expert fusion into the MegaMoe operator: disabled until the
         # setup below proves the configuration is supported, then armed once
         # both shared linears have been processed into the MegaMoe layout.
         self.megamoe_shared_weights_ready = False
         self._megamoe_shared_fusion_disabled = False
         self._megamoe_shared_parts: dict[str, torch.Tensor] = {}
         self._megamoe_shared_quant_type = QuantType.NONE
+        self._megamoe_shared_weights_disposed = False
+        # Payload family the routed MegaMoe layer consumes on this machine:
+        # "MXFP" on A5, "INT8" on arch22 (A2/A3). Assigned by
+        # _setup_megamoe_shared_fusion once the configuration is accepted.
+        self._megamoe_shared_payload_family: str | None = None
         # Handed out by megamoe_shared_fusion() and filled in place once the
         # shared linears are rebuilt; see MegamoeSharedExpertFusion.
         self._megamoe_shared_fusion = MegamoeSharedExpertFusion()
@@ -172,7 +246,7 @@ class AscendSharedExperts:
         self._setup_megamoe_shared_fusion()
 
     def _setup_megamoe_shared_fusion(self) -> None:
-        """Fuse the shared expert into the A5 MegaMoe operator when supported.
+        """Fuse the shared expert into the MegaMoe operator when supported.
 
         When active, each shared linear's ``process_weights_after_loading`` is
         wrapped to rebuild the weight into the MegaMoe layout; the rebuilt
@@ -183,6 +257,19 @@ class AscendSharedExperts:
         dispatches to MegaMoe. Any unsupported configuration keeps the
         standalone shared-expert execution unchanged.
         """
+        # MegaMoe's fused shared ABI does not own the DP-axis AG/RS.
+        if getattr(self, "finegrained_tp_group", None) is not None:
+            if getattr(self.moe_config, "deepgemm_mega_moe", False) is True:
+                raise ValueError("DeepGEMM requires replicated shared weights for fused shared experts")
+            return
+        if getattr(self.moe_config, "deepgemm_mega_moe", False) is True:
+            if reason := self._megamoe_shared_incompatibility():
+                raise ValueError(f"DeepGEMM cannot fuse this shared expert: {reason}")
+            # The routed layer's post-load hook packs both FP8 linears directly
+            # from their checkpoint tensors. Keep the normal mode-3 forward.
+            self._wrap_linear_for_megamoe_fusion(self.layer.gate_up_proj, "w1", preserve_checkpoint=True)
+            self._wrap_linear_for_megamoe_fusion(self.layer.down_proj, "w2", preserve_checkpoint=True)
+            return
         if not use_cann_megamoe(get_current_vllm_config()):
             return
         # Only enable_fused_mc2=3 opts into fusing the shared expert into the
@@ -193,82 +280,33 @@ class AscendSharedExperts:
         if not hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION):
             return
         # The payload family follows the machine's routed MegaMoe contract rather
-        # than a separate capability: A5 keeps the MXFP layouts, A3 (arch22) the
-        # INT8 A8W8 one.
+        # than a separate capability: A5 keeps the MXFP layouts, arch22 (A2/A3)
+        # the INT8 A8W8 one. The arch22 kernel consumes shared_l1/l2 when the
+        # INT8 payload uses the routed (in, out) FRACTAL_NZ layout: a per-expert
+        # list of 2-D int8 weights plus a 1-D per-output-channel uint64 scale,
+        # matching the routed-expert INT8 descriptor contract.
         supports_mxfp_fusion = hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP)
-        if supports_mxfp_fusion:
-            self._megamoe_shared_fusion_platform = "A5/MXFP"
-        else:
-            # A3 (arch22) INT8 shared fusion, enabled by enable_fused_mc2=3. The
-            # arch22 kernel consumes shared_l1/l2 when the INT8 payload uses the
-            # routed (in, out) FRACTAL_NZ layout: a per-expert list of 2-D int8
-            # weights plus a 1-D per-output-channel uint64 scale, matching the
-            # routed-expert INT8 descriptor contract.
-            self._megamoe_shared_fusion_platform = "A3/INT8"
-        # Checks the ROUTED experts' quant type: the shared fusion stacks on
-        # top of the routed MegaMoe path, which must support the scenario
-        # first. The A5 scenarios are A8W8-FP / A8W4-FP / A4W4-FP, so all three
-        # MXFP types pass. On arch22 the fused shared payload is implemented for
-        # the A8W8-INT routed path only; the other INT layouts keep the separate
-        # shared forward. The shared expert's own quant type is resolved
-        # per-linear in _collect_megamoe_shared_weight and must be W8A8 as well
-        # (see the check there).
+        self._megamoe_shared_payload_family = "MXFP" if supports_mxfp_fusion else "INT8"
+        # On arch22 (A2/A3) the routed experts can be W8A8 or W4A8, while the shared
+        # linears must supply W8A8 weights.
         supported_quant_types = (
-            (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP) if supports_mxfp_fusion else (QuantType.W8A8,)
+            (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP)
+            if supports_mxfp_fusion
+            else (QuantType.W8A8, QuantType.W4A8)
         )
         if self.quant_type not in supported_quant_types:
-            # Only MXFP8 and MXFP4 are implemented. Their shared weights
-            # rebuild cheaply from the post-processed linear buffers: MXFP8
-            # needs an (out, in) transpose, packed MXFP4 additionally needs the
-            # same FRACTAL_NZ (w1) / FRACTAL_NZ_C0_32 (w2) rebuild as the
-            # routed experts.
-            logger.info_once(
-                "MegaMoe shared-expert fusion is not implemented for quant type %s on %s; "
-                "keeping the separate shared-expert forward.",
-                self.quant_type,
-                self._megamoe_shared_fusion_platform,
-            )
-            self._megamoe_shared_fusion_disabled = True
-            return
-        # Output gating (e.g. Qwen3-Next expert_gate) happens outside the
-        # operator and cannot be fused.
-        if getattr(self.layer, "expert_gate", None) is not None:
-            logger.info_once(
-                "MegaMoe shared-expert fusion is not supported with expert gating; "
-                "keeping the separate shared-expert forward."
-            )
-            self._megamoe_shared_fusion_disabled = True
-            return
-        # The operator consumes no shared bias.
-        if (
-            getattr(self.layer.gate_up_proj, "bias", None) is not None
-            or getattr(self.layer.down_proj, "bias", None) is not None
-        ):
-            logger.info_once(
-                "MegaMoe shared-expert fusion is not supported with shared-expert bias; "
-                "keeping the separate shared-expert forward."
-            )
-            self._megamoe_shared_fusion_disabled = True
-            return
-        # The operator exposes a single global activation/activation_params
-        # pair that it applies to the shared experts too, so fusion is only
-        # valid when the shared activation is the *same function* as the
-        # routed one: equal activation type AND equal activation params
-        # (e.g. SituAndMul beta/linear_beta, SwiGLU-OAI alpha/beta/limit).
-        # Parameterized activations of the same class but different params
-        # (or an unbounded shared SiluAndMul under a clamped routed swiglu)
-        # must keep the separate shared-expert forward.
-        # TODO(ZT-AIA): The MegaMoe operator currently executes one activation
-        # for both routed and shared experts, so it cannot represent configs
-        # where the two differ. Remove this activation-signature equality check
-        # once the operator supports distinct routed/shared activations.
-        routed_activation = self._routed_megamoe_activation_signature()
-        shared_activation = self._shared_megamoe_activation_signature()
-        if shared_activation is None or shared_activation != routed_activation:
             self._disable_megamoe_shared_fusion(
-                f"shared activation {type(self.layer.act_fn).__name__} {shared_activation} "
-                f"does not match the routed activation {routed_activation} executed by the MegaMoe operator"
+                f"quant type {self.quant_type} is not supported by the "
+                f"{self._megamoe_shared_payload_family} MegaMoe shared-expert payload"
             )
+            return
+        if self.quant_type == QuantType.W4A8 and not moe_utils.supports_cann_mega_moe_mixed_int_shared():
+            self._disable_megamoe_shared_fusion(
+                "the CANN MegaMoe interface cannot describe W4A8 routed and W8A8 shared experts independently"
+            )
+            return
+        if reason := self._megamoe_shared_incompatibility():
+            self._disable_megamoe_shared_fusion(reason)
             return
         # The operator accumulates the shared-expert output into the local
         # token accumulator with no cross-rank reduction, so fusion is only
@@ -286,9 +324,9 @@ class AscendSharedExperts:
             return
 
         logger.info_once(
-            "MegaMoe shared-expert fusion gate passed (%s): routed quant type %s, "
+            "MegaMoe shared-expert fusion gate passed (%s payload): routed quant type %s, "
             "fusing the shared expert into the MegaMoe operator (enable_fused_mc2=3).",
-            self._megamoe_shared_fusion_platform,
+            self._megamoe_shared_payload_family,
             self.quant_type,
         )
         for linear, slot in (
@@ -296,6 +334,18 @@ class AscendSharedExperts:
             (self.layer.down_proj, "w2"),
         ):
             self._wrap_linear_for_megamoe_fusion(linear, slot)
+
+    def _megamoe_shared_incompatibility(self) -> str | None:
+        if getattr(self.layer, "expert_gate", None) is not None:
+            return "the fused shared expert cannot apply an output gate"
+        if any(getattr(linear, "bias", None) is not None for linear in (self.layer.gate_up_proj, self.layer.down_proj)):
+            return "the fused shared expert does not consume linear biases"
+        # One activation and one parameter set apply to both sides of the kernel.
+        shared = self._shared_megamoe_activation_signature()
+        routed = self._routed_megamoe_activation_signature()
+        if shared is None or shared != routed:
+            return f"shared activation {shared} does not match the routed activation {routed}"
+        return None
 
     def _routed_megamoe_activation_signature(self) -> tuple[str, dict[str, float]] | None:
         """Canonical ``(name, params)`` of the activation the operator executes.
@@ -365,7 +415,9 @@ class AscendSharedExperts:
             return ("swigluoai", params)
         return None
 
-    def _wrap_linear_for_megamoe_fusion(self, linear: torch.nn.Module, slot: str) -> None:
+    def _wrap_linear_for_megamoe_fusion(
+        self, linear: torch.nn.Module, slot: str, *, preserve_checkpoint: bool = False
+    ) -> None:
         """Rebuild the shared weight right after its linear is processed.
 
         The wrapper is attached to the linear's own quant-method instance and
@@ -375,25 +427,32 @@ class AscendSharedExperts:
         quant_method = getattr(linear, "quant_method", None)
         original = getattr(quant_method, "process_weights_after_loading", None)
         if original is None:
+            if preserve_checkpoint:
+                return  # No linear post-load conversion to bypass.
             self._disable_megamoe_shared_fusion(
                 f"shared linear {type(linear).__name__} has no process_weights_after_loading"
             )
             return
 
         @wraps(original)
-        def wrapped_megamoe_collect(*args, **kwargs):
-            result = original(*args, **kwargs)
-            if args and args[0] is linear:
+        def wrapped_megamoe_collect(layer, *args, **kwargs):
+            if layer is linear and preserve_checkpoint:
+                return None
+            result = original(layer, *args, **kwargs)
+            if layer is linear:
                 self._collect_megamoe_shared_weight(slot, linear)
             return result
 
         quant_method.process_weights_after_loading = wrapped_megamoe_collect  # type: ignore
 
     def _collect_megamoe_shared_weight(self, slot: str, linear: torch.nn.Module) -> None:
-        """Rebuild one shared linear into the A5 MegaMoe layout.
+        """Collect one processed shared linear for MegaMoe.
 
-        MegaMoe expects (out, in) tensors while the processed linear buffer is
-        (in, out) ND, so a transpose+contiguous materializes the correct ND
+        On A3, the shared W8A8 linear and MegaMoe both consume an (in, out)
+        INT8 FRACTAL_NZ weight, so they can share its storage.
+
+        On A5, MegaMoe expects (out, in) tensors while the processed linear
+        buffer is (in, out) ND, so a transpose+contiguous materializes the correct ND
         layout; the per-group scale becomes (n, k//2, 2), matching the routed
         per-expert scale shape. Mixed-quantization models may quantize the
         shared expert differently from the routed experts (e.g. W8A8MXFP
@@ -408,26 +467,37 @@ class AscendSharedExperts:
         """
         if self._megamoe_shared_fusion_disabled:
             return
-        weight_dtype = linear.weight.data.dtype
+        # The family is assigned by the gate that wraps these linears, so it is
+        # set whenever collection can run. Assert that invariant instead of
+        # letting a None fall through to one of the two layout branches.
+        payload_family = self._megamoe_shared_payload_family
+        if payload_family is None:
+            self._disable_megamoe_shared_fusion(
+                "the MegaMoe payload family was not resolved before the shared weight was collected"
+            )
+            return
+        weight = linear.weight.data
+        weight_dtype = weight.dtype
         is_int8 = weight_dtype == torch.int8
         self._megamoe_shared_weight_dtype = weight_dtype
         # The routed layer already fixed this machine's MegaMoe payload family:
-        # A5 accepts the MXFP layouts only, arch22 (A3) accepts the INT8 one. A
-        # checkpoint that quantizes the shared expert into the other family
+        # A5 accepts the MXFP layouts only, arch22 (A2/A3) accepts the INT8 one.
+        # A checkpoint that quantizes the shared expert into the other family
         # cannot be expressed by the operator, and publishing it would also
         # skip the standalone forward, so fall back before rebuilding anything.
-        platform = getattr(self, "_megamoe_shared_fusion_platform", "A5/MXFP")
-        is_mxfp_platform = platform != "A3/INT8"
-        if weight_dtype in (torch.uint8, torch.float8_e4m3fn) and not is_mxfp_platform:
+        # Compare against "MXFP" rather than "INT8": an unrecognized family must
+        # fall into the INT8 branch and be rejected there, not be treated as MXFP.
+        is_mxfp_payload = payload_family == "MXFP"
+        if weight_dtype in (torch.uint8, torch.float8_e4m3fn) and not is_mxfp_payload:
             self._disable_megamoe_shared_fusion(
                 f"shared-expert weight dtype {weight_dtype} is an MXFP payload, but the "
-                f"routed MegaMoe layer on {platform} consumes the arch22 INT8 family",
+                f"routed MegaMoe layer consumes the INT8 family",
             )
             return
-        if is_int8 and is_mxfp_platform:
+        if is_int8 and is_mxfp_payload:
             self._disable_megamoe_shared_fusion(
                 f"shared-expert weight dtype {weight_dtype} is an arch22 INT8 payload, but "
-                f"the routed MegaMoe layer on {platform} consumes the MXFP family",
+                f"the routed MegaMoe layer consumes the MXFP family",
             )
             return
         # The MXFP padding attributes describe block_128/block_32 shard
@@ -534,11 +604,9 @@ class AscendSharedExperts:
                 )
             )
         try:
-            # Aclnn-only firmware cannot clone tensors that carry a FRACTAL_NZ
-            # internal format, so force the ND view before the transpose +
-            # contiguous materialization (2 == ACL_FORMAT_ND).
-            weight = torch_npu.npu_format_cast(linear.weight.data, 2)
             if not is_int8:
+                # Aclnn-only firmware requires ND for contiguous materialization.
+                weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND)
                 # A5 MXFP descriptors are (out, in); flip them to (in, out). A3
                 # INT8 weights are already (in, out) and must never be transposed
                 # (the operator requires shared_weight2 = (I, H)).
@@ -579,11 +647,10 @@ class AscendSharedExperts:
             # per-expert list of 2-D int8 weights in the (in, out) FRACTAL_NZ
             # layout plus a 1-D per-output-channel scale whose fp32 bits are
             # packed in an int64 (mega_moe_arch22.h: ScaleType =
-            # GemmType<uint64_t, VectorLayout>). ``weight`` already holds the
-            # processed (in, out) buffer, so only the NZ cast is needed; the
-            # int64 container matches the routed fused scale lists
-            # (scale_from_float_to_int64), because a bf16/fp32 scale would be
-            # silently misread.
+            # GemmType<uint64_t, VectorLayout>). The int64 container matches the
+            # routed fused scale lists (scale_from_float_to_int64), because a
+            # bf16/fp32 scale would be silently misread.
+            # Already-NZ weights are returned unchanged, sharing the linear's storage.
             weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
             base_scale = linear.weight_scale.data
             scale = base_scale.reshape(-1).to(torch.float32).contiguous().view(torch.int32).to(torch.int64)
@@ -657,12 +724,54 @@ class AscendSharedExperts:
         if not self.megamoe_shared_weights_ready:
             self.megamoe_shared_weights_ready = True
             logger.info_once(
-                "Fused the shared expert into the %s MegaMoe operator "
-                "(enable_fused_mc2=3, shared quant type %s, shared weight dtype %s).",
-                getattr(self, "_megamoe_shared_fusion_platform", "A5/MXFP"),
+                "Fused the shared expert into the MegaMoe operator (%s payload, "
+                "enable_fused_mc2=3, shared quant type %s, shared weight dtype %s).",
+                self._megamoe_shared_payload_family,
                 self._megamoe_shared_quant_type,
-                getattr(self, "_megamoe_shared_weight_dtype", "unknown"),
+                self._megamoe_shared_weight_dtype,
             )
+        self._release_megamoe_redundant_shared_linear_weights()
+
+    def _release_megamoe_redundant_shared_linear_weights(self) -> None:
+        """Release standalone A5 shared linear weights once fused into MegaMoe."""
+        if self._megamoe_shared_weights_disposed or self.multistream_overlap:
+            return
+        vllm_config = get_current_vllm_config()
+        if (
+            not use_cann_megamoe(vllm_config)
+            or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+            or getattr(vllm_config.model_config, "runner_type", None) != "generate"
+            or is_rl_weight_update_enabled(vllm_config)
+        ):
+            return
+
+        protected_storages = {
+            t.untyped_storage().data_ptr()
+            for t in self._megamoe_shared_parts.values()
+            if isinstance(t, torch.Tensor) and t.numel() > 0
+        }
+        released_any = False
+        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
+            for attr_name, remove_attr in (
+                ("weight", False),
+                ("weight_scale", False),
+                ("_mxfp8_weight_buf", True),
+                ("_mxfp8_scale_buf", True),
+            ):
+                tensor = getattr(linear, attr_name, None)
+                if not isinstance(tensor, torch.Tensor):
+                    continue
+                if tensor.numel() > 0 and tensor.untyped_storage().data_ptr() in protected_storages:
+                    continue
+                if tensor.numel() > 0:
+                    dispose_tensor(tensor)
+                    released_any = True
+                if remove_attr:
+                    delattr(linear, attr_name)
+        if released_any:
+            self._megamoe_shared_weights_disposed = True
+            torch.npu.empty_cache()
+            logger.info_once("Released redundant shared-expert linear weights after MegaMoe fusion.")
 
     def _disable_megamoe_shared_fusion(self, reason: str) -> None:
         if not self._megamoe_shared_fusion_disabled:
@@ -733,19 +842,39 @@ class AscendSharedExperts:
         self,
         hidden_states: torch.Tensor,
         down_input: LinearInput,
+        routed_output: PendingRoutedOutput | None = None,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
-        return self._apply_output_gate(hidden_states, shared_out)
+        return self._apply_output_gate(
+            hidden_states, shared_out, **({"routed_output": routed_output} if routed_output is not None else {})
+        )
 
-    def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
+    def _apply_output_gate(
+        self, hidden_states: torch.Tensor, shared_out: torch.Tensor, routed_output: PendingRoutedOutput | None = None
+    ) -> torch.Tensor:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if routed_output is not None:
+                # Lazy loading avoids initializing Triton for models without
+                # gated shared experts. The runner has checked reductions.
+                from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add
+
+                routed_tensor, ready = routed_output
+                # Only the tail reads routed output. Keep activation, Down
+                # and gate projection overlapped with routed execution.
+                torch.npu.current_stream().wait_event(ready)
+                if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+                    row_offset = self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
+                    return shared_expert_gate_add(shared_out, gate_out, routed_tensor, row_offset)
+                return shared_expert_gate_add(shared_out, gate_out, routed_tensor)
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 
     def parallel_mode(self) -> SharedExpertParallelMode:
         """Resolve the effective activation/weight layout for this forward."""
+        if getattr(self, "finegrained_tp_group", None) is not None:
+            return SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
         # EP rewrites FusedMoEParallelConfig.tp_size to 1 because each routed
         # expert is local. Shared-expert linears still span the physical TP
         # group, so their layout must be derived from that group instead.
@@ -803,6 +932,10 @@ class AscendSharedExperts:
         TP-sharded shared-expert weights need the full activations, so
         all-gather the shards back to [T_padded, H] and drop the padding rows.
         """
+        finegrained_tp_group = getattr(self, "finegrained_tp_group", None)
+        if finegrained_tp_group is not None:
+            # These are different DP requests, not SP slices of num_tokens.
+            return finegrained_tp_group.all_gather(hidden_states, dim=0)
         gathered = tensor_model_parallel_all_gather(hidden_states, dim=0)
         return gathered[: _EXTRA_CTX.num_tokens]
 
@@ -815,16 +948,21 @@ class AscendSharedExperts:
         (down_proj is built with reduce_results=False), replacing the usual
         TP all-reduce.
         """
+        finegrained_tp_group = getattr(self, "finegrained_tp_group", None)
+        if finegrained_tp_group is not None:
+            return finegrained_tp_group.reduce_scatter(shared_out, dim=0)
         tp_size = self.moe_config.tp_group.world_size
         original_num_tokens = shared_out.shape[0]
         pad_size = (tp_size - original_num_tokens % tp_size) % tp_size
         if pad_size > 0:
-            shared_out = F.pad(shared_out, (0, 0, 0, pad_size))
+            shared_out = pad_rows(shared_out, pad_size)
         return tensor_model_parallel_reduce_scatter(shared_out, dim=0)
 
     def prepare_input_async(
         self,
         hidden_states: torch.Tensor,
+        *,
+        input_ready: torch.npu.Event | None = None,
     ) -> PreparedSharedExpertInput:
         """Start the SP-only input all-gather on the shared-expert stream.
 
@@ -832,15 +970,23 @@ class AscendSharedExperts:
         collectives.  This method is intended to overlap the gather only with
         a routed input transform such as Kimi-K3's latent projection.
         """
-        if not (self.multistream_overlap and self.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY):
+        if not (
+            self.multistream_overlap
+            and self.parallel_mode()
+            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
+        ):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
-        input_ready = torch.npu.current_stream().record_event()
+        if input_ready is None:
+            input_ready = torch.npu.current_stream().record_event()
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
             torch.npu.current_stream().wait_event(input_ready)
             # Keep TP padding across the custom-op boundary; the shared MLP
             # trims it before computation.
-            hidden_states = tensor_model_parallel_all_gather(hidden_states, dim=0)
+            if self.parallel_mode() is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+                hidden_states = self._gather_sp_input(hidden_states)
+            else:
+                hidden_states = tensor_model_parallel_all_gather(hidden_states, dim=0)
             all_gather_done = torch.npu.current_stream().record_event()
         return PreparedSharedExpertInput(
             hidden_states=hidden_states,
@@ -859,13 +1005,21 @@ class AscendSharedExperts:
         on the default stream can deadlock HCCL when ranks make different
         progress across the two process groups.
         """
-        if not (self.multistream_overlap and self.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY):
+        if not (
+            self.multistream_overlap
+            and self.parallel_mode()
+            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
+        ):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
         # Keep TP padding across the custom-op boundary; the shared MLP trims
         # it before computation. The caller records shared_input_ready after
         # this returns, handing the gathered tensor to the auxiliary stream.
-        hidden_states = tensor_model_parallel_all_gather(hidden_states, dim=0)
+        hidden_states = (
+            self._gather_sp_input(hidden_states)
+            if self.parallel_mode() is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+            else tensor_model_parallel_all_gather(hidden_states, dim=0)
+        )
         return PreparedSharedExpertInput(
             hidden_states=hidden_states,
             is_gathered=True,
@@ -915,7 +1069,11 @@ class AscendSharedExperts:
             # Full activations + replicated weights: shard tokens locally,
             # run the MLP, then gather its complete output.
             hidden_states, local_dp_metadata = self._prepare_local_dp_input(hidden_states)
-        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY and not prepared_input.is_gathered:
+        elif (
+            mode
+            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
+            and not prepared_input.is_gathered
+        ):
             # TP-sharded weights require full activations. Multistream starts
             # this gather before the routed path; the serial path does it here.
             hidden_states = self._gather_sp_input(hidden_states)
@@ -1104,7 +1262,15 @@ class AscendSharedExperts:
             bias=None,
             output_dtype=submitted_gate_up.hidden_states.dtype,
         )
-        return self._apply_output_gate(submitted_gate_up.hidden_states, shared_out)
+        return self._apply_output_gate(
+            submitted_gate_up.hidden_states,
+            shared_out,
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _run_a8_mxfp_mlp(
         self,
@@ -1124,7 +1290,9 @@ class AscendSharedExperts:
             "shared_activation_overlap_start",
         )
         if self.situ_activation is not None:
-            quantized_x, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+            from cann_ops_nn import situ_mx_quant
+
+            quantized_x, swiglu_out_scale = situ_mx_quant(
                 x=submitted_gate_up.gate_up,
                 beta=self.situ_activation.beta,
                 linear_beta=self.situ_activation.linear_beta or 0.0,
@@ -1145,10 +1313,22 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            (quantized_x, swiglu_out_scale),
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
-        if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
+        # Resolve the shared linears' recipe, not the routed experts' type:
+        # mixed checkpoints can use W4A8 routed experts with W8A8 shared linears.
+        # Reuse MLP dispatch so activation fusion agrees with Gate-Up/Down;
+        # its existing LoRA and kernel-eligibility checks still apply.
+        if self._select_mlp_path() is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
@@ -1211,7 +1391,15 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, down_input)
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            down_input,
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _finish_shared_mlp(
         self,
@@ -1224,31 +1412,91 @@ class AscendSharedExperts:
             return self._run_a8_mxfp_mlp(submitted_gate_up, milestones)
         return self._finish_linear_wrapped_mlp(submitted_gate_up, milestones)
 
+    def _supports_a8_int_fused_activation(self) -> bool:
+        if self._a8_int_fused_activation_supported is not None:
+            return self._a8_int_fused_activation_supported
+
+        # SiTU uses dequant_situ_quant and does not require SwiGLU width alignment.
+        if getattr(self, "situ_activation", None) is not None:
+            self._a8_int_fused_activation_supported = True
+            return True
+
+        gate_up_proj = self.layer.gate_up_proj
+        width = getattr(gate_up_proj, "output_size_per_partition", None)
+        if width is None:
+            partition_sizes = getattr(gate_up_proj, "output_partition_sizes", None)
+            if (
+                isinstance(partition_sizes, (list, tuple))
+                and partition_sizes
+                and all(isinstance(size, int) and not isinstance(size, bool) and size > 0 for size in partition_sizes)
+            ):
+                width = sum(partition_sizes)
+        if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+            logger.info_once(
+                "Could not determine a valid local gate_up output width for shared expert; "
+                "falling back to LINEAR_WRAPPER."
+            )
+            return False
+
+        supported = width >= DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH and width % DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT == 0
+        if not supported:
+            logger.info_once(
+                "Shared-expert gate_up output width %d does not satisfy fused "
+                "dequant_swiglu_quant requirements (>= %d and divisible by %d); "
+                "falling back to LINEAR_WRAPPER.",
+                width,
+                DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH,
+                DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT,
+            )
+        self._a8_int_fused_activation_supported = supported
+        return supported
+
     def _select_mlp_path(self) -> SharedExpertMLPPath:
         """Select a path without changing the quantization scheme's math.
 
         Only schemes with a proven split activation-quant pipeline bypass the
-        registered linear wrappers. W8A8MXFP keeps both linears and selects
-        a path that checks activation-fusion compatibility after Gate-Up.
-        W8A8FP, W4A4MXFP and other schemes use the generic wrapper path.
-        Active LoRA always uses that generic path to preserve its adapters.
+        registered linear wrappers. W8A8/W4A8 non-SiTU falls back when the
+        local gate_up width does not satisfy dequant_swiglu_quant requirements.
+        W8A8MXFP keeps both linears and selects a path that checks
+        activation-fusion compatibility after Gate-Up. W8A8FP, W4A4MXFP and
+        other schemes use the generic wrapper path. Active LoRA always uses
+        that generic path to preserve its adapters.
         """
         has_quantized_shared_without_lora = (
             not has_lora(self.lora_context)
             and hasattr(self.layer.gate_up_proj, "weight_scale")
             and hasattr(self.layer.down_proj, "weight_scale")
         )
+        # self.quant_type belongs to routed experts and also gates MegaMoe.
+        # HY4 checkpoints can use W4A8MXFP/W4A4MXFP routed experts but W8A8MXFP
+        # shared linears, so dispatch the shared MLP using its own recipe.
+        # Legacy schemes without a declaration retain the routed type.
+        # Keep self.quant_type unchanged for routed/MegaMoe dispatch; only the
+        # shared MLP branches below use this locally resolved quantization type.
+        shared_types = []
+        for linear in (self.layer.gate_up_proj, self.layer.down_proj):
+            method = getattr(linear, "quant_method", None)
+            scheme = getattr(method, "quant_method", method)
+            declared = getattr(scheme, "quant_type", None)
+            shared_types.append(declared if isinstance(declared, QuantType) else self.quant_type)
+        # A fused pipeline requires matching Gate-Up and Down recipes. If they
+        # differ, keep each registered linear's own quantization via its wrapper.
+        quant_type = shared_types[0] if shared_types[0] == shared_types[1] else QuantType.NONE
         # W8A8 and W4A8 share an INT8-activation implementation; A8 names
         # the activation width and does not imply that weights are INT8.
-        if has_quantized_shared_without_lora and self.quant_type in (QuantType.W8A8, QuantType.W4A8):
+        if (
+            has_quantized_shared_without_lora
+            and quant_type in (QuantType.W8A8, QuantType.W4A8)
+            and self._supports_a8_int_fused_activation()
+        ):
             return SharedExpertMLPPath.A8_INT_FUSED
         # This MXFP path currently represents W4A8MXFP only (MXFP4 weights
         # with MXFP8 activations).
-        if has_quantized_shared_without_lora and self.quant_type == QuantType.W4A8MXFP:
+        if has_quantized_shared_without_lora and quant_type == QuantType.W4A8MXFP:
             return SharedExpertMLPPath.A8_MXFP_FUSED
         # Selecting this path does not guarantee fusion: tensor metadata and
         # the Down scheme are checked after the registered Gate-Up linear.
-        if not has_lora(self.lora_context) and self.quant_type == QuantType.W8A8MXFP:
+        if not has_lora(self.lora_context) and quant_type == QuantType.W8A8MXFP:
             return SharedExpertMLPPath.W8A8_MXFP_LINEAR
         return SharedExpertMLPPath.LINEAR_WRAPPER
 
@@ -1265,7 +1513,16 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        early_reduce_scatter: bool = False,
+        routed_output: torch.Tensor | None = None,
+        routed_output_is_reduced: bool = False,
     ) -> torch.Tensor:
+        if self._megamoe_shared_weights_disposed:
+            raise RuntimeError(
+                "AscendSharedExperts.forward() called after shared-expert linear weights "
+                "were released for MegaMoe shared-expert fusion. Reload the weights and "
+                "re-run process_weights_after_loading() before calling standalone forward."
+            )
         mode = self.parallel_mode()
         if submitted_gate_up is None:
             with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
@@ -1285,24 +1542,57 @@ class AscendSharedExperts:
                 milestones.router_output_ready,
             )
 
+        routed_ready = torch.npu.current_stream().record_event() if routed_output is not None else None
+        if routed_output is not None:
+            if not (
+                shared_expert_gate_add_is_local(mode, self.moe_config.tp_group.world_size)
+                or shared_expert_gate_add_can_shard(mode, routed_output_is_reduced)
+            ):
+                raise ValueError("Gate/add fusion requires complete token-local shared experts")
+            if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+                if submitted_gate_up.local_dp_metadata is None:
+                    raise ValueError("Gate/add shard fusion requires prepared TP split metadata")
+                original_rows, pad_rows = submitted_gate_up.local_dp_metadata
+                validate_shared_gate_add_shard_layout(
+                    original_rows,
+                    pad_rows,
+                    self.moe_config.tp_group.world_size,
+                    self.moe_config.tp_group.rank_in_group,
+                    submitted_gate_up.hidden_states.shape[0],
+                    routed_output.shape[0],
+                )
+            submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
-            if self.multistream_overlap and mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY:
-                self._wait_for_milestone(
-                    milestones.routed_finalize_done,
-                    "routed_finalize_done",
-                )
+            if self.multistream_overlap and mode in (
+                SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+                SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
+            ):
+                if not early_reduce_scatter:
+                    self._wait_for_milestone(
+                        milestones.routed_finalize_done,
+                        "routed_finalize_done",
+                    )
                 shared_out = self._pad_and_reduce_scatter(shared_out)
 
         if self.multistream_overlap and (
-            mode is not SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY or not defer_output_wait
+            mode
+            not in (
+                SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+                SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
+            )
+            or not defer_output_wait
         ):
             self.wait_for_output()
 
         if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
             assert local_dp_metadata is not None
             shared_out = self._finalize_local_dp_output(shared_out, local_dp_metadata)
-        elif mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY and not self.multistream_overlap:
+        elif (
+            mode
+            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
+            and not self.multistream_overlap
+        ):
             shared_out = self._pad_and_reduce_scatter(shared_out)
         return shared_out

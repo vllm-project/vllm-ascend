@@ -12,8 +12,6 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_ascend.attention.attention_v1 import AscendCommonAttentionMetadata
@@ -23,11 +21,12 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, KVCacheSpecRegistry, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
-    get_storage_block_size,
     is_prefix_cacheable,
     register_ascend_kv_cache_specs,
 )
@@ -88,7 +87,7 @@ def test_tail_uses_one_full_precision_page(capacity):
     )
     assert spec.page_size_bytes == 2 * capacity * 128 * 4
     assert spec.block_size == spec.compress_ratio == 4
-    assert spec.num_states == spec.get_num_kernel_states(4) == get_storage_block_size(spec) == capacity
+    assert spec.num_states == spec.get_num_kernel_states(4) == capacity
     assert not spec.dcp_sharded
     assert spec.uses_slot_mapping
     kernel_block_size = select_common_block_size(4, [AscendIndexerKPoolTailBackend], [spec])
@@ -164,7 +163,8 @@ def test_tail_manager_retains_one_private_block_until_free():
         dtype=torch.float32,
     )
     pool = BlockPool(12, True, 4)
-    manager = KpoolTailManager(spec, pool, True, 1, scheduler_block_size=16)
+    layout = KVCacheGroupSpec(["tail"], spec)
+    manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16)
     initially_free = pool.get_num_free_blocks()
     assert manager.get_num_blocks_to_allocate("a", 1000, [], 0, 0, 1000, prefill_end=1000) == 1
     a = manager.allocate_new_blocks("a", 1000, 1000)
@@ -179,11 +179,11 @@ def test_tail_manager_retains_one_private_block_until_free():
             manager.get_num_blocks_to_allocate("a", tokens, [], tokens - 1, tokens - 1, tokens, prefill_end=1000) == 0
         )
     request = SimpleNamespace(request_id="a")
-    manager.cache_blocks(request, 131072)
-    manager.cache_blocks(request, 131072, replay_boundary=16)
+    manager.cache_blocks(request, 131072, replay_boundaries=())
     manager.cache_blocks(request, 131072, replay_boundaries=[16])
     assert a[0].block_hash is None
-    assert manager.get_num_common_prefix_blocks("a") == 0
+    assert not manager.prefix_cacheable(manager.manager_config)
+    assert "a" not in manager.num_cached_block
     manager.free("a")
     assert pool.get_num_free_blocks() == initially_free - 1
     assert manager.req_to_blocks["b"] == b
@@ -202,8 +202,17 @@ def test_tail_manager_prefix_hit_has_no_shared_blocks():
         dtype=torch.float32,
     )
     pool = BlockPool(8, True, 4)
-    manager = KpoolTailManager(spec, pool, True, 1, scheduler_block_size=16, needs_kv_cache_zeroing=True)
-    blocks, hit = manager.find_longest_cache_hit([], 4096, [1, 3], pool, spec, False, 16)
+    layout = KVCacheGroupSpec(["tail"], spec)
+    manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16, needs_kv_cache_zeroing=True)
+    blocks, hit = manager.find_longest_cache_hit(
+        [],
+        4096,
+        [1, 3],
+        pool,
+        block_size=spec.block_size,
+        manager_config=KpoolTailManager.config(),
+        alignment_tokens=16,
+    )
     assert blocks == ([], []) and hit == 0
     manager.allocate_external_computed_blocks("hit", 1024, 0, record_for_zeroing=False)
     assert len(manager.req_to_blocks["hit"]) == 1
@@ -223,10 +232,12 @@ def test_invalid_pool_geometry_is_rejected(ratio):
 
 
 @pytest.mark.parametrize("storage_block_size", [8, 24, 144, 1536, 2048])
-def test_indexer_metadata_addresses_complete_storage_pages(storage_block_size):
+@pytest.mark.parametrize("split_kernel_pages", [False, True])
+def test_indexer_metadata_addresses_complete_storage_pages(storage_block_size, split_kernel_pages):
     pool_size = 16
     logical_size = storage_block_size * pool_size
-    split = logical_size // 128
+    kernel_block_size = 128 if split_kernel_pages else logical_size
+    split = logical_size // kernel_block_size
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=logical_size),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4, max_num_seqs=1),
@@ -244,8 +255,10 @@ def test_indexer_metadata_addresses_complete_storage_pages(storage_block_size):
         tokens_per_state=pool_size,
         model_version="glm5_next",
     )
+    # Match the copied spec supplied by AttentionGroup.create_metadata_builders().
+    kernel_spec = spec.copy_with_new_block_size(kernel_block_size)
     builders = [
-        AscendIndexerKPoolMetadataBuilder(spec, ["layer.indexer.k_cache"], config, torch.device("cpu"))
+        AscendIndexerKPoolMetadataBuilder(kernel_spec, ["layer.indexer.k_cache"], config, torch.device("cpu"))
         for _ in range(2)
     ]
     pages = torch.tensor([[7, 2, -1]], dtype=torch.int32)
@@ -267,10 +280,8 @@ def test_indexer_metadata_addresses_complete_storage_pages(storage_block_size):
         block_table_tensor=expanded,
     )
     first, draft = [builder.build(0, common) for builder in builders]
-    # Kernel-granularity blocks: the metadata reports the natural kernel rows
-    # (128 tokens / pool ratio) and passes the common expanded table through
-    # as a view, so both builders observe the same persistent buffer.
-    assert first.block_size == 128 // pool_size
+    # Metadata uses the selected kernel rows and preserves the mapped table.
+    assert first.block_size == kernel_block_size // pool_size
     torch.testing.assert_close(first.block_table, expanded)
     assert first.slot_mapping.shape == (4,)
     assert first.seq_lens.shape == (1,)
@@ -287,7 +298,9 @@ def test_indexer_metadata_addresses_complete_storage_pages(storage_block_size):
 @pytest.mark.parametrize("lookahead", [0, 5])
 def test_model_cache_layers_publish_source_compatible_specs(dtype, lookahead):
     current_config = SimpleNamespace(
-        parallel_config=ParallelConfig(pipeline_parallel_size=2),
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=2, tensor_parallel_size=2, decode_context_parallel_size=2
+        ),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     cache_config = SimpleNamespace(block_size=256)
@@ -312,11 +325,13 @@ def test_model_cache_layers_publish_source_compatible_specs(dtype, lookahead):
         )
 
     indexer_spec = indexer.get_kv_cache_spec(None)
+    assert indexer_spec.dcp_sharded
+    assert indexer.get_kv_cache_spec(current_config) == indexer_spec
     state_spec = state.get_kv_cache_spec(None)
     assert len(indexer.kv_cache) == len(state.kv_cache) == 2
-    assert isinstance(indexer_spec, AscendMLAAttentionSpec)
+    assert isinstance(indexer_spec, AscendIndexerKPoolSpec)
     assert indexer_spec.block_size == 256
-    assert get_storage_block_size(indexer_spec) == 16
+    assert indexer_spec.num_states == 16
     assert get_kv_cache_compression_ratio(indexer_spec) == 16
     assert indexer_spec.model_version == "glm5_next"
     assert indexer_spec.indexes_kv_by_block_stride
@@ -403,16 +418,22 @@ def test_indexer_metadata_preserves_raw_request_boundaries(keypool_kernels):
 
 
 @pytest.mark.parametrize("capture", [False, True])
-@pytest.mark.parametrize("invalid", [None, "group", "layout", "capacity"])
-def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, invalid):
+@pytest.mark.parametrize(
+    ("dcp_size", "invalid"),
+    [(1, None), (1, "group"), (1, "layout"), (1, "capacity"), (2, None), (2, "group"), (4, None)],
+)
+def test_pcp_kpool_metadata_writes_global_token_order(monkeypatch, keypool_kernels, capture, invalid, dcp_size):
     """Keep one global CANN write request for two PCP-local query chunks."""
+    monkeypatch.setattr("vllm_ascend.attention.indexer_kpool.get_dcp_group", lambda: SimpleNamespace(rank_in_group=0))
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=128),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2),
         model_config=SimpleNamespace(max_model_len=512),
         parallel_config=ParallelConfig(
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
             prefill_context_parallel_size=2,
+            tensor_parallel_size=2 if dcp_size == 4 else 1,
+            cp_kv_cache_interleave_size=128,
         ),
     )
     builder = AscendIndexerKPoolMetadataBuilder(
@@ -457,6 +478,7 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
             has_prefill=True,
         ),
         global_block_tables=(torch.tensor([[5, 6]], dtype=torch.int32),),
+        global_block_table_num_blocks=(torch.tensor([1 if dcp_size == 4 else 2], dtype=torch.int32),),
         global_slot_mappings=global_slots.unsqueeze(0),
         hidden_restore_idx=restore,
         padded_gather_idx=torch.arange(8),
@@ -477,16 +499,23 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
         return builder.build(0, local_common)
 
     if invalid is not None:
-        match = {"group": "cache-group index", "layout": "padded local token count", "capacity": "buffer capacity"}
+        group_error = "global cache-group block counts" if dcp_size > 1 and not capture else "cache-group index"
+        match = {"group": group_error, "layout": "padded local token count", "capacity": "buffer capacity"}
         with pytest.raises(RuntimeError, match=match[invalid]):
             build()
         return
 
     metadata = build()
 
-    assert metadata.block_table.tolist() == [[5, 6], [5, 6]]
+    assert (metadata.dcp_selection is not None) == (dcp_size > 1 and capture)
+    write_table = [5] if dcp_size == 4 else [5, 6]
+    expected_table = write_table
+    if dcp_size > 1 and not capture:
+        expected_table = [0, 2, 1, 3] if dcp_size == 2 else [0, 1, 2, 3]
+    assert metadata.block_table.tolist() == [expected_table, expected_table]
     write = metadata.write_metadata
-    assert write.block_table.tolist() == [[5, 6]]
+    assert write.dcp_selection is None
+    assert write.block_table.tolist() == [write_table]
     assert write.keypool_state_table.shape == (1, 3)
     assert metadata.keypool_state_table.shape == (2, 2)
     assert write.positions.data_ptr() != metadata.positions.data_ptr()
@@ -531,15 +560,16 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
 
 
 @pytest.mark.parametrize(
-    "rank,query_len,num_requests,graph_padding,short_seq_lens",
+    "rank,query_len,num_requests,graph_padding,short_seq_lens,short_prefill",
     [
-        pytest.param(0, 1, 3, False, False, id="single-token-decode"),
-        pytest.param(1, 1, 1, True, False, id="padded-empty-rank"),
-        pytest.param(1, 6, 3, True, True, id="verification-short-seq-lens"),
+        pytest.param(0, 1, 3, False, False, False, id="single-token-decode"),
+        pytest.param(1, 1, 1, True, False, False, id="padded-empty-rank"),
+        pytest.param(1, 6, 3, True, True, False, id="verification-short-seq-lens"),
+        pytest.param(1, 1, 1, True, True, True, id="cached-one-token-prefill"),
     ],
 )
 def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
-    keypool_kernels, rank, query_len, num_requests, graph_padding, short_seq_lens
+    keypool_kernels, rank, query_len, num_requests, graph_padding, short_seq_lens, short_prefill
 ):
     """Route global write metadata and local queries; cache kernels are mocked."""
     global_reqs = 4 if graph_padding else num_requests
@@ -592,8 +622,9 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
             query_start_loc_np=global_query.numpy(),
             seq_lens=global_seq_lens[:num_requests] if short_seq_lens else global_seq_lens,
             positions=global_positions,
-            is_prefilling_np=np.zeros(num_requests, dtype=np.bool_),
-            has_prefill=False,
+            is_prefilling_np=np.full(num_requests, short_prefill, dtype=np.bool_),
+            prefill_runs_as_decode_np=np.ones(num_requests, dtype=np.bool_) if short_prefill else None,
+            has_prefill=short_prefill,
         ),
         global_block_tables=(global_tables,),
         global_slot_mappings=global_slots[None],
@@ -603,6 +634,7 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
     )
     builder = AscendIndexerKPoolMetadataBuilder.__new__(AscendIndexerKPoolMetadataBuilder)
     builder.pcp_size = 2
+    builder.dcp_size = 1
     builder.is_pcp_decode_sharded = True
     local_metadata, write_metadata = SimpleNamespace(), SimpleNamespace()
     builder._build_metadata = MagicMock(side_effect=[local_metadata, write_metadata])
@@ -621,6 +653,7 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
     assert metadata.pcp_local_token_count == local_tokens
 
     tail = AscendIndexerKPoolTailMetadataBuilder.__new__(AscendIndexerKPoolTailMetadataBuilder)
+    tail.vllm_config = _config()
     tail.device = torch.device("cpu")
     tail.is_pcp_decode_sharded = True
     tail.block_size = tail._pool_size = tail._page_rows = 4
@@ -838,10 +871,28 @@ def test_metadata_delegates_to_kernel_and_keeps_capture_storage(input_tokens, un
     assert pointers == [getattr(second, f).data_ptr() for f in fields]
 
 
-@pytest.mark.parametrize("width", [1, 4])
-@pytest.mark.parametrize("ring_capacity", [7, 9])
-def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(width, ring_capacity, keypool_kernels, monkeypatch):
+@pytest.mark.parametrize(
+    "width,ring_capacity,adaptive,expected_width",
+    [
+        (1, 7, False, 1),
+        (4, 7, False, 4),
+        (1, 9, False, 1),
+        (4, 9, False, 4),
+        (1, 9, True, 6),  # A one-token capture can replay five drafts and the anchor.
+        (2, 11, True, 8),
+        (8, 7, True, 7),  # Never exceed the physical ring.
+        (8, 9, True, 8),  # A longer prefill still needs its full window.
+    ],
+)
+def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
+    width, ring_capacity, adaptive, expected_width, keypool_kernels
+):
     config, common = _config(), _common()
+    config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=ring_capacity - 4,
+        max_num_new_slots_for_drafting=0,
+        enable_adaptive_verification=adaptive,
+    )
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=ring_capacity,
@@ -853,6 +904,11 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(width, ring_capac
         page_size_padded=81920,
     )
     builder = AscendIndexerKPoolTailMetadataBuilder(spec, ["layer.indexer.tail_cache"], config, torch.device("cpu"))
+    if adaptive:
+        for backend in (_builder(config), builder):
+            assert backend.get_varlen_cudagraph_max_query_len(config, backend.kv_cache_spec) == (
+                config.speculative_config.num_speculative_tokens + 1
+            )
     common.max_query_len = width
     common.num_actual_tokens = common.num_input_tokens = 2 * width
     common.query_start_loc = torch.tensor([0, width, 2 * width], dtype=torch.int32)
@@ -861,19 +917,28 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(width, ring_capac
     first = builder.build(0, common)
     args = keypool_kernels.build_tail_inputs.call_args.args
     assert args[0] is common
-    assert args[1:5] == (4, ring_capacity, 80, width)
+    assert args[1:5] == (4, ring_capacity, 80, expected_width)
     assert first.block_size == ring_capacity
     assert first.cann_inputs is keypool_kernels.build_tail_inputs.return_value
     assert first.slot_mapping.data_ptr() == common.slot_mapping.data_ptr()
     first_buffers = args[5]
     other = _Common(**vars(common))
     other.slot_mapping = common.slot_mapping.clone()
+    builder.build_for_drafting(other, 0)
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == expected_width
     isolated = builder.build_for_drafting(other, 1)
+    draft_width = 1 if width == 1 else expected_width
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == draft_width
     other_buffers = keypool_kernels.build_tail_inputs.call_args.args[5]
     assert other_buffers["writes"].data_ptr() != first_buffers["writes"].data_ptr()
+    # V2 passes the step through common metadata, bypassing build_for_drafting.
+    other.draft_index = 2
+    builder.build_for_cudagraph_capture(other)
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == draft_width
     common.query_start_loc[-1] = -1
     common.num_actual_tokens = width
     builder.build_for_graph_capture(common)
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == expected_width
     assert keypool_kernels.build_tail_inputs.call_args.args[5] is first_buffers
     assert isolated.cann_inputs is keypool_kernels.build_tail_inputs.return_value
 

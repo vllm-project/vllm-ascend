@@ -1,0 +1,9 @@
+pr: 23903
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure on decode-only nodes using MegaMoE, where the
+      service aborted with "MegaMoe received N tokens per rank" because the
+      symmetric buffer was sized from the decode batch shape instead of the
+      scheduler budget. Decode-only nodes no longer need
+      `max_num_seqs * (spec_len + 1) >= max_num_batched_tokens` to start.

@@ -33,7 +33,7 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the fea
 |----------------------------------------------|----------------------------------------------------------------------------|----------------|
 | `DeepSeek-V4-Flash-0731-w8a8` | 1 Atlas 800I A3 (128GB × 8) node or 1 Atlas 800I A2 (64GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-0731-w8a8) |
 | `DeepSeek-V4-Flash-0731` | 1 950DT node (96GB × 8)| [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4-Flash-0731) \| [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) |
-| `DeepSeek-V4-Flash-0731-w4a4c8` | 950PR&950DT products | Quantize locally with [msmodelslim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_flash_w4a4c8.yaml) |
+| `DeepSeek-V4-Flash-0731-w4a4c8` | 950PR&950DT products | Quantize locally with [msModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_flash_w4a4c8.yaml) |
 
 - `DeepSeek-V4-Flash-0731-w4a4c8` (W4A4 MXFP4 mixed-precision quantization): For how the ultra-low-bit quantization preserves accuracy, see the [W4A4C8 FAQ](#q-how-do-the-w4a4c8-ultra-low-bit-quantized-weights-preserve-accuracy).
 
@@ -49,7 +49,11 @@ If you want to deploy a multi-node environment, you need to verify multi-node co
 
 ### 4.1 Docker Image Installation
 
-Select an image based on your machine type and start the docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
+Select an image based on your machine type and start the Docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "950DT products"
 
@@ -59,68 +63,30 @@ Select an image based on your machine type and start the docker image on your no
     export IMAGE=quay.io/ascend/vllm-ascend:v0.30.0rc2-a5
     export NAME=vllm-ascend
     docker run --rm \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
         --name $NAME \
         --net=host \
         --shm-size=512g \
-        --device /dev/davinci0 \
-        --device /dev/davinci1 \
-        --device /dev/davinci2 \
-        --device /dev/davinci3 \
-        --device /dev/davinci4 \
-        --device /dev/davinci5 \
-        --device /dev/davinci6 \
-        --device /dev/davinci7 \
-        --device /dev/davinci_manager \
-        --device /dev/hisi_hdc \
-        --device /dev/ummu \
-        --device /dev/uburma \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-        -v /etc/ascend_install.info:/etc/ascend_install.info \
         -v /root/.cache:/root/.cache \
         -v /usr/local/sbin:/usr/local/sbin \
-        -v /usr/local/dcmi:/usr/local/dcmi \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
         -itd $IMAGE bash
     ```
 
 === "A3 series"
 
-    Start the docker image on each node.
+    Start the Docker image on each node.
 
     ```bash
 
     export IMAGE=quay.io/ascend/vllm-ascend:v0.30.0rc2-a3
     docker run --rm \
+        -e ASCEND_VISIBLE_DEVICES=0-15 \
         --name vllm-ascend \
         --shm-size=512g \
         --net=host \
-        --privileged=true \
-        --device /dev/davinci0 \
-        --device /dev/davinci1 \
-        --device /dev/davinci2 \
-        --device /dev/davinci3 \
-        --device /dev/davinci4 \
-        --device /dev/davinci5 \
-        --device /dev/davinci6 \
-        --device /dev/davinci7 \
-        --device /dev/davinci8 \
-        --device /dev/davinci9 \
-        --device /dev/davinci10 \
-        --device /dev/davinci11 \
-        --device /dev/davinci12 \
-        --device /dev/davinci13 \
-        --device /dev/davinci14 \
-        --device /dev/davinci15 \
-        --device /dev/davinci_manager \
-        --device /dev/devmm_svm \
-        --device /dev/hisi_hdc \
-        -v /usr/local/dcmi:/usr/local/dcmi \
         -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-        -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-        -v /etc/ascend_install.info:/etc/ascend_install.info \
         -v /etc/hccn.conf:/etc/hccn.conf \
         -v /root/.cache:/root/.cache \
         -it $IMAGE bash
@@ -135,27 +101,11 @@ Select an image based on your machine type and start the docker image on your no
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 
     docker run --rm \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
         --name vllm-ascend \
         --shm-size=512g \
         --net=host \
-        --privileged=true \
-        --device /dev/davinci0 \
-        --device /dev/davinci1 \
-        --device /dev/davinci2 \
-        --device /dev/davinci3 \
-        --device /dev/davinci4 \
-        --device /dev/davinci5 \
-        --device /dev/davinci6 \
-        --device /dev/davinci7 \
-        --device /dev/davinci_manager \
-        --device /dev/devmm_svm \
-        --device /dev/hisi_hdc \
-        -v /usr/local/dcmi:/usr/local/dcmi \
         -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-        -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-        -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-        -v /etc/ascend_install.info:/etc/ascend_install.info \
         -v /etc/hccn.conf:/etc/hccn.conf \
         -v /root/.cache:/root/.cache \
         -it $IMAGE bash
@@ -175,7 +125,7 @@ If you want to deploy a multi-node environment, you need to set up the environme
 
 !!! note
 
-    In this tutorial, we suppose you downloaded the model weight to `/root/.cache/modelscope/hub/models/vllm-ascend/`. Feel free to change it to your own path.
+    In this tutorial, we suppose you downloaded the model weight to `/root/.cache/DeepSeek-V4-Flash-0731`. Feel free to change it to your own path.
 
     It is recommended that the following service code be encapsulated in a .sh script file and executed in Bash mode.
 
@@ -231,7 +181,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_BUFFSIZE=1024
+    export HCCL_BUFFSIZE=2400
     export TASK_QUEUE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE="AIV"
 
@@ -364,7 +314,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     You can adjust the Prefill and Decode parallelism according to your workload and service requirements. The prefill and decode parallelism settings in --kv-transfer-config must match the actual engine configurations.
 
-    Before starting the services, set VLLM_USE_V2_MODEL_RUNNER=1 in both templates to enable Model Runner V2. Replace nic_name, local_ip, and the model path with the appropriate values for your environment.
+    Replace nic_name, local_ip, and the model path with the appropriate values for your environment.
 
     Both Prefill and Decode use the same node IP (`<node_ip>`). The Prefill DP group uses RPC port `12321`, while the Decode DP group uses RPC port `12325`.
 
@@ -484,7 +434,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
             export VLLM_USE_V2_MODEL_RUNNER=1
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -557,7 +507,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
             export VLLM_USE_V2_MODEL_RUNNER=1
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -616,7 +566,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                     }
                 }' \
                 --additional-config '{"ascend_compilation_config": {"enable_npugraph_ex": true,"enable_static_kernel": false},
-                    "enable_cpu_binding": true,"multistream_overlap_shared_expert": true,"recompute_scheduler_enable": true,"enable_shared_expert_dp": true,"combine_quant_mode": 4
+                    "enable_cpu_binding": true,"multistream_overlap_shared_expert": true,"scheduler_config": {"recompute_scheduler_enable": true},"enable_shared_expert_dp": true,"combine_quant_mode": 4
                 }' \
                 2>&1 | tee "v4_flash_d_dp${4}.log"
             ```
@@ -645,7 +595,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     Key Parameter Descriptions:
 
-    - `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled. DeepSeek-V4 KV Pool deployments require this flag; otherwise, the service may OOM during startup.
+    - `--no-disable-hybrid-kv-cache-manager` keeps the hybrid KV cache manager enabled. DeepSeek-V4 KV Cache Pool deployments require this flag; otherwise, the service may OOM during startup.
 
     - `--enforce-eager` forces eager execution on Prefill nodes instead of graph compilation.
 
@@ -653,9 +603,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     - `--trust-remote-code` allows the model repository's custom code to be loaded. Only use trusted model repositories.
 
-    - `VLLM_USE_V2_MODEL_RUNNER=1`: Keep this environment variable exported in both the Prefill and Decode pooling scripts. PCP requires Model Runner V2, which does not support DSA-CP. Therefore, do not set `enable_dsa_cp` in `--additional-config`.
-
-    - `--prefill-context-parallel-size` configures prefill context parallelism (PCP) on Model Runner V2 (MRv2), replacing the DSA-CP configuration used on MRv1. Besides speeding up long-context prefill, enabling PCP also shards the `o_proj` weights across the PCP group, providing partial tensor parallelism even when `--tensor-parallel-size` is `1` and relieving memory pressure.
+    - `--prefill-context-parallel-size` configures prefill context parallelism (PCP). Besides speeding up long-context prefill, enabling PCP also shards the `o_proj` weights across the PCP group, providing partial tensor parallelism even when `--tensor-parallel-size` is `1` and relieving memory pressure.
 
     - `--kv-transfer-config` configures KV cache transfer between the Prefill producer and Decode consumer in PD separation.
 
@@ -733,7 +681,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
             parser.add_argument(
                 "--dp-rpc-port",
                 type=str,
-                default=12345,
+                default="12345",
                 help="Port for data parallel master node."
             )
             parser.add_argument(
@@ -820,7 +768,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
             export HCCL_SOCKET_IFNAME=$nic_name
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
@@ -887,7 +835,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
             export TASK_QUEUE_ENABLE=1
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=204
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=120
             export HCCL_IF_IP=$local_ip
             export GLOO_SOCKET_IFNAME=$nic_name
@@ -950,7 +898,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                     },
                     "enable_cpu_binding":true,
                     "multistream_overlap_shared_expert":true,
-                    "recompute_scheduler_enable":true
+                    "scheduler_config": {"recompute_scheduler_enable": true}
                 }'
             ```
 
@@ -997,10 +945,10 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     | Configuration | Workload / native window | P token budget / prefix cache | D draft / max-num-seqs | Proxy workers |
     |---|---|---|---|---:|
-    | `decode-4k-total` | 4K input / 2K output, pure D, total | 8192 / on | 5 / 42 | 4 |
-    | `decode-4k-stable` | 4K / 2K, pure D, native stable | 8192 / on | 5 / 42 | 4 |
-    | `decode-16k` | 16K / 1K, pure D | 8192 / on | 5 / 42 | 4 |
-    | `decode-long` | 64K / 1K or 128K / 1K, pure D | 8192 / on | 5 / 42 | 1 |
+    | `decode-4k-total` | 4k input / 2k output, pure D, total | 8192 / on | 5 / 42 | 4 |
+    | `decode-4k-stable` | 4k / 2k, pure D, native stable | 8192 / on | 5 / 42 | 4 |
+    | `decode-16k` | 16k / 1k, pure D | 8192 / on | 5 / 42 | 4 |
+    | `decode-long` | 64k / 1k or 128k / 1k, pure D | 8192 / on | 5 / 42 | 1 |
     | `cold-pd` | PC0 pure P or full PD | 8192 / off | 5 / 42 | 4 |
     | `pc90` | Distinct-suffix, multiple-prefix pooling; see [A2 KV Pooling](#526-a2-kv-pooling-mooncake-ssd-profile-and-memcache-integration) | 8192 / on | 5 / 42 | 4 |
 
@@ -1012,9 +960,9 @@ The following sections describe multi-node PD separation deployment on Atlas 800
     | `decode-4k-stable` / native stable | 4180 / 2048 | 8192 / 2304 / 0; stable subset chosen by AISBench |
     | `decode-16k` / total, TTFT trial | 16468 / 1024 | 8192 / 2048 / 0 |
     | `decode-16k` / recorded native stable | 16468 / 1024 | 8192 / 2304 / 0; do not substitute the CC2048 total result |
-    | `decode-long` / 64K total or native stable | 65620 / 1024 | 3840 / 576 / 0 |
-    | `decode-long` / 128K total | 131156 / 1024 | 3920 / 960 / 0 |
-    | `decode-long` / 128K native stable | 131156 / 1024 | 2960 / 960 / 0 |
+    | `decode-long` / 64k total or native stable | 65620 / 1024 | 3840 / 576 / 0 |
+    | `decode-long` / 128k total | 131156 / 1024 | 3920 / 960 / 0 |
+    | `decode-long` / 128k native stable | 131156 / 1024 | 2960 / 960 / 0 |
     | `cold-pd` / full PD total | 16468 / 1024 | 240 / 60 / 0 |
 
     The standard runs at `--max-model-len 262144` on both roles, which covers every ordinary-length workload in this section.
@@ -1042,7 +990,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export HCCL_BUFFSIZE=1200
     export HCCL_OP_EXPANSION_MODE="AIV"
@@ -1123,7 +1071,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export HCCL_BUFFSIZE=1800
     export GLOO_SOCKET_IFNAME="$nic_name"
@@ -1184,7 +1132,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
         --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --kv-transfer-config "$kv_config" \
-        --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}' &
+        --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config": {"recompute_scheduler_enable": true}}' &
       sleep 3
     done
     wait
@@ -1224,7 +1172,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
 ### 5.3 KV Cache Pool Deployment {: #53-memcache-kv-cache-pool-deployment }
 
-This section provides PD separation deployment examples with a KV Cache Pool for cross-engine KV cache reuse. The 950DT and A3 examples use the Memcache backend, while the A2 examples cover both Mooncake and MemCache. Each hardware tab describes backend and storage configuration, Prefill and Decode startup steps, and KV cache reuse verification.
+This section provides PD separation deployment examples with a KV Cache Pool for cross-engine KV cache reuse. The 950DT and A3 examples use the Memcache backend, while the A2 examples cover both Mooncake and Memcache. Each hardware tab describes backend and storage configuration, Prefill and Decode startup steps, and KV cache reuse verification.
 
 === "950DT products"
 
@@ -1236,7 +1184,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
     For backend configuration and parameter descriptions, refer to [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
-    1. <a id="5321-prerequisites-and-memcache-configuration"></a>**Prerequisites and MemCache Configuration**
+    1. <a id="5321-prerequisites-and-memcache-configuration"></a>**Prerequisites and Memcache Configuration**
 
         Configure the Memcache environment and configuration files inside the container where both Prefill and Decode run. Then, open separate terminals in the same container to launch Prefill on NPUs 0–3 and Decode on NPUs 4–7.
 
@@ -1296,7 +1244,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export PYTHONHASHSEED=0
         export OMP_PROC_BIND=false
@@ -1394,7 +1342,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
         export VLLM_USE_V2_MODEL_RUNNER=1
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export PYTHONHASHSEED=0
         export OMP_PROC_BIND=false
@@ -1470,7 +1418,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             }' \
             --additional-config '{
                 "ascend_compilation_config": {"enable_npugraph_ex": true,"enable_static_kernel": false},
-                "enable_cpu_binding": true,"multistream_overlap_shared_expert": true,"recompute_scheduler_enable": true,"enable_shared_expert_dp": true,"combine_quant_mode": 4
+                "enable_cpu_binding": true,"multistream_overlap_shared_expert": true,"scheduler_config": {"recompute_scheduler_enable": true},"enable_shared_expert_dp": true,"combine_quant_mode": 4
             }' \
             2>&1 | tee "v4_flash_d_memcache_dp${4}.log"
         ```
@@ -1506,13 +1454,13 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
             Wait until the Prefill API endpoint and all four Decode API endpoints are healthy, then start the proxy using the configuration from [the 950DT PD deployment example](#524-950dt-series-pd-separation-deployment). Send a generation request to `<proxy_ip>:1999` as described in [Section 6](#6-functional-verification). Confirm that the response contains generated text.
 
-            To verify KV Cache Pool reuse, send an initial request to warm up the cache, then send another request with the same identical token prefix. Check the Prefill logs for KV Pool lookup/get/put operations and cache-hit information. An HTTP 200 response alone does not confirm KV Cache Pool reuse. For details,refer to [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+            To verify KV Cache Pool reuse, send an initial request to warm up the cache, then send another request with the same identical token prefix. Check the Prefill logs for KV Pool lookup/get/put operations and cache-hit information. An HTTP 200 response alone does not confirm KV Cache Pool reuse. For details, refer to [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
     Key pooling parameters:
 
-    - `AscendStoreConnector` integrates with the MemCache KV Cache Pool to support external KV cache storage and reuse. In this example, Prefill handles pool lookups, loading, and storage, while Decode receives KV cache from Prefill.
+    - `AscendStoreConnector` integrates with the Memcache KV Cache Pool to support external KV cache storage and reuse. In this example, Prefill handles pool lookups, loading, and storage, while Decode receives KV cache from Prefill.
 
-    - `backend: "memcache"` selects MemCache as the pool storage backend. On Prefill, `use_layerwise: true` enables layer-by-layer KV cache storage and loading, while `layerwise_prefetch_layers: 3` configures prefetching to load KV cache ahead of layer execution.
+    - `backend: "memcache"` selects Memcache as the pool storage backend. On Prefill, `use_layerwise: true` enables layer-by-layer KV cache storage and loading, while `layerwise_prefetch_layers: 3` configures prefetching to load KV cache ahead of layer execution.
 
 === "A3 series"
 
@@ -1528,7 +1476,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
 
     The deployment follows the same Memcache service setup as
     [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md#5321-prepare-the-memcache-services),
-    while all non-pooling options and the parallel layout follow the
+    while all non-pooling options and the parallel layout follow
     [the A3 PD deployment example](#a3-series-pd-separation-deployment-with-dspark) tab in Section 5.2. `MooncakeHybridConnector`
     continues to transfer KV
     cache from Prefill to Decode, while `AscendStoreConnector` stores reusable KV
@@ -1590,8 +1538,8 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         `world_size` is the maximum number of LocalServices that can join the pool, not
         the DP size. Changing it after LocalServices connect requires restarting
         MetaService. `device_sdma` is recommended for A3 HCCS and requires LingQu
-        Computing Network 1.5 or later. The `20GB` standalone DRAM value is an example;
-        set it according to the host memory available after reserving capacity for the
+        Computing Network 1.5 or later. The `20GB` standalone DRAM value is an example.
+        Set it according to the host memory available after reserving capacity for the
         operating system and vLLM. `max.dram.size` must be at least the largest
         `dram.size` contributed by any LocalService.
 
@@ -1657,7 +1605,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         ubsio.standalone.force_new_disk = true
         ```
 
-        Use a dedicated, unmounted block device without a filesystem signature. `force_new_disk=true` reinitializes the SSD cache layout at startup and invalidates previous cache contents; do not point it at a device containing data to keep. The 20 GiB DRAM contribution and 50 GiB UBS IO allocation are separate per-process host-memory budgets. Size both for the actual prefix working set and available host memory. With one standalone process per host, use `device_count=1`; it is not the number of model ranks.
+        Use a dedicated, unmounted block device without a filesystem signature. `force_new_disk=true` reinitializes the SSD cache layout at startup and invalidates previous cache contents; do not point it at a device containing data to keep. The 20GB DRAM contribution and 50GB UBS IO allocation are separate per-process host-memory budgets. Size both for the actual prefix working set and available host memory. With one standalone process per host, use `device_count=1`; it is not the number of model ranks.
 
         After MetaService is ready, start one standalone process on each node with the selected SSD configuration, then all Decode ranks, both Prefill ranks and the proxy:
 
@@ -1689,7 +1637,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export HCCL_SOCKET_IFNAME=$nic_name
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export OMP_PROC_BIND=false
         export OMP_NUM_THREADS=10
@@ -1793,7 +1741,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export TASK_QUEUE_ENABLE=1
         export VLLM_RPC_TIMEOUT=3600000
         export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_CONNECT_TIMEOUT=120
         export HCCL_IF_IP=$local_ip
         export GLOO_SOCKET_IFNAME=$nic_name
@@ -1884,7 +1832,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
                 },
                 "enable_cpu_binding":true,
                 "multistream_overlap_shared_expert":true,
-                "recompute_scheduler_enable":true
+                "scheduler_config": {"recompute_scheduler_enable": true}
             }'
         ```
 
@@ -1935,7 +1883,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --decoder-ports {7100..7115}
         ```
 
-        Send requests to the proxy at ``http://<PREFILL_NODE_IP>:1999``, using the
+        Send requests to the proxy at `http://<PREFILL_NODE_IP>:1999`, using the
         `dsv4` served model name from Section 6. Verify both the response and the
         P-to-D transfer in engine logs. To check pool reuse, send the same long prompt
         (at least 4096 tokens for this example) twice, allowing the first request's
@@ -1959,10 +1907,8 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         - Keep `--no-disable-hybrid-kv-cache-manager` on both roles and the top-level
           `kv_load_failure_policy` as `fail`; the `recompute` load-failure policy does
           not support DeepSeek-V4 hybrid attention.
-        - `VLLM_USE_V2_MODEL_RUNNER=1` is required for PCP. Do not enable `enable_dsa_cp`
-          with Model Runner V2. The two roles use the same DSpark checkpoint and five
-          speculative tokens. Keep the connector's DP/TP/PCP sizes aligned with the
-          launcher commands.
+        - The two roles use the same DSpark checkpoint and five speculative tokens.
+          Keep the connector's DP/TP/PCP sizes aligned with the launcher commands.
         - `lookup_rpc_port` selects the local scheduler-worker IPC endpoint. The
           implementation adds the DP rank, so this example uses `"0"` for each DP
           rank. Use a different value for another deployment sharing the same IPC
@@ -2078,7 +2024,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export VLLM_USE_V2_MODEL_RUNNER=1
         export HCCL_INTRA_ROCE_ENABLE=1
         export HCCL_CONNECT_TIMEOUT=6000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_BUFFSIZE=1200
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
@@ -2192,7 +2138,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export VLLM_USE_V2_MODEL_RUNNER=1
         export HCCL_INTRA_ROCE_ENABLE=1
         export HCCL_CONNECT_TIMEOUT=6000
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_BUFFSIZE=1200
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
@@ -2302,7 +2248,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export VLLM_USE_V2_MODEL_RUNNER=1
         export HCCL_INTRA_ROCE_ENABLE=1
         export HCCL_CONNECT_TIMEOUT=120
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_BUFFSIZE=1800
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
@@ -2394,7 +2340,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --kv-transfer-config "$kv_config" \
-            --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}' &
+            --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config": {"recompute_scheduler_enable": true}}' &
           sleep 3
         done
         wait
@@ -2422,7 +2368,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         export VLLM_USE_V2_MODEL_RUNNER=1
         export HCCL_INTRA_ROCE_ENABLE=1
         export HCCL_CONNECT_TIMEOUT=120
-        export HCCL_EXEC_TIMEOUT=204
+        export HCCL_EXEC_TIMEOUT=3600
         export HCCL_BUFFSIZE=1800
         export GLOO_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
@@ -2509,7 +2455,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --kv-transfer-config "$kv_config" \
-            --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}' &
+            --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"scheduler_config": {"recompute_scheduler_enable": true}}' &
           sleep 3
         done
         wait
@@ -2578,7 +2524,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -2607,11 +2553,11 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How do the W4A4C8 ultra-low-bit quantized weights preserve accuracy?
 
-A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Flash-0731` are quantized with [msmodelslim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_flash_w4a4c8.yaml). To preserve accuracy at such a low bit-width, a mixed-precision strategy is used: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
+A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Flash-0731` are quantized with [msModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/deepseek_v4/deepseek_v4_flash_w4a4c8.yaml). To preserve accuracy at such a low bit-width, a mixed-precision strategy is used: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
 
 | Module | Quantization configuration |
 | ------ | -------------------------- |
@@ -2626,3 +2572,7 @@ A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Flash-0731` are 
     - **Indexer cache** (enabled with `--attention_config.indexer_kv_dtype fp8`): both indexer Q and K are first rotated by a Hadamard matrix to spread outliers, and then dynamically quantized per token to FP8 (E4M3) with per-token FP32 scales.
 
 For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

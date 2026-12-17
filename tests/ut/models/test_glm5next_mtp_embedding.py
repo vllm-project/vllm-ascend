@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """MTP must load a local embedding when the target's PP stage has none."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,9 +17,9 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def _draft_pp_context(pp_size):
-    if vllm_version_is("0.33.0"):
-        return patch.object(eagle_utils, "get_pp_group", return_value=SimpleNamespace(world_size=pp_size))
-    return patch.object(eagle_utils, "in_single_pp_stage", return_value=pp_size > 1)
+    if vllm_version_is("0.35.0"):
+        return patch.object(eagle_utils, "in_single_pp_stage", return_value=pp_size > 1)
+    return nullcontext()
 
 
 @pytest.fixture

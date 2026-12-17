@@ -17,21 +17,18 @@ def test_compression_configuration():
     [
         {},
         {"capture_path": "/capture", "artifact_path": "/artifacts"},
-        {"capture_path": "/capture", "recent_tokens": 0},
-        {"capture_path": "/capture", "sink_tokens": -1},
-        {"capture_path": "/capture", "codec_batch_size": 0},
-        {"capture_path": "/capture", "sample_tokens": 0},
-        {"capture_path": "/capture", "unknown_option": True},
-        {"artifact_path": "/artifacts", "backend": "tilelang"},
-        {"artifact_path": "/artifacts", "backend": "unknown"},
-        {"artifact_path": "/artifacts", "backend": "direct"},
-        {"artifact_path": "/artifacts", "backend": "cube"},
-        {"artifact_path": "/artifacts", "direct_library_root": "/kernel"},
-        {"artifact_path": "/artifacts", "direct_split_tokens": 512},
-        {"artifact_path": "/artifacts", "prefill_query_tile": 8192},
-        {"artifact_path": "/artifacts", "prefill_kv_tile": 32768},
+        {"artifact_path": "/books", "recent_tokens": 1},
+        {"artifact_path": "/books", "sink_tokens": 1},
+        {"artifact_path": "/books", "bf16_layers": [27]},
+        {"artifact_path": "/books", "codec_batch_size": 0},
+        {"capture_path": "/capture", "sample_tokens": 255},
     ],
 )
-def test_invalid_or_removed_configuration(options):
+def test_invalid_config(options):
     with pytest.raises(ValueError):
         NovaKVConfig(**options)
+
+
+def test_explicit_windowless_options():
+    config = NovaKVConfig(artifact_path="/books", sink_tokens=0, recent_tokens=0, bf16_layers=[])
+    assert not config.bf16_layers

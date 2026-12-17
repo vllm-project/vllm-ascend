@@ -3,9 +3,9 @@
 
 """Exercise replay coordination with real DP/PCP collectives on four CPUs."""
 
-import sys
 from dataclasses import dataclass
 from datetime import timedelta
+from importlib import import_module
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,10 +13,6 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from vllm.config import CUDAGraphMode
-
-from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
-from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 
 PCP_SIZE = 2
 DP_SIZE = 2
@@ -42,16 +38,6 @@ class ReplayBatch:
     is_dummy: bool = False
 
 
-@dataclass
-class ReplayPCPContext:
-    global_batch: ReplayBatch
-    global_slot_mappings: torch.Tensor
-    local_token_indices: torch.Tensor
-    hidden_restore_idx: torch.Tensor | None = None
-    padded_gather_idx: torch.Tensor | None = None
-    gathered_kv_write_mask: torch.Tensor | None = None
-
-
 class PCPGroup:
     world_size = PCP_SIZE
 
@@ -66,6 +52,15 @@ class PCPGroup:
 
 
 def _distributed_replay_worker(rank, init_method):
+    # Spawned ranks start outside pytest and need the same CPU dependency setup.
+    import_module("tests.ut.conftest")
+
+    from vllm.config import CUDAGraphMode
+
+    from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
+    from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
     dist.init_process_group(
         "gloo",
         init_method=init_method,
@@ -100,55 +95,83 @@ def _distributed_replay_worker(rank, init_method):
             def gather(inputs, **kwargs):
                 # Only replace the device kernel. Decisions, counts, ownership
                 # restoration and collectives run through the production code.
-                kept = LOCAL_WIDTH - int(state.dropped_before.np[1])
-                state.rows[:kept] = torch.arange(LOCAL_WIDTH - kept, LOCAL_WIDTH)
+                offsets = inputs.batch.query_start_loc_np
+                dropped = np.diff(state.dropped_before.np[: offsets.size])
+                rows = np.concatenate(
+                    [np.arange(start + drop, end) for start, end, drop in zip(offsets, offsets[1:], dropped)]
+                )
+                state.rows[: rows.size] = torch.from_numpy(rows)
 
             patch.setattr(state, "_gather", gather)
             patch.setattr(state, "_build_metadata", lambda *args: {})
-            for scenario in ("both-trim", "decode-peer", "idle-peer", "no-trim"):
+            for scenario in ("both-trim", "decode-peer", "idle-peer", "no-trim", "capped-uneven-prefix"):
                 compact = scenario != "no-trim" and (dp_rank == 0 or scenario == "both-trim")
                 idle = dp_rank == 1 and scenario == "idle-peer"
+                uneven_prefix = compact and scenario == "capped-uneven-prefix"
+                layers.window = LOCAL_WIDTH + 1 if uneven_prefix else WINDOW
+                cached = 8 if uneven_prefix else 0
                 actual = LOCAL_WIDTH if compact else (1 if pcp_rank == 0 and not idle else 0)
                 start = pcp_rank * LOCAL_WIDTH
+                segments = [(start, start + actual)]
+                if uneven_prefix:
+                    # Seven scheduled tokens split into four chunks of up to
+                    # two. Rank 0 owns the outer chunks; rank 1 owns the middle.
+                    segments = [(0, 2), (6, 7)] if pcp_rank == 0 else [(2, 4), (4, 6)]
+                num_reqs = len(segments)
+                lengths = np.array([end - start for start, end in segments], dtype=np.int32)
+                actual = int(lengths.sum())
+                offsets = np.insert(lengths.cumsum(dtype=np.int32), 0, 0)
+                local_indices = torch.cat([torch.arange(start, end) for start, end in segments])
+                slots = torch.arange(PCP_SIZE * LOCAL_WIDTH).reshape(1, -1)
                 batch = ReplayBatch(
-                    num_reqs=1,
+                    num_reqs=num_reqs,
                     num_tokens=actual,
                     num_tokens_after_padding=LOCAL_WIDTH,
-                    num_scheduled_tokens=np.array([actual]),
-                    num_computed_tokens_np=np.array([start]),
-                    query_start_loc_np=np.array([0, actual], dtype=np.int32),
-                    query_start_loc=torch.tensor([0, actual], dtype=torch.int32),
+                    num_scheduled_tokens=lengths,
+                    num_computed_tokens_np=np.array([cached + start for start, _ in segments]),
+                    query_start_loc_np=offsets,
+                    query_start_loc=torch.from_numpy(offsets),
                     input_ids=torch.arange(LOCAL_WIDTH),
-                    positions=torch.arange(start, start + LOCAL_WIDTH),
-                    seq_lens_np=np.array([start + actual]),
-                    is_prefilling_np=np.array([compact]),
-                    idx_mapping_np=np.array([0]),
-                    max_query_len=actual,
+                    positions=torch.nn.functional.pad(local_indices + cached, (0, LOCAL_WIDTH - actual)),
+                    seq_lens_np=np.array([cached + end for _, end in segments]),
+                    is_prefilling_np=np.full(num_reqs, compact),
+                    idx_mapping_np=np.zeros(num_reqs, dtype=np.int32),
+                    max_query_len=int(lengths.max()),
                     is_dummy=idle,
                 )
+                global_tokens = 7 if uneven_prefix else (8 if compact else 1)
                 global_batch = ReplayBatch(
                     num_reqs=1,
-                    num_tokens=8 if compact else 1,
+                    num_tokens=global_tokens,
                     num_tokens_after_padding=8,
-                    num_scheduled_tokens=np.array([8 if compact else 1]),
-                    num_computed_tokens_np=np.array([0]),
-                    query_start_loc_np=np.array([0, 8 if compact else 1], dtype=np.int32),
-                    query_start_loc=torch.tensor([0, 8 if compact else 1], dtype=torch.int32),
-                    input_ids=torch.arange(8),
-                    positions=torch.arange(8),
-                    seq_lens_np=np.array([8]),
+                    num_scheduled_tokens=np.array([global_tokens]),
+                    num_computed_tokens_np=np.array([cached]),
+                    query_start_loc_np=np.array([0, global_tokens], dtype=np.int32),
+                    query_start_loc=torch.tensor([0, global_tokens], dtype=torch.int32),
+                    input_ids=torch.arange(global_tokens),
+                    positions=torch.arange(cached, cached + global_tokens),
+                    seq_lens_np=np.array([cached + global_tokens]),
                     is_prefilling_np=np.array([compact]),
                     idx_mapping_np=np.array([0]),
-                    max_query_len=8,
+                    max_query_len=global_tokens,
                 )
-                context = ReplayPCPContext(global_batch, torch.arange(8).reshape(1, -1), batch.positions)
+                context = AscendPCPAttentionContext(
+                    global_batch=global_batch,
+                    global_block_tables=(),
+                    global_slot_mappings=slots,
+                    hidden_restore_idx=torch.empty(0, dtype=torch.int64),
+                    local_token_indices=local_indices,
+                    local_num_tokens=LOCAL_WIDTH,
+                )
                 state.prepare(
                     replay_mod.DecoderReplayInputs(
-                        batch, (), torch.arange(8).reshape(1, -1), [], torch.zeros(1, dtype=torch.int32), context
+                        batch, (), slots, [], torch.zeros(num_reqs, dtype=torch.int32), context
                     ),
                     CUDAGraphMode.NONE,
                 )
                 expected_counts = [WINDOW, WINDOW if scenario == "both-trim" else LOCAL_WIDTH]
+                if scenario == "capped-uneven-prefix":
+                    expected_counts = [LOCAL_WIDTH, LOCAL_WIDTH]
                 if scenario == "no-trim":
                     assert layers.context_factory is None
                     assert layers.rows is None
@@ -158,11 +181,16 @@ def _distributed_replay_worker(rank, init_method):
                 assert layers.context_factory is not None
                 values = batch.positions.clone()
                 if compact:
-                    assert layers.rows.numel() == (WINDOW if pcp_rank == 1 else 0)
-                    padded = torch.full((WINDOW,), -1, dtype=torch.int64)
+                    expected_local_rows = (1, LOCAL_WIDTH) if uneven_prefix else (0, WINDOW)
+                    replay_context = state.replay_pcp_context
+                    assert replay_context is not None
+                    assert layers.rows.numel() == expected_local_rows[pcp_rank]
+                    assert replay_context.local_num_tokens == layers.num_padded_rows == expected_counts[dp_rank]
+                    assert replay_context.hidden_restore_idx.numel() == layers.window
+                    padded = torch.full((replay_context.local_num_tokens,), -1, dtype=torch.int64)
                     padded[: state.num_actual_tokens] = values.index_select(0, layers.rows)
-                    restored = pcp.all_gather(padded)[state.replay_pcp_context.hidden_restore_idx]
-                    assert restored.tolist() == [6, 7]
+                    restored = pcp.all_gather(padded)[replay_context.hidden_restore_idx]
+                    assert restored.tolist() == global_batch.positions[-layers.window :].tolist()
                     values = padded
                 else:
                     assert layers.rows is None
@@ -179,11 +207,10 @@ def _distributed_replay_worker(rank, init_method):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="fork inherits the CPU test dependency mocks")
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="The replay test requires Gloo collectives")
 def test_pcp_dp_replay_collectives(tmp_path):
-    mp.start_processes(
+    mp.spawn(
         _distributed_replay_worker,
-        args=(f"file://{tmp_path / 'rendezvous'}",),
+        args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=DP_SIZE * PCP_SIZE,
-        start_method="fork",
     )

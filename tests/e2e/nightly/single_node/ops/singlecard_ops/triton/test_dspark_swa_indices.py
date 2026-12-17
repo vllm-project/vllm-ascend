@@ -44,7 +44,7 @@ def eager_dspark_swa_indices(
     """Reference implementation (mirrors dsa_v1.build_dspark_swa_indices)."""
 
     if index_width is None:
-        min_width = int(window_size) + int(num_speculative_tokens)
+        min_width = int(window_size) + int(num_speculative_tokens) + 1
         index_width = ((min_width + 127) // 128) * 128
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
@@ -105,6 +105,8 @@ def _make_inputs(
     ),
     [
         pytest.param(1, 4, 944, 128, 1200, 16, id="single-req"),
+        pytest.param(2, 4, 124, 16, 512, 32, id="fill-in-at-alignment-boundary"),
+        pytest.param(2, 4, 252, 16, 512, 32, id="fill-in-with-384-columns"),
         pytest.param(8, 4, 944, 128, 1200, 16, id="shape-under-review"),
         pytest.param(64, 4, 944, 128, 4096, 64, id="r64"),
         pytest.param(8, 4, 944, 128, 600, 8, id="seq-len-under-window"),
@@ -162,6 +164,7 @@ def test_triton_matches_eager(
 
     torch.testing.assert_close(out_slots, ref_slots)
     torch.testing.assert_close(out_lens, ref_lens)
+    torch.testing.assert_close((out_slots[:, 0] >= 0).sum(dim=1), out_lens)
 
 
 @pytest.mark.skipif(

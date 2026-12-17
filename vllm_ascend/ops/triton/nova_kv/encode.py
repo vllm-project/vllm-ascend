@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Encode NOVA-KV keys and INT2 values directly into paged decode storage."""
+"""Encode NOVA-KV keys and VQ values directly into paged decode storage."""
 
 from vllm.triton_utils import tl, triton
 
@@ -9,6 +9,7 @@ from vllm_ascend.quantization.methods.kv_cache.nova_kv.codec import head_transfo
 def prepare_encoder(codec):
     if not hasattr(codec, "_encoder_books"):
         codec._encoder_books = codec._books_float.transpose(-1, -2).contiguous()
+        codec._encoder_vbooks = codec._vbooks_float.transpose(-1, -2).contiguous()
 
 
 @triton.jit
@@ -17,27 +18,22 @@ def _encode_write(
     V,
     BOOK,
     NORM,
+    VBOOK,
+    VNORM,
     TOKEN_SLOTS,
-    REQUESTS,
-    KC,
-    VC,
-    SC,
-    KEEP,
+    KEY_ADDR,
+    VALUE_ADDR,
+    SCALE_ADDR,
     H: tl.constexpr,
     PAGE: tl.constexpr,
     KS: tl.constexpr,
     SS: tl.constexpr,
-    N: tl.constexpr,
     Q: tl.constexpr,
-    MASK_REQUESTS: tl.constexpr,
 ):
     rh, group_tile = tl.program_id(0), tl.program_id(1)
     token, head = rh // H, rh % H
     slot = tl.load(TOKEN_SLOTS + token).to(tl.int64)
     valid = slot >= 0
-    if MASK_REQUESTS:
-        request = tl.load(REQUESTS + token)
-        valid &= (request >= 0) & (request < KEEP)
     if valid:
         dim = tl.arange(0, 256)
         groups = group_tile * Q + tl.arange(0, Q)
@@ -54,30 +50,35 @@ def _encode_write(
         distance = tl.sum(row * row, 1)[:, None] + norm - 2.0 * dot
         code = tl.argmin(distance, 1, tie_break_left=True)
         v = tl.load(V + rh * 256 + dim)
-        low = tl.min(v, 0)
-        step = tl.maximum((tl.max(v, 0) - low) / 3.0, 1e-8)
-        values = tl.load(V + rh * 256 + groups[:, None] * 4 + comp[None, :])
-        y = (values - low) / step
-        lower = tl.floor(y)
-        frac = y - lower
-        rounded = lower + ((frac > 0.5) | ((frac == 0.5) & ((lower.to(tl.int32) & 1) != 0))).to(tl.float32)
-        symbols = tl.minimum(tl.maximum(rounded, 0.0), 3.0).to(tl.int32)
-        packed = tl.sum(symbols << (2 * comp[None, :]), 1)
-        p, offset = slot // PAGE, slot % PAGE
-        dst = p * KS + (head * 64 + groups) * PAGE + offset
-        tl.store(KC + dst, code)
-        tl.store(VC + dst, packed)
+        step = tl.maximum(tl.sqrt(tl.sum(v * v, 0) * (1 / 256.0)), 1e-8)
+        vrow = tl.load(V + rh * 256 + groups[:, None] * 4 + comp[None, :]) / step
+        vlookup = tl.load(
+            VBOOK + ((head * 64 + groups[:, None, None]) * 4 + comp[None, :, None]) * 256 + c[None, None, :]
+        )
+        vdot = tl.sum(vlookup * vrow[:, :, None], 1)
+        vnorm = tl.load(VNORM + (head * 64 + groups[:, None]) * 256 + c[None, :])
+        vdist = tl.sum(vrow * vrow, 1)[:, None] + vnorm - 2.0 * vdot
+        packed = tl.argmin(vdist, 1, tie_break_left=True)
+        page, offset = slot // PAGE, (slot % PAGE).to(tl.int32)
+        key_page = (KEY_ADDR + page * KS).to(tl.pointer_type(tl.uint8))
+        value_page = (VALUE_ADDR + page * KS).to(tl.pointer_type(tl.uint8))
+        dst = (head * 64 + groups) * PAGE + offset
+        tl.store(key_page + dst, code)
+        tl.store(value_page + dst, packed)
         if group_tile == 0:
-            scales = SC + p * SS + head * 3 * PAGE + offset
+            scale_page = (SCALE_ADDR + page * (SS * 2)).to(tl.pointer_type(tl.bfloat16))
+            scales = scale_page + head * 3 * PAGE + offset
             tl.store(scales, rho)
             tl.store(scales + PAGE, step)
-            tl.store(scales + 2 * PAGE, low)
+            tl.store(scales + 2 * PAGE, 0.0)
 
 
-def encode_decode_cache(key, value, codec, views, slots, requests=None, limit=0, groups=4):
+def encode_decode_cache(key, value, codec, views, slots, groups=4):
     rows, heads, dim = key.shape
     if dim != 256 or rows > 4 or value.shape != key.shape or groups not in (1, 2, 4, 8):
         raise ValueError("NOVA-KV decode cache encoding expects up to four tokens and D256")
+    if slots.numel() != rows or not slots.is_contiguous():
+        raise ValueError("NOVA-KV requires one contiguous slot per token")
     if not hasattr(codec, "_encoder_books"):
         raise RuntimeError("prepare encoder before launching")
     k = head_transform(key.float() - codec.key_mean, codec.key_transform).contiguous()
@@ -88,19 +89,17 @@ def encode_decode_cache(key, value, codec, views, slots, requests=None, limit=0,
         v,
         codec._encoder_books,
         codec._book_norms,
+        codec._encoder_vbooks,
+        codec._vbook_norms,
         slots,
-        slots if requests is None else requests,
-        kc,
-        vc,
-        sc,
-        limit,
+        kc.data_ptr(),
+        vc.data_ptr(),
+        sc.data_ptr(),
         heads,
         kc.shape[-1],
         kc.stride(0),
         sc.stride(0),
-        rows,
         groups,
-        requests is not None,
         compile_mode="simd",
         num_stages=1,
         enable_fp_fusion=False,

@@ -31,11 +31,9 @@ def _reference(query, mean, views, books, table, starts, ends):
             key_scale = scales[pages, head, 0, offsets].float()
             dense_key = books[head, torch.arange(64)[None], codes].flatten(1)
             dense_key = (dense_key * key_scale[:, None]).half().float()
-            packed = value[pages, head, :, offsets].int()
-            symbols = torch.stack([(packed >> shift) & 3 for shift in (0, 2, 4, 6)], dim=-1).flatten(1)
-            dense_value = symbols * scales[pages, head, 1, offsets].float()[:, None]
-            dense_value += scales[pages, head, 2, offsets].float()[:, None]
-            dense_value = dense_value.half().float()
+            values = value[pages, head, :, offsets].long()
+            dense_value = books[head + query.shape[1], torch.arange(64)[None], values].flatten(1)
+            dense_value = (dense_value * scales[pages, head, 1, offsets].float()[:, None]).half().float()
             score = (query[request, head].cpu().half().float() @ dense_key.T + mean[request, head].cpu()[:, None]) / 16
             heads_out.append(score.softmax(-1) @ dense_value)
             heads_lse.append(score.logsumexp(-1))
@@ -70,7 +68,7 @@ def test_paged_attention_and_dynamic_graph_replay(batch, padded):
     scales.copy_(torch.rand(scales.shape, device=device).mul_(0.2).add_(0.05))
     scales[:, :, 2].sub_(0.2)
     views = key, value, scales
-    books = torch.randn((heads, 64, 256, 4), device=device).half()
+    books = torch.randn((2 * heads, 64, 256, 4), device=device).half()
     table = torch.randperm(pages, device=device).reshape(batch, 3).int()
     # Poison the unused tail: masked zero probabilities must not multiply NaN V.
     for page in table[:, 2].cpu().tolist():

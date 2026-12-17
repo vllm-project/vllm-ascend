@@ -69,7 +69,7 @@ class KimiRecoverSSMWorker:
 
     def kimi_cache_block_size(self):
         groups = self.model_runner.kv_cache_config.kv_cache_groups
-        return math.lcm(*(group.kv_cache_spec.block_size for group in groups))
+        return math.lcm(*(group.block_size for group in groups))
 
     def _kimi_recoverssm_builders(self):
         from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
@@ -118,7 +118,6 @@ class KimiRecoverSSMWorker:
 def k3_runtime_v2(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the reused Kimi smoke scenarios with Model Runner V2."""
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AIV")
     monkeypatch.setenv("HCCL_BUFFSIZE", "512")
@@ -179,7 +178,6 @@ def test_kimi_recoverssm_tp4(k3_models, k31_models, family, graph, prefix_cachin
         worker_extension_cls=f"{__name__}.KimiRecoverSSMWorker",
         use_replayssm=True,
         enable_prefix_caching=prefix_caching,
-        mamba_cache_mode="align" if prefix_caching else "none",
         enforce_eager=not graph,
     )
     if prefix_caching:
