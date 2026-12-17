@@ -128,6 +128,8 @@ def test_connector_selects_implementation_by_role(connector_cls, prefix, extra) 
     config = MagicMock()
     config.kv_transfer_config.engine_id = "engine"
     config.kv_transfer_config.kv_role = "kv_producer"
+    config.kv_transfer_config.is_kv_producer = True
+    config.kv_transfer_config.is_kv_consumer = False
     config.kv_transfer_config.kv_connector = connector_cls.__name__
     config.kv_transfer_config.kv_connector_extra_config = extra
     kv_cache_config = MagicMock()

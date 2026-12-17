@@ -81,11 +81,13 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             if connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
                 assert config.kv_transfer_config is not None
                 child_transfer = config.kv_transfer_config
+                extra_config = child_transfer.kv_connector_extra_config or {}
                 # An explicit Pull entry must retain ordinary Pull selection.
                 if child_transfer.kv_connector == "MooncakePullConnector":
+                    if has_hisparse and extra_config.get("transfer_backend") == "mooncake":
+                        raise ValueError("Mooncake HiSparse PD requires layerwise Push; Pull is not supported")
                     continue
-                extra_config = child_transfer.kv_connector_extra_config or {}
-                use_hisparse = has_hisparse and extra_config.get("transfer_backend") == "memfabric"
+                use_hisparse = has_hisparse and extra_config.get("transfer_backend") in ("memfabric", "mooncake")
                 children[index] = (
                     MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
                     config,

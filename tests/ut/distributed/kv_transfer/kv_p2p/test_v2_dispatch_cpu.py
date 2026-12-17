@@ -111,6 +111,16 @@ def test_v2_hisparse_selection_uses_explicit_flag():
     )
 
 
+@pytest.mark.parametrize("backend", ["mooncake", "memfabric"])
+def test_v2_hisparse_selects_layerwise_push_for_both_transports(backend):
+    classes = facade()
+    transfer = SimpleNamespace(kv_connector_extra_config={"use_layerwise": True, "transfer_backend": backend})
+    assert (
+        classes["MooncakeConnectorV2"]._get_connector_cls(transfer, use_hisparse=True)
+        is classes["MooncakePushConnector"]
+    )
+
+
 @pytest.mark.parametrize(("chosen", "range_load"), [(-1, False), (0, False), (1, False), (0, True)])
 @pytest.mark.parametrize("num_external_tokens", [0, 16])
 def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_external_tokens):
@@ -201,3 +211,41 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, range_load, num_ex
     meta = scope["build_connector_meta"](scheduler, output).push_send_requests["p"]
     assert meta.local_block_ids == ((2, 3, 4), (8, 9, 10))
     assert meta.num_external_tokens == num_external_tokens
+
+
+@pytest.mark.parametrize("use_hisparse", [False, True])
+def test_mooncake_pull_is_rejected_only_for_hisparse(use_hisparse):
+    classes = facade()
+    transfer = SimpleNamespace(kv_connector_extra_config={"transfer_backend": "mooncake"})
+    select = classes["MooncakeConnectorV2"]._get_connector_cls
+    if use_hisparse:
+        with pytest.raises(ValueError, match="use_layerwise=True"):
+            select(transfer, use_hisparse=True)
+    else:
+        assert select(transfer) is classes["MooncakePullConnector"]
+
+
+@pytest.mark.parametrize("backend", ["memfabric", "mooncake"])
+def test_hisparse_explicit_pull_only_rejects_mooncake(backend):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
+
+    transfer = SimpleNamespace(has_connector=lambda name: name in {"HiSparseConnector", "MooncakePullConnector"})
+    config = SimpleNamespace(kv_transfer_config=transfer)
+    child = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MooncakePullConnector", kv_connector_extra_config={"transfer_backend": backend}
+        )
+    )
+    selected = [(MooncakeConnectorV2, child)]
+    with (
+        patch.object(MultiConnector, "_get_connector_classes_and_configs", return_value=selected),
+        patch.object(MooncakeSFACompatibleConnector, "_uses_sparse_offload", return_value=False),
+    ):
+        if backend == "mooncake":
+            with pytest.raises(ValueError, match="Pull is not supported"):
+                AscendMultiConnector._get_connector_classes_and_configs(config)
+        else:
+            assert AscendMultiConnector._get_connector_classes_and_configs(config) == selected

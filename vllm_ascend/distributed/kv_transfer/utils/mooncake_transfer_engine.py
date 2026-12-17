@@ -78,6 +78,9 @@ class GlobalTE:
         self.supports_write_arrays: bool = False
         self.supports_read_arrays: bool = False
         self.registered_buffers: list[tuple[int, int]] = []
+        # Non-default MR options must survive unregister/reregister (sleep/wake).
+        self._registration_options: dict[int, tuple[str, bool]] = {}
+        self._registration_rollback_failed = False
         # Buffers unregistered since the last full (re)registration, so a
         # failure part-way through either direction can be resumed.
         self._unregistered_ptrs: set[int] = set()
@@ -142,9 +145,14 @@ class GlobalTE:
                     self.transfer_engine = engine
         return self.transfer_engine
 
+    def _check_registration_rollback(self) -> None:
+        if self._registration_rollback_failed:
+            raise RuntimeError("Mooncake registration rollback failed; restart the process before retrying.")
+
     def release_engine_and_registrations(self) -> list[tuple[int, int]]:
         """After clients stop I/O and release engine references, reset state and return regions to re-register."""
         with self.transfer_engine_lock, self.register_buffer_lock:
+            self._check_registration_rollback()
             if self.transfer_engine is None or not self.registered_buffers:
                 raise RuntimeError("Expected registered Mooncake transfer engine before release")
             self.transfer_engine = None
@@ -156,19 +164,82 @@ class GlobalTE:
             self._initialization_attempted = False
             return regions
 
-    def register_buffer(self, ptrs: list[int], sizes: list[int]):
+    def _register_memory(self, ptr: int, size: int) -> int:
+        assert self.transfer_engine is not None, "Transfer engine must be initialized"
+        options = self._registration_options.get(ptr)
+        if options is None:
+            # Keep the ordinary HBM API unchanged, including older SDKs.
+            return self.transfer_engine.register_memory(ptr, size)
+        location, remote_accessible = options
+        return self.transfer_engine.register_memory(ptr, size, location, remote_accessible)
+
+    def register_buffer(
+        self,
+        ptrs: list[int],
+        sizes: list[int],
+        *,
+        locations: list[str] | None = None,
+        remote_accessible: list[bool] | None = None,
+    ):
+        count = len(ptrs)
+        if len(sizes) != count or (locations is not None and len(locations) != count):
+            raise ValueError("Mooncake registration pointer, size and location counts must match")
+        if remote_accessible is not None and len(remote_accessible) != count:
+            raise ValueError("Mooncake registration remote-accessible count must match pointer count")
         with self.register_buffer_lock:
+            self._check_registration_rollback()
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
             # Register once per process. Once recorded, buffers dropped by
             # unregister_buffer() come back through reregister_buffer(), so a
             # stray call here cannot register a still-registered buffer twice.
             if self.registered_buffers:
                 return
-            for ptr, size in zip(ptrs, sizes):
-                ret_value = self.transfer_engine.register_memory(ptr, size)
-                if ret_value != 0:
-                    raise RuntimeError("Mooncake memory registration failed.")
-            self.registered_buffers = list(zip(ptrs, sizes))
+            previous_options = self._registration_options
+            # Engine recovery uses the two-argument API. Inherit only options
+            # from a committed batch, never from a failed registration attempt.
+            locations = (
+                locations if locations is not None else [previous_options.get(ptr, ("*", True))[0] for ptr in ptrs]
+            )
+            remote_accessible = (
+                remote_accessible
+                if remote_accessible is not None
+                else [previous_options.get(ptr, ("*", True))[1] for ptr in ptrs]
+            )
+            self._registration_options = {
+                ptr: (location, accessible)
+                for ptr, location, accessible in zip(ptrs, locations, remote_accessible, strict=True)
+                if location != "*" or not accessible
+            }
+            registered = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret_value = self._register_memory(ptr, size)
+                    if ret_value != 0:
+                        raise RuntimeError(
+                            f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}"
+                        )
+                    registered.append((ptr, size))
+            except BaseException as error:
+                remaining = []
+                for ptr, size in reversed(registered):
+                    try:
+                        ret_value = self.transfer_engine.unregister_memory(ptr)
+                        if ret_value != 0:
+                            raise RuntimeError(f"unregister_memory returned {ret_value}")
+                    except Exception:
+                        logger.exception("Mooncake registration rollback failed for ptr=%#x", ptr)
+                        remaining.append((ptr, size))
+                self._registration_options = previous_options
+                if remaining:
+                    # Retain failed cleanup ranges, but never expose a partial
+                    # batch as usable or recover it as a complete registration.
+                    self.registered_buffers = list(reversed(remaining))
+                    self._registration_rollback_failed = True
+                    raise RuntimeError(
+                        "Mooncake registration rollback failed; restart the process before retrying."
+                    ) from error
+                raise
+            self.registered_buffers = registered
 
     def unregister_buffer(self):
         with self.register_buffer_lock:
@@ -189,6 +260,7 @@ class GlobalTE:
 
     def reregister_buffer(self):
         with self.register_buffer_lock:
+            self._check_registration_rollback()
             if not self._unregistered_ptrs:
                 return
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
@@ -196,7 +268,7 @@ class GlobalTE:
             for ptr, size in self.registered_buffers:
                 if ptr not in self._unregistered_ptrs:
                     continue
-                ret_value = self.transfer_engine.register_memory(ptr, size)
+                ret_value = self._register_memory(ptr, size)
                 if ret_value != 0:
                     raise RuntimeError(
                         f"Mooncake memory re-registration failed for ptr={ptr:#x}, ret_value={ret_value}"
