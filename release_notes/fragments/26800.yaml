@@ -1,0 +1,5 @@
+pr: 26800
+entries:
+  - category: feature
+    text: Users can now serve Elephant-1 and Mammoth-1 for BF16 text decisions on a single Ascend 950DT. Set `--max-model-len 4096` for either model and `--max-num-seqs 16` for Mammoth-1.
+    hardware: [A5]
