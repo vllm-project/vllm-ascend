@@ -11,25 +11,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpNGramEmbedding, Qwen4ExpPLELayer
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
+    PleShortConvAttentionMetadata,
     PleShortConvAttentionMetadataBuilder,
 )
 
 from vllm_ascend.models.qwen4_exp.ops import grouped_gemma_rmsnorm
-
-
-def _hash_row(token, history, constants, eos, heads):
-    """Match signed int64 overflow before taking each head's remainder."""
-    multipliers, sizes, offsets = constants
-    value = token * multipliers[0]
-    crossed = False
-    ids = []
-    for shift, prev in enumerate(reversed(history), 1):
-        crossed |= prev == eos
-        value ^= (eos if crossed else prev) * multipliers[shift]
-        signed = ((value + (1 << 63)) & ((1 << 64) - 1)) - (1 << 63)
-        start = (shift - 1) * heads
-        ids.extend(signed % sizes[i] + offsets[i] for i in range(start, min(start + heads, len(sizes))))
-    return ids
 
 
 def ple_decode_ngram_ids(
@@ -42,15 +28,6 @@ def ple_decode_ngram_ids(
     heads_per_ngram: int,
 ) -> torch.Tensor:
     """Hash one CPU token per request, with history ordered oldest first."""
-    # On 310P hosts Python wins for tiny batches, NumPy from about six rows.
-    if 0 < len(tokens) <= 5:
-        constants = (multipliers.tolist(), sizes.tolist(), offsets.tolist())
-        rows = [
-            _hash_row(token, past, constants, eos_token_id, heads_per_ngram)
-            for token, past in zip(tokens.tolist(), history.tolist(), strict=True)
-        ]
-        return torch.tensor(rows, dtype=torch.int64, device="cpu")
-
     sizes_np = sizes.numpy()
     factors = multipliers.numpy()
     # Multiplication in signed int64 must wrap before the per-head remainder.
@@ -363,3 +340,46 @@ def prepare_ple_decode(
             history_length,
         )
     return False
+
+
+def prepare_ple_decode_offsets(metadata, accepted, scheduled):
+    # A width-one row after verification reads the accepted history window.
+    offsets = [int(count) - 1 for count in accepted[scheduled == 1]]
+    if any(offsets):
+        for item in metadata.values():
+            if isinstance(item, PleShortConvAttentionMetadata) and item.num_decodes:
+                item.ple_310_decode_offsets = offsets[: item.num_decodes]
+
+
+def prepare_ple_graph_inputs(metadata, batch, buffers, query_len, capture, padding_base):
+    tokens = batch.num_tokens_after_padding
+    rows = batch.num_reqs_after_padding
+    if rows == 0 or tokens % rows or not 1 <= tokens // rows <= query_len:
+        raise ValueError("310P Qwen4 Decode ACLGraph requires uniform query widths")
+    ple_inputs = tuple(t[:rows] for t in buffers)
+    conv_slot, initial, accepted_offset = ple_inputs
+    for item in metadata.values():
+        if not isinstance(item, PleShortConvAttentionMetadata):
+            continue
+        conv_slot.zero_()
+        initial.zero_()
+        accepted_offset.zero_()
+        if not capture:
+            if item.spec_state_indices_tensor is not None:
+                states = item.spec_state_indices_tensor[:rows].reshape(-1)
+                accepted = item.num_accepted_tokens[:rows]
+                accepted_offset[: accepted.numel()].copy_((accepted - 1).clamp(0, query_len - 1))
+                initial[: states.numel()].fill_(True)
+            else:
+                states = item.state_indices_tensor[:rows].reshape(-1)
+                flags = item.has_initial_states_d
+                if flags is None:
+                    initial[: states.numel()].fill_(True)
+                else:
+                    initial[: min(rows, flags.numel())].copy_(flags[:rows])
+            conv_slot[: states.numel()].copy_(states.clamp_min(0))
+            initial.logical_and_(conv_slot > 0)
+            if padding_base is not None and batch.num_reqs < rows:
+                initial[batch.num_reqs :].zero_()
+                torch.arange(padding_base, padding_base + rows - batch.num_reqs, out=conv_slot[batch.num_reqs :])
+        item.ple_310_graph_inputs = ple_inputs

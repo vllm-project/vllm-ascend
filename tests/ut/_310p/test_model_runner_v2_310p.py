@@ -662,7 +662,7 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool
     assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
 
 
-def test_qwen4_runner_overlaps_decode_build_then_flushes_before_prefetch():
+def test_qwen4_runner_overlaps_decode_build_then_flushes_history():
     runner = object.__new__(NPUModelRunner310V2)
     runner.req_states = object()
     state = Mock()
@@ -672,13 +672,11 @@ def test_qwen4_runner_overlaps_decode_build_then_flushes_before_prefetch():
     trace = Mock()
     trace.attach_mock(state.flush_sampled_history, "flush")
     trace.attach_mock(runner._prepare_inputs_310p, "prepare")
-    trace.attach_mock(state.prefetch_decode_ple, "prefetch")
     scheduler = object()
     desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL)
     assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
-    assert [call[0] for call in trace.mock_calls] == ["prepare", "flush", "prefetch"]
+    assert [call[0] for call in trace.mock_calls] == ["prepare", "flush"]
     state.flush_sampled_history.assert_called_once_with(runner.req_states)
-    state.prefetch_decode_ple.assert_called_once_with(batch, runner.req_states)
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])
@@ -1046,143 +1044,17 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
 
 
 @pytest.mark.parametrize(("n", "capacity"), [(1, 1), (3, 4), (4, 4), (32, 32), (33, 64), (64, 64)])
-def test_decode_input_reuse_refreshes_rows_and_rejects_stale_layout(n, capacity):
-    slots = np.arange(n, 0, -1, dtype=np.int32)
-    req_ids = [str(slot) for slot in slots]
-    positions = np.arange(n + 1, dtype=np.int32) + 10
-    lengths = torch.full((capacity,), -1, dtype=torch.int32)
-    batch = SimpleNamespace(
-        num_reqs=n,
-        num_reqs_after_padding=capacity,
-        num_tokens_after_padding=capacity,
-        req_ids=req_ids,
-        idx_mapping_np=slots.copy(),
-        idx_mapping=torch.from_numpy(slots.copy()),
-        prefill_len_np=np.full(n, 4),
-        num_computed_tokens_np=positions[slots],
-        input_ids=torch.full((capacity,), -1, dtype=torch.int32),
-        positions=torch.full((capacity,), -1, dtype=torch.long),
-        seq_lens=torch.zeros_like(lengths),
-        block_tables_np=None,
-    )
-    states = SimpleNamespace(
-        req_id_to_index=dict(zip(req_ids, slots, strict=True)),
-        num_computed_tokens_np=positions,
-        num_computed_prefill_tokens=np.full(n + 1, 4),
-        prefill_len=SimpleNamespace(np=np.full(n + 1, 4)),
-        last_sampled_tokens=torch.arange(n + 1).view(-1, 1),
-    )
-    runner = SimpleNamespace(
-        req_states=states,
-        input_buffers=SimpleNamespace(seq_lens_cpu=lengths),
-        positions_cpu=torch.full((capacity,), -1, dtype=torch.long),
-        model_config=SimpleNamespace(uses_mrope=True),
-    )
-    layout = model_runner_module.DecodeLayout(model_runner_module.CUDAGraphMode.FULL, capacity, capacity)
-    cache = model_runner_module.DecodeInputCache.from_batch(batch, layout)
-    batch.block_tables_np = (np.ones((n, 1)),)
-    for _ in range(3):
-        positions += 1
-        lengths.numpy()[:n] = positions[slots] + 1
-        states.last_sampled_tokens += 100
-        assert cache.advance(req_ids, states, layout._replace(mode=model_runner_module.CUDAGraphMode.NONE)) is None
-        current = cache.advance(req_ids, states, layout)
-        assert current is not batch and current.block_tables_np is None
-        NPUModelRunner310V2._refresh_decode_inputs(runner, current)
-        assert current.positions[:n].tolist() == positions[slots].tolist()
-        assert not current.positions[n:].any()
-        assert not current.input_ids[n:].any()
-        assert not current.seq_lens[n:].any()
-        assert torch.equal(current.seq_lens, lengths)
-        assert torch.equal(current.seq_lens_cpu_upper_bound, lengths)
-        assert torch.equal(current.input_ids[:n], states.last_sampled_tokens[slots, 0])
-    assert cache.advance(req_ids, states, layout) is None
-    positions += 1
-    assert cache.advance(req_ids[:-1], states, layout) is None
-    if n > 1:
-        assert cache.advance(req_ids[::-1], states, layout) is None
-    states.req_id_to_index[req_ids[-1]] = 0
-    assert cache.advance(req_ids, states, layout) is None
-    states.req_id_to_index[req_ids[-1]] = slots[-1]
-    states.num_computed_prefill_tokens[slots[-1]] = 3
-    assert cache.advance(req_ids, states, layout) is None
-    states.num_computed_prefill_tokens[slots[-1]] = 4
-    batch.idx_mapping_np[0] = 0
-    assert cache.advance(req_ids, states, layout) is None
-
-
-def test_decode_input_reuse_checks_live_layout_instead_of_global_config():
-    runner = SimpleNamespace(
-        vllm_config=SimpleNamespace(num_speculative_tokens=0),
-        speculator=None,
-        pcp_manager=None,
-        pp_handler=None,
-        cache_config=SimpleNamespace(enable_prefix_caching=False),
-        model_state=SimpleNamespace(supports_decode_input_reuse=True),
-    )
-    scheduler = SimpleNamespace(
-        total_num_scheduled_tokens=4,
-        num_scheduled_tokens=dict.fromkeys("abcd", 1),
-        scheduled_spec_decode_tokens={},
-        has_structured_output_requests=True,
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=SimpleNamespace(resumed_req_ids=set()),
-    )
-
-    def eligible():
-        return NPUModelRunner310V2._is_single_token_schedule(
-            runner, scheduler, 4
-        ) and NPUModelRunner310V2._can_cache_decode_inputs(runner, scheduler)
-
-    runner.cache_config.enable_prefix_caching = True
-    runner.vllm_config.num_speculative_tokens = 1
-    runner.speculator = Mock()
-    assert eligible()
-    for obj, name, value in (
-        (runner, "pcp_manager", Mock()),
-        (runner, "pp_handler", Mock()),
-        (scheduler, "num_scheduled_tokens", dict(a=2, b=0, c=1, d=1)),
-        (scheduler, "scheduled_new_reqs", ["r"]),
-        (scheduler.scheduled_cached_reqs, "resumed_req_ids", {"a"}),
-        (scheduler, "scheduled_spec_decode_tokens", {"r": [2]}),
-        (runner.model_state, "supports_decode_input_reuse", False),
-    ):
-        with patch.object(obj, name, value):
-            assert not eligible()
-
-
-@pytest.mark.parametrize("mode", [model_runner_module.CUDAGraphMode.NONE, model_runner_module.CUDAGraphMode.FULL])
-def test_reuse_refreshes_grammar_flag_and_defers_host_read_until_after_layout(mode):
+def test_single_decode_gathers_current_slots_and_clears_padding(n, capacity):
     runner = object.__new__(NPUModelRunner310V2)
-    runner.req_states = object()
-    runner.model_state = Mock(supports_decode_input_reuse=True)
-    runner.pp_handler = runner.pcp_manager = None
-    runner.decode_query_len = 1
-    runner._update_seq_lens_cpu = Mock()
-    runner._refresh_decode_inputs = Mock()
-    desc = SimpleNamespace(cg_mode=mode, num_tokens=3, num_reqs=3)
-    cache = runner._decode_input_cache = Mock()
-    batch = cache.advance.return_value
-    batch.is_single_token_decode = True
-    scheduler = SimpleNamespace(
-        total_num_scheduled_tokens=3,
-        num_scheduled_tokens=dict.fromkeys("abc", 1),
-        scheduled_spec_decode_tokens={},
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=SimpleNamespace(),
-        has_structured_output_requests=True,
-    )
-    trace = Mock()
-    trace.attach_mock(runner._refresh_decode_inputs, "refresh")
-    trace.attach_mock(runner.model_state.flush_sampled_history, "flush")
-    trace.attach_mock(runner.model_state.prefetch_decode_ple, "prefetch")
-    for flag in (True, False):
-        scheduler.has_structured_output_requests = flag
-        assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
-        cache.advance.assert_called_with(list("abc"), runner.req_states, model_runner_module.DecodeLayout(mode, 3, 3))
-        assert batch.has_structured_output_reqs is flag
-        assert [call[0] for call in trace.mock_calls] == ["refresh", "flush", "prefetch"]
-        trace.reset_mock()
+    runner.req_states = SimpleNamespace(last_sampled_tokens=torch.arange(n + 1).view(-1, 1))
+    runner.input_buffers = SimpleNamespace(input_ids=torch.full((capacity,), -1, dtype=torch.int32))
+    runner.input_ids_cpu = torch.empty(capacity)
+    runner.next_prefill_tokens_cpu = torch.empty(capacity)
+    for slots in (torch.arange(n), torch.arange(n, 0, -1)):
+        runner._prepare_token_inputs_cpu(
+            slots.int(), slots.numpy(), np.arange(n + 1), np.zeros(n), {}, [], capacity, single_decode=True
+        )
+        assert runner.input_buffers.input_ids.tolist() == slots.tolist() + [0] * (capacity - n)
 
 
 @pytest.mark.parametrize(

@@ -19,6 +19,69 @@ from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import SparseDecodeBatch, Spa
 from vllm_ascend.ascend_config import AscendConfig
 
 
+def test_eager_dense_rows_skip_empty_requests_and_padding(monkeypatch):
+    cache = (torch.zeros(3, 2, 1, 1), torch.zeros(3, 2, 1, 1))
+    main = SimpleNamespace(slot_mapping=torch.tensor([2, 3, 0, -1]), block_table=torch.tensor([[1], [2], [0]]))
+    raw = SimpleNamespace(
+        num_actual_tokens=3,
+        logical_positions=torch.tensor([0, 1, 0, -1]),
+        query_start_loc=torch.tensor([0, 2, 2, 3, 4]),
+    )
+    q = torch.zeros(4, 1, 1)
+    v = torch.tensor([2.0, 4.0, 9.0, 7.0]).view_as(q)
+    out = torch.ones_like(q)
+    args = (None, None, None, q, q, v, cache, out, main, raw, None, 1.0)
+    with pytest.raises(ValueError, match="indexer budget"):
+        qsa_sparse.eager_paged_qsa(*args, 1)
+    assert not cache[1].any()
+    qsa_sparse.eager_paged_qsa(*args, 2)
+    torch.testing.assert_close(out.flatten(), torch.tensor([2.0, 3.0, 9.0, 0.0]))
+    torch.testing.assert_close(cache[1].flatten(), torch.tensor([9.0, 0.0, 2.0, 4.0, 0.0, 0.0]))
+
+    # Enabling indexer history must not change the dense prefix or read padding.
+    update = Mock(return_value=(q, cache[0]))
+    monkeypatch.setattr(qsa_sparse, "_update_indexer", update)
+    qsa_sparse.eager_paged_qsa(None, q, raw.logical_positions, q, q, v, cache, out, main, raw, main, 1.0, 2)
+    assert update.call_args.args[-2] == [0, 2, 2, 3, 3]
+    torch.testing.assert_close(out.flatten(), torch.tensor([2.0, 3.0, 9.0, 0.0]))
+
+
+def test_native_decode_canonicalizes_transposed_singleton_head(monkeypatch):
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer_qwen4_transformer", Mock())
+    from vllm_ascend._310p.models.qwen4_exp.qsa_native import native_decode
+
+    groups = torch.zeros(2, 1, 128, 128)
+    indexer = SimpleNamespace(
+        compressed_key_cache=SimpleNamespace(kv_cache=groups),
+        raw_key_cache=SimpleNamespace(key_cache=torch.zeros_like(groups), rope_position_cache=None),
+    )
+    zero = torch.tensor([0])
+    inputs = SparseDecodeInputs(zero, zero, zero, torch.arange(512), torch.arange(128))
+    schedule = Mock()
+    monkeypatch.setattr(NativeDecodeSchedule, "allocate", Mock(return_value=schedule))
+    q = torch.zeros(1, 1, 256)
+    cache = (torch.zeros(4, 128, 1, 256), torch.zeros(4, 128, 1, 256))
+    schedule.run_layer.return_value = None, q
+    native_decode(
+        indexer,
+        inputs,
+        {},
+        torch.zeros(1, 4, 128),
+        torch.zeros(1, 1, 128),
+        None,
+        zero,
+        q,
+        q,
+        q,
+        cache,
+        torch.empty_like(q),
+        1 / 16,
+    )
+    keys = schedule.run_layer.call_args.args[2]
+    assert keys.stride() == (16384, 128, 128, 1)
+    assert keys.data_ptr() == groups.data_ptr()
+
+
 def test_native_default_off():
     assert not AscendConfig(sparse_kv_offload_config=None).enable_native_sparse_attention
     assert AscendConfig(
@@ -90,7 +153,7 @@ def test_native_eager_decode_and_prefill_tail(monkeypatch, dtype, page, phases, 
     module = SimpleNamespace(select_groups=select, native_attention=attention)
     monkeypatch.setitem(sys.modules, qsa_sparse.__package__ + ".qsa_native", module)
     output = torch.empty_like(x)
-    qsa_sparse.sparse_paged_qsa(
+    qsa_sparse.eager_paged_qsa(
         SimpleNamespace(compress_ratio=4),
         x,
         positions,
@@ -129,7 +192,7 @@ def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch):
         SimpleNamespace(select_groups=select, native_attention=attention),
     )
     output = torch.empty_like(x)
-    qsa_sparse.sparse_paged_qsa(
+    qsa_sparse.eager_paged_qsa(
         SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (cache, cache), output, main, raw, main, 1 / 16, 2048
     )
     select.assert_called_once()

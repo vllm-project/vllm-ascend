@@ -267,7 +267,7 @@ def native_decode(
     _, result = schedule.run_layer(
         prepared,
         index_query.contiguous(),
-        index_keys,
+        canonicalize_singleton_dim_strides(index_keys),
         index_table,
         query.contiguous(),
         cache_k.view(-1, GBSA_PAGE, kv_heads, head_dim),

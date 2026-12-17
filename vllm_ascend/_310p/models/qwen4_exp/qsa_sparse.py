@@ -158,30 +158,36 @@ def _selected_tokens(q, cache, table, query_pos, ratio, budget):
     return tokens, torch.cat((valid_complete, valid_tail), dim=1)
 
 
-def sparse_paged_qsa(
-    indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget
-):
-    """Update the raw and compressed caches, then score each causal sparse row."""
+def eager_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget):
+    """Share paged KV writes and causal attention across short and long contexts."""
     tokens = raw.num_actual_tokens
     logical = raw.logical_positions[:tokens].cpu().tolist()
-    starts = raw.query_start_loc.cpu().tolist()
-    index_query, group_cache = _update_indexer(
-        indexer, hidden[:tokens], positions[..., :tokens], raw, compressed, starts, logical
-    )
+    # Bucket padding can append request boundaries beyond the live Q/K/V.
+    # Clip once so the indexer and main KV loop see the same request spans.
+    starts = [min(offset, tokens) for offset in raw.query_start_loc.cpu().tolist()]
+    # Only configurations that can select groups need to maintain indexer history.
+    if compressed is not None:
+        index_query, group_cache = _update_indexer(
+            indexer, hidden[:tokens], positions[..., :tokens], raw, compressed, starts, logical
+        )
+    elif any(pos >= budget for pos in logical):
+        raise ValueError("310P dense QSA requires the sequence to fit the indexer budget")
     cache_k, cache_v = cache
     slots = _live_slots(main.slot_mapping[:tokens].long())
     _write_slots(cache_k, slots, key[:tokens])
     _write_slots(cache_v, slots, value[:tokens])
     page_size = cache_k.shape[1]
-    ratio = indexer.compress_ratio
     output.zero_()
     phases = getattr(main, "qsa_310_is_prefilling", None)
     for req, (first, stop) in enumerate(zip(starts[:-1], starts[1:])):
-        last_dense = min(stop, first + max(0, budget - logical[first])) if first < stop else first
+        if first >= stop:
+            continue
+        last_dense = stop if compressed is None else min(stop, first + max(0, budget - logical[first]))
         # Native single-query Decode is also available outside graph replay.
         # Prefill retains the existing dense-prefix and tiled sparse paths.
         if (
-            stop == first + 1
+            compressed is not None
+            and stop == first + 1
             and phases is not None
             and req < len(phases)
             and not phases[req]
@@ -214,7 +220,7 @@ def sparse_paged_qsa(
                 group_cache,
                 compressed.block_table[req],
                 query_positions,
-                ratio,
+                indexer.compress_ratio,
                 budget,
             )
             safe = torch.minimum(indices, query_positions[:, None])

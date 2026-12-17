@@ -5,9 +5,8 @@
 
 import torch
 
-from .qsa_cache import _live_slots, _write_slots
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
-from .qsa_sparse import _dense_request, graph_paged_qsa, graph_sparse_paged_qsa, sparse_paged_qsa
+from .qsa_sparse import eager_paged_qsa, graph_paged_qsa, graph_sparse_paged_qsa
 
 
 def project_mtp_qkv_gate(
@@ -34,52 +33,6 @@ def project_mtp_qkv_gate(
         gate_out.copy_(gate.view_as(gate_out))
         gate = gate_out.view(gate.shape)
     return q.flatten(-2), k.flatten(-2), v, gate
-
-
-def dense_paged_qsa(
-    query,
-    key,
-    value,
-    cache,
-    output,
-    metadata,
-    index_metadata,
-    scale,
-    token_budget,
-):
-    num_tokens = metadata.num_actual_tokens
-    requests = index_metadata.token_to_req[:num_tokens].cpu().tolist()
-    positions = index_metadata.logical_positions[:num_tokens].cpu().tolist()
-    if any(pos >= token_budget for pos in positions):
-        raise ValueError("310P dense QSA requires the sequence to fit the indexer budget")
-    key_cache, value_cache = cache
-    page_size = key_cache.shape[1]
-    slots = metadata.slot_mapping[:num_tokens].long()
-    mapping = _live_slots(slots)
-    _write_slots(key_cache, mapping, key[:num_tokens])
-    _write_slots(value_cache, mapping, value[:num_tokens])
-
-    output.zero_()
-    first = 0
-    while first < num_tokens:
-        request = requests[first]
-        last = first + 1
-        while last < num_tokens and requests[last] == request:
-            last += 1
-        if request >= 0:
-            _dense_request(
-                query,
-                output,
-                key_cache,
-                value_cache,
-                metadata.block_table[request],
-                page_size,
-                positions,
-                first,
-                last,
-                scale,
-            )
-        first = last
 
 
 def use_native_qsa(vllm_config):
@@ -162,25 +115,13 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
     if isinstance(decode_inputs, DenseDecodeInputs):
         graph_paged_qsa(query, key, value, self.kv_cache, output, decode_inputs, self.impl.scale)
         return
+    compressed = None
     if self._requires_sparse_qsa_310 or self._use_native_qsa_310:
-        compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
-        sparse_paged_qsa(
-            self.indexer,
-            hidden_states,
-            positions,
-            query,
-            key,
-            value,
-            self.kv_cache,
-            output,
-            main_metadata,
-            side_metadata,
-            compressed_metadata,
-            self.impl.scale,
-            self._dense_qsa_budget,
-        )
-        return
-    dense_paged_qsa(
+        compressed = metadata[self.indexer.compressed_key_cache.prefix]
+    eager_paged_qsa(
+        self.indexer,
+        hidden_states,
+        positions,
         query,
         key,
         value,
@@ -188,7 +129,7 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
         output,
         main_metadata,
         side_metadata,
+        compressed,
         self.impl.scale,
         self._dense_qsa_budget,
     )
-    return

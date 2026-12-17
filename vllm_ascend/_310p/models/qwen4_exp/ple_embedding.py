@@ -3,8 +3,6 @@
 
 """Local checkpoint-backed PLE embedding for Qwen4 on 310P."""
 
-from bisect import bisect_right
-
 import numpy as np
 import torch
 from safetensors import safe_open
@@ -17,54 +15,48 @@ from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMe
 
 
 class PLECheckpoint310(PLECheckpoint):
+    # With 128 checkpoint shards, direct reads win up to roughly 900 IDs
+    # on the 310P host. Larger gathers amortize sorting by shard.
+    _DIRECT_LOOKUP_MAX_IDS = 896
+
     def __init__(self, model):
         super().__init__(model)
         self._cpu_shard_files = {}
-        self._cpu_shard_ends = np.asarray([right for _, _, _, right in self.shards], dtype=np.int64)
+        # PLECheckpoint validates equal-sized shards except for a possibly shorter last shard.
+        self._shard_size = self.shards[0][3]
         self._native_views: dict[int, np.ndarray] = {}
-        self._native_ends = self._cpu_shard_ends.tolist()
 
     def _native_shard_view(self, shard):
-        path, key, left, _ = self.shards[shard]
         if shard not in self._native_views:
+            path, key, _, _ = self.shards[shard]
             handle = self._cpu_shard_files.get(path)
             if handle is None:
                 handle = safe_open(path, framework="pt", device="cpu")
                 self._cpu_shard_files[path] = handle
             self._native_views[shard] = handle.get_tensor(key).view(torch.int16).numpy()
-        return left, self._native_views[shard]
-
-    def lookup_native_row(self, ids, vocab_start, vocab_end, dtype):
-        """Gather one native Decode row from immutable CPU checkpoint mappings."""
-        bits = np.zeros((len(ids), self.width), dtype=np.int16)
-        start, end = max(vocab_start, 0), min(vocab_end, self.rows)
-        for i, token in enumerate(ids):
-            if not start <= token < end:
-                continue
-            shard = bisect_right(self._native_ends, token)
-            left, view = self._native_shard_view(shard)
-            bits[i] = view[token - left]
-        # Preserve the original BF16 bits until the final checkpoint conversion.
-        return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).unsqueeze(0)
-
-    def lookup_native_batch(self, ids, vocab_start, vocab_end, dtype):
-        """Gather CPU Decode rows while preserving checkpoint BF16 bits."""
-        if ids.ndim == 2 and ids.shape[0] == 1:
-            return self.lookup_native_row(ids[0].tolist(), vocab_start, vocab_end, dtype)
-        flat = ids.numpy().reshape(-1)
-        bits = np.zeros((flat.size, self.width), dtype=np.int16)
-        start, end = max(vocab_start, 0), min(vocab_end, self.rows)
-        owned = np.flatnonzero((flat >= start) & (flat < end))
-        shards = np.searchsorted(self._cpu_shard_ends, flat[owned], side="right")
-        for shard in np.unique(shards):
-            rows = owned[shards == shard]
-            left, view = self._native_shard_view(shard)
-            bits[rows] = view[flat[rows] - left]
-        return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, self.width)
+        return self._native_views[shard]
 
     def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
-        """Read owned rows from the checkpoint's cached BF16 mappings."""
-        return self.lookup_native_batch(ids.to(device="cpu", dtype=torch.int64), vocab_start, vocab_end, dtype)
+        """Gather local rows, preserving BF16 bits and zeroing non-local IDs."""
+        flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1)
+        bits = np.zeros((flat.numel(), self.width), dtype=np.int16)
+        start, end = max(vocab_start, 0), min(vocab_end, self.rows)
+        if flat.numel() <= self._DIRECT_LOOKUP_MAX_IDS:
+            for i, token in enumerate(flat.tolist()):
+                if start <= token < end:
+                    shard, offset = divmod(token, self._shard_size)
+                    bits[i] = self._native_shard_view(shard)[offset]
+        else:
+            values = flat.numpy()
+            owned = np.flatnonzero((values >= start) & (values < end))
+            if owned.size:
+                shards, offsets = np.divmod(values[owned], self._shard_size)
+                order = shards.argsort()
+                cuts = np.flatnonzero(np.diff(shards[order])) + 1
+                for group in np.split(order, cuts):
+                    view = self._native_shard_view(shards[group[0]])
+                    bits[owned[group]] = view[offsets[group]]
+        return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, self.width)
 
 
 class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):

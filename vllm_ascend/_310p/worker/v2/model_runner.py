@@ -42,7 +42,7 @@ from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
 from vllm_ascend._310p.worker.v2.aclgraph import ModelAclGraphManager310
 from vllm_ascend._310p.worker.v2.block_table import Ascend310PBlockTables
-from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch, DecodeInputCache, DecodeLayout
+from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
 from vllm_ascend._310p.worker.v2.kv_block_zeroer import AscendKVBlockZeroer310V2
 from vllm_ascend._310p.worker.v2.spec_utils import (
     clear_prefill_host_meta,
@@ -123,7 +123,6 @@ class NPUModelRunner310V2(NPUModelRunner):
     # TODO: Refactor Triton-dependent overrides to register 310P
     # implementations through Triton Dispatcher after vLLM RFC #45133 lands.
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        self._decode_input_cache: DecodeInputCache | None = None
         self._validate_config(vllm_config)
         super().__init__(vllm_config, device)
         self.req_states = Ascend310PRequestState(
@@ -245,46 +244,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         # Prefix caching is supported: 310P MRv2 reuses CPU Ascend310PBlockTables /
         # PrefillCacheHit→splitfuse (attention_v1) and hybrid Mamba page sizing below.
 
-    def _is_single_token_schedule(self, scheduler_output, n: int) -> bool:
-        # A one-token prefill has the same shape. Validate phase on build and reuse.
-        return (
-            n > 0
-            and scheduler_output.total_num_scheduled_tokens == n
-            and all(count == 1 for count in scheduler_output.num_scheduled_tokens.values())
-            and self.pcp_manager is None
-            and not scheduler_output.scheduled_spec_decode_tokens
-        )
-
-    def _can_cache_decode_inputs(self, scheduler_output) -> bool:
-        return (
-            getattr(self.model_state, "supports_decode_input_reuse", False) is True
-            and self.pp_handler is None
-            and not scheduler_output.scheduled_new_reqs
-            and not getattr(scheduler_output.scheduled_cached_reqs, "resumed_req_ids", None)
-            and not getattr(scheduler_output, "mamba_prefill_checkpoints", None)
-        )
-
-    def _refresh_decode_inputs(self, batch: Ascend310PInputBatch) -> None:
-        """Only the sampled tokens and their positions/lengths change on a hit."""
-        n = batch.num_reqs
-        tokens = self.req_states.last_sampled_tokens
-        if n == 1:
-            batch.input_ids[:n].copy_(tokens[int(batch.idx_mapping_np[0]), :1])
-        else:
-            batch.input_ids[:n].copy_(tokens.index_select(0, batch.idx_mapping.long()).squeeze(1))
-        # Preserve the slow path's padding contract on every step.
-        if batch.num_tokens_after_padding > n:
-            batch.input_ids[n:].zero_()
-            self.positions_cpu[n : batch.num_tokens_after_padding].zero_()
-        self.positions_cpu.numpy()[:n] = batch.num_computed_tokens_np
-        batch.positions.copy_(self.positions_cpu[: batch.num_tokens_after_padding], non_blocking=True)
-        # _update_seq_lens_cpu already staged computed + scheduled for every row.
-        if batch.num_reqs_after_padding > n:
-            self.input_buffers.seq_lens_cpu[n : batch.num_reqs_after_padding].zero_()
-        batch.seq_lens.copy_(self.input_buffers.seq_lens_cpu[: batch.num_reqs_after_padding], non_blocking=True)
-        if not self.model_config.uses_mrope:
-            update_cos_sin(batch.positions)
-
     def _prepare_inputs_310p(
         self,
         scheduler_output: SchedulerOutput,
@@ -305,18 +264,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         )
         # Resolve scheduler rewinds before materializing device state.
         self._update_seq_lens_cpu(scheduler_output, req_ids)
-        cache, self._decode_input_cache = self._decode_input_cache, None
-        single_token = self._is_single_token_schedule(scheduler_output, num_reqs)
-        layout = DecodeLayout(batch_desc.cg_mode, batch_desc.num_reqs, batch_desc.num_tokens)
-        cacheable = single_token and self._can_cache_decode_inputs(scheduler_output)
-        if cacheable and cache is not None:
-            reused = cache.advance(req_ids, self.req_states, layout)
-            if reused is not None:
-                reused.has_structured_output_reqs = scheduler_output.has_structured_output_requests
-                self._refresh_decode_inputs(reused)
-                self._decode_input_cache = cache
-                return reused
-
         num_scheduled_tokens = np.fromiter(
             map(num_tokens_per_req.get, req_ids),
             dtype=np.int32,
@@ -431,7 +378,14 @@ class NPUModelRunner310V2(NPUModelRunner):
         self.eplb.set_batch_phase(batch_has_prefill)
         computed = self.req_states.num_computed_tokens_np[idx_mapping_np]
         # A rewind can revisit prompt tokens even after prefill was marked complete.
-        single_decode = single_token and not batch_has_prefill and bool(np.all(computed >= prefill_len_np))
+        single_decode = (
+            not batch_has_prefill
+            and not draft_tokens_map
+            and self.pcp_manager is None
+            and num_tokens == num_reqs
+            and bool(np.all(num_scheduled_tokens == 1))
+            and bool(np.all(computed >= prefill_len_np))
+        )
         if not single_decode:
             flush = getattr(self.model_state, "flush_sampled_history", None)
             if flush is not None:
@@ -444,6 +398,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             draft_tokens_map,
             req_ids,
             num_tokens_after_padding,
+            single_decode=single_decode,
         )
 
         self._prepare_pos_seq_lens(
@@ -463,13 +418,14 @@ class NPUModelRunner310V2(NPUModelRunner):
         self.input_buffers.seq_lens_np[num_reqs_padded:] = 0
         total_num_logits = num_reqs if not draft_tokens_map else int(cu_num_logits_np[-1])
         logits_indices_np = self._logits_indices.np[:total_num_logits]
-        for batch_idx in range(num_reqs):
-            logits_start = int(query_start_loc_np[batch_idx + 1]) - int(
-                cu_num_logits_np[batch_idx + 1] - cu_num_logits_np[batch_idx]
-            )
-            cu_start = int(cu_num_logits_np[batch_idx])
-            cu_end = int(cu_num_logits_np[batch_idx + 1])
-            logits_indices_np[cu_start:cu_end] = range(logits_start, logits_start + cu_end - cu_start)
+        if not draft_tokens_map:
+            np.subtract(query_start_loc_np[1 : num_reqs + 1], 1, out=logits_indices_np)
+        else:
+            for batch_idx in range(num_reqs):
+                cu_start = int(cu_num_logits_np[batch_idx])
+                cu_end = int(cu_num_logits_np[batch_idx + 1])
+                end = int(query_start_loc_np[batch_idx + 1])
+                logits_indices_np[cu_start:cu_end] = range(end - (cu_end - cu_start), end)
         logits_indices = self._logits_indices.gpu[:total_num_logits]
         self._logits_indices.copy_to_gpu(total_num_logits)
 
@@ -482,12 +438,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_batch_kwargs: dict[str, Any] = dict(
             req_ids=req_ids,
             is_single_token_decode=single_decode,
-            is_exact_full_decode=(
-                single_decode
-                and not self.vllm_config.num_speculative_tokens
-                and batch_desc.cg_mode == CUDAGraphMode.FULL
-                and num_reqs_padded == num_reqs == num_tokens_after_padding
-            ),
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs_padded,
             idx_mapping=idx_mapping,
@@ -530,8 +480,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         # arange buffer above is only for slot-mapping / non-MRoPE paths.
         if not self.model_config.uses_mrope:
             update_cos_sin(input_batch.positions)
-        if cacheable and single_decode:
-            self._decode_input_cache = DecodeInputCache.from_batch(input_batch, layout)
         return input_batch
 
     def _scheduler_output_needs_pc_eager(self, scheduler_output: SchedulerOutput) -> bool:
@@ -771,9 +719,6 @@ class NPUModelRunner310V2(NPUModelRunner):
     ):
         self._force_eager_pc_batch = False
         self._force_eager_spec_batch = False
-        if dummy_run or is_profile or not scheduler_output.total_num_scheduled_tokens:
-            # Dummy forwards can overwrite shared input buffers without prepare_inputs.
-            self._decode_input_cache = None
         if not dummy_run:
             self._force_eager_pc_batch = self._scheduler_output_needs_pc_eager(scheduler_output)
             self._force_eager_spec_batch = self._scheduler_output_needs_spec_eager(scheduler_output)
@@ -809,9 +754,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         batch = self._prepare_inputs_310p(scheduler_output, batch_desc)
         if flush is not None and batch.is_single_token_decode:
             flush(self.req_states)
-        prefetch = getattr(state, "prefetch_decode_ple", None)
-        if prefetch is not None:
-            prefetch(batch, self.req_states)
         return batch
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -1293,11 +1235,20 @@ class NPUModelRunner310V2(NPUModelRunner):
         draft_tokens_map: dict[str, list[int]] | None,
         req_ids: list[str],
         num_tokens_after_padding: int,
+        *,
+        single_decode: bool = False,
     ) -> None:
         """Build host-owned inputs, then patch decode tokens from NPU state."""
         draft_tokens_map = draft_tokens_map or {}
         self.input_ids_cpu[:num_tokens_after_padding].zero_()
         self.next_prefill_tokens_cpu.zero_()
+        if single_decode:
+            # Gather in this step's request order. The graph also embeds padded rows.
+            ids = self.input_buffers.input_ids[:num_tokens_after_padding]
+            n = idx_mapping_np.size
+            ids[:n].copy_(self.req_states.last_sampled_tokens.index_select(0, idx_mapping.long()).squeeze(1))
+            ids[n:].zero_()
+            return
         decode_req_indices: list[int] = []
         decode_input_indices: list[int] = []
         draft_positions: list[int] = []
@@ -1341,24 +1292,6 @@ class NPUModelRunner310V2(NPUModelRunner):
             )
         if decode_req_indices:
             num_decode_reqs = len(decode_req_indices)
-            pure_decode = (
-                not needs_host_copy
-                and num_decode_reqs == idx_mapping_np.size
-                and np.all(np.diff(query_start_loc_np[: num_decode_reqs + 1]) == 1)
-            )
-            if pure_decode:
-                decode_tokens = self.req_states.last_sampled_tokens.index_select(
-                    0, idx_mapping.to(torch.int64)
-                ).squeeze(1)
-                self.input_buffers.input_ids[:num_decode_reqs].copy_(
-                    decode_tokens.to(self.input_buffers.input_ids.dtype)
-                )
-                # FULL decode graphs embed padded rows as well. Clear them
-                # after the partial copy: reused buffers may contain stale
-                # out-of-vocabulary IDs, and 310P slice writes can affect the
-                # adjacent tail element.
-                self.input_buffers.input_ids[num_decode_reqs:num_tokens_after_padding].zero_()
-                return
             self._decode_req_indices.np[:num_decode_reqs] = decode_req_indices
             self._decode_input_indices.np[:num_decode_reqs] = decode_input_indices
             req_indices = self._decode_req_indices.gpu[:num_decode_reqs]
