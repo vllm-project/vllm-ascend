@@ -592,7 +592,9 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     -v /path/to/vllm-ascend:/workspace/vllm-ascend
     ```
 
-    If using a local copy of the checkpoint, also mount its host directory
+    By default, the launchers load the
+    [W4A8C8 checkpoint on ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8c8).
+    To use a local copy, mount its host directory
     (for example, `-v /path/to/weights:/mnt/weight:ro`) and set `MODEL` to
     the checkpoint's absolute container path in all worker shells. Use the
     same checkpoint revision and tokenizer for Prefill and Decode.
