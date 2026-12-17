@@ -2,8 +2,12 @@ pr: 26535
 entries:
   - category: bugfix
     text: >-
-      Fixed MXFP8 and MXFP4 scale weight loading for quantized linear layers,
-      C8 MXFP KV-cache scales, weight-switching layers, and MiniMax M3 models
-      where checkpoints with `float8_e8m0fnu` or `float4_e2m1fn_x2` scales could
-      silently corrupt scale values on host-to-NPU loading or fail with an NPU
-      copy error during device-to-device weight updates.
+      Fixed MXFP8 and MXFP4 scale loading (quantized linear layers, C8 MXFP
+      KV-cache scales, weight-switching layers, and MiniMax M3 models) when
+      checkpoints or weight updates go through these weight loaders with
+      `float8_e8m0fnu` or `float4_e2m1fn_x2` scales, preventing silent byte
+      corruption on host-to-NPU loading and NPU copy errors on
+      device-to-device updates. With `VLLM_RELOAD_MODE=direct`, host-to-NPU
+      and contiguous device-to-device E8M0 reloads work, while
+      non-contiguous device-to-device E8M0 slices still hit Ascend A3 error
+      507018 in upstream batched direct reload.

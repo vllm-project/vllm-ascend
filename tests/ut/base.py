@@ -16,8 +16,41 @@
 import unittest
 
 import pytest
+import torch
+from packaging.version import InvalidVersion, Version
 
+import vllm_ascend.envs as envs_ascend
 from vllm_ascend.utils import adapt_patch, register_ascend_customop
+
+
+def _is_legacy_vllm_without_byte_container_copy() -> bool:
+    """Return True only for known legacy vLLM releases (<= 0.34.0) predating vllm#65256.
+
+    Untagged dev builds (e.g. ``0.1.dev*``) and ``>= 0.34.1rc0`` / pinned main
+    return False so byte-preservation regressions fail instead of skipping.
+    """
+    if envs_ascend.VLLM_VERSION is not None:
+        vllm_version = envs_ascend.VLLM_VERSION
+    else:
+        import vllm
+
+        vllm_version = vllm.__version__
+    try:
+        public = Version(Version(vllm_version).public)
+    except InvalidVersion:
+        return False
+    return Version("0.2.0") <= public <= Version("0.34.0")
+
+
+def requires_vllm_byte_container_copy(*dtype_names: str) -> pytest.MarkDecorator:
+    """Shared skip marker requiring vLLM#65256 byte-container copy_weight_ and torch dtypes."""
+    missing = [name for name in dtype_names if getattr(torch, name, None) is None]
+    if missing:
+        return pytest.mark.skipif(True, reason=f"Requires PyTorch dtype(s): {', '.join(missing)}")
+    return pytest.mark.skipif(
+        _is_legacy_vllm_without_byte_container_copy(),
+        reason="Requires vLLM > 0.34.0 with copy_weight_ byte-container support (vllm#65256)",
+    )
 
 
 class TestBase(unittest.TestCase):

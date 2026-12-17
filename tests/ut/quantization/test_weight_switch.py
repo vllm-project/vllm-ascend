@@ -8,6 +8,7 @@ import pytest
 import torch
 import vllm.model_executor.utils as vllm_model_executor_utils
 
+from tests.ut.base import requires_vllm_byte_container_copy
 from vllm_ascend.weight_switch import (
     OProjectionMode,
     ParallelOProjection,
@@ -138,16 +139,6 @@ def test_prepare_layer_for_parallel_weight_load_uses_one_composed_checkpoint_sli
     assert state.gather_parts["weight"].full_tensor.shape == (3, 4)
 
 
-def _copy_weight_preserves_bytes(src_dtype: torch.dtype) -> bool:
-    dst = torch.zeros(1, dtype=torch.uint8)
-    src = torch.tensor([128], dtype=torch.uint8).view(src_dtype)
-    try:
-        vllm_model_executor_utils.copy_weight_(dst, src)
-    except (RuntimeError, NotImplementedError):
-        return False
-    return int(dst.item()) == 128
-
-
 def test_prepare_layer_for_parallel_weight_load_delegates_to_copy_weight() -> None:
     class _LoadLayer(torch.nn.Module):
         def __init__(self) -> None:
@@ -183,11 +174,15 @@ def test_prepare_layer_for_parallel_weight_load_delegates_to_copy_weight() -> No
     assert torch.equal(layer.weight_scale, full_scales[:, 2:4])
 
 
-@pytest.mark.parametrize("dtype_name", ["float8_e8m0fnu", "float4_e2m1fn_x2"])
+@pytest.mark.parametrize(
+    "dtype_name",
+    [
+        pytest.param("float8_e8m0fnu", marks=requires_vllm_byte_container_copy("float8_e8m0fnu")),
+        pytest.param("float4_e2m1fn_x2", marks=requires_vllm_byte_container_copy("float4_e2m1fn_x2")),
+    ],
+)
 def test_prepare_layer_for_parallel_weight_load_preserves_byte_container_bytes(dtype_name: str) -> None:
-    src_dtype = getattr(torch, dtype_name, None)
-    if src_dtype is None or not _copy_weight_preserves_bytes(src_dtype):
-        pytest.skip(f"Requires vLLM copy_weight_ with {dtype_name} byte-container support (vllm#65256)")
+    src_dtype = getattr(torch, dtype_name)
 
     class _LoadLayer(torch.nn.Module):
         def __init__(self) -> None:
@@ -211,10 +206,16 @@ def test_prepare_layer_for_parallel_weight_load_preserves_byte_container_bytes(d
     config = WeightSwitchConfig(group=object(), world_size=2, rank=1)
     method.prepare_layer_for_parallel_weight_load(layer, config, WeightLoadPartition(world_size=4, rank=1))
 
-    # Shard rank 1 covers columns 64..128 across 4 rows = 256 elements covering all byte values.
-    raw_full = torch.arange(4 * 256, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(4, 256)
+    # Fill shard rank 1 (columns 64..128 across 4 rows = 256 elements) with all 256
+    # distinct encodings and leave distinct sentinels outside it to check row stride.
+    raw_full = torch.empty(4, 256, dtype=torch.uint8)
+    raw_full[:, :64] = 0x55
+    expected = torch.arange(256, dtype=torch.uint8).reshape(4, 64)
+    raw_full[:, 64:128] = expected
+    raw_full[:, 128:192] = 0xAA
+    raw_full[:, 192:] = 0x33
     layer.weight_scale.weight_loader(layer.weight_scale, raw_full.view(src_dtype))
-    assert torch.equal(layer.weight_scale, raw_full[:, 64:128])
+    assert torch.equal(layer.weight_scale, expected)
 
 
 def test_parallel_projection_prepares_pcp_load_shard_before_runtime_switching() -> None:

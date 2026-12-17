@@ -21,6 +21,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
+from tests.ut.base import requires_vllm_byte_container_copy
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -2138,18 +2139,6 @@ def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(mon
     assert torch.equal(param, expected)
 
 
-def _copy_weight_preserves_e8m0_bytes() -> bool:
-    if not hasattr(torch, "float8_e8m0fnu"):
-        return False
-    dst = torch.zeros(1, dtype=torch.uint8)
-    src = torch.tensor([128], dtype=torch.uint8).view(torch.float8_e8m0fnu)
-    try:
-        vllm_model_executor_utils.copy_weight_(dst, src)
-    except (RuntimeError, NotImplementedError):
-        return False
-    return int(dst.item()) == 128
-
-
 @pytest.mark.parametrize("packed", [False, True])
 def test_minimax_m3_weight_loaders_delegate_to_copy_weight(monkeypatch, packed: bool) -> None:
     tp, rank = 2, 1
@@ -2181,11 +2170,9 @@ def test_minimax_m3_weight_loaders_delegate_to_copy_weight(monkeypatch, packed: 
     assert torch.equal(param, expected)
 
 
+@requires_vllm_byte_container_copy("float8_e8m0fnu")
 @pytest.mark.parametrize("packed", [False, True])
 def test_minimax_m3_weight_loaders_preserve_e8m0_bytes(monkeypatch, packed: bool) -> None:
-    if not _copy_weight_preserves_e8m0_bytes():
-        pytest.skip("Requires vLLM copy_weight_ with byte-container support (vllm#65256)")
-
     tp, rank = 2, 1
     monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
@@ -2196,14 +2183,17 @@ def test_minimax_m3_weight_loaders_preserve_e8m0_bytes(monkeypatch, packed: bool
         layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
         shard_ids = layer.shard_ids
         parts = [
-            torch.arange(n * 16, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(n, 16)
-            for n in (32, 16, 16, 16, 4)
+            (torch.arange(n * 16, dtype=torch.int64) + idx * 37).remainder(256).to(torch.uint8).reshape(n, 16)
+            for idx, n in enumerate((32, 16, 16, 16, 4))
         ]
         local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
     else:
         layer = AscendMiniMaxM3IndexerLinear(8, 4, 4, replicate_index_query=True)
         shard_ids = ("index_q", "index_k")
-        parts = [torch.arange(n * 16, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(n, 16) for n in (16, 4)]
+        parts = [
+            (torch.arange(n * 16, dtype=torch.int64) + idx * 37).remainder(256).to(torch.uint8).reshape(n, 16)
+            for idx, n in enumerate((16, 4))
+        ]
         local = parts
     layer.tp_size, layer.tp_rank = tp, rank
     expected = torch.cat(local)

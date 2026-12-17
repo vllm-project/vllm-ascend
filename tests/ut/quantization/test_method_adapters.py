@@ -1,13 +1,12 @@
 from unittest.mock import MagicMock, patch
 
-import pytest
 import torch
 import vllm.model_executor.utils as vllm_model_executor_utils
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.parameter import BlockQuantScaleParameter
 
-from tests.ut.base import TestBase
+from tests.ut.base import TestBase, requires_vllm_byte_container_copy
 from vllm_ascend.quantization.method_adapters import (
     AscendFusedMoEMethod,
     AscendKVCacheMethod,
@@ -63,18 +62,6 @@ def test_mx_scale_weight_loader_accepts_pre_sharded_scale():
     torch.testing.assert_close(param, loaded_weight)
 
 
-def _copy_weight_preserves_e8m0_bytes() -> bool:
-    if not hasattr(torch, "float8_e8m0fnu"):
-        return False
-    dst = torch.zeros(1, dtype=torch.uint8)
-    src = torch.tensor([128], dtype=torch.uint8).view(torch.float8_e8m0fnu)
-    try:
-        vllm_model_executor_utils.copy_weight_(dst, src)
-    except (RuntimeError, NotImplementedError):
-        return False
-    return int(dst.item()) == 128
-
-
 def test_mx_scale_weight_loader_delegates_to_copy_weight():
     weight_loader = MagicMock()
     loader = _make_mx_scale_weight_loader(
@@ -106,10 +93,8 @@ def test_mx_scale_weight_loader_delegates_to_copy_weight():
     weight_loader.assert_not_called()
 
 
+@requires_vllm_byte_container_copy("float8_e8m0fnu")
 def test_mx_scale_weight_loader_preserves_e8m0_bytes():
-    if not _copy_weight_preserves_e8m0_bytes():
-        pytest.skip("Requires vLLM copy_weight_ with byte-container support (vllm#65256)")
-
     weight_loader = MagicMock()
     loader = _make_mx_scale_weight_loader(
         weight_loader,
@@ -125,12 +110,15 @@ def test_mx_scale_weight_loader_preserves_e8m0_bytes():
     loader(param_exact, raw_exact.view(torch.float8_e8m0fnu))
     assert torch.equal(param_exact, raw_exact)
 
-    # Unaligned TP boundary path (non-contiguous narrow) covering all 256 encodings.
-    raw_full = torch.arange(16 * 66, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(16, 66)
+    # Unaligned TP boundary path (non-contiguous narrow): fill the target slice [:, 49:66]
+    # with all 256 E8M0 encodings and distinct sentinels outside it to check row stride.
+    raw_full = torch.full((16, 66), 0xA5, dtype=torch.uint8)
+    expected_unaligned = torch.arange(16 * 17, dtype=torch.int64).remainder(256).to(torch.uint8).reshape(16, 17)
+    raw_full[:, 49:66] = expected_unaligned
     param_unaligned = torch.nn.Parameter(torch.empty(16, 17, dtype=torch.uint8), requires_grad=False)
     param_unaligned.input_dim = 1
     loader(param_unaligned, raw_full.view(torch.float8_e8m0fnu))
-    assert torch.equal(param_unaligned, raw_full[:, 49:66])
+    assert torch.equal(param_unaligned, expected_unaligned)
     weight_loader.assert_not_called()
 
 
