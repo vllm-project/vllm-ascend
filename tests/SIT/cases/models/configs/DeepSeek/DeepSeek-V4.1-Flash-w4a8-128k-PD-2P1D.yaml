@@ -44,6 +44,7 @@ config:
     dp_address: "${NODE_2_IP}"
 
 env_common: &env_common
+  VLLM_USE_MODELSCOPE: "true"
   VLLM_USE_V2_MODEL_RUNNER: "1"
   VLLM_USE_FASTOKENS: "1"
   VLLM_SERVER_DEV_MODE: "1"
