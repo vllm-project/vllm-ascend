@@ -1685,7 +1685,25 @@ def unified_allocate_kv_cache(
     )
     if vllm_version_is("0.35.0"):
         return caches
-    memory = KVCacheMemory((buf,), ((buf,),), kv_cache_config.segments(layout), kv_cache_config.layer_spans(layout))
+    # Ascend uses zero layer stride for singleton and rotating slots.
+    # Core requires a positive stride. Give each alias a singleton descriptor
+    # at the same offset without mutating the planner's sharing information.
+    placement = kv_cache_config
+    if any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
+        tensors = []
+        for tensor in kv_cache_config.kv_cache_tensors:
+            if tensor.layer_stride:
+                tensors.append(tensor)
+                continue
+            for name in tensor.layers:
+                if layout.is_block_outermost:
+                    group = kv_cache_config.kv_cache_groups[kv_cache_config.group_id_by_layer[name]]
+                    stride = group.kv_cache_specs[name].page_size_bytes
+                else:
+                    stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
+                tensors.append(replace(tensor, layers=[name], layer_stride=stride))
+        placement = replace(kv_cache_config, kv_cache_tensors=tensors)
+    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
     return KVCacheViews(caches, memory, group_sizes)
 
 
