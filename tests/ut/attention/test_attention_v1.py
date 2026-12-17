@@ -758,7 +758,7 @@ class TestAscendAttentionBackendImpl(TestBase):
                     bidirectional_blocks={0: [(0, 1), (2, 2)]},
                 )
 
-                def standard_attention(*args):
+                def standard_attention(_query, _key, _value, _metadata, output, _kv_cache):
                     return output.zero_()
 
                 def block_attention(block_query, *args, **kwargs):
