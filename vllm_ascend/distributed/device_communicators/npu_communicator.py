@@ -102,6 +102,10 @@ class _NpuAll2AllManager:
             mask[rank] = 1
         return mask
 
+    def destroy(self) -> None:
+        # The captured symmetric buffers belong to the MoE layers.
+        self._mega_moe_buffers.clear()
+
     def query_fault(self) -> torch.Tensor:
         # MC2 has no in-kernel fault detection; faults surface as aborted ops.
         return torch.tensor(False)
@@ -170,7 +174,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm = None
         # Only the EP group's instance is ever looked up (via the upstream
         # get_ep_all2all_manager()); the rest stay dormant.
-        self.all2all_manager = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
+        self.all2all_manager: _NpuAll2AllManager | None = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
         # Select the configured backend; defaults are MXFP8 on A5, INT8 on A2.
         # Both wrappers use payload/shape gates and the existing process group.
         quantized_cfg = get_ascend_config().quantized_all_reduce_config
@@ -200,6 +204,20 @@ class NPUCommunicator(DeviceCommunicatorBase):
                         self.unique_name,
                         self.quantized_ar.min_numel,
                     )
+
+    def retire_device_collectives(self) -> DeviceCommunicatorBase:
+        # vLLM #68132 retires DP, EP and optionally EPLB after redistribution.
+        # Only EP owns a live MC2/MegaMoe mask. Its transport uses a separate
+        # MC2 group, so the mask survives retirement of the EP device group.
+        manager = self.all2all_manager
+        if isinstance(manager, _NpuAll2AllManager):
+            if self.is_ep_communicator:
+                # Advertise recovery only at handoff, not at runner init where
+                # this flag would enable per-step hardware fault polling.
+                manager.support_fault_tolerance = True
+            else:
+                self.all2all_manager = None
+        return super().retire_device_collectives()
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.world_size == 1:

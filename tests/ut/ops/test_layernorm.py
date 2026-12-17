@@ -6,7 +6,6 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops import layernorm as ascend_layernorm
 from vllm_ascend.ops.layernorm import (
     AscendFusedRMSNormGated,
@@ -22,10 +21,6 @@ enable_custom_op()
 @pytest.fixture
 def dummy_tensor():
     return torch.randn(4, 8, dtype=torch.float16)
-
-
-def mock_rms_norm(x, weight, eps):
-    return x + 1, None
 
 
 def mock_add_rms_norm(x, residual, weight, eps):
@@ -46,30 +41,6 @@ def default_vllm_config():
 
     with set_current_vllm_config(mock_config):
         yield mock_config
-
-
-@pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
-@pytest.mark.parametrize("residual", [None, torch.randn(4, 8, dtype=torch.float32)])
-@patch("torch_npu.npu_rms_norm", side_effect=mock_rms_norm)
-@patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm)
-@patch("torch.ops._C_ascend.npu_add_rms_norm_bias", side_effect=mock_add_rms_norm_bias)
-def test_RMSNorm_forward(
-    mock_add_rms_norm_bias, mock_add_rmsnorm, mock_rmsnorm, residual, dummy_tensor, default_vllm_config
-):
-    layer = RMSNorm(hidden_size=8, eps=1e-05)
-    if residual is not None:
-        out_x, out_residual = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = 2 * dummy_tensor
-        expected_out_residual = 2 * residual
-        mock_add_rms_norm_bias.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
-        assert torch.allclose(out_residual, expected_out_residual)
-    else:
-        out_x = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = dummy_tensor + 1
-
-        mock_rmsnorm.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
 
 
 def test_RMSNorm_supports_quant_config_without_quant_description(default_vllm_config):
@@ -264,29 +235,6 @@ def test_LayerNormFn_forwards_sigmoid_to_npu_kernel(default_vllm_config):
 
     assert actual.data_ptr() == expected.data_ptr()
     assert npu_kernel.call_args.kwargs["activation"] == "sigmoid"
-
-
-@pytest.mark.skipif(
-    get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES),
-    reason="310P device unittest case.",
-)
-@pytest.mark.parametrize("residual", [None, torch.randn(4, 8, dtype=torch.float16)])
-@patch("torch_npu.npu_rms_norm", side_effect=mock_rms_norm)
-@patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm)
-def test_RMSNorm_forward_310p(mock_add_rmsnorm, mock_rmsnorm, residual, dummy_tensor, default_vllm_config):
-    layer = RMSNorm(hidden_size=8, eps=1e-05)
-    if residual is not None:
-        out_x, out_residual = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = 2 * dummy_tensor
-        expected_out_residual = 2 * residual
-        mock_add_rmsnorm.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
-        assert torch.allclose(out_residual, expected_out_residual)
-    else:
-        out_x = layer.forward_oot(dummy_tensor, residual)
-        expected_out_x = dummy_tensor + 1
-        mock_rmsnorm.assert_called_once()
-        assert torch.allclose(out_x, expected_out_x)
 
 
 class _CountingQuantDescription(dict):

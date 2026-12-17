@@ -146,8 +146,6 @@
 #   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core`
 #   2. `vllm.v1.engine.core.DPEngineCoreProc` (deferred, selected inside the
 #      wrapper)
-#   3. `vllm.v1.engine.core.EngineCore.post_step` (pp-mtp patch, invocation
-#      moved here from patch_pp_mtp.py)
 #    Why:
 #       Previously patch_balance_schedule and patch_dyntra_lb_core
 #       each wrapped `EngineCoreProc.run_engine_core` independently, forming
@@ -202,12 +200,26 @@
 #    How:
 #       Normalize generic fields and embedded/standalone pool settings into the
 #       existing typed configs, then call the upstream resolver unchanged.
+#   3. `vllm.config.engram.EngramConfig.verify_model_config`
+#    Why:
+#       Upstream Flash rejects shared tables, while the HY4 Ascend embedding
+#       implements same-node DP sharing of each TP-local host shard.
+#    How:
+#       Verify a copy of HY4 CPU/shared configurations with only sharing cleared;
+#       keep the actual storage request, all other checks and other models intact.
 #    Related PR (if no, explain why):
-#       No, Ascend-specific PCP topology support.
+#       HY4 model validation: https://github.com/vllm-project/vllm/pull/70177.
+#       PCP topology/input normalization remain Ascend-specific; their upstream
+#       removal targets are tracked separately in https://github.com/vllm-project/vllm-ascend/issues/25860.
 #    Future Plan:
-#       Remove this patch once upstream natively supports Engram PCP, including
-#       DP x PCP groups and parallel validation.
-#       Remove the input adapter when upstream accepts the unified configuration.
+#       Remove the HY4 saved verifier, wrapper and assignment when the verified
+#       vLLM revision includes #70177, after checking supported-version behavior.
+#       Remove the parallel validator once upstream supports Engram PCP,
+#       including DP x PCP groups and parallel validation.
+#       Remove the resolver adapter when upstream handles unified configuration
+#       and PCP sharing defaults. Drop the module/registration after all three
+#       overrides have been retired.
+#       Track staged removal in https://github.com/vllm-project/vllm-ascend/issues/25860.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -280,92 +292,9 @@
 #
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator.find_longest_cache_hit_per_group`
-#    Why:
-#       In PD disaggregation with hybrid Mamba models, the D side receives
-#       FullAttention KV blocks from the P side but has no local prefix-cache
-#       hit for Mamba groups. Upstream's min-reduction across all KV groups
-#       collapses the FullAttention hit length to 0, preventing partial
-#       FullAttention-only prefix cache reuse on the D side.
-#    How:
-#       Override the per-group lookup so the FullAttention hit length is
-#       reported directly; `num_new_local_computed_tokens` then carries the
-#       FA hit length. This value is passed to the connector's
-#       get_num_new_matched_tokens which computes:
-#       external = total - local_computed.
-#       Using the FA hit skips re-transferring FA blocks
-#       already cached on D-side. The override also injects the producer drop
-#       exemption of entry 2 into the per-group lookup.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/42524
-#       https://github.com/vllm-project/vllm/pull/44243
-#    Future Plan:
-#       vLLM #44243 has landed in the supported upstream version, so this
-#       override is kept only for the drop exemption of entry 2; remove it
-#       together with entry 2 once upstream exposes the PD role.
-#   2. `get_kv_cache_config_from_groups` (in `vllm.v1.core.kv_cache_planning`
-#      on both supported versions, vLLM #61183),
-#      `HybridKVCacheCoordinator.find_longest_cache_hit` and
-#      `...find_longest_cache_hit_per_group`
-#    Why:
-#       On a pure PD prefill producer (`kv_transfer_config.is_kv_producer`
-#       and not `is_kv_consumer`), every content-hash match is a verified
-#       prompt block, so the EAGLE last-block drop is never needed. With
-#       hybrid Mamba align pages (1536 tokens) the drop erases the whole
-#       shared prefix of typical ~2K prompts, pinning producer prefix hits
-#       to 0 (the MTP prefix-cache "kill band").
-#    How:
-#       Attach the live `kv_transfer_config` onto KVCacheConfig while it is
-#       built (the coordinator factory never receives VllmConfig; the
-#       attribute survives the scheduler-side deepcopy and is dropped by
-#       worker pickle IPC), read the PD role back in the coordinator, and
-#       skip the EAGLE drop in both lookup entry points on a pure producer.
-#       The EAGLE-group fallback marks FullAttention groups only.
-#       Checkpoint writes apply the role-gated drop to all Mamba managers,
-#       including unmarked target groups, matching the scheduler boundary.
-#    Related PR (if no, explain why):
-#       No upstream PR; producer-side drop exemption for hybrid PD.
-#    Future Plan:
-#       Remove once upstream exposes the PD role to the coordinator or
-#       removes the EAGLE last-block drop for verified prompt blocks.
-#
-# ** 11. File: platform/patch_mamba_block_aligned_split.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
-#    Why:
-#       On a PD decode consumer, a request with one prompt token remaining can
-#       be padded to a `1 + K` speculative verifier window before Mamba
-#       alignment runs. Splitting that window at the next block boundary makes
-#       its physical width smaller than the advertised speculative placeholder
-#       count.
-#    How:
-#       Return the complete requested width on KV consumers. Delegate producers
-#       and non-PD deployments to the original upstream method unchanged.
-#    Related issue:
-#       https://github.com/vllm-project/vllm/issues/54392
-#    Future Plan:
-#       Remove this compatibility patch once upstream preserves speculative
-#       window atomicity for PD-admitted requests.
-#   2. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
-#    Why:
-#       Scheduler-side companion of fix 8.2: upstream backs the last cacheable
-#       mamba-align page off by one block while the EAGLE block drop is
-#       active, so the producer never ends a prefill chunk at the final full
-#       page boundary. Mamba "align" state materializes only across a chunk
-#       boundary (copy-on-write in MambaManager.allocate_new_blocks), so the
-#       final full state page stays unhashed and hybrid hits reconcile one
-#       page short (1600-token prompts -> 0 hit, 3200-token -> 1536).
-#    How:
-#       Delegate to the original method, but on a pure PD producer suppress
-#       the drop bit for the duration of that call and restore it afterwards.
-#       The gate is `_skips_eagle_block_drop(self.vllm_config.kv_transfer_config)`
-#       and is evaluated at call time, so consumers, kv_both and standalone
-#       instances pass through unchanged.
-#    Related PR (if no, explain why):
-#       No upstream PR; producer-side scheduler companion of fix 8.2.
-#    Future Plan:
-#       Remove together with fix 8.2 once upstream splits mamba-align pages
-#       without the EAGLE backoff on PD producers.
+#   Use the native coordinator and manager grouping for prefix lookups.
+#   Align cache hits to compression boundaries of non-cacheable layers, and
+#   disable prefix caching when every group is private to the request.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -400,67 +329,21 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.single_type_kv_cache_manager.MambaManager`
 #    Why:
-#       1. Keep the vLLM v0.34.0 compatibility lookup for replicated Mamba state.
-#       2. Upstream MambaManager#get_num_blocks_to_allocate give the
+#       1. Upstream MambaManager#get_num_blocks_to_allocate give the
 #          wrong number of blocks when an external cache hit occurred
 #    How:
-#       1. Force the Mamba lookup DCP size to one on v0.34.0. On main, the
-#          native cache coordinator passes the Mamba manager's DCP size.
-#       2. Override the get_num_blocks_to_allocate method to fix the number of blocks
+#       1. Override the get_num_blocks_to_allocate method to fix the number of blocks
 #          when hitting the external cache and loading synchronously
 #    Related PR (if no, explain why):
-#       1. https://github.com/vllm-project/vllm/pull/40996
-#       2. https://github.com/vllm-project/vllm/pull/46892
+#       1. https://github.com/vllm-project/vllm/pull/46892
 #    Future Plan:
-#       1. Remove the prefix lookup override when v0.34.0 support is dropped.
-#       2. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
-#
-# ** File: platform/patch_mega_aot.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.envs.environment_variables["VLLM_USE_MEGA_AOT_ARTIFACT"]`
-#    Why:
-#       vLLM enables Mega AOT artifacts by default on newer PyTorch releases,
-#       but AscendCompiler does not return serializable Inductor artifacts.
-#       Cached models can therefore reload with missing subgraph callables.
-#    How:
-#       Disable the existing Mega AOT getter for the lifetime of each Ascend
-#       process, before cache hashing and compilation. Keep ordinary FX-based
-#       AOT caching and graph execution enabled. This is a startup-only,
-#       idempotent registry override, with no per-request state or toggling.
-#    Related PR (if no, explain why):
-#       No upstream fix is linked; this provides the Ascend compatibility guard
-#       while compiler-aware fallback needs an upstream design.
-#    Future Plan:
-#       Add compiler capability checks and complete-artifact validation to
-#       upstream vLLM, then remove this override once supported versions use
-#       the FX-based fallback for compilers without Mega AOT serialization.
-#
-# ** 17. File: platform/patch_pp_mtp.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.config.model.ModelConfig.verify_with_parallel_config`
-#    Why:
-#       Local Eagle/MTP drafters are loaded on the last PP stage rather than
-#       partitioned across all PP ranks. Upstream `ModelConfig.verify_with_parallel_config`
-#       validates against `pipeline_parallel_size`, which fails for these drafters
-#       since they run locally with effective PP=1.
-#    How：
-#       Monkey-patch `verify_with_parallel_config` to detect Eagle/MTP drafter
-#       models (by `model_type` and `architectures`) when `runner="draft"` and
-#       `pipeline_parallel_size > 1`. For such configs, call the original verify
-#       with a patched `pipeline_parallel_size=1` copy, preserving normal target-model
-#       validation for non-drafter models.
-#    Related PR (if no, explain why):
-#       Backport of local vLLM PP+MTP branch changes.
-#    Future Plan:
-#       Remove this patch once upstream vLLM's `ModelConfig.verify_with_parallel_config`
-#       supports local drafter models with PP > 1, or moves the PP validation to a
-#       separate hook that can be overridden per-model-type.
+#       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
 #    Why:
-#       Upstream v0.34.0 remaps most MTP/DSpark draft model_types/architectures
+#       Upstream vLLM remaps most MTP/DSpark draft model_types/architectures
 #       natively (including MiniMax DSpark subfolder discovery and architecture
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
@@ -509,43 +392,6 @@
 #    Future Plan:
 #       Remove this guard once upstream permits backend-registered DFlash2
 #       drafts for Qwen4Exp.
-#
-# ** 19. File: platform/patch_structured_output.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
-#      `vllm.v1.structured_output.StructuredOutputManager.grammar_init`
-#    Why:
-#       vLLM v0.34.0 uses one engine-level backend, while `backend=auto`
-#       resolves the backend per request. After one request initializes
-#       `xgrammar`, a later request that resolves to `guidance` can still reach
-#       the initialized `xgrammar` backend and crash during grammar compilation.
-#    How:
-#       Record the first resolved backend on the structured-output config and
-#       reject later requests that resolve to a different backend. Also guard
-#       `grammar_init` so requests that bypass API-side validation fail before
-#       backend grammar compilation.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/issues/43920
-#       https://github.com/vllm-project/vllm/pull/67335
-#    Future Plan:
-#       Main uses native per-request backend routing. Remove the backend locks
-#       when v0.34.0 support is dropped.
-#
-#   2. `xgrammar.GrammarCompiler.compile_json_schema`
-#    Why:
-#       vLLM #58067 passes `separators=(",", ":")` when `disable_any_whitespace`
-#       is set. The xgrammar releases shipped with Ascend (0.2.7/0.2.8)
-#       mishandle it: the stricter grammar makes small models loop on `","`
-#       until `max_tokens` and emit truncated, invalid JSON (e.g. the xgrammar
-#       guided-decoding e2e test).
-#    How:
-#       Wrap `GrammarCompiler.compile_json_schema` to force `separators=None`,
-#       restoring the legacy grammar.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/58067
-#    Future Plan:
-#       Remove once xgrammar >= 0.2.9 (which fixes separators handling) is
-#       pinned.
 #
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -901,7 +747,9 @@
 #   `worker/patch_attn_utils.py` installs it onto
 #   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
 #   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly.
+#   directly. Known unpackers and opted-in layers use their own hooks.
+#   Other layers use a registered `kv_cache_adapter` or receive the views
+#   by direct assignment.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1252,14 +1100,6 @@
 #       Once #65565 is included in all supported vLLM versions, remove this
 #       patch and implement the NPUWorker profiler-validation hook instead.
 #
-# ** File: worker/patch_v2_static_kernel.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Target: CudaGraphManager.capture on vLLM v0.34.0.
-# Why: v0.34.0 uses NONE for both warmup and FULL capture. Its factory's warmup
-#      flag lets Ascend call _warmup_for_capture only for the eager forward.
-# Related PR: https://github.com/vllm-project/vllm/pull/70190
-# Remove this adapter once the minimum supported vLLM includes #70190.
-#
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
@@ -1371,7 +1211,7 @@
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Targets (vLLM v0.34.0 and the verified main pin):
+#   Targets:
 #       `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
 #       `vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight`
 #   1. NPU dtype/operator compatibility

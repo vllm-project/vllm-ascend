@@ -49,28 +49,8 @@ jobs:
     name: Trigger E2E on the latest commit
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
-      - name: Preflight
-        run: |
-          # curl is mandatory: every step below talks to the GitHub API.
-          command -v curl >/dev/null || { echo "::error::curl is missing from the runner image"; exit 1; }
-
-          # jq is expected to ship with act-environments-ubuntu. When it is gone
-          # the image contract has drifted, and without this check the failure
-          # surfaces as an opaque "jq: command not found" inside a command
-          # substitution, after which no step output is written and the run is
-          # reported as the generic "trigger did not happen" error. Install it
-          # once and keep a visible warning instead of failing the command.
-          if ! command -v jq >/dev/null; then
-            echo "::warning::jq is missing from the runner image; installing it on the fly."
-            if ! sudo apt-get install -y --no-install-recommends jq; then
-              sudo apt-get update -y
-              sudo apt-get install -y --no-install-recommends jq
-            fi
-            command -v jq >/dev/null || { echo "::error::failed to install jq"; exit 1; }
-          fi
-
       - name: Check user authorization
         id: auth
         env:
@@ -105,7 +85,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command failed: you do not have permission. Only the PR author or users with triage+ permission can trigger /run.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci run` permission denied
+            > Only the PR author or users with triage+ permission can trigger `/ci run`.
           reactions: confused
 
       - name: Fail if unauthorized
@@ -154,7 +137,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command skipped because ${{ steps.eligible.outputs.reason }}, so re-adding the label would not start any E2E run.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` skipped
+            > Skipped because ${{ steps.eligible.outputs.reason }}.
           reactions: confused
 
       - name: Fail if the pull request cannot be tested
@@ -260,7 +246,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command skipped. E2E is already queued or running for commit `${{ github.event.client_payload.pull_request.head.sha }}`. Comment `/rerun` instead if you only want to retry failed jobs.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` skipped
+            > E2E is already queued or running for commit `${{ github.event.client_payload.pull_request.head.sha }}`. Comment `/ci rerun` instead if you only want to retry failed jobs.
           reactions: confused
 
       - name: Post awaiting-approval comment
@@ -271,9 +260,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command skipped. An E2E run for commit `${{ github.event.client_payload.pull_request.head.sha }}` has already been created and is waiting for a maintainer to approve it, so triggering another one would not make it start any sooner.
-
-            Someone with write access can approve it from the Actions page ("Approve and run"). If you are the PR author and this is your first contribution here, that approval is expected and only needs to happen once.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` awaiting approval
+            > An E2E run for commit `${{ github.event.client_payload.pull_request.head.sha }}` is already waiting for a maintainer to approve it ("Approve and run" on the Actions page).
           reactions: confused
 
       - name: Post lookup-failure comment
@@ -284,9 +274,13 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command failed before triggering anything, so **no new E2E run was started**. Reason: ${{ steps.inflight.outputs.lookup_reason }}
-
-            Details are in the [handler run log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). If the log shows a credential, rate-limit or unexpected-response error, retrying will not help — a maintainer needs to check that run and the `PAT_TOKEN` secret. Otherwise please retry `/run` in a moment.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci run` failed (no E2E run started)
+            > - **Reason**: ${{ steps.inflight.outputs.lookup_reason }}
+            > - **Logs**: [handler run log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            >
+            > If the log shows a credential or rate-limit error, a maintainer needs to check `PAT_TOKEN`; otherwise retry `/ci run` in a moment.
           reactions: confused
 
       - name: Fail if the lookup failed
@@ -301,7 +295,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command ignored. E2E already **passed** on commit `${{ github.event.client_payload.pull_request.head.sha }}`. The same commit cannot be run again — push a new commit if the code changed.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` ignored
+            > E2E already **passed** on commit `${{ github.event.client_payload.pull_request.head.sha }}`. Push a new commit if the code changed.
           reactions: confused
 
       - name: Post already-failed refusal
@@ -312,7 +309,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command ignored. E2E already finished on commit `${{ github.event.client_payload.pull_request.head.sha }}` without passing. The same commit cannot be run again — comment `/rerun` instead, which retries only the failed jobs on this commit.
+            ***
+            > [!WARNING]
+            > **🤖 vLLM Ascend Bot** · `/ci run` ignored
+            > E2E already finished on commit `${{ github.event.client_payload.pull_request.head.sha }}` without passing. Comment `/ci rerun` instead to retry only the failed jobs.
           reactions: confused
 
       - name: Re-arm ci-run label to emit a labeled event
@@ -370,7 +370,11 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command accepted. E2E has been queued on the latest commit `${{ github.event.client_payload.pull_request.head.sha }}` of this PR, with whatever test-scope labels the PR currently carries. Track progress in [PR checks](https://github.com/${{ github.event.client_payload.github.payload.repository.full_name }}/pull/${{ github.event.client_payload.pull_request.number }}/checks).
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · `/ci run` accepted
+            > - **Commit**: `${{ github.event.client_payload.pull_request.head.sha }}`
+            > - **Progress**: [View PR checks](https://github.com/${{ github.event.client_payload.github.payload.repository.full_name }}/pull/${{ github.event.client_payload.pull_request.number }}/checks) (uses the PR's current test-scope labels)
           reactions: rocket
 
       - name: Comment trigger failure on PR
@@ -381,9 +385,12 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: run command could not start E2E on commit `${{ github.event.client_payload.pull_request.head.sha }}`. Reason: ${{ steps.trigger.outputs.fail_reason }}
-
-            Nothing has been queued for this PR. Details are in the [handler run log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). Please retry `/run` in a moment; if it keeps failing, a maintainer can add the `ci-run` label to this PR manually to trigger the same E2E run.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci run` failed to start E2E
+            > - **Commit**: `${{ github.event.client_payload.pull_request.head.sha }}`
+            > - **Reason**: ${{ steps.trigger.outputs.fail_reason }}
+            > - **Logs**: [handler run log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
           reactions: confused
 
       - name: Fail the job after a failed trigger

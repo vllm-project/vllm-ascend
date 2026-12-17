@@ -69,6 +69,31 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
     )
 
 
+@pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_memfabric_hisparse_pd_async_restore(layerwise, role):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config = _hisparse_store_multi_config()
+    child = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": layerwise},
+    }
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][1] = child
+    cls = MooncakeConnectorV2._get_connector_cls(KVTransferConfig(**child), use_hisparse=True)
+    source = HiSparseConnector.__new__(HiSparseConnector)
+    source.connector_worker = SimpleNamespace(async_restore=False) if role == KVConnectorRole.WORKER else None
+    children = [source, cls.__new__(cls)]
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        AscendMultiConnector(config, role, None)
+    if role == KVConnectorRole.WORKER:
+        assert source.connector_worker is not None and source.connector_worker.async_restore
+    else:
+        assert source._restoring == set()
+
+
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
 def test_hisparse_rejects_duplicate_children_and_legacy_store_alias(child):
     config = _hisparse_store_multi_config()
@@ -480,7 +505,7 @@ def _make_connector(*, requires_full_blocks: bool = False):
     )
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Range loading was introduced by vLLM #54240")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
 def test_range_load_retains_exclusive_provider_and_async_completion():
     chosen, sibling = _make_connector(), _make_connector()
     chosen.get_num_new_matched_tokens = MagicMock(return_value=(32, True))
@@ -501,7 +526,7 @@ def test_range_load_retains_exclusive_provider_and_async_completion():
     assert connector._async_load_connectors_to_send == {"range": (1,)}
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Range loading was introduced by vLLM #54240")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
 def test_range_load_observer_sees_adopted_prefix_without_joining_async_loads():
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import ConnectorLoad, RequestLoadPlan
@@ -640,7 +665,8 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     recorded_block_ids: set[int] = set()
-    if vllm_version_is("0.34.0"):
+    # vLLM #68860 renamed the write set on the verified vLLM main pin.
+    if vllm_version_is("0.35.0"):
         offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
     else:
         offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
@@ -652,24 +678,25 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
-    if not vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
+        status = SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
+    else:
         from vllm.v1.kv_offload.base import ReqContext
 
-        offloading_scheduler._req_status = {
-            request.request_id: SimpleNamespace(
-                num_locally_computed_tokens=0,
-                load_sources={},
-                make_req_context=lambda: ReqContext(req_id=request.request_id),
-            )
-        }
-        offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
-        offloading_scheduler._group_configs_by_id = {
-            group_id: SimpleNamespace(
-                manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
-            )
-            for group_id in offloading_scheduler._groups_sharing_offload_pool
-        }
-        offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
+        status = SimpleNamespace(
+            num_locally_computed_tokens=0,
+            load_sources={},
+            make_req_context=lambda: ReqContext(req_id=request.request_id),
+        )
+    offloading_scheduler._req_status = {request.request_id: status}
+    offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
+    offloading_scheduler._group_configs_by_id = {
+        group_id: SimpleNamespace(
+            manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
+        )
+        for group_id in offloading_scheduler._groups_sharing_offload_pool
+    }
+    offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
     blocks = KVCacheBlocks(
         blocks=(
             [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],

@@ -409,12 +409,15 @@ that includes that change to get the optimization with the same serving flags.
     #### 950DT DP8 Prefill and DP8 Decode
 
     Use two eight-NPU servers for 1P1D. Both roles use DP8/TP1/EP8, with
-    one API endpoint per DP rank.
+    one vLLM API server (one API port) per DP rank.
 
     | Role | DP / TP / EP | API ports | DP RPC port | KV handshake ports |
     | ---- | ------------ | --------- | ----------- | ------------------ |
     | Prefill | 8 / 1 / 8 | 7100-7107 | 12321 | 26010-26017 |
     | Decode | 8 / 1 / 8 | 7100-7107 | 12321 | 27010-27017 |
+
+    Each API port is the HTTP port of one DP rank's vLLM API server; the
+    endpoint URL is `http://<node-ip>:<api-port>`.
 
     Use the 950DT runtime from [Section 4.1](#41-docker-image-installation)
     on both nodes. Prefill requires native SWA bounded replay with the PD connector.
@@ -429,7 +432,7 @@ that includes that change to get the optimization with the same serving flags.
     `combine_quant_mode: 4` and the recompute scheduler. The examples use the
     950DT defaults for CPU binding, DSA overlap, and Decode Engram overlap.
 
-    Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.5`.
+    Both roles enable `VLLM_USE_FASTOKENS=1` and require `fastokens>=0.3.6`.
     `--renderer-num-workers 4` starts four input-rendering workers per API
     server; it does not configure the PD proxy's worker count.
     `MooncakeConnectorV2` uses its default non-layerwise pull mode.
@@ -633,7 +636,6 @@ that includes that change to get the optimization with the same serving flags.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1600
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -657,8 +659,8 @@ that includes that change to get the optimization with the same serving flags.
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
         --max-model-len 1048576 \
-        --max-num-batched-tokens 384 \
-        --max-num-seqs 64 \
+        --max-num-batched-tokens 1024 \
+        --max-num-seqs 86 \
         --gpu-memory-utilization 0.92 \
         --block-size 128 \
         --quantization deepseek_v4_fp8 \
@@ -671,7 +673,7 @@ that includes that change to get the optimization with the same serving flags.
         --renderer-num-workers 4 \
         --enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_overlap_shared_expert": false,
@@ -853,7 +855,9 @@ that includes that change to get the optimization with the same serving flags.
     - On Decode, enable local prefix caching and set
       `scheduler_config.recompute_scheduler_enable` to `true`. The recompute
       scheduler cannot perform bounded replay, so use `--no-swa-bounded-replay`.
-    - Set `--max-num-batched-tokens` to `8192` on Prefill and `384` on Decode.
+    - Set `--max-num-batched-tokens` to `8192` on Prefill and `1024` on Decode.
+    - On Decode, set both `--max-num-seqs` and `max_decode_cudagraph_capture_requests`
+      to `86` so that graph capture covers the maximum number of concurrent requests.
     - Each launcher child starts one local DP engine. The templates therefore
       pass `--data-parallel-size-local 1`, while the launcher starts eight
       children with `--dp-size-local 8`.
@@ -1351,7 +1355,7 @@ that includes that change to get the optimization with the same serving flags.
       default is 30 minutes.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
-      containers must include `fastokens>=0.3.5`.
+      containers must include `fastokens>=0.3.6`.
     - `--enable-eplb` enables expert parallel load balancing on Prefill.
       `--eplb-config` configures the following parameters:
 
@@ -1395,8 +1399,15 @@ that includes that change to get the optimization with the same serving flags.
       and allows graph execution for the DSpark draft model as well.
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
       Engram table in host memory and lets local DP ranks share the host-memory
-      allocation. `dp_shared_memory` is required on A3 because the model's 24
-      Engram heads cannot be evenly divided across 16 logical devices. Both A3
+      allocation. `dp_shared_memory` is required on A3 when `cpu_offload` is
+      enabled and either the DP or PCP size exceeds 1. Under MRV2, dummy DP
+      ranks skip Engram hash computation. If the tables were sharded across
+      DP ranks, even dummy ranks would have to participate in each lookup
+      collective. Sharing the host tables across local DP and PCP ranks avoids
+      per-step lookup collectives and redundant host-side copies. In this
+      Prefill configuration (DP4/PCP4/TP1), the 24 hash columns per Engram
+      layer (8 each for 2-, 3-, and 4-grams) also cannot be evenly distributed
+      across 16 ranks. Both A3
       containers use `--ipc=host` so the local DP ranks can share the allocation.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
       Decode path while Prefill remains outside the captured graph.
@@ -1454,22 +1465,22 @@ that includes that change to get the optimization with the same serving flags.
     role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one
     logical device. Both layouts consume all 8 logical devices on their
     server. Mooncake transfers KV cache from the Prefill engines to the
-    Decode engines.
+    Decode engines. Each DP rank exposes its own API port.
 
     Example IP mapping used below:
 
-    | Role | Server | Local DP ranks | Devices per rank | Engine ports |
+    | Role | Server | Local DP ranks | Devices per rank | API ports |
     |------|--------|----------------|------------------|--------------|
-    | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4) | 7100, 7101 |
-    | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 | 7100-7107 |
+    | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4 × PP1) | 7100, 7101 |
+    | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 (TP1 × PP1) | 7100-7107 |
 
     #### 5.2.2.1 Prepare the DP Launcher {: #5221-prepare-the-dp-launcher }
 
     Save the DP launcher from
     [Section 5.2.1.1](#5211-prepare-the-dp-launcher) as `launch_online_dp.py`
     on both nodes. It divides the node's visible devices among local DP ranks,
-    allocates `tp-size * pcp-size` devices to each rank, and starts one vLLM
-    process per rank.
+    allocates `tp-size * pcp-size * pp-size` devices to each rank, and starts
+    one vLLM process per rank.
 
     The launcher arguments are:
 
@@ -1477,16 +1488,25 @@ that includes that change to get the optimization with the same serving flags.
     |-----------|-------------|
     | `--dp-size` | Global DP size within the Prefill or Decode node group. |
     | `--tp-size` | Tensor-parallel size within each DP rank. |
-    | `--pcp-size` | Prefill context-parallel size; each DP rank uses `tp-size * pcp-size` logical devices. Defaults to `1`. |
+    | `--pcp-size` | Prefill context-parallel size; each DP rank uses `tp-size * pcp-size * pp-size` logical devices. Defaults to `1`. |
+    | `--pp-size` | Pipeline parallel size. Defaults to `1` and is forwarded to the template as `$9`. |
     | `--dp-size-local` | Number of DP ranks started on the current node. |
     | `--dp-rank-start` | First DP rank assigned to this node. It is `0` for both node groups in this 1P1D example. |
     | `--dp-address` | IP address of the node that coordinates the corresponding DP group. Use the Prefill IP on the Prefill node and the Decode IP on the Decode node. |
     | `--dp-rpc-port` | DP coordination port. It must be unused and reachable within the node group. |
     | `--vllm-start-port` | First API port; the launcher increments it for each local DP rank. |
+    | `--template`, `--script` | Path to the shell template. Defaults to `./run_dp_template.sh`. |
 
-    The launcher passes eight positional arguments to `run_dp_template.sh`:
-    `visible_devices`, `vllm_engine_port`, `dp_size`, `dp_rank`,
-    `dp_address`, `dp_rpc_port`, `tp_size`, and `pcp_size`.
+    The launcher passes nine positional arguments to `run_dp_template.sh`:
+    `visible_devices`, `vllm_engine_port` (the API port of this rank),
+    `dp_size`, `dp_rank`,
+    `dp_address`, `dp_rpc_port`, `tp_size`, `pcp_size`, and `pp_size`.
+
+    The A2 templates below forward `$9` as `--pipeline-parallel-size` with a
+    default of `1`. This recipe uses PP=1: the
+    layouts keep `dp_size_local × tp_size × pcp_size × pp_size` within the
+    eight devices of each server. Enabling PP requires reducing DP or PCP and
+    re-validating the feature set.
 
     #### 5.2.2.2 Start the Prefill Node {: #5222-start-the-prefill-node }
 
@@ -1528,6 +1548,7 @@ that includes that change to get the optimization with the same serving flags.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -1621,6 +1642,7 @@ that includes that change to get the optimization with the same serving flags.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -1686,26 +1708,30 @@ that includes that change to get the optimization with the same serving flags.
     [Prefill-Decode Disaggregation (DeepSeek)](../features/pd_disaggregation_mooncake_multi_node.md).
     Configure the proxy with Prefill endpoints `<PREFILL_NODE_IP>:7100` and
     `<PREFILL_NODE_IP>:7101`, and Decode endpoints `<DECODE_NODE_IP>:7100`
-    through `<DECODE_NODE_IP>:7107`. For example, run the load-balancing
-    proxy on the Prefill node:
+    through `<DECODE_NODE_IP>:7107`. Set `PREFILL_NODE_IP` and
+    `DECODE_NODE_IP` to the actual node IP addresses. For example, run the
+    load-balancing proxy on the Prefill node:
 
     ```shell
-    cd <vllm_ascend_repo>/examples/disaggregated_prefill_v1
+    PREFILL_NODE_IP="<PREFILL_NODE_IP>"
+    DECODE_NODE_IP="<DECODE_NODE_IP>"
+
+    cd "<vllm_ascend_repo>/examples/disaggregated_prefill_v1"
 
     python3 load_balance_proxy_server_example.py \
         --host 0.0.0.0 --port 2999 \
-        --prefiller-hosts <PREFILL_NODE_IP> <PREFILL_NODE_IP> \
+        --prefiller-hosts "$PREFILL_NODE_IP" "$PREFILL_NODE_IP" \
         --prefiller-ports 7100 7101 \
-        --decoder-hosts <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> <DECODE_NODE_IP> \
+        --decoder-hosts "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" "$DECODE_NODE_IP" \
         --decoder-ports 7100 7101 7102 7103 7104 7105 7106 7107
     ```
 
     #### 5.2.2.5 Key Parameter Descriptions
 
     - The A2 layout is 1P1D on two servers: the Prefill server runs
-      DP2/TP1/PCP4 and the Decode server runs DP8/TP1. On each server,
-      local DP ranks multiplied by `tp_size * pcp_size` consume all 8
-      devices: 2 × 4 on Prefill and 8 × 1 on Decode.
+      DP2/TP1/PCP4/PP1 and the Decode server runs DP8/TP1/PP1. On each
+      server, local DP ranks multiplied by `tp_size * pcp_size * pp_size`
+      consume all 8 devices: 2 × 4 × 1 on Prefill and 8 × 1 × 1 on Decode.
     - `--max-num-batched-tokens` is a per-DP-rank budget, not a per-node
       budget. Because PCP4 leaves only two Prefill ranks, `4096` keeps the
       node-level chunk size comparable to a four-rank layout and is the
@@ -1798,15 +1824,16 @@ Select the tab for the target hardware.
     `MultiConnector` combines `MooncakeConnectorV2` for P-to-D transfer with
     `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and
     stores reusable prefixes; Decode receives KV from Prefill. Set
-    `use_layerwise: false` in the `AscendStoreConnector` child on both
-    Prefill and Decode.
+    `use_layerwise` in the `AscendStoreConnector` child to `true` on Prefill
+    and `false` on Decode.
 
     Both roles retain the MegaMoE, fastokens, and renderer settings from ordinary
     PD deployment. Prefill uses the same EPLB settings. Keep
     `--max-num-batched-tokens` at `8192`, enable local prefix caching and
     `--swa-bounded-replay`, and keep `multistream_engram_overlap: false`.
-    On Decode, set `--max-num-batched-tokens` to `384`, enable local prefix
-    caching, and disable SWA bounded replay for the recompute scheduler.
+    On Decode, set `--max-num-batched-tokens` to `1024` and `--max-num-seqs` to
+    `86`. Keep local prefix caching and the recompute scheduler enabled,
+    and disable SWA bounded replay.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
@@ -1846,7 +1873,7 @@ Select the tab for the target hardware.
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.dram.size = 25GB
-    ock.mmc.local_service.max.dram.size = 25GB
+    ock.mmc.local_service.max.dram.size = 128GB
     ock.mmc.local_service.hbm.size = 0GB
     ock.mmc.local_service.max.hbm.size = 0GB
     ock.mmc.local_service.storage.enabled = false
@@ -1878,8 +1905,8 @@ Select the tab for the target hardware.
     40 GiB per node for UBS IO in addition to the 200 GiB DRAM pool. Check node
     memory and disk capacity before enabling this tier. See the
     [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-    for supported limits; `max.dram.size: 25GB` is an upper bound, not a pool
-    allocation.
+    for supported limits. Each LocalService contributes `25GB` of DRAM even
+    though `max.dram.size` allows up to `128GB`.
 
     On each host, run `lsblk -o NAME,PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS` to find an
     unassigned NVMe disk with no partitions or mount points. Run
@@ -1920,7 +1947,6 @@ Select the tab for the target hardware.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_OP_EXPANSION_MODE=CCU_SCHED
-    export HCCL_BUFFSIZE=1600
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -1947,8 +1973,8 @@ Select the tab for the target hardware.
         --pipeline-parallel-size $9 \
         --enable-expert-parallel \
         --max-model-len 1048576 \
-        --max-num-batched-tokens 384 \
-        --max-num-seqs 64 \
+        --max-num-batched-tokens 1024 \
+        --max-num-seqs 86 \
         --gpu-memory-utilization 0.92 \
         --block-size 128 \
         --quantization deepseek_v4_fp8 \
@@ -1961,7 +1987,7 @@ Select the tab for the target hardware.
         --renderer-num-workers 4 \
         --enable-prefix-caching \
         --no-swa-bounded-replay \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_decode_cudagraph_capture_requests":86}' \
         --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
         --additional-config '{
             "multistream_overlap_shared_expert": false,
@@ -2096,7 +2122,7 @@ Select the tab for the target hardware.
                         "kv_connector_extra_config": {
                             "backend": "memcache",
                             "lookup_rpc_port": "0",
-                            "use_layerwise": false
+                            "use_layerwise": true
                         }
                     }
                 ]
@@ -2188,7 +2214,7 @@ Select the tab for the target hardware.
     Use the same W4A8 checkpoint as [Section 5.2](#52-1p1d-pd-disaggregated-deployment). This recipe uses
     Prefill DP4/PCP4/TP1 with EPLB, Decode DP16/TP1 with a 432-token budget and
     72 sequences, and `weight_nz_mode: 2` on both roles. Both containers must
-    include `fastokens>=0.3.5`.
+    include `fastokens>=0.3.6`.
     The `AscendStoreConnector` child handles pool access. Check connector port allocations
     as described in the [KV transfer configuration guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters).
 
@@ -2754,6 +2780,7 @@ Select the tab for the target hardware.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -2855,6 +2882,7 @@ Select the tab for the target hardware.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -3413,13 +3441,17 @@ and endpoints.
 --prefiller-ports {7100..7115} \
 ```
 
-### 9.3 DeepSelect for C1/C2 decode indexing
+### 9.3 DeepSelect for C1/C2 indexing
 
 On Ascend 950, use `--sparse-indexer-topk-backend deep_select`
 to select the optional C1/C2 MQA path. Install the `deep-select-ascend` wheel
 from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. The
 MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
 With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
+
+For disaggregated serving, set this option on the Prefill worker to enable
+MQA and DeepSelect for eager, causal Prefill-only batches. C2 can use
+non-paged MQA for long batches. Mixed Prefill/Decode batches use QLI/QSLI.
 
 vLLM Ascend includes the C1 candidate-block kernels from
 [DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).

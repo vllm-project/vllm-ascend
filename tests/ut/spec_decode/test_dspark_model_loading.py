@@ -28,6 +28,8 @@ def test_post_process_receives_target_config_after_loading(monkeypatch, fail):
     )
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
     spec.vllm_config = config
+    spec.draft_model_config = SimpleNamespace(hf_config=SimpleNamespace())
+    spec.context_kv_only = False
     target = object()
     draft = SimpleNamespace(
         post_process=lambda received: events.append(("post_process", received)),
@@ -214,6 +216,7 @@ def test_dspark_dense_logits_keep_dp_rows_with_shared_lmhead_exchange(monkeypatc
     draft.lm_head.parallel_mode = vocab_module.VocabParallelMode.FINE_GRAINED
     draft.logits_processor = processor
     spec = shared.AscendDSparkSpeculator.__new__(shared.AscendDSparkSpeculator)
+    spec.context_kv_only = False
     spec.max_num_reqs, spec.num_speculative_steps = 2, 3
     spec._lmhead_tp_wrap_draft_logits(draft)
 

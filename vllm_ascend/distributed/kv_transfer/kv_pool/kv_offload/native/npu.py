@@ -66,6 +66,9 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
 class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     """CPU primary tier plus vLLM secondary tiers on Ascend NPU."""
 
+    if not vllm_version_is("0.35.0"):
+        extra_config_keys = _TieringOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
+
     _manager: OffloadingManager | None
 
     def _uses_shared_region(self) -> bool:
@@ -126,7 +129,7 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
 
             tier_context: Any = primary_tier.get_kv_memoryview()
             manager_kwargs: dict[str, Any] = dict(primary_tier=primary_tier, secondary_tiers=secondary_tiers)
-            if not vllm_version_is("0.34.0"):
+            if not vllm_version_is("0.35.0"):
                 tier_context = tiering_spec.ParentContext(lock=Lock(), kv_view=tier_context)
                 # The factory and manager share the lock for deferred CPU allocations.
                 manager_kwargs["lock"] = tier_context.lock

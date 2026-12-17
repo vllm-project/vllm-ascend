@@ -232,7 +232,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${PR:-}" ] && [ "$PR" != "null" ]; then
-            jq -n --arg body "[Bot]: $REASON" '{body: $body}' \
+            ALERT_BODY=$(printf -- "***\n> [!CAUTION]\n> **🤖 vLLM Ascend Bot** · \`/pr main2main\` rejected\n> %s" "$REASON")
+            jq -n --arg body "$ALERT_BODY" '{body: $body}' \
               | gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input -
           fi
 
