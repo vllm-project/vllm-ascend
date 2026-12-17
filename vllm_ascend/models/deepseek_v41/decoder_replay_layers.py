@@ -48,6 +48,9 @@ class AscendDecoderReplayLayers:
         # Set by the model state with replay graphs: PIECEWISE model graphs of
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None
+        # Runs the stripped batch on the captured graph of its bucket. Set by
+        # the model state when replay graphs exist; None runs the layers eagerly.
+        self.run_graph: Callable[[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None = None
         self._break_outputs: list[torch.Tensor] | None = None
 
     def __call__(self, *states: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
@@ -116,21 +119,26 @@ class AscendDecoderReplayLayers:
                 if self.num_padded_rows is not None:
                     buffer[rows.numel() : self.num_padded_rows].zero_()
             replay_states: list[torch.Tensor | None] = []
-            for index, state in enumerate(states):
-                if state is None:
-                    replay_states.append(None)
-                    continue
-                sharded = self.sequence_parallel and index != 2
-                if sharded:
-                    state = tensor_model_parallel_all_gather(state, dim=0)
-                state = state.index_select(0, rows)
-                if sharded:
-                    state = state.chunk(get_tp_group().world_size)[get_tp_group().rank_in_group]
-                if self.num_padded_rows is not None:
-                    padding = self.num_padded_rows - state.shape[0]
-                    state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
-                replay_states.append(state)
-            row_outputs = self.run_layers(*replay_states)
+            if self.run_graph is not None:
+                # The graph reads its inputs from the bucket's static buffers,
+                # so gather them straight there instead of allocating them.
+                row_outputs = self.run_graph(rows, *states)
+            else:
+                for index, state in enumerate(states):
+                    if state is None:
+                        replay_states.append(None)
+                        continue
+                    sharded = self.sequence_parallel and index != 2
+                    if sharded:
+                        state = tensor_model_parallel_all_gather(state, dim=0)
+                    state = state.index_select(0, rows)
+                    if sharded:
+                        state = state.chunk(get_tp_group().world_size)[get_tp_group().rank_in_group]
+                    if self.num_padded_rows is not None:
+                        padding = self.num_padded_rows - state.shape[0]
+                        state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
+                    replay_states.append(state)
+                row_outputs = self.run_layers(*replay_states)
             for buffer in self.output_row_buffers:
                 # Clone before clearing: packed values may overlap their final rows.
                 values = buffer[: self.num_actual_rows].clone()

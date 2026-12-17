@@ -5,14 +5,10 @@
 The replay batch shrinks to each request's trailing window, so its size changes
 every step while a captured graph cannot. Bucket the sizes, capture one graph
 per bucket, and gather the step's rows into that bucket's static inputs.
-
-Only the bucket arithmetic lives here so far; capture and replay need an Ascend
-experiment first (see study/07-inner-graph-design.md): the attention backends
-key per-size graph state by token count, so a replay graph and a model graph of
-the same width may collide.
 """
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 
 import torch
 from vllm.logger import init_logger
@@ -171,3 +167,90 @@ class ReplayGraphRunner:
         # reads the whole bucket, so its padding tail has to be clean.
         buffers.clear_padding(num_rows)
         return self.play(bucket, views)
+
+
+class DecoderReplayAclGraphManager:
+    """Captured ACL graphs of the replay layers, keyed by their bucket size.
+
+    One breakable graph per bucket. `capture` records them on the model graphs'
+    stream after the model state has prepared a replay batch per bucket; `run`
+    gathers a step's rows into the bucket's static inputs and replays its graph.
+    """
+
+    def __init__(
+        self,
+        vllm_config,
+        device: torch.device,
+        layers,
+        sizes: list[int],
+        *,
+        ids_dtype: torch.dtype,
+    ) -> None:
+        self.vllm_config = vllm_config
+        self.device = device
+        self.layers = layers
+        self.sizes = sizes
+        hf = vllm_config.model_config.hf_config
+        dtype = vllm_config.model_config.dtype
+        self.buffers = {
+            size: ReplayInputBuffers(
+                size,
+                hc=hf.hc_mult,
+                hidden=hf.hidden_size,
+                dtype=dtype,
+                ids_dtype=ids_dtype,
+                device=device,
+            )
+            for size in sizes
+        }
+        from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
+
+        self.breakable = BreakableACLGraphWrapper(layers.run_layers, vllm_config)
+        self.capture_stream = None
+
+    def capture(self, prepare: Callable[[int], AbstractContextManager[None]], stream=None) -> None:
+        """Capture one graph per bucket.
+
+        `prepare(bucket)` readies the replay state for a bucket and returns the
+        forward context the graph is recorded under.
+        """
+        from vllm.distributed.parallel_state import graph_capture
+
+        with graph_capture(self.device, stream) as context:
+            self.capture_stream = context.stream
+            for bucket in self.sizes:
+                buffers = self.buffers[bucket]
+                inputs = [
+                    buffers.hidden_states,
+                    buffers.pre_mix,
+                    buffers.positions,
+                    buffers.input_ids,
+                ]
+                with prepare(bucket):
+                    self.breakable(*inputs)
+
+    def run(
+        self,
+        rows: torch.Tensor,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Gather `rows` into its bucket and replay the bucket's graph."""
+        num_rows = rows.shape[0]
+        bucket = replay_bucket(self.sizes, num_rows)
+        if bucket is None:
+            raise ValueError(f"replay batch of {num_rows} rows has no captured graph bucket")
+        buffers = self.buffers[bucket]
+        buffers.gather(rows, hidden_states, pre_mix, positions, input_ids)
+        if input_ids is None:
+            buffers.input_ids.zero_()
+        buffers.clear_padding(num_rows)
+        outputs = self.breakable(
+            buffers.hidden_states,
+            buffers.pre_mix,
+            buffers.positions,
+            buffers.input_ids,
+        )
+        return tuple(out[:num_rows] for out in outputs)

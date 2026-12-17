@@ -218,6 +218,69 @@ class AscendModelState(DefaultModelState):
             threshold,
         )
 
+    def capture_inner_cudagraphs(
+        self,
+        input_buffers,
+        block_tables,
+        attn_groups,
+        kv_cache_config,
+        stream=None,
+    ) -> None:
+        """Capture the replay tail's per-bucket ACL graphs.
+
+        Runs after the model graphs are captured, on their capture stream, so a
+        replay graph shares the graph pool's free blocks the way the break that
+        calls it expects.
+        """
+        from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import (
+            DecoderReplayAclGraphManager,
+            replay_capture_sizes,
+        )
+        from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs
+
+        state = getattr(self, "decoder_replay_state", None)
+        if state is None or state.layers is None:
+            # The base model state replays through `_prepare_decoder_replay`,
+            # which has no captured replay batch to record yet.
+            return
+        layers = state.layers
+        if layers.trim_threshold is None:
+            return
+        compilation = self.vllm_config.compilation_config
+        sizes = replay_capture_sizes(
+            window=layers.window,
+            max_num_seqs=self.max_num_reqs,
+            max_num_batched_tokens=self.vllm_config.scheduler_config.max_num_batched_tokens,
+            max_cudagraph_capture_size=compilation.max_cudagraph_capture_size,
+            configured=compilation.decoder_replay_cudagraph_capture_sizes,
+        )
+        if not sizes:
+            return
+        manager = DecoderReplayAclGraphManager(
+            self.vllm_config,
+            self.device,
+            layers,
+            sizes,
+            ids_dtype=input_buffers.input_ids.dtype,
+        )
+
+        def prepare(bucket: int):
+            num_reqs = min(bucket, self.max_num_reqs)
+            batch = AscendInputBatch.make_dummy(num_reqs, bucket, input_buffers)
+            inputs = DecoderReplayInputs(
+                batch,
+                block_tables.get_dummy_block_tables(num_reqs),
+                block_tables.get_dummy_slot_mappings(bucket),
+                attn_groups,
+                torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
+            )
+            state.prepare_capture(inputs, bucket)
+            return state.forward_context(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+
+        manager.capture(prepare, stream)
+        state.graphs = manager
+        logger.info_once("Captured decoder replay ACL graphs for buckets %s.", tuple(sizes))
+
     def _initialize_decoder_replay_metadata(self, attn_groups, kv_cache_config) -> None:
         from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 
