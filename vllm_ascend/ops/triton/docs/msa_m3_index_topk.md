@@ -89,9 +89,15 @@ exactness and trace coverage are reported separately.
 
 ## Indexer CP
 
-The sorted postprocess also accepts optional `init_blocks` and
-`local_blocks`. Indexer CP uses them to insert forced pages before the
-ordinary candidates from the shared pack/merge; ordinary candidates must
-exclude these pages. CP supplies contiguous output buffers and preserves
-their addresses across graph replay. Scoring and legacy output layouts
-are unchanged.
+For MiniMax M3 TopK16 Decode at TP2 or TP4, the shared pack kernel filters
+the forced prefix and applies each token's local page limit. After AllGather,
+`merge_index_pages` reads this rank's heads from contiguous INT32 pairs
+`[TP * heads * tokens, 16, 2]` (global page ID and FP32 score bits).
+It uses contiguous INT32 sequence lengths `[batch]` and the query length
+to reserve the visible initial and recent pages for each token.
+
+GBSA needs page order, so the kernel finds the score cutoff and resolves
+ties by smaller global page ID without ranking all score-ID pairs. It adds
+the reserved pages and returns ascending INT32 page IDs
+`[heads / TP, tokens, 16]` padded with `-1` and INT32 valid counts
+`[heads / TP, tokens]`. Both inputs are read-only.
