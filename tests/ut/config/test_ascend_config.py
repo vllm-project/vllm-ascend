@@ -531,6 +531,45 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_resident_expert_pool_config(self, mock_fix):
+        vc = VllmConfig()
+        vc.model_config.is_moe = True
+        vc.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=3)
+        vc.additional_config = {"expert_pool_config": {"protected_positions": "1", "suffix_experts": "0"}}
+        config = init_ascend_config(vc)
+        pool = config.expert_pool_config
+        self.assertIsNotNone(pool)
+        self.assertEqual((pool.protected_positions, pool.suffix_experts), (1, 0))
+        self.assertFalse(config.expert_offload_config.enabled)
+        self.assertIsNone(config.expert_offload_config.protected_positions)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_resident_expert_pool_validation(self, mock_fix):
+        for protected, suffix, is_moe, drafts, offload, error in (
+            (None, 1, True, 3, False, "protected_positions"),
+            (1, None, True, 3, False, "suffix_experts"),
+            (0, 1, True, 3, False, "protected_positions"),
+            (1, -1, True, 3, False, "suffix_experts"),
+            (1, 1, False, 3, False, "MoE target"),
+            (1, 1, True, None, False, "speculative decoding"),
+            (1, 1, True, 0, False, "speculative decoding"),
+            (1, 1, True, 3, True, "cannot be combined"),
+        ):
+            with self.subTest(protected=protected, suffix=suffix, is_moe=is_moe, drafts=drafts, offload=offload):
+                vc = VllmConfig()
+                vc.model_config.is_moe = is_moe
+                if drafts is not None:
+                    vc.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=drafts)
+                fields = {"protected_positions": protected, "suffix_experts": suffix}
+                vc.additional_config = {"expert_pool_config": {k: v for k, v in fields.items() if v is not None}}
+                if offload:
+                    vc.additional_config["expert_offload_config"] = {"enabled": True, "num_device_experts": 84}
+                with self.assertRaisesRegex(ValueError, error):
+                    init_ascend_config(vc)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_quantized_all_reduce(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {"quantized_all_reduce_config": {"enable": True, "min_numel": 2097152}}

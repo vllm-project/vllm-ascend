@@ -69,7 +69,7 @@ class ExpertWeightView:
 def expert_offload_weights(layer, ascend_config):
     """Keep native expert creation on CPU, then attach target-only offload."""
     expert_offload_config = getattr(ascend_config, "expert_offload_config", None)
-    if expert_offload_config is None or not expert_offload_config.weight_offload_enabled:
+    if expert_offload_config is None or not expert_offload_config.enabled:
         yield
         return
 
@@ -95,14 +95,14 @@ def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:
 
 def validate_loading(runner: NPUModelRunner, load_dummy_weights: bool) -> None:
     expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
-    if load_dummy_weights and expert_offload_config is not None and expert_offload_config.weight_offload_enabled:
+    if load_dummy_weights and expert_offload_config is not None and expert_offload_config.enabled:
         raise ValueError("expert offload requires checkpoint shard tracking; dummy checkpoint loading is unsupported")
 
 
 def initialize(runner: NPUModelRunner) -> None:
     """Initialize enabled offload after native warmup joins, before dumper setup."""
     expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
-    if expert_offload_config is None or not expert_offload_config.weight_offload_enabled:
+    if expert_offload_config is None or not expert_offload_config.enabled:
         return
 
     from .expert_offload_manager import initialize_expert_offload

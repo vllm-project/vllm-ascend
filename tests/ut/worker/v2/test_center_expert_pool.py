@@ -502,37 +502,25 @@ def test_adaptive_roles_use_actual_admitted_drafts_without_host_copy(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "offload,suffix,ep,dp,capacity",
-    [
-        (True, None, True, 1, 0),
-        (True, 0, True, 1, 0),
-        (True, 1, True, 1, 0),
-        (False, None, True, 1, 0),
-        (False, 0, True, 1, 4),
-        (False, 1, True, 1, 4),
-        (False, 1, False, 1, 32),
-        (False, 1, False, 2, 0),
-    ],
+    "suffix,ep,dp,capacity",
+    [(None, True, 1, 0), (0, True, 1, 4), (1, True, 1, 4), (1, False, 1, 32), (1, False, 2, 0)],
 )
-def test_model_state_allocates_per_token_shard(monkeypatch, offload, suffix, ep, dp, capacity):
+def test_model_state_allocates_per_token_shard(monkeypatch, suffix, ep, dp, capacity):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_ascend.ascend_config import ExpertOffloadConfig
+    from vllm_ascend.ascend_config import ExpertPoolConfig
     from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
     from vllm_ascend.worker.v2.model_states import default
 
     def init_state(self, vc, model, encoder_cache, device):
+        self.vllm_config = vc
+        self.device = device
         self.model = model
         self.max_num_tokens = 32
 
-    config = ExpertOffloadConfig(
-        weight_offload_enabled=offload,
-        num_device_experts=84 if offload else None,
-        protected_positions=1 if suffix is not None else None,
-        suffix_experts=suffix,
-    )
+    config = ExpertPoolConfig(protected_positions=1, suffix_experts=suffix) if suffix is not None else None
     ac = SimpleNamespace(
-        expert_offload_config=config, sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_force_eplb=False
+        expert_pool_config=config, sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_force_eplb=False
     )
     parallel = SimpleNamespace(
         tensor_parallel_size=8,
@@ -554,21 +542,26 @@ def test_model_state_allocates_per_token_shard(monkeypatch, offload, suffix, ep,
         assert (pool.protected_positions, pool.suffix_experts) == (1, suffix)
 
 
-def test_model_state_prepares_real_batches_and_clears_dummy_roles(monkeypatch):
+@pytest.mark.parametrize("dummy,kvpp_dummy", [(True, False), (False, True)])
+def test_model_state_prepares_real_batches_and_clears_dummy_roles(monkeypatch, dummy, kvpp_dummy):
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
+    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {})
     monkeypatch.setattr(AscendModelState, "prepare_engram_inputs", lambda *args: {})
     state = AscendModelState.__new__(AscendModelState)
-    state.center_expert_pool = Mock()
-    input_batch = SimpleNamespace(is_dummy=False)
+    pool = CenterExpertPool("cpu", 4, 4, 1, protected_positions=1, suffix_experts=1)
+    state.center_expert_pool = pool
+    input_batch = batch([0, 4], [3])
+    input_batch.is_dummy = False
     state.prepare_inputs(input_batch, None)
-    state.center_expert_pool.prepare.assert_called_once_with(input_batch)
-    input_batch.is_dummy = True
+    assert pool.active and pool.roles[:4].tolist() == [1, 2, 2, 2]
+    input_batch.is_dummy = dummy
+    state.kvpp_is_dummy_run = kvpp_dummy
     state.prepare_inputs(input_batch, None)
-    state.center_expert_pool.clear.assert_called_once()
+    assert not pool.active and not pool.roles.any()
 
 
 def test_target_graph_manager_enters_pool_capture_scope(monkeypatch):

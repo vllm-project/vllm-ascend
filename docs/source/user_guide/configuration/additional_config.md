@@ -77,41 +77,46 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | MoE expert weight offload and optional expert pooling for resident or offloaded experts. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_pool_config` | dict or null | `null` | Restrict expert choices during speculative verification with resident MoE weights. See <a href="#expert_pool_config">expert_pool_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-`weight_offload_enabled` controls expert weight offload. The original `enabled`
-key remains supported as an alias. Specify only one of these keys.
-Set both `protected_positions` and
-`suffix_experts` to enable expert pooling during speculative decoding.
-With `weight_offload_enabled=false` (the default), weights stay on the NPUs.
-The pair enables [resident expert pooling](#resident-expert-pooling). Omitting both
-fields or setting both to `null` keeps native routing in either mode.
-Setting only one field raises an error. Pooling can change outputs and accuracy.
+Single-device expert offload stores routed expert weights in CPU memory
+and caches selected experts on the NPU. It requires compatible quantized
+expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
+and context parallelism are not supported by this offload path.
 
 See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
 for a complete launch command, verification steps, and memory tuning.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
-| `weight_offload_enabled` | bool | `false` | Enable expert weight offload. |
-| `num_device_experts` | int or null | `null` | Required when weight offload is enabled. Resident expert slots per layer must satisfy `top_k <= num_device_experts < num_experts`. |
-| `protected_positions` | int or null | `null` | Number of leading verification positions to protect, including the anchor. Must be at least `1`. With offload enabled, the maximum is `num_speculative_tokens + 1`. |
+| `enabled` | bool | `false` | Enable expert-weight offload. |
+| `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
+| `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
-With `weight_offload_enabled=true`, single-device offload keeps part of the MoE
-weights in CPU memory and loads selected experts onto the device. It requires ModelRunner V2,
-compatible quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline,
-expert, and context parallelism are unsupported on this path. Pooling with offload
-requires compatible `sqrtsoftplus` routers, checkpoint-native DSpark, eager drafting,
-and fixed verification.
+To keep native routing, set only `enabled` and `num_device_experts`.
+The following example reserves 84 slots per layer.
 
 ```bash
---additional-config '{"expert_offload_config":{"weight_offload_enabled":true,"num_device_experts":84,"protected_positions":2,"suffix_experts":2}}'
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
+```
+
+The optional DSpark expert pool is a **lossy optimization**: restricting expert
+choices can change generated text and model accuracy. Both routing fields must be
+set to enable it; omitting both, or setting both to `null`, keeps native routing.
+Setting only one field, setting them with offload disabled, or enabling the pool
+without DSpark raises an error.
+The pool supports compatible `sqrtsoftplus` routers with the model-specific
+TopK, checkpoint-native DSpark, eager drafting, and fixed verification.
+
+```bash
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84,"protected_positions":2,"suffix_experts":2}}'
 ```
 
 For P2E2, the anchor and first draft position each contribute TopK experts, while
@@ -126,6 +131,40 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+<span id="expert_pool_config"></span>**expert_pool_config**
+
+Use expert pooling with Model Runner V2 and a MoE target when expert weights
+stay on the NPUs. It can speed up speculative decoding by reducing the number
+of distinct experts used across verification rows. **Pooling can change generated
+text and accuracy.** Omit `expert_pool_config` or set it to `null` to keep native routing.
+
+Set both fields to enable pooling. For example, P1E1 protects the anchor and
+lets each later position contribute one candidate.
+
+```bash
+--additional-config '{"expert_pool_config":{"protected_positions":1,"suffix_experts":1}}'
+```
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `protected_positions` | int | Required | Number of leading positions that keep their native Top-K and contribute all K experts, including the anchor. Must be at least 1. |
+| `suffix_experts` | int | Required | Candidates each later position contributes before selecting its full Top-K from the pool. Zero is valid. |
+
+The pool uses actual verification rows, including admitted drafts under adaptive
+verification. Requests with no positions beyond the protected prefix and layers
+with Top-K smaller than `suffix_experts` keep native routing. Prefill, padding
+and draft-model execution do not contribute.
+
+Each DP replica builds its own pool. TP ranks combine votes when they split the
+rows. With EP off, DP=1 and no sequence or context parallelism, each TP rank
+builds the full pool locally. Unsupported layouts, including AllGather across DP
+replicas, and unsupported routers or backends such as DeepGEMM MegaMoE keep
+native routing. Without Triton, sigmoid uses the PyTorch reference path and
+sqrtsoftplus keeps native routing.
+
+For offloaded weights, use the routing fields in `expert_offload_config`.
+Enabling expert offload together with `expert_pool_config` raises an error.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 
@@ -578,32 +617,3 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
-
-## Resident expert pooling
-
-For P1E1 on a MoE target with speculative decoding, leave weight offload disabled
-and set both routing fields.
-
-```bash
---additional-config '{"expert_offload_config":{"weight_offload_enabled":false,"protected_positions":1,"suffix_experts":1}}'
-```
-
-`protected_positions` (P) includes the anchor. A request uses native routing
-when its verification width is at most P. Each later position contributes
-`suffix_experts` (E) candidates and selects the router's full Top-K from the
-pool. E can be zero. Layers with Top-K smaller than E use native routing.
-
-The Model Runner V2 integration uses the actual target verification rows,
-including admitted drafts under adaptive verification. Compatible sigmoid
-and sqrtsoftplus routers share the two-stage Triton operator. Without Triton,
-sigmoid routers use the PyTorch reference path and sqrtsoftplus routers keep
-native routing.
-
-Each DP replica builds its own pool. When TP ranks split the token rows, they
-combine votes across TP. With expert parallelism disabled, DP=1 and no sequence
-or context parallelism, each TP rank sees the same rows and builds the full
-pool locally without an extra collective.
-
-Unsupported layers and batch layouts use native routing. Examples include
-hash or custom routing, expert remapping, DeepGEMM MegaMoE, and batches whose
-backend gathers rows across DP replicas. Draft, prefill and padding rows do not contribute.

@@ -31,18 +31,20 @@ DP=1 and no sequence or context parallelism, each TP rank has the full batch.
 
 ## Configuration and batch layout
 
+Use Model Runner V2 with speculative decoding on a MoE target. Set both
+fields in `expert_pool_config` to enable pooling. Omit this key or set it to
+`null` to keep native routing. Pooling can change model outputs and accuracy.
+For offloaded weights, use [the offload configuration](deepseek_expert_pool.md)
+instead. The two modes are mutually exclusive.
+
 ```bash
---additional-config '{"expert_offload_config":{"weight_offload_enabled":false,"protected_positions":1,"suffix_experts":1}}'
+--additional-config '{"expert_pool_config":{"protected_positions":1,"suffix_experts":1}}'
 ```
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `weight_offload_enabled` | bool | `false` | Keep weight offload disabled for resident expert pooling. |
-| `protected_positions` | int or null | `null` | Protected prefix length including the anchor. |
-| `suffix_experts` | int or null | `null` | Candidates each restricted row contributes. Supported layers require this value to be at most their Top-K. |
-
-Set both routing fields to opt in on a MoE target with speculative decoding.
-Omitting both keeps native routing. A suffix contribution of zero is valid.
+| `protected_positions` | int | Required | Protected prefix length including the anchor, at least one. |
+| `suffix_experts` | int | Required | Candidates each restricted row contributes. Zero is valid. Layers with a smaller Top-K use native routing. |
 
 Role assignment follows actual target verification boundaries and admitted
 drafts. Prefill, padding and ordinary decode do not contribute. Routers can
@@ -72,10 +74,13 @@ This change adds no warmup registry or private compiler cache. Cold startup,
 Graph capture and serving-time compilation counts for the integrated TP8 path
 remain to be measured on hardware.
 
-CPU metadata, configuration and wrapper ordering coverage:
+Run the CPU checks for configuration, verification roles and vote reduction.
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/worker/v2/test_center_expert_pool.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/config/test_ascend_config.py \
+  tests/ut/worker/v2/test_center_expert_pool.py \
+  tests/ut/ops/test_deepseek_expert_pool.py
 ```
 
 Single-NPU kernel and Graph checks against an independent global-pool reference:
