@@ -118,14 +118,20 @@ def test_build_lora_context_propagates_ep_flag() -> None:
 
 
 @pytest.mark.parametrize("wrapper_cls", [AscendFusedMoEWithLoRA, AscendFusedMoE3DWithLoRA])
-@pytest.mark.parametrize("use_ep", [False, True])
-def test_moe_lora_round_robin_placement(wrapper_cls, use_ep) -> None:
+@pytest.mark.parametrize(
+    "use_ep",
+    [False, True],
+    ids=["without_ep", "with_ep"],
+)
+def test_moe_lora_rejects_round_robin_with_ep(wrapper_cls, use_ep) -> None:
     base_layer = _make_base_layer(use_ep=use_ep)
     base_layer.expert_placement_strategy = "round_robin"
     with (
         patch("vllm_ascend.lora.fused_moe._assert_ascend_moe_lora_supported"),
         patch("vllm_ascend.lora.fused_moe._get_lora_device", return_value=torch.device("cpu")),
-        pytest.raises(ValueError, match="expert_placement_strategy='linear'") if use_ep else nullcontext(),
+        pytest.raises(ValueError, match=r"expert_placement_strategy='linear'.*--expert-placement-strategy linear")
+        if use_ep
+        else nullcontext(),
     ):
         wrapper_cls(base_layer)
 
