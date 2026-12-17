@@ -1044,6 +1044,23 @@ def test_weight_update_is_rejected_for_external_engram_storage(monkeypatch):
         table._weight_loader(table.weight, _loader_payload())
 
 
+@pytest.mark.parametrize(
+    ("storage_attr", "error"),
+    [("edp_row_sharded", "EDP row-sharded"), ("_offload_pool", "MemFabric")],
+)
+def test_weight_update_rejects_unsupported_engram_storage(monkeypatch, storage_attr, error):
+    table = _loader_embedding()
+    setattr(table, storage_attr, True if storage_attr == "edp_row_sharded" else object())
+    # EDP releases the original storage and MemFabric non-owners have no local rows.
+    table.weight = torch.nn.Parameter(torch.empty(0, LOADER_WIDTH), requires_grad=False)
+    _update_active(monkeypatch)
+
+    with pytest.raises(NotImplementedError, match=error):
+        table._weight_loader(table.weight, _loader_payload())
+
+    assert not table._update_payloads
+
+
 def test_weight_loader_installs_int8_codes(monkeypatch):
     table = _loader_embedding()
     table.weight = torch.nn.Parameter(

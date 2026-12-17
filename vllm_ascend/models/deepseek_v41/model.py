@@ -1746,6 +1746,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         if self._engram_edp_buffer is not None:
             raise RuntimeError("Cross-DP Engram does not support weight reload; restart the model to load new weights")
 
+        if self.has_engram:
+            for layer_id in self.local_engram_layer_ids:
+                self.layers[layer_id].engram.embed_tokens._validate_weight_update_storage()
+
     def process_weights_after_loading(self) -> None:
         """Publish row-sharded Engram tables into the DeepEP buffer."""
         if self._engram_edp_buffer is not None or not self.has_engram:

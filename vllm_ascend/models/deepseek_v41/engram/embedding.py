@@ -529,6 +529,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._checkpoint_path = model_path
         self._checkpoint_key = key
 
+    def _validate_weight_update_storage(self) -> None:
+        if getattr(self, "edp_row_sharded", False):
+            raise NotImplementedError("Engram weight updates are not supported with EDP row-sharded storage")
+        if getattr(self, "_offload_pool", None) is not None:
+            raise NotImplementedError("Engram weight updates are not supported with MemFabric offload-pool storage")
+
     def _weight_loader(self, param, loaded_weight) -> None:
         """Install the tensor a load hands us, or stream the bound shard.
 
@@ -546,6 +552,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         """
         update_payload = weight_update_active() or self._is_update_payload(loaded_weight)
         if update_payload:
+            self._validate_weight_update_storage()
             if (
                 getattr(self, "_remote_reader", None) is not None
                 or getattr(self, "_shared_pool_client", None) is not None
