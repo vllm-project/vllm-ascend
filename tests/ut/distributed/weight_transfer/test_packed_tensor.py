@@ -136,10 +136,8 @@ def _stub_torch_npu():
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(torch, "empty", _fake_empty),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
+            patch.object(torch.accelerator, "device_index", side_effect=lambda index: nullcontext()),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
-            # vLLM main wraps the pack in torch.accelerator.device_index(device.index);
-            # on a CPU build that API tries to link the NPU backend, so stub it.
-            patch.object(torch.accelerator, "device_index", return_value=nullcontext()),
             patch.object(torch, "Event", MagicMock()),
             patch.object(torch.Tensor, "record_stream", return_value=None),
         ):
@@ -1298,6 +1296,7 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     with (
         patch.object(torch.npu, "Stream", side_effect=streams),
         patch.object(torch.npu, "stream", side_effect=StreamContext) as context,
+        patch.object(torch.accelerator, "current_stream") as caller,
         patch.object(torch.npu, "current_stream", side_effect=lambda device=None: active[-1] if active else streams[0]),
     ):
         width = 4
@@ -1308,12 +1307,11 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
     contexts = [call.args[0] for call in context.call_args_list]
     if vllm_version_is("0.35.0"):
-        # The release producer also wraps the pack on the caller stream, so the
-        # broadcast contexts alternate with it.
         assert contexts[1::2] == expected
     else:
-        # Main packs on the caller stream directly; only broadcasts open a
-        # torch stream context.
+        # The producer now enters the caller stream directly for packing.
+        assert caller.return_value.__enter__.call_count == len(expected)
+        assert caller.return_value.__exit__.call_count == len(expected)
         assert contexts == expected
     assert active == []
     assert pending == []

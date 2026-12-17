@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Attach PP cache-group ownership to resolved KV cache configs.
+"""Preserve metadata missing from the scheduler's KV cache config.
 
-The scheduler receives only one worker's projected config, so it cannot tell
-which PP stage owns a group that is empty on that worker. Upstream exposes the
-complete worker config list at the end of planning (``get_kv_cache_configs``
-on the release pin, ``plan_kv_cache`` on main); capture the ownership there and
-keep it on the config object for the layerwise key builder.
+On v0.35.0 capture PP ownership before the scheduler copies one worker.
+On main Mooncake reads the native stage plan, so only Ascend transfer and
+speculation metadata need to be propagated.
 """
 
 import functools
@@ -29,8 +27,8 @@ def collect_group_owner_stages(
     ``kv_cache_configs`` follows worker rank order. A cache group can be absent
     on a stage because the model has a global-only layer (for example, a PLE
     state or a draft-only cache), not only because the partition is invalid.
-    The scheduler only receives the first worker config, so this ownership must
-    be captured while every worker config is still available. A list may contain
+    Capture ownership while all worker projections are available, before
+    the scheduler loses the per-stage layer information. A list may contain
     repeated complete model worlds (for example, external DP), but a partial
     PP cycle is rejected rather than wrapped onto the wrong stage.
     """
@@ -59,61 +57,39 @@ def attach_group_owner_stages(
     kv_cache_configs: Sequence[Any],
     parallel_config: Any,
 ) -> None:
-    """Attach the PP owner map to every resolved worker cache config."""
+    """Attach the PP owner map to each v0.35.0 worker config."""
     owner_stages = collect_group_owner_stages(kv_cache_configs, parallel_config)
     for config in kv_cache_configs:
         config.pp_group_owner_stages = owner_stages
 
-
-_PATCHED = False
 
 if vllm_version_is("0.35.0"):
     _OriginalGetKVCacheConfigs = _kv_cache_planning.get_kv_cache_configs
 
     @functools.wraps(_OriginalGetKVCacheConfigs)
     def _get_kv_cache_configs(vllm_config: Any, *args: Any, **kwargs: Any):
-        # Keep the second parameter version-specific: vLLM main calls it
-        # layer_configs, while v0.34.0 calls it kv_cache_specs.
         configs = _OriginalGetKVCacheConfigs(vllm_config, *args, **kwargs)
         attach_group_owner_stages(configs, vllm_config.parallel_config)
         return configs
 
+    _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
+    _engine_core.get_kv_cache_configs = _get_kv_cache_configs
 else:
-    # vLLM main replaced the worker-config list with `plan_kv_cache`, which
-    # returns the scheduler config plus one projected config per worker.
-    _OriginalPlanKvCache = _kv_cache_planning.plan_kv_cache
 
-    @functools.wraps(_OriginalPlanKvCache)
-    def _plan_kv_cache(vllm_config: Any, *args: Any, **kwargs: Any):  # type: ignore[misc]
-        scheduler_config, worker_configs = _OriginalPlanKvCache(vllm_config, *args, **kwargs)
-        attach_group_owner_stages(worker_configs, vllm_config.parallel_config)
-        # Main plans the scheduler config separately from the worker configs, so
-        # it does not inherit the map above; derive it from each stage's layers.
-        if len(scheduler_config.pipeline_stages) > 1:
-            scheduler_config.pp_group_owner_stages = {
-                group_id: tuple(
-                    stage_index
-                    for stage_index, stage in enumerate(scheduler_config.pipeline_stages)
-                    if any(name in stage.layers for name in group.layer_names)
-                )
-                for group_id, group in enumerate(scheduler_config.kv_cache_groups)
-            }
-        else:
-            scheduler_config.pp_group_owner_stages = {}
-        return scheduler_config, worker_configs
+    def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+        from vllm.v1.core.kv_cache_planning import plan_kv_cache
 
+        from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 
-def _apply_patch() -> None:
-    global _PATCHED
-    if _PATCHED:
-        return
-    _PATCHED = True
-    if vllm_version_is("0.35.0"):
-        _kv_cache_planning.get_kv_cache_configs = _get_kv_cache_configs
-        _engine_core.get_kv_cache_configs = _get_kv_cache_configs
-    else:
-        _kv_cache_planning.plan_kv_cache = _plan_kv_cache
-        _engine_core.plan_kv_cache = _plan_kv_cache
+        scheduler, workers = plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups)
+        # Core now builds a separate, tensor-free scheduler config. Only the
+        # worker builder sees the transfer role and physical reuse allocation.
+        if not is_qsa_hisparse_enabled(vllm_config):
+            scheduler.kv_transfer_config = workers[0].kv_transfer_config
+            if vllm_config.speculative_config is not None and vllm_config.speculative_config.method == "dspark":
+                # The builder annotates ownership before PP projection.
+                scheduler.dspark_context_group_ids = workers[0].dspark_context_group_ids
+                scheduler.dspark_draft_only_group_ids = workers[0].dspark_draft_only_group_ids
+        return scheduler, workers
 
-
-_apply_patch()
+    _engine_core.plan_kv_cache = _plan_kv_cache

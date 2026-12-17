@@ -579,13 +579,13 @@ class NPUWorker(GPUWorker):
             weight_transfer_engine.shutdown()
 
         if model_runner := getattr(self, "model_runner", None):
-            if not vllm_version_is("0.35.0") and isinstance(model, torch.nn.Module):
-                from vllm.preload.model_share import abort_async_model_load  # type: ignore[import-not-found]
-
-                abort_async_model_load(model)
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
+        if not vllm_version_is("0.35.0"):
+            # Release graphs before draining communicator cleanup, as in GPUWorker.
+            if (sentinel := getattr(self, "worker_sentinel", None)) is not None:
+                sentinel.shutdown()
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:
@@ -669,15 +669,6 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
-
-        if not vllm_version_is("0.35.0"):
-            # Upstream main caches vllm.utils.torch_utils.current_stream() in
-            # GPUModelRunner.main_stream, and its CUDA path moves to a dedicated
-            # non-default stream before any work. Do the same here so graph
-            # capture never uses the cached default stream.
-            dedicated_stream = torch.npu.Stream()
-            dedicated_stream.wait_stream(torch.npu.current_stream())
-            torch.npu.set_stream(dedicated_stream)
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
@@ -1413,12 +1404,6 @@ class NPUWorker(GPUWorker):
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
-
-        model = getattr(self.model_runner, "model", None)
-        if not vllm_version_is("0.35.0") and isinstance(model, torch.nn.Module):
-            from vllm.preload.model_share import wait_for_async_model_load  # type: ignore[import-not-found]
-
-            wait_for_async_model_load(model)
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

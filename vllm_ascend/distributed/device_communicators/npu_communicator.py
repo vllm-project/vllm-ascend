@@ -25,7 +25,6 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
-from vllm_ascend.utils import vllm_version_is
 
 
 class _NpuAll2AllManager:
@@ -37,9 +36,7 @@ class _NpuAll2AllManager:
 
     # MC2 kernels do not detect faults themselves; the mask is written
     # host-side by FT recovery, so a per-step query can never observe one.
-    # vLLM main's FTOnlyCommunicator requires FT-capable all2all managers to
-    # advertise this before scale_down retires device collectives.
-    support_fault_tolerance = not vllm_version_is("0.35.0")
+    support_fault_tolerance = False
 
     def __init__(self, ep_world_size: int, device: torch.device | None = None) -> None:
         self._ep_world_size = ep_world_size
@@ -105,6 +102,10 @@ class _NpuAll2AllManager:
             mask[rank] = 1
         return mask
 
+    def destroy(self) -> None:
+        # The captured symmetric buffers belong to the MoE layers.
+        self._mega_moe_buffers.clear()
+
     def query_fault(self) -> torch.Tensor:
         # MC2 has no in-kernel fault detection; faults surface as aborted ops.
         return torch.tensor(False)
@@ -125,31 +126,6 @@ class _NpuAll2AllManager:
     def set_num_local_physical_experts(self, num_local_experts: int) -> None:
         """Record the physical expert slots per EP rank."""
         self._num_local_experts = num_local_experts
-
-    if not vllm_version_is("0.35.0"):
-
-        def dispatch_router_logits(self, hidden_states, router_logits, is_sequence_parallel=False, extra_tensors=None):
-            if extra_tensors is not None:
-                return hidden_states, router_logits, extra_tensors
-            return hidden_states, router_logits
-
-        def dispatch(self, hidden_states, topk_weights, topk_ids, is_sequence_parallel=False, extra_tensors=None):
-            if extra_tensors is not None:
-                return hidden_states, topk_weights, topk_ids, extra_tensors
-            return hidden_states, topk_weights, topk_ids
-
-        def combine(self, hidden_states, is_sequence_parallel=False):
-            return hidden_states
-
-        def allocate_combine_input(self, shape, dtype, device, is_sequence_parallel=False):
-            return None
-
-        def combine_into_output(self, hidden_states, output, is_sequence_parallel=False):
-            output.copy_(hidden_states)
-            return output
-
-        def destroy(self) -> None:
-            pass
 
     def orig_to_dense_rank_table(self) -> torch.Tensor:
         """Map each original EP rank to its densified rank (-1 for dead ranks)."""
@@ -198,7 +174,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm = None
         # Only the EP group's instance is ever looked up (via the upstream
         # get_ep_all2all_manager()); the rest stay dormant.
-        self.all2all_manager = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
+        self.all2all_manager: _NpuAll2AllManager | None = _NpuAll2AllManager(dist.get_world_size(cpu_group), device)
         # Select the configured backend; defaults are MXFP8 on A5, INT8 on A2.
         # Both wrappers use payload/shape gates and the existing process group.
         quantized_cfg = get_ascend_config().quantized_all_reduce_config
@@ -228,6 +204,20 @@ class NPUCommunicator(DeviceCommunicatorBase):
                         self.unique_name,
                         self.quantized_ar.min_numel,
                     )
+
+    def retire_device_collectives(self) -> DeviceCommunicatorBase:
+        # vLLM #68132 retires DP, EP and optionally EPLB after redistribution.
+        # Only EP owns a live MC2/MegaMoe mask. Its transport uses a separate
+        # MC2 group, so the mask survives retirement of the EP device group.
+        manager = self.all2all_manager
+        if isinstance(manager, _NpuAll2AllManager):
+            if self.is_ep_communicator:
+                # Advertise recovery only at handoff, not at runner init where
+                # this flag would enable per-step hardware fault polling.
+                manager.support_fault_tolerance = True
+            else:
+                self.all2all_manager = None
+        return super().retire_device_collectives()
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.world_size == 1:

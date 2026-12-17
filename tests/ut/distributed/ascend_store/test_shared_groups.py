@@ -12,6 +12,7 @@ from zmq.error import ZMQError
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import lookup_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+from vllm_ascend.utils import vllm_version_is
 
 
 def description():
@@ -66,7 +67,7 @@ def test_existing_lookup_rpc_returns_groups_and_fails_closed(tmp_path, monkeypat
     if bad_reply:
         manifest["prefix_groups"] = [1]
     worker = SimpleNamespace(shared_pool=SimpleNamespace(describe_groups=lambda: manifest))
-    server = lookup_key.LookupKeyServer(worker, None)  # type: ignore[arg-type]
+    server = lookup_key.LookupKeyServer(worker, None)
     client = lookup_key.LookupKeyClient(None)
     try:
         if bad_reply:
@@ -104,7 +105,12 @@ def test_worker_ownership_survives_scheduler_projection(draft_first):
         layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs(block_size=4, kv_cache_specs=specs)
     )
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
-    scheduler_config = deepcopy(worker_config)
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = SimpleNamespace(kv_cache_groups=worker_config.kv_cache_groups, kv_cache_tensors=[])
     assert list(target_group_specs(group)) == ["target"]
 
     projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))

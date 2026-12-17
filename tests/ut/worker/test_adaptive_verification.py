@@ -77,7 +77,7 @@ def test_adaptive_verification_backend_capabilities(
 )
 def test_adaptive_tail_dummy_run_balances_moe_routing(adaptive_verification, context_len, expected):
     runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.kv_block_zeroer = None  # type: ignore[assignment]
+    runner.kv_block_zeroer = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
     runner.debugger = None
@@ -116,9 +116,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
         seq_lens_cpu_upper_bound=torch.ones(batch_reqs, dtype=torch.int32),
     )
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
-    # vLLM main's propose consults the model state; falsy delegates to each
-    # group's prepare_dflash_inputs (until the test stops in dispatch).
-    spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda *args: False)
+    spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False)
     spec.context_kv_only = False
     spec.attn_groups = [[SimpleNamespace(kernel_block_stride=0, kernel_block_size=32)]]
     spec.pcp_manager = None
@@ -165,7 +163,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
         max_query_len=None,
     )
     with pytest.raises(InputsPrepared):
-        spec.propose(  # type: ignore[misc]
+        spec.propose(
             batch,
             {},
             {},

@@ -151,6 +151,6 @@ class AscendInputBatch(InputBatch):
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
-            attn_state=AscendAttentionState.DecodeOnly,
+            attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
         )

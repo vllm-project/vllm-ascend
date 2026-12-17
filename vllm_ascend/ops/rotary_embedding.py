@@ -472,7 +472,7 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
                 base,
                 is_neox_style,
                 dtype,
-                scaling_factor,
+                scaling_factor=scaling_factor,
             )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"

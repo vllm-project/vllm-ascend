@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -125,8 +126,14 @@ def _cache_configs(
 
 def _cache_manager(config, cache):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([cache])
+    else:
+        scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
-        deepcopy(cache),
+        scheduler_config,
         max_model_len=config.model_config.max_model_len,
         scheduler_block_size=block_size,
         hash_block_size=block_size,

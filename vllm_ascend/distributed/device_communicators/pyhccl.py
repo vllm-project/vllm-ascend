@@ -31,7 +31,7 @@ from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import (
     hcclRedOpTypeEnum,
     hcclUniqueId,
 )
-from vllm_ascend.utils import current_stream, vllm_version_is
+from vllm_ascend.utils import current_stream
 
 
 class PyHcclCommunicator:
@@ -153,14 +153,6 @@ class PyHcclCommunicator:
 
         if stream is None:
             stream = current_stream()
-        if vllm_version_is("0.35.0"):
-            stream_handle = stream.npu_stream
-        else:
-            # vLLM main passes torch.accelerator streams, which are generic
-            # torch.Stream instances exposing native_handle rather than npu_stream.
-            stream_handle = getattr(stream, "npu_stream", None)
-            if stream_handle is None:
-                stream_handle = stream.native_handle
         self.hccl.hcclAllReduce(
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
@@ -168,7 +160,7 @@ class PyHcclCommunicator:
             hcclDataTypeEnum.from_torch(in_tensor.dtype),
             hcclRedOpTypeEnum.from_torch(op),
             self.comm,
-            aclrtStream_t(stream_handle),
+            aclrtStream_t(stream.npu_stream),
         )
         return out_tensor
 
@@ -182,14 +174,12 @@ class PyHcclCommunicator:
         )
         if stream is None:
             stream = current_stream()
-        if vllm_version_is("0.35.0"):
-            stream_handle = stream.npu_stream
-        else:
-            # vLLM main passes torch.accelerator streams, which are generic
-            # torch.Stream instances exposing native_handle rather than npu_stream.
-            stream_handle = getattr(stream, "npu_stream", None)
-            if stream_handle is None:
-                stream_handle = stream.native_handle
+        elif type(stream) is torch.Stream:
+            # torch.accelerator returns a generic stream. Unpack the same
+            # stream on its original device to obtain the ACL handle.
+            stream = torch.npu.Stream(
+                stream_id=stream.stream_id, device_index=stream.device_index, device_type=stream.device_type
+            )
         buffer = buffer_type(tensor.data_ptr())
         self.hccl.hcclBroadcast(
             buffer,
@@ -197,5 +187,5 @@ class PyHcclCommunicator:
             hcclDataTypeEnum.from_torch(tensor.dtype),
             src,
             self.comm,
-            aclrtStream_t(stream_handle),
+            aclrtStream_t(stream.npu_stream),
         )

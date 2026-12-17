@@ -63,7 +63,6 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
             prefix_cache_retention_interval=None,
             enable_extensible_kv_cache=False,
             gpu_memory_utilization=0.9,
-            kv_cache_layout=KVCacheLayout.LBNHC,
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="AscendStoreConnector", kv_role="kv_producer", kv_connector_extra_config=extra
@@ -180,9 +179,9 @@ def test_real_allocator_and_typed_views_keep_block_ownership(cache_format, model
     assert layout is not None and layout.has_layer_reuse
     builder = AscendKVCacheConfigBuilder()
     cost = builder._get_pool_bytes_per_block(runtime, groups)
-    assert 0 < cost < builder._get_native_pool_bytes_per_block(runtime, groups)  # type: ignore[operator]
+    assert 0 < cost < builder._get_native_pool_bytes_per_block(runtime, groups)
     caches, allocations = allocate_test_views(monkeypatch, runtime, config, specs)
-    assert allocations == [num_blocks * cost]  # type: ignore[operator]
+    assert allocations == [num_blocks * cost]
     assert len({components[0].untyped_storage().data_ptr() for components in caches.values()}) == 1
     draft_group = next(
         gid for gid, group in enumerate(groups) if any(specs[name].is_draft for name in group.layer_names)
@@ -235,7 +234,7 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
         worker.engine_id = "test"
         worker.te_rpc_port = worker.handshake_port = 0
         worker.side_channel_host = "localhost"
-        worker._transfer_partition_cache = {}  # type: ignore[assignment]
+        worker._transfer_partition_cache = {}
         worker._supports_write_arrays = True
         base_worker.MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
         return worker, caches
@@ -254,9 +253,7 @@ def test_push_from_rotating_a5_to_resident_peer_preserves_indexer_bytes(monkeypa
         component.view(torch.uint8).fill_(0x55)
     producer._layer_indices = {name: local.layer_names.index(name)}
     handshake = MooncakeMetadataThread("127.0.0.1", 9000, remote.engine_id, {0: remote}, 1, 1, 1, 1, False, Event())
-    remote_groups = msgspec.msgpack.decode(  # type: ignore[var-annotated]
-        handshake.encoded_metadata, type=MooncakeTransferMetadataGroups
-    )
+    remote_groups = msgspec.msgpack.decode(handshake.encoded_metadata, type=MooncakeTransferMetadataGroups)
     request = LayerTransferRequest("request", np.array([2], dtype=np.uint64), np.array([4], dtype=np.uint64), 0, 32)
     partition = producer._get_transfer_partitions(remote_groups, (0, 0, 0))[name]
     batch = LayerTransferBatch(name, (0, 0, 0), remote_groups, (request,), Mock(), partition)
@@ -310,16 +307,22 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     budget = required + block_cost  # Block zero is reserved even for a single request.
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
     layer_configs = make_layer_cache_configs(specs)
+    budgets = [budget + 2 * block_cost, budget]
     if vllm_version_is("0.35.0"):
         with pytest.raises(ValueError, match="KV cache"):
             kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
-        budgets = [budget + 2 * block_cost, budget]
         plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
     else:
+        from vllm.v1.engine.core import plan_kv_cache
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        runtime.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
         with pytest.raises(ValueError, match="KV cache"):
-            kv_cache_planning.plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
-        budgets = [budget + 2 * block_cost, budget]
-        _, plans = kv_cache_planning.plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
+            plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
+        scheduler, plans = plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
+        assert scheduler.kv_cache_tensors == []
+        assert scheduler.kv_transfer_config.is_kv_producer
+        assert get_layerwise_reuse_backing_bytes(scheduler) == get_layerwise_reuse_backing_bytes(plans[0])
     expected = min(budgets) // builder._get_pool_bytes_per_block(runtime, groups)
     assert [plan.num_blocks for plan in plans] == [expected, expected]
     assert plans[0].kv_cache_tensors == plans[1].kv_cache_tensors
@@ -337,8 +340,8 @@ def test_mtp_members_keep_hbm_and_enter_native_store_layers(request, monkeypatch
     draft = {name for name, spec in specs.items() if spec.is_draft}
     assert draft
     layout = get_layerwise_reuse_layout(config)
-    assert draft == layout.draft_entry_names  # type: ignore[union-attr]
-    assert layout.reused_cache_names and not draft.intersection(layout.reused_cache_names)  # type: ignore[union-attr]
+    assert draft == layout.draft_entry_names
+    assert layout.reused_cache_names and not draft.intersection(layout.reused_cache_names)
     case = TestCase()
     request.addfinalizer(case.doCleanups)
     target_layers = runtime.model_config.hf_config.num_hidden_layers

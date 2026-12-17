@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -123,7 +122,6 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         kv_cache_groups=[KVCacheGroupSpec([f"group{i}"], spec) for i, spec in enumerate(specs)],
     )
     if not vllm_version_is("0.35.0"):
-        # vLLM main resolves this during planning instead of in __post_init__.
         cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
     assert cfg.needs_kv_cache_zeroing
     coordinator = get_kv_cache_coordinator(
@@ -501,7 +499,7 @@ def _make_kimi_k3_dspark_kv_cache_specs(
             page_size_padded=page_size,
         )
         if draft_replication_size > 1:
-            draft_attention_spec = replace(draft_attention_spec, dcp_sharded=False)  # type: ignore[call-arg]
+            draft_attention_spec = replace(draft_attention_spec, dcp_sharded=False)
     mamba_spec = LegacyMambaSpec(
         block_size=mamba_block_size or block_size,
         shapes=((10, 2304), (6, 128, 128)),
@@ -652,7 +650,7 @@ def test_ascend_mla_merge_preserves_upstream_layout_fields() -> None:
         model_version="deepseek_v4",
         scale_dim=1,
         scale_dtype=torch.float16,
-        **_ratio_kwargs(4),  # type: ignore[arg-type]
+        **_ratio_kwargs(4),
     )
 
     merged = AscendMLAAttentionSpec.merge([spec, replace(spec)])
@@ -773,7 +771,12 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
         ],
     )
     worker_config.kv_cache_groups = _native_groups_from_layouts(worker_config.kv_cache_groups)
-    scheduler_config = deepcopy(worker_config)
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group = scheduler_config.kv_cache_groups[0]
     assert full_group.kv_cache_specs == {"layer.main": main_spec, "layer.indexer": indexer_spec}
     scheduler_full_spec = full_group.kv_cache_specs["layer.main"]
@@ -944,17 +947,17 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         specs = {f"{kind}.0": spec}
         if kind == "mamba":
             # Homogeneous Mamba groups may contain different per-layer layouts.
-            specs[f"{kind}.1"] = replace(mamba, shapes=((3, 2),))  # type: ignore[call-arg]
+            specs[f"{kind}.1"] = replace(mamba, shapes=((3, 2),))
         group_spec = UniformTypeKVCacheSpecs.from_specs(specs) if wrapped else spec
         assert group_spec is not None
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
 
+    if not vllm_version_is("0.35.0"):
+        config.needs_kv_cache_zeroing = config.has_mamba_layers or config.has_mixed_precision_kv_cache
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
-    # vLLM main resolves zeroing during planning instead of in __post_init__.
-    if vllm_version_is("0.35.0"):
-        assert config.needs_kv_cache_zeroing is config.has_mamba_layers
+    assert config.needs_kv_cache_zeroing is config.has_mamba_layers
 
 
 @pytest.mark.parametrize("dcp", [1, 4])
@@ -970,9 +973,7 @@ def test_native_uniform_width_preserves_mamba_speculative_slots(dcp, num_specula
         num_speculative_blocks=num_speculative_blocks,
         mamba_cache_mode=cache_mode,
     )
-    wrapped = UniformTypeKVCacheSpecs.from_specs(
-        {"mamba.0": spec, "mamba.1": replace(spec, shapes=((3, 2),))}  # type: ignore[call-arg]
-    )
+    wrapped = UniformTypeKVCacheSpecs.from_specs({"mamba.0": spec, "mamba.1": replace(spec, shapes=((3, 2),))})
     assert wrapped is not None
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
@@ -1017,16 +1018,24 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
         kv_cache_groups=groups,
     )
 
+    if not vllm_version_is("0.35.0"):
+        worker_config.needs_kv_cache_zeroing = (
+            worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
+        )
     assert worker_config.has_mamba_layers
-    if vllm_version_is("0.35.0"):
-        assert worker_config.needs_kv_cache_zeroing
+    assert worker_config.needs_kv_cache_zeroing
     worker_mamba_widths = {
         group.kv_cache_spec.max_num_blocks_per_req(vllm_config, max_model_len) for group in groups[1:]
     }
     assert worker_mamba_widths == {354}
 
     worker_config.kv_cache_groups = _native_groups_from_layouts(groups)
-    scheduler_config = deepcopy(worker_config)
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group, *mamba_groups = scheduler_config.kv_cache_groups
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
@@ -1036,8 +1045,7 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     assert all(isinstance(spec, MambaSpec) for group in mamba_groups for spec in group.kv_cache_specs.values())
     scheduler_mamba_widths = {group.max_num_blocks_per_req(vllm_config, max_model_len) for group in mamba_groups}
     assert scheduler_mamba_widths == worker_mamba_widths
-    if vllm_version_is("0.35.0"):
-        assert scheduler_config.needs_kv_cache_zeroing
+    assert scheduler_config.needs_kv_cache_zeroing
 
 
 def test_kimi_k3_gqa_mixed_groups_use_expected_physical_layout(monkeypatch) -> None:
@@ -1662,7 +1670,7 @@ def test_swa_reachable_block_mask_sparse_with_lcm_alignment() -> None:
         head_size=512,
         dtype=torch.float32,
         sliding_window=128,  # DeepSeek V4 window
-        **_ratio_kwargs(1),  # type: ignore[arg-type]
+        **_ratio_kwargs(1),
     )
     alignment_tokens = 4096  # lcm_block_size
 

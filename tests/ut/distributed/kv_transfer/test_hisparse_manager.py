@@ -18,12 +18,8 @@ def core_hisparse_backend():
 @pytest.fixture
 def config():
     from vllm.config import KVTransferConfig
-    from vllm.config.attention import HiSparseConfig
 
     return NS(
-        # create_hisparse_layout reads attention_config.hisparse_config to size
-        # the auto-configured indexer offload tier.
-        attention_config=NS(hisparse_config=HiSparseConfig()),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_both",
@@ -162,6 +158,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
             "kv_connector_extra_config": {"backend": "memcache", "load_async": True},
         }
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
+    config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
     config.model_config = NS(max_model_len=128)
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)

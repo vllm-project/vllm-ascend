@@ -11,8 +11,6 @@ from dataclasses import dataclass, field, fields
 
 from vllm.v1 import kv_cache_interface as kvi
 
-from vllm_ascend.utils import vllm_version_is
-
 
 @dataclass(frozen=True, kw_only=True)
 class LegacyMambaSpec(kvi.MambaSpec):
@@ -456,9 +454,7 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
     """Present a legacy layout to Ascend code that plans physical storage."""
     if not isinstance(group, kvi.KVCacheGroup):
         return group.kv_cache_spec
-    distinct = (
-        group.distinct_specs if vllm_version_is("0.35.0") else tuple(dict.fromkeys(group.kv_cache_specs.values()))
-    )
+    distinct = tuple(dict.fromkeys(group.kv_cache_specs.values()))
     if len(distinct) == 1:
         return _legacy_group_spec(group, distinct[0])
     return UniformTypeKVCacheSpecs(
