@@ -29,7 +29,13 @@ import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_speculator_
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLADecodeMetadata, AscendMLAImpl, AscendMLAMetadata
+from vllm_ascend.attention.mla_v1 import (
+    AscendFlashMLABackend,
+    AscendMLABackend,
+    AscendMLADecodeMetadata,
+    AscendMLAImpl,
+    AscendMLAMetadata,
+)
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
 
@@ -49,9 +55,9 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
 def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, error):
     window = impl_cls.__new__(impl_cls)
     window.sliding_window = 1024
-    window.use_flashmla = provider == "flashmla"
+    backend = AscendFlashMLABackend if provider == "flashmla" else AscendMLABackend
     window.use_a3_mla_sink = provider == "a3"
-    layers = {"window": SimpleNamespace(impl=window, get_attn_backend=lambda: AscendMLABackend)}
+    layers = {"window": SimpleNamespace(impl=window, get_attn_backend=lambda: backend)}
     full = AscendMLAImpl.__new__(AscendMLAImpl)
     full.sliding_window = None
     layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendMLABackend)
