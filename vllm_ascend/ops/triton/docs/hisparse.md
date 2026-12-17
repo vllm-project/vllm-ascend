@@ -20,7 +20,8 @@
 
 Source: `vllm_ascend/ops/triton/hisparse.py`. Launch wrappers are in
 `vllm_ascend/hisparse/cache_ops.py` and
-`vllm_ascend/hisparse/recycled_invalidate.py`.
+`vllm_ascend/hisparse/recycled_invalidate.py`. For URMA, `prefetch_followers`
+in `vllm_ascend/hisparse/urma_prefetch.py` calls the public wrapper in `hisparse.py`.
 
 ## Parameters
 
@@ -62,6 +63,32 @@ and runtime share one `AscendTritonJitKernel` instance, registered by the select
 Warmup compiles metadata without executing atomics. Runtime uses explicitly bound
 arguments to avoid repeated Python signature binding. The launcher retains no
 request tensors or outputs.
+
+### `build_urma_descriptors`
+
+On Ascend 950, HiSparse FULL decode uses one launch to prepare the three
+follower packets. The operator computes addresses only. The caller retains
+the registered buffers and submits the copies on the URMA stream.
+
+| Parameter | Direction | Description | Type and layout |
+| --- | --- | --- | --- |
+| `source`, `destination` | Input | Host and Hot row indices | Contiguous INT32 [rows, topk] |
+| `counts` | Input | Number of entries per row | Contiguous INT32 [rows] |
+| `bank` | Output, in place | Three packets with a 64-byte aligned packet stride | Contiguous UINT8 [3, stride_bytes] |
+| `bindings` | Input | Three tuples of arena, Host base, Hot base and shared zero-row address | Runtime byte addresses |
+| `layouts` | Input | Host rows, Hot rows, row bytes, page rows and page stride in bytes per follower | Three integer tuples |
+| `block`, `lanes` | Optional | Tile width (default 128) and programs per row (chosen from rows and topk by default) | Launch parameters |
+
+The caller provides same-device tensors, 1 to 1024 rows and a positive topk
+with fewer than 2^31 slots. Counts are clamped to [0, topk]. Each row starts
+after the sum of preceding clamped counts. Negative indices or out-of-range
+destinations produce zero-length entries. An out-of-range nonnegative source
+with a valid destination reads from the zero row.
+
+For N = rows × topk, a packet contains N source and N target INT64 byte
+addresses, N INT32 lengths and one INT32 used count per batch of up to
+65,536 entries. Column offsets use N even in a larger bank. The wrapper
+returns `None`. Ignore hole addresses and unused packet tails.
 
 ### `gather_rows_kernel`
 
@@ -225,6 +252,14 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 
 ## Test Cases
 
+The URMA test compares packet fields against a CPU reference on Ascend 950.
+The PR integration test replays a graph across the 65,536-entry boundary.
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
+pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
+```
+
 The operator suite covers compact and masked refill, page gaps, padding, changing
 Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
 Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
@@ -262,4 +297,12 @@ runtime.cache_ops.hisparse_gather_compact(
     miss_device_rows,
     miss_counts,
 )
+```
+
+With the follower bindings, layouts and bank prepared by the runtime:
+
+```python
+from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+
+build_urma_descriptors(source, destination, counts, bank, bindings, layouts)
 ```

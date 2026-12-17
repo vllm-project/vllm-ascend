@@ -22,9 +22,9 @@ def _device_builder():
 
     if not HAS_TRITON:
         raise RuntimeError("HiSparse URMA requires Triton on Ascend 950")
-    from vllm_ascend.hisparse.urma_descriptors import build
+    from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
 
-    return build
+    return build_urma_descriptors
 
 
 MAX_URMA_ROWS = 1024
