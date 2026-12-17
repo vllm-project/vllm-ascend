@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import fused_add_argmax_to_blk
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 
 @pytest.mark.parametrize(
@@ -31,21 +32,33 @@ def test_xpress_argmax_rounding_and_nan(vocab, dtype):
     # The largest finite score and +inf must keep distinct keys across chunks.
     base[6, 1], base[6, 8192], base[6, -1] = torch.finfo(dtype).max, float("inf"), float("inf")
     base[7, 11], base[7, 4097] = torch.finfo(dtype).max, torch.finfo(dtype).max
+    base[8, 8191], base[8, 8192] = 1.0, 1.0
+    base[9, 8191], base[9, -1] = float("nan"), float("nan")
+    base[10, 1], bias[10, 1], base[10, -1] = -0.0, -0.0, 0.0
     scores = base + bias
     base, bias = base.npu(), bias.npu()
     blk = torch.full((n, steps + 1), -17, dtype=torch.int64, device="npu")
-    val = torch.empty(rows, (vocab + 4095) // 4096, dtype=torch.float32, device="npu")
-    idx = torch.empty_like(val, dtype=torch.int64)
+    val = torch.full((rows, (vocab + 4095) // 4096), 19.0, dtype=torch.float32, device="npu")
+    idx = torch.full_like(val, -17, dtype=torch.int64)
 
     def check():
         assert torch.equal(blk[:, 1:].cpu(), scores.argmax(-1).view(n, steps))
         assert (blk[:, 0] == -17).all()
         val_cpu, idx_cpu = val.cpu(), idx.cpu()
-        for chunk, tile in enumerate(scores.split(4096, dim=-1)):
+        width = 8192 if dtype == torch.bfloat16 else 4096
+        cores = get_vectorcore_num()
+        target = 5 if rows * 5 <= cores else (2 if rows * 2 <= cores else 1)
+        size = ((vocab + target * width - 1) // (target * width)) * width
+        groups = scores.split(size, dim=-1) if size < vocab else ()
+        for chunk, tile in enumerate(groups):
             local = tile.argmax(-1, keepdim=True)
             expected = tile.gather(-1, local).squeeze(-1).float()
             torch.testing.assert_close(val_cpu[:, chunk], expected, atol=0, rtol=0, equal_nan=True)
-            assert torch.equal(idx_cpu[:, chunk], chunk * 4096 + local.squeeze(-1))
+            assert torch.equal(idx_cpu[:, chunk], chunk * size + local.squeeze(-1))
+            zeros = expected == 0
+            assert torch.equal(val_cpu[zeros, chunk].signbit(), expected[zeros].signbit())
+        assert (val_cpu[:, len(groups) :] == 19.0).all()
+        assert (idx_cpu[:, len(groups) :] == -17).all()
 
     fused_add_argmax_to_blk(base, bias, val, idx, blk)
     check()
@@ -77,11 +90,25 @@ def test_xpress_argmax_strided_tail():
     fused_add_argmax_to_blk(base, bias, values[:, :chunks], indices[:, :chunks], blk, block_v=block_v)
 
     assert blk.cpu().tolist() == [[-17, 64, 31, 0, 0]]
-    for chunk, tile in enumerate(scores.split(block_v, dim=-1)):
-        winner = tile.argmax(dim=-1, keepdim=True)
-        expected = tile.gather(-1, winner).squeeze(-1).float()
-        torch.testing.assert_close(values[:, chunk].cpu(), expected, rtol=0, atol=0, equal_nan=True)
-        assert torch.equal(indices[:, chunk].cpu(), chunk * block_v + winner.squeeze(-1))
+    # Two 64-lane scan tiles, despite the caller reserving three scratch columns.
+    assert indices[:, :2].cpu().tolist() == [[32, 64], [31, 64], [0, 64], [0, 64]]
     assert values[3, 0].cpu().signbit().item()
-    assert (values[:, chunks:] == 19.0).all()
-    assert (indices[:, chunks:] == -17).all()
+    assert (values[:, 2:] == 19.0).all()
+    assert (indices[:, 2:] == -17).all()
+
+
+def test_xpress_argmax_direct_write():
+    init_device_properties_triton()
+    rows = get_vectorcore_num()
+    scores = torch.randn(rows, 8193, dtype=torch.bfloat16)
+    scores[0, -1] = float("nan")
+    scores[1, 0], scores[1, -1] = float("inf"), float("inf")
+    values = torch.full((rows, 3), 19.0, device="npu")
+    indices = torch.full((rows, 3), -17, dtype=torch.long, device="npu")
+    blk = torch.full((rows, 2), -17, dtype=torch.long, device="npu")
+    base = scores.npu()
+    fused_add_argmax_to_blk(base, torch.zeros_like(base), values, indices, blk)
+    assert torch.equal(blk[:, 1].cpu(), scores.argmax(-1))
+    assert (blk[:, 0] == -17).all()
+    assert (values == 19.0).all()
+    assert (indices == -17).all()

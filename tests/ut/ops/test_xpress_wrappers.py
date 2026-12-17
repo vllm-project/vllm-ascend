@@ -25,3 +25,26 @@ def test_argmax_rejects_undersized_scratch():
     block = torch.empty(1, 4, dtype=torch.long)
     with pytest.raises(ValueError, match="argmax scratch"):
         argmax.fused_add_argmax_to_blk(scores, scores, torch.empty(3, 1), indices, block, block_v=4)
+
+
+@pytest.mark.parametrize(("rows", "groups"), [(9, 5), (10, 2), (24, 2), (25, 1)])
+def test_argmax_dispatch(monkeypatch, rows, groups):
+    from unittest.mock import MagicMock
+
+    scan, merge = MagicMock(), MagicMock()
+    monkeypatch.setattr(argmax, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(argmax, "get_vectorcore_num", lambda: 48)
+    monkeypatch.setattr(argmax, "_argmax_partial_kernel", scan)
+    monkeypatch.setattr(argmax, "_argmax_to_block_kernel", merge)
+    scores = torch.empty(rows, 151936, dtype=torch.bfloat16, device="meta")
+    values = torch.empty(rows, 38, device="meta")
+    indices = torch.empty_like(values, dtype=torch.long)
+    block = torch.empty(rows, 2, dtype=torch.long, device="meta")
+
+    argmax.fused_add_argmax_to_blk(scores, scores, values, indices, block)
+
+    scan.__getitem__.assert_called_once_with((groups, rows))
+    if groups > 1:
+        merge.__getitem__.assert_called_once_with((rows,))
+    else:
+        merge.__getitem__.assert_not_called()
