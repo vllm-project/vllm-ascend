@@ -556,7 +556,16 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
-        model = getattr(getattr(self, "model_runner", None), "model", None)
+        model_runner = getattr(self, "model_runner", None)
+        ipc_error = None
+        if (fusion := getattr(model_runner, "o_proj_fusion", None)) is not None:
+            try:
+                fusion.close()
+                model_runner.o_proj_fusion = None
+            except Exception as exc:
+                # Retain unconfirmed exports while the remaining worker resources shut down.
+                ipc_error = exc
+        model = getattr(model_runner, "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
         if callable(close_engram):
@@ -564,7 +573,7 @@ class NPUWorker(GPUWorker):
                 close_engram()
             except Exception as exc:
                 engram_error = exc
-        state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
+        state = getattr(model_runner, "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
         if ensure_kv_transfer_shutdown is not None:
@@ -578,7 +587,7 @@ class NPUWorker(GPUWorker):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
-        if model_runner := getattr(self, "model_runner", None):
+        if model_runner:
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
@@ -588,6 +597,8 @@ class NPUWorker(GPUWorker):
                 sentinel.shutdown()
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
+        if ipc_error is not None:
+            raise ipc_error
         if engram_error is not None:
             raise engram_error
 

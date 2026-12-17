@@ -24,8 +24,11 @@ from vllm_ascend.ops.linear import (
     AscendUnquantizedLinearMethod,
 )
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
+from vllm_ascend.ops.o_proj_allreduce import OProjContext, W8A8OProjAllReduceOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_static import AscendW8A8LinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
 class BaseLinearTest(unittest.TestCase):
@@ -714,6 +717,119 @@ class TestAscendDCPGroupColumnParallelLinear(unittest.TestCase):
                 expected_local *= scales[local_slice].flatten()
                 torch.testing.assert_close(local_result, expected_local)
                 matmul.assert_called_once()
+
+
+class TestW8A8OProj(unittest.TestCase):
+    @staticmethod
+    def make_layer(dynamic=False, rank=0):
+        layer = object.__new__(AscendRowParallelLinear)
+        torch.nn.Module.__init__(layer)
+        layer.prefix = "model.layers.0.self_attn.o_proj"
+        layer.custom_op = layer.bias = layer.out_dtype = None
+        layer.input_is_parallel = layer.reduce_results = layer.return_bias = True
+        layer.skip_bias_add = False
+        layer.tp_rank, layer.tp_size = rank, 2
+        layer.input_size_per_partition, layer.output_size = 64, 256
+        layer.params_dtype = torch.bfloat16
+        layer.weight = torch.zeros(64, 256, dtype=torch.int8)
+        if dynamic:
+            scheme = AscendW8A8DynamicLinearMethod()
+            layer.weight_scale = torch.ones(256, dtype=torch.bfloat16)
+        else:
+            scheme = AscendW8A8LinearMethod.__new__(AscendW8A8LinearMethod)
+            scheme.quant_method = "ascend"
+            layer.aclnn_input_scale_reciprocal = torch.full((64,), 8.0)
+            layer.aclnn_input_offset = torch.full((64,), -2.0)
+            layer.deq_scale = torch.full((256,), 0.5)
+            layer.quant_bias = torch.full((256,), 7, dtype=torch.int32)
+        layer.quant_method = AscendLinearMethod(scheme)
+        return layer
+
+    @patch.object(linear_op.torch_npu, "get_npu_format", return_value=2, create=True)
+    def test_mode_requires_actual_int8_scheme_and_tp_sum(self, _format):
+        layer = self.make_layer(dynamic=True)
+        classify = W8A8OProjAllReduceOp.mode_for
+        self.assertEqual(classify(layer, 0, 2), "dynamic")
+        for attr, value in (
+            ("reduce_results", False),
+            ("input_is_parallel", False),
+            ("tp_size", 1),
+            ("weight", layer.weight.float()),
+            ("quant_method", object()),
+        ):
+            with self.subTest(attr=attr), patch.object(layer, attr, value):
+                self.assertIsNone(classify(layer, 0, 2))
+        layer.quant_method.quant_method.act_quant_type = torch.float8_e4m3fn
+        self.assertIsNone(classify(layer, 0, 2))
+
+    def test_repack_after_replacing_parameters(self):
+        for mode, rank in (("static", 0), ("static", 1), ("symmetric", 0), ("dynamic", 1)):
+            with self.subTest(mode=mode, rank=rank):
+                layer = self.make_layer(mode == "dynamic", rank)
+                op = W8A8OProjAllReduceOp(layer, mode, OProjContext())
+                original = (op.weight, op.deq_scale, op.quant_bias, op.scale, op.offset)
+                layer.weight = torch.zeros_like(layer.weight)
+                layer.weight[35, 20] = 42
+                if mode == "dynamic":
+                    layer.weight_scale.fill_(0.25)
+                else:
+                    layer.deq_scale.fill_(0.25)
+                    layer.quant_bias.fill_(11)
+                    layer.aclnn_input_scale_reciprocal.fill_(16)
+                    layer.aclnn_input_offset.fill_(-3)
+                op.refresh()
+                weight, deq, bias, scale, offset = original
+                self.assertEqual(weight[256 * 32 + 20 * 32 + 3].item(), 42)
+                self.assertTrue(torch.all(deq == 0.25))
+                self.assertTrue(torch.all(bias == (11 if mode == "static" and rank == 0 else 0)))
+                if mode != "dynamic":
+                    self.assertEqual((scale.item(), offset.item()), (16, -3))
+
+    def test_o_proj_rank_local_layout_preserves_fused_inputs(self):
+        op = W8A8OProjAllReduceOp(self.make_layer(dynamic=True), "dynamic", OProjContext())
+        x = torch.arange(193, dtype=torch.bfloat16)[1:].view(3, 64)
+        aligned, _ = op._inputs(x)
+        torch.testing.assert_close(aligned, x)
+        self.assertEqual(aligned.data_ptr() % 32, 0)
+        self.assertIs(op._inputs(aligned)[0], aligned)
+
+        quantized = torch.arange(64, dtype=torch.int8).expand(3, 64)
+        scale = torch.tensor([0.25]).expand(3)
+        data, scales = op._inputs(PreparedLinearInput(quantized, scale, torch.bfloat16))
+        torch.testing.assert_close(data, quantized)
+        torch.testing.assert_close(scales, scale)
+        self.assertTrue(data.is_contiguous() and scales.is_contiguous())
+
+    def test_prepared_dynamic_uses_per_token_scales_and_falls_back_for_unsupported_inputs(self):
+        layer = self.make_layer(dynamic=True)
+        context = OProjContext()
+        context.workspace = torch.empty(0)
+        layer.custom_op = W8A8OProjAllReduceOp(layer, "dynamic", context)
+
+        def fused(x, weight, scale, offset, deq, bias, out, *args):
+            out.copy_(scale[:, None])
+
+        with (
+            patch.object(context, "is_decode", return_value=True),
+            patch.object(torch.ops._C_ascend, "o_proj_allreduce", side_effect=fused, create=True),
+            patch.object(linear_op, "tensor_model_parallel_all_reduce", side_effect=lambda x: x * 2) as reduce,
+        ):
+            for m in (1, 3, 8):
+                with self.subTest(m=m):
+                    scale = torch.arange(1, m + 1, dtype=torch.float32) / 4
+                    x = PreparedLinearInput(torch.ones(m, 64, dtype=torch.int8), scale, torch.bfloat16)
+                    output, bias = layer(x)
+                    torch.testing.assert_close(output, scale.bfloat16()[:, None].expand(m, 256))
+                    self.assertIsNone(bias)
+            reduce.assert_not_called()
+            for m, scale in ((9, torch.ones(9)), (8, torch.ones(1)), (8, torch.ones(8, dtype=torch.float16))):
+                with (
+                    self.subTest(m=m, scale=scale),
+                    patch.object(layer.quant_method, "apply", return_value=torch.ones(m, 256)),
+                ):
+                    x = PreparedLinearInput(torch.ones(m, 64, dtype=torch.int8), scale, torch.bfloat16)
+                    output, _ = layer(x)
+                    torch.testing.assert_close(output, torch.full((m, 256), 2.0))
 
 
 class TestPrequantizedInput(unittest.TestCase):
