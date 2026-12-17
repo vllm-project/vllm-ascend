@@ -12,6 +12,17 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.sparse_index_remap import remap_sparse_indices_triton
 
 
+@torch.inference_mode()
+def test_remap_int64_preserves_word_bits():
+    # The words include FP32 NaN and negative-zero encodings. They are raw
+    # index bits, including the sign bit of the low word, throughout gather.
+    ids = [0x7F800001_FFFFFFFF, 0x80000000, 0x12345678_7FC00001, torch.iinfo(torch.int64).max]
+    source = torch.tensor([[-1, ids[0], -2, *ids[1:], ids[0], -1]], dtype=torch.int64)
+    expected = torch.tensor([[*ids, ids[0], -1, -1, -1]], dtype=torch.int64)
+    actual = remap_sparse_indices_triton(source.npu(), dcp_size=1, dcp_rank=0, interleave_size=1)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
 def _torch_reference(topk_indices: torch.Tensor, dcp_size: int, dcp_rank: int, interleave_size: int) -> torch.Tensor:
     """Independent reference: same fp32 math as sfa_cp._remap_sparse_indices."""
     topk_count = topk_indices.shape[-1]
