@@ -107,11 +107,6 @@ class DeepseekV41ViT(DeepseekV4ViT):
         self.blocks = nn.ModuleList([DeepseekV41VisionBlock(config) for _ in range(config.vision_n_layers)])
         self.norm = RMSNorm(config.vision_dim, eps=1e-6, dtype=torch.float32)
 
-    def enable_mm_device_normalize(self) -> None:
-        from vllm_ascend.ops.v41_input_norm import V41LutNorm
-
-        self.patch_embed.input_norm = V41LutNorm(self.patch_embed.proj.weight.device)
-
     def forward(self, patches: torch.Tensor, n_vit_h: int, n_vit_w: int) -> torch.Tensor:
         x = self.patch_embed(patches)
         cos, sin = get_vision_cos_sin(n_vit_h, n_vit_w, self.rope_dim, self.rope_theta)
