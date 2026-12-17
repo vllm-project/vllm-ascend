@@ -2,10 +2,9 @@ pr: 26534
 entries:
   - category: performance
     text: >-
-      Qwen4Exp now uses less communication for single-request prefills without
-      padding on four A3 NPUs with TP2, PCP2, eager mode, expert parallelism
-      and FlashComm1. In BF16 Qwen4-35B-A3B tests at concurrency 1, mean time
-      to first token fell by 3.4% for 16,384 input tokens and 3.0% for 131,072
-      input tokens. No configuration changes are required.
+      Qwen4Exp can now gather prefill inputs in one collective instead of two
+      on A3 with TP2, prefill context parallelism, DCP1, eager mode and
+      sequence-parallel MoE. This applies to single requests with evenly
+      split chunks and no padding. No configuration changes are required.
     model: Qwen4Exp
     hardware: [A3]

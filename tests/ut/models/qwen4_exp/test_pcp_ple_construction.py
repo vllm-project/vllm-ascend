@@ -137,12 +137,11 @@ def test_ple_construction_and_registration(monkeypatch, dp, pcp, expected):
     assert backbone.layers[1].ple is None
 
 
-@pytest.mark.parametrize("local_gdn", [False, True])
-def test_gdn_ordered_gather_owns_sp_only_for_gdn(monkeypatch, local_gdn):
-    config = SimpleNamespace(
+def _gdn_config(pcp):
+    return SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=2,
-            prefill_context_parallel_size=2,
+            prefill_context_parallel_size=pcp,
             decode_context_parallel_size=1,
             enable_hc_sp=True,
             use_sequence_parallel_moe=True,
@@ -153,20 +152,44 @@ def test_gdn_ordered_gather_owns_sp_only_for_gdn(monkeypatch, local_gdn):
             hf_text_config=SimpleNamespace(
                 layer_types=["linear_attention", "indexed_attention"],
                 linear_num_key_heads=16,
-                linear_num_value_heads=24,
+                linear_num_value_heads=32,
             ),
         ),
         lora_config=None,
     )
-    head = SimpleNamespace(group_ranks=[list(range(4)), list(range(4, 8))])
-    ordered = SimpleNamespace(device_group=object(), ranks=[4, 6, 7, 5])
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tensor_parallel_size", 4),
+        ("decode_context_parallel_size", 2),
+        ("use_sequence_parallel_moe", False),
+        ("use_ubatching", True),
+    ],
+)
+def test_gdn_preserves_decoder_sp_for_unsupported_config(field, value):
+    config = _gdn_config(2)
+    setattr(config.parallel_config, field, value)
+    assert not model._can_gather_gdn_shards_in_order(config)
+
+
+@pytest.mark.parametrize("local_gdn", [False, True])
+@pytest.mark.parametrize("pcp", [2, 4, 8])
+def test_gdn_ordered_gather_owns_sp_only_for_gdn(monkeypatch, local_gdn, pcp):
+    config = _gdn_config(pcp)
+    size = 2 * pcp
+    physical = [list(range(size)), list(range(size, 2 * size))]
+    expected = [ranks[::2] + ranks[1::2][::-1] for ranks in physical]
+    head = SimpleNamespace(group_ranks=physical, ranks=physical[1])
+    ordered = SimpleNamespace(device_group=object(), ranks=expected[1])
     qsa = SimpleNamespace(use_hc_sequence_parallel=True)
     recurrent = SimpleNamespace(linear_attn=SimpleNamespace(), use_hc_sequence_parallel=True)
     create = Mock(return_value=ordered)
 
     def init_layers(self, **kwargs):
         torch.nn.Module.__init__(self)
-        create.assert_called_once_with([[0, 2, 3, 1], [4, 6, 7, 5]], 0, "hccl", group_name="gdn_input")
+        create.assert_called_once_with(expected, 0, "hccl", group_name="gdn_input")
         self.layers = [recurrent, qsa] if local_gdn else [qsa]
         self.start_layer, self.end_layer = 0, len(self.layers)
 
@@ -186,9 +209,10 @@ def test_gdn_ordered_gather_owns_sp_only_for_gdn(monkeypatch, local_gdn):
         assert recurrent.linear_attn.gdn_input_group is ordered
 
 
-def test_gdn_input_rejects_sorted_group(monkeypatch):
-    head = SimpleNamespace(group_ranks=[list(range(4))])
-    ordered = SimpleNamespace(device_group=object(), ranks=[0, 2, 3, 1])
+@pytest.mark.parametrize("coordinator_sorted", [False, True])
+def test_gdn_input_rejects_sorted_group(monkeypatch, coordinator_sorted):
+    head = SimpleNamespace(group_ranks=[list(range(4))], ranks=list(range(4)))
+    ordered = SimpleNamespace(device_group=object(), ranks=list(range(4)) if coordinator_sorted else [0, 2, 3, 1])
     monkeypatch.setattr(head_parallel, "get_world_group", lambda: SimpleNamespace(local_rank=0, backend="hccl"))
     monkeypatch.setattr(head_parallel, "init_model_parallel_group", Mock(return_value=ordered))
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda pg: list(range(4)))

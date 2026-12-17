@@ -1639,19 +1639,18 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
     def _attach_pcp(self, metadata, context):
         metadata = super()._attach_pcp(metadata, context)
-        # For a single unpadded prefill DualChunkSwap splits the request
-        # into four equal contiguous chunks. Multiple requests interleave them.
+        # The manager verified the restore order. Check the final padded
+        # extent here, after the runner and GDN have classified this step.
+        width = getattr(context, "dual_chunk_size", None)
         metadata.pcp_ordered_gather = (
-            context is not None
+            width is not None
+            and self.head_parallel_size == 2 * self.pcp_size
             and context.local_token_indices is not None
-            and self.pcp_size == 2
-            and self.head_parallel_size == 4
             and context.global_batch.num_reqs == 1
             and metadata.num_prefills == 1
-            and metadata.num_decodes == 0
-            and metadata.num_spec_decodes == 0
-            and 0 < metadata.num_actual_tokens == context.global_batch.num_tokens
-            and metadata.num_actual_tokens == metadata.pcp_restore_idx.numel() == metadata.pcp_scatter_idx.numel()
+            and metadata.num_decodes == metadata.num_spec_decodes == 0
+            and context.local_num_tokens == 2 * width
+            and metadata.num_actual_tokens == context.global_batch.num_tokens == metadata.pcp_restore_idx.numel()
         )
         return metadata
 

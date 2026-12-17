@@ -10,6 +10,8 @@ from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, i
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_ascend.utils import dual_chunk_rank_order
+
 
 def create_head_parallel_group() -> GroupCoordinator:
     """Create the model-owned PCP x TP group in the same order on every rank."""
@@ -28,13 +30,13 @@ def create_head_parallel_group() -> GroupCoordinator:
 
 
 def create_gdn_input_group(head_group: GroupCoordinator) -> GroupCoordinator:
-    """Gather one balanced PCP2 x TP2 prefill in request order on each PP stage."""
-    # DualChunkSwap assigns [A, D] and [B, C]. TP sequence parallelism
-    # splits each pair in half. Never change head ownership or the output group.
-    groups = [[a, b, c, d] for a, d, b, c in head_group.group_ranks]
+    """Gather one balanced TP2 prefill in request order on each PP stage."""
+    order = dual_chunk_rank_order(len(head_group.ranks) // 2)
+    groups = [[ranks[i] for i in order] for ranks in head_group.group_ranks]
+    expected = [head_group.ranks[i] for i in order]
     world = get_world_group()
     group = init_model_parallel_group(groups, world.local_rank, world.backend, group_name="gdn_input")
-    if torch.distributed.get_process_group_ranks(group.device_group) != group.ranks:
+    if group.ranks != expected or torch.distributed.get_process_group_ranks(group.device_group) != expected:
         raise RuntimeError("GDN input group did not preserve PCP chunk order")
     return group
 

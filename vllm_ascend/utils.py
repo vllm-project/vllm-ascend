@@ -99,6 +99,13 @@ _CUSTOM_OP_BASE_DIR = (
 _IS_ROT_WEIGHT_USED = None
 
 
+def dual_chunk_rank_order(pcp_size: int) -> tuple[int, ...]:
+    """Physical TP2 shard positions in logical DualChunkSwap order."""
+    # PCP rank r owns the r-th head and the r-th tail counted from the end.
+    num_chunks = 2 * pcp_size
+    return (*range(0, num_chunks, 2), *range(num_chunks - 1, 0, -2))
+
+
 def get_max_replicated_pcp_prefill(pcp_size: int) -> int:
     """Largest prefill that cannot give each rank a full head and a nonempty tail."""
     # At 3P - 1 tokens the P heads take 2P tokens, leaving only P - 1 tails.

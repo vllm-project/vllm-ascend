@@ -3027,7 +3027,10 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     assert not builder._can_pad_spec_decode(4, 16)
 
 
-@pytest.mark.parametrize("case", ["aligned", "pcp_pad", "tp_pad", "multi", "decode", "spec", "dummy", "no_context"])
+@pytest.mark.parametrize(
+    "case",
+    ["aligned", "unverified", "wrong_width", "pcp_pad", "tp_pad", "multi", "decode", "spec", "dummy", "no_context"],
+)
 def test_gdn_ordered_input_layout(case):
     cls = ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder
     builder = cls.__new__(cls)
@@ -3040,6 +3043,7 @@ def test_gdn_ordered_input_layout(case):
     rows = (n + 1) // 2
     ctx = SimpleNamespace(
         local_num_tokens=rows,
+        dual_chunk_size={"unverified": None, "wrong_width": 1}.get(case, 2),
         global_batch=SimpleNamespace(num_tokens=n, num_reqs=2 if case == "multi" else 1),
         hidden_restore_idx=torch.tensor([0, 1, 4, 5, 6, 7, 2, 3]) if n == 8 else torch.arange(n),
         local_token_indices=None if case == "dummy" else torch.arange(rows),

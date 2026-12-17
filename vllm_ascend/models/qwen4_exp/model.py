@@ -140,6 +140,20 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _can_gather_gdn_shards_in_order(vllm_config: VllmConfig) -> bool:
+    # TP2 assigns one half of each PCP pair to each TP rank. Without MoE SP
+    # the decoder also needs its HC collectives around the MLP.
+    parallel = vllm_config.parallel_config
+    return (
+        parallel.tensor_parallel_size == 2
+        and parallel.decode_context_parallel_size == 1
+        and parallel.use_sequence_parallel_moe
+        and not parallel.use_ubatching
+        and vllm_config.model_config.enforce_eager
+        and vllm_config.lora_config is None
+    )
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -149,6 +163,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         head_parallel_group = None
         input_group = None
         if use_pcp:
+            from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
             from vllm_ascend.ops.head_parallel import (
                 create_gdn_input_group,
                 create_head_parallel_group,
@@ -167,15 +182,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 and "linear_attention" in text_config.layer_types
             ):
                 head_parallel_group = create_head_parallel_group()
-                if (
-                    parallel.prefill_context_parallel_size == 2
-                    and parallel.tensor_parallel_size == 2
-                    and parallel.decode_context_parallel_size == 1
-                    and parallel.use_sequence_parallel_moe
-                    and not parallel.use_ubatching
-                    and vllm_config.model_config.enforce_eager
-                    and vllm_config.lora_config is None
-                ):
+                if _can_gather_gdn_shards_in_order(vllm_config):
                     input_group = create_gdn_input_group(head_parallel_group)
         # PCP has separate cache and graph paths. Keep its scratch buffers private.
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
@@ -188,20 +195,18 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
         for layer in model_layers:
-            if hasattr(layer, "linear_attn"):
-                layer.linear_attn.use_contiguous_conv_indices = True
-                layer.linear_attn.use_packed_gdn = True
-        if use_pcp:
-            from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
-
-            for layer in model_layers:
-                if hasattr(layer, "linear_attn"):
-                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel, head_parallel_group=self._head_parallel_group)
-                    if input_group is not None:
-                        # With SP MoE the decoder's HC flag only wraps attention.
-                        # GDN now consumes and returns the SP shard itself.
-                        layer.linear_attn.gdn_input_group = input_group
-                        layer.use_hc_sequence_parallel = False
+            if not hasattr(layer, "linear_attn"):
+                continue
+            attn = layer.linear_attn
+            attn.use_contiguous_conv_indices = True
+            attn.use_packed_gdn = True
+            if use_pcp:
+                shard_gdn_heads_over_pcp(attn, parallel, head_parallel_group=head_parallel_group)
+            if input_group is not None:
+                # With SP MoE the decoder's HC flag only wraps attention.
+                # GDN now consumes and returns the SP shard itself.
+                attn.gdn_input_group = input_group
+                layer.use_hc_sequence_parallel = False
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.

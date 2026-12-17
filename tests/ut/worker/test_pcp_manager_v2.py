@@ -42,9 +42,11 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_cp_max_num_reqs,
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNPCPMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+from vllm_ascend.utils import dual_chunk_rank_order
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -169,6 +171,59 @@ def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
     )
     block_tables.gather_block_tables = lambda idx, n: tuple(table[:n] for table in block_tables.input_block_tables)
     return block_tables
+
+
+@pytest.mark.parametrize("pcp_size", [2, 4, 8])
+def test_gdn_order_matches_every_restore_and_scatter_row(pcp_size):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config = ParallelConfig(tensor_parallel_size=2, prefill_context_parallel_size=pcp_size)
+    manager = _make_factory_pcp_manager(config, 0, block_tables=_cpu_block_tables())
+    builder = object.__new__(AscendGDNPCPMetadataBuilder)
+    builder.pcp_size, builder.head_parallel_size, builder.pcp_rank = pcp_size, 2 * pcp_size, 0
+    builder._pcp_logical_idx = torch.arange(64)
+    for name in ("restore", "local", "scatter"):
+        setattr(builder, f"_pcp_{name}_idx", torch.empty(64, dtype=torch.long))
+        setattr(builder, f"_pcp_{name}_mask", torch.empty(64, dtype=torch.bool))
+    # Reuse the manager to verify that a rejected step cannot inherit a previous match.
+    for counts, expected_width in (([32], 16 // pcp_size), ([31], None), ([16, 16], None), ([48], 24 // pcp_size)):
+        batch = _make_policy_batch(counts, [True] * len(counts))
+        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+            _partition_batch(manager, batch)
+        context = manager.build_attention_context()
+        assert context.dual_chunk_size == expected_width
+        metadata = SimpleNamespace(
+            num_actual_tokens=sum(counts), num_prefills=len(counts), num_decodes=0, num_spec_decodes=0
+        )
+        md = builder._attach_pcp(metadata, context)
+        assert md.pcp_ordered_gather is (expected_width is not None)
+        if expected_width is not None:
+            order = torch.tensor(dual_chunk_rank_order(pcp_size))
+            rows = torch.arange(sum(counts)).view(-1, expected_width)
+            assert md.pcp_restore_mask.all() and md.pcp_scatter_mask.all()
+            torch.testing.assert_close(md.pcp_restore_idx, rows[order].flatten())
+            torch.testing.assert_close(md.pcp_scatter_idx, rows[order.argsort()].flatten())
+
+
+@pytest.mark.parametrize("wrong_slice", ["global_batch_slice", "rank_local_batch_slice"])
+def test_gdn_rejects_same_length_permutation_on_another_rank(wrong_slice):
+    manager = _make_factory_pcp_manager(_make_pcp_config(CUDAGraphMode.NONE), 0, block_tables=_cpu_block_tables())
+    original = manager._get_rank_segments
+
+    def swap_segments(rank, *args):
+        segments = original(rank, *args)
+        if rank == 1:
+            segments = [
+                replace(segment, **{wrong_slice: getattr(other, wrong_slice)})
+                for segment, other in zip(segments, reversed(segments), strict=True)
+            ]
+        return segments
+
+    with (
+        patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
+        patch.object(manager, "_get_rank_segments", side_effect=swap_segments),
+    ):
+        _partition_batch(manager, _make_policy_batch([32], [True]))
+    assert manager.build_attention_context().dual_chunk_size is None
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])
