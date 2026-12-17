@@ -394,6 +394,12 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
             return super()._attach_pcp(metadata, context)
 
         width = self.compilation_config.static_forward_context[self.layer_names[0]].conv_state_len
+        # Count one final window per request and one initial window per local segment.
+        # Use the largest rank so every peer makes the same collective choice.
+        window_rows = (num_reqs + max(map(len, segments))) * width
+        if window_rows >= context.global_batch.num_tokens:
+            return super()._attach_pcp(metadata, context)
+
         # Only a segment's last W inputs can occur in a later window. Keep
         # the first copy of replicated tokens, just like hidden_restore_idx.
         send_rows: list[list[int]] = [[] for _ in segments]

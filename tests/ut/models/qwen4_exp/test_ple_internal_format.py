@@ -216,7 +216,7 @@ def _ple_pcp_batches(monkeypatch, layer, lengths, pcp, dcp=1):
 def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
     torch.manual_seed(0)
     # Long dual chunks, short new and resumed requests, and a null block.
-    lengths = [49, 7, 5, 4]
+    lengths = [97, 7, 5, 4]
     state = torch.randn(4, 12, 4)
     layer: SimpleNamespace = _make_ple_layer(
         state.clone(), lambda **kw: ple.Qwen4ExpPLELayer._short_conv_dilated_dispatch(layer, **kw)
@@ -278,7 +278,8 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
     assert group.all_gather.call_count == 2
 
 
-@pytest.mark.parametrize("lengths", [[1, 50], [7]])
+# [5, 49] needs 45 window rows on rank 0 and 54 on rank 1. Both must fall back.
+@pytest.mark.parametrize("lengths", [[1, 50], [32], [5, 49]])
 def test_pcp_prefill_keeps_global_layout_for_mixed_or_short_batch(monkeypatch, lengths):
     layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
     for context, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 2):
