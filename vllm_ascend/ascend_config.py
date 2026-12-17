@@ -940,6 +940,7 @@ class AscendConfig:
     ascend_log_path: str = dataclasses.field(default_factory=lambda: _DEFAULT_ASCEND_LOG_PATH)
     ascend_log_config: AscendLogConfig = dataclasses.field(default_factory=AscendLogConfig)
     dump_config_path: str | None = None
+    dump_startup: bool = False
     runtime_config_path: str | None = None
     runtime_config_hot_reload: bool = False
     # Runtime object constructed in init_ascend_config (not from additional_config dict).
@@ -1053,6 +1054,11 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.dump_startup:
+            if not self.dump_config_path:
+                raise ValueError("dump_startup requires dump_config or dump_config_path.")
+            if vc.is_mm_encoder_only:
+                raise ValueError("dump_startup is not supported for encoder-only serving.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
