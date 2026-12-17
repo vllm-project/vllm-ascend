@@ -29,6 +29,10 @@ from vllm_ascend.utils import maybe_trans_nz
 
 class AscendUnquantizedEmbeddingMethod310(UnquantizedEmbeddingMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Only the standard 310P embedding is known to use ND lookup exclusively.
+        if type(layer) is AscendVocabParallelEmbedding310:
+            layer.weight_nz = None
+            return
         layer.weight_nz = maybe_trans_nz(layer.weight)
 
     def apply(
@@ -37,7 +41,10 @@ class AscendUnquantizedEmbeddingMethod310(UnquantizedEmbeddingMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return F.linear(x, layer.weight_nz, bias)
+        weight = getattr(layer, "weight_nz", None)
+        if weight is None:
+            weight = layer.weight
+        return F.linear(x, weight, bias)
 
 
 class AscendVocabParallelEmbedding310(AscendVocabParallelEmbedding):
