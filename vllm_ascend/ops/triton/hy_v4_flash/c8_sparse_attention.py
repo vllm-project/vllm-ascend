@@ -169,9 +169,12 @@ def _read_c8_rows(
     else:
         position = tl.load(positions + i, in_bounds, -1)
         live = in_bounds & (position >= 0)
+    # Ascend may issue the GM read before applying the mask. Keep invalid
+    # lanes in bounds for both the page table and the packed cache.
+    position = tl.where(live, position, 0)
     table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
     if TABLE_ROW_STRIDE:
-        table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
+        table_offset += tl.where(live, i // POSITIONS_PER_REQUEST, 0) * TABLE_ROW_STRIDE
     page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
     slot = page * PAGE_SIZE + position % PAGE_SIZE
     lane = tl.arange(0, LATENT)
@@ -487,6 +490,8 @@ def _read_c8_qk(
     head = tl.arange(0, HEAD_TILE)
     position = tl.load(positions + qi * TOPK + row, row < TOPK, -1)
     live = position >= 0
+    # Padding and partial tiles must never form a negative cache offset.
+    position = tl.where(live, position, 0)
     page = tl.load(block_table + position // PAGE_SIZE, live, 0).to(tl.int64)
     slot = page * PAGE_SIZE + position % PAGE_SIZE
     q_base = (qi * HEADS + head[:, None]) * (LATENT + ROPE)
