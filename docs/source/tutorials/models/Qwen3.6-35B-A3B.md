@@ -552,7 +552,7 @@ After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` i
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-cd /workspace/vllm-ascend/examples/disaggregated_prefill_v1
+cd /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1
 LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
 
 python3 load_balance_proxy_server_example.py \
