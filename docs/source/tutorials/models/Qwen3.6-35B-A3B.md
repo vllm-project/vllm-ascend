@@ -1056,11 +1056,18 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 4. Clear the local NPU prefix caches on all Prefill endpoints. Set
    `LOCAL_SERVICE_IP` to the worker service IP. Set `prefill_ports=(30060)`
    for 950DT. The `reset_external=false` flag preserves the shared DRAM pool.
+   If a reset fails, wait for in-flight requests and KV transfers to finish
+   before retrying this block.
 
     ```bash
     prefill_ports=(30060 30061)
     for port in "${prefill_ports[@]}"; do
-      curl --noproxy '*' -fsS -X POST "http://$LOCAL_SERVICE_IP:$port/reset_prefix_cache?reset_external=false" || exit 1
+      if ! response=$(curl --noproxy '*' -fsS -X POST \
+        "http://$LOCAL_SERVICE_IP:$port/reset_prefix_cache?reset_external=false") ||
+        ! python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("success") is not True)' <<< "$response"; then
+        printf 'Prefix cache reset failed on port %s.\n' "$port" >&2
+        exit 1
+      fi
     done
     ```
 
@@ -1106,12 +1113,17 @@ Refer to [Using lm_eval](../../developer_guide/evaluation/using_lm_eval.md) for 
 
 Set `model` to the server's `--served-model-name`. Set `TOKENIZER_PATH` to the directory on the machine running `lm_eval` that contains the tokenizer files for the served checkpoint from Section 3.1. For example, when using mounted W4A8C8 weights for A3 PD in Section 5.3, use the local checkpoint directory, such as `/mnt/weight/Qwen3.6-35B-A3B-w4a8c8`.
 
+For A3 PD, set `LOCAL_SERVICE_IP` to the Pull proxy's service IP from
+[Section 5.3.3](#533-proxy-and-functional-verification). For other deployments,
+adjust the host and port to match the serving endpoint.
+
 ```shell
+LOCAL_SERVICE_IP="<LOCAL_SERVICE_IP>"
 TOKENIZER_PATH="/path/to/local/checkpoint"
 
 lm_eval \
   --model local-completions \
-  --model_args "model=qwen3.6,tokenizer=${TOKENIZER_PATH},tokenizer_backend=huggingface,base_url=http://127.0.0.1:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
+  --model_args "model=qwen3.6,tokenizer=${TOKENIZER_PATH},tokenizer_backend=huggingface,base_url=http://${LOCAL_SERVICE_IP}:8000/v1/completions,tokenized_requests=False,trust_remote_code=True" \
   --tasks gsm8k \
   --output_path ./
 ```
