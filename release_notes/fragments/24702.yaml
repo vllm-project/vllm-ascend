@@ -1,0 +1,5 @@
+pr: 24702
+entries:
+  - category: performance
+    text: >-
+      On A5, SFA indexer batches with at least 128 BF16 keys of width 128 in a 160-column packed projection can normalize the key view directly, avoiding its separate contiguous copy. Other shapes and devices retain their existing path; no configuration change is required.
