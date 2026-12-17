@@ -877,6 +877,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 # the checkpoint. Skip them.
                 continue
 
+            # Skip both halves of a non-local FP8 pair before buffering either.
+            if "indexer.wk." in name and is_pp_missing_parameter(name, self):
+                continue
+
             # Handle FP8 indexer WK: dequantize to BF16 for fusion with
             # weights_proj into wk_weights_proj.
             if _try_load_fp8_indexer_wk(

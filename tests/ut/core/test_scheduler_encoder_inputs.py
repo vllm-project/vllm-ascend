@@ -403,6 +403,37 @@ def test_waiting_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     assert manager.get_cached_input_ids(request) == set()
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #72409 tracks new running encoder hits on main")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("kv_exhausted", [False, True])
+def test_running_zero_tokens_releases_only_new_hits(scheduler_cls, kv_exhausted):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.max_num_scheduled_tokens = 1
+    scheduler.num_prefill_lookahead = 0
+    manager = scheduler.encoder_cache_manager
+    running = _image_request([("prior", 2), ("next", 1)], "running", prompt_tokens=4)
+    scheduler.add_request(running)
+    assert scheduler.schedule().num_scheduled_tokens == {"running": 1}
+    assert manager.get_cached_input_ids(running) == {0}
+
+    scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
+    owner = _image_request([("next", 1)], "owner")
+    manager.allocate(owner, 0)
+    manager.free(owner)
+    with (
+        patch.object(manager, "check_and_update_cache", wraps=manager.check_and_update_cache) as lookup,
+        patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None) as allocate,
+        patch.object(scheduler, "_request_blocks_can_be_freed", return_value=False),
+    ):
+        output = scheduler.schedule()
+    assert allocate.call_count == int(kv_exhausted)
+    lookup.assert_any_call(running, 1)
+    assert running.status == RequestStatus.RUNNING
+    assert not output.num_scheduled_tokens
+    assert manager.get_cached_input_ids(running) == {0}
+    assert "next" in manager.freeable
+
+
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 def test_running_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
     scheduler = _make_scheduler(scheduler_cls)

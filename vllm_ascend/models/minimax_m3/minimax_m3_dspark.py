@@ -193,6 +193,12 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
         if self.quant_config is None:
             super()._build_fused_kv_buffers()
 
+    def context_kv_modules(self) -> list[nn.Module]:
+        # The quantized writer reads packed per-layer weights without fused buffers.
+        if self.quant_config is not None:
+            return [self]
+        return super().context_kv_modules()
+
     def precompute_and_store_context_kv(self, context_states, context_positions, context_slot_mapping=None):
         # Use the actual norm modules (including Gemma's +1) and assign RoPE's
         # returned output. This remains correct for out-of-place NPU RoPE.

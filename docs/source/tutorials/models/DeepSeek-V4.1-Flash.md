@@ -3440,13 +3440,17 @@ and endpoints.
 --prefiller-ports {7100..7115} \
 ```
 
-### 9.3 DeepSelect for C1/C2 decode indexing
+### 9.3 DeepSelect for C1/C2 indexing
 
 On Ascend 950, use `--sparse-indexer-topk-backend deep_select`
 to select the optional C1/C2 MQA path. Install the `deep-select-ascend` wheel
 from [deep-build](https://github.com/vllm-ascend/deep-build) in the A5 image. The
 MQA path also requires the matching Ascend DeepGEMM runtime and PP=PCP=DCP=1.
 With multiple pipeline stages or context parallelism enabled, the indexer uses QLI/QSLI.
+
+For disaggregated serving, set this option on the Prefill worker to enable
+MQA and DeepSelect for eager, causal Prefill-only batches. C2 can use
+non-paged MQA for long batches. Mixed Prefill/Decode batches use QLI/QSLI.
 
 vLLM Ascend includes the C1 candidate-block kernels from
 [DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e).

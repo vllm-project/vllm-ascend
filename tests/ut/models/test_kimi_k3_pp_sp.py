@@ -688,7 +688,7 @@ def test_draft_mapper_reuses_upstream_rules(owns_embed):
     assert (selected is mapper) is not owns_embed
 
 
-def initialize_pp_cpu_count_sync(runner):
+def initialize_pp_cpu_count_sync(runner, scheduled_tokens):
     tree = ast.parse((ROOT / "vllm_ascend/worker/v2/model_runner.py").read_text())
     runner_cls = next(node for node in tree.body if getattr(node, "name", None) == "NPUModelRunner")
     assert isinstance(runner_cls, ast.ClassDef)
@@ -702,7 +702,11 @@ def initialize_pp_cpu_count_sync(runner):
             isinstance(target, ast.Attribute) and target.attr == "sync_spec_pp_cpu_counts" for target in node.targets
         )
     )
-    exec(compile(ast.Module(body=[assignment], type_ignores=[]), "model_runner.py", "exec"), {"self": runner})
+    namespace: dict[str, Any] = {
+        "self": runner,
+        "vllm_config": SimpleNamespace(num_scheduled_spec_tokens=scheduled_tokens),
+    }
+    exec(compile(ast.Module(body=[assignment], type_ignores=[]), "model_runner.py", "exec"), namespace)
 
 
 @pytest.mark.parametrize(
@@ -718,16 +722,15 @@ def initialize_pp_cpu_count_sync(runner):
         "Qwen3ForCausalLM",
     ],
 )
-@pytest.mark.parametrize("use_pp,num_speculative_steps", [(False, 0), (False, 7), (True, 0), (True, 7)])
-def test_pp_cpu_count_sync_is_scoped(architecture, use_pp, num_speculative_steps):
+@pytest.mark.parametrize("use_pp,scheduled_tokens", [(False, 0), (False, 7), (True, 0), (True, 7)])
+def test_pp_cpu_count_sync_is_scoped(architecture, use_pp, scheduled_tokens):
+    # Context-only workers configure a draft width but schedule zero tokens.
     runner = SimpleNamespace(
-        use_pp=use_pp,
-        num_speculative_steps=num_speculative_steps,
-        model_config=SimpleNamespace(architecture=architecture),
+        use_pp=use_pp, model_config=SimpleNamespace(architecture=architecture), num_speculative_steps=7
     )
-    initialize_pp_cpu_count_sync(runner)
+    initialize_pp_cpu_count_sync(runner, scheduled_tokens)
     enabled = architecture.startswith("Kimi") or architecture == "Qwen3_5ForConditionalGeneration"
-    assert runner.sync_spec_pp_cpu_counts is (enabled and use_pp and num_speculative_steps > 0)
+    assert runner.sync_spec_pp_cpu_counts is (enabled and use_pp and scheduled_tokens > 0)
 
 
 @pytest.mark.parametrize("architecture", ["KimiK3ForCausalLM", "DeepseekV4ForCausalLM"])
@@ -794,11 +797,10 @@ def test_host_positions_after_rejection_or_chunk(
     runner.use_pp = use_pp
     runner.is_last_pp_rank = not use_pp
     runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
-    runner.num_speculative_steps = num_speculative_steps
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
     )
-    initialize_pp_cpu_count_sync(runner)
+    initialize_pp_cpu_count_sync(runner, num_speculative_steps)
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r": 0},
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([19])),
