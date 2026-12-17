@@ -291,8 +291,12 @@ a3-560t:
         config_base_path: tests/SIT/cases/models/configs/Qwen
 
 a5:
-#  multi_node:
-#    test_config:
+  multi_node:
+    test_config:
+      - name: Qwen3.6-35B-A3B-w8a8c8-mxfp8-1P1D-128k-1k-prefix90-bs42
+        config_file_path: Qwen3.6-35B-A3B-w8a8c8-mxfp8-1P1D-128k-1k-prefix90-bs42.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
+        size: 2
 #      - name: DeepSeek-V4.1-Flash-A5-PD
 #        config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
 #        config_base_path: tests/SIT/cases/models/configs/DeepSeek
@@ -386,3 +390,4 @@ a5:
         os: linux-aarch64-a5-fed-8
         config_file_path: Step3_7_Flash_W8A8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Step
+
