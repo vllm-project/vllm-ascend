@@ -70,8 +70,11 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
     if kind == "mtp":
+        spec.supports_decode_metadata_update = False
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
+    else:
+        spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False)
     spec.attn_architecture = architecture
     spec.attn_backends = {"draft.layer": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend}
     if kind in ("dspark", "dflash"):
@@ -306,7 +309,7 @@ def test_sfa_consumer_uses_device_local_lengths_and_ignores_cpu(monkeypatch):
     builder.device = torch.device("cpu")  # Device stand-in; no NPU kernels run.
     builder.dcp_local_seq_lens_buf = torch.empty(4, dtype=torch.int32)
     builder.decode_threshold = 4
-    builder.vllm_config = None
+    builder.vllm_config = SimpleNamespace(model_config=None, kv_transfer_config=None)
     monkeypatch.setattr(AscendSFADCPMetadataBuilder, "use_dcp", False, raising=False)
     monkeypatch.setattr(sfa_cp, "split_decodes_and_prefills", lambda *a, **kw: (4, 0, 4, 0))
     block_table = torch.zeros((4, 2), dtype=torch.int32)
@@ -498,7 +501,8 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
     # lengths before upstream builds metadata and dispatches the captured graph.
     device_lengths = spec.input_buffers.seq_lens
 
-    def prepare_inputs(*args):
+    def prepare_inputs(input_buffers, *args, **kwargs):
+        assert input_buffers is spec.input_buffers
         device_lengths[:2] = target[:2] + width - rejected
 
     monkeypatch.setattr(upstream_dflash, "prepare_dflash_inputs", prepare_inputs)

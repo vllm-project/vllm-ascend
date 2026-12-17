@@ -35,7 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.meta
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -102,7 +102,12 @@ class PreemptOffloadScheduler:
         logger.info(
             "PreemptOffloadScheduler: allocating %d CPU blocks (%.2f GB) for preempt offload, prefix caching=%s",
             self.num_cpu_blocks,
-            sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors) / (1024**3),
+            (
+                sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors)
+                if vllm_version_is("0.35.0")
+                else self.num_cpu_blocks * kv_cache_config.max_stage_bytes_per_block
+            )
+            / (1024**3),
             self.enable_offload_prefix_caching,
         )
 
@@ -189,17 +194,22 @@ class PreemptOffloadScheduler:
         from vllm.v1.kv_cache_interface import KVCacheConfig as KVCacheConfigCls
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
-        assert gpu_config.kv_cache_tensors
+        if vllm_version_is("0.35.0"):
+            assert gpu_config.kv_cache_tensors
         gpu_kv_cache_tensors = []
         for t in gpu_config.kv_cache_tensors:
             if get_kv_cache_tensor_layers(t):
                 gpu_kv_cache_tensors.append(t)
-        gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
         num_gpu_blocks = gpu_config.num_blocks
         if cpu_capacity_bytes is None:
             num_cpu_blocks = max(1, int(offload_host_memory_ratio * num_gpu_blocks))
-        else:
+        elif vllm_version_is("0.35.0"):
+            gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
             num_cpu_blocks = max(1, num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes)
+        else:
+            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+
+            num_cpu_blocks = num_offload_blocks(gpu_config, cpu_capacity_bytes)
         cpu_tensors = [
             KVCacheTensor(
                 size=t.size // num_gpu_blocks * num_cpu_blocks,
@@ -395,7 +405,7 @@ class PreemptOffloadScheduler:
                             waiting_for_store = True
                         else:
                             cpu_block = next(cpu_block_iter)
-                            cpu_block._block_hash = block_hash
+                            cpu_block.set_block_hash(block_hash, gpu_block.block_hash_num_tokens)
                             self._pending_hash_blocks[block_hash] = cpu_block
                             store_gpu_block_ids.append(gpu_block.block_id)
                             store_cpu_block_ids.append(cpu_block.block_id)
