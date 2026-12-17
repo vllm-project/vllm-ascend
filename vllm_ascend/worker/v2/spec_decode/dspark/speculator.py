@@ -344,7 +344,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
         # Let the first cat determine the promoted dtype. Reuse its storage
         # on the same stream, including for the shorter final chunk.
-        packed = None
+        packed: torch.Tensor | None = None
         for start in range(0, num_tokens, chunk_size):
             end = min(start + chunk_size, num_tokens)
             packed = torch.cat(
