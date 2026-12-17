@@ -20,6 +20,7 @@ variants:
     vram_minimum_gb: 345
     description: Hy4 Flash FP8 with BF16 compute and FP8 KV cache on eight Ascend 950DT NPUs.
     supported_hardware: [ascend_950dt]
+    supported_frontends: [python]
     supported_features: [spec_decoding]
     tp: 8
     install:
