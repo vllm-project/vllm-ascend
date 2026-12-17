@@ -41,6 +41,33 @@ def test_mooncake_entries_resolve_to_ordinary_and_compatible_implementations(mon
     assert "MooncakeSFAConnector" not in KVConnectorFactory._registry
 
 
+@pytest.mark.parametrize(
+    ("name", "use_layerwise"),
+    [("MooncakeLayerwiseConnector", "true"), ("MooncakeHybridConnector", "false")],
+)
+def test_legacy_mooncake_migration_warning(monkeypatch, name, use_layerwise):
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    from vllm_ascend.distributed.kv_transfer import register_connector
+
+    monkeypatch.setattr(KVConnectorFactory, "_registry", {})
+    register_connector()
+    connector = KVConnectorFactory.get_connector_class_by_name(name)
+    module = sys.modules[connector.__module__]
+    logger = Mock()
+    monkeypatch.setattr(module, "logger", logger)
+    monkeypatch.setattr(module, f"{connector.__name__}Scheduler", Mock())
+    monkeypatch.setattr(module, f"{connector.__name__}Worker", Mock())
+
+    connector(Mock(), KVConnectorRole.WORKER, Mock())
+    logger.warning_once.assert_not_called()
+    connector(Mock(), KVConnectorRole.SCHEDULER, Mock())
+    logger.warning_once.assert_called_once()
+    message = logger.warning_once.call_args.args[0]
+    assert name in message and "MooncakeConnectorV2" in message
+    assert f"kv_connector_extra_config.use_layerwise={use_layerwise}" in message
+
+
 @pytest.mark.parametrize("connector_name", ["MooncakePullConnector", "MooncakeSFACompatibleConnector"])
 def test_mooncake_class_name_roundtrips_metrics(monkeypatch, connector_name):
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector

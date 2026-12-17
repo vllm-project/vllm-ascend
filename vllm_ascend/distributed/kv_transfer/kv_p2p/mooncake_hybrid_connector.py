@@ -1298,6 +1298,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self._connector_metadata = MooncakeConnectorMetadata()
 
         if role == KVConnectorRole.SCHEDULER:
+            logger.warning_once(
+                "MooncakeHybridConnector is deprecated. Migrate both Prefill and Decode to "
+                "MooncakeConnectorV2 with kv_connector_extra_config.use_layerwise=false (the default)."
+            )
             self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
                 vllm_config, str(self.engine_id), kv_cache_config
             )
