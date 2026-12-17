@@ -12,7 +12,7 @@ MiniMax-M3.1-Flash is a multimodal Mixture-of-Experts model with approximately 4
 
 This document covers supported features, environment and model preparation, single-node deployment, PD separation, functional verification, accuracy and performance evaluation, performance tuning, and troubleshooting.
 
-MiniMax-M3.1-Flash was first supported in vLLM Ascend v0.32.0rc. This document is refreshed for MiniMax-M3.1-Flash based on vLLM Ascend v0.35.0rc1. Use the deployment image for your hardware from [Section 4](#4-installation).
+MiniMax-M3.1-Flash was first supported in vLLM Ascend v0.32.0rc. This document is refreshed for MiniMax-M3.1-Flash based on the vLLM Ascend `main` branch and the `v0.35.0rc1` branch. Use the deployment image for your hardware from [Section 4](#4-installation).
 
 The features described below are those enabled by the deployment commands in this guide. Refer to [Supported Features](#2-supported-features) for the model support matrix.
 
@@ -534,7 +534,7 @@ Monitor the role logs while weights load and graph capture completes. Startup du
 
 Use two Prefill hosts and four Decode hosts (1P1D), each with all eight NPUs and the W4A8 weights. This example uses the same W4A8 checkpoint as the two-node PD colocation example in [Section 5.2](#52-multi-node-deployment) and the A2 container in [Section 4.1](#41-docker-image-installation). Mount the checkpoint at `/models/MiniMax-M3.1-Flash-W4A8` in every container.
 
-Prefill uses DP1 × TP4 × PP4 as one engine across the two hosts. P1 is node rank 0, the rendezvous head, and the only host that starts the API server on port 8000; P2 is node rank 1 and adds `--headless`, so it joins the same distributed Prefill engine without opening an HTTP endpoint. The proxy therefore registers the P1 Prefill endpoint only. Both Prefill roles set `enable_fused_mc2=2`, so every Prefill and Decode container requires `cann_ops_transformer` ([Section 3.3](#33-megamooe-dependency)). Decode uses one global DP8 × TP4 × PP1 group across the four hosts: each host runs two DP ranks, each rank is one TP4 replica on four local NPUs, and D1 is the DP master. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints.
+Prefill uses DP1 × TP4 × PP4 as one engine across the two hosts. P1 is node rank 0, the rendezvous head, and the only host that starts the API server on port 8000; P2 is node rank 1 and adds `--headless`, so it joins the same distributed Prefill engine without opening an HTTP endpoint. The proxy therefore registers the P1 Prefill endpoint only. Both Prefill and Decode roles set `enable_fused_mc2=2`, so every Prefill and Decode container requires `cann_ops_transformer` ([Section 3.3](#33-megamooe-dependency)). Decode uses one global DP8 × TP4 × PP1 group across the four hosts: each host runs two DP ranks, each rank is one TP4 replica on four local NPUs, and D1 is the DP master. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints.
 
 The following values match the scripts below and summarize the host-specific settings.
 
