@@ -14,6 +14,28 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 _INT8_VALUE_MIN = -128.0
 
 
+@triton.jit
+def _strict_k_round(x, scale):
+    # For BF16 inputs and |x/scale| <= 127, an approximate quotient
+    # suffices to locate the nearest half-integer boundary.
+    a = tl.abs(x)
+    n = tl.div_rn(a, scale).to(tl.int32)
+    half = n.to(tl.float32) + 0.5
+    # Split the FP32 scale into 16+8 bits. Both products with half
+    # (at most 8 significant bits) are exact. Near ties the two
+    # subtractions are exact by Sterbenz's lemma.
+    hi = (scale.to(tl.int32, bitcast=True) & -256).to(tl.float32, bitcast=True)
+    residual = (a - half * hi) - half * (scale - hi)
+    # FP32 division rounds to half within half an ulp. At 0.5 the
+    # lower interval is shorter but both choices round to zero.
+    exponent = half.to(tl.int32, bitcast=True) & 0x7F800000
+    eps = (exponent - (24 << 23)).to(tl.float32, bitcast=True)
+    tol = scale * eps
+    up = tl.where((n & 1) == 0, residual > tol, residual >= -tol)
+    mag = (n + up.to(tl.int32)).to(tl.float32)
+    return tl.where(x < 0.0, -mag, mag)
+
+
 @triton.jit(
     do_not_specialize=(
         "slot_stride",
@@ -88,7 +110,7 @@ def _store_c8_kv_rows(
             if EVEN_DIM:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride).to(tl.float32)
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
-                k_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(k_val, k_sc))
+                k_q = _strict_k_round(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(key_codes + kc_dst + dim, k_q)
                 tl.store(
@@ -103,7 +125,7 @@ def _store_c8_kv_rows(
             else:
                 k_val = tl.load(keys + k_src + dim * k_dim_stride, dmask, other=0).to(tl.float32)
                 k_sc = tl.maximum(tl.div_rn(tl.max(tl.abs(k_val), 0), QUANT_MAX), SCALE_MIN)
-                k_q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(k_val, k_sc))
+                k_q = _strict_k_round(k_val, k_sc)
                 k_q = tl.minimum(tl.maximum(k_q, -QUANT_MAX), QUANT_MAX).to(tl.int8)
                 tl.store(key_codes + kc_dst + dim, k_q, dmask)
                 tl.store(

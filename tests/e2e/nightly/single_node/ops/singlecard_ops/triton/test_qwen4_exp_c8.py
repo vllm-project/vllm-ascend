@@ -148,3 +148,47 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     exp_k0 = (kc_tok[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
     torch.testing.assert_close(part_k_tok[0], exp_k0, rtol=0, atol=0)
     torch.testing.assert_close(part_k_tok[1, 0], k_in[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", ["BLNHC", "BLHNC"])
+@torch.inference_mode()
+def test_c8_key_rounding_at_half_steps(layout: str) -> None:
+    init_device_properties_triton()
+    rows, heads, dim = 128, 2, 256
+    spec = QSAInt8C8Spec(block_size=rows, num_kv_heads=heads, head_size=dim, head_size_v=dim, dtype=torch.int8)
+    pitch = rows * heads * (2 * dim + 4)
+    kc, vc, ks = make_qsa_int8_c8_kernel_page_cache(
+        torch.zeros(pitch, dtype=torch.uint8, device="npu"),
+        spec=spec,
+        num_blocks=1,
+        storage_offset=0,
+        block_stride=pitch,
+        kv_cache_layout=layout,
+    )
+    # Sweep all BF16 significands. Half the row maximum divided by the
+    # rounded scale can land on either side of 63.5 in FP32.
+    keys = torch.zeros(rows, heads, dim, dtype=torch.bfloat16, device="cpu")
+    peak = torch.arange(128, 256, dtype=torch.float32, device="cpu") / 128
+    keys[:, 0, 0] = peak
+    keys[:, 0, 1] = peak / 2
+    keys[:, 0, 2] = -peak / 2
+    # Unit scale covers exact ties with both even and odd lower neighbors.
+    keys[:, 1, 0] = 127
+    keys[:, 1, 1:7] = torch.tensor([0.5, 1.5, 2.5, -0.5, -1.5, -2.5], device="cpu")
+    keys[0, 1].zero_()
+    store_qsa_c8_kv_rows(
+        kc,
+        vc,
+        ks,
+        torch.arange(rows, device="npu"),
+        keys.npu(),
+        torch.zeros_like(keys, device="npu"),
+        torch.ones(heads, dim, device="npu"),
+    )
+    # Use the stored scale to isolate division and rounding from scale generation.
+    scale = ks.cpu()[0].transpose(0, 1)
+    expected = (keys.float() / scale).round().clamp(-127, 127).to(torch.int8)
+    actual = kc.cpu()[0]
+    if layout == "BLHNC":
+        actual = actual.transpose(0, 1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

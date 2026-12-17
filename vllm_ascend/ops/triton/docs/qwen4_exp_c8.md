@@ -46,6 +46,14 @@ per-token TND QLI fallback.
 | `keys`, `values` | Input | BF16 `[N, H, D]` each | Normalized/rotated K and projected V |
 | `v_scale` | Input | FP32 `[H, D]` | Static per-channel V scale |
 
+The fused writer rounds K to the nearest even integer after FP32 division
+by the stored per-head scale. On A3, the device quotient can cross a
+half-integer boundary by one FP32 step. The kernel uses the quotient to
+locate that boundary and compares the input with the boundary times the
+scale, split into high and low parts. A half-ULP tolerance reproduces
+FP32 rounding before the integer tie break. This applies to both prefill
+and decode writes. See `test_c8_key_rounding_at_half_steps` for both layouts.
+
 `store_qsa_c8_rows(compressed_cache, slots, rows)` writes strided
 `[P, 32, 1, 132]` indexer pages when not already fused into
 `qsa_compress_groups_with_ratio`.
