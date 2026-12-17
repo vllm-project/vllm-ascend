@@ -2563,6 +2563,29 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertTrue(config.enable_sparse_sfa_c8)
 
     @_clean_up
+    @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_sparse_sfa_fp4_is_derived_and_stripped_from_additional_config(self, mock_fix, mock_sparse):
+        from vllm_ascend.device.hardware import AscendDeviceType
+        from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+        vc = VllmConfig()
+        vc.additional_config = {"enable_sparse_sfa_fp4": True}
+        config = init_ascend_config(vc)
+        self.assertFalse(config.enable_sparse_sfa_fp4)
+
+        clear_ascend_config()
+        vc = VllmConfig()
+        vc.cache_config.cache_dtype = "fp4"
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            config = init_ascend_config(vc)
+        self.assertTrue(config.enable_sparse_sfa_fp4)
+        self.assertTrue(config.uses_packed_sfa_main_cache)
+
+    @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_rejection_sampler_config_survives_factory(self, mock_fix):
         vc = VllmConfig()

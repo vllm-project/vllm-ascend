@@ -2366,6 +2366,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
         # and the model's sparse-attention support,not additional config.
         "enable_sparse_li_c4",
+        "enable_sparse_sfa_fp4",
         "enable_sparse_sfa_turboquant",
         "enable_sp_by_pass",
         "pd_tp_ratio",

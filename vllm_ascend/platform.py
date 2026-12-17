@@ -731,6 +731,7 @@ class NPUPlatform(Platform):
 
         if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
             from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_fused_slot_bytes
+            from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_packed_head_dim
             from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 
             # Keep the upstream token/checkpoint block sizes. K3.1's packed
@@ -742,6 +743,40 @@ class NPUPlatform(Platform):
             text_config = vllm_config.model_config.hf_text_config
             if cache_config.cache_dtype in ("int8", "fp8"):
                 token_bytes = get_sfa_qsfa_packed_head_dim(text_config.kv_lora_rank, text_config.qk_rope_head_dim)
+            elif cache_config.cache_dtype == "fp4":
+                token_bytes = fp4_sfa_packed_head_dim(text_config.kv_lora_rank, text_config.qk_rope_head_dim)
+                # FP4 rows (288B/352B) are narrower than generic 1-byte MLA rows (576B),
+                # so enlarge block_size if needed to keep the packed page >= mamba state.
+                from math import lcm
+
+                from vllm.model_executor.layers.mamba.abstract import get_mamba_prefill_checkpoint_alignment
+                from vllm.model_executor.models import ModelRegistry
+                from vllm.utils.math_utils import cdiv
+                from vllm.v1.kv_cache_interface import MambaSpec
+
+                model_cls, _ = ModelRegistry.resolve_model_cls(
+                    vllm_config.model_config.architecture,
+                    model_config=vllm_config.model_config,
+                )
+                if hasattr(model_cls, "get_mamba_specs_from_config"):
+                    mamba_page_size = max(
+                        spec.page_size_bytes for spec in model_cls.get_mamba_specs_from_config(vllm_config)
+                    )
+                else:
+                    mamba_page_size = MambaSpec(
+                        shapes=model_cls.get_mamba_state_shape_from_config(vllm_config),
+                        dtypes=model_cls.get_mamba_state_dtype_from_config(vllm_config),
+                        block_size=-1,
+                    ).page_size_bytes
+                if mamba_page_size == 0:
+                    return
+                if cache_config.block_size * token_bytes < mamba_page_size:
+                    alignment = 128
+                    if cache_config.enable_prefix_caching:
+                        alignment = lcm(alignment, get_mamba_prefill_checkpoint_alignment(vllm_config) or 1)
+                    cache_config.block_size = alignment * cdiv(mamba_page_size, alignment * token_bytes)
+                    if cache_config.enable_prefix_caching:
+                        cache_config.mamba_block_size = cache_config.block_size
             elif cache_config.cache_dtype == TURBOQUANT_CACHE_DTYPE:
                 token_bytes = get_tq_fused_slot_bytes(text_config.kv_lora_rank, text_config.qk_rope_head_dim)
             else:

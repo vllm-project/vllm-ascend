@@ -104,10 +104,10 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 
-        enable_sparse_sfa_c8 = self.vllm_config.cache_config.cache_dtype in ["fp8", "int8"]
+        enable_sparse_sfa_packed = self.vllm_config.cache_config.cache_dtype in ["fp8", "int8", "fp4"]
         enable_sparse_li_c8 = self.vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
-        if enable_sparse_sfa_c8 or enable_sparse_li_c8:
-            logger.error("xlite does not currently support Sparse SFA/LI C8.")
+        if enable_sparse_sfa_packed or enable_sparse_li_c8:
+            logger.error("xlite does not currently support Sparse SFA C8/FP4 or LI C8.")
 
     @property
     def uniform_decode_query_len(self) -> int:

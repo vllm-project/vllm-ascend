@@ -785,7 +785,7 @@ class BaseDeviceAdaptor:
             if packed_query is not None
             else getattr(sfa_impl, "qk_rope_head_dim", 0 if q_pe is None else q_pe.shape[-1])
         )
-        fp4 = kv.dtype == torch.uint8 and getattr(sfa_impl, "enable_sparse_sfa_fp4", False)
+        fp4 = kv.dtype == torch.uint8 and getattr(sfa_impl, "enable_sparse_sfa_fp4", False) is True
         quant_mode = 3 if fp4 else 2
         kwargs = dict(
             query=query.contiguous(),

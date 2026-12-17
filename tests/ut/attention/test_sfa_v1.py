@@ -251,6 +251,55 @@ class TestAscendSFADeviceOperator(TestBase):
             self.assertEqual(kwargs["rope_head_dim"], rope_dim)
             self.assertFalse(kwargs["return_softmax_lse"])
 
+    def test_fp4_qsfa_dispatch_ignores_truthy_mock_flag(self):
+        impl, query, rope, indices, metadata, q_lens, kv_lens = self._make_common_inputs()
+        impl.is_kimi_k31 = False
+        impl.use_glm_int8_qsfa = False
+        impl.enable_sparse_sfa_fp4 = MagicMock()
+        impl.sfa_qsfa_tile_size = 128
+        cache = torch.empty(1, 128, 1, 656, dtype=torch.uint8)
+        self.assertFalse(DeviceOperator.uses_quantized_sfa_cache(impl, cache))
+        with patch("vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention", create=True) as qsfa:
+            qsfa.return_value = query
+            DeviceOperator._execute_kv_quant_sparse_flash_attention_vllm(
+                impl, query, rope, cache, metadata.block_table, indices, q_lens, kv_lens
+            )
+        qsfa.assert_called_once()
+        self.assertEqual(qsfa.call_args.kwargs["key_quant_mode"], 2)
+        self.assertEqual(qsfa.call_args.kwargs["value_quant_mode"], 2)
+
+    def test_sync_pcp_kv_cache_handles_packed_fp4_main_cache(self):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.enable_sparse_sfa_c8 = False
+        impl.enable_sparse_sfa_fp4 = True
+        impl.enable_sparse_sfa_turboquant = False
+        impl.is_pcp_decode_sharded = False
+        main_cache = torch.zeros(2, 4, 1, 352, dtype=torch.uint8)
+        indexer_cache = torch.zeros(2, 4, 1, 128, dtype=torch.int8)
+        meta = SimpleNamespace(
+            pcp_prolog_local_slots=torch.tensor([0, 1], dtype=torch.int32),
+            pcp_prolog_global_slots=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            num_decode_tokens=0,
+        )
+        packed = torch.zeros(2, 352, dtype=torch.int8)
+        gathered = torch.zeros(4, 352, dtype=torch.int8)
+        with (
+            patch("vllm_ascend.attention.sfa_v1.copy_pcp_kv_cache", return_value=packed) as copy_fn,
+            patch(
+                "vllm_ascend.attention.sfa_v1.get_pcp_group",
+                return_value=SimpleNamespace(all_gather=lambda x, dim=0: gathered),
+            ),
+            patch("vllm_ascend.attention.sfa_v1.DeviceOperator.reshape_and_cache") as reshape_fn,
+        ):
+            impl._sync_pcp_kv_cache((main_cache, indexer_cache), meta)
+        copy_fn.assert_called_once()
+        self.assertEqual(len(copy_fn.call_args.args[0]), 1)
+        self.assertIs(copy_fn.call_args.args[0][0], main_cache)
+        kwargs = reshape_fn.call_args.kwargs
+        self.assertEqual(kwargs["key_cache"].dtype, torch.int8)
+        self.assertEqual(kwargs["key_cache"].data_ptr(), main_cache.data_ptr())
+        self.assertIs(kwargs["value_cache"], kwargs["key_cache"])
+
     def test_execute_sparse_flash_attention_c8_returns_softmax_components(self):
         (
             impl,
@@ -749,7 +798,7 @@ class TestAscendSFAKPathFusion(TestBase):
         impl.enable_sparse_sfa_fp4 = True
         impl.qk_rope_head_dim = 64
         impl.use_rope = True
-        impl.pcp_enabled = False
+        impl.is_pcp_decode_sharded = False
         impl.kv_lora_rank = 512
         impl.num_kv_heads = 1
         impl.kv_a_layernorm = SimpleNamespace(_fp4_kv_gamma=torch.ones(512), variance_epsilon=1e-6)
@@ -759,7 +808,7 @@ class TestAscendSFAKPathFusion(TestBase):
         rms_norm.side_effect = lambda x, *_args, **_kwargs: (x.contiguous(), None)
         interleave_rope.side_effect = lambda x, *_args: x.contiguous()
 
-        rope, latent = impl.exec_kv(kv, cos, sin, (), torch.arange(3), SimpleNamespace())
+        rope, latent = impl.exec_kv(kv, cos, sin, (), torch.arange(3), SimpleNamespace(pcp_partitioned=False))
 
         rms_in = rms_norm.call_args.args[0]
         self.assertEqual(rms_in.shape, (3, 1, 1, 512))

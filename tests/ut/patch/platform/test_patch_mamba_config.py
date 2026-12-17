@@ -26,6 +26,7 @@ from vllm.model_executor.models.config import (
 )
 from vllm.platforms.interface import Platform
 
+import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3ForConditionalGeneration
@@ -248,7 +249,7 @@ def test_backend_alignment_delegates_regular_cache_geometry(use_mla, cache_dtype
 
 @pytest.mark.parametrize("tp_size", [8, 16])
 @pytest.mark.parametrize("prefix_caching", [False, True])
-@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8", "fp8", "turboquant_4bit_nc"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8", "fp8", "fp4", "turboquant_4bit_nc"])
 def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_caching, cache_dtype):
     config = _config(prefix_caching=prefix_caching)
     config.parallel_config = SimpleNamespace(tensor_parallel_size=tp_size)
@@ -286,6 +287,8 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_cach
     model_cls = KimiGeometry
     if cache_dtype in ("int8", "fp8"):
         expected_block_size, token_bytes = 12288 // tp_size, 656
+    elif cache_dtype == "fp4":
+        expected_block_size, token_bytes = (2432 if tp_size == 8 else 1280), 352
     elif cache_dtype == "turboquant_4bit_nc":
         # A large requested block covers the recurrent state even with TQ4.
         expected_block_size, token_bytes = 4096, 386
@@ -304,6 +307,11 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_cach
             assert config.cache_config.block_size == expected_block_size
             assert config.cache_config.mamba_page_size_padded == expected_block_size * token_bytes
             assert config.cache_config.mamba_block_size == (expected_block_size if prefix_caching else 131072)
+        if cache_dtype == "fp4":
+            config.cache_config.block_size = 4096
+            NPUPlatform._align_hybrid_block_size(config, AscendSFABackend)
+            assert config.cache_config.block_size == 4096
+            assert config.cache_config.mamba_page_size_padded == 4096 * 352
 
 
 @pytest.mark.parametrize(

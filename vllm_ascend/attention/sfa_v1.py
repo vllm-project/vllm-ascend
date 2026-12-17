@@ -1993,14 +1993,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             attn_metadata.num_decode_tokens or 0, self.is_pcp_decode_sharded
         )
         # Same stream orders the fused cache write, pack, collective and scatter.
-        # C8 packs quantized K, BF16 RoPE and scales into the first cache.
+        # Packed SFA stores quantized K, optional RoPE and scales in the first cache.
         # The remaining tensors belong to the indexer and synchronize separately.
-        main_cache = kv_cache[:1] if self.enable_sparse_sfa_c8 else kv_cache[:2]
+        main_cache = kv_cache[:1] if self.uses_packed_sfa_main_cache else kv_cache[:2]
         packed = copy_pcp_kv_cache(main_cache, local_slots[num_replicated_tokens:])
         group = get_pcp_group()
         gathered = group.all_gather(packed, dim=0)
-        if self.enable_sparse_sfa_c8:
-            # Preserve packed K, RoPE and scale bytes, including FP8 storage.
+        if self.uses_packed_sfa_main_cache:
+            # Preserve packed K, RoPE and scale bytes, including FP8 and FP4 storage.
             # The paired scatter writes the same payload to the same cache.
             packed_kv = gathered.unsqueeze(1)
             cache_bytes = main_cache[0].view(torch.int8)
