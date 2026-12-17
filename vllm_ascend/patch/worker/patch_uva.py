@@ -34,6 +34,7 @@ from vllm_ascend import envs
 #: stays on the device, where kernels may use scalar accesses and atomics.
 _DEFAULT_UVA_MIN_BYTES: Final[int] = 256 << 20
 
+
 def check_triton_ascend_version_valid() -> bool:
     """
     Check triton-ascend version and warn about UVA feature disablement.
@@ -79,12 +80,15 @@ def _real_uva_min_bytes() -> int:
     block loads and stores. A size floor keeps the two classes apart without
     naming call sites.
     """
+    raw = envs.VLLM_ASCEND_UVA_MIN_BYTES
+    if raw is None:
+        return _DEFAULT_UVA_MIN_BYTES
     try:
-        return max(0, int(envs.VLLM_ASCEND_UVA_MIN_BYTES))
+        return max(0, int(raw))
     except (TypeError, ValueError):
         logger.warning(
             "Invalid VLLM_ASCEND_UVA_MIN_BYTES=%r; using %d bytes.",
-            os.environ.get("VLLM_ASCEND_UVA_MIN_BYTES"),
+            raw,
             _DEFAULT_UVA_MIN_BYTES,
         )
         return _DEFAULT_UVA_MIN_BYTES
@@ -99,7 +103,7 @@ def _map_real_uva(cpu: torch.Tensor) -> torch.Tensor | None:
 
 def _buffer_nbytes(size: int | Sequence[int], dtype: torch.dtype) -> int:
     numel = size if isinstance(size, int) else math.prod(size)
-    return int(numel) * torch.empty((), dtype=dtype).element_size()
+    return int(numel) * dtype.itemsize
 
 
 def get_row_indices_from_key(key: int | slice | tuple, dim_size: int) -> set[int]:
