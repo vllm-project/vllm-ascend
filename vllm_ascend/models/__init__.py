@@ -37,6 +37,11 @@ def register_model():
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )
+    if "Qwen3_5ForSlotDecision" in ModelRegistry.get_supported_archs():
+        ModelRegistry.register_model(
+            "Qwen3_5ForSlotDecision",
+            "vllm_ascend.models.qwen3_5_slot:AscendQwen3_5ForSlotDecision",
+        )
     # Ascend's DFly draft requires the target-specific Ascend speculator config.
     from vllm.v1.worker.gpu.spec_decode import speculator_config
 

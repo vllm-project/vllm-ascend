@@ -399,6 +399,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.attention_type.DECODER = "decoder"
         self.attention_type.ENCODER = "encoder"
         self.attn_metadata = MagicMock()
+        self.attn_metadata.bidirectional_blocks = None
         self.attn_metadata.uses_pcp_sharded_layout = False
         self.attn_metadata.return_value = "1"
         self.layer_no_quant = MagicMock(spec=["layer_name", "_k_scale_float", "_v_scale_float"])
@@ -743,6 +744,36 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_forward.assert_not_called()
         self.impl.forward_fused_infer_attention.assert_called_once()
         self.assertIs(result, output)
+
+    def test_block_bidirectional_prefill_preserves_other_requests(self):
+        for query_offsets, seq_lens in (([3], [3]), ([3, 5], [3, 2])):
+            with self.subTest(query_offsets=query_offsets):
+                query = torch.randn(query_offsets[-1], 8, 64)
+                output = torch.empty_like(query)
+                metadata = AscendMetadata(
+                    attn_state=AscendAttentionState.PrefillNoCache,
+                    num_actual_tokens=query.shape[0],
+                    actual_seq_lengths_q=query_offsets,
+                    seq_lens_list=seq_lens,
+                    bidirectional_blocks={0: [(0, 1), (2, 2)]},
+                )
+
+                def standard_attention(*args):
+                    return output.zero_()
+
+                def block_attention(block_query, *args, **kwargs):
+                    return torch.ones_like(block_query), None
+
+                with (
+                    patch.object(self.impl, "forward_fused_infer_attention", side_effect=standard_attention) as regular,
+                    patch("torch_npu.npu_fused_infer_attention_score", side_effect=block_attention) as fused,
+                ):
+                    result = self.impl.forward_impl(query, query, query, (), metadata, output)
+
+                self.assertEqual(regular.call_count, len(query_offsets) - 1)
+                self.assertEqual([call.kwargs["actual_seq_lengths_kv"] for call in fused.call_args_list], [[2], [3]])
+                self.assertTrue(torch.equal(result[:3], torch.ones_like(query[:3])))
+                self.assertTrue(torch.equal(result[3:], torch.zeros_like(query[3:])))
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("torch_npu.npu_fused_infer_attention_score")
