@@ -68,11 +68,10 @@ def _build_pool(
                 softplus = tl.where(x > SOFTPLUS_THRESHOLD, x, tl.log(tl.exp(exp_input) + 1.0))
                 raw = tl.sqrt(softplus)
             tl.store(raw_scores_ptr + row * EXPERTS + expert, raw, valid)
+            VOTE_STEPS: tl.constexpr = K if native_ids_ptr is None else SUFFIX_EXPERTS
             if native_ids_ptr is None:
-                VOTE_STEPS: tl.constexpr = K
                 limit = tl.where(role == CONTRIBUTOR_ROLE, K, tl.where(role == RESTRICTED_ROLE, SUFFIX_EXPERTS, 0))
             else:
-                VOTE_STEPS: tl.constexpr = SUFFIX_EXPERTS
                 limit = SUFFIX_EXPERTS
             if limit > 0:
                 score = raw + tl.load(bias_ptr + expert, valid, 0.0)
@@ -207,7 +206,7 @@ def route_experts(
         raise ValueError("renormalize must be a boolean")
     if (native_weights is None) != (native_ids is None):
         raise ValueError("native_weights and native_ids must be provided together")
-    buffers = (
+    buffers: tuple[tuple[str, torch.Tensor, tuple[int, ...], torch.dtype], ...] = (
         ("roles", roles, (rows,), torch.int32),
         ("bias", bias, (experts,), torch.float32),
         ("raw", raw, (rows, experts), torch.float32),
@@ -235,11 +234,11 @@ def route_experts(
     if rows == 0:
         return weights, ids
     block = triton.next_power_of_2(experts)
-    build_options = {}
-    finish_options = {}
+    build_options: dict[str, torch.Tensor | bool] = {}
+    finish_options: dict[str, torch.Tensor | bool] = {}
     if scoring_func == "sigmoid":
         build_options["IS_SIGMOID"] = True
-    if native_ids is not None:
+    if native_ids is not None and native_weights is not None:
         build_options["native_ids_ptr"] = native_ids
         finish_options.update(native_weights_ptr=native_weights, native_ids_ptr=native_ids)
     if not renormalize:

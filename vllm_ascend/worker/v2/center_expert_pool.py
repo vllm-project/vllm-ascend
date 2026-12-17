@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import torch
 
 if TYPE_CHECKING:
@@ -22,7 +23,7 @@ def build_roles(batch, protected_positions: int, verify_width: int, padded_rows:
     """Use actual verification tails; prefill and padding never contribute."""
     if not 0 <= batch.num_tokens <= padded_rows:
         raise ValueError("Invalid padded token count for expert pooling")
-    roles = np.full(padded_rows, UNRESTRICTED, dtype=np.int32)
+    roles: npt.NDArray[np.int32] = np.full(padded_rows, UNRESTRICTED, dtype=np.int32)
     counts = batch.num_draft_tokens_per_req
     for i in range(batch.num_reqs):
         begin, end = map(int, batch.query_start_loc_np[i : i + 2])
@@ -315,8 +316,8 @@ class CenterExpertPool:
 
         scoring_func = router.scoring_func
         scratch = None
-        if logits.dtype == torch.float32:
-            scratch = self.triton_scratch.get(self._triton_expert_count(router))
+        if logits.dtype == torch.float32 and (experts := self._triton_expert_count(router)) is not None:
+            scratch = self.triton_scratch.get(experts)
         if scoring_func == "sqrtsoftplus":
             if scratch is None:
                 return None
