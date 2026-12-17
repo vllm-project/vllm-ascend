@@ -2,6 +2,8 @@
 
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -94,7 +96,7 @@ class EnvcheckTests(unittest.TestCase):
                     }
                     self.assertEqual(checker.evaluate_package_version(self.rules[rule_id], probes)["status"], status)
 
-    def test_hugepage_capacity_and_optional_remote_h2d(self):
+    def test_hugepage_capacity_and_optional_yuanrong_hugetlb(self):
         for free, reserved, size, expected in (
             (8, 4, 2048, True),
             (8, 5, 2048, False),
@@ -114,6 +116,8 @@ class EnvcheckTests(unittest.TestCase):
                 result = checker.evaluate_yuanrong_memory(self.rules["YUANRONG-MEM-001"], {"yuanrong_memory": yr})
                 self.assertEqual(result["status"], "PASS" if expected else "WARN")
                 self.assertFalse(result["blocking"])
+                if not expected:
+                    self.assertIn("--enable_huge_tlb", result["remediation"]["description"])
 
     def test_a5_signature_verification(self):
         for mode, errors, status in ((0, [], "PASS"), (1, [], "BLOCK"), (0, ["query failed"], "MANUAL_REQUIRED")):
@@ -163,6 +167,30 @@ class EnvcheckTests(unittest.TestCase):
                 self.assertEqual(record["status"], status)
                 if import_rc:
                     self.assertEqual(probe["import_output"], "ImportError: missing yr")
+
+    def test_yuanrong_runtime_requires_placement_policy(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(os.environ, PYTHONPATH=temp),
+            patch.object(checker.importlib.metadata, "version", return_value="1.0"),
+            # Use Python's --version as a working dscli stand-in.
+            patch.object(checker.shutil, "which", return_value=sys.executable),
+        ):
+            sdk = Path(temp) / "yr" / "datasystem"
+            sdk.mkdir(parents=True)
+            (sdk.parent / "__init__.py").touch()
+            (sdk / "__init__.py").touch()
+            (sdk / "hetero_client.py").write_text("HeteroClient = object\n")
+            (sdk / "object_client.py").write_text("WriteMode = object\n")
+            rule = self.rules["DEP-YUANRONG-001"]
+            for policy, status in (("", "BLOCK"), ("DataPlacementPolicy = object\n", "PASS")):
+                with self.subTest(status=status):
+                    (sdk / "kv_client.py").write_text("ExistenceOpt = SetParam = object\n" + policy)
+                    probe = checker.probe_yuanrong_runtime()
+                    record = checker.evaluate_yuanrong_runtime(rule, {"yuanrong_runtime": probe})
+                    self.assertEqual(record["status"], status)
+                    if not policy:
+                        self.assertIn("DataPlacementPolicy", record["detail"])
 
     def test_ssd_device_safety(self):
         with tempfile.NamedTemporaryFile() as disk:

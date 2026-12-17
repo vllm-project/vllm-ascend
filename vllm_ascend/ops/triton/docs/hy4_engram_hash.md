@@ -32,7 +32,7 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 ## Constraints
 
-Checkpoint token_map and request-local lookback are required. The fused path is bounded by max_query_len (default 6); do not silently truncate longer request segments. Hash multiplication wraps as INT64 and negative remainders are corrected before offsets are added. Graph outputs and input address tables must outlive replay. The lookback adapter reuses the public shared lookback kernel; it does not change other models.
+Checkpoint token_map and request-local lookback are required. The fused kernel has capacity for eight query positions per request, including the anchor. Model dispatch accepts segments of zero through eight tokens. A batch containing a longer segment takes the fallback. Hash multiplication wraps as INT64 and negative remainders are corrected before offsets are added. Graph outputs and input address tables must outlive replay. The lookback adapter reuses the public shared lookback kernel; it does not change other models.
 
 ### JIT specialization and graph lifetime
 
@@ -57,16 +57,16 @@ There is no new standalone warmup registration in this file. Use the same public
 
 The linked numerical test exercises fused_engram_hashes with history, padding, optional RoPE and capture/replay. It does not independently qualify every flash_prefill_hash variant.
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_hash.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
+The existing [NPU test](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_hash.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_hash.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_hash.py
 ```
 
 Host/model regression entry:
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash_engram.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
 Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).

@@ -1,0 +1,6 @@
+pr: 28749
+entries:
+  - category: feature
+    text: >-
+      Qwen4 now supports torch.compile on Ascend, including enhanced graph execution
+      and static kernel compilation with `enable_npugraph_ex` and `enable_static_kernel`.

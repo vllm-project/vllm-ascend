@@ -1,0 +1,7 @@
+pr: 26918
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect draft predictions that could occur with GLM-5.2 and
+      GLM-5.3 MoE DSA when EPLB placed an MTP expert replica on a different
+      rank from its primary and the replica's weights were skipped at startup.

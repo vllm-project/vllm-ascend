@@ -40,5 +40,5 @@ msgid ""
 msgstr "以下消息显示进程在离线推理后退出，不影响推理结果："
 
 msgid ""
-"In the Container terminal, create `example.py` with the following code:"
-msgstr "在容器终端中，创建 `example.py`，其中包含以下代码："
+"In the container terminal, create `example.py` with the following code:"
+msgstr "在容器终端中，使用以下代码创建 `example.py`："

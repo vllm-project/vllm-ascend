@@ -85,7 +85,7 @@ def test_transform_sharing_and_inverse_layout(legacy_hadamard):
 def test_rotation_and_packing_compatibility(legacy_hadamard):
     store = TurboQuantLatent(legacy_hadamard=legacy_hadamard)
     store._initialize(torch.device("cpu"))
-    h = np.ones((1, 1), dtype=np.float32)
+    h: np.ndarray = np.ones((1, 1), dtype=np.float32)
     while h.shape[0] < 512:
         h = np.block([[h, h], [h, -h]])
     rng = np.random.default_rng(0)

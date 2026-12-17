@@ -25,7 +25,6 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
 
         QSAIndexerMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
-        QSAIndexerBackend = qsa_indexer.QSAIndexerBackend
         from vllm.v1.attention.backends.short_conv_attn import (
             PleShortConvAttentionBackend,
             PleShortConvAttentionMetadataBuilder,
@@ -39,6 +38,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendGDNHostMetadataBuilder,
         )
         from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
+        from vllm_ascend.models.qwen4_exp.hisparse import AscendQSAHiSparseBackend, AscendQSAHiSparseMetadataBuilder
         from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
         from vllm_ascend.models.qwen4_exp.qsa import (
             AscendQSABackend,
@@ -82,7 +82,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 Qwen4ExpQSAMetadataBuilder,
                 AscendQSAMetadataBuilder,
             ),
-            QSAIndexerBackend: qsa_state_builders,
+            ascend_qsa.AscendQSAIndexerBackend: qsa_state_builders,
             ascend_qsa.AscendQSACompressedKeyBackend: qsa_state_builders,
             AscendGDNAttentionBackend: (AscendGDNAttentionMetadataBuilder,),
             AscendGDNHostMetadataBackend: (AscendGDNHostMetadataBuilder,),
@@ -110,10 +110,14 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 allowed_builders[AscendGDNRecoverSSMAttentionBackend] = (AscendGDNRecoverSSMMetadataBuilder,)
                 allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
                 allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
+            # The dense MTP backend changes layout negotiation only. Its
+            # metadata builder is shared with dense QSA, unlike the HiSparse target.
+            draft_qsa_backends = (AscendQSABackend, ascend_qsa.AscendQSAHiSparseDraftBackend)
+            allowed_builders[ascend_qsa.AscendQSAHiSparseDraftBackend] = (AscendQSAMetadataBuilder,)
             draft_supported = (
-                any(backend is AscendQSABackend for backend, _ in draft_pairs)
+                any(backend in draft_qsa_backends for backend, _ in draft_pairs)
                 and runner.speculator.attn_architecture == "QSA"
-                and runner.speculator.attn_backend is AscendQSABackend
+                and runner.speculator.attn_backend in draft_qsa_backends
             )
         else:
             from vllm_ascend.attention import fa_v1
@@ -135,11 +139,15 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             allowed_builders.update(flash_builders)
             draft_backends = {backend for backend, _ in draft_pairs}
             draft_supported = len(draft_backends) == 1 and draft_backends.issubset(flash_builders)
+        # HiSparse sizes prefill staging from a CPU upper bound. Rejection-corrected
+        # lengths and positions come from the device, just as for dense QSA.
+        target_builders = {**allowed_builders, AscendQSAHiSparseBackend: (AscendQSAHiSparseMetadataBuilder,)}
         return (
             draft_supported
             and bool(draft_pairs)
-            and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
-            and any(backend is AscendQSABackend for backend, _ in target_pairs)
+            and all(builder in allowed_builders.get(backend, ()) for backend, builder in draft_pairs)
+            and all(builder in target_builders.get(backend, ()) for backend, builder in target_pairs)
+            and any(backend in (AscendQSABackend, AscendQSAHiSparseBackend) for backend, _ in target_pairs)
             and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:

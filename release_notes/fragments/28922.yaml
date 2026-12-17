@@ -1,0 +1,9 @@
+pr: 28922
+entries:
+  - category: feature
+    text: >-
+      On Ascend A3, the INT8 GQA backend with QuantFlashAttn now
+      supports prefill context parallelism (PCP). To enable PCP, set
+      `--prefill-context-parallel-size` to a value greater than 1 with
+      `--kv-cache-dtype int8`.
+    hardware: [A3]

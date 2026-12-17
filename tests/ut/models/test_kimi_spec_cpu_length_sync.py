@@ -89,7 +89,7 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
     runner.num_computed_tokens_event = Mock()
     runner.req_states = SimpleNamespace(
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([98, 195])),
-        num_computed_tokens_cpu=torch.tensor([100, 200]),
+        num_computed_tokens_np=np.array([100, 200], dtype=np.int32),
         req_id_to_index={"a": 0, "b": 1},
     )
     runner.num_computed_tokens_cpu = torch.full((2,), -1)

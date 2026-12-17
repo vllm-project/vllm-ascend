@@ -27,7 +27,10 @@ if "mooncake.engine" not in sys.modules:
         _fake_engine.__dict__["TransferEngine"] = MagicMock()
         sys.modules["mooncake.engine"] = _fake_engine
 
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec  # noqa: E402
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager  # noqa: E402
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup  # noqa: E402
+
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh  # noqa: E402
 
 
@@ -71,7 +74,9 @@ class TestMooncakeAgentMetadata:
             engine_id="engine",
             handshake_port=30007,
             te_rpc_port=1234,
-            kv_group2layeridx={0: ({"kv_cache_spec_type": "FullAttentionSpec"}, [0])},
+            kv_group2layeridx={
+                0: ({"kv_cache_spec_type": "AttentionSpec", "manager_cls": "FullAttentionManager"}, [0])
+            },
             block_size=16,
             kv_caches_base_addr=[[1000, 2000]],
             block_size_scale=[[1, 1]],
@@ -98,10 +103,13 @@ class TestBuildStartPullParams:
         scheduler.is_deepseek_mla = False
         scheduler.use_sparse = False
         scheduler.tp_size = 2
+        spec = AttentionSpec(block_size=16, num_kv_heads=4, head_size=16, dtype=torch.float16)
         scheduler.kv_cache_groups = [
-            SimpleNamespace(
-                kv_cache_spec=SimpleNamespace(block_size=16, num_kv_heads=4),
-                layer_names=["layer.0"],
+            KVCacheGroup(
+                kv_cache_specs={"layer.0": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=16,
+                dcp_sharded=spec.dcp_sharded,
             )
         ]
 
@@ -746,26 +754,34 @@ class TestSchedulerBlockSize:
     """
 
     @staticmethod
-    def _swa_spec(block_size: int, model_version: str | None) -> AscendSlidingWindowMLASpec:
-        return AscendSlidingWindowMLASpec(
+    def _swa_group(block_size: int, model_version: str | None) -> KVCacheGroup:
+        spec = AscendMLAAttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
             head_size=16,
             dtype=torch.float16,
-            sliding_window=128,
             model_version=model_version,
+            dcp_sharded=False,
+        )
+        return KVCacheGroup(
+            kv_cache_specs={"swa": spec},
+            manager_config=SlidingWindowManager.config(sliding_window=128),
+            block_size=block_size,
+            dcp_sharded=False,
         )
 
     def test_dsv4_swa_spec_overrides_hybrid_cache_quantum(self):
         scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
         scheduler.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=2))
+        state_spec = AttentionSpec(block_size=4096, num_kv_heads=1, head_size=16, dtype=torch.float16)
         scheduler.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[
-                SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=4096), layer_names=["state"]),
-                SimpleNamespace(
-                    kv_cache_spec=self._swa_spec(32, "deepseek_v4"),
-                    layer_names=["swa"],
+                KVCacheGroup(
+                    kv_cache_specs={"state": state_spec},
+                    manager_config=FullAttentionManager.config(),
+                    block_size=4096,
                 ),
+                self._swa_group(32, "deepseek_v4"),
             ]
         )
         assert scheduler._get_scheduler_block_size() == 32
@@ -775,13 +791,10 @@ class TestSchedulerBlockSize:
         scheduler.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
         scheduler.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[
-                SimpleNamespace(
-                    kv_cache_spec=self._swa_spec(32, None),
-                    layer_names=["swa"],
-                ),
+                self._swa_group(32, None),
             ]
         )
-        # isinstance matches but model_version does not: the scheduler must
+        # SlidingWindowManager matches but model_version does not: the scheduler must
         # keep cache_config.block_size instead of the SWA spec size.
         assert scheduler._get_scheduler_block_size() == 128
 

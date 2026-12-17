@@ -59,16 +59,16 @@ There is no new standalone warmup registration in this file. Use the same public
 
 The linked numerical test covers residual updates and their composition with the upstream gated_update reference. Separate gate-epilogue and fused gate/residual coverage must not be inferred for every exported entry.
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_gate.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
+The existing [NPU test](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_gate.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_gate.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_gate.py
 ```
 
 Host/model regression entry:
 
 ```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash_engram.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
 Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).

@@ -100,6 +100,7 @@ def _run_mtp_case(model_name: str, is_moe: bool, use_replayssm: bool) -> tuple[i
     return after[0] - before[0], after[1] - before[1]
 
 
+@pytest.mark.spec_decode(hccl_buffsize=1024)
 @pytest.mark.parametrize(
     "model_name, is_moe, expected_acceptance_length",
     [
@@ -146,7 +147,6 @@ def _run_mtp_case(model_name: str, is_moe: bool, use_replayssm: bool) -> tuple[i
     os.environ,
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "HCCL_BUFFSIZE": "1024",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",

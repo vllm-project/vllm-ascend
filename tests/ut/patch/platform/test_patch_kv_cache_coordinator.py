@@ -26,7 +26,6 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _verified_prefix,
     get_kv_cache_coordinator,
 )
-from vllm_ascend.utils import vllm_version_is
 
 HASH_BLOCK_SIZE = 128
 
@@ -98,7 +97,7 @@ def _make_coordinator(
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 384])
 def test_coordinator_uses_resolved_retention_interval(retention_interval):
-    if retention_interval == 384 and not vllm_version_is("0.35.0"):
+    if retention_interval == 384:
         with pytest.raises(ValueError, match="must be 0 or None"):
             _make_coordinator(use_eagle=False, retention_interval=retention_interval)
         return

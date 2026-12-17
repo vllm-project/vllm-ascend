@@ -14,10 +14,12 @@ pytest.importorskip(
 )
 
 import torch
+from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-from vllm_ascend.core.kv_cache_compat import KVCacheSpecRegistry
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec, register_ascend_kv_cache_specs
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.common.ops import sequence_parallel as sp
 from vllm_ascend.models.deepseek_v41 import dspark as deepseek_v41_dspark_module
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
@@ -30,7 +32,6 @@ from vllm_ascend.models.deepseek_v41.dspark import (
 )
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41LLMForCausalLM,
-    AscendDeepseekV41SWACache,
     DeepseekV41Model,
 )
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
@@ -95,34 +96,29 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
-    spec = AscendSlidingWindowMLASpec(
-        block_size=128,
-        num_kv_heads=1,
-        head_size=512,
-        dtype=torch.bfloat16,
-        sliding_window=128,
-        cache_dtype_str="bfloat16",
-        model_version="deepseek_v41",
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    with patch.object(AscendDeepseekV41SWACache, "get_kv_cache_spec", return_value=spec):
-        cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
-        cache.spec = spec
-        draft = cache.get_kv_cache_spec(None)
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+    monkeypatch.setattr(deepseek_v41_module, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: False)
+    cache = DeepseekV41DSparkSWACache(
+        head_dim=512,
+        window_size=128,
+        dtype=torch.bfloat16,
+        prefix="mtp.0.self_attn.swa_cache",
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="bfloat16"),
+    )
+    draft = cache.get_kv_cache_config(vllm_config)
 
     assert cache.get_attn_backend() is DeepseekV41CacheBackend
-    assert type(draft) is AscendSlidingWindowMLASpec
-    assert draft.page_size_bytes == 131072
+    assert draft.manager_cls is SlidingWindowManager
+    assert draft.manager_config.params == SlidingWindowManager.Params(sliding_window=128)
+    assert type(draft.spec) is AscendMLAAttentionSpec
+    assert draft.spec.model_version == "deepseek_v41"
+    assert draft.spec.page_size_bytes == 131072
     assert DeepseekV41DSparkDecoderLayer.attention_cls is DeepseekV41DSparkAttention
     assert DeepseekV41DSparkAttention.swa_cache_cls is DeepseekV41DSparkSWACache
-    registrations = {}
-
-    def record(kvcache_spec_cls, manager_class, uniform_type_base_spec):
-        registrations[kvcache_spec_cls] = manager_class
-
-    monkeypatch.setattr(KVCacheSpecRegistry, "register", record)
-    register_ascend_kv_cache_specs()
-    assert registrations[type(draft)] is SlidingWindowManager
 
 
 @pytest.mark.parametrize(
@@ -205,6 +201,8 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
 
 
 def test_v41_draft_routes_to_v41():
+    from vllm.compilation.backends import set_model_tag
+
     from vllm_ascend.models.deepseek_v41.model import DeepseekV41SWAAttention
 
     draft_backend = SimpleNamespace()
@@ -217,12 +215,14 @@ def test_v41_draft_routes_to_v41():
 
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 
-    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
+    )
     with (
         patch.object(DeepseekV41SWAAttention, "__init__", initialize_base),
-        # The draft is built under a PCP=1 config; is_pcp_enabled() reads the
-        # global vLLM config, which is not set on fresh xdist workers.
-        patch("vllm_ascend.attention.context_parallel.dsa_v41_cp.is_pcp_enabled", return_value=False),
+        set_model_tag("dspark_head"),
+        patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=config),
         # AscendDSAV41Impl.__init__ reads the global AscendConfig, which is not
         # initialized on fresh xdist workers.
         patch(
@@ -516,10 +516,11 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     quant_config = object()
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(
                 hf_text_config=config,
                 hf_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
-            )
+            ),
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -531,7 +532,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     def layer(*args, **kwargs):
         result = torch.nn.Module()
         result.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
-        impl = MagicMock(spec=module.AscendDSAImpl)
+        impl = MagicMock(spec=AscendDSAImpl)
         draft_impls.append(impl)
         result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
         return result
@@ -564,9 +565,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
     assert len(draft_impls) == 3
     for impl in draft_impls:
         assert impl._oproj_buffer_pool is model._oproj_buffer_pool
-        impl.reserve_oproj_buffers.assert_called_once_with(
-            torch.device(module.current_platform.device_type), torch.float16
-        )
+        impl.reserve_oproj_buffers.assert_called_once_with(torch.device(current_platform.device_type), torch.float16)
 
 
 @pytest.mark.parametrize(
@@ -590,10 +589,11 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     quant_config = SimpleNamespace(get_name=lambda: runtime_quant_method)
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
+            prefill_context_kv_only=False,
             draft_model_config=SimpleNamespace(
                 hf_text_config=config,
                 hf_config=SimpleNamespace(quantization_config=quantization_config),
-            )
+            ),
         ),
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         model_config=SimpleNamespace(dtype=torch.float16),
@@ -604,7 +604,7 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     def layer(*args, **kwargs):
         result = torch.nn.Module()
         result.mlp = SimpleNamespace(gate=SimpleNamespace(tid2eid=None, bias_vl=None))
-        impl = MagicMock(spec=module.AscendDSAImpl)
+        impl = MagicMock(spec=AscendDSAImpl)
         result.self_attn = SimpleNamespace(dsa_attn=SimpleNamespace(dsa_attn=SimpleNamespace(impl=impl)))
         return result
 

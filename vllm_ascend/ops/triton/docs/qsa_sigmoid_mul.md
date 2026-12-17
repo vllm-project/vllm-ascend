@@ -1,103 +1,52 @@
-# qsa_sigmoid_mul_
+# qsa_sigmoid_mul_/ qsa_sigmoid_mul_out / qsa_masked_sigmoid_mul_out
 
 ## Description
 
-- **Function**: Apply the Qwen4Exp QSA attention output gate in place and clear
-  rows outside a caller-specified live prefix. This is a model-layer operator.
+- **Function**: Apply the Qwen4Exp QSA attention output gate in place (`qsa_sigmoid_mul_`), directly from a separate attention result buffer into `output` (`qsa_sigmoid_mul_out`), or with per-row visibility masking (`qsa_masked_sigmoid_mul_out`), clearing rows outside the caller-specified live prefix. This is a model-layer operator.
 - **Formula**, for row `r` and column `c`:
 
   ```text
-  output[r, c] = output[r, c] * sigmoid(gate[r, c])  if r < num_actual_tokens
-                 0                                otherwise
+  src_val      = output[r, c]  (in-place)  or  src[r, c]  (separate source)
+  row_active   = (r < num_actual_tokens) and (bool(visible_mask[r]) if HAS_VISIBLE else True)
+  output[r, c] = src_val * sigmoid(gate[r, c])  if row_active
+                 0                              otherwise
   ```
 
-- **Algorithm flow**: Launch one program per element or row tile. Load the output and
-  gate for live rows, promote to FP32, evaluate sigmoid and multiplication, and
-  store in the output dtype. Mask columns outside the row width. Invalid rows
-  are written as zero without reading their input values.
-- **Supported modes**: FP16, BF16 and FP32 NPU tensors, eager execution and NPU
-  graph capture/replay. The production QSA optimization bundle is enabled on
-  Ascend A3/A5 only when all companion modules are available. Other devices or
-  unsupported model configurations retain the existing QSA model path.
-- **Production caller**: `AscendQwen4ExpQSAAttention.forward` in
-  `vllm_ascend/models/qwen4_exp/qsa.py`, between attention and `o_proj`. It calls
-  `torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_`. The caller passes the
-  **physical row count**, because attention already zeros graph-padding output
-  and projection writes the gate for every physical row. Reading live attention
-  metadata during Dynamo profiling can incorrectly specialize this count to zero.
+- **Algorithm flow**:
+  1. **Persistent flat prefill mode (`FLAT = True`)**: Enabled when `visible_mask is None`, `rows >= 128`, and `src`, `gate`, and `output` are contiguous 2D views. Launches `min(cdiv(rows * width, 4096), num_vector_cores)` persistent AIV programs (`BLOCK_SIZE = 4096`, `num_warps = 1`), iterating over contiguous `4096`-element tiles, promoting active elements to FP32 for `vals * sigmoid(gates)`, and writing zero to inactive tail elements without reading invalid source values.
+  2. **Generalized row-tile mode (`FLAT = False`)**: Used when `rows < 128` (decode / MTP), inputs are strided or non-view-flattenable 3D slices (`NDIM_3 = True`), `width > 8192` (`MULTI_COL = True`), or `HAS_VISIBLE = True`. Launches `cdiv(rows, BLOCK_ROWS)` programs (`num_warps = 8`), supporting dense 2D inner dims (`UNIT_INNER = True`), general 2D inner strides, in-place 3D `[rows, heads, head_dim]` slice strides `(s_r, s_h, s_d)`, and multi-tile wide rows (`width > 8192`) directly in Triton without any PyTorch fallback.
+- **Supported modes**: FP16, BF16, and FP32 NPU tensors, eager execution and NPU graph capture/replay.
+- **Production callers**:
+    - Non-C8 QSA hotpath (`BF16`, `MXFP4`): `AscendQwen4ExpQSAAttention.forward` in `vllm_ascend/models/qwen4_exp/qsa.py` calls `torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_` in place with physical `rows`.
+    - C8 fused-gate hotpath (`INT8_C8`, `MXFP8_C8` via `_can_fuse_c8_output_gate`): `AscendQwen4ExpQSAAttention.forward` skips the standalone post-attention gate launch and passes `gate_out` into `AscendQSAImpl._dispatch_qsa`, which invokes `qsa_sigmoid_mul_out` directly on separate Union GBSA prefill result buffers and `qsa_masked_sigmoid_mul_out` inside `qsa_gbsa_attention` on C8 decode/GBSA outputs.
 
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `output` | Input/Output | Attention result, overwritten by its gated value | FP16/BF16/FP32 Tensor | `[rows, width]`, ND, inner stride 1 |
-| `gate` | Input | Gate logits; unchanged | Same dtype/device/shape as `output` | ND, inner stride 1 |
-| `num_actual_tokens` | Attribute | Length of the live row prefix; production uses `rows` | Python int | Scalar |
-
-There is no return value, allocation or synchronization in the wrapper. The
-custom-op schema declares `output` mutable; its fake implementation returns
-`None` without running device code.
+| `src` | Input (`*_out` only) | Separate attention result covering at least `live_rows` | FP16/BF16/FP32 Tensor | `[src_rows, width]` or 3D `[src_rows, heads, head_dim]` |
+| `output` | Input/Output (`_`) or Output (`*_out`) | Destination buffer overwritten with gated live rows and zeroed tail rows | FP16/BF16/FP32 Tensor | `[rows, width]` or 3D `[rows, heads, head_dim]` (including non-viewable slices) |
+| `gate` | Input | Gate logits; never modified | Same dtype/device as `output` | Matching `[rows, width]` or 3D row width |
+| `visible_mask` | Input (`masked` only) | Per-row visibility flags (`numel() >= live_rows`) | Bool / integer Tensor | 1D or broadcastable singleton trailing dims (`[live_rows, 1, 1]`) |
+| `num_actual_tokens` | Attribute | Length of the live row prefix (`clamped to [0, rows]` in `*_out`) | Python int | Scalar |
 
 ## Constraints
 
-- Both matrices reside on the same NPU and have identical supported dtype and
-  shape. Their storage must not overlap; rows within either tensor must not
-  overlap. The production caller allocates separate dense output and gate buffers.
-- The last stride is one. Independent positive outer strides may include row
-  padding. The wrapper checks matching shapes, inner strides and the tile-width
-  limit. Device, supported dtype and live-prefix bounds are caller preconditions;
-  the QSA caller provides matching buffers and uses the physical row count.
-- `width <= 8192` bounds the row kernel's local storage. The target model's
-  widest supported configuration, TP1, uses width 6144.
-- `0 <= num_actual_tokens <= rows`. Empty rows or an empty width are a no-op.
-- Live inputs are finite. No input-value assumption is made for invalid rows;
-  even NaNs in those rows must produce exact zero output. Gate is never modified.
-- Shape, layout and the Python row count are fixed during an individual graph
-  capture. Input contents can change between replays. This interface does not
-  read a device-side dynamic token count. Invoke the operator once for the
-  intended configuration before graph capture to complete its initial compilation.
-- Below 128 physical rows, use one row per program and
-  `BLOCK_SIZE = next_power_of_2(width)` to retain decode parallelism. At 128 or
-  more rows, dense inputs use flat 8192-element blocks, avoiding row-padding
-  computation. Strided inputs group up to eight rows per program, with a budget
-  of 8192 tile elements to bound local storage. The fixed eight-warp launch
-  policy avoids autotuning during capture.
-- This operator does not replace an upstream Triton kernel. Override-table
-  registration and upstream signature/count tests are **N/A**.
+- `output` and `gate` reside on the same NPU device and have matching dtype, row count, and row width (`output.shape == gate.shape` for 2D wrappers). `src` in `qsa_sigmoid_mul_out` and `qsa_masked_sigmoid_mul_out` must satisfy `src.shape[0] >= live_rows` with matching row width, and `visible_mask` in `qsa_masked_sigmoid_mul_out` must satisfy `visible_mask.numel() >= live_rows`; violating any of these raises `ValueError`.
+- The public custom-op boundary `qsa_sigmoid_mul_` strictly enforces 2D contiguous last dimension (`stride(1) == 1`) and `width <= 8192` with `ValueError`, while `qsa_sigmoid_mul_out` and `qsa_masked_sigmoid_mul_out` natively handle strided inner dims, `width > 8192` column tiling, and non-view-flattenable 3D slices (such as `base[:, :, :3]` from `[rows, heads, 4]`) inside `_qsa_sigmoid_mul_kernel`.
+- Runtime row counts and strides are marked `do_not_specialize` on `_qsa_sigmoid_mul_kernel` to avoid Triton JIT recompilation across dynamic batch sizes and strided views.
+- This operator does not replace an upstream Triton kernel. Override-table registration and upstream signature/count tests are **N/A**.
 
 ## Origin and Differences
 
-- **Origin**: Evolves the QSA output-gate kernel first introduced in PR #24537.
-  The computation is the existing expression `output * torch.sigmoid(gate)`.
-  The Ascend implementation adds no new model computation or weights.
-- **Differences**: Fuse sigmoid, multiplication and optional invalid-row clearing
-  into one launch; use FP32 intermediate arithmetic; write into the existing
-  attention output buffer instead of creating a separate gated result.
-- **Compatibility**: The model selects this implementation through its
-  capability and input-contract checks. Unsupported configurations retain the
-  established QSA path.
+- **Origin**: Evolves the QSA output-gate kernel first introduced in PR #24537 (`output * torch.sigmoid(gate)`).
+- **Differences**: Supports direct separate-source output writes (`qsa_sigmoid_mul_out`) to eliminate intermediate `TensorMove` copies on Union GBSA prefill, fuses per-row visibility masking (`qsa_masked_sigmoid_mul_out`) to eliminate `torch.where` (`ZerosLike` + `SelectV2`) on INT8 C8 GBSA, generalizes 3D strided views and wide rows natively in Triton, and uses persistent `4096`-element 1-warp flat tiles on prefill.
 
 ## Test Cases
 
-The reference evaluates `output.float() * sigmoid(gate.float())` for live rows,
-casts to the output dtype, and sets remaining rows to zero. At least 99% of
-elements must satisfy `abs(actual - reference) <= atol + rtol * abs(reference)`;
-all elements must meet the maximum absolute error limit:
-
-| Output dtype | rtol | atol | Maximum absolute error |
-| --- | --- | --- | --- |
-| FP16 | `2^-9` | `2^-9` | 0.1 |
-| BF16 | `2^-6` | `2^-6` | 1 |
-| FP32 | `2^-10` | `2^-16` | 0.01 |
-
-Padding zeros, unmodified gate and row-padding storage are compared exactly.
-Cases use Qwen3.8-Flash-Next's 24 query heads and head dimension 256: widths
-768/1536/3072/6144 for TP8/4/2/1. Rows cover single-token decode, MTP3 verification,
-graph padding and chunked prefill, including empty inputs, partial/all/zero live
-rows, extreme gate logits, independent row strides, graph replay and the real
-registered custom op under fullgraph Dynamo tracing.
+The reference evaluates `src.float() * sigmoid(gate.float())` for active visible rows, casts to the output dtype, and sets masked-out or tail rows to zero. At least 99% of elements must satisfy `abs(actual - reference) <= atol + rtol * abs(reference)`; all elements must meet the maximum absolute error limit (`0.1` FP16, `1.0` BF16, `0.01` FP32).
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/triton/qwen4_exp/test_gate.py
 ```

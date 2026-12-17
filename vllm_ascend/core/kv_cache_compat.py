@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Temporary Ascend-only bridge for vLLM #61452 legacy cache consumers.
 
-Remove this bridge after Ascend's native manager-config migration lands.
+Remove this bridge after Ascend's native manager-config migration lands; see
+https://github.com/vllm-project/vllm-ascend/issues/26394. This module patches
+nothing process-wide: the legacy spec and group views stay local to Ascend's
+cache planners, and the upstream planner owns ``needs_kv_cache_zeroing``.
 """
 
 from collections import Counter
@@ -454,7 +457,7 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
     """Present a legacy layout to Ascend code that plans physical storage."""
     if not isinstance(group, kvi.KVCacheGroup):
         return group.kv_cache_spec
-    distinct = group.distinct_specs
+    distinct = tuple(dict.fromkeys(group.kv_cache_specs.values()))
     if len(distinct) == 1:
         return _legacy_group_spec(group, distinct[0])
     return UniformTypeKVCacheSpecs(

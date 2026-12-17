@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class LayerwiseDataPlane(ABC):
-    """Step-level protocol for one layerwise backend data plane.
+    """Protocol for one layerwise backend data plane.
 
     The layerwise worker delegates the plane-specific parts of a transfer
     step to this interface and keeps the shared machinery (key construction,
@@ -22,6 +22,10 @@ class LayerwiseDataPlane(ABC):
     caching bound methods, so swapping a helper keeps affecting the whole
     step.
     """
+
+    @abstractmethod
+    def group_object_layout(self, group_id: int) -> tuple[int, int]:
+        """Return ``(page_size_bytes, layer_byte_offset)`` for one KV cache group."""
 
     @abstractmethod
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:

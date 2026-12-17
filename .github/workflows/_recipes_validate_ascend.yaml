@@ -9,7 +9,7 @@ permissions:
 jobs:
   validate:
     name: Validate
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     timeout-minutes: 20
     steps:
       - name: Check out the PR merge revision

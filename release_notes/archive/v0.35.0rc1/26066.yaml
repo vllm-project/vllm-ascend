@@ -1,0 +1,9 @@
+pr: 26066
+entries:
+  - category: dependency
+    text: >-
+      The minimum supported xgrammar version has increased from 0.1.30 to
+      0.2.9. With the xgrammar backend, disable_any_whitespace=True now
+      produces compact JSON without spaces after commas or colons.
+      Users managing dependencies manually should upgrade xgrammar to 0.2.9
+      for vLLM v0.35.0.

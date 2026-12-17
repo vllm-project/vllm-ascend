@@ -6,6 +6,7 @@ import operator
 from bisect import bisect_left
 
 import numpy as np
+import regex as re
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import logger
@@ -94,15 +95,24 @@ class RecycledGroupInvalidator:
         constants = (self._states, self._hot, self._block_size, _TILE)
         grid = (len(self._tables), 1, self._tiles)
         self._range_kernel = _invalidate_recycled_range[grid](self._pointer_table, dummy_states, 0, 0, *constants)
-        # Ascend's launcher expects flat scalars even for a tuple-typed kernel argument.
-        # Compile the tuple once, then use the same flat ABI for warmup and serving.
         blocks = (0,) * RECYCLED_BLOCK_BUCKET
         self._kernel = _invalidate_recycled_groups.warmup(
             self._pointer_table, dummy_states, blocks, *constants, grid=grid
         )
         # Triton versions differ in whether a compiled launcher takes constexpr arguments.
         self._constants = constants if "constexpr" in self._kernel.src.signature.values() else ()
-        self._kernel[grid](self._pointer_table, dummy_states, *blocks, *self._constants)
+        # Recent Ascend launchers unpack the tuple themselves. Older ones
+        # reject it before dispatch and require one argument per block.
+        launch = self._kernel[grid]
+        self._flat_blocks = False
+        try:
+            launch(self._pointer_table, dummy_states, blocks, *self._constants)
+        except TypeError as exc:
+            mismatch = re.fullmatch(r"launch expects (\d+) arguments, got (\d+)", str(exc))
+            if not mismatch or int(mismatch[1]) - int(mismatch[2]) != RECYCLED_BLOCK_BUCKET - 1:
+                raise
+            self._flat_blocks = True
+            launch(self._pointer_table, dummy_states, *blocks, *self._constants)
 
         # Use power-of-two subpages to keep addressing exact for 1792-row pages too.
         shift = (self._block_size & -self._block_size).bit_length() - 1
@@ -188,6 +198,7 @@ class RecycledGroupInvalidator:
             chunk = blocks[start : start + RECYCLED_BLOCK_BUCKET]
             # Repeating the last ID preserves membership without a sentinel.
             chunk.extend([chunk[-1]] * (RECYCLED_BLOCK_BUCKET - len(chunk)))
-            launch(self._pointer_table, indices, *chunk, *self._constants)
+            block_args = chunk if self._flat_blocks else (tuple(chunk),)
+            launch(self._pointer_table, indices, *block_args, *self._constants)
             start += RECYCLED_BLOCK_BUCKET
         return True
