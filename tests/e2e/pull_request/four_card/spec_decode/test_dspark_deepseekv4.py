@@ -44,6 +44,7 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     os.environ,
     {
         **SPEC_DECODE_HCCL_ENV,
+        "HCCL_BUFFSIZE": "1024",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",
