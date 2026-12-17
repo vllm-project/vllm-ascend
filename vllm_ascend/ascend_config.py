@@ -663,6 +663,13 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(extra="forbid", frozen=True))
+class Qwen4ExpOptimizationConfig:
+    """Optional optimizations for Qwen4Exp."""
+
+    fused_hc_combine_mix: bool = False
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -823,6 +830,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    qwen4_exp: Qwen4ExpOptimizationConfig = dataclasses.field(default_factory=Qwen4ExpOptimizationConfig)
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
