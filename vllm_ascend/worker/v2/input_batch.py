@@ -54,21 +54,23 @@ class AscendInputBuffers(InputBuffers):
         max_num_reqs: int,
         max_num_tokens: int,
         device: torch.device,
+        reserve_fia_padding: bool = True,
     ):
         super().__init__(
             max_num_reqs,
             max_num_tokens,
             device,
         )
-        del self.query_start_loc
+        if reserve_fia_padding:
+            del self.query_start_loc
 
-        # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
-        # See _pad_query_start_loc_for_fia.
-        self.query_start_loc: torch.Tensor = torch.zeros(
-            max_num_reqs + 2,
-            dtype=torch.int32,
-            device=device,
-        )
+            # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
+            # See _pad_query_start_loc_for_fia.
+            self.query_start_loc: torch.Tensor = torch.zeros(
+                max_num_reqs + 2,
+                dtype=torch.int32,
+                device=device,
+            )
 
         # Create seq_lens_cpu and seq_lens_np.
         # npu's attention backend still needs seq_lens on CPU side.
