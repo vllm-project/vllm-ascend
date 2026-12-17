@@ -38,6 +38,7 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     should_dump_kv_on_rank,
     should_run_wave_sync_on_rank,
 )
+from vllm_ascend.observability.runtime_guard.safe_paths import safe_req_segment
 from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, RequestGuardStore
 
 logger = init_logger_ascend(__name__)
@@ -251,7 +252,9 @@ class RuntimeGuardDumpMixin:
                 seen.add(dump_key)
                 incident_type = str(job.get("incident_type") or "unknown")
                 wave_dir = kv_dump_wave_dirname(wave_i)
-                out_dir = dump_root / incident_type / req_id / wave_dir / rank_tag
+                # ``req_id`` is client-controllable (e.g. X-Request-Id); keep
+                # the per-request dump directory inside ``dump_root`` (#25236).
+                out_dir = dump_root / incident_type / safe_req_segment(req_id) / wave_dir / rank_tag
 
                 def _skip(
                     reason: str,
