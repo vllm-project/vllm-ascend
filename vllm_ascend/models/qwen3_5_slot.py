@@ -56,8 +56,8 @@ class AscendQwen3_5ForSlotDecision(Qwen3_5ForSlotDecision):
         parallel = vllm_config.parallel_config
         if not is_950() or max(parallel.prefill_context_parallel_size, parallel.decode_context_parallel_size) != 1:
             raise ValueError("Qwen3.5 SlotDecision requires Ascend 950DT without context parallelism")
-        if not vllm_config.model_config.enforce_eager or vllm_config.cache_config.enable_prefix_caching:
-            raise ValueError("Qwen3.5 SlotDecision requires --enforce-eager and --no-enable-prefix-caching")
+        if vllm_config.cache_config.enable_prefix_caching:
+            raise ValueError("Qwen3.5 SlotDecision does not support prefix caching on Ascend")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     @staticmethod
