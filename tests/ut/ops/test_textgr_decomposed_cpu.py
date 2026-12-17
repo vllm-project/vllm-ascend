@@ -3,6 +3,7 @@
 """Verify the decomposed TextGR contract without importing vLLM on the host."""
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -227,3 +228,78 @@ def test_prepare_model_textgr_requires_complete_successful_nz_pair(missing):
         assert down is not None and up is not None
         size = down.untyped_storage().nbytes() + up.untyped_storage().nbytes()
         assert logger.info.call_args.args[1:] == (1, size)
+
+
+@pytest.mark.parametrize(
+    ("device_name", "expected_nz", "expected_max_rows"),
+    [
+        ("A2", False, 16),
+        ("A3", True, 256),
+        ("A5", True, 256),
+    ],
+)
+def test_textgr_device_policy_skips_a2_nz_and_caps_a2_rows(device_name, expected_nz, expected_max_rows):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    parsed = ast.parse(path.read_text(encoding="utf-8")).body
+    assigns = [
+        n
+        for n in parsed
+        if isinstance(n, ast.Assign)
+        and any(
+            isinstance(t, ast.Name) and t.id in {"_HC_DECOMPOSED_MAX_ROWS_A2", "_HC_DECOMPOSED_MAX_ROWS"}
+            for t in n.targets
+        )
+    ]
+    fns = [
+        n
+        for n in parsed
+        if isinstance(n, ast.FunctionDef)
+        and n.name in {"_textgr_decomposed_nz_supported", "_textgr_decomposed_max_rows"}
+    ]
+
+    class FakeDeviceType:
+        A2 = "A2"
+        A3 = "A3"
+        A5 = "A5"
+
+    scope = {
+        "lru_cache": lru_cache,
+        "AscendDeviceType": FakeDeviceType,
+        "get_ascend_device_type": lambda: getattr(FakeDeviceType, device_name),
+    }
+    exec(compile(ast.Module(body=[*assigns, *fns], type_ignores=[]), str(path), "exec"), scope)
+    assert scope["_textgr_decomposed_nz_supported"]() is expected_nz
+    assert scope["_textgr_decomposed_max_rows"]() == expected_max_rows
+
+
+@pytest.mark.parametrize(
+    ("capturing", "rows", "max_rows", "expected"),
+    [
+        (False, 7, 16, False),
+        (True, 7, 16, True),
+        (True, 16, 16, True),
+        (True, 28, 16, False),
+        (True, 28, 256, True),
+        (True, 257, 256, False),
+    ],
+)
+def test_textgr_runtime_dispatch_gates_rows_and_graph_scope(capturing, rows, max_rows, expected):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    parsed = ast.parse(path.read_text(encoding="utf-8")).body
+    fn = next(n for n in parsed if isinstance(n, ast.FunctionDef) and n.name == "_can_run_decomposed_runtime")
+    scope = {
+        "torch": torch,
+        "_textgr_decomposed_max_rows": lambda: max_rows,
+        "_in_aclgraph_capture_or_warmup": lambda: capturing,
+    }
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), scope)
+    dev = SimpleNamespace(type="npu")
+    hidden = SimpleNamespace(
+        device=dev,
+        dtype=torch.bfloat16,
+        ndim=2,
+        shape=(rows, 128),
+        stride=lambda d: 1 if d == -1 else 128,
+    )
+    gamma = SimpleNamespace(device=dev)
+    assert scope["_can_run_decomposed_runtime"](hidden, gamma) is expected
