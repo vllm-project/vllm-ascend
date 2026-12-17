@@ -54,6 +54,17 @@ def has_lora(lora_context) -> bool:
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
 
 
+def has_routed_expert_lora(model: nn.Module) -> bool:
+    """Detect routed-expert LoRA after model wrapping, even on an idle rank."""
+    # A wrapper can exist before its context is published. Check the context
+    # too for models that expose only the underlying routed experts.
+    return any(
+        isinstance(module, (FusedMoEWithLoRA, FusedMoE3DWithLoRA))
+        or getattr(module, "_ascend_moe_lora_context", None) is not None
+        for module in model.modules()
+    )
+
+
 def reset_lora_indices(lora_context) -> None:
     for field in _MOE_LORA_INDEX_FIELDS:
         if hasattr(lora_context, field):

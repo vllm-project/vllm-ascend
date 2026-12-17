@@ -374,12 +374,13 @@ class NPUModelRunner(GPUModelRunner):
         return AscendPCPManager
 
     def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
+        # Load the MoE wrappers only in workers that use LoRA.
+        from vllm_ascend.lora.fused_moe import has_routed_expert_lora
+
         self.has_routed_expert_lora = None
         model = super().load_lora_model(model, vllm_config, device)
         # An idle DP peer may still apply routed expert deltas for other ranks.
-        self.has_routed_expert_lora = any(
-            getattr(module, "_ascend_moe_lora_context", None) is not None for module in model.modules()
-        )
+        self.has_routed_expert_lora = has_routed_expert_lora(model)
         return model
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
@@ -1354,12 +1355,13 @@ class NPUModelRunner(GPUModelRunner):
             valid_state_slots=valid_state_slots,
         )
         if self._idle_lora_shape is not None:
-            # DP alignment and graph padding can enlarge the batch after LoRA selection.
-            reqs, tokens = self._idle_lora_shape
+            # Graph replay reads device indices and masks, including the padded
+            # rows. Cover them even when dispatch selects a LoRA-enabled graph.
+            num_reqs, num_tokens = self._idle_lora_shape
             padded_reqs = input_batch.num_reqs_after_padding
             padded_tokens = input_batch.num_tokens_after_padding
-            if padded_reqs > reqs or padded_tokens > tokens:
-                self._set_active_loras((0,) * max(reqs, padded_reqs), (0,) * max(tokens, padded_tokens), set())
+            if padded_reqs > num_reqs or padded_tokens > num_tokens:
+                self._set_active_loras((0,) * max(num_reqs, padded_reqs), (0,) * max(num_tokens, padded_tokens), set())
         prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
         slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
         return block_tables, slot_mappings
@@ -1451,6 +1453,22 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
+    def _can_skip_warmup_loras(self, *, is_idle_dp: bool, is_profile: bool, skip_attn: bool, context_len: int) -> bool:
+        """Restrict the v0.34.0 workaround to ordinary idle DP forwards."""
+        return (
+            is_idle_dp
+            and not is_profile
+            and not skip_attn
+            # Adaptive verification profiles nonzero contexts even outside is_profile.
+            and context_len == 0
+            and self.lora_config is not None
+            and self.has_routed_expert_lora is False
+            and vllm_version_is("0.34.0")
+            and isinstance(self.lora_manager, LRUCacheWorkerLoRAManager)
+            # LM-head TP pads the dummy logits collective independently of the request count.
+            and not lmhead_tp_enable()
+        )
+
     @contextmanager
     def _idle_lora_scope(self, enabled: bool):
         previous = self._idle_lora_shape
@@ -1470,18 +1488,26 @@ class NPUModelRunner(GPUModelRunner):
         num_active_loras: int = 0,
         mapping_type: LoRAMappingType = LoRAMappingType.LANGUAGE,
     ):
-        if self._idle_lora_shape is not None and mapping_type == LoRAMappingType.LANGUAGE:
-            # v0.34.0 passes max_loras unconditionally. Select no adapter for
-            # local padding without creating and removing warmup weights.
-            reqs = len(num_scheduled_tokens) if num_sampled_tokens is None else int(num_sampled_tokens.sum())
-            self._idle_lora_shape = (reqs, int(num_scheduled_tokens.sum()))
+        if (
+            self._idle_lora_shape is not None
+            and mapping_type == LoRAMappingType.LANGUAGE
+            and num_sampled_tokens is None
+        ):
+            # v0.34.0 dummy runs use one sampler row per request, even when
+            # speculative decoding schedules multiple query tokens per request.
+            self._idle_lora_shape = (len(num_scheduled_tokens), int(num_scheduled_tokens.sum()))
             with self.maybe_select_dummy_loras(
                 lora_config, num_scheduled_tokens, mapping_type, num_sampled_tokens, num_active_loras=0
             ):
                 yield
             return
-        with super().maybe_dummy_run_with_lora(
-            lora_config, num_scheduled_tokens, num_sampled_tokens, remove_lora, num_active_loras, mapping_type
+        # Explicit sample counts can differ from request counts. Padding must
+        # not overwrite the parent's sampler mapping on this path.
+        with (
+            self._idle_lora_scope(False),
+            super().maybe_dummy_run_with_lora(
+                lora_config, num_scheduled_tokens, num_sampled_tokens, remove_lora, num_active_loras, mapping_type
+            ),
         ):
             yield
 
@@ -1507,16 +1533,8 @@ class NPUModelRunner(GPUModelRunner):
         # the forward would drop exactly that load from the rearrangement.
         keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
         recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
-        skip_warmup_loras = (
-            is_idle_dp
-            and not is_profile
-            and not skip_attn
-            and not context_len
-            and self.lora_config is not None
-            and self.has_routed_expert_lora is False
-            and vllm_version_is("0.34.0")
-            and isinstance(self.lora_manager, LRUCacheWorkerLoRAManager)
-            and not lmhead_tp_enable()
+        skip_warmup_loras = self._can_skip_warmup_loras(
+            is_idle_dp=is_idle_dp, is_profile=is_profile, skip_attn=skip_attn, context_len=context_len
         )
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a

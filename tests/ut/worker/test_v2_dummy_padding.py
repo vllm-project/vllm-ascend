@@ -7,9 +7,11 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.lora.layers import LoRAMappingType
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import set_dummy_context
+from vllm.v1.worker.gpu.lora_utils import get_num_active_loras_for_dispatch
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -46,7 +48,7 @@ def runner(buffers):
     return runner
 
 
-def _make_graph_manager(buffers, mode, uniform, capture_size):
+def _make_graph_manager(buffers, mode, uniform, capture_size, max_loras=0):
     manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
     manager.model_runner = SimpleNamespace(model=None)
     manager.vllm_config = SimpleNamespace(
@@ -69,10 +71,10 @@ def _make_graph_manager(buffers, mode, uniform, capture_size):
     manager._decode_descs = {}
     manager.varlen_decode = False
     manager.ubatch_runner = None
-    manager.lora_capture_cases = [0]
+    manager.lora_capture_cases = [0, max_loras + 1] if max_loras else [0]
     manager._capture_descs = {}
     manager._candidates = {}
-    manager._lora_dispatch_map = {}
+    manager._lora_dispatch_map, manager._max_lora_case = manager._build_lora_dispatch_map()
     manager._graphs_captured = True
     manager._init_candidates()
     return manager
@@ -331,6 +333,30 @@ def test_routed_lora_detected_after_wrapping(runner, expert):
     assert runner.has_routed_expert_lora is expert
 
 
+def test_failed_lora_reload_invalidates_idle_optimization(runner):
+    runner.has_routed_expert_lora = False
+    with (
+        patch.object(GPUModelRunner, "load_lora_model", side_effect=RuntimeError("reload failed")),
+        pytest.raises(RuntimeError, match="reload failed"),
+    ):
+        runner.load_lora_model(torch.nn.Identity(), Mock(), torch.device("cpu"))
+    assert runner.has_routed_expert_lora is None
+
+
+@pytest.mark.parametrize("skip_attn,context_len,lru", [(True, 0, True), (False, 8, True), (False, 0, False)])
+def test_idle_lora_exclusions(runner, skip_attn, context_len, lru):
+    runner.lora_config = SimpleNamespace(max_loras=1)
+    runner.has_routed_expert_lora = False
+    runner.lora_manager = Mock(spec=LRUCacheWorkerLoRAManager) if lru else Mock()
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.vllm_version_is", return_value=True),
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+    ):
+        assert not runner._can_skip_warmup_loras(
+            is_idle_dp=True, is_profile=False, skip_attn=skip_attn, context_len=context_len
+        )
+
+
 @pytest.mark.parametrize(
     "idle,profile,expert,release,enabled,lmhead,expected",
     [
@@ -398,6 +424,78 @@ def test_idle_lora_mapping_covers_padding_and_shrinks(runner):
     assert manager.set_adapter_mapping.call_count == 4
     manager.remove_all_adapters.assert_not_called()
     manager.activate_adapter.assert_not_called()
+
+
+@pytest.mark.parametrize("max_loras", [1, 4])
+@pytest.mark.parametrize(
+    "mode,capture_size,padded_reqs",
+    [(CUDAGraphMode.PIECEWISE, 4, 1), (CUDAGraphMode.FULL_DECODE_ONLY, 6, 2)],
+)
+def test_speculative_idle_lora_mapping(buffers, runner, max_loras, mode, capture_size, padded_reqs):
+    # Two draft tokens and one target token still form one idle request.
+    runner.decode_query_len = 3
+    runner.speculator = Mock(num_query_per_req=3)
+    runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=2)
+    runner.is_first_pp_rank, runner.is_last_pp_rank = True, False
+    runner.kv_connector = Mock()
+    runner.eplb.suppress.return_value = nullcontext()
+    runner.compilation_config.cudagraph_mode = mode
+    runner.lora_config = SimpleNamespace(max_loras=max_loras)
+    runner.has_routed_expert_lora = False
+    runner.lora_manager = Mock(spec=LRUCacheWorkerLoRAManager)
+    runner.block_tables = Mock(slot_mappings=torch.zeros(1, capture_size, dtype=torch.int64))
+    graphs = _make_graph_manager(buffers, mode, runner.decode_query_len, capture_size, max_loras)
+
+    def execute(scheduler_output, **kwargs):
+        assert list(scheduler_output.num_scheduled_tokens.values()) == [3]
+        mapping = runner.lora_manager.set_active_adapters.call_args.args[1]
+        assert mapping.prompt_mapping == (0,)
+        assert mapping.index_mapping == (0,) * 3
+        # The graph key is independent of the adapter IDs in the live mapping.
+        bucket = get_num_active_loras_for_dispatch(runner.lora_config, Mock(), [], dummy_run=True)
+        desc = graphs.dispatch(1, 3, uniform_token_count=3, num_active_loras=bucket)
+        assert desc.num_active_loras == max_loras + 1
+        assert desc.cg_mode == mode.decode_mode()
+        batch = AscendInputBatch.make_dummy(desc.num_reqs or 1, desc.num_tokens, buffers, desc.max_query_len)
+        runner.prepare_dummy_attn(batch)
+        mapping = runner.lora_manager.set_active_adapters.call_args.args[1]
+        assert mapping.prompt_mapping == (0,) * padded_reqs
+        assert mapping.index_mapping == (0,) * capture_size
+
+    # Exercise the upstream dummy scheduler and LoRA mixin, stopping before sampling.
+    with (
+        patch.object(runner, "execute_model", side_effect=execute) as forward,
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+        patch("vllm_ascend.worker.v2.model_runner.vllm_version_is", return_value=True),
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+    ):
+        runner._dummy_run(runner.decode_query_len, uniform_decode=True, is_idle_dp=True)
+    forward.assert_called_once()
+    runner.lora_manager.add_dummy_lora.assert_not_called()
+    runner.lora_manager.remove_all_adapters.assert_not_called()
+    assert runner._idle_lora_shape is None
+
+
+@pytest.mark.parametrize(
+    "mapping_type,sampled",
+    [(LoRAMappingType.LANGUAGE, np.array([3])), (LoRAMappingType.TOWER, None)],
+)
+def test_idle_lora_fallback_preserves_parent_mapping(runner, mapping_type, sampled):
+    runner.lora_manager = Mock(spec=LRUCacheWorkerLoRAManager)
+    runner.block_tables = Mock(slot_mappings=torch.zeros(1, 8, dtype=torch.int64))
+    batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=2, num_tokens=3, num_tokens_after_padding=6)
+    config = SimpleNamespace(max_loras=4)
+    scheduled = np.array([3])
+    with (
+        runner._idle_lora_scope(True),
+        patch.object(GPUModelRunner, "maybe_dummy_run_with_lora", return_value=nullcontext()) as parent,
+        patch.object(runner, "_set_active_loras") as set_mapping,
+    ):
+        with runner.maybe_dummy_run_with_lora(config, scheduled, sampled, False, 4, mapping_type):
+            runner.prepare_dummy_attn(batch)
+        parent.assert_called_once_with(config, scheduled, sampled, False, 4, mapping_type)
+        set_mapping.assert_not_called()
+        assert runner._idle_lora_shape == (0, 0)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
