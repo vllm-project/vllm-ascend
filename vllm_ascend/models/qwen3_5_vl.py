@@ -94,6 +94,14 @@ class AscendQwen2VLImageProcessor(Qwen2VLImageProcessor):
     not what the device pipeline implements (see the class docstring above).
     """
 
+    def process_image(self, image, do_convert_rgb=None, input_data_format=None, device=None, **kwargs):
+        # Without a processor cache the PIL image reaches us directly.
+        if input_data_format is None and isinstance(image, Image.Image):
+            image = getattr(image, "_ascend_epd_chw", image)
+        return super().process_image(
+            image, do_convert_rgb=do_convert_rgb, input_data_format=input_data_format, device=device, **kwargs
+        )
+
     def _preprocess(
         self,
         images,
@@ -155,9 +163,11 @@ class AscendQwen2VLImageProcessor(Qwen2VLImageProcessor):
             grids.append([1, rh // patch_size, rw // patch_size])
             hws.append([h, w])
             flats.append(image.reshape(-1).contiguous())
+        # Only reuse storage owned by the decoder. Keep copying caller tensors.
+        prepared = len(images) == 1 and getattr(images[0], "_ascend_epd_prepared", False)
         return BatchFeature(
             data={
-                "pixel_values": torch.cat(flats),
+                "pixel_values": flats[0] if prepared else torch.cat(flats),
                 "image_grid_thw": torch.tensor(grids, dtype=torch.long),
                 "image_hw": torch.tensor(hws, dtype=torch.long),
             },
@@ -166,6 +176,15 @@ class AscendQwen2VLImageProcessor(Qwen2VLImageProcessor):
 
 
 class _AscendProcessorMixin:
+    def parse_mm_data(self, mm_data, *, validate=True):
+        # vLLM parses uncached images again after hashing and unwrapping
+        # MediaWithBytes. Hand it the decoded tensor before PIL copies the image.
+        if not validate:
+            images = mm_data.get("image")
+            if isinstance(images, (list, tuple)) and any(hasattr(x, "_ascend_epd_chw") for x in images):
+                mm_data = dict(mm_data, image=[getattr(x, "_ascend_epd_chw", x) for x in images])
+        return super().parse_mm_data(mm_data, validate=validate)
+
     def get_hf_processor(self, **kwargs):
         # Install the raw-pixel image processor unconditionally: its
         # _preprocess falls back to the stock pipeline per call whenever the
@@ -189,6 +208,34 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        # The renderer already tokenized the prompt. For image-only EPD,
+        # vLLM builds the placeholders from image_grid_thw, so tokenizing
+        # the HF dummy prompt would produce unused input_ids.
+        ctx = self.info.ctx
+        if not ctx.get_mm_config().mm_encoder_only or mm_items.keys() != {"image"}:
+            return super()._apply_hf_processor_main(mm_items, hf_kwargs)
+
+        data, kwargs, passthrough = self._get_hf_mm_inputs(mm_items, hf_kwargs)
+        merged = self.info._merge_and_resolve_mm_processor_kwargs(kwargs)
+        image_kwargs = merged.get("images_kwargs", {})
+        # Keep the parent processor's size resolution, custom options and
+        # embedding handling outside the default raw-pixel path.
+        if (
+            "images" not in data
+            or data.keys() - {"images", "text"}
+            or passthrough
+            or merged.keys() - {"images_kwargs", "text_kwargs", "videos_kwargs"}
+            or merged.get("text_kwargs", {}) != {"truncation": False}
+            or image_kwargs != {"do_normalize": False, "do_rescale": False}
+        ):
+            return super()._apply_hf_processor_main(mm_items, hf_kwargs)
+
+        processor = self.info.get_hf_processor(**merged)
+        output = processor.image_processor(images=data["images"], return_tensors="pt", **image_kwargs)
+        processed = BatchFeature(ctx._postprocess_output(output.data))
+        return self._finalize_hf_mm_data(data, kwargs, passthrough, processed)
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
         if "image_hw" not in hf_inputs:

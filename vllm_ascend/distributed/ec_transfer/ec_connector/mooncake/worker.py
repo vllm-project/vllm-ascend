@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
@@ -19,12 +20,14 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
     _RESERVATION_TTL_SECONDS,
     MooncakeECConfig,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeConnectorMetadata
 from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
     ProducerPushManager,
     ProducerPushRecord,
     ProducerPushState,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
+    ConsumerReservation,
     ConsumerReservationManager,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
@@ -46,10 +49,13 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_ip
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get import (
+    MAX_POOL_FULL_TRANSFERS,
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
     AsyncStoreGetExecutor,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.claim_worker import LocalClaimReceiver
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.load_ack import LoadGeneration, send_load_acks
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     AscendConsumerMemoryPool,
     AscendContiguousAllocator,
@@ -144,10 +150,51 @@ class AscendProducerPushManager(ProducerPushManager):
             return future
 
 
+class _AscendConsumerReservationManager(ConsumerReservationManager):
+    """Report confirmed pool exhaustion from the control thread."""
+
+    def __init__(self, memory: AscendConsumerMemoryPool) -> None:
+        super().__init__(memory, _RESERVATION_TTL_SECONDS, _MAX_CANCELLED_TRANSFER_IDS)
+        self._rejected: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._rejected_lock = threading.Lock()
+
+    def reserve(
+        self,
+        transfer_id: str,
+        mm_hash: str,
+        nbytes: int,
+        shape: tuple[int, ...],
+        dtype_name: str,
+        dtype: torch.dtype,
+    ) -> tuple[ConsumerReservation | None, bool]:
+        reservation, should_write = super().reserve(transfer_id, mm_hash, nbytes, shape, dtype_name, dtype)
+        key = (transfer_id, mm_hash)
+        with self._rejected_lock:
+            if reservation is None:
+                self._rejected[key] = time.monotonic()
+                self._rejected.move_to_end(key)
+                if len(self._rejected) > MAX_POOL_FULL_TRANSFERS:
+                    self._rejected.popitem(last=False)
+            else:
+                self._rejected.pop(key, None)
+        return reservation, should_write
+
+    def drain_pool_full_transfers(self) -> set[tuple[str, str]]:
+        with self._rejected_lock:
+            if not self._rejected:
+                return set()
+            rejected, self._rejected = self._rejected, OrderedDict()
+        cutoff = time.monotonic() - _RESERVATION_TTL_SECONDS
+        return {key for key, at in rejected.items() if at > cutoff}
+
+
 class AscendECMooncakeWorker(ECMooncakeWorker):
     """Reuse upstream orchestration with Ascend-specific primitives."""
 
     _shutdown: bool
+    _reservations: _AscendConsumerReservationManager
+    _claim_receiver: LocalClaimReceiver | None = None
+    _claim_unavailable = False
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         """Install Ascend pools, transport, and GET executors around upstream control."""
@@ -164,6 +211,8 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         # this constructor returns. Reuse control/lifecycle initialization and
         # replace device objects before services, registration or native I/O.
         super().__init__(vllm_config)
+        self._loaded_generations: set[LoadGeneration] = set()
+        self._failed_load_generations: set[LoadGeneration] = set()
         self._output_store: AscendDeferredStoreBackend | None = None
         self._buffer_device = config.buffer_device
         self._transfer = AscendMooncakeTransfer(get_ip(), device_index)
@@ -172,11 +221,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._transfer,
             allocator=AscendContiguousAllocator(config.pool_size),
         )
-        self._reservations = ConsumerReservationManager(
-            self._consumer_memory,
-            _RESERVATION_TTL_SECONDS,
-            _MAX_CANCELLED_TRANSFER_IDS,
-        )
+        self._reservations = _AscendConsumerReservationManager(self._consumer_memory)
         self._producer_memory = AscendProducerMemoryPool(
             config.pool_size,
             self._transfer,
@@ -190,6 +235,49 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         )
         self._use_store_independent_te = False
         self._control_thread = threading.local()
+
+    def start_load_caches(
+        self,
+        metadata: ECMooncakeConnectorMetadata,
+        encoder_cache: dict[str, torch.Tensor],
+        **kwargs: Any,
+    ) -> None:
+        if not isinstance(metadata, AscendECMooncakeConnectorMetadata):
+            super().start_load_caches(metadata, encoder_cache, **kwargs)
+            return
+        if metadata.claim_address and self._claim_receiver is None and not self._claim_unavailable:
+            self._resolve_consumer_rank()
+            if self._is_receiving_rank:
+                try:
+                    self._claim_receiver = LocalClaimReceiver(metadata.claim_address, self._tp_rank, self._reservations)
+                except (OSError, RuntimeError) as exc:
+                    self._claim_unavailable = True
+                    logger.warning("Mooncake local claim receiver unavailable, using ordered loads: %s", exc)
+        if not metadata.load_generations and not metadata.claim_discards:
+            super().start_load_caches(metadata, encoder_cache, **kwargs)
+            return
+        new_remote_loads = {
+            spec.transfer_id for spec in metadata.loads if not spec.local and spec.mm_hash not in encoder_cache
+        }
+        if self._claim_receiver is not None:
+            metadata = self._claim_receiver.install(metadata, encoder_cache, self._completed_loads)
+        super().start_load_caches(metadata, encoder_cache, **kwargs)
+        if not self._is_receiving_rank:
+            return
+        early = []
+        for generation in metadata.load_generations.values():
+            mm_hash = generation.mm_hash
+            if mm_hash in self._failed_loads:
+                self._failed_loads.remove(mm_hash)
+                self._failed_load_generations.add(generation)
+            elif mm_hash in self._completed_loads:
+                self._completed_loads.remove(mm_hash)
+                self._loaded_generations.add(generation)
+                pinned = self._consumer_memory.record_load_generation(generation, encoder_cache[mm_hash])
+                if pinned and generation.transfer_id in new_remote_loads:
+                    early.append(generation)
+        if early and metadata.load_ack_address is not None:
+            send_load_acks(metadata.load_ack_address, self._tp_rank, early)
 
     def start_save_caches(
         self,
@@ -379,6 +467,9 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         if self._shutdown:
             return
         self._shutdown = True
+        if self._claim_receiver is not None:
+            self._claim_receiver.close()
+            self._claim_receiver = None
         dispatcher = getattr(self, "_dispatcher", None)
         if dispatcher is not None:
             self._dispatch_stop.set()
@@ -438,7 +529,18 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             assert pool is not None
             torch.npu.set_device(pool.device)
             self._control_thread.device_set = True
-        return super()._reserve_push_destination(payload)
+        if self._claim_receiver is None:
+            return super()._reserve_push_destination(payload)
+        # A claim can clear reservation.allocation while control constructs
+        # a response from the mutable record returned by reserve or status.
+        with self._consumer_memory.lock:
+            return super()._reserve_push_destination(payload)
+
+    def _push_status(self, transfer_id: str) -> dict[str, Any] | None:
+        if self._claim_receiver is None:
+            return super()._push_status(transfer_id)
+        with self._consumer_memory.lock:
+            return super()._push_status(transfer_id)
 
     def _retain_transfer_owners(self, owners: list[Any]) -> None:
         """Keep uncertain native users alive and wake blocked allocators."""
@@ -795,7 +897,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         self._output_store.save_output(mm_hash, tensor)
 
     def build_connector_worker_meta(self) -> AscendECMooncakeWorkerMetadata | None:
-        """Attach asynchronous GET outcomes to upstream worker metadata."""
+        """Attach GET outcomes and receiver rejections to upstream metadata."""
         if self.is_producer:
             self._producer_memory.check_healthy()
         base = super().build_connector_worker_meta()
@@ -804,4 +906,10 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
             self._producer_memory.check_healthy()
         if base is None:
             return None
-        return self._async_store_get.extend_worker_metadata(base)
+        metadata = self._async_store_get.extend_worker_metadata(base)
+        if self.is_consumer:
+            metadata.pool_full_transfers = self._reservations.drain_pool_full_transfers()
+            metadata.loaded_generations, self._loaded_generations = self._loaded_generations, set()
+            metadata.failed_load_generations, self._failed_load_generations = self._failed_load_generations, set()
+            metadata.reclaimed_generations = self._consumer_memory.drain_reclaimed_generations()
+        return metadata

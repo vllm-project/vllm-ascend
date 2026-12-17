@@ -26,6 +26,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend imp
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client import AscendMooncakeEmbeddingStoreClient
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
     AscendECMooncakeWorker,
+    _AscendConsumerReservationManager,
     _resolve_ascend_config,
 )
 
@@ -36,6 +37,22 @@ def _make_push(transfer_id: str, nbytes: int = 10) -> MagicMock:
     push.spec.mm_hash = f"hash-{transfer_id}"
     push.source_tensor = MagicMock(nbytes=nbytes)
     return push
+
+
+def test_pool_full_reports_only_capacity_rejections():
+    memory = MagicMock(lock=RLock())
+    memory.acquire_cached.return_value = None
+    memory.try_allocate.return_value = None
+    memory.reclaim_and_allocate.return_value = None
+    reservations = _AscendConsumerReservationManager(memory)
+
+    assert reservations.reserve("rejected", "image", 16, (4, 2), "float16", torch.float16) == (None, False)
+    memory.try_allocate.side_effect = ValueError("invalid allocation")
+    with pytest.raises(ValueError, match="invalid allocation"):
+        reservations.reserve("invalid", "image", 16, (4, 2), "float16", torch.float16)
+
+    assert reservations.drain_pool_full_transfers() == {("rejected", "image")}
+    assert not reservations.drain_pool_full_transfers()
 
 
 def _make_writable_shard(

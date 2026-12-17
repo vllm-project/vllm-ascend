@@ -1,0 +1,32 @@
+pr: 25417
+entries:
+  - category: performance
+    text: >-
+      Dedicated Mooncake prefill nodes with PCP=1 now use early claims by
+      default. Prefill can start in the same step when all receiving TP ranks
+      confirm, including at PP=1. At PP>1, workers also acknowledge loads
+      early after dispatch. To disable either optimization, set
+      enable_ec_mooncake_early_claim or enable_ec_mooncake_early_load_ack
+      to false in scheduler_config. Early claims can change batch composition.
+  - category: performance
+    text: >-
+      Added optional AllGather dispatch for large Qwen4 W4A8 prefill batches
+      on A3 with sequence parallelism. The dispatcher checks the current EP
+      layout and supports graph-enabled models with uncaptured prefill steps,
+      including FULL_DECODE_ONLY. Set
+      enable_moe_allgather_dispatch to true in the additional configuration
+      to send each quantized token once before expanding its expert routes.
+      Expert results still return through AllToAllV for the original weighted
+      sum. The option is disabled by default.
+  - category: performance
+    text: >-
+      The EPD example proxy can spread large inline images across encoders
+      by estimated Qwen patch count. Use --encoder-dispatch-mode patch-balanced
+      and point --preprocessor-config to the encoder model directory or its
+      preprocessor_config.json. Requests with unsupported items fall back to
+      round-robin fanout. The default remains single.
+  - category: performance
+    text: >-
+      Qwen4 encoder-only workers in EPD deployments no longer reserve host
+      memory for unused PLE weights and quantization scales. This takes
+      effect automatically without changing prefill or decode workers.

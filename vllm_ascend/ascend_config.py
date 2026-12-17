@@ -697,6 +697,7 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
+            "enable_moe_allgather_dispatch": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -834,6 +835,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_moe_allgather_dispatch: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
@@ -2052,6 +2054,9 @@ class SchedulerConfig:
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
     decoder_append_prefill_enable: bool = False
+    enable_ec_mooncake_text_prefix_overlap: bool = False
+    enable_ec_mooncake_early_load_ack: bool = True
+    enable_ec_mooncake_early_claim: bool = True
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)

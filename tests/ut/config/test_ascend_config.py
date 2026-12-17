@@ -233,6 +233,14 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_moe_allgather_dispatch_is_opt_in_and_typed(self):
+        sparse = SimpleNamespace(enabled=False)
+        self.assertFalse(AscendConfig(sparse_kv_offload_config=sparse).enable_moe_allgather_dispatch)
+        config = AscendConfig(sparse_kv_offload_config=sparse, enable_moe_allgather_dispatch=True)
+        self.assertTrue(config.enable_moe_allgather_dispatch)
+        with self.assertRaises(ValueError):
+            AscendConfig(sparse_kv_offload_config=sparse, enable_moe_allgather_dispatch="invalid")
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):
@@ -1391,6 +1399,9 @@ class TestSchedulerConfig(TestBase):
         self.assertFalse(config.enable_balance_scheduling)
         self.assertFalse(config.recompute_scheduler_enable)
         self.assertFalse(config.decoder_append_prefill_enable)
+        self.assertFalse(config.enable_ec_mooncake_text_prefix_overlap)
+        self.assertTrue(config.enable_ec_mooncake_early_claim)
+        self.assertTrue(config.enable_ec_mooncake_early_load_ack)
         self.assertFalse(config.short_request_first_config.enabled)
         self.assertFalse(hasattr(config, "_additional_config"))
         self.assertFalse(hasattr(config, "_balance_env_value"))
@@ -1399,6 +1410,18 @@ class TestSchedulerConfig(TestBase):
         config = SchedulerConfig.from_additional_config({"scheduler_config": {"decoder_append_prefill_enable": True}})
         self.assertTrue(config.decoder_append_prefill_enable)
         self.assertFalse(config.recompute_scheduler_enable)
+
+    def test_mooncake_early_load_overrides(self):
+        claim = "enable_ec_mooncake_early_claim"
+        ack = "enable_ec_mooncake_early_load_ack"
+        for settings in ({}, {claim: False}, {ack: False}, {claim: False, ack: False}):
+            with self.subTest(settings=settings):
+                config = SchedulerConfig.from_additional_config({"scheduler_config": settings})
+                self.assertEqual(config.enable_ec_mooncake_early_claim, settings.get(claim, True))
+                self.assertEqual(config.enable_ec_mooncake_early_load_ack, settings.get(ack, True))
+        for field in (claim, ack):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                SchedulerConfig.from_additional_config({"scheduler_config": {field: "invalid"}})
 
     def test_enabled_balance_scheduling_warns_without_disabling(self):
         for additional_config in (

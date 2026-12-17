@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import base64
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import huggingface_hub
 import regex as re
 import requests
 from modelscope import snapshot_download  # type: ignore
+
+from tools.epd_images import inline_image_urls
 
 if TYPE_CHECKING:
     from tests.e2e.common.single_node.single_node_config import SingleNodeConfig
@@ -64,15 +67,16 @@ def _load_images(paths: list[str | None], default_path: str | None = None) -> li
 def _messages_need_preload(mm: dict[str, Any]) -> bool:
     """Return True only when at least one image_url needs base64 preloading."""
     for msg in mm.get("messages") or []:
-        for part in msg.get("content", []):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
             if part.get("type") != "image_url":
                 continue
             url = ((part.get("image_url") or {}).get("url") or "").strip()
             if not url:
                 return True
             if re.search(r"\{IMAGE_\d+\}", url):
-                return True
-            if not url.startswith(("http://", "https://")):
                 return True
     return bool(mm.get("images"))
 
@@ -88,6 +92,9 @@ def _build_messages(mm: dict[str, Any], image_data_list: list[str]) -> list[dict
     image_index = 0
     messages: list[dict[str, Any]] = []
     for msg in raw:
+        if not isinstance(msg.get("content"), list):
+            messages.append(dict(msg))
+            continue
         content_parts: list[dict[str, Any]] = []
         for part in msg.get("content", []):
             p = dict(part)
@@ -98,9 +105,7 @@ def _build_messages(mm: dict[str, Any], image_data_list: list[str]) -> list[dict
                     if re.search(r"\{IMAGE_\d+\}", url):
                         for i, data in enumerate(image_data_list):
                             url = url.replace(f"{{IMAGE_{i}}}", f"data:image/jpeg;base64,{data}")
-                    elif url.startswith(("http://", "https://")):
-                        pass
-                    else:
+                    elif not url.startswith(("http://", "https://", "data:")):
                         url = f"data:image/jpeg;base64,{_load_image_data(url)}"
                 elif image_index < len(image_data_list):
                     url = f"data:image/jpeg;base64,{image_data_list[image_index]}"
@@ -108,7 +113,7 @@ def _build_messages(mm: dict[str, Any], image_data_list: list[str]) -> list[dict
                 img["url"] = url
                 p["image_url"] = img
             content_parts.append(p)
-        messages.append({"role": msg.get("role", "user"), "content": content_parts})
+        messages.append({"role": "user", **msg, "content": content_parts})
     return messages
 
 
@@ -136,7 +141,14 @@ def _assert_response(status_code: int, response_json: dict[str, Any], expected: 
         assert len(content) >= min_length, f"response too short: {len(content)} < {min_length}"
 
 
-def send_image_request(config: SingleNodeConfig, server) -> dict[str, Any]:
+def send_image_request(
+    config: SingleNodeConfig,
+    server,
+    *,
+    image_bytes_by_url: Mapping[str, bytes] | None = None,
+    fallback_to_url: bool = False,
+) -> dict[str, Any]:
+    """Send a chat request, optionally inlining images already held by the client."""
     mm = config.mm_request or {}
 
     default_path = mm.get("image_path")
@@ -152,6 +164,8 @@ def send_image_request(config: SingleNodeConfig, server) -> dict[str, Any]:
             image_data_list = [_load_image_data()]
 
     messages = _build_messages(mm, image_data_list)
+    if image_bytes_by_url:
+        messages = inline_image_urls(messages, image_bytes_by_url, fallback_to_url=fallback_to_url)
     api_args = {**DEFAULT_IMAGE_REQUEST_ARGS, **(mm.get("api_args") or {})}
 
     data: dict[str, Any] = {"model": config.model, "messages": messages}
