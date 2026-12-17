@@ -10,7 +10,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState, InklingSconvBackend
-from vllm.v1.attention.backend import AttentionMetadata, AttentionMetadataBuilder
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadata, AttentionMetadataBuilder
 
 
 @dataclass
@@ -20,6 +20,26 @@ class ConvMetadata(AttentionMetadata):
 
 
 class ConvMetadataBuilder(AttentionMetadataBuilder[ConvMetadata]):
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        from vllm.triton_utils import HAS_TRITON
+
+        from vllm_ascend.device.device_config import is_950
+
+        model = vllm_config.model_config
+        cfg = model.hf_text_config
+        if (
+            HAS_TRITON
+            and is_950()
+            and cfg.head_dim == cfg.swa_head_dim == 128
+            and model.dtype == torch.bfloat16
+            and model.quantization == "inkling2"
+            and vllm_config.scheduler_config.max_num_seqs <= 16
+            and vllm_config.speculative_config is None
+        ):
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return AttentionCGSupport.NEVER
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
@@ -87,6 +107,7 @@ class PagedVisitCache:
     positions: torch.Tensor
     requests: torch.Tensor
     starts: torch.Tensor
+    full_decode: bool = False
 
     def conv(self, x, weight, name, dynamic=None):
         out = torch.empty_like(x, memory_format=torch.contiguous_format)

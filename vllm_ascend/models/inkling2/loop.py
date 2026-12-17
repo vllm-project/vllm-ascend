@@ -6,7 +6,8 @@ import math
 import torch
 import torch.nn.functional as F
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
 from vllm.triton_utils import HAS_TRITON
 
@@ -135,17 +136,32 @@ class AscendInkling2LoopModel(AscendInkling2Model):
         return rms_norm(last.float(), self.common["norm.weight"].float(), self.cfg["rms_norm_eps"]).bfloat16()
 
     def forward(self, positions, inputs_embeds):
-        if in_piecewise_cudagraph():
+        context = get_forward_context()
+        mode = context.cudagraph_runtime_mode
+        if mode != CUDAGraphMode.NONE:
             if self.use_paged and len(inputs_embeds) <= 16 and inputs_embeds.dtype == torch.bfloat16:
-                requests = torch.empty_like(positions, dtype=torch.int32)
-                starts = torch.empty_like(requests)
-                _request_rows(self.cache_names[0], requests, starts)
                 positions = positions.contiguous()
+                full = mode == CUDAGraphMode.FULL
+                if full:
+                    # Uniform decode has one row per request. Exclude padding
+                    # using the live device slots on every replay.
+                    slots = context.attn_metadata[self.cache_names[1]].slot_mapping
+                    starts = torch.arange(len(positions), dtype=torch.int32, device=positions.device)
+                    requests = starts.masked_fill(slots[: len(positions)] < 0, -1)
+                else:
+                    requests = torch.empty_like(positions, dtype=torch.int32)
+                    starts = torch.empty_like(requests)
+                    _request_rows(self.cache_names[0], requests, starts)
 
                 def paged_visit(i, p):
                     layer = self.layers[i]
                     return PagedVisitCache(
-                        layer.attn.cache_layers[p], layer.conv_states[p], positions, requests, starts
+                        layer.attn.cache_layers[p],
+                        layer.conv_states[p],
+                        positions,
+                        requests,
+                        starts,
+                        full,
                     )
 
                 return self._run_visits(inputs_embeds, paged_visit, 0)
@@ -161,7 +177,7 @@ class AscendInkling2LoopModel(AscendInkling2Model):
                 return GraphVisitCache(layer.attn.cache_layers[p], layer.conv_states[p], requests, indices, positions)
 
             return self._run_visits(inputs_embeds, graph_cache, 0)
-        meta = get_forward_context().attn_metadata
+        meta = context.attn_metadata
         first = self.layers[0].attn.cache_layers[0]
         md = meta.get(first.layer_name) if meta else None
         mappings = [meta[name].slot_mapping for name in self.cache_names] if md is not None else []

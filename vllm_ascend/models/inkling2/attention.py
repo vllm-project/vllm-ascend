@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -13,6 +14,7 @@ from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 
 from .sconv import GraphVisitCache, PagedVisitCache, kv_conv
 
@@ -33,14 +35,24 @@ def shard_attention_weight(name, tensor, rank, world_size):
     return tensor.narrow(axis, rank * width, width).contiguous()
 
 
-def _paged_fia(q, relative, sink, kc, vc, positions, blocks, lengths, window, mask):
+@dataclass(frozen=True, slots=True)
+class InklingFIAParams:
+    layer_name: str
+    rows: int
+
+    def resolve(self, metadata):
+        lengths = metadata[self.layer_name].seq_lens_list[: self.rows]
+        return {"actual_seq_kvlen": lengths + [0] * (self.rows - len(lengths))}
+
+
+def _paged_fia(q, relative, sink, kc, vc, positions, blocks, lengths, window, mask, graph_layer=None):
     """Paged BNSD decode with Inkling's relative scores and query-dependent sink."""
     page_size = kc.shape[1]
     delta = positions[:, None, None] - torch.arange(blocks.shape[1] * page_size, device=q.device)
     bias_range = relative.shape[-1]
     index = delta.clamp(0, bias_range - 1).expand(-1, q.shape[1], -1)
     bias = relative.gather(-1, index).masked_fill((delta < 0) | (delta >= bias_range), 0)
-    result, lse = torch_npu.npu_fused_infer_attention_score_v2(
+    params = dict(
         query=q.unsqueeze(2),
         key=kc.flatten(2),
         value=vc.flatten(2),
@@ -59,6 +71,20 @@ def _paged_fia(q, relative, sink, kc, vc, positions, blocks, lengths, window, ma
         next_tokens=0,
         return_softmax_lse=True,
     )
+    if graph_layer is None:
+        result, lse = torch_npu.npu_fused_infer_attention_score_v2(**params)
+    else:
+        result = torch.empty_like(params["query"])
+        lse = torch.empty((*result.shape[:-1], 1), dtype=torch.float32, device=q.device)
+        workspace = get_capture_resource(
+            ("inkling_fia", q.shape, kc.shape, blocks.shape, window),
+            lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(**params),
+        )
+        register_task(
+            torch_npu.npu_fused_infer_attention_score_v2.out,
+            dict(params, workspace=workspace, out=[result, lse]),
+            InklingFIAParams(graph_layer, len(q)),
+        )
     # The sink adds a softmax term with zero value. Restore it using the
     # log-sum-exp over the real keys, before applying the query's output gate.
     return result.squeeze(2).float() * (lse.reshape_as(sink) - sink).sigmoid().unsqueeze(-1)
@@ -128,7 +154,7 @@ class AscendInkling2Attention(nn.Module):
         kc, vc = owner.kv_cache
         if owner.impl.use_bnsd_kv_cache:
             kc, vc = kc.transpose(1, 2), vc.transpose(1, 2)
-        count = md.num_actual_tokens
+        count = len(q) if cache.full_decode else md.num_actual_tokens
         if count:
             DeviceOperator.reshape_and_cache(
                 k[:count],
@@ -138,24 +164,32 @@ class AscendInkling2Attention(nn.Module):
                 use_bnsd=owner.impl.use_bnsd_kv_cache,
             )
         window = owner.sliding_window or 0
-        if count and md.attn_state == AscendAttentionState.DecodeOnly and md.max_query_len == 1:
+        if cache.full_decode or (count and md.attn_state == AscendAttentionState.DecodeOnly and md.max_query_len == 1):
+            layer_name = owner.layer_name if cache.full_decode else None
             lengths = md.seq_lens_list[:count]
-            pages = math.ceil(max(lengths) / kc.shape[1])
+            blocks = md.block_tables[:count]
+            if cache.full_decode:
+                lengths = lengths + [0] * (count - len(lengths))
+            else:
+                pages = math.ceil(max(lengths) / kc.shape[1])
+                blocks = blocks[:, :pages].contiguous()
             relative = (r[:count].float() @ projection.float()).bfloat16()
-            out[:count].copy_(
-                _paged_fia(
-                    q[:count],
-                    relative,
-                    sink[:count],
-                    kc,
-                    vc,
-                    cache.positions[:count],
-                    md.block_tables[:count, :pages].contiguous(),
-                    lengths,
-                    window,
-                    md.attn_mask,
-                )
+            result = _paged_fia(
+                q[:count],
+                relative,
+                sink[:count],
+                kc,
+                vc,
+                cache.positions[:count],
+                blocks,
+                lengths,
+                window,
+                md.attn_mask,
+                layer_name,
             )
+            if cache.full_decode:
+                result.masked_fill_(md.slot_mapping[:count, None, None] < 0, 0)
+            out[:count].copy_(result)
             out[count:].zero_()
             return
 
