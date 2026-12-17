@@ -23,11 +23,17 @@ Other MoE quantization methods, Fused MC2, and EPLB are not supported with LoRA.
 
 ### LoRA with expert parallelism
 
-With `--enable-lora` and `--enable-expert-parallel`, eager and piecewise execution keep AlltoAllV. A batch running in `FULL` mode automatically uses AllGather to avoid a host wait during graph capture. For example, `FULL_DECODE_ONLY` keeps AlltoAllV for eager prefill and uses AllGather for captured decode. No extra flag is required.
+With `--enable-lora` and `--enable-expert-parallel`, expert parallelism (EP) uses AlltoAllV for eager and piecewise execution. Batches that run in `FULL` mode automatically use AllGather to avoid a host wait during graph capture. For example, `FULL_DECODE_ONLY` keeps AlltoAllV for eager prefill and uses AllGather for captured decode.
 
-Full-graph EP LoRA requires linear expert placement, PCP size 1 and MoE sequence parallelism off. Leave `--fully-sharded-loras` off for expert LoRA.
+For full-graph expert LoRA, use the following settings.
 
-With DP size 1, TP ranks already share the same token rows and reduce their expert contributions with AllReduce. With DP size greater than 1, AllGather replicates padded token rows and ReduceScatter returns each sum to its owner. This can increase memory usage. Cross-DP expert LoRA requires coordinated adapter loading and a gathered token-to-slot mapping. Without that support, use DP size 1 for full graphs.
+- Set `--expert-placement-strategy linear` and leave `additional_config.mix_placement` disabled. Choose an EP size that divides the number of routed experts evenly.
+- Set the prefill context parallelism (PCP) size to 1 with `--prefill-context-parallel-size 1`.
+- Disable MoE sequence parallelism by leaving `additional_config.enable_flashcomm1` unset. If your environment sets `VLLM_ASCEND_ENABLE_FLASHCOMM1`, unset it as well.
+- Leave `--fully-sharded-loras` off.
+- Set `--data-parallel-size 1`. With one data parallel (DP) rank, tensor parallel (TP) ranks share the same token rows and combine expert contributions with AllReduce.
+
+For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks. Full-graph expert LoRA currently rejects multiple DP ranks because each rank knows only its own token-to-adapter mapping. Applying a local adapter slot to a remote token could select the wrong adapter.
 
 ## LoRA Parameters
 
