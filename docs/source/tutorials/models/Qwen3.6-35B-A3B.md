@@ -927,7 +927,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     ##### Prepare LocalService
 
-    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides. Prepare and mount the HIXL endpoint resources at `/etc/hixlep` for physical NPUs `0` and `1`.
+    Prepare the container, service NIC and IP, and Pull proxy as described in Section 5.2. Use the same `Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8` checkpoint and tokenizer on both sides.
 
     This example uses `device_urma` for UB. Follow the 950DT container and UB prerequisites in the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend). These include exposing `/dev/ummu` and `/dev/uburma` and mounting `/usr/bin/urma_admin`, `/lib/route.conf`, and `/etc/hccl_rootinfo.json`.
 
