@@ -40,7 +40,7 @@ name: PR CI
 #     ├─> codeql                 (basic, or e2e when ci-basic is not green; skipped on docs-only)
 #     ├─> select-tests           (all modes; includes precision-test@v1.1.5 canary in basic)
 #     │     ├─> cpu-ut
-#     │     └─> prepare-csrc-cache ─> run-selected-tests (+ upstream / a5)
+#     │     └─> prepare-csrc-cache ─> run-selected-tests (+ upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
 #                                 publish, delayed a5/m2m fan-out, in-place ci-gate)
 #
@@ -767,21 +767,26 @@ jobs:
         needs.prepare.result == 'success' &&
         needs.prepare.outputs.proceed == 'true' &&
         needs.select-tests.result == 'success' &&
-        needs.prepare-csrc-cache.result == 'success' &&
+        needs.select-tests.outputs.has_tests == 'true' &&
         (
-          needs.select-tests.outputs.has_ut != 'true' ||
-          needs.cpu-ut.result == 'success' ||
-          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false')
-        ) &&
-        (
-          needs.prepare.outputs.mode == 'main2main' ||
-          (needs.prepare.outputs.mode == 'e2e' &&
-           needs.prepare.outputs.has_main2main != 'true' &&
-           needs.prepare.outputs.has_ready_precise == 'true' &&
-           needs.prepare.outputs.precise_skip != 'true' &&
-           (needs.prepare.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success'))
-        ) &&
-        needs.select-tests.outputs.has_tests == 'true'
+          needs.prepare.outputs.mode == 'a5' ||
+          (
+            needs.prepare-csrc-cache.result == 'success' &&
+            (
+              needs.select-tests.outputs.has_ut != 'true' ||
+              needs.cpu-ut.result == 'success' ||
+              (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'false')
+            ) &&
+            (
+              needs.prepare.outputs.mode == 'main2main' ||
+              (needs.prepare.outputs.mode == 'e2e' &&
+               needs.prepare.outputs.has_main2main != 'true' &&
+               needs.prepare.outputs.has_ready_precise == 'true' &&
+               needs.prepare.outputs.precise_skip != 'true' &&
+               (needs.prepare.outputs.basic_missing == 'false' || needs.pre-commit.result == 'success'))
+            )
+          )
+        )
       }}
     name: run-selected-tests (vllm@${{ matrix.vllm_version }})
     strategy:
@@ -832,33 +837,9 @@ jobs:
       csrc_cache_image: ${{ fromJSON(needs.prepare-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
       csrc_cache_key: ${{ fromJSON(needs.prepare-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
 
-  run-selected-tests-a5:
-    needs: [prepare, select-tests]
-    if: >-
-      ${{
-        !cancelled() &&
-        needs.prepare.result == 'success' &&
-        needs.prepare.outputs.mode == 'a5' &&
-        needs.prepare.outputs.proceed == 'true' &&
-        needs.select-tests.result == 'success' &&
-        needs.select-tests.outputs.has_tests == 'true'
-      }}
-    name: run-selected-tests-a5 (vllm@${{ matrix.vllm_version }})
-    strategy:
-      matrix:
-        vllm_version:
-          - ${{ needs.prepare.outputs.vllm_ref }}
-    uses: ./.github/workflows/_selected_tests.yaml
-    with:
-      vllm: ${{ matrix.vllm_version }}
-      ref: ${{ needs.prepare.outputs.head_sha }}
-      base_ref: ${{ needs.prepare.outputs.base_ref }}
-      base_sha: ${{ needs.select-tests.outputs.base_sha }}
-      test_groups: ${{ needs.select-tests.outputs.test_groups }}
-
   publish-suite-status:
     name: Publish suite status
-    needs: [prepare, pre-commit, codeql, select-tests, cpu-ut, run-selected-tests, run-selected-tests-upstream, run-selected-tests-a5]
+    needs: [prepare, pre-commit, codeql, select-tests, cpu-ut, run-selected-tests, run-selected-tests-upstream]
     if: ${{ !cancelled() && needs.prepare.outputs.proceed == 'true' }}
     runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 15
@@ -876,9 +857,6 @@ jobs:
           PRE_COMMIT_RESULT: ${{ needs.pre-commit.result }}
           CODEQL_RESULT: ${{ needs.codeql.result }}
           SELECT_RESULT: ${{ needs.select-tests.result }}
-          SELECT_A5_SKIPPED: ${{ needs.select-tests.result == 'skipped' }}
-          HAS_TESTS_A5: ${{ needs.select-tests.outputs.has_tests }}
-          A5_RESULT: ${{ needs.run-selected-tests-a5.result }}
           CPU_UT_RESULT: ${{ needs.cpu-ut.result }}
           HAS_UT: ${{ needs.select-tests.outputs.has_ut }}
           HAS_TESTS: ${{ needs.select-tests.outputs.has_tests }}
@@ -995,19 +973,19 @@ jobs:
                   emit("state", "failure")
                   emit("reason", reason)
                   emit("description", reason[:120])
-              elif env("SELECT_A5_SKIPPED") == "true":
+              elif env("SELECT_RESULT") == "skipped":
                   emit("state", "success")
                   emit("reason", "")
                   emit("description", "A5 suite not needed: the diff touches no A5-relevant path")
-              elif env("HAS_TESTS_A5") != "true":
+              elif env("HAS_TESTS") != "true":
                   emit("state", "failure")
                   emit("reason", "the A5 selection produced no tests")
                   emit("description", "the A5 selection produced no tests")
-              elif env("A5_RESULT") != "success":
+              elif env("E2E_RESULT") != "success":
                   reason = (
                       "The A5 test suite ended as '"
-                      + env("A5_RESULT")
-                      + "', expected 'success'. Open the run-selected-tests-a5 job above for details."
+                      + env("E2E_RESULT")
+                      + "', expected 'success'. Open the run-selected-tests job above for details."
                   )
                   emit("state", "failure")
                   emit("reason", reason)
